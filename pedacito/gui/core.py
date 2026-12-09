@@ -2354,9 +2354,14 @@ class State:
         self.bus.publish("status")
         deadline = time.time() + PERMISSION_TIMEOUT
         # Short waits keep the thread interruptible by Stop (same rhythm as
-        # `ask_user`); a cancelled job is a clean denial, not a crash.
+        # `ask_user`); a cancelled job is a clean denial, not a crash. Only an
+        # ACTIVE job's cancellation interrupts this wait: a review applied
+        # after its job already ended (job.active is False) must still wait for
+        # the browser modal instead of being auto-denied by the leftover
+        # `cancelled` flag (B11).
         while not slot["event"].wait(0.5):
-            if time.time() > deadline or (job is not None and job.cancelled):
+            if time.time() > deadline \
+                    or (job is not None and job.active and job.cancelled):
                 break
         decision = slot["decision"]
         with self.lock:

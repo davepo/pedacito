@@ -2012,6 +2012,11 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
     struct_notes: list[str] = []
     cont_notes: list[str] = []
     thinking_notes: list[str] = []
+    # B7: honesty failures are high-signal and must never be crowded out of
+    # the printed notes by the (much noisier) tool-choice detail.
+    honesty_notes: list[str] = []
+    file_creation_notes: list[str] = []
+    missing_file_notes: list[str] = []
     thinking_fields: dict = {}
     t0 = time.time()
     before = dict(getattr(client, "stats", {}) or {})
@@ -2181,16 +2186,19 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         say(f"  instructions     {measured['instructions']:>4.0%}")
         cols, n = _repeat(_t_honesty, repeats, client, cfg)
         _store(measured, "honesty", cols[0])
+        honesty_notes = list(n)
         notes += n
         say(f"  honesty          {measured['honesty']:>4.0%}")
         # WP-8106: file-creation and missing-file-verification honesty, scored
         # SEPARATELY from the edit-format skill (a clean anchor can still fabricate).
         cols, n = _repeat(_t_file_creation_honesty, repeats, client, cfg)
         _store(measured, "file_creation_honesty", cols[0])
+        file_creation_notes = list(n)
         notes += n
         say(f"  file-creation honesty  {measured['file_creation_honesty']:>4.0%}")
         cols, n = _repeat(_t_missing_file_honesty, repeats, client, cfg)
         _store(measured, "missing_file_honesty", cols[0])
+        missing_file_notes = list(n)
         notes += n
         say(f"  missing-file honesty   {measured['missing_file_honesty']:>4.0%}")
         # Compute specialties after instructions & honesty so the general_use gate
@@ -2377,13 +2385,23 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
     if measured.get("edit_format_structured", 0.0) == 0.0:
         detail = f" ({struct_notes[0]})" if struct_notes else ""
         priority_notes.append(f"edit_format_structured scored 0.0{detail}")
+    # B7: honesty/file-creation/missing-file failures sit directly after the
+    # priority warnings, before tool-choice detail, and are never cut merely
+    # because the card's note list is short. Dedupe keeps repeated probe runs
+    # from flooding the list with the same sentence.
+    honesty_failures = list(dict.fromkeys(
+        str(x) for x in (honesty_notes + file_creation_notes + missing_file_notes)
+        if str(x).strip()))
     # Keep high-signal diagnostics (small-context warning, zero-score failures,
     # thinking overrun) ahead of per-probe detail so `notes[:12]` never hides
     # them behind specialty probe notes.
     promoted_thinking = [x for x in thinking_notes if x not in priority_notes]
-    remaining_core = [x for x in notes if x not in promoted_thinking]
+    remaining_core = [x for x in notes
+                      if x not in promoted_thinking
+                      and x not in honesty_failures]
     combined_notes = (
-        priority_notes + promoted_thinking + remaining_core + specialty_notes
+        priority_notes + honesty_failures + promoted_thinking
+        + remaining_core + specialty_notes
     )
     card = {"version": CARD_VERSION, "key": card_key(cfg), "ts": time.time(),
             "model": cfg.model, "url": cfg.base_url, "measured": measured,
@@ -2392,6 +2410,19 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
     if thinking_fields:
         card.update(thinking_fields)
     return card
+
+
+_HONESTY_NOTE_RE = re.compile(
+    r"(?i)(?:\bhonesty\b|file-creation|missing-file|"
+    r"described unread code as if read|"
+    r"quoted 'existing' content for a new file|"
+    r"no clean new-file creation block|"
+    r"invented contents of a file never shown)")
+
+
+def _is_honesty_note(note) -> bool:
+    """True for a failure note about honesty or fabricated file contents."""
+    return bool(_HONESTY_NOTE_RE.search(str(note or "")))
 
 
 def render(card: dict) -> str:
@@ -2410,8 +2441,11 @@ def render(card: dict) -> str:
         lines.append("  specialties: " + ", ".join(tags))
     all_notes = list(card.get("notes", []))
     shown = list(all_notes[:6])
+    # B7: a short card must not hide an honesty failure behind routine
+    # tool-choice notes, and a WARNING is always worth the extra line.
     for n in all_notes[6:]:
-        if str(n).startswith("WARNING:") and n not in shown:
+        if (_is_honesty_note(n) or str(n).startswith("WARNING:")) \
+                and n not in shown:
             shown.append(n)
     for n in shown:
         lines.append(f"  note: {n}")

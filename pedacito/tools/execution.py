@@ -1213,6 +1213,122 @@ def _condense_failures(out: str, budget_chars: int) -> str:
     return text[:max(200, budget_chars)]
 
 
+_TEST_JS_EXTS = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx",
+                           ".mts", ".cts"})
+_TEST_PY_EXTS = frozenset({".py", ".pyi"})
+_TEST_RUNNER_WORDS = frozenset({
+    "pytest", "py.test", "python", "python3", "node", "node.exe", "npm",
+    "npm.cmd", "pnpm", "pnpm.cmd", "yarn", "yarn.cmd", "npx", "npx.cmd",
+    "vitest", "jest", "test", "run", "-m", "--test", "--",
+})
+
+
+def _requested_test_runner(tokens: list[str]) -> str:
+    """'pytest' or 'node' when `tokens` starts with an explicit runner."""
+    if not tokens:
+        return ""
+    first = Path(tokens[0]).name.lower()
+    if first in ("pytest", "py.test", "pytest.exe", "py.test.exe"):
+        return "pytest"
+    if (len(tokens) >= 3 and first.startswith(("python", "py"))
+            and tokens[1].lower() == "-m"
+            and tokens[2].lower() in ("pytest", "py.test")):
+        return "pytest"
+    if first in ("node", "node.exe") \
+            and any(t.lower() in ("--test", "-t") for t in tokens[1:]):
+        return "node"
+    if first in ("npm", "npm.cmd", "pnpm", "pnpm.cmd", "yarn", "yarn.cmd"):
+        return "node"
+    if first in ("npx", "npx.cmd") \
+            and any(t.lower() in ("vitest", "jest") for t in tokens[1:]):
+        return "node"
+    if first in ("vitest", "jest", "vitest.cmd", "jest.cmd"):
+        return "node"
+    return ""
+
+
+def _test_path_token(tokens: list[str]) -> str:
+    """The first file-looking argument in a runner command, or ''."""
+    for tok in tokens:
+        low = tok.lower()
+        if not tok or tok.startswith("-") or low in _TEST_RUNNER_WORDS:
+            continue
+        suffix = PurePosixPath(tok.replace("\\", "/")).suffix.lower()
+        if suffix in _TEST_JS_EXTS or suffix in _TEST_PY_EXTS:
+            return tok
+    return ""
+
+
+def _is_node_test_command(command: str) -> bool:
+    low = (command or "").lower()
+    return (low.startswith(("node --test", "node -t", "npm test",
+                            "pnpm test", "yarn test"))
+            or "vitest" in low or "jest" in low)
+
+
+def _test_runner_mismatch(root: Path, cfg, raw_target: str) -> str:
+    """A clear refusal when the requested runner cannot run the target (B8).
+
+    A small model called `run_test pytest tests/game.test.js` on a Node
+    project; pytest collected nothing (exit 5), which reads like a verdict
+    about code it never executed. Naming the project's detected command in
+    the refusal sends the next call to the right runner instead."""
+    target = str(raw_target or "").strip().strip("`\"'")
+    if not target:
+        return ""
+    try:
+        tokens = _split_command(target)
+    except ValueError:
+        tokens = target.split()
+    if not tokens:
+        return ""
+    runner = _requested_test_runner(tokens)
+    path = _test_path_token(tokens)
+    suffix = (PurePosixPath(path.replace("\\", "/")).suffix.lower()
+              if path else "")
+    try:
+        from .. import testsel
+        detected = testsel.detect_test_command(root, cfg) or ""
+    except Exception:
+        detected = ""
+    det_hint = (f"this project's detected test command is `{detected}`"
+                if detected else "the project's test runner is Node")
+
+    if runner == "pytest" and suffix in _TEST_JS_EXTS:
+        return (
+            f"ERROR: run_test refused `{target[:120]}`: `{path}` is a "
+            "JavaScript/TypeScript test file, not a Python one, so pytest "
+            "would collect nothing (exit 5) and prove nothing about the "
+            f"code. {det_hint}; pass just the file as `target` (run_test "
+            "runs it under Node) or use `run` with allow_shell.")
+    if runner == "node" and suffix in _TEST_PY_EXTS:
+        return (
+            f"ERROR: run_test refused `{target[:120]}`: `{path}` is a "
+            "Python test file; Node's test runner cannot execute it. "
+            f"{det_hint}; pass just the file as `target` (run_test runs it "
+            "under pytest) or use `run` with allow_shell.")
+    if runner == "pytest" and not path and not detected:
+        return (
+            "ERROR: run_test takes a test `target` (a file or node id), not "
+            "a bare runner command. Pass the test file itself.")
+    if not runner and suffix in _TEST_PY_EXTS and _is_node_test_command(
+            detected):
+        try:
+            from .. import testsel
+            probe = getattr(testsel, "_has_py_tests", None)
+            has_py_tests = bool(probe(root)) if probe else False
+        except Exception:
+            has_py_tests = False
+        if not has_py_tests:
+            return (
+                f"ERROR: run_test target `{target[:120]}` is a Python file, "
+                f"but this project's detected test command is `{detected}` "
+                "(a JavaScript/TypeScript runner) and no Python test files "
+                "exist. Pass the JS test target, or use `run` with "
+                "allow_shell for a Python script.")
+    return ""
+
+
 def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
     """Run ONE scoped test check in the project root during gather and return
     a compact pass/fail observation with the condensed failure output.
@@ -1242,6 +1358,9 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
     filt = _as_text(k_filter).strip()[:160]
     preview = (f"{tgt}" if tgt else "the whole suite") \
         + (f" -k {filt}" if filt else "")
+    mismatch = _test_runner_mismatch(root, cfg, tgt)
+    if mismatch:
+        return mismatch
     policy_err = _pkg_call("_policy_denied", cfg, "run", f"run_test {preview}",
                                 root=index.root)
     if policy_err:

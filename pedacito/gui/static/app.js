@@ -4657,6 +4657,20 @@ function App() {
             <button class="ghost small" id="clearChat" title=${S.mode === 'how' ? PDC.t('gui.how.clear_title', null, 'Clear the How / Help answer') : PDC.t('gui.thread.clear_title', null, 'clear the conversation')}
                     onClick=${() => (S.mode === 'how' ? clearHow() : PDC.api('/api/clear', {}))}>${PDC.t('gui.clear', null, 'Clear')}</button>
           </div>
+          ${s.review && s.review.pending ? html`
+            <div class="card review-staged-banner" id="reviewStagedBanner" role="region" aria-label=${PDC.t('gui.diff.review_staged', null, 'Review staged')}>
+              <div class="row" style="align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <div>
+                  <b>${PDC.t('gui.diff.review_staged', null, 'Review staged')}</b>
+                  ${(s.review.files || []).length ? html`<span class="muted small-text"> \u00B7 ${s.review.files.filter((f) => !f.source).length} ${PDC.t('gui.files_unit', null, 'file(s)')}</span>` : null}
+                </div>
+                <div class="row" style="gap:6px;">
+                  <button class="small primary" id="reviewBannerApplyBtn" onClick=${() => decide('apply')}>${PDC.t('gui.diff.accept', null, 'Apply')}</button>
+                  <button class="small danger" id="reviewBannerRejectBtn" onClick=${() => decide('reject')}>${PDC.t('gui.diff.reject', null, 'Reject')}</button>
+                  <button class="small ghost" id="reviewBannerOpenBtn" onClick=${() => { S.ui.diffOpen = true; setView('diff'); emit(); }}>${PDC.t('gui.diff.open_review', null, 'Open review')}</button>
+                </div>
+              </div>
+            </div>` : null}
           <${MessageList} />
           ${S.howDrawer.open ? html`<${HelpDrawer} />` : null}
           <${Composer} />

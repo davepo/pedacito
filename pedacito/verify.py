@@ -1468,6 +1468,141 @@ def _optional_arity_false_positive(root, error: str, results=None) -> bool:
         return False
 
 
+# B1: the contract gate evaluates the FINAL applied state, but a plan creates
+# files in order. Two shapes are pending contracts, not breaches by this edit
+# set, and must never roll back freshly created files:
+#   A. an UNTOUCHED importer still names an export of a file this reply just
+#      created -- the stale importer is a later task's work;
+#   B. a newly created page references a local script/stylesheet asset that
+#      has not landed yet (it may be queued in a later task even when
+#      `pending_files` does not name it).
+_FE_EXPORT_TARGET_RE = re.compile(
+    r"(?:imports|re-exports)(?: the default export)?(?: '[^']*')? from "
+    r"([^,\n]+), but ")
+
+
+def _created_and_edited_files(results) -> tuple[set[str], set[str]]:
+    """(created, edited) case-folded normalized rels from applied results. A
+    creation is an ok result whose verified `before` was empty and whose
+    `after` carries content; every ok result with a file counts as edited.
+    An absent `before` is unknown, never a creation."""
+    created: set[str] = set()
+    edited: set[str] = set()
+    for r in results or ():
+        if not getattr(r, "ok", False) or not getattr(r, "file", ""):
+            continue
+        rel = _norm_rel(str(r.file))
+        if not rel:
+            continue
+        edited.add(rel.casefold())
+        if getattr(r, "before", None) == "" \
+                and str(getattr(r, "after", "") or ""):
+            created.add(rel.casefold())
+    return created, edited
+
+
+def _creation_contract_note(text: str, created: set[str],
+                            edited: set[str]) -> str:
+    """The pending-contract suffix for a B1 shape, or '' when the error is a
+    real breach by this edit set (or unrelated to a creation). An import
+    mismatch whose importer WAS edited here stays blocking: this reply owns
+    both sides of that contract. A stale importer whose target was NOT newly
+    created stays blocking too -- nothing about this edit set excuses it."""
+    rel, _line = frontend_error_location(text)
+    if not rel:
+        return ""
+    rel_key = _norm_rel(rel).casefold()
+    m = _FE_EXPORT_TARGET_RE.search(text)
+    if m:
+        target = _norm_rel(m.group(1).strip())
+        if target and rel_key not in edited \
+                and target.casefold() in created:
+            return (f" [pending contract: '{rel}' was not edited in this "
+                    f"reply; '{target}' was just created, so the stale "
+                    "import is a later task's work, not a breach by this "
+                    "edit set]")
+        return ""
+    m = _FE_MISSING_ASSET_RE.search(text)
+    if m and rel_key in created:
+        ref = m.group(1)
+        return (f" [pending contract: '{rel}' is newly created; the "
+                f"referenced asset '{ref}' has not landed yet and may be "
+                "created by a later task in this plan]")
+    return ""
+
+
+# B10: spec's JS bound-name walk misses a bare single-identifier arrow
+# parameter (`btn => ...`), so `buttons.forEach(btn => btn.click())` was
+# reported as `calls btn() but nothing in the project defines it` and the
+# whole edit set rolled back. Re-prove the binding from the flagged file's
+# applied buffer before blocking such an error.
+_JS_UNDEF_CALL_RE = re.compile(
+    r"calls ([A-Za-z_$][\w$]*)\(\) but nothing in the project defines it")
+_JS_ARROW_GROUP_RE = re.compile(r"\(([^()]*)\)\s*=>")
+
+
+def _arrow_param_false_positive(root, error: str, results=None) -> bool:
+    """True when the name a 'calls X() but nothing defines it' error flags is
+    really bound as an arrow-function parameter in the flagged file (`btn =>`,
+    `async btn =>`, `(btn, idx) =>`, a destructured or defaulted param). Reads
+    the applied buffer (or disk); tree-sitter first, a literal-blanked regex
+    proof when the grammar is absent. Never raises and never guesses: an
+    unprovable shape keeps the original error blocking."""
+    try:
+        m = _JS_UNDEF_CALL_RE.search(str(error or ""))
+        if not m:
+            return False
+        name = m.group(1)
+        rel = _norm_rel(frontend_error_location(str(error))[0])
+        if not rel or ".." in rel.split("/"):
+            return False
+        suffix = _file_suffix(rel)
+        if suffix not in _JS_TEST_EXTS:
+            return False
+        source = None
+        for r in results or ():
+            if getattr(r, "ok", False) \
+                    and _norm_rel(getattr(r, "file", "")) == rel:
+                source = getattr(r, "after", None)
+                break
+        if source is None:
+            path = Path(root) / rel
+            if not path.is_file() or path.stat().st_size > 2_000_000:
+                return False
+            source = fileio.read_text(path)
+        source = str(source or "")
+        if not source.strip():
+            return False
+        try:
+            from . import spec as spec_mod
+            with spec_mod._ts_guard():
+                root_node = spec_mod._ts_parse(source, suffix)
+                if root_node is not None:
+                    bound = (_js_arrow_param_bindings(root_node, spec_mod)
+                             | _js_loop_bindings(root_node, spec_mod))
+                    return name in bound
+        except Exception:
+            pass
+        # Regex fallback: blank literals/comments so a string can never prove
+        # a binding, then look for the name in an arrow parameter position.
+        from . import webcheck
+        code = webcheck._js_code(source)
+        if re.search(r"(?<![\w$.])(?:async\s+)?" + re.escape(name)
+                     + r"\s*=>", code):
+            return True
+        for g in _JS_ARROW_GROUP_RE.finditer(code):
+            for param in g.group(1).split(","):
+                head = param.strip()
+                if head.startswith("..."):
+                    head = head[3:].strip()
+                head = re.split(r"[=:]", head, maxsplit=1)[0].strip()
+                if head == name:
+                    return True
+        return False
+    except Exception:
+        return False
+
+
 def creation_aware_frontend_errors(root, errors, results=None,
                                    pending_files=()) -> tuple[list[str],
                                                               list[str]]:
@@ -1486,6 +1621,13 @@ def creation_aware_frontend_errors(root, errors, results=None,
       body guard like ``if (Array.isArray(p))``) are honoured is a false
       positive, not a contract breach (BUG-009). Too MANY arguments or an
       omitted REQUIRED parameter stay blocking.
+    - B1: an export mismatch whose importer was NOT edited here but whose
+      target this reply just created is a pending contract (the stale
+      importer is a later task's work); a missing local asset referenced by
+      a newly created page is pending too. Neither rolls back the creation.
+    - B10: a 'calls X() but nothing in the project defines it' error whose
+      X is provably an arrow-function parameter in the flagged file is a
+      false positive (spec's bound-name walk misses bare arrow params).
     - Everything else stays blocking, unchanged.
     Never raises: a gate helper must not sink the task it cannot check."""
     blocking: list[str] = []
@@ -1497,6 +1639,7 @@ def creation_aware_frontend_errors(root, errors, results=None,
         baseline = pre_edit_parse_baseline(results, rels=parse_rels)
         pending = {_norm_rel(f).casefold() for f in (pending_files or ())
                    if str(f or "").strip()}
+        created, edited = _created_and_edited_files(results)
         for e in errors or ():
             text = str(e)
             rel, _line = frontend_error_location(text)
@@ -1515,6 +1658,16 @@ def creation_aware_frontend_errors(root, errors, results=None,
                     root, text, results):
                 notes.append(text + " [optional trailing parameters: the "
                              "call fits the function's real arity range]")
+                continue
+            if created:
+                suffix = _creation_contract_note(text, created, edited)
+                if suffix:
+                    notes.append(text + suffix)
+                    continue
+            if "nothing in the project defines it" in text \
+                    and _arrow_param_false_positive(root, text, results):
+                notes.append(text + " [arrow parameter: the called name is "
+                             "bound as a callback parameter in this file]")
                 continue
             blocking.append(text)
     except Exception:
@@ -3804,6 +3957,26 @@ _META_INSTRUCTION_RE = re.compile(
     r"|lines?\s+\d+\s*[-–—]\s*\d+"
     r"|edit\s+block|emit\s+(?:an?\s+)?edit"
     r"|anchored\s+search"
+    # B2: how-to-answer / formatting instructions are instructions TO the
+    # model, never required code content. "Write the entire file in one
+    # reply", "around 300 lines", "keep under N lines", "with brief section
+    # comments" used to be mined as content clauses (and seed phantom edits).
+    r"|write the (?:entire|whole|full|complete) file"
+    r"|(?:reply|respond|answer|output|emit) (?:with )?(?:only )?(?:the )?(?:entire|whole|full|complete) file"
+    r"|in (?:one|a single) (?:reply|response|message)"
+    r"|(?:around|about|roughly|approximately)\s*\d+\s*lines?"
+    r"|(?:keep\s+(?:it\s+)?|stay\s+)?(?:under|below|fewer than|less than|at most|no more than)\s*\d+\s*lines?"
+    r"|\d+\s*lines? or (?:fewer|less)"
+    r"|(?:with\s+)?brief (?:section )?comments"
+    # "add comments explaining the algorithm" is CONTENT; only the bare
+    # formatting guidance ("add brief comments", "add section comments") is meta.
+    r"|(?:add|include|use)\s+(?:brief\s+(?:section\s+)?|section\s+)comments"
+    # B2: consume the WHOLE prohibition including its object, so stripping it
+    # leaves no verbless "any other file" fragment to merge into the previous
+    # clause. These lead the shorter `do not modify` / `never modify` forms
+    # below so the full phrase is removed, not just the verb.
+    r"|do\s+not\s+(?:modify|change|touch|edit)\s+(?:any\s+other\s+files?|any\s+existing\s+files?|anything\s+else|everything\s+else|any\s+other\s+file)"
+    r"|never\s+(?:modify|change|touch|edit)\s+(?:any\s+other\s+files?|any\s+existing\s+files?|anything\s+else|everything\s+else)"
     r"|do\s+not\s+(?:modify|change|touch|edit)"
     r"|never\s+(?:modify|change|touch|edit)"
     r")\b", re.IGNORECASE)
@@ -3816,7 +3989,9 @@ def strip_meta_instructions(text: str) -> str:
     is PRESERVED, so a task whose clauses carry no meta-instruction comes
     back byte-identical (the requirement tracker's task identity must not
     drift from the raw task)."""
-    t = _META_INSTRUCTION_RE.sub("", text or "")
+    src = text or ""
+    t = _META_INSTRUCTION_RE.sub("", src)
+    removed = t != src
     t = re.sub(r"\s{2,}", " ", t)
     t = re.sub(r"\s*([,;])\s*(?:[,;]\s*)+", r"\1 ", t)
     t = re.sub(r"\s+([,.;:!?])", r"\1", t)
@@ -3825,7 +4000,29 @@ def strip_meta_instructions(text: str) -> str:
     # collapses to just the connector; a real sentence period (not preceded
     # by a comma/semicolon) is left untouched.
     t = re.sub(r"([,;])\s*\.\s*$", r"\1", t)
+    if removed:
+        # B2: a removed phrase can orphan its surrounding punctuation
+        # ("Snake. , , . ." / ". Add a score counter."). Collapse the orphan
+        # runs and strip leading/trailing connectors. Guarded by `removed` so
+        # a task with no meta-instruction stays byte-identical.
+        t = re.sub(r"[,;]\s*(?=\.)", "", t)     # ",." / ";." -> "."
+        t = re.sub(r"\.{2,}", ".", t)           # ".." / "..." -> "."
+        t = re.sub(r"^[\s.,;:]+", "", t)        # leading orphan connectors
+        t = re.sub(r"[\s,;]+$", "", t)          # trailing orphan connectors
     return t.strip(" \t,;")
+
+
+def _is_meta_instruction_clause(clause: str) -> bool:
+    """True when a clause carries ONLY how-to-answer / formatting guidance
+    (B2): once the meta phrases are removed, no content word remains. A
+    prohibition is never meta here -- it stays tracked as a constraint
+    (BUG-306) -- and a clause with real content beside its meta phrases
+    ("Implement the board, around 300 lines") is not pure meta either."""
+    p = str(clause or "").strip()
+    if not p or _is_constraint_clause(p):
+        return False
+    rest = strip_meta_instructions(p)
+    return not re.search(r"[A-Za-z]", rest)
 
 
 # "do not modify game.js" / "never touch styles.css" / "don't change x.md"
@@ -4376,6 +4573,15 @@ def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
             # please implement the following", "You need to update the app so
             # that") is still a preamble, not R1 (consolidated sweep, item 2).
             merged = _strip_lead_preamble(merged)
+    # B2: a clause that is ONLY how-to-answer / formatting guidance ("Write
+    # the entire file in one reply", "around 300 lines", "with brief section
+    # comments") is an instruction TO the model, never required code content:
+    # drop it so it cannot become a phantom coverage clause, plan step or
+    # follow-up seed. Prohibitions stay (they are tracked as constraints,
+    # BUG-306) and a clause with real content beside its meta phrases keeps
+    # its full text. Filtering AFTER mining preserves the clause structure
+    # (indentation, prohibition tails, the >=2-clause coverage gate).
+    merged = [p for p in merged if not _is_meta_instruction_clause(p)]
     task_kind = "edit" if _REQ_EDIT_RE.search(text) else (
         "report" if _REQ_REPORT_RE.search(text) else "edit")
     reqs: list[Requirement] = []
@@ -5582,9 +5788,10 @@ def validate_structured_reply(root, intents: list[StructuredIntent],
 
     Runs the strict mechanical guard (:func:`edits.materialize_structured_edits`:
     intent matching, containment, sensitive/protected/policy, symbol/search
-    resolution, no-op/overlap/scope, and the syntax gate) and then the existing
-    verifier gate (undefined-name static check) over the dry-applied buffers.
-    Nothing is written; each returned string is one refusal.
+    resolution, no-op/overlap/scope, and the syntax gate), the existing
+    verifier gate (undefined-name static check) and the test assertion gate
+    (B4: a zero-assertion test stub is refused here too) over the dry-applied
+    buffers. Nothing is written; each returned string is one refusal.
     """
     mat = materialize_structured_edits(root, intents, edits,
                                        allowed_files=allowed_files,
@@ -5593,4 +5800,17 @@ def validate_structured_reply(root, intents: list[StructuredIntent],
     if errors:
         return errors
     errors.extend(_structured_static_errors(mat, cfg))
+    # B4: the structured preflight used to run only the mechanical guard and
+    # the Python undefined-name check, so a comment-only / zero-assertion
+    # test file created through structured edits bypassed the assertion gate
+    # entirely: `node --test` reported 0 tests / exit 0 and the task went
+    # green on a stub that verifies nothing. Run the SAME gate the text-reply
+    # path runs, over the dry-applied buffers plus gather-phase mutations.
+    try:
+        gather = gather_edit_evidence(
+            root, getattr(cfg, "_task_mutations", None) or ())
+    except Exception:
+        gather = []
+    for f in check_test_assertions(mat.results, gather_edits=gather):
+        errors.append(f"{f.file}: {f.message}")
     return errors

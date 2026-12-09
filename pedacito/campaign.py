@@ -695,6 +695,303 @@ def infer_dependencies(wps: list[WorkPackage], index: Any
     return inferred
 
 
+# --------------------------------------------------------------------------- #
+# deterministic file-based dependency inference (B5)
+# --------------------------------------------------------------------------- #
+
+# File shapes a numbered-goal item may spell out bare (``src/game.js``,
+# ``package.json``, ``README.md``, ``.gitignore``...).
+_FILE_TARGET_EXT_RE = re.compile(
+    r"\.(?:js|jsx|ts|tsx|mjs|cjs|py|pyi|html?|css|scss|sass|less|json|md|"
+    r"markdown|toml|ya?ml|txt|rst|rs|go|c|h|cpp|hpp|cc|hh|sh|sql|ini|cfg|"
+    r"lock)$",
+    re.IGNORECASE,
+)
+_KNOWN_BARE_TARGETS = frozenset({
+    "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+    "requirements.txt", "pyproject.toml", "setup.py", "setup.cfg", "tox.ini",
+    "makefile", "dockerfile", ".gitignore", ".gitattributes", ".editorconfig",
+    ".npmrc", ".prettierrc", "readme", "readme.md", "license", "license.md",
+    "changelog.md", "tsconfig.json", "vite.config.js", "webpack.config.js",
+})
+
+# Source extensions used for test -> source module matching, in a deterministic
+# order (extension-variant resolution prefers these in sequence).
+_SOURCE_EXT_ORDER = (".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".py")
+_SOURCE_EXTS = frozenset(_SOURCE_EXT_ORDER)
+
+
+def _norm_rel(path: Any) -> str:
+    """Slash-normalise a path and strip leading ``./`` / ``/`` components."""
+    r = str(path or "").replace("\\", "/").strip().strip("/")
+    while r.startswith("./"):
+        r = r[2:].lstrip("/")
+    return r
+
+
+def _looks_like_file_target(text: Any) -> str:
+    """The bare file path spelled by ``text``, else ``""`` (B5).
+
+    Turns a numbered-goal item like ``src/game.js`` or ``package.json`` into a
+    real ``target_files`` entry so dependency inference has something to work
+    with. Never matches free prose (multi-word or non-path text).
+    """
+    token = str(text or "").strip().strip("`'\"").replace("\\", "/")
+    token = token.strip()
+    while token.startswith("./"):
+        token = token[2:].strip("/")
+    if not token or any(c.isspace() for c in token) or token in (".", ".."):
+        return ""
+    low = token.lower()
+    if low in _KNOWN_BARE_TARGETS:
+        return token
+    if "/" in token:
+        name = token.rsplit("/", 1)[-1]
+        if _FILE_TARGET_EXT_RE.search(name) or name.lower() in _KNOWN_BARE_TARGETS:
+            return token
+        return ""
+    if _FILE_TARGET_EXT_RE.search(low):
+        return token
+    return ""
+
+
+def _populate_file_targets(wps: list[WorkPackage]) -> None:
+    """Assign ``target_files`` to file-scoped packages that came from a
+    numbered-goal item (B5). A package with no targets whose title (or
+    description) is a bare file path gets that path as its single target."""
+    for wp in wps:
+        if wp.target_files:
+            continue
+        for source in (wp.title, wp.description):
+            target = _looks_like_file_target(source)
+            if target:
+                wp.target_files = [target]
+                break
+
+
+def _read_project_file(root: Path | None, rel: str, limit: int = 65536) -> str:
+    """Bounded, best-effort read of ``root/rel`` (no traversal, never raises)."""
+    if root is None:
+        return ""
+    rel = _norm_rel(rel)
+    if not rel:
+        return ""
+    try:
+        p = (root / rel).resolve()
+        root_r = root.resolve()
+        if p != root_r and root_r not in p.parents:
+            return ""
+    except OSError:
+        return ""
+    try:
+        return p.read_bytes()[:limit].decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _imported_specifiers(content: str) -> list[str]:
+    """Import specifier strings a JS/TS file uses (ESM, require, dynamic import)."""
+    specs: list[str] = []
+    pattern = re.compile(
+        r"(?:from\s+|import\s*\(\s*|require\s*\(\s*)['\"]([^'\"]+)['\"]"
+        r"|\bimport\s*['\"]([^'\"]+)['\"]")
+    for m in pattern.finditer(content):
+        spec = next((g for g in m.groups() if g is not None), "").strip()
+        if spec and spec not in specs:
+            specs.append(spec)
+    return specs
+
+
+def _join_path(base_dir: str, spec: str) -> str:
+    """Resolve an import specifier relative to ``base_dir`` (no ``..`` escape)."""
+    spec = str(spec or "").replace("\\", "/").strip()
+    if spec.startswith("/"):
+        return spec.strip("/")
+    parts = ([base_dir] if base_dir else []) + spec.split("/")
+    out: list[str] = []
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if out:
+                out.pop()
+            continue
+        out.append(part)
+    return "/".join(out)
+
+
+def _module_path_variants(path: str) -> list[str]:
+    """Candidate owned-file paths for a bare import specifier (extension +
+    ``index`` variants), in deterministic order."""
+    path = _norm_rel(path)
+    if not path:
+        return []
+    if Path(path).suffix.lower():
+        return [path]
+    return ([path] + [path + ext for ext in _SOURCE_EXT_ORDER]
+            + [path + "/index.js", path + "/index.ts"])
+
+
+def _imported_paths(rel: str, content: str) -> list[str]:
+    """Normalised candidate file paths a JS/TS file imports (variants applied)."""
+    base_dir = _norm_rel(rel).rsplit("/", 1)[0] if "/" in _norm_rel(rel) else ""
+    out: list[str] = []
+    seen: set[str] = set()
+    for spec in _imported_specifiers(content):
+        if spec.startswith((".", "/")):
+            candidates = _module_path_variants(_join_path(base_dir, spec))
+        elif "/" in spec:
+            candidates = _module_path_variants(spec)
+        else:
+            continue  # bare package specifier (node_modules) -- skip
+        for cand in candidates:
+            key = _norm_rel(cand)
+            if key and key not in seen:
+                seen.add(key)
+                out.append(key)
+    return out
+
+
+_SCRIPT_SRC_RE = re.compile(
+    r"<script[^>]*\bsrc\s*=\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)
+
+
+def _html_script_srcs(content: str) -> list[str]:
+    return [m.group(1).strip() for m in _SCRIPT_SRC_RE.finditer(content)]
+
+
+def _test_module(rel: str) -> tuple[str, str] | None:
+    """The ``(stem, ext)`` of the source module a test file tests, else None."""
+    r = _norm_rel(rel)
+    name = r.rsplit("/", 1)[-1]
+    low = name.lower()
+    m = re.match(r"^(.*?)(?:\.test|\.spec)(\.(?:js|jsx|ts|tsx|mjs|cjs))$", low)
+    if m:
+        return m.group(1), m.group(2)
+    if low.startswith("test_") and low.endswith(".py"):
+        return low[len("test_"):-3], ".py"
+    if low.endswith("_test.py"):
+        return low[:-8], ".py"
+    return None
+
+
+def _is_source_dir(path: str) -> bool:
+    p = "/" + _norm_rel(path)
+    return any(seg in p for seg in ("/src/", "/lib/", "/app/"))
+
+
+def _text_references_path(text: str, path: str) -> bool:
+    """True when ``text`` names ``path`` (full path, or bare filename token)."""
+    t = str(text or "")
+    norm = _norm_rel(path)
+    if not norm:
+        return False
+    if norm in t:
+        return True
+    name = norm.rsplit("/", 1)[-1]
+    return re.search(r"(?<![\w./-])" + re.escape(name) + r"(?![\w-])", t) \
+        is not None
+
+
+def infer_file_dependencies(wps: list[WorkPackage],
+                            project_root: Path | str | None = None,
+                            index: Any = None) -> list[tuple[str, str]]:
+    """Add deterministic file-based dependencies to ``wps`` in place (B5).
+
+    A numbered-goal plan (``1. index.html`` / ``2. src/game.js`` ...) has no
+    index and no author-declared ``deps``, so :func:`infer_dependencies` cannot
+    see its import graph. This infers edges directly from the file list and the
+    files on disk:
+
+    * a test file depends on the source module it tests (``tests/game.test.js``
+      -> ``src/game.js``);
+    * a file that ``import``/``require``s another owned file depends on it
+      (``src/main.js`` -> ``src/game.js``);
+    * an HTML entry depends on the script it loads (``index.html`` ->
+      ``src/main.js``);
+    * a package whose description names another package's file depends on it.
+
+    Only adds edges (never removes), deduplicates against existing deps, and
+    returns the inferred ``(dependent, dependency)`` edges in declaration order
+    so :func:`plan_campaign` can break inferred cycles deterministically.
+    """
+    inferred: list[tuple[str, str]] = []
+    root = Path(project_root).expanduser().resolve() if project_root else None
+
+    owner: dict[str, str] = {}
+    for wp in wps:
+        for f in wp.target_files:
+            key = _norm_rel(_resolve_target(index, f))
+            if key and key not in owner:
+                owner[key] = wp.wp_id
+    if not owner:
+        return inferred
+
+    by_id = {wp.wp_id: wp for wp in wps}
+
+    # (stem, ext) -> [(path, wp_id)] for test -> source matching.
+    by_module: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+    for path, wid in owner.items():
+        name = path.rsplit("/", 1)[-1]
+        ext = Path(name).suffix.lower()
+        if ext not in _SOURCE_EXTS:
+            continue
+        stem = name[:-len(ext)] if ext else name
+        by_module[(stem.lower(), ext)].append((path, wid))
+
+    def add(b_id: str, a_id: str) -> None:
+        if not b_id or not a_id or b_id == a_id:
+            return
+        if (b_id, a_id) in inferred:
+            return
+        if a_id in by_id[b_id].dependencies:
+            return
+        by_id[b_id].dependencies.append(a_id)
+        inferred.append((b_id, a_id))
+
+    for wp in wps:
+        for f in sorted(wp.target_files):
+            rel = _norm_rel(_resolve_target(index, f))
+            if not rel:
+                continue
+            # 1) test -> source module.
+            tm = _test_module(rel)
+            if tm:
+                matches = by_module.get((tm[0].lower(), tm[1])) or []
+                if matches:
+                    matches = sorted(
+                        matches, key=lambda p: (0 if _is_source_dir(p[0])
+                                                else 1, p[0]))
+                    add(wp.wp_id, matches[0][1])
+            # 2) import relationships from the file's own content.
+            content = _read_project_file(root, rel)
+            if not content:
+                continue
+            for cand in _imported_paths(rel, content):
+                a_id = owner.get(cand)
+                if a_id:
+                    add(wp.wp_id, a_id)
+            # 3) HTML entry -> script src.
+            if rel.lower().endswith((".html", ".htm")):
+                base_dir = rel.rsplit("/", 1)[0] if "/" in rel else ""
+                for src in _html_script_srcs(content):
+                    for cand in _module_path_variants(_join_path(base_dir, src)):
+                        a_id = owner.get(_norm_rel(cand))
+                        if a_id:
+                            add(wp.wp_id, a_id)
+
+    # 4) explicit file references in descriptions.
+    for b in wps:
+        text = f"{b.title}\n{b.description}"
+        for path, a_id in sorted(owner.items(), key=lambda kv: kv[0]):
+            if a_id == b.wp_id:
+                continue
+            if _text_references_path(text, path):
+                add(b.wp_id, a_id)
+
+    return inferred
+
+
 def _break_inferred_cycles(
     wps: list[WorkPackage],
     inferred: list[tuple[str, str]],
@@ -1119,6 +1416,11 @@ def plan_campaign(
         else Path.cwd().resolve()
     wps = [_coerce_wp(w) for w in work_packages]
 
+    # B5: a numbered-goal plan's items are bare file paths; give each such
+    # package a real ``target_files`` so dependency inference has something to
+    # work with (the deterministic list->WP converter produces no targets).
+    _populate_file_targets(wps)
+
     if is_git is None:
         try:
             from . import gitinfo
@@ -1135,6 +1437,8 @@ def plan_campaign(
     explicit_deps = {wp.wp_id: list(wp.dependencies) for wp in wps}
 
     inferred = infer_dependencies(wps, index) or []
+    inferred = list(inferred) + list(infer_file_dependencies(
+        wps, project_root=root, index=index) or [])
     mutex_locks, wp_groups = compute_mutex_locks(wps, index)
 
     dag_warnings: list[str] = []
@@ -1175,11 +1479,13 @@ def plan_campaign(
         True if cfg is None
         else bool(getattr(cfg, "allow_orchestrator_thinking_override", True))
     )
+    thinking_decisions: dict[str, dict[str, Any]] = {}
     if allow_override:
         for wp in wps:
             if wp.thinking_level:
                 dec = resolve_wp_thinking_decision(wp, None, cfg)
                 wp.thinking_level = dec["effective_level"]
+                thinking_decisions[wp.wp_id] = _thinking_decision_dict(dec)
                 continue
             worker_cfg = _resolve_wp_worker_cfg(cfg, wp) or cfg
             spec = None
@@ -1199,7 +1505,9 @@ def plan_campaign(
                 directive=directive,
                 spec=spec,
                 profile_tier=wp.profile_tier,
+                category=_classify_wp_thinking_category(wp),
             )
+            thinking_decisions[wp.wp_id] = _thinking_decision_dict(dec)
             if dec.source in ("user_directive", "orchestrator_policy"):
                 wp.thinking_level = dec.effective_level
 
@@ -1207,6 +1515,8 @@ def plan_campaign(
     topological_order(wps)
 
     meta = dict(metadata or {})
+    if thinking_decisions:
+        meta["thinking_decisions"] = thinking_decisions
     if dag_warnings:
         meta.setdefault("dag_warnings", []).extend(dag_warnings)
     if freeform:
@@ -1485,6 +1795,118 @@ def _resolve_wp_worker_cfg(cfg: Any, wp: WorkPackage) -> Any:
         return cfg
 
 
+# --------------------------------------------------------------------------- #
+# per-WP thinking category classification (B5)
+# --------------------------------------------------------------------------- #
+
+# Manifest / config / boilerplate / README / packaging files that must score as
+# ``routine`` (never ``high``), whatever their description prose says.
+_ROUTINE_FILENAMES = frozenset({
+    "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+    "requirements.txt", "pyproject.toml", "setup.py", "setup.cfg", "tox.ini",
+    "makefile", "dockerfile", ".gitignore", ".gitattributes", ".editorconfig",
+    ".npmrc", ".prettierrc", "readme", "readme.md", "readme.txt",
+    "license", "license.md", "changelog.md", "contributing.md",
+})
+_ROUTINE_TEXT_MARKERS = (
+    "boilerplate", "scaffold", "skeleton", "documentation", "readme",
+    "formatting",
+)
+
+# Core architecture / algorithm / game / physics / combat / state markers that
+# must score as ``architecture`` (``high`` when the user asked for high).
+_COMPLEX_EXACT_STEMS = frozenset({
+    "game", "engine", "core", "logic", "ai", "state", "states", "render",
+    "renderer", "wave", "spawner", "tower", "pathing", "pathfinding",
+    "collision", "combat", "physics",
+})
+_COMPLEX_STEM_FRAGMENTS = (
+    "pathing", "pathfind", "tower", "collision", "combat", "spawner",
+    "physics", "algorithm", "state", "game", "engine", "render",
+)
+_COMPLEX_TEXT_MARKERS = (
+    "algorithm", "physics", "pathing", "pathfinding", "tower logic",
+    "tower defense", "collision", "combat", "spawner", "wave spawner",
+    "state machine", "state-machine", "fsm", "concurren", "game logic",
+    "game engine", "core logic", "simulation", "artificial intelligence",
+)
+
+
+def _complex_stem(name: str) -> bool:
+    stem = name.rsplit(".", 1)[0]
+    if stem in _COMPLEX_EXACT_STEMS:
+        return True
+    return any(frag in stem for frag in _COMPLEX_STEM_FRAGMENTS)
+
+
+def _is_routine_wp(files: list[str], text: str) -> bool:
+    for f in files:
+        name = _norm_rel(f).rsplit("/", 1)[-1].lower()
+        if name in _ROUTINE_FILENAMES:
+            return True
+        if name in ("index.html", "index.htm"):
+            return True
+        if (".config." in name or name.startswith("eslint")
+                or name.startswith("prettier")
+                or name.startswith(".eslintrc")
+                or name.startswith(".prettierrc")
+                or name.startswith("tsconfig")):
+            return True
+    low = str(text or "").lower()
+    return any(marker in low for marker in _ROUTINE_TEXT_MARKERS)
+
+
+def _is_complex_wp(files: list[str], text: str) -> bool:
+    for f in files:
+        if _complex_stem(_norm_rel(f).rsplit("/", 1)[-1].lower()):
+            return True
+    low = str(text or "").lower()
+    return any(marker in low for marker in _COMPLEX_TEXT_MARKERS)
+
+
+def _classify_wp_thinking_category(wp: WorkPackage) -> str:
+    """Classify a work package for thinking policy (B5).
+
+    Overrides the canonical keyword scorer with strong, file-based signals so a
+    deterministic numbered-goal plan scores manifest/boilerplate files as
+    ``routine`` and core game/algorithm modules as ``architecture`` -- the two
+    failure modes seen in dogfooding (``src/game.js`` -> ``off``,
+    ``package.json`` -> ``high``).
+    """
+    from . import thinking as thinking_mod
+
+    text = f"{wp.title}\n{wp.description}".strip()
+    files = [str(f) for f in (wp.target_files or [])]
+
+    # Security stays authoritative (canonical), so a "security review of
+    # package.json" never collapses to routine.
+    base = thinking_mod.classify_thinking_category(
+        text, profile_tier=wp.profile_tier)
+    if base == "security":
+        return "security"
+
+    if _is_routine_wp(files, text):
+        return "routine"
+    if _is_complex_wp(files, text):
+        return "architecture"
+    return base
+
+
+def _thinking_decision_dict(dec: Any) -> dict[str, Any]:
+    """A concise, serialisable summary of a thinking decision (B5)."""
+    data = dec if isinstance(dec, dict) else getattr(dec, "to_dict", lambda: {})()
+    if not isinstance(data, dict):
+        return {}
+    return {
+        "category": data.get("category", ""),
+        "effective_level": data.get("effective_level", ""),
+        "requested_level": data.get("requested_level", ""),
+        "reason": data.get("reason", ""),
+        "source": data.get("source", ""),
+        "clamped": bool(data.get("clamped", False)),
+    }
+
+
 def resolve_wp_thinking_decision(
     wp: WorkPackage,
     plan: CampaignPlan | None,
@@ -1530,6 +1952,7 @@ def resolve_wp_thinking_decision(
         spec=spec,
         profile_tier=wp.profile_tier,
         explicit_level=wp.thinking_level,
+        category=_classify_wp_thinking_category(wp),
     )
     out = dec.to_dict()
     # If the worker profile has an even stricter max_thinking_level, honor it.
