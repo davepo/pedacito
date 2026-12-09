@@ -28,9 +28,16 @@ def _project(q, body):
     path, profile = str(body.get("path", "")), str(body.get("profile", ""))
     if not path.strip():
         return 400, {"ok": False, "detail": "Enter a project path."}
+    sid = str(body.get("session_id") or "").strip()
+    target_state = None
+    if sid:
+        target_state = REGISTRY.get(sid, create=False)
+        if target_state is None:
+            return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
     return _busy_reply(jobs.spawn(
         "project", "opening project",
-        lambda job: jobs.open_project(path, profile)))
+        lambda job: jobs.open_project(path, profile),
+        _target_state=target_state))
 
 def _project_root():
     with STATE.lock:

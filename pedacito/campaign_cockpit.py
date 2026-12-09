@@ -375,6 +375,29 @@ def validate_run_campaign(root: Path | str, campaign_id: Any, *,
     return journal, cfg
 
 
+def _read_pause_state(root: Path | str, campaign_id: str) -> tuple[bool, str]:
+    """Read whether the on-disk campaign journal has been paused/taken over."""
+    import json
+    from .campaign_journal import _journal_path
+
+    try:
+        path = _journal_path(root, campaign_id)
+        if not path.is_file():
+            return False, ""
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, ""
+    if not isinstance(data, dict):
+        return False, ""
+    status = str(data.get("status") or "").strip().lower()
+    takeover = str(
+        data.get("takeover_wp_id")
+        or data.get("manual_takeover_wp_id")
+        or ""
+    ).strip()
+    return (status == "paused" or bool(takeover)), takeover
+
+
 def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
                  channels: Any = None, wp_executor: Any = None,
                  allow_unsafe_self_edit: bool = False) -> dict[str, Any]:
@@ -398,6 +421,22 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
 
     executor = wp_executor if wp_executor is not None else \
         build_agent_wp_executor(cfg, index=load_or_build_index(root, cfg))
+
+    orig_save = journal.save
+    paused_state = {"paused": False, "takeover": ""}
+
+    def _guarded_save() -> None:
+        on_disk_paused, takeover = _read_pause_state(root, journal.campaign_id)
+        if on_disk_paused or paused_state["paused"]:
+            paused_state["paused"] = True
+            if takeover:
+                paused_state["takeover"] = takeover
+            journal.status = "paused"
+            if paused_state["takeover"] and not journal.takeover_wp_id:
+                journal.takeover_wp_id = paused_state["takeover"]
+        orig_save()
+
+    journal.save = _guarded_save  # type: ignore[method-assign]
 
     runner = CampaignRunner(
         plan, cfg=cfg, wp_executor=executor,
@@ -423,6 +462,12 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
     }
     try:
         for wid in order:
+            on_disk_paused, takeover = _read_pause_state(root, journal.campaign_id)
+            if on_disk_paused or paused_state["paused"] or journal.status == "paused":
+                paused_state["paused"] = True
+                if takeover:
+                    paused_state["takeover"] = takeover
+                break
             wp = by_id[wid]
             if wp.status == "applied":
                 summary["statuses"][wid] = "applied"
@@ -449,15 +494,35 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
             elif wp.status == "blocked":
                 summary["blocked"].append(wid)
             elif wp.status == "gated":
-                summary["gated"].append(wid)
+                summary["gated"].append(wp.wp_id if hasattr(wp, "wp_id") else wid)
+            on_disk_paused, takeover = _read_pause_state(root, journal.campaign_id)
+            if on_disk_paused or paused_state["paused"] or journal.status == "paused":
+                paused_state["paused"] = True
+                if takeover:
+                    paused_state["takeover"] = takeover
+                break
     except Exception:
         journal.sync_plan(plan)
-        journal.status = "failed"
+        if not paused_state["paused"]:
+            journal.status = "failed"
         try:
             journal.save()
         except Exception:  # noqa: BLE001 - preserve original exception
             pass
         raise
+    finally:
+        journal.save = orig_save  # type: ignore[method-assign]
+
+    if paused_state["paused"] or journal.status == "paused":
+        journal.sync_plan(plan)
+        journal.status = "paused"
+        if paused_state["takeover"] and not journal.takeover_wp_id:
+            journal.takeover_wp_id = paused_state["takeover"]
+        _save(journal)
+        summary["ok"] = True
+        summary["status"] = "paused"
+        summary["paused"] = True
+        return summary
 
     if summary["blocked"]:
         summary["ok"] = False

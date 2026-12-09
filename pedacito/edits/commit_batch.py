@@ -77,6 +77,17 @@ def _apply_external_group(root_resolved: Path, rel: str, group: list[Edit],
     if resolved.is_dir():
         return Result(False, rel, "this path is a directory, not a file")
 
+    # Defense in depth: with no broker to ask, a host-denylisted target is
+    # refused here, BEFORE the file is opened for the preimage read.
+    if not security.permission_broker_active():
+        host_denied, host_reason = security.is_host_denylisted(resolved)
+        if host_denied:
+            return Result(False, rel, (
+                f"ERROR: refusing external edit to a protected system path "
+                f"({host_reason}). Editing outside the project root needs "
+                "interactive approval, and this path can never be "
+                "Always-Allowed."))
+
     # Read the existing external file (a missing target is a creation).
     original = ""
     existed = False
@@ -113,16 +124,20 @@ def _apply_external_group(root_resolved: Path, rel: str, group: list[Edit],
     index = type("_ExtIndex", (), {"root": root_resolved})()
     info = apply_external_edit(index, cfg, rel, final, dry_run=dry_run)
     message = str(info.get("message") or "")
-    if not info.get("ok") and message == security.EXTERNAL_WRITE_DENIED_MESSAGE:
-        # Keep the historical "outside project root" phrasing this path used to
-        # emit (callers assert it), while still surfacing the canonical denial.
-        message = "refusing to edit outside project root: " + message
+    if not info.get("ok"):
+        if message == security.EXTERNAL_WRITE_DENIED_MESSAGE:
+            # Keep the historical "outside project root" phrasing this path
+            # used to emit (callers assert it), while still surfacing the
+            # canonical denial.
+            message = "refusing to edit outside project root: " + message
+        # A denied edit never applied: return no diff/preimage content, so a
+        # refused external file's bytes cannot leak back to the model.
+        return Result(False, rel, message)
     diff = security.scrub(_unified_diff(original, final,
                                         f"a/{rel}", f"b/{rel}"))
     sha = hashlib.sha256(original.encode("utf-8")).hexdigest() \
         if original else ""
-    return Result(bool(info.get("ok")), rel, message, diff, original, final,
-                  sha)
+    return Result(True, rel, message, diff, original, final, sha)
 
 
 def apply_edits(root: Path, edits: list[Edit], backup: bool = True,

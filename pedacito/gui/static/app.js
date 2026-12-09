@@ -883,7 +883,8 @@ function applyStatus(s) {
     if (S.ws.tab === 'preview' && s.root) loadPreview(true);
     if (S.ws.tab === 'runner' && s.root) { loadRunnerTargets(true); S.ws.runRev++; emit(); }
   }
-  if (S.ui.pendingProfile !== null && s.profile === S.ui.pendingProfile) S.ui.pendingProfile = null;
+  if (S.ui.pendingProfile !== null && (s.profile === S.ui.pendingProfile
+      || (S.ui.pendingProfile === '' && s.profile === s.default_profile))) S.ui.pendingProfile = null;
   // Colorscheme: config.toml (gui_theme) is the source of truth. On the
   // first poll the server wins only over an untouched browser (a browser-
   // local pick that could not be persisted \u2014 no user config file \u2014 must
@@ -1197,6 +1198,9 @@ function switchGuiSession(sid, opts) {
   if (es) { es.close(); es = null; }
   sessionEpoch++;
   S.activeSessionId = next;
+  S.ui.pendingProfile = null;
+  S.peek = null;
+  peeked = '';
   S.msgs = []; S.msgTick++;
   S.rateLimit = null;
   S.pendingScroll = { sid: next, top: S.sessionScroll[next] || 0 };
@@ -1397,24 +1401,30 @@ function peek(path) {                     // list profiles of a folder not yet
   }, 450);
 }
 async function switchProfile(name) {
+  const epoch = sessionEpoch;
+  const sid = S.activeSessionId || GUI_DEFAULT_SESSION;
   S.ui.pendingProfile = name;
   S.ui.switchingProfile = true;
   emit();
   try {
     const j = await PDC.api('/api/profile', { profile: name });
+    if (epoch !== sessionEpoch || sid !== (S.activeSessionId || GUI_DEFAULT_SESSION)) return;
     if (!j.ok) {
       S.ui.pendingProfile = null;
       PDC.toast(j.detail || 'could not switch profile', true);
-    } else PDC.toast('Profile: ' + (name || 'default'));
+    } else {
+      S.ui.pendingProfile = null;
+      PDC.toast('Profile: ' + (name || 'default'));
+    }
   } catch (e) {
-    S.ui.pendingProfile = null;
+    if (epoch === sessionEpoch) S.ui.pendingProfile = null;
     PDC.toast('Could not switch profile.', true);
   } finally {
     // /api/profile is synchronous and never claims the job slot. Make that
     // visible here too: no loading state may survive a profile switch.
     setBusy(false);
     S.ui.switchingProfile = false;
-    await refreshState();
+    if (epoch === sessionEpoch) await refreshState();
     emit();
   }
 }
@@ -3727,8 +3737,13 @@ function ProfileSelect(props) {           // header dropdown; uncontrolled
   const ref = useRef(null);
   useEffect(() => {                       // sync only when it truly differs,
     const el = ref.current;                // and never while it is open/focused
-    if (el && el.value !== active && document.activeElement !== el) el.value = active;
-  }, [active, profiles.join(',')]);
+    if (!el) return;
+    const tabChanged = el.dataset.session !== S.activeSessionId;
+    if (tabChanged || (el.value !== active && document.activeElement !== el)) {
+      el.value = active;
+      el.dataset.session = S.activeSessionId;
+    }
+  }, [active, profiles.join(','), S.activeSessionId]);
   return html`
     <select id="profile" ref=${ref} title="active model profile -- switch it any time"
             disabled=${!!props.busy && !!s.root}

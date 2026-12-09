@@ -89,12 +89,68 @@ def _campaign_pause(q, body):
     return _campaign_call(cockpit.pause_campaign, root, _campaign_id(q, body))
 
 
+def _spawn_campaign_job(root, journal, run_cfg, *, channels=None,
+                        allow_unsafe: bool = False):
+    def _mark_running():
+        journal.status = "running"
+        try:
+            journal.save()
+        except Exception:  # noqa: BLE001 - worker updates status too
+            pass
+
+    def _run_job(_job):
+        cockpit.run_campaign(
+            root, journal.campaign_id, cfg=run_cfg,
+            channels=channels, allow_unsafe_self_edit=allow_unsafe)
+
+    return jobs.spawn(
+        "campaign", f"campaign {journal.campaign_id}", _run_job,
+        echo=_mark_running)
+
+
 @post("/api/campaign/resume")
 def _campaign_resume(q, body):
     root = _campaign_root()
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
-    return _campaign_call(cockpit.resume_campaign, root, _campaign_id(q, body))
+    body = body or {}
+    cid = _campaign_id(q, body)
+    channels = _campaign_channels(body)
+    allow_unsafe = bool(body.get("allow_unsafe_self_edit") or False)
+    auto_run = body.get("auto_run") is not False
+    if auto_run:
+        with STATE.lock:
+            busy = STATE.job is not None and STATE.job.active
+            cfg = STATE.cfg
+        if busy:
+            return 409, {"ok": False,
+                         "detail": "A job is running. Wait for it or press Stop."}
+    else:
+        cfg = None
+    try:
+        res = cockpit.resume_campaign(root, cid)
+    except cockpit.CockpitError as exc:
+        return exc.status, {"ok": False, "detail": exc.detail}
+    if not auto_run or res.get("budget_exceeded") or res.get("status") != "pending":
+        return 200, {**res, "started": False, "async": False}
+    try:
+        journal, run_cfg = cockpit.validate_run_campaign(
+            root, cid, cfg=cfg, allow_unsafe_self_edit=allow_unsafe)
+    except cockpit.CockpitError:
+        return 200, {**res, "started": False, "async": False}
+    job = _spawn_campaign_job(
+        root, journal, run_cfg, channels=channels, allow_unsafe=allow_unsafe)
+    if job is None:
+        return 409, {"ok": False,
+                     "detail": "A job is running. Wait for it or press Stop."}
+    return 200, {
+        **res,
+        "started": True,
+        "async": True,
+        "campaign_id": journal.campaign_id,
+        "job_id": job.id,
+        "status": journal.status,
+    }
 
 
 @post("/api/campaign/run")
@@ -118,21 +174,8 @@ def _campaign_run(q, body):
     except cockpit.CockpitError as exc:
         return exc.status, {"ok": False, "detail": exc.detail}
 
-    def _mark_running():
-        journal.status = "running"
-        try:
-            journal.save()
-        except Exception:  # noqa: BLE001 - worker updates status too
-            pass
-
-    def _run_job(_job):
-        cockpit.run_campaign(
-            root, journal.campaign_id, cfg=run_cfg,
-            channels=channels, allow_unsafe_self_edit=allow_unsafe)
-
-    job = jobs.spawn(
-        "campaign", f"campaign {journal.campaign_id}", _run_job,
-        echo=_mark_running)
+    job = _spawn_campaign_job(
+        root, journal, run_cfg, channels=channels, allow_unsafe=allow_unsafe)
     if job is None:
         return 409, {"ok": False,
                      "detail": "A job is running. Wait for it or press Stop."}
