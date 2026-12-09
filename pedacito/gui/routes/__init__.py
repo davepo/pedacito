@@ -108,6 +108,7 @@ _ROUTE_ORDER = {
         '/api/servers/unload',
         '/api/servers/pin',
         '/api/servers/auto-evict',
+        '/api/thinking',
         '/api/effort',
         '/api/project/check',
         '/api/project/prune',

@@ -73,7 +73,7 @@ Pedacito's interface is available in English and Spanish, and in community trans
 | **Hosted provider presets** | One-click setup for Claude, ChatGPT, DeepSeek, Qwen, Gemini, and OpenRouter. Keys can come from an environment variable instead of the config file | [Configure](CONFIG.md#configure) |
 | **Role routing** | Send planner, verifier, or escalation work to a different profile, per job or per project | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#hybrid-local--cloud-role-routing) |
 | **Auto-Tune wizard** | Answer four questions about your hardware and codebase, preview the budgets, then apply them | [../QUICKSTART.md](../QUICKSTART.md#part-a-the-gui) |
-| **Per-profile thinking** | Turn reasoning on or off for each model profile, from the GUI or `disable_thinking` | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#thinking-per-profile) |
+| **Per-profile thinking** | Control reasoning per profile in **Settings → Profiles**, per session tab in the GUI topbar **Think** selector, or per run with `--think` / `profile:level` / `/think` | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#thinking-per-profile) |
 | **Model benchmarks** | Eight small projects with a hidden holdout rubric, scored per profile — including `sqlite_ledger_cli`, `canvas_3d_viewer`, and a parametric SVG drawing test whose result is shown inline — so you can compare models on your own hardware | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#compare-models-with-the-diagnostic-benchmarks) |
 | **Prompt architect** | `✦ Refine Prompt` turns a one-line idea into a repo-aware spec with locked file targets and interface signatures. `↶ Undo Refine` restores your text | [../TECHNIQUES.md](../TECHNIQUES.md#17-the-promptspec-architect) |
 | **Interface contracts** | Auto locks the project's public signatures into every step, and checks cross-file imports and call arity before the tests run | [../TECHNIQUES.md](../TECHNIQUES.md#18-contract-first-interface-locking--cross-file-verification) |
@@ -445,9 +445,13 @@ verdict. Pick a run in the Run selector (Last run is the default), filter by kin
 (LLM, Tools, Gates, Compaction, Errors), or search spans, payloads and hashes.
 
 Each span shows its timing, token counts and the KV prefix boundary, which marks
-where the cached prompt prefix ends. The payload is redacted before display. The
-view reads local logs only and makes no model call. **Debug Report** saves a
-redacted report that you copy or share yourself; nothing is sent.
+where the cached prompt prefix ends. When orchestrator or user-directed thinking
+policy ran, the Trace header also shows the **Thinking policy** card (`thinking_policy`
+and per-work-package `thinking_decisions`, including requested vs. effective level,
+`max_thinking_level` clamping, override status, and `gate:thinking_policy` spans).
+The payload is redacted before display. The view reads local logs only and makes no
+model call. **Debug Report** saves a redacted report that you copy or share yourself;
+nothing is sent.
 
 ### Creator Mode and create-skill
 
@@ -555,19 +559,33 @@ transcript. It needs at least 100 columns; `/diff off` closes it, and a plain
 `/diff` prints the diff as text. On an empty prompt, `Esc` restores your last sent
 message into the editor for correction.
 
-### Reasoning effort: `--effort`, `/effort` and `model:effort`
+### Thinking level & reasoning effort: `--think`, `profile:level`, `/think`, and GUI controls
 
-Effort is one scale across the CLI, the TUI and the GUI: `default`, `off`,
-`minimal`, `low`, `medium`, `high` or `max`. `default` sends no
-`reasoning_effort` field at all. Set it per run with `--effort LEVEL` on run
-commands, with `/effort LEVEL` in the TUI, or with the Effort selector in the GUI
-composer. You can also put a recognised effort as a trailing suffix on the model
-id, such as `my-model:high`; an unrecognised suffix stays part of the model name.
-Precedence is CLI, then inline suffix, then the `reasoning_effort` setting.
+Pedacito unifies thinking across the CLI, TUI, and GUI using the canonical scale
+`default`, `off`, `on`, `low`, `medium`, `high`, and `xhigh` (`--effort` and
+`/effort` remain compatible aliases accepting `minimal`/`max`):
 
-`max_effort_level` (default `high`) is a strict ceiling on all of these, and a
-request above it is clamped down to the ceiling. See
-[CONFIG.md](CONFIG.md#unified-policy--capability-sandbox-permission_mode-approval_policy-policy_file).
+- **GUI topbar Think selector.** A compact **Think** dropdown sits directly beside
+  the topbar **Profile** selector. It populates **only** the levels valid for the
+  active tab's model (`N/A` disabled for `none` models, `Default / Off / On` for
+  toggle models, omitting `Off` for always-on models such as `gpt-oss` / `Inkling`,
+  and full levels for multi-level models) and surfaces honest server hints (such as
+  LM Studio server-side toggles or llama-server `--reasoning on/off`) in its tooltip.
+  Changing it calls `POST /api/thinking` for **only the active tab** without mutating
+  `config.toml` or sibling tabs.
+- **GUI Settings → Profiles.** Under **Reasoning & Execution Overrides**, configure
+  each profile's `thinking_level` (filtered to that profile's model capabilities),
+  `max_thinking_level`, and `allow_orchestrator_thinking_override`.
+- **CLI & inline suffixes.** Pass `--think LEVEL` (or `--no-think` / `--effort LEVEL`),
+  or append `:level` to `--profile NAME:LEVEL` or `--model MODEL:LEVEL` (for
+  example `--profile deepseek:high` or `qwen3:32b:off`; version/quant tags such as
+  `qwen3:32b` are preserved).
+- **TUI.** Use `/think [default|off|on|low|medium|high|xhigh]` (or `/effort LEVEL`).
+- **Ceiling & orchestrator policy.** `max_thinking_level` (default `high`) caps every
+  request. When `allow_orchestrator_thinking_override = true`, user directives
+  (e.g. *"use low thinking for routine WPs and high for security review"*) and task
+  complexity policy adjust thinking within that ceiling. See
+  [CONFIG.md](CONFIG.md#unified-thinking-capability-system-thinking_level-max_thinking_level-allow_orchestrator_thinking_override).
 
 ### Model cycling: `Ctrl+P` and `Ctrl+L`
 
@@ -1337,7 +1355,7 @@ When an interactive task needs to update a host-app config file outside the proj
 
 Slash commands: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`,
 `/auto! GOAL`, `/plan [GOAL]`, `/consolidate` (`/compact`), `/profile [NAME]`,
-`/profiles`, `/model ID`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [on|off]`,
+`/profiles`, `/model ID`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [default|off|on|low|medium|high|xhigh]`,
 `/effort [default|off|minimal|low|medium|high|max]`, `/creative [on|off|auto]`, `/servers`,
 `/unload [NAME]`, `/apply [on|off]`, `/verify on|off|status`, `/skills`,
 `/skill NAME`, `/skill-doctor`, `/btw QUESTION` (`/btw` reopens, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme` (`/theme high-contrast [on|off]`), `/pin`, `/rules`,

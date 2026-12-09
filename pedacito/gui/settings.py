@@ -233,6 +233,21 @@ FIELD_META: dict[str, FieldMeta] = {
                     "(pedacito new, the TUI's /new and the GUI folder "
                     "browser). Empty means the current directory or the open "
                     "project's parent; ~ is expanded."),
+    "thinking_level": FieldMeta(
+        label="Thinking level",
+        description="Canonical thinking control for this profile: default, "
+                    "off, on, low, medium, high, or xhigh. Filtered by the "
+                    "model's resolved ThinkingSpec and clamped to max_thinking_level."),
+    "max_thinking_level": FieldMeta(
+        label="Max thinking level",
+        description="Strict ceiling applied to thinking_level requests "
+                    "across config, CLI (--think / profile:level), GUI, and "
+                    "orchestrator overrides."),
+    "allow_orchestrator_thinking_override": FieldMeta(
+        label="Allow orchestrator thinking overrides",
+        description="Allow the orchestrator/router and user natural-language "
+                    "directives to adjust thinking_level per task or work "
+                    "package (always clamped to max_thinking_level)."),
 }
 
 _GROUP_RE = re.compile(r"^\s{4}#\s*---+\s*(.*?)\s*-+\s*$")

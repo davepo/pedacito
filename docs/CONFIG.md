@@ -809,6 +809,49 @@ do not expose the control, and they never change sampling. `max_effort_level`
 inline `model:effort` suffix and the GUI/TUI effort selectors are all clamped to
 it. `disable_thinking = true` wins over any effort level.
 
+### Unified thinking capability system (`thinking_level`, `max_thinking_level`, `allow_orchestrator_thinking_override`)
+
+Pedacito v0.8.6 unifies `disable_thinking` and `reasoning_effort` under a canonical
+thinking-level system (`default`, `off`, `on`, `low`, `medium`, `high`, `xhigh`;
+legacy `minimal` → `low`, `max` → `xhigh`, `none` → `off`):
+
+- **3-layer capability resolution (`ThinkingSpec`).** For every model, Pedacito
+  resolves capabilities in order: (1) a verified model card (`pedacito calibrate`),
+  (2) live server metadata (e.g. Ollama `/api/show`), (3) the local family and
+  hosted provider registry, and (4) a conservative `none` fallback. Each model
+  falls into one of four classes:
+  - `none` — non-thinking model (controls disabled / `N/A`).
+  - `toggle` — binary switch (`default`, `off`, `on`).
+  - `always_on_levels` — always reasons, never allows `off` (`gpt-oss`, `Inkling`:
+    `default`, `low`, `medium`, `high`).
+  - `levels` — full multi-level control (`default`, `off`, `low`, `medium`, `high`,
+    `xhigh`).
+- **Cross-server & cross-provider wire adapters.** Before sending a request,
+  Pedacito translates the effective level to the exact wire payload each runtime
+  expects and strips unsupported vendor keys:
+  - **Local runtimes:** Lemonade (`enable_thinking` + `chat_template_kwargs` +
+    `reasoning_effort`), Ollama native `/api/chat` (`think: false|true|low|medium|high`)
+    and `/v1` (`reasoning_effort`), llama.cpp (`chat_template_kwargs.enable_thinking`
+    and `reasoning_effort`, with startup `--reasoning on/off` UI hints), LM Studio
+    (`reasoning_effort` / `enable_thinking`, or an honest server-side toggle hint),
+    and vLLM / MLX-LM (`chat_template_kwargs.enable_thinking`, `reasoning_effort`,
+    or `/think` / `/no_think` soft suffix).
+  - **Hosted providers:** Gemini (`generationConfig.thinkingConfig.thinkingLevel`
+    or `thinkingBudget`), DeepSeek (`deepseek-chat` / `deepseek-reasoner` or
+    `thinking`), Qwen / DashScope (`enable_thinking` + `thinking_budget`), Z.ai and
+    Kimi / Moonshot (`thinking: {"type": "enabled"|"disabled"}`), OpenAI Chat
+    (`reasoning_effort`) and Responses (`reasoning.effort`), and Anthropic
+    (`thinking: {"type": "enabled"|"disabled", "budget_tokens": ...}`).
+- **User-directed orchestrator policy & strict clamping.** `max_thinking_level`
+  (default `high`) caps `thinking_level` across config, CLI (`--think`,
+  `profile:level`, `model:level`), TUI (`/think`), the GUI topbar selector, and
+  orchestrator/campaign work-package decisions. When
+  `allow_orchestrator_thinking_override = true` (default), natural-language user
+  directives (e.g. *"use low thinking for routine WPs and high for security
+  review"*) and task complexity policy may adjust thinking per task or work
+  package, strictly clamped by `max_thinking_level` and `ThinkingSpec`; setting it
+  `false` locks runs to your static `thinking_level`.
+
 ## Advanced system profiling and auto-tune
 
 `pedacito profile` shows the hardware snapshot, the last cached speed measurement and the
@@ -1449,6 +1492,9 @@ config --reference` prints the annotated template. Key settings:
 | `circuit_breaker` / `circuit_failures` / `circuit_cooldown` | true / 4 / 60 | Fail fast after repeated transport/server failures; rate limits, context overflows and 4xx errors do not trip it. |
 | `allow_diff` | true | Read-only `diff` action. |
 | `disable_thinking` | false | Ask for non-thinking mode using the model family's switch; output blocks are stripped regardless. |
+| `thinking_level` | `"default"` | Unified thinking control: `default`, `off`, `on`, `low`, `medium`, `high`, or `xhigh` (`minimal` → `low`, `max` → `xhigh`, `none` → `off`). Filtered by the model's `ThinkingSpec` and clamped to `max_thinking_level`. |
+| `max_thinking_level` | `"high"` | Strict ceiling (`off`, `on`, `low`, `medium`, `high`, `xhigh`) applied to `thinking_level` across config, CLI (`--think`, `profile:level`), TUI (`/think`), GUI topbar dropdown, and orchestrator overrides. |
+| `allow_orchestrator_thinking_override` | true | Allow the orchestrator/router and user natural-language thinking directives to adjust `thinking_level` per task or work package (always clamped to `max_thinking_level`). |
 | `default_profile` | `""` | Profile used when `--profile` isn't given. |
 | `default_persona` | `""` | Persona applied to `ask`/`chat` (and workflow nodes with no persona) when `--persona` isn't given: a name from `.pedacito/agents/NAME.md`, the user agents directory, or a bundled persona (`planner`, `builder`, `reviewer`, `tester`, `documenter`). A persona can only narrow permissions, tools and budgets. |
 | `scout_profile` | `""` | Profile whose client runs gather's lookup steps while the active (architect) profile plans and edits; empty = no scout. |

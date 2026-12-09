@@ -73,7 +73,7 @@ La interfaz de Pedacito está disponible en inglés y español, y en traduccione
 | **Preajustes de proveedores alojados** | Configuración con un clic para Claude, ChatGPT, DeepSeek, Qwen, Gemini y OpenRouter. Las claves pueden venir de una variable de entorno en lugar del archivo de configuración | [Configurar](CONFIG.md#configurar) |
 | **Enrutamiento de roles** | Envía el trabajo de planificador, verificador o escalamiento a un perfil distinto, por trabajo o por proyecto | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#enrutamiento-de-roles-híbrido-local--nube) |
 | **Asistente Auto-Tune** | Responde cuatro preguntas sobre tu hardware y tu base de código, previsualiza los presupuestos y luego aplícalos | [../../QUICKSTART.es.md](../../QUICKSTART.es.md#parte-a-la-gui) |
-| **Razonamiento por perfil** | Activa o desactiva el razonamiento para cada perfil de modelo, desde la GUI o con `disable_thinking` | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#razonamiento-por-perfil) |
+| **Razonamiento por perfil** | Controla el razonamiento por perfil en **Settings → Profiles**, por pestaña en el selector **Pensar** de la barra superior de la GUI, o por ejecución con `--think` / `profile:level` / `/think` | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#razonamiento-por-perfil) |
 | **Benchmarks de modelos** | Ocho proyectos pequeños con una rúbrica oculta de evaluación, puntuados por perfil —incluidos `sqlite_ledger_cli`, `canvas_3d_viewer` y una prueba de dibujo SVG paramétrico cuyo resultado se muestra en línea—, para que puedas comparar modelos en tu propio hardware | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#compara-modelos-con-los-benchmarks-de-diagnóstico) |
 | **Arquitecto de prompts** | `✦ Refine Prompt` convierte una idea de una línea en una especificación consciente del repositorio con archivos objetivo fijados y firmas de interfaz. `↶ Undo Refine` restaura tu texto | [../../TECHNIQUES.es.md](../../TECHNIQUES.es.md) |
 | **Contratos de interfaz** | Auto fija las firmas públicas del proyecto en cada paso, y verifica las importaciones entre archivos y la aridad de las llamadas antes de que corran las pruebas | [../../TECHNIQUES.es.md](../../TECHNIQUES.es.md) |
@@ -461,9 +461,14 @@ run es la predeterminada), filtra por tipo (LLM, Tools, Gates, Compaction, Error
 en tramos, cargas útiles y hashes.
 
 Cada tramo muestra su duración, los conteos de tokens y el límite del prefijo KV, es decir,
-el punto donde termina el prefijo de prompt en caché. La carga útil se redacta antes de
-mostrarse. La vista lee solo los registros locales y no hace ninguna llamada al modelo.
-**Informe de depuración** guarda un informe redactado que copias o compartes tú; no se envía nada.
+el punto donde termina el prefijo de prompt en caché. Cuando intervino la política de
+pensamiento del orquestador o del usuario, la cabecera de **Trace** también muestra la
+tarjeta **Política de razonamiento** (`thinking_policy` y `thinking_decisions` por
+paquete de trabajo, incluyendo nivel solicitado frente a efectivo, limitación por
+`max_thinking_level`, estado de anulación y tramos `gate:thinking_policy`). La carga útil
+se redacta antes de mostrarse. La vista lee solo los registros locales y no hace ninguna
+llamada al modelo. **Informe de depuración** guarda un informe redactado que copias o
+compartes tú; no se envía nada.
 
 ### Modo creador y create-skill
 
@@ -572,20 +577,35 @@ trabajo junto a la transcripción. Necesita al menos 100 columnas; `/diff off` l
 cierra, y un `/diff` sin argumentos imprime el diff como texto. Con el prompt vacío,
 `Esc` restaura en el editor tu último mensaje enviado para corregirlo.
 
-### Esfuerzo de razonamiento: `--effort`, `/effort` y `model:effort`
+### Nivel de pensamiento y esfuerzo de razonamiento: `--think`, `profile:level`, `/think` y controles de la GUI
 
-El esfuerzo usa una sola escala en la CLI, la TUI y la GUI: `default`, `off`,
-`minimal`, `low`, `medium`, `high` o `max`. `default` no envía ningún campo
-`reasoning_effort`. Defínelo por ejecución con `--effort NIVEL` en los comandos de
-ejecución, con `/effort NIVEL` en la TUI, o con el selector de Esfuerzo del
-compositor de la GUI. También puedes poner un esfuerzo reconocido como sufijo final
-del id del modelo, como `mi-modelo:high`; un sufijo no reconocido sigue formando
-parte del nombre del modelo. La precedencia es CLI, luego sufijo en línea, y después
-el ajuste `reasoning_effort`.
+Pedacito unifica el razonamiento en la CLI, la TUI y la GUI con la escala canónica
+`default`, `off`, `on`, `low`, `medium`, `high` y `xhigh` (`--effort` y `/effort`
+siguen siendo alias compatibles que aceptan `minimal`/`max`):
 
-`max_effort_level` (por defecto `high`) es un techo estricto para todos ellos: una
-petición por encima se reduce al techo. Consulta
-[CONFIG.md](CONFIG.md#política-unificada-y-sandbox-de-capacidades-permission_mode-approval_policy-policy_file).
+- **Selector Pensar en la barra superior de la GUI.** Junto al selector de **Perfil**
+  en la barra superior aparece un desplegable compacto **Pensar**. Muestra **solo** los
+  niveles válidos para el modelo de la pestaña activa (`N/D` deshabilitado en modelos
+  `none`, `Predeterminado / Apagado / Activado` en modelos con interruptor, omitiendo
+  `Apagado` en modelos siempre activos como `gpt-oss` / `Inkling`, y niveles completos
+  en modelos multinivel) y expone avisos honestos del servidor (como el interruptor en
+  servidor de LM Studio o `--reasoning on/off` de llama-server) en su descripción emergente.
+  Cambiarlo llama a `POST /api/thinking` **solo para la pestaña activa** sin modificar
+  `config.toml` ni otras pestañas.
+- **GUI Ajustes → Perfiles.** En **Reasoning & Execution Overrides**, configura
+  `thinking_level` (filtrado según la capacidad del modelo del perfil),
+  `max_thinking_level` y `allow_orchestrator_thinking_override`.
+- **CLI y sufijos en línea.** Pasa `--think NIVEL` (o `--no-think` / `--effort NIVEL`),
+  o añade `:nivel` a `--profile NOMBRE:NIVEL` o `--model MODELO:NIVEL` (por ejemplo
+  `--profile deepseek:high` o `qwen3:32b:off`; las etiquetas de versión/cuantización
+  como `qwen3:32b` se conservan intactas).
+- **TUI.** Usa `/think [default|off|on|low|medium|high|xhigh]` (o `/effort NIVEL`).
+- **Techo y política del orquestador.** `max_thinking_level` (por defecto `high`)
+  limita todas las peticiones. Cuando `allow_orchestrator_thinking_override = true`,
+  las directivas del usuario (p. ej. *"usa pensamiento bajo para tareas rutinarias y
+  alto para revisión de seguridad"*) y la política por complejidad ajustan el nivel
+  dentro de ese techo. Consulta
+  [CONFIG.md](CONFIG.md#sistema-unificado-de-capacidad-de-pensamiento-thinking_level-max_thinking_level-allow_orchestrator_thinking_override).
 
 ### Cambio de modelo: `Ctrl+P` y `Ctrl+L`
 
@@ -1358,7 +1378,7 @@ Cuando una tarea interactiva necesita editar un archivo de configuración fuera 
 
 Comandos slash: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`,
 `/auto! GOAL`, `/plan [GOAL]`, `/consolidate` (`/compact`), `/profile [NAME]`,
-`/profiles`, `/model ID`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [on|off]`,
+`/profiles`, `/model ID`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [default|off|on|low|medium|high|xhigh]`,
 `/effort [default|off|minimal|low|medium|high|max]`, `/creative [on|off|auto]`, `/servers`,
 `/unload [NAME]`, `/apply [on|off]`, `/verify on|off|status`, `/skills`,
 `/skill NAME`, `/skill-doctor`, `/btw PREGUNTA` (`/btw` reabre, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme` (`/theme high-contrast [on|off]`), `/pin`, `/rules`,

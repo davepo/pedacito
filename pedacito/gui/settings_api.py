@@ -185,6 +185,60 @@ def hosted_profile_error(name: str) -> str:
     return modelcard.hosted_calibration_error(name, model)
 
 
+def _thinking_specs(cfg, out: dict) -> dict:
+    """Per-profile resolved ThinkingSpec map for Settings -> Profiles."""
+    import copy
+    from .. import thinking as thinking_mod
+    from ..llm import thinking_wire
+
+    view = _merged_profile_view(cfg, out)
+    specs: dict = {}
+    for name in sorted(view.profiles):
+        body = view.profiles.get(name) or {}
+        prof_cfg = copy.copy(view)
+        for key in ("model", "base_url", "provider", "server_kind",
+                    "thinking_level", "max_thinking_level",
+                    "disable_thinking", "reasoning_effort", "thinking_suffix"):
+            if key in body and body[key] is not None:
+                try:
+                    setattr(prof_cfg, key, body[key])
+                except (AttributeError, TypeError, ValueError):
+                    pass
+        try:
+            prof_cfg.active_profile = name
+        except (AttributeError, TypeError, ValueError):
+            pass
+        raw_model = str(getattr(prof_cfg, "model", "") or "")
+        clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
+        model_id = clean_model or raw_model
+        card = getattr(prof_cfg, "_card", None)
+        spec = thinking_mod.resolve_thinking_spec(
+            model_id,
+            base_url=str(getattr(prof_cfg, "base_url", "") or ""),
+            provider=str(getattr(prof_cfg, "provider", "") or ""),
+            server_kind=str(getattr(prof_cfg, "server_kind", "") or ""),
+            model_card=card if isinstance(card, dict) else None,
+            cfg=prof_cfg,
+        )
+        hint_level = spec.levels[0] if spec.levels and not spec.ui_hint else "default"
+        wire = thinking_wire.build_thinking_wire_for_cfg(
+            prof_cfg, level=hint_level, spec=spec,
+        )
+        specs[name] = {
+            "mode": spec.mode,
+            "levels": list(spec.levels),
+            "options": list(spec.dropdown_options()),
+            "default": spec.default,
+            "supports_thinking": bool(spec.supports_thinking),
+            "supports_off": bool(spec.supports_off),
+            "wire_hint": spec.wire_hint,
+            "ui_hint": str(spec.ui_hint or wire.ui_hint or ""),
+            "verified": bool(spec.verified),
+            "source": spec.source,
+        }
+    return specs
+
+
 def payload() -> dict:
     cfg = STATE.cfg
     if cfg is None and STATE.root is None:
@@ -219,6 +273,7 @@ def payload() -> dict:
     }
     out["specialty_hints"] = _specialty_hints(cfg, out)
     out["calibration"] = _calibration_map(cfg, out)
+    out["thinking_specs"] = _thinking_specs(cfg, out)
     return out
 
 

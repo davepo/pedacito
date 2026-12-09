@@ -313,14 +313,14 @@
   },
   {
     "id": "disable-thinking",
-    "title": "Disable model thinking / reasoning",
-    "summary": "Turn thinking off per profile in Settings; the topbar model chip then shows no-think.",
+    "title": "Control model thinking / reasoning (--think, /think, thinking_level)",
+    "summary": "Set thinking_level per session tab from the GUI topbar Think selector, per profile in Settings → Profiles, or per run with --think / profile:level / TUI /think. Options are filtered automatically to what the model supports.",
     "steps": [
-      "Topbar → ⚙ Settings → Profiles",
-      "Select the profile in the left list (the active one is tagged active)",
-      "Reasoning & Execution Overrides → disable_thinking → choose on",
+      "GUI topbar: use the Think selector beside the Profile dropdown to change thinking for this tab only (without editing config.toml)",
+      "GUI Settings: Topbar → ⚙ Settings → Profiles → Reasoning & Execution Overrides → set thinking_level, max_thinking_level, and allow_orchestrator_thinking_override",
+      "Reasoning & Execution Overrides → disable_thinking → choose on (or set thinking_level = off where supported)",
       "Optional: set thinking_suffix to /no_think for models that use the soft switch",
-      "Click Save changes; the topbar chip changes from thinking to no-think"
+      "CLI / TUI: pass --think LEVEL, --profile NAME:LEVEL, or run /think LEVEL in chat/TUI"
     ],
     "keywords": [
       "disable thinking",
@@ -329,9 +329,17 @@
       "no think",
       "no_think",
       "disable_thinking",
+      "thinking_level",
+      "max_thinking_level",
+      "allow_orchestrator_thinking_override",
+      "--think",
+      "/think",
       "toggle reasoning"
     ],
     "settings": [
+      "thinking_level",
+      "max_thinking_level",
+      "allow_orchestrator_thinking_override",
       "disable_thinking",
       "thinking_suffix"
     ],
@@ -2260,13 +2268,13 @@
   },
   {
     "id": "reasoning-effort",
-    "title": "Set reasoning effort and its ceiling (--effort, /effort)",
-    "summary": "Reasoning effort is one scale across the CLI, the TUI and the GUI: default, off, minimal, low, medium, high and max. max_effort_level (default high) is the ceiling for every request, so a higher request is clamped down to it.",
+    "title": "Set reasoning effort and its ceiling (--think, --effort, /think, /effort)",
+    "summary": "Unified thinking uses canonical levels (default, off, on, low, medium, high, xhigh) filtered to each model's capabilities; legacy --effort / /effort / reasoning_effort remain compatible aliases. max_thinking_level (default high) is the ceiling for every request, so a higher request is clamped down to it.",
     "steps": [
-      "GUI: the Effort selector in the composer options bar",
-      "TUI: /effort LEVEL",
-      "CLI: --effort LEVEL on run commands such as ask; an inline model:effort suffix on the model name works as well",
-      "default sends no reasoning_effort field at all; the other levels are forwarded where the model exposes them"
+      "GUI: the dynamic Think selector beside the Profile dropdown in the topbar (per-tab session override)",
+      "TUI: /think LEVEL (or /effort LEVEL)",
+      "CLI: --think LEVEL (or --effort LEVEL) on run commands such as ask; inline profile:level and model:level suffixes work as well",
+      "default sends no reasoning field at all; the other levels are translated to the active server or provider's native wire format"
     ],
     "keywords": [
       "effort",
@@ -2275,12 +2283,18 @@
       "thinking effort",
       "--effort",
       "/effort",
+      "--think",
+      "/think",
+      "thinking_level",
+      "max_thinking_level",
       "effort cap",
       "max effort",
       "model:effort",
       "effort ceiling"
     ],
     "settings": [
+      "thinking_level",
+      "max_thinking_level",
       "reasoning_effort",
       "max_effort_level"
     ],

@@ -20,11 +20,25 @@
   // Profile overrides that the editor surfaces up front, in their own boxed
   // group: how the model thinks, plans, and lands edits (see modelcard.choose
   // \u2014 these are exactly the keys a calibration writes into a profile).
-  var REASONING = ['disable_thinking', 'thinking_suffix', 'step_reasoning_first',
+  var REASONING = ['thinking_level', 'max_thinking_level',
+    'allow_orchestrator_thinking_override', 'disable_thinking',
+    'thinking_suffix', 'step_reasoning_first',
     'incremental_edit_loop', 'edit_plan_brief', 'dynamic_tool_pruning',
     'prompt_pack', 'answer_mode', 'edit_style', 'tool_mode', 'best_of',
     'fuzzy_match', 'temperature', 'temperature_answer',
     'max_output_tokens', 'context_tokens'];
+  var THINKING_FALLBACKS = {
+    default: 'Default', off: 'Off', on: 'On',
+    low: 'Low', medium: 'Medium', high: 'High', xhigh: 'xHigh'
+  };
+  function thinkingLabel(c) {
+    var k = String(c || '').trim().toLowerCase();
+    return t('gui.thinking.level.' + k, null, THINKING_FALLBACKS[k] || c);
+  }
+  function profileThinkingSpec() {
+    if (!X || X.tab !== 'profiles' || !X.profile) return null;
+    return ((X.data && X.data.thinking_specs) || {})[X.profile] || null;
+  }
   var X = null;      // {data, which, tab, profile, target, pending, modal, body}
   // Model discovery lives outside X: its state survives switching tabs, and a
   // scan is read-only, so re-rendering must not throw the results away.
@@ -238,9 +252,40 @@
       }
       return out;
     }
+    if (item.name === 'thinking_level' && inheritLabel) {
+      var tspec = profileThinkingSpec();
+      if (tspec && (tspec.mode === 'none' || !(tspec.options || []).length)) {
+        var naTitle = t('gui.thinking.na_title', null, 'Thinking controls are not available for this model (mode: none).');
+        el = h('select', { disabled: true, title: naTitle, 'aria-label': 'thinking_level' },
+          [h('option', { value: '__na__', text: t('gui.thinking.na', null, 'N/A') + ' (non-thinking)' })]);
+        return el;
+      }
+      var allowed = (tspec && Array.isArray(tspec.options) && tspec.options.length)
+        ? tspec.options.slice() : (item.choices || []).slice();
+      var topts = [['__inherit__', inheritLabel]].concat(
+        allowed.map(function (c) { return [c, thinkingLabel(c)]; }));
+      el = h('select', { title: (tspec && tspec.ui_hint) ? tspec.ui_hint : null },
+        topts.map(function (o) { return h('option', { value: o[0], text: o[1] }); }));
+      var tunset = value === undefined || value === null;
+      if (tunset) {
+        el.value = '__inherit__';
+      } else if (allowed.indexOf(value) >= 0) {
+        el.value = value;
+      } else {
+        el.value = '__inherit__';
+      }
+      el.addEventListener('change', function () {
+        onchange(el.value === '__inherit__' ? null : el.value);
+      });
+      return el;
+    }
     if (t === 'bool' || item.choices) {
       var opts = t === 'bool' ? [['true', 'on'], ['false', 'off']]
-        : item.choices.map(function (c) { return [c, c === '' ? '(none)' : c]; });
+        : item.choices.map(function (c) {
+            var lbl = (item.name === 'thinking_level' || item.name === 'max_thinking_level')
+              ? thinkingLabel(c) : (c === '' ? '(none)' : c);
+            return [c, lbl];
+          });
       if (inheritLabel) opts = [['__inherit__', inheritLabel]].concat(opts);
       el = h('select', {}, opts.map(function (o) { return h('option', { value: o[0], text: o[1] }); }));
       var unset = value === undefined || value === null;
@@ -1625,11 +1670,31 @@
   function profileControl(form, key, body) {
     var item = schemaItem(key); if (!item) return;
     var cur = key === 'api_key' ? undefined : body[key];
-    var el = control(item, cur, function (v) { setPending(key, v); }, placeholderFor(item), inheritLabel(item));
+    var el = control(item, cur, function (v) {
+      setPending(key, v);
+      if (key === 'thinking_level') {
+        var nextDisable;
+        if (v === 'off' && body.disable_thinking === false) nextDisable = true;
+        else if (v && v !== 'default' && v !== 'off' && body.disable_thinking === true) nextDisable = false;
+        if (nextDisable !== undefined) {
+          setPending('disable_thinking', nextDisable);
+          var dtEl = form.querySelector('[data-setting-key="disable_thinking"]');
+          if (dtEl) dtEl.value = String(nextDisable);
+        }
+      }
+    }, placeholderFor(item), inheritLabel(item));
+    if (el && el.setAttribute) el.setAttribute('data-setting-key', key);
     if (key === 'model') el.setAttribute('list', 'modelOptions');
     form.appendChild(h('label', { text: key, title: item.help }));
     form.appendChild(key === 'model' ? h('div', { class: 'row' }, h('div', { class: 'grow' }, el), h('datalist', { id: 'modelOptions' }, X.models.map(function (m) { return h('option', { value: m }); }))) : el);
-    if (item.help) form.appendChild(h('div', { class: 'help', text: item.help.length > 170 ? item.help.slice(0, 167) + '\u2026' : item.help }));
+    var helpText = item.help || '';
+    if (key === 'thinking_level') {
+      var tspec = profileThinkingSpec();
+      if (tspec && tspec.ui_hint) {
+        helpText = helpText ? (helpText + ' \u2014 ' + tspec.ui_hint) : tspec.ui_hint;
+      }
+    }
+    if (helpText) form.appendChild(h('div', { class: 'help', text: helpText.length > 200 ? helpText.slice(0, 197) + '\u2026' : helpText }));
   }
   function profileForm(body) {
     var name = X.profile;

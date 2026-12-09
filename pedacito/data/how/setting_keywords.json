@@ -32,6 +32,30 @@
     "no think",
     "no_think"
   ],
+  "thinking_level": [
+    "thinking",
+    "think",
+    "thinking level",
+    "/think",
+    "--think",
+    "reasoning",
+    "xhigh",
+    "always on"
+  ],
+  "max_thinking_level": [
+    "max thinking",
+    "thinking ceiling",
+    "thinking cap",
+    "max_thinking_level",
+    "xhigh"
+  ],
+  "allow_orchestrator_thinking_override": [
+    "orchestrator thinking",
+    "thinking override",
+    "thinking policy",
+    "thinking directive",
+    "allow_orchestrator_thinking_override"
+  ],
   "thinking_suffix": [
     "/no_think",
     "thinking suffix",

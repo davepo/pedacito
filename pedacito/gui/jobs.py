@@ -36,7 +36,8 @@ from ..agent import Agent
 from ..config import ConfigError
 from ..llm import CancelledError, LLMClient, LLMError
 from ..llm.errors import RateLimitPausedError
-from .core import REGISTRY, RUN_KINDS, STATE, Job, args_for, remember_recent
+from .core import (REGISTRY, RUN_KINDS, STATE, Job, apply_thinking_override,
+                   args_for, remember_recent, thinking_status_fields)
 
 logger = logging.getLogger(__name__)
 _GUI_JOB_ERRORS = (
@@ -945,8 +946,12 @@ def _project(need_index: bool = True) -> SimpleNamespace:
         if need_index and STATE.agent is None:
             raise ConfigError("This project has no index yet -- build it "
                               "first (the banner in the chat has a button).")
+        cfg = session_ctx.clone_config(STATE.cfg)
+        override = getattr(STATE, "thinking_override", None)
+        if override is not None:
+            apply_thinking_override(cfg, override)
         return SimpleNamespace(root=STATE.root, args=STATE.args,
-                               cfg=session_ctx.clone_config(STATE.cfg),
+                               cfg=cfg,
                                client=STATE.client, idx=STATE.idx,
                                agent=STATE.agent)
 
@@ -957,7 +962,11 @@ def _global_project(profile: str = "") -> SimpleNamespace:
     The question is answered directly by `LLMClient(cfg)` on the selected
     global profile; there is no index and no project root, and nothing is
     written. The header reports it as the scratchpad."""
-    cfg = STATE.global_config(profile=profile or None)
+    cfg = session_ctx.clone_config(STATE.global_config(profile=profile or None))
+    with STATE.lock:
+        override = getattr(STATE, "thinking_override", None)
+    if override is not None:
+        apply_thinking_override(cfg, override)
     return SimpleNamespace(root=None, args=None, cfg=cfg,
                            client=LLMClient(cfg), idx=None, agent=None)
 
@@ -1177,6 +1186,7 @@ def open_project(path: str, profile: str, announce: bool = True) -> None:
         STATE.args, STATE.cfg = args, cfg
         STATE.client, STATE.idx, STATE.agent = client, idx, agent
         STATE.profile_request = profile or ""
+        STATE.thinking_override = None
         STATE.index_gen += 1
         STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
         STATE.review = None
@@ -1231,6 +1241,7 @@ def switch_profile(profile: str) -> dict:
         STATE.args, STATE.cfg = args, cfg
         STATE.client, STATE.agent = client, agent
         STATE.profile_request = name
+        STATE.thinking_override = None
         STATE.model_checked, STATE.model_ok = False, None
         STATE.model_status = "profile switched; click the model chip to check"
         STATE.index_gen += 1
@@ -1238,7 +1249,7 @@ def switch_profile(profile: str) -> dict:
     return {"ok": True, "profile": cfg.active_profile, "model": cfg.model,
             "profiles": sorted(cfg.profiles or {}),
             "auto_route_specialties": bool(cfg.auto_route_specialties),
-            "disable_thinking": bool(cfg.disable_thinking)}
+            **thinking_status_fields(cfg)}
 
 
 def switch_session_profile(target_state, profile_name: str, *, model: str = "") -> dict:
@@ -1289,12 +1300,14 @@ def switch_session_profile(target_state, profile_name: str, *, model: str = "") 
         target_state.agent = agent
         target_state.profile_request = name
         target_state.model_override = model
+        target_state.thinking_override = None
         target_state.model_checked, target_state.model_ok = False, None
         target_state.model_status = "profile switched; click the model chip to check"
         target_state.index_gen += 1
     target_state.bus.publish("status", profile=cfg.active_profile, model=cfg.model)
     return {"ok": True, "session_id": target_state.session_id,
-            "profile": cfg.active_profile, "model": cfg.model}
+            "profile": cfg.active_profile, "model": cfg.model,
+            **thinking_status_fields(cfg)}
 
 
 def _probe_server(client, cfg) -> None:
@@ -2275,6 +2288,10 @@ def run_new(job: Job, opts: dict) -> None:
             parent = parent.parent
         args = args_for(str(parent), profile)
         cfg = cli_mod._config(args)
+        with STATE.lock:
+            override = getattr(STATE, "thinking_override", None)
+        if override is not None:
+            apply_thinking_override(cfg, override)
         _apply_security_choices(cfg, opts)
         if "creative" in opts:
             cfg.creative_mode = bool(opts.get("creative"))
