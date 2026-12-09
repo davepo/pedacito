@@ -30,7 +30,9 @@ __all__ = [
     "GoalSpec",
     "GoalIteration",
     "GoalResult",
+    "extract_goal_paths",
     "run_goal_loop",
+    "verify_goal_paths",
 ]
 
 
@@ -119,13 +121,25 @@ def _goal_met(green: bool, task_ok: bool, verifier_met: bool | None, tr) -> bool
 # ---------------------------------------------------------------------------
 # Exact-path verification (WP-8103)
 # ---------------------------------------------------------------------------
-# A token that names a real file: an optional absolute-path slash, leading
-# path chars, and a known extension. Absolute paths (`/tmp/x.txt`) are common
-# in `file <path> exists` goals and must be checked verbatim, not treated as
-# "no path named" (F-10).
+# A token that names a real file. Absolute paths are common in
+# `file <path> exists` goals and must be checked verbatim, not treated as
+# "no path named" (F-10). Both POSIX (`/tmp/x.txt`) and Windows drive paths
+# (`C:\Users\me\x.txt`, `C:/Users/me/x.txt`) are absolute; a bare relative
+# token (`src/x.js`, `src\x.js`) is resolved under the project root.
+#
+# The lookbehind keeps the token from starting mid-word, mid-path, or at the
+# tail of a URL (`https://host/x.txt`), and the trailing guard stops a token
+# from being truncated inside a longer path.
 _GOAL_PATH_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_./\\-])"
-    r"([A-Za-z0-9_/][A-Za-z0-9_./\\-]*\.\w{1,8})(?!\w)")
+    r"(?<![\w./\\:-])"
+    r"(?:[A-Za-z]:[\\/]|/|\./|\.\\)?"
+    r"[\w.\-]+(?:[\\/][\w.\-]+)*"
+    r"\.\w{1,8}"
+    r"(?![\w/\\])")
+
+# `C:\...` / `C:/...`: absolute on Windows, never joined under the root even
+# when the extractor runs on POSIX (the check then honestly fails closed).
+_WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 # Harness/plan files that must never satisfy (or fail) a path condition: a
 # `grep` hit in PLAN.md is the task's own prose, not the product.
@@ -135,6 +149,29 @@ _GOAL_HARNESS_BASENAMES = {"plan.md", "todo.md"}
 def _is_goal_harness_path(rel: str) -> bool:
     key = fileio.path_key(rel)
     return key.startswith(".pedacito/") or key in _GOAL_HARNESS_BASENAMES
+
+
+def extract_goal_paths(condition: str) -> list[str]:
+    """Every file-path token named in a `/goal` condition, verbatim.
+
+    Supports POSIX absolute paths (`/tmp/foo/bar.txt`), Windows drive paths
+    with either separator (`C:\\Users\\foo\\bar.txt`, `C:/Users/foo/bar.txt`)
+    and project-relative paths (`src/foo.js`, `src\\foo.js`). URLs are not
+    paths and are never returned."""
+    return [m.group(0) for m in _GOAL_PATH_TOKEN_RE.finditer(condition or "")]
+
+
+def _is_absolute_goal_path(token: str) -> bool:
+    return token.startswith("/") or bool(_WIN_DRIVE_PATH_RE.match(token))
+
+
+def _goal_target(root, token: str) -> Path:
+    """Resolve a matched token. Absolute tokens are used verbatim (a drive
+    path is never joined under the project root); relative ones are joined
+    under ``root``."""
+    if _is_absolute_goal_path(token):
+        return Path(token)
+    return Path(root) / fileio.normalise_rel(token)
 
 
 def verify_goal_paths(root, condition: str) -> tuple[bool, str]:
@@ -151,22 +188,26 @@ def verify_goal_paths(root, condition: str) -> tuple[bool, str]:
     and is readable, or when the condition names no path."""
     reasons: list[str] = []
     seen: set[str] = set()
-    for m in _GOAL_PATH_TOKEN_RE.finditer(condition or ""):
-        rel = fileio.normalise_rel(m.group(1))
+    for token in extract_goal_paths(condition):
+        rel = fileio.normalise_rel(token)
         key = fileio.path_key(rel)
         if not rel or key in seen:
             continue
         seen.add(key)
         if _is_goal_harness_path(rel):
             continue
-        p = Path(root) / rel
+        # Report absolute tokens in the form the condition named them (a
+        # Windows path keeps its drive and backslashes); relative ones in
+        # their normalised project form.
+        shown = token if _is_absolute_goal_path(token) else rel
+        p = _goal_target(root, token)
         if not p.is_file():
-            reasons.append(f"{rel}: does not exist")
+            reasons.append(f"{shown}: does not exist")
             continue
         try:
             p.read_bytes()
         except OSError as exc:
-            reasons.append(f"{rel}: could not be read ({exc})")
+            reasons.append(f"{shown}: could not be read ({exc})")
     return (not reasons, "; ".join(reasons))
 
 
