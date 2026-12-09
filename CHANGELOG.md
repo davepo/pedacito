@@ -2,9 +2,30 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
-## v0.8.5 — 2026-12-08
+## v0.8.6 — 2026-12-08
 
-Release delivering **v0.8.5**. **v0.8.1, v0.8.2, v0.8.3 and v0.8.4 were not published separately**; all four are consolidated into this release, with their highlights retained below. This entry adds diff-gated external host-config editing with a hard-blocked Host Denylist and preimage `/undo` backups, dynamic OS sandbox bind-mounts for local admin CLIs and loopback services, and a clean 2-tier GUI launch ladder alongside the retained campaign, routing, desktop, decomposition, reliability and security work. Core installs remain pure Python 3.11+, and every optional backend (semantic router, desktop shell, voice, trace) stays strictly lazy-loaded.
+Release delivering **v0.8.6**. **v0.8.1, v0.8.2, v0.8.3, v0.8.4 and v0.8.5 were not published separately**; all five are consolidated into this release, with their highlights retained below. This entry adds a 3-layer thinking capability registry and calibration probe, cross-server and cross-provider thinking wire adapters with a mocked contract matrix, unified thinking configuration with a dynamic GUI dropdown and user-directed orchestrator policy, alongside the retained external-write/local-service/2-tier GUI, campaign, routing, desktop, decomposition, reliability and security work. Core installs remain pure Python 3.11+, and every optional backend (semantic router, desktop shell, voice, trace) stays strictly lazy-loaded.
+
+### 3-Layer Thinking Capability Registry & Calibration Probe (WP-8601)
+
+- **3-layer capability registry (`pedacito/thinking.py`, `pedacito/arch_defaults.py`, `pedacito/providers.py`, `pedacito/servers.py`)**: resolves structured `ThinkingSpec` capabilities with priority **verified model card → live server metadata (such as Ollama `POST /api/show`) → family & provider DB → conservative fallback**, classifying models accurately into `none`, `toggle`, `always_on_levels` (e.g., `gpt-oss`, `Inkling`), and multi-level `levels` (`off` through `xhigh`).
+- **Calibration probe (`pedacito/profiler.py`, `pedacito/modelcard.py`)**: verifies during `pdc calibrate` whether disabling or lowering thinking suppresses reasoning output on each `(server, model)` pair and persists verified `supported_thinking_levels`, `thinking_mode`, and working wire mechanism onto the model card.
+
+### Cross-Server & Cross-Provider Thinking Wire Adapters & Contract Matrix (WP-8602)
+
+- **Thinking wire adapters (`pedacito/llm/thinking_wire.py`)**: translates canonical thinking levels (`default`, `off`, `on`, `low`, `medium`, `high`, `xhigh`) across **Lemonade Server** (`enable_thinking` precedence + `chat_template_kwargs` + `reasoning_effort`), **Ollama** (native `think` on `/api/chat` & `/api/generate`, `reasoning_effort` on `/v1/chat/completions`), **llama.cpp** (`reasoning_effort`, `chat_template_kwargs`, and `--reasoning on/off` advisor hint), **LM Studio** (`reasoning_effort`, `chat_template_kwargs`/`preserve_thinking`, and honest server-toggle UI hint), **vLLM & MLX-LM** (`chat_template_kwargs`, `reasoning_effort`, and Qwen `/no_think`/`/think` suffix fallback), and hosted providers (**Gemini** `thinkingConfig`, **DeepSeek**, **Qwen / DashScope**, **Z.ai / GLM**, **Kimi**, **OpenAI**, **Anthropic**, plus generic OpenAI-compatible gateways), stripping unsupported vendor keys before dispatch.
+- **Mocked contract matrix (`tests/test_thinking_wire_matrix.py`)**: 679 contract tests across all 16 server/provider endpoints, all 4 model classes, and all 7 canonical levels verify **0 HTTP 400 errors** and **0 leaked unsupported parameters**.
+
+### Unified Thinking Config, Dynamic GUI Dropdown, TUI/CLI & User-Directed Orchestrator Policy (WP-8603)
+
+- **Unified config & dynamic GUI dropdown**: `thinking_level` (`default`, `off`, `on`, `low`, `medium`, `high`, `xhigh`), `max_thinking_level`, and `allow_orchestrator_thinking_override` supersede scattered `disable_thinking`/`effort` settings while keeping backwards-compatible aliases. A compact topbar thinking dropdown beside the GUI model/profile selector (and in **Settings → Profiles**) populates only levels valid for the active model/server (disabled `N/A` for non-thinking, `Off`/`On` for toggle-only, omitting `Off` for always-thinking models) and applies immediately per session tab without mutating the saved profile on disk.
+- **TUI `/think`, CLI `--think` & inline `profile:level`**: `/think [off|on|low|medium|high|xhigh|default]` prints supported options when called with no args; CLI adds `--think <level>` (aliased with `--effort`) and inline `profile:level` syntax without breaking Ollama `model:tag` names.
+- **User-directed orchestrator policy & trace logging**: auto-routing (`pedacito/intent_router.py`) and Campaign orchestration (`pedacito/campaign.py`) parse EN/ES natural-language thinking directives, strictly clamp per-WP thinking to the model's supported levels and `max_thinking_level`, respect `allow_orchestrator_thinking_override` and `auto_route_allow_hosted = false`, and log every decision in the Execution Trace Inspector with full EN/ES docs and 7-locale parity.
+
+### Consolidated Release Gate (WP-8604)
+
+- **Version**: the consolidated `0.8.6` version is consistent across `pyproject.toml`, `pedacito/__init__.py`, `pdc --version` and this changelog.
+- **Verification**: full security audit, dead-code sweep, `perf_budget.json`, prompt-bloat and lazy-import gates, doc/i18n parity, wheel packaging verification and the full pytest suite (10,658 passed) all pass.
 
 ### External-Write Broker, Host Denylist & External `/undo` Backups (WP-8501)
 
@@ -25,11 +46,6 @@ Release delivering **v0.8.5**. **v0.8.1, v0.8.2, v0.8.3 and v0.8.4 were not publ
 - **Clean 2-tier launch**: the interim Chromium/Edge/Brave `--app=` intermediary mode is retired from `pedacito/gui/desktop.py` and `pedacito/gui/server.py`. The ladder is now an optional, lazy-loaded `PySide6` desktop extra or the default system browser (`--browser` forces the browser tier).
 - **Wired approval prompts**: the pure-DOM diff-approval prompt reaches the GUI, TUI and RPC clients, and a session grant bridges the approved folder into the OS sandbox.
 - **Docs and locales**: the English and Spanish guides, the `how` index and all seven UI locales are updated for external-write, local-service and 2-tier launch behaviour.
-
-### Consolidated Release Gate (WP-8504)
-
-- **Version**: the consolidated `0.8.5` version is consistent across `pyproject.toml`, `pedacito/__init__.py`, `pdc --version` and this changelog.
-- **Verification**: full security audit, dead-code sweep, `perf_budget.json` and lazy-import gate, wheel packaging verification and the full pytest suite all pass.
 
 ### Index-Backed Campaign Planner, WP DAG & Git/Non-Git Snapshot/Worktree Isolation (WP-8401)
 
