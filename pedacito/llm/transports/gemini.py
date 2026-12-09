@@ -14,6 +14,7 @@ class _GeminiTransportMixin:
     def _chat_once_gemini(self, messages: list[dict], max_tokens: int,
                           schema: dict | None = None, stream: bool = False,
                           disable_thinking: bool | None = None,
+                          thinking_level: str | None = None,
                           json_schema: dict | None = None,
                           cancel_event=None, on_stream=None,
                           _count_call: bool = True,
@@ -70,7 +71,7 @@ class _GeminiTransportMixin:
             self.cfg, msgs, max_tokens, stream=stream, disable_thinking=want_off,
             tools=openai_tools, tool_choice=openai_tool_choice, temperature=temp,
             response_mime_type=resp_mime, response_schema=resp_schema,
-            effective_effort=effective_effort)
+            effective_effort=effective_effort, thinking_level=thinking_level)
         headers = transport_gemini.build_headers(_api_key(self.cfg))
         url = transport_gemini.endpoint(
             self.cfg.base_url, self._routed_wire_model(cost_decision),

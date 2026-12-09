@@ -15,6 +15,7 @@ class _OpenAIResponsesTransportMixin:
         self, messages: list[dict], max_tokens: int,
         schema: dict | None = None, stream: bool = False,
         disable_thinking: bool | None = None,
+        thinking_level: str | None = None,
         json_schema: dict | None = None,
         cancel_event=None, on_stream=None,
         _count_call: bool = True,
@@ -84,6 +85,7 @@ class _OpenAIResponsesTransportMixin:
             tools=openai_tools, tool_choice=openai_tool_choice, temperature=temp,
             prompt_cache_key=pkey, json_schema=resp_schema,
             effective_effort=effective_effort,
+            thinking_level=thinking_level,
             model=self._routed_wire_model(cost_decision))
         service_tier = self._openai_service_tier(cost_decision)
         if service_tier:

@@ -22,7 +22,11 @@ from ..diagnostics import (
     _omit_hosted_temp,
     _oom_hint,
     _positive_int,
+    build_thinking_wire_for_cfg,
     effort_transport_fields,
+    hosted_provider_strip_fields,
+    strip_unsupported_thinking_fields,
+    thinking_level_is_set,
     thinking_off_fields,
     thinking_suffix_for,
 )
@@ -58,6 +62,7 @@ class _OpenAICompatMixin:
     def _chat_once(self, messages: list[dict], max_tokens: int,
                    schema: dict | None = None, stream: bool = False,
                    disable_thinking: bool | None = None,
+                   thinking_level: str | None = None,
                    json_schema: dict | None = None, cancel_event=None,
                    on_stream=None, _count_call: bool = True,
                    trip_circuit: bool = True) -> str:
@@ -129,21 +134,24 @@ class _OpenAICompatMixin:
                 self.last_schema_enforcement = "strict"
             return self._chat_once_openai_responses(
                 messages, max_tokens, schema=schema, stream=stream,
-                disable_thinking=disable_thinking, json_schema=json_schema,
+                disable_thinking=disable_thinking, thinking_level=thinking_level,
+                json_schema=json_schema,
                 cancel_event=cancel_event, on_stream=on_stream,
                 _count_call=_count_call, trip_circuit=trip_circuit,
                 cost_decision=cost_decision)
         if native_transport == "anthropic":
             return self._chat_once_anthropic(
                 messages, max_tokens, schema=schema, stream=stream,
-                disable_thinking=disable_thinking, json_schema=json_schema,
+                disable_thinking=disable_thinking, thinking_level=thinking_level,
+                json_schema=json_schema,
                 cancel_event=cancel_event, on_stream=on_stream,
                 _count_call=_count_call, trip_circuit=trip_circuit,
                 cost_decision=cost_decision)
         if native_transport == "gemini":
             return self._chat_once_gemini(
                 messages, max_tokens, schema=schema, stream=stream,
-                disable_thinking=disable_thinking, json_schema=json_schema,
+                disable_thinking=disable_thinking, thinking_level=thinking_level,
+                json_schema=json_schema,
                 cancel_event=cancel_event, on_stream=on_stream,
                 _count_call=_count_call, trip_circuit=trip_circuit,
                 cost_decision=cost_decision)
@@ -154,11 +162,32 @@ class _OpenAICompatMixin:
                     else self.cfg.disable_thinking)
         effort = self._routed_effort(cost_decision)
         want_off = want_off or effort == "off"
+        # WP-8602a: when a canonical thinking_level is set (per-call or the
+        # unified config field), `build_thinking_wire` drives the request
+        # fields and the suffix; otherwise the legacy effort/off path below is
+        # preserved exactly.
+        wire = None
+        # WP-8602b: on the legacy effort/disable_thinking path (no canonical
+        # wire plan) record exactly which top-level vendor thinking fields the
+        # endpoint's legacy helpers emit, so a foreign key leaked by a sampler
+        # table can be stripped before dispatch just like on the wire path.
+        legacy_top_keys: set[str] = set()
+        legacy_kwargs = False
+        if thinking_level is not None or thinking_level_is_set(
+                getattr(self.cfg, "thinking_level", "default")):
+            wire = build_thinking_wire_for_cfg(
+                self.cfg, level=thinking_level, disable_thinking=disable_thinking,
+                endpoint_kind="openai_chat")
+            want_off = wire.effective_level == "off"
+            self.last_thinking_level = wire.effective_level
+            self.last_thinking_mechanism = wire.mechanism
+            self.last_thinking_ui_hint = wire.ui_hint
         # An explicit suffix is always applied (it may be a user's own
         # instruction). Otherwise use the family's soft switch only when we
         # are actually asking for non-thinking mode.
-        suffix = getattr(self.cfg, "thinking_suffix", "")
-        if not suffix and want_off:
+        suffix = wire.prompt_suffix if wire is not None else \
+            getattr(self.cfg, "thinking_suffix", "")
+        if wire is None and not suffix and want_off:
             suffix = thinking_suffix_for(self.cfg)
         if suffix and msgs:
             _append_message_text(msgs[-1], "\n\n" + suffix)
@@ -220,9 +249,21 @@ class _OpenAICompatMixin:
         # models accept it natively; "default" sends no field at all. It is
         # set AFTER the sampler merge so a profile value cannot be shadowed
         # by a sampler table, and before the thinking-off block so disabling
-        # thinking always wins.
-        if not want_off:
+        # thinking always wins.  When a canonical thinking wire plan is active,
+        # it replaces this legacy effort/off pair entirely.
+        if wire is not None:
+            if wire.chat_template_kwargs:
+                current = payload.get("chat_template_kwargs")
+                merged = dict(current) if isinstance(current, dict) else {}
+                merged.update(wire.chat_template_kwargs)
+                payload["chat_template_kwargs"] = merged
+            payload.update(wire.top_level)
+            if wire.model_override:
+                payload["model"] = wire.model_override
+        elif not want_off:
             kwargs, top = effort_transport_fields(self.cfg, effort)
+            legacy_top_keys.update(top)
+            legacy_kwargs = legacy_kwargs or bool(kwargs)
             if kwargs:
                 current = payload.get("chat_template_kwargs")
                 merged = dict(current) if isinstance(current, dict) else {}
@@ -238,11 +279,13 @@ class _OpenAICompatMixin:
             if _is_local_server(self.cfg):
                 payload["presence_penalty"] = max(
                     float(payload.get("presence_penalty", 0.0)), 0.15)
-        if want_off:
+        if wire is None and want_off:
             # Local templates get the union of known spellings; hosted
             # providers get only the field they are known to accept. Any
             # user-supplied chat_template_kwargs survive and merge.
             kwargs, top = thinking_off_fields(self.cfg)
+            legacy_top_keys.update(top)
+            legacy_kwargs = legacy_kwargs or bool(kwargs)
             if kwargs:
                 current = payload.get("chat_template_kwargs")
                 merged = dict(current) if isinstance(current, dict) else {}
@@ -366,6 +409,35 @@ class _OpenAICompatMixin:
         from ...providers import strip_unsupported_wire_fields
         payload = strip_unsupported_wire_fields(
             payload, self._provider().id)
+        # WP-8602a: strip any unsupported vendor thinking field before dispatch,
+        # whether it came from the wire plan or a user sampler table.
+        if wire is not None:
+            allowed = set(wire.top_level)
+            if wire.chat_template_kwargs:
+                allowed.add("chat_template_kwargs")
+            payload = strip_unsupported_thinking_fields(
+                payload, allowed_keys=allowed, strip_fields=wire.strip_fields)
+        else:
+            # WP-8602b: the legacy effort/disable_thinking path gets the same
+            # defense against a polluted sampler table. Keep exactly the vendor
+            # fields this endpoint's legacy helpers emit (a kwargs block survives
+            # on local servers and on lenient OpenAI-compat gateways), and drop
+            # any foreign vendor key the sampler leaked.
+            allowed = set(legacy_top_keys)
+            if legacy_kwargs or _is_local_server(self.cfg):
+                allowed.add("chat_template_kwargs")
+            # A KNOWN native hosted API (DeepSeek / DashScope / Z.ai / Moonshot /
+            # OpenAI) only accepts its own top-level field, so also apply that
+            # provider's level-independent denylist: the legacy effort helper can
+            # otherwise emit a field the API rejects (e.g. ``reasoning_effort`` on
+            # DeepSeek or DashScope, a ``chat_template_kwargs`` block on Z.ai).
+            # Generic gateways return an empty denylist and stay lenient (they
+            # honour the template spellings).
+            strip_fields: tuple[str, ...] = ()
+            if not _is_local_server(self.cfg):
+                strip_fields = hosted_provider_strip_fields(self._provider().id)
+            payload = strip_unsupported_thinking_fields(
+                payload, allowed_keys=allowed, strip_fields=strip_fields)
         # Heartbeat: tell observers (GUI pulse, TUI wait line, event log) that
         # a request is about to leave, with who is serving it and for what.
         start_cb = self.on_start
@@ -410,7 +482,8 @@ class _OpenAICompatMixin:
                           file=sys.stderr)
                     return self._chat_once(messages, max_tokens, schema,
                                            stream, disable_thinking,
-                                           json_schema,
+                                           thinking_level=thinking_level,
+                                           json_schema=json_schema,
                                            cancel_event=cancel_event,
                                            on_stream=on_stream,
                                            _count_call=False,
@@ -420,21 +493,21 @@ class _OpenAICompatMixin:
                     print("[this server rejected native tool calls; using the "
                           "JSON grammar instead]", file=sys.stderr)
                     return self._chat_once(messages, max_tokens, schema, stream,
-                                           disable_thinking, json_schema,
+                                           disable_thinking, thinking_level=thinking_level, json_schema=json_schema,
                                            cancel_event=cancel_event,
                                            on_stream=on_stream,
                                            _count_call=False,
                                            trip_circuit=trip_circuit)
                 if self._downgrade_response_format(payload, e):
                     return self._chat_once(messages, max_tokens, schema, stream,
-                                           disable_thinking, json_schema,
+                                           disable_thinking, thinking_level=thinking_level, json_schema=json_schema,
                                            cancel_event=cancel_event,
                                            on_stream=on_stream,
                                            _count_call=False,
                                            trip_circuit=trip_circuit)
                 if self._deny_accel_caps(payload, e):
                     return self._chat_once(messages, max_tokens, schema, stream,
-                                           disable_thinking, json_schema,
+                                           disable_thinking, thinking_level=thinking_level, json_schema=json_schema,
                                            cancel_event=cancel_event,
                                            on_stream=on_stream,
                                            _count_call=False,
@@ -487,14 +560,14 @@ class _OpenAICompatMixin:
                 print("[this server rejected explicit cache_control markers; "
                       "falling back to implicit caching]", file=sys.stderr)
                 return self._chat_once(messages, max_tokens, schema, stream,
-                                       disable_thinking, json_schema,
+                                       disable_thinking, thinking_level=thinking_level, json_schema=json_schema,
                                        cancel_event=cancel_event,
                                        on_stream=on_stream,
                                        _count_call=False,
                                        trip_circuit=trip_circuit)
             if self._downgrade_response_format(payload, e):
                 return self._chat_once(messages, max_tokens, schema, stream,
-                                       disable_thinking, json_schema,
+                                       disable_thinking, thinking_level=thinking_level, json_schema=json_schema,
                                        cancel_event=cancel_event,
                                        on_stream=on_stream,
                                        _count_call=False,
@@ -511,7 +584,7 @@ class _OpenAICompatMixin:
                 r = self._post(payload, stream=True, trip_circuit=trip_circuit)
             elif self._deny_accel_caps(payload, e):
                 return self._chat_once(messages, max_tokens, schema, stream,
-                                       disable_thinking, json_schema,
+                                       disable_thinking, thinking_level=thinking_level, json_schema=json_schema,
                                        cancel_event=cancel_event,
                                        on_stream=on_stream,
                                        _count_call=False,

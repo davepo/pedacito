@@ -1614,10 +1614,10 @@ _TEMPLATE_KWARG_PROVIDER_IDS = frozenset({"deepseek", "qwen", "moonshot", "zai"}
 # object/kwarg. An entry absent from this table means "send no field".
 _REASONING_FIELD_BY_PROVIDER: dict[str, tuple[str, ...]] = {
     "openai": ("reasoning_effort",),
-    "deepseek": ("thinking", "enable_thinking"),
-    "qwen": ("enable_thinking", "reasoning_effort"),
+    "deepseek": ("thinking",),
+    "qwen": ("enable_thinking", "thinking_budget"),
     "moonshot": ("thinking",),
-    "zai": ("enable_thinking",),
+    "zai": ("thinking",),
     "cerebras": ("reasoning_effort",),
     "groq": ("reasoning_effort",),
     "mistral": ("reasoning_effort",),

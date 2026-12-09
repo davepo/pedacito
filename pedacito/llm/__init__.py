@@ -191,6 +191,12 @@ thinking_off_fields = _client.thinking_off_fields
 thinking_suffix_for = _client.thinking_suffix_for
 timing_record = _streaming.timing_record
 unload_model = _client.unload_model
+ThinkingWirePayload = _client.ThinkingWirePayload
+build_thinking_wire = _client.build_thinking_wire
+build_thinking_wire_for_cfg = _client.build_thinking_wire_for_cfg
+resolve_requested_thinking_level = _client.resolve_requested_thinking_level
+strip_unsupported_thinking_fields = _client.strip_unsupported_thinking_fields
+thinking_level_is_set = _client.thinking_level_is_set
 
 # WP-8204b: documented public contract (see module docstring). Private
 # compatibility re-exports above stay importable but are excluded from __all__.
@@ -240,6 +246,13 @@ __all__ = [
     "runtime_capability_evidence",
     "thinking_off_fields",
     "thinking_suffix_for",
+    # WP-8602a: cross-server / cross-provider thinking wire adapters
+    "ThinkingWirePayload",
+    "build_thinking_wire",
+    "build_thinking_wire_for_cfg",
+    "resolve_requested_thinking_level",
+    "strip_unsupported_thinking_fields",
+    "thinking_level_is_set",
     # public lazy seam, resolved by the module __getattr__ below (PEP 562)
     "requests",  # noqa: F822 -- lazy attribute, not a module-level binding
 ]

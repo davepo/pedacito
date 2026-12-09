@@ -121,6 +121,12 @@ from .diagnostics import (  # noqa: F401
     thinking_off_fields,
     thinking_suffix_for,
     unload_model,
+    ThinkingWirePayload,
+    build_thinking_wire,
+    build_thinking_wire_for_cfg,
+    resolve_requested_thinking_level,
+    strip_unsupported_thinking_fields,
+    thinking_level_is_set,
 )
 
 from .transports import (  # noqa: F401
@@ -347,6 +353,11 @@ class LLMClient(
             "role": "worker",
             "specialty": "",
         }
+        # WP-8602a: canonical thinking wire telemetry for the last call
+        # (effective canonical level, wire mechanism actually used, honest hint).
+        self.last_thinking_level = ""
+        self.last_thinking_mechanism = ""
+        self.last_thinking_ui_hint = ""
 
     @property
     def context_tokens(self) -> int:
@@ -490,6 +501,9 @@ class LLMClient(
             },
             "provider": self.provider_label(),
             "active_model_role": dict(self.active_model_role),
+            "thinking_level": self.last_thinking_level,
+            "thinking_wire_mechanism": self.last_thinking_mechanism,
+            "thinking_ui_hint": self.last_thinking_ui_hint,
         }
 
     def provider_label(self) -> str:
@@ -542,6 +556,7 @@ class LLMClient(
     def complete_once(self, messages: list[dict], max_tokens: int,
                       *, schema: dict | None = None, stream: bool = False,
                       disable_thinking: bool | None = None,
+                      thinking_level: str | None = None,
                       json_schema: dict | None = None,
                       cancel_event=None, on_stream=None) -> str:
         """One completion request with no retry, trim or continuation logic.
@@ -552,7 +567,8 @@ class LLMClient(
         """
         return self._chat_once(
             messages, max_tokens, schema=schema, stream=stream,
-            disable_thinking=disable_thinking, json_schema=json_schema,
+            disable_thinking=disable_thinking, thinking_level=thinking_level,
+            json_schema=json_schema,
             cancel_event=cancel_event, on_stream=on_stream)
 
     def _context_too_long(self, body: str) -> bool:
@@ -991,6 +1007,7 @@ class LLMClient(
 
     def chat(self, messages: list[dict], max_tokens: int, schema: dict | None = None,
              stream: bool | None = None, disable_thinking: bool | None = None,
+             thinking_level: str | None = None,
              json_schema: dict | None = None, cancel_event=None,
              on_stream=None, trip_circuit: bool = True) -> str:
         """Send a chat completion request and return the response text.
@@ -1052,7 +1069,8 @@ class LLMClient(
                     max_tokens = fit
             try:
                 text = self._chat_once(messages, max_tokens, schema, stream,
-                                       disable_thinking, json_schema,
+                                       disable_thinking, json_schema=json_schema,
+                                       thinking_level=thinking_level,
                                        cancel_event=cancel_event,
                                        on_stream=on_stream,
                                        trip_circuit=trip_circuit)

@@ -66,6 +66,12 @@ def _pos(value) -> int:
     return n if n > 0 else 0
 
 
+def _thinking_level_set(value) -> bool:
+    """True when ``value`` names a concrete canonical thinking level."""
+    from .llm.thinking_wire import thinking_level_is_set
+    return thinking_level_is_set(value)
+
+
 def is_anthropic_native(cfg) -> bool:
     """True when this config should use the native ``/v1/messages`` transport.
 
@@ -376,6 +382,7 @@ def build_payload(cfg, messages: list[dict], max_tokens: int, *,
                   temperature=None, cache_enabled: bool = True,
                   cache_ttl: str = "5m",
                   effective_effort: str | None = None,
+                  thinking_level: str | None = None,
                   model: str | None = None) -> dict:
     """Build a valid native ``/v1/messages`` request body from OpenAI inputs."""
     want_off = (disable_thinking if disable_thinking is not None
@@ -383,14 +390,30 @@ def build_payload(cfg, messages: list[dict], max_tokens: int, *,
     system_blocks, translated = translate_messages(
         messages, cache_enabled=cache_enabled, cache_ttl=cache_ttl)
 
-    effort = str(effective_effort or getattr(
-        cfg, "reasoning_effort", "default") or "default").strip().lower()
+    # WP-8602a: a canonical thinking_level drives the ``thinking`` block via
+    # the wire adapter; otherwise the legacy effort/disable_thinking mapping.
     thinking = None
-    if not want_off and effort in _EFFORT_BUDGET:
-        budget = _EFFORT_BUDGET[effort]
-        thinking = {"type": "enabled", "budget_tokens": budget}
-        # Anthropic requires max_tokens > budget_tokens.
-        if max_tokens <= budget:
+    if thinking_level is not None or _thinking_level_set(
+            getattr(cfg, "thinking_level", "default")):
+        from .llm.thinking_wire import build_thinking_wire_for_cfg
+        wire = build_thinking_wire_for_cfg(
+            cfg, level=thinking_level, disable_thinking=disable_thinking,
+            endpoint_kind="anthropic_native")
+        if wire.top_level.get("thinking"):
+            thinking = wire.top_level["thinking"]
+    else:
+        effort = str(effective_effort or getattr(
+            cfg, "reasoning_effort", "default") or "default").strip().lower()
+        if not want_off and effort in _EFFORT_BUDGET:
+            thinking = {"type": "enabled",
+                        "budget_tokens": _EFFORT_BUDGET[effort]}
+
+    # Anthropic requires max_tokens > budget_tokens. Apply the clamp on BOTH the
+    # canonical wire path and the legacy effort path (WP-8602b: the wire path
+    # previously skipped it and 400'd whenever the budget met/exceeded the cap).
+    if isinstance(thinking, dict) and thinking.get("type") == "enabled":
+        budget = int(thinking.get("budget_tokens") or 0)
+        if budget > 0 and max_tokens <= budget:
             max_tokens = budget + 1
 
     anthropic_tools, anthropic_choice = translate_tools(

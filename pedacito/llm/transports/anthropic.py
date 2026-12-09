@@ -27,6 +27,7 @@ class _AnthropicTransportMixin:
     def _chat_once_anthropic(self, messages: list[dict], max_tokens: int,
                              schema: dict | None = None, stream: bool = False,
                              disable_thinking: bool | None = None,
+                             thinking_level: str | None = None,
                              json_schema: dict | None = None,
                              cancel_event=None, on_stream=None,
                              _count_call: bool = True,
@@ -93,6 +94,7 @@ class _AnthropicTransportMixin:
             tools=openai_tools, tool_choice=openai_tool_choice, temperature=temp,
             cache_enabled=cache_enabled, cache_ttl=cache_ttl,
             effective_effort=effective_effort,
+            thinking_level=thinking_level,
             model=self._routed_wire_model(cost_decision))
         headers = transport_anthropic.build_headers(_api_key(self.cfg),
                                                     ttl=cache_ttl,
