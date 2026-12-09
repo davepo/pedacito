@@ -161,7 +161,7 @@ export function CampaignCockpit(container) {
     picker.textContent = '';
     st.list.forEach((c) => picker.append(PDC.h('option', { value: c.campaign_id,
       selected: c.campaign_id === st.campaignId,
-      text: c.campaign_id + ' \u00B7 ' + (c.status || '') + (c.goal ? ' \u00B7 ' + c.goal.slice(0, 48) : '') })));
+      text: c.campaign_id + ' \u00B7 ' + (c.status ? tt('st_' + c.status, null, c.status) : '') + (c.goal ? ' \u00B7 ' + c.goal.slice(0, 48) : '') })));
     picker.disabled = !st.list.length;
     const nodes = [];
     if (st.error && !st.detail) {

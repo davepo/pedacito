@@ -915,6 +915,35 @@ def _is_external_write_blocked(key: str, target_path: str = "",
     return False
 
 
+def _external_write_always_allow_refusal(req: dict) -> str:
+    """The reason an "Always Allow" on a `CAT_EXTERNAL_WRITE` request cannot be
+    persisted, or "" when it can (C5-M8).
+
+    Reuses `security.external_write_always_allow_refusal` against the exact
+    target path and the grant key, so the GUI reports the same refusal that
+    `save_trusted_external_write_root` enforces -- and the user sees explicit
+    feedback instead of a silent no-op."""
+    if str(req.get("category") or "") != security.CAT_EXTERNAL_WRITE:
+        return ""
+    project_root = str(req.get("project_root") or "")
+    for candidate in (req.get("target_path"), req.get("key")):
+        text = str(candidate or "").strip()
+        if not text:
+            continue
+        try:
+            p = Path(text)
+        except (TypeError, ValueError):
+            continue
+        if not p.is_absolute():
+            continue
+        reason = security.external_write_always_allow_refusal(project_root, p)
+        if reason:
+            return reason
+    if not security.normalize_project_root(project_root):
+        return "no project root"
+    return ""
+
+
 class State:
     """Everything held between HTTP requests (one active session/project)."""
 
@@ -2590,6 +2619,7 @@ class State:
             slot = self._perm_slots.get(slot_key)
             if slot is None:
                 return False, "This permission request is no longer pending."
+            req = dict(slot.get("req") or {})
             slot["decision"] = decision
             self._perm_slots.pop(slot_key, None)
             self._refresh_pending_locked()
@@ -2601,7 +2631,29 @@ class State:
             decision=decision,
         )
         self.bus.publish("status")
-        return True, ""
+        # C5-M8: an "Always Allow" on a hard-blocked host path cannot be
+        # persisted. Report the refusal reason back to the browser and log a
+        # notice, so the user gets explicit feedback instead of a silent no-op
+        # (the single edit is still approved for this run).
+        refusal_reason = ""
+        if decision == "allow_always" \
+                and req.get("category") == security.CAT_EXTERNAL_WRITE:
+            refusal_reason = _external_write_always_allow_refusal(req)
+            if refusal_reason:
+                logger.warning(
+                    "Always Allow refused for external write target %r: %s",
+                    req.get("target_path") or req.get("key"), refusal_reason)
+                try:
+                    self.add_message(
+                        "system",
+                        "Always Allow could not be saved for this external "
+                        f"write ({refusal_reason}); this single edit is still "
+                        "approved.",
+                        kind="permission_warning")
+                except _GUI_CORE_ERRORS as exc:
+                    logger.debug(
+                        "Could not post Always-Allow refusal notice: %s", exc)
+        return True, refusal_reason
 
     def deny_all_permissions(self, reason: str = "") -> int:
         """Answer every open request with a denial (server shutdown, job

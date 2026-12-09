@@ -214,6 +214,8 @@ COMMAND_SPECS = [
         arg(("--root",), default=None),
         arg(("--limit",), type=int, default=0,
             help="show only the newest N checkpoints"),
+        arg(("--all",), action="store_true",
+            help="show every checkpoint (the default shows the last 10)"),
         arg(("--json",), action="store_true", help="print structured metadata"),
     ]},
     {"name": "tree", "help": t_("cli.cmd.tree"), "args": [

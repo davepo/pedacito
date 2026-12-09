@@ -909,6 +909,29 @@ def _redundant_create_task(title: str, spec_text: str, root: Path) -> bool:
     return False
 
 
+# C5-M9: a trivial single-file documentation/comment append ("Append 'Smoke:
+# verified locally.' to docs/GUI-SMOKE.md") is ONE edit. The planner still
+# invents redundant verification sub-tasks for it; collapse those to the
+# single append so the loop does not run a pointless re-check after the edit
+# already landed cleanly.
+_TRIVIAL_APPEND_VERB_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:append|add)\b", re.IGNORECASE)
+_TRIVIAL_APPEND_QUOTE_RE = re.compile(r"[\"'\u2018\u2019\u201c\u201d`]")
+
+
+def _trivial_append_goal(text: str) -> bool:
+    """True for a goal that is a single-file quoted append: it opens with an
+    append/add verb, carries one quoted literal, and names exactly one file.
+    Such a goal needs exactly one edit task -- any further planner tasks are
+    redundant verification the loop already runs after the edit."""
+    if not _TRIVIAL_APPEND_VERB_RE.match(text or ""):
+        return False
+    if not _TRIVIAL_APPEND_QUOTE_RE.search(text or ""):
+        return False
+    files = _loop_attr("_mode_file_mentions", _mode_file_mentions)(text)
+    return len(files) == 1
+
+
 def _filter_fresh_plan_titles(titles: list[str], spec_text: str,
                               root: Path | None) -> list[str]:
     """TUI-02/TUI-05: prune a fresh plan of filler and redundant tasks.
@@ -921,6 +944,18 @@ def _filter_fresh_plan_titles(titles: list[str], spec_text: str,
         titles = [t for t in titles
                   if not _loop_attr("_redundant_create_task",
                                     _redundant_create_task)(t, spec_text, root)]
+    # C5-M9: a trivial single-file append is one edit -- drop every extra
+    # verification sub-task the planner invented after it.
+    if _loop_attr("_trivial_append_goal", _trivial_append_goal)(spec_text):
+        impl = [t for t in titles
+                if not _loop_attr("_is_verify_only_filler",
+                                  _is_verify_only_filler)(t)]
+        # The append itself carries the append/add verb; prefer it over any
+        # remaining re-check prose the filler filter did not drop.
+        verb = next((t for t in impl
+                     if re.search(r"\b(?:append|add)\b", t, re.IGNORECASE)),
+                    None)
+        return [verb] if verb is not None else (impl or titles)[:1]
     implementation = [t for t in titles
                       if not _loop_attr("_is_verify_only_filler",
                                         _is_verify_only_filler)(t)]

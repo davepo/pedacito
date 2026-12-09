@@ -1646,5 +1646,8 @@
   "gui.trace.thinking_decisions": "工作包思考决策",
   "settings.thinking_level_hint": "此配置的默认思考级别（按模型能力过滤）。",
   "settings.max_thinking_level_hint": "应用于配置、CLI、GUI 和编排器覆盖的严格思考级别上限。",
-  "settings.allow_orchestrator_override_hint": "允许编排器在 max_thinking_level 范围内按任务或用户指令调整思考级别。"
+  "settings.allow_orchestrator_override_hint": "允许编排器在 max_thinking_level 范围内按任务或用户指令调整思考级别。",
+  "gui.thinking.clamped_option": "{level} (→ {max})",
+  "gui.thinking.clamped_option_title": "已限制为 max_thinking_level：{max}",
+  "gui.campaign.st_done": "已完成"
 }

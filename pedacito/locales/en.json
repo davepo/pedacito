@@ -1646,5 +1646,8 @@
   "gui.trace.thinking_decisions": "Work-package thinking decisions",
   "settings.thinking_level_hint": "Default thinking level for this profile (filtered by model capability).",
   "settings.max_thinking_level_hint": "Strict ceiling applied to thinking requests across config, CLI, GUI, and orchestrator overrides.",
-  "settings.allow_orchestrator_override_hint": "Allow the orchestrator/router to adjust thinking per task or user directive within max_thinking_level."
+  "settings.allow_orchestrator_override_hint": "Allow the orchestrator/router to adjust thinking per task or user directive within max_thinking_level.",
+  "gui.thinking.clamped_option": "{level} (→ {max})",
+  "gui.thinking.clamped_option_title": "Clamped to max_thinking_level: {max}",
+  "gui.campaign.st_done": "Done"
 }

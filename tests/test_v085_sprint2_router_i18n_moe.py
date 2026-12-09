@@ -194,7 +194,7 @@ def _locale_files() -> list[Path]:
 def test_all_locales_have_no_double_encoded_utf8():
     for path in _locale_files():
         values = json.loads(path.read_text(encoding="utf-8"))
-        assert len(values) == 1648, path
+        assert len(values) == 1651, path
         for key, value in values.items():
             assert isinstance(value, str), (path.name, key)
             assert _repair(value) == value, (

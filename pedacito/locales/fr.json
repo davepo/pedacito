@@ -1646,5 +1646,8 @@
   "gui.trace.thinking_decisions": "Décisions de réflexion par lot de travail",
   "settings.thinking_level_hint": "Niveau de réflexion par défaut pour ce profil (filtré selon la capacité du modèle).",
   "settings.max_thinking_level_hint": "Plafond strict appliqué aux requêtes de réflexion (config, CLI, GUI et orchestrateur).",
-  "settings.allow_orchestrator_override_hint": "Autoriser l'orchestrateur à ajuster la réflexion par tâche ou directive utilisateur dans la limite de max_thinking_level."
+  "settings.allow_orchestrator_override_hint": "Autoriser l'orchestrateur à ajuster la réflexion par tâche ou directive utilisateur dans la limite de max_thinking_level.",
+  "gui.thinking.clamped_option": "{level} (→ {max})",
+  "gui.thinking.clamped_option_title": "Plafonné à max_thinking_level : {max}",
+  "gui.campaign.st_done": "Terminé"
 }

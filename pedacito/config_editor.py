@@ -1746,6 +1746,16 @@ def upsert_profiles(text: str, found, *, now: str | None = None) -> str:
         # written. Provider compatibility keys (prompt_cache, json_mode,
         # tool_mode) are transport settings a hosted scan adds from the C0
         # provider table, and the user can still override them.
+        # C2-B12: a discovered LOCAL profile must not pin the window the
+        # server happened to report (often 131072, above the VRAM auto-fit
+        # budget) as an explicit `context_tokens`. Auto-fit sizes the local
+        # window from VRAM/weights; a stale pin would block it. Hosted windows
+        # are static catalog facts and stay as provided.
+        if entry.get("context_tokens") is not None:
+            base = str(entry.get("base_url") or "")
+            if not config_mod._endpoint_is_local(
+                    base, str(entry.get("provider") or "")):
+                values["context_tokens"] = entry["context_tokens"]
         for k in ("base_url", "model", "modality", "tier", "vram_gb",
                   "provider", "api_key_env",
                   "prompt_cache", "json_mode", "tool_mode"):

@@ -78,11 +78,14 @@ def _context_pin_vram_warning(cfg: Config) -> str:
         return ""
     if hw_ctx <= 0 or ctx <= hw_ctx:
         return ""
+    # C5-M1: `pdc calibrate` measures the model and writes a model card; it
+    # never edits config.toml, so it cannot lower an explicit pin. Point the
+    # user at the file that actually holds the value instead.
     return (f"configured context_tokens is pinned to {ctx:,} but {vram} GB "
             f"VRAM fits about {hw_ctx:,} tokens for this model; the KV cache "
-            f"will spill to system RAM and tokens/sec will drop. Lower "
-            f"context_tokens to ~{hw_ctx:,}, remove the pin and let auto-fit "
-            f"size it, or run {_calibrate_command(cfg)} to re-measure it. Set "
+            f"will spill to system RAM and tokens/sec will drop. Remove the "
+            f"context_tokens pin (or lower it to ~{hw_ctx:,}) in config.toml "
+            f"and let auto-fit size the window. Set "
             f"`auto_clamp_context = true` to clamp this run's effective "
             f"window in memory instead (config.toml is never rewritten)")
 
@@ -90,6 +93,10 @@ def _context_pin_vram_warning(cfg: Config) -> str:
 # CFG-02: a pin more than this many times the local VRAM estimate is treated
 # as stale when `auto_clamp_context` asks for the clamp.
 CONTEXT_CLAMP_RATIO = 2.0
+
+# C2-B13: a pin at or below this is the old server-probed 4096 shape left by
+# imports; anything larger is treated as a deliberate (smaller) explicit cap.
+LEGACY_TINY_PIN_TOKENS = 4096
 
 
 def _vram_describes_remote(cfg: Config) -> bool:
@@ -237,11 +244,22 @@ def budget_warnings(cfg: Config) -> list[str]:
             # explicit per-profile pin; calling it "an explicit stale pin"
             # told the user to remove a pin they never wrote in the profile.
             if _context_pin_scope(cfg) == "profile":
-                w.append(
-                    f"explicit context_tokens ({ctx}) is below the "
-                    f"calibrated model-card window ({card_ctx}); the pin is "
-                    f"stale. Remove it, or run `pedacito calibrate "
-                    f"--recalibrate` to refresh it")
+                # C2-B13: "stale" is reserved for a legacy tiny pin (a
+                # server-probed 4096 left in an imported profile). A larger
+                # explicit pin below the card window is usually a deliberate
+                # memory/speed cap, so describe it neutrally instead.
+                if ctx <= LEGACY_TINY_PIN_TOKENS:
+                    w.append(
+                        f"explicit context_tokens ({ctx}) is below the "
+                        f"calibrated model-card window ({card_ctx}); the pin "
+                        f"is stale. Remove it, or run `pedacito calibrate "
+                        f"--recalibrate` to refresh it")
+                else:
+                    w.append(
+                        f"explicit context_tokens ({ctx}) is smaller than the "
+                        f"calibrated model-card window ({card_ctx}); this is a "
+                        f"deliberate smaller cap. Raise it to {card_ctx}, or "
+                        f"remove it so the card / auto-fit sizes the window")
             else:
                 w.append(
                     f"default context_tokens ({ctx}) is below the calibrated "

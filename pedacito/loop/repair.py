@@ -12,7 +12,7 @@ from .. import index as index_mod
 from .. import prompts as prompts_mod
 from .. import security as security_mod
 from .. import test_classify, testsel, workspace
-from ..edits import Result, locate, parse_edits
+from ..edits import Result, _closest_window, locate, parse_edits
 from ..llm import CancelledError, LLMError
 from .context import _fold_spans
 from .gather import _NEED_HINT
@@ -1909,6 +1909,7 @@ def repair_source(agent, failures, prev_blocks: str = "") -> str:
         lines = text.split("\n")
         start, end = 0, min(len(lines), int(getattr(agent.cfg, "max_read_lines", 400)))
         span = None
+        closest = None
         for blk in prev_blocks.split("--- FILE:")[1:]:
             m = re.search(r"<<<<<<< SEARCH\n(.*?)\n=======", blk, re.DOTALL)
             if not m:
@@ -1919,11 +1920,27 @@ def repair_source(agent, failures, prev_blocks: str = "") -> str:
             span = locate(text, needle, agent.cfg)
             if span:
                 break
+            # C5-H6: remember the closest region for THIS file's failed SEARCH.
+            if closest is None:
+                win = _closest_window(
+                    text, needle,
+                    int(getattr(agent.cfg, "max_read_lines", 200) or 200) * 200)
+                if win:
+                    closest = win
         if span:
             hit_line = text.count("\n", 0, span.start)
             start = max(0, hit_line - 30)
             end = min(len(lines), hit_line + 60)
             end = max(end, min(start + 60, len(lines)))
+        elif closest:
+            # C5-H6: the SEARCH failed to match even fuzzily. Instead of the
+            # file head (which may sit far from the edit), show the closest
+            # region with surrounding context so a local model can re-anchor
+            # on the real bytes, not re-guess from the top of the file.
+            a, b, _ratio = closest       # 1-based inclusive lines
+            start = max(0, a - 1 - 30)
+            end = min(len(lines), b + 60)
+            end = max(end, min(start + 90, len(lines)))
         numbered = "\n".join(f"{i:>5}| {lines[i]}"
                              for i in range(start, end))
         header = f"FILE: {rel} ({len(lines)} lines total; showing {start + 1}-{end})"

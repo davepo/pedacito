@@ -1646,5 +1646,8 @@
   "gui.trace.thinking_decisions": "Decisões de raciocínio por pacote de trabalho",
   "settings.thinking_level_hint": "Nível padrão de raciocínio para este perfil (filtrado pela capacidade do modelo).",
   "settings.max_thinking_level_hint": "Teto estrito aplicado às solicitações de raciocínio na config, CLI, GUI e orquestrador.",
-  "settings.allow_orchestrator_override_hint": "Permitir que o orquestrador ajuste o raciocínio por tarefa ou diretiva do usuário dentro de max_thinking_level."
+  "settings.allow_orchestrator_override_hint": "Permitir que o orquestrador ajuste o raciocínio por tarefa ou diretiva do usuário dentro de max_thinking_level.",
+  "gui.thinking.clamped_option": "{level} (→ {max})",
+  "gui.thinking.clamped_option_title": "Limitado a max_thinking_level: {max}",
+  "gui.campaign.st_done": "Concluído"
 }

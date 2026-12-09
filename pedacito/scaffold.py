@@ -2216,6 +2216,150 @@ def _doc_is_stub(rel: str, text: str) -> bool:
     return False
 
 
+# C4-M1: a source file whose whole body is a lone comment, `pass`, or an empty
+# class/function declaration is still a stub -- in every language, not only a
+# README. These shapes used to pass the completeness gate for .js/.ts/.html/.css
+# (a 1-line `function main() {}` was "already complete"), so `pdc new` skipped
+# them and shipped an unimplemented file. The checks below are conservative:
+# only an empty body or a comment-only body is rejected; any real statement,
+# import/export re-export module, declaration or DOM element stays complete.
+_HTML_EXTS = frozenset({".html", ".htm", ".xhtml"})
+_CSS_EXTS = frozenset({".css", ".scss", ".less"})
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+# A JS/TS declaration whose body is empty (only whitespace left after comment
+# stripping): `function f() {}`, `class A {}`, `interface I {}`,
+# `const f = () => {}`, with optional export/async/abstract/extends/type.
+_JS_EMPTY_DECL_RE = re.compile(
+    r"""
+    (?:
+        (?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*
+        (?:[A-Za-z_$][\w$]*\s*)?\([^)]*\)\s*(?::\s*[^{]+?)?\{\s*\}
+      |
+        (?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+
+        [A-Za-z_$][\w$]*(?:\s+extends\s+[^{]+?)?\s*\{\s*\}
+      |
+        (?:export\s+(?:default\s+)?)?interface\s+[A-Za-z_$][\w$]*
+        (?:\s+extends\s+[^{]+?)?\s*\{\s*\}
+      |
+        (?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*
+        (?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*
+        (?::\s*[^=]+?)?=>\s*\{\s*\}
+      |
+        export\s+default\s+(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)
+        \s*=>\s*\{\s*\}
+      |
+        (?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*
+        (?:async\s+)?function\s*\*?\s*(?:[A-Za-z_$][\w$]*\s*)?
+        \([^)]*\)\s*\{\s*\}
+    )
+    """, re.VERBOSE | re.DOTALL)
+# Imports and bare re-exports carry no logic of their own: a module made only
+# of them is a re-export/barrel (the JS mirror of a re-export-only
+# `__init__.py`, which counts as complete).
+_JS_IMPORT_LINE_RE = re.compile(r"(?m)^\s*import\b[^\n]*(?:\n|$)")
+_JS_REEXPORT_LINE_RE = re.compile(
+    r"(?m)^\s*export\s+(?:\*|\{[^}]*\})\s+from\s+[^\n]*(?:\n|$)")
+
+
+def _strip_js_comments(text: str) -> str:
+    """Remove `//` and `/* */` comments, leaving string literals alone.
+
+    Stub detection only needs the remaining code shape; comments are replaced
+    with a space so adjacent tokens never fuse into one."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    quote = ""
+    while i < n:
+        ch = text[i]
+        if quote:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            out.append(" ")
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i = min(i + 2, n)
+            out.append(" ")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _js_source_is_stub(text: str) -> bool:
+    """True for a JS/TS file that holds no logic: comments only, or nothing but
+    empty function/class/interface declarations (plus imports/re-exports).
+    A one-line real implementation (`export const x = 1;`) stays complete."""
+    body = _strip_js_comments(text)
+    if not body.strip():
+        return True
+    residue = _JS_IMPORT_LINE_RE.sub("", body)
+    residue = _JS_REEXPORT_LINE_RE.sub("", residue)
+    residue = _JS_EMPTY_DECL_RE.sub("", residue)
+    return not re.sub(r"[\s;{}(),]+", "", residue)
+
+
+def _html_source_is_stub(text: str) -> bool:
+    """True for an HTML shell with no content in (or outside) its body: a bare
+    document skeleton or comment-only page. Any real element (a script tag, a
+    div, text) keeps it complete."""
+    body = _HTML_COMMENT_RE.sub("", text)
+    m = re.search(r"(?is)<body\b[^>]*>(.*?)</body\s*>", body)
+    if m:
+        inner = m.group(1)
+        has_element = re.search(
+            r"<(?!\s*/?(?:html|head|body)\b)[a-z][^>]*>", inner, re.IGNORECASE)
+        return not (has_element or inner.strip())
+    # No body wrapper: a shell of html/head container tags alone is a stub.
+    content = re.sub(r"(?is)<!doctype[^>]*>|</?(?:html|head|body)\b[^>]*>",
+                     "", body)
+    return not content.strip()
+
+
+def _css_source_is_stub(text: str) -> bool:
+    """True for a stylesheet with no real rule: comments only, or rules whose
+    bodies declare nothing (`body {}`). Mirrors the completeness predicate."""
+    body = _CSS_COMMENT_RE.sub("", text)
+    return not any(
+        re.search(r"[A-Za-z_-][A-Za-z0-9_-]*\s*:\s*[^;{}\s]", block)
+        for block in re.findall(r"\{([^{}]*)\}", body))
+
+
+def _source_is_stub(rel: str, text: str) -> bool:
+    """C4-M1: whether a source file's whole content is a placeholder.
+
+    Python (`.py`) is handled by the AST substance check in
+    `_stub_is_implemented`; the shapes here are the JS/TS, HTML and CSS stubs
+    that used to count as implemented."""
+    ext = Path(rel).suffix.lower()
+    if ext in _JS_CODE_EXTS:
+        return _js_source_is_stub(text)
+    if ext in _HTML_EXTS:
+        return _html_source_is_stub(text)
+    if ext in _CSS_EXTS:
+        return _css_source_is_stub(text)
+    return False
+
+
 def _stub_is_implemented(rel: str, purpose: str, text: str) -> bool:
     """Whether `rel`'s content is substantive enough that a zero-edit build
     reply can be honest: not the bare skeleton header, has real code lines,
@@ -2227,6 +2371,8 @@ def _stub_is_implemented(rel: str, purpose: str, text: str) -> bool:
     if not text.strip():
         return False
     if _doc_is_stub(rel, text):
+        return False
+    if _source_is_stub(rel, text):
         return False
     if text.strip() == _header(rel, purpose).strip():
         return False
@@ -3060,13 +3206,18 @@ def fix_web_contracts(client, cfg, idx: Index, plan: Plan, backup_dir,
             seen.add(key)
             uniq.append(b)
         if not uniq:
-            break
+            # C2-B5: a reply with no usable block is not the end of the
+            # budget. Keep the rounds the caller granted -- the next ask can
+            # still produce the fix -- instead of stopping after attempt 1.
+            continue
         before = set(errors)
         results = apply_edits(idx.root, uniq, backup=cfg.backup,
                               dry_run=False, cfg=cfg, backup_dir=backup_dir)
         ok = [r for r in results if r.ok]
         if not ok:
-            break
+            # C2-B5: blocks that would not land are a failed attempt, not a
+            # failed budget; the next round gets its chance.
+            continue
         # WP-8102: batched reindex, single save.
         idx = index_mod.reindex_files(idx, [r.file for r in ok], cfg)
         errors = web_contract_errors(idx.root)
@@ -3111,6 +3262,49 @@ def _py_sources(root: Path, rels) -> dict[str, str]:
                 out[rel] = fileio.read_text(p)
             except OSError:
                 pass
+    return out
+
+
+# C2-B5: a failed check in a JS/TS/HTML/CSS project used to reach
+# `_fix_from_output` with no Python sources, so the repair returned 0 before
+# asking the model and `new` gave up after one "repairing, 1/2" line. The
+# repair prompt must carry every source the project actually wrote.
+_REPAIR_SOURCE_EXTS = frozenset(
+    {".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts",
+     ".html", ".htm", ".xhtml", ".css", ".scss", ".less"})
+_FENCE_BY_EXT = {
+    ".py": "python", ".js": "javascript", ".mjs": "javascript",
+    ".cjs": "javascript", ".jsx": "javascript", ".ts": "typescript",
+    ".tsx": "typescript", ".mts": "typescript", ".cts": "typescript",
+    ".html": "html", ".htm": "html", ".xhtml": "html",
+    ".css": "css", ".scss": "css", ".less": "css",
+}
+_REPAIR_SOURCE_LIMIT = 20000
+
+
+def _repair_sources(root: Path, rels) -> dict[str, str]:
+    """Read every source file in `rels` that exists, as rel -> text.
+
+    Covers frontend sources as well as Python: a failing `npm test` or a
+    frontend contract check is repaired against the files that actually
+    failed, not an empty source map."""
+    out: dict[str, str] = {}
+    for rel in rels:
+        rel = str(rel)
+        ext = Path(rel).suffix.lower()
+        if ext not in _REPAIR_SOURCE_EXTS:
+            continue
+        p = root / rel
+        if not p.is_file():
+            continue
+        try:
+            text = fileio.read_text(p)
+        except OSError:
+            continue
+        if len(text) > _REPAIR_SOURCE_LIMIT:
+            text = (text[:_REPAIR_SOURCE_LIMIT]
+                    + "\n... (file truncated here)\n")
+        out[rel] = text
     return out
 
 
@@ -3330,14 +3524,17 @@ def _fix_from_output(client, cfg, idx: Index, py_rels, project_name: str,
                      backup_dir, label: str, output: str,
                      verbose: bool = True) -> int:
     """Ask the model to repair one failed check from its output. Returns the
-    number of applied fix blocks."""
+    number of applied fix blocks. `py_rels` is every project source path (the
+    name is historical); frontend sources are included so a failing JS/TS or
+    web check gets a real repair prompt instead of an empty source map."""
     from .agent import ANSWER_SYSTEM
 
-    sources = _py_sources(idx.root, py_rels)
+    sources = _repair_sources(idx.root, py_rels)
     if not sources:
         return 0
     files = "\n\n".join(
-        f"### {rel}\n```python\n{text}\n```"
+        f"### {rel}\n```{_FENCE_BY_EXT.get(Path(rel).suffix.lower(), 'text')}"
+        f"\n{text}\n```"
         for rel, text in sorted(sources.items()))
     user = (
         f"TASK\n{project_name}: make this check pass.\n\n"
@@ -3404,8 +3601,13 @@ def verify_and_fix(client, cfg, idx: Index, py_rels, project_name: str,
         if verbose:
             print(f"\n  [verify failed ({label}); repairing, "
                   f"{attempt + 1}/{rounds}]", file=sys.stderr)
-        if not _fix_from_output(client, cfg, idx, py_rels, project_name,
-                                backup_dir, label, last, verbose):
+        applied = _fix_from_output(client, cfg, idx, py_rels, project_name,
+                                   backup_dir, label, last, verbose)
+        # C2-B5: one repair attempt that produced no usable block is not the
+        # end of the budget -- the next attempt can still fix the check. Spend
+        # every `rounds` attempt before giving up; only the final no-op repair
+        # ends the loop early (there is nothing new to re-check).
+        if not applied and attempt + 1 >= rounds:
             return False, last
     return False, last
 

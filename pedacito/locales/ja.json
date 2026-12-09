@@ -1646,5 +1646,8 @@
   "gui.trace.thinking_decisions": "ワークパッケージごとの思考決定",
   "settings.thinking_level_hint": "このプロファイルの既定思考レベル（モデル機能でフィルタリング）。",
   "settings.max_thinking_level_hint": "設定・CLI・GUI・オーケストレーター全体に適用される思考レベルの厳格な上限。",
-  "settings.allow_orchestrator_override_hint": "オーケストレーターが max_thinking_level の範囲内でタスクやユーザー指示ごとに思考レベルを調整することを許可します。"
+  "settings.allow_orchestrator_override_hint": "オーケストレーターが max_thinking_level の範囲内でタスクやユーザー指示ごとに思考レベルを調整することを許可します。",
+  "gui.thinking.clamped_option": "{level} (→ {max})",
+  "gui.thinking.clamped_option_title": "max_thinking_level に制限: {max}",
+  "gui.campaign.st_done": "完了"
 }
