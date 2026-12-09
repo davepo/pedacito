@@ -17,10 +17,13 @@ cycles.  All cross-module imports happen lazily inside the resolver.
 
 ``resolve_thinking_spec`` walks the layers highest-priority first:
 
-    1. model card            (a *verified* card wins; a card that recorded an
-                              explicit negative probe -- ``thinking_verified``
-                              false plus "no reasoning observed" -- resolves to
-                              ``none`` with ``source="card_unverified"``)
+    1. model card            (a *verified* card wins outright; a calibrated
+                              card -- valid ``thinking_mode`` plus non-empty
+                              ``supported_thinking_levels`` -- is preserved
+                              even when ``thinking_verified`` is false, with
+                              ``source="card_unverified"``; only a card that
+                              recorded ``none`` / empty levels resolves to
+                              ``none``)
     2. live server metadata  (Ollama ``/api/show`` ``thinking``, etc.)
     3. family & provider DB  (``arch_defaults.arch_thinking_spec`` then
                               ``providers.provider_thinking_spec``)
@@ -378,16 +381,35 @@ def _is_negative_probe_card(card: Any) -> bool:
 
 
 def _spec_from_unverified_card(card: Any) -> ThinkingSpec | None:
-    """Layer 1b: a calibrated *negative* probe result, resolved to ``none``.
+    """Layer 1b: a calibrated card whose live probe could not confirm reasoning.
 
-    A card that recorded ``thinking_verified=False`` with a "no reasoning
-    observed" hint is an explicit non-thinking verdict: resolve consistently to
-    ``none`` (source ``card_unverified``, carrying the probe hint) instead of
-    falling through to name-based family guessing, which could otherwise show
-    contradictory controls for sibling models that only differ by name.
+    ``probe_thinking_control`` records ``thinking_verified=False`` and appends
+    "no reasoning observed during probe" when the live A/B probe saw no
+    separate reasoning channel. That card is still *calibrated*: it carries the
+    ``thinking_mode`` / ``supported_thinking_levels`` the resolver chose, and a
+    server that answers reasoning in-band (Lemonade) simply does not emit a
+    separate ``reasoning_content`` block. So preserve the card's recorded mode,
+    levels, wire mechanism and hint (``source="card_unverified"``,
+    ``verified=False``) instead of collapsing them to ``none`` -- which would
+    hide the thinking dropdown and ``/think`` for Qwen3.5-family models.
+
+    Only collapse to ``none`` when the card itself recorded ``thinking_mode``
+    ``"none"`` (or empty ``supported_thinking_levels``).
     """
     if not _is_negative_probe_card(card):
         return None
+    mode = str(card.get("thinking_mode") or "").strip()
+    levels = coerce_thinking_levels(card.get("supported_thinking_levels"))
+    if mode in THINKING_MODES and mode != "none" and levels:
+        return ThinkingSpec(
+            mode=mode,
+            levels=levels,
+            default=_coerce_default(card.get("thinking_default"), mode, levels),
+            wire_hint=str(card.get("thinking_wire_mechanism") or "none"),
+            source="card_unverified",
+            verified=False,
+            ui_hint=str(card.get("thinking_ui_hint") or "").strip(),
+        )
     return ThinkingSpec(
         mode="none",
         levels=(),
@@ -417,6 +439,18 @@ def _spec_from_server_metadata(meta: Any) -> ThinkingSpec | None:
     return _build_spec(meta, source="server_metadata")
 
 
+# Qwen3.5-family models rebranded without the "qwen" stem (Lemonade's Qwopus
+# line, e.g. ``Qwopus3.5-9B-Coder`` / ``Qwopus3-8B``). ``ARCH_LIBRARY`` only
+# knows the "qwen3.5" / "qwen4" spellings, so Layer 3 must match this alias
+# too, or Qwopus cards fall through to ``none`` before calibration.
+_QWEN35_FAMILY_ALIAS = "qwopus"
+
+
+def _is_qwen35_family_alias(model_id: str) -> bool:
+    name = str(model_id or "").lower().replace("_", ".").replace("-", ".")
+    return bool(name) and _QWEN35_FAMILY_ALIAS in name
+
+
 def _spec_from_family_and_provider(model_id: str, base_url: str, provider: str,
                                    arch_info: Any,
                                    family_spec: Any = None) -> ThinkingSpec | None:
@@ -424,6 +458,11 @@ def _spec_from_family_and_provider(model_id: str, base_url: str, provider: str,
     if family_spec and str(family_spec.get("mode") or "") in THINKING_MODES:
         return _build_spec(family_spec, source="family_db")
     if model_id:
+        if _is_qwen35_family_alias(model_id):
+            return _build_spec(
+                {"mode": "toggle", "levels": ("off", "on"), "default": "on",
+                 "wire_hint": "chat_template_kwargs"},
+                source="family_db")
         try:
             from . import arch_defaults
             spec = arch_defaults.arch_thinking_spec(model_id, info=arch_info)
@@ -472,11 +511,13 @@ def resolve_thinking_spec(model_id: str = "", *, base_url: str = "",
                           fetch_server_metadata: bool = False) -> ThinkingSpec:
     """Resolve a model's thinking capability, highest-priority layer first.
 
-    1. model card: a *verified* card wins outright (Layer 1); a card that
-       recorded an explicit *negative* probe (``thinking_verified=False`` plus
-       a "no reasoning observed" hint) is authoritative too and resolves to
-       ``none`` (``source="card_unverified"``) so name guessing cannot
-       contradict the live probe (F-08);
+    1. model card: a *verified* card wins outright (Layer 1); a calibrated
+       card with a valid ``thinking_mode`` and ``supported_thinking_levels``
+       is preserved even when ``thinking_verified=False`` (e.g. "no reasoning
+       observed during probe"), with ``source="card_unverified"`` -- a probe
+       that saw no separate reasoning channel does not undo the recorded
+       toggle/levels control. Only a card that recorded ``none`` / empty
+       levels resolves to ``none``;
     2. live server metadata (``server_metadata``, optionally fetched when
        ``fetch_server_metadata`` and ``(base_url, model_id, server_kind)`` are
        all provided -- never on by default so callers stay offline-safe);

@@ -25,6 +25,7 @@ from .validate_targets import (
     _validate,
     binary_asset_text_refusal,
     fragment_refusal,
+    generated_asset_text_skip,
     resolve_inside,
 )
 
@@ -62,6 +63,12 @@ def _apply_external_group(root_resolved: Path, rel: str, group: list[Edit],
     never coerced into the project and never bypasses external security.
     """
     # Refuse a binary asset extension: a text edit can never produce one.
+    # B8: an asset this run already produced with `generate_image` is
+    # already correct, so a text block for it is a no-op skip, not a refusal.
+    generated = getattr(cfg, "_task_generated_images", None) or ()
+    skip = generated_asset_text_skip(rel, generated)
+    if skip:
+        return Result(True, rel, skip)
     refusal = binary_asset_text_refusal(rel)
     if refusal:
         return Result(False, rel, refusal)
@@ -250,7 +257,16 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
     # asset. Refuse creation AND modification of any such path, leaving the
     # filesystem untouched. Deletes were already split out above, so an
     # explicit `DELETE_FILE` on a binary asset can still be policy-checked.
+    # B8: a binary path `generate_image` already wrote in THIS run is not
+    # refused and not rewritten -- the bytes are correct, so the block is a
+    # satisfied no-op (an informational Result, never a failure).
+    generated = getattr(cfg, "_task_generated_images", None) or ()
     for rel in list(groups):
+        skip = generated_asset_text_skip(rel, generated)
+        if skip:
+            results.append(Result(True, rel, skip))
+            del groups[rel]
+            continue
         refusal = binary_asset_text_refusal(rel)
         if refusal:
             results.append(Result(False, rel, refusal))

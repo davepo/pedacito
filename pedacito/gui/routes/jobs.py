@@ -143,7 +143,14 @@ def _gui_sessions(q, body=None):
 @post("/api/gui/sessions/new")
 def _gui_sessions_new(q, body=None):
     title = str((body or {}).get("title") or "").strip()[:120]
-    st = REGISTRY.create_session(title=title)
+    # B14: honour an optional `profile` so a new tab is bound to the requested
+    # profile's isolated session/LLMClient (validated here, never silently
+    # falling back to the current/default tab's profile).
+    profile = str((body or {}).get("profile") or "").strip()
+    try:
+        st = REGISTRY.create_session(title=title, profile=profile)
+    except (ValueError, config_mod.ConfigError) as exc:
+        return 400, {"ok": False, "detail": str(exc)}
     return 200, {"ok": True, "session_id": st.session_id,
                  "sessions": REGISTRY.list_summaries()}
 

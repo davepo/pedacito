@@ -797,7 +797,11 @@ def diffs_from_results(results, root=None, clauses=None,
     clauses = clauses or {}
     out: list[FileDiff] = []
     for r in results:
-        if not r.ok or not r.sha:
+        # B3: an external CREATE carries an empty sha (its preimage is the
+        # empty string) but a non-empty `after`; only drop results that failed
+        # or have no reviewed content at all. The old `not r.sha` test silently
+        # discarded a review-mode external create before it reached the page.
+        if not r.ok or (not r.sha and not r.after):
             continue
         if security.is_sensitive_path(r.file) or any(
                 security.is_sensitive_path(old) for old in r.renames_from):

@@ -2680,8 +2680,16 @@ def _cmd_config(args, cfg) -> int:
 
     # WP-8106: security-hygiene lint -- flag plaintext inline api_key values
     # and recommend api_key_env / keyring so a secret never sits in the file.
-    for warning in _plaintext_key_lint(cfg):
-        print(f"[security] {warning}", file=sys.stderr)
+    security_warnings = _plaintext_key_lint(cfg)
+    if security_warnings:
+        # The model card / resolved settings went to stdout (block-buffered
+        # when piped) and the lint goes to stderr. Flush stdout first and start
+        # the warnings on a fresh line, so `pdc config --check 2>&1` cannot
+        # splice `[security]` onto the last card line (B11).
+        print(file=sys.stdout)
+        sys.stdout.flush()
+        for warning in security_warnings:
+            print(f"[security] {warning}", file=sys.stderr)
 
     print(f"\nConnecting to {cfg.base_url} ...")
     client = LLMClient(cfg)

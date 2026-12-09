@@ -69,6 +69,7 @@ __all__ = [
     "SelfHostingGuardError",
     "check_self_hosting_safety",
     "current_git_branch",
+    "demote_running_wps",
     "list_campaigns",
     "load_campaign_journal",
     "make_journal_event_callback",
@@ -750,6 +751,50 @@ class CampaignJournal:
 # load / list / resume
 # --------------------------------------------------------------------------- #
 
+def demote_running_wps(journal: "CampaignJournal",
+                       *, to: str = "paused") -> list[str]:
+    """Demote every work package still ``running`` to a resumable status (B7).
+
+    Called when a campaign is paused (or a paused journal is loaded): a WP that
+    was mid-flight when the pause landed must not keep reporting ``running``
+    while the campaign status says ``paused``. A WP with partial progress (a
+    green ``checkpoint_id``) becomes ``to`` (default ``paused``); one with no
+    progress yet becomes ``pending``. The checkpoint id is always preserved so
+    a later resume is deterministic. Returns the demoted ``wp_id`` values.
+    """
+    demoted: list[str] = []
+    # Partial progress = a checkpoint id on the plan WP or its journal record.
+    progress: dict[str, bool] = {}
+    if journal.plan is not None:
+        for wp in journal.plan.work_packages:
+            wid = str(getattr(wp, "wp_id", "") or "")
+            if getattr(wp, "status", None) == "running":
+                progress[wid] = bool(getattr(wp, "checkpoint_id", None))
+    for wid, rec in journal.wp_records.items():
+        if rec.get("status") == "running":
+            progress[wid] = bool(progress.get(wid) or rec.get("checkpoint_id"))
+
+    def _target(wid: str) -> str:
+        return "pending" if not progress.get(wid) else to
+
+    if journal.plan is not None:
+        for wp in journal.plan.work_packages:
+            if getattr(wp, "status", None) != "running":
+                continue
+            wid = str(getattr(wp, "wp_id", "") or "")
+            wp.status = _target(wid)
+            if wid and wid not in demoted:
+                demoted.append(wid)
+
+    for wid, rec in journal.wp_records.items():
+        if rec.get("status") != "running":
+            continue
+        rec["status"] = _target(wid)
+        if wid not in demoted:
+            demoted.append(wid)
+    return demoted
+
+
 def load_campaign_journal(project_root: Path | str,
                           campaign_id: str) -> CampaignJournal:
     """Load a persisted campaign journal from disk.
@@ -794,6 +839,13 @@ def load_campaign_journal(project_root: Path | str,
                                                   or {}).items()},
         takeover_wp_id=str(data.get("takeover_wp_id") or ""),
     )
+    # B7: a paused campaign must never keep showing a WP as ``running``. A WP
+    # that was mid-flight when the pause landed (or a hard kill) is demoted to
+    # ``paused`` (or ``pending`` with no progress) on load so status/detail are
+    # accurate and resume is deterministic. Applied in-memory only; the next
+    # save (resume/run) persists it.
+    if journal.status == "paused":
+        demote_running_wps(journal)
     return journal
 
 
@@ -829,9 +881,11 @@ def prepare_resume(journal: CampaignJournal) -> dict[str, Any]:
     Any WP still ``running`` is transitioned to resumable: ``pending`` with its
     last green ``checkpoint_id`` preserved, or rolled back (checkpoint/worktree
     cleared) when it is dirty (an in-flight worktree, or no green checkpoint).
-    ``applied`` WPs are left untouched so completed work is never re-run.
+    A WP left ``paused`` (a clean pause mid-WP, B7) is also made resumable:
+    ``pending`` with its checkpoint preserved. ``applied`` WPs are left
+    untouched so completed work is never re-run.
 
-    Works whether or not ``journal.plan`` is attached: running entries in
+    Works whether or not ``journal.plan`` is attached: running/paused entries in
     ``journal.wp_records`` are recovered even when the plan is ``None``.
 
     Returns ``{"resumed": [...], "rolled_back": [...]}``.
@@ -840,19 +894,19 @@ def prepare_resume(journal: CampaignJournal) -> dict[str, Any]:
     rolled_back: list[str] = []
     handled: set[str] = set()
 
-    def _apply(wid: str, *, has_checkpoint: bool, dirty: bool) -> str:
+    def _resume(wid: str, *, note: str) -> None:
         rec = journal.wp_records.setdefault(wid, _empty_wp_record(wid))
-        if not dirty:
-            rec["status"] = "pending"
-            rec["error"] = (f"interrupted; resumable from checkpoint "
-                            f"{rec.get('checkpoint_id')}")
-            resumed.append(wid)
-            return "resumed"
+        rec["status"] = "pending"
+        rec["error"] = (f"{note}; resumable from checkpoint "
+                        f"{rec.get('checkpoint_id')}")
+        resumed.append(wid)
+
+    def _rollback(wid: str) -> None:
+        rec = journal.wp_records.setdefault(wid, _empty_wp_record(wid))
         rec.update(status="pending", checkpoint_id=None, ratchet_id=None,
                    worktree_path=None, worktree_branch=None,
                    error="interrupted mid-write; rolled back (dirty)")
         rolled_back.append(wid)
-        return "rolled_back"
 
     if journal.plan is not None:
         for wp in journal.plan.work_packages:
@@ -860,30 +914,47 @@ def prepare_resume(journal: CampaignJournal) -> dict[str, Any]:
             if not wid:
                 continue
             handled.add(wid)
-            if getattr(wp, "status", None) != "running":
+            status = getattr(wp, "status", None)
+            if status == "paused":
+                # B7: a cleanly paused WP is resumable from its checkpoint.
+                _resume(wid, note="paused")
+                wp.status = "pending"
+                wp.error = journal.wp_records[wid]["error"]
+                journal.record_wp(wp)
+                continue
+            if status != "running":
                 continue
             has_checkpoint = bool(getattr(wp, "checkpoint_id", None))
             dirty = bool(getattr(wp, "worktree_path", None)) or not has_checkpoint
-            kind = _apply(wid, has_checkpoint=has_checkpoint, dirty=dirty)
-            wp.status = "pending"
-            wp.error = journal.wp_records[wid]["error"]
-            if kind == "rolled_back":
+            if dirty:
+                _rollback(wid)
                 wp.checkpoint_id = None
                 wp.ratchet_id = None
                 wp.worktree_path = None
                 wp.worktree_branch = None
+            else:
+                _resume(wid, note="interrupted")
+            wp.status = "pending"
+            wp.error = journal.wp_records[wid]["error"]
             journal.record_wp(wp)
 
-    # Plan-less recovery: any running wp_record left over (covers plan is None
-    # and any record not present in the plan).
+    # Plan-less recovery: any running/paused wp_record left over (covers plan
+    # is None and any record not present in the plan).
     for wid, rec in list(journal.wp_records.items()):
         if wid in handled:
             continue
-        if rec.get("status") != "running":
+        status = rec.get("status")
+        if status == "paused":
+            _resume(wid, note="paused")
+            continue
+        if status != "running":
             continue
         has_checkpoint = bool(rec.get("checkpoint_id"))
         dirty = bool(rec.get("worktree_path")) or not has_checkpoint
-        _apply(wid, has_checkpoint=has_checkpoint, dirty=dirty)
+        if dirty:
+            _rollback(wid)
+        else:
+            _resume(wid, note="interrupted")
 
     if journal.status == "running":
         journal.status = "pending"

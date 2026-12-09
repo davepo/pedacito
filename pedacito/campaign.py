@@ -100,6 +100,31 @@ def _coerce_status(value: Any) -> WPStatus:
     return text if text in WP_STATUSES else "pending"  # type: ignore[return-value]
 
 
+# Sentinels a spec author writes for ``deps`` to mean "no dependencies"
+# (B6): ``none`` / ``-`` / ``n/a`` / ``null`` / ``[]`` / empty.
+_DEP_NONE_SENTINELS = frozenset({"", "none", "-", "n/a", "null", "[]"})
+
+
+def _normalise_deps(values: Any) -> list[str]:
+    """Normalise a ``deps``/``dependencies`` value to a list of real WP ids.
+
+    A spec author writes ``deps: none`` (or ``-``, ``n/a``, ``null``, ``[]``,
+    or leaves it empty) to mean "no dependencies"; those sentinels are dropped
+    instead of surfacing as an unknown-dependency ``CampaignDAGError`` (B6).
+    Order is preserved and duplicates removed.
+    """
+    if isinstance(values, str):
+        values = [p.strip() for p in values.split(",") if p.strip()]
+    out: list[str] = []
+    for value in (values or []):
+        text = str(value).strip()
+        if not text or text.lower() in _DEP_NONE_SENTINELS:
+            continue
+        if text not in out:
+            out.append(text)
+    return out
+
+
 def _now_iso() -> str:
     return (datetime.now(timezone.utc).isoformat(timespec="seconds")
             .replace("+00:00", "Z"))
@@ -181,7 +206,8 @@ class WorkPackage:
             title=str(data.get("title") or ""),
             description=str(data.get("description") or ""),
             target_files=_list("target_files"),
-            dependencies=_list("dependencies"),
+            dependencies=_normalise_deps(data.get("dependencies")
+                                         or data.get("deps")),
             mutex_groups=_list("mutex_groups"),
             profile_tier=str(data.get("profile_tier") or "worker_fast"),
             thinking_level=str(data.get("thinking_level") or ""),
@@ -829,7 +855,8 @@ def _spec_apply_key(wp: dict[str, Any], key: str, value: str) -> None:
     if low.startswith(("file", "target")):
         wp.setdefault("target_files", []).extend(_spec_split_list(value))
     elif low.startswith("dep"):
-        wp.setdefault("dependencies", []).extend(_spec_split_list(value))
+        wp.setdefault("dependencies", []).extend(
+            _normalise_deps(_spec_split_list(value)))
     elif low == "tier" or low.startswith("profile"):
         wp["profile_tier"] = " ".join(value.split())
     elif low.startswith("thinking"):
@@ -1520,6 +1547,80 @@ def resolve_wp_thinking_decision(
     return out
 
 
+# --------------------------------------------------------------------------- #
+# scoped stale-reference handling (B2)
+# --------------------------------------------------------------------------- #
+
+_STALE_AT_RE = re.compile(r"still referenced at\s+(.+?)\s*;", re.IGNORECASE)
+
+
+def _norm_scope_path(path: Any) -> str:
+    """A path key for scope comparison (slash-normalised, lower-cased)."""
+    return str(path or "").replace("\\", "/").strip().strip("/").lower()
+
+
+def _stale_ref_files(message: str) -> list[str]:
+    """The referencing files a stale-ref finding names in its message, parsed
+    from the ``... still referenced at f1:1, f2:2; ...`` clause."""
+    text = str(message or "")
+    match = _STALE_AT_RE.search(text)
+    if not match:
+        return []
+    files: list[str] = []
+    for token in match.group(1).split(","):
+        token = token.strip()
+        if not token:
+            continue
+        # Drop a trailing ``:line`` / ``:line-line`` suffix.
+        token = re.sub(r":\d+(?:-\d+)?$", "", token)
+        if token:
+            files.append(token)
+    return files
+
+
+def classify_stale_refs(findings, wp, *, index=None):
+    """Split ``stale`` verify findings by work-package scope (B2).
+
+    A stale-reference finding flags that a definition removed/renamed in one
+    file is still referenced elsewhere. In a file-scoped campaign WP those
+    "elsewhere" files split into two groups:
+
+    * **intra-WP** -- every referencing file is inside the WP's
+      ``target_files``: a real defect this WP must fix (hard error).
+    * **cross-WP** -- every referencing file is outside the WP's scope (owned
+      by another WP in the campaign): not this WP's defect, so it is downgraded
+      to a warning and returned as a handoff note for the owning WP.
+
+    A finding whose scope cannot be determined (or is mixed) is conservatively
+    kept as an error. Returns ``(intra, cross, handoff_notes)``.
+    """
+    scoped: set[str] = set()
+    for path in (getattr(wp, "target_files", None) or []):
+        scoped.add(_norm_scope_path(_resolve_target(index, path)))
+        scoped.add(_norm_scope_path(path))
+    scoped.discard("")
+
+    intra: list = []
+    cross: list = []
+    notes: list[str] = []
+    for finding in (findings or []):
+        if getattr(finding, "kind", "") != "stale":
+            continue
+        message = str(getattr(finding, "message", "") or "")
+        refs = _stale_ref_files(message)
+        if not refs:
+            intra.append(finding)
+            continue
+        in_scope = [r for r in refs if _norm_scope_path(r) in scoped]
+        out_scope = [r for r in refs if _norm_scope_path(r) not in scoped]
+        if out_scope and not in_scope:
+            cross.append(finding)
+            notes.append(f"{getattr(finding, 'file', '') or '?'}: {message}")
+        else:
+            intra.append(finding)
+    return intra, cross, notes
+
+
 def build_agent_wp_executor(cfg: Any, *, index: Any = None,
                             enforcer: Any = None) -> Callable[..., Any]:
     """Build a real ``wp_executor`` callable that runs one Pedacito task turn.
@@ -1660,6 +1761,25 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
             verification_failed = (
                 "verification failed: the work package's tests are red "
                 "([tests: FAILED])")
+
+        # B2: scope stale-reference findings to this WP. A cross-WP stale ref
+        # (the referencing file is owned by a later WP in the campaign) must
+        # not fail this package: record it as a handoff note for the owning WP
+        # instead. An intra-WP stale ref stays a hard verification failure.
+        intra_stale, cross_stale, stale_notes = classify_stale_refs(
+            getattr(tr, "findings", None), wp, index=idx)
+        if cross_stale:
+            if not isinstance(wp.micro_facts, dict):
+                wp.micro_facts = {}
+            previous = wp.micro_facts.get("_cross_wp_stale_refs") or []
+            wp.micro_facts["_cross_wp_stale_refs"] = list(
+                dict.fromkeys([*previous, *stale_notes]))
+        if intra_stale:
+            ok = False
+            rendered = "; ".join(f.render() for f in intra_stale)
+            verification_failed = (
+                (verification_failed + "; " if verification_failed else "")
+                + "stale references within this work package: " + rendered)
 
         stats = getattr(tr, "stats", {}) or {}
 
@@ -2854,6 +2974,7 @@ __all__ = [
     "WPExecutionContext",
     "approve_plan",
     "build_agent_wp_executor",
+    "classify_stale_refs",
     "compute_mutex_locks",
     "default_profile_tier",
     "default_test_command",

@@ -20,7 +20,7 @@ from typing import Any, Iterable
 
 from . import checkpoints as checkpoints_mod
 from .campaign_journal import (CampaignJournal, CampaignJournalError,
-                               _now_iso, list_campaigns,
+                               _now_iso, demote_running_wps, list_campaigns,
                                load_campaign_journal, prepare_resume)
 
 NOTE_MAX = 2000
@@ -312,6 +312,9 @@ def pause_campaign(root: Path | str, campaign_id: Any) -> dict[str, Any]:
     journal = _load(root, campaign_id)
     _refuse_finished(journal, "paused")
     journal.status = "paused"
+    # B7: a WP still running when the pause lands must not keep reporting
+    # "running" under a paused campaign; demote it (checkpoint preserved).
+    demote_running_wps(journal)
     _save(journal)
     return {"ok": True, "campaign_id": journal.campaign_id,
             "status": journal.status}
@@ -664,6 +667,8 @@ def takeover_campaign(root: Path | str, campaign_id: Any,
     _refuse_finished(journal, "taken over")
     journal.status = "paused"
     journal.takeover_wp_id = str(wp.wp_id)
+    # B7: demote any WP still running before persisting the takeover pause.
+    demote_running_wps(journal)
     journal.record_wp(wp)
     _save(journal)
     scope = str(Path(root).expanduser().resolve())

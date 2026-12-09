@@ -97,6 +97,113 @@ def _as_step_int(value, default: int) -> int:
         return default
 
 
+# `tool_generate_image`'s success summary names the saved project-relative
+# path. B8: that path was written by the image tool, so an answer-phase text
+# block for it is a no-op confirmation, not a corrupting edit.
+_GENERATED_IMAGE_RX = re.compile(
+    r"Generated image saved to (.+?) \([^()]*\)")
+
+# A numbered read header ("rel lines A-B:") is what credits the read ledger.
+# A skeleton view ("rel [module]  [lines A-B] -- SKELETON view ...") is a
+# successful read too, but its header does not match that pattern -- so the
+# file used to stay "unread" forever (B9).
+_SKELETON_HEAD_RX = re.compile(
+    r"^.+? \[[^\]]*\]\s+\[lines (\d+)-(\d+)\] -- SKELETON view")
+
+
+def note_generated_image(agent, obs: str) -> str:
+    """Record one `generate_image` output path in this task's run ledger.
+
+    Returns the normalised path when the observation is a successful image
+    save, else "". The set is shared with `cfg._task_generated_images` so the
+    answer/commit layers can tell an image this run produced (skip a text
+    block as already satisfied) from a foreign binary asset (still refuse)."""
+    m = _GENERATED_IMAGE_RX.search(str(obs or ""))
+    if not m:
+        return ""
+    rel = fileio.normalise_rel(m.group(1).strip())
+    if not rel:
+        return ""
+    key = fileio.path_key(rel)
+    store = getattr(agent, "_generated_images", None)
+    if not isinstance(store, set):
+        store = set()
+        agent._generated_images = store
+    store.add(key)
+    cfg_store = getattr(agent.cfg, "_task_generated_images", None)
+    if not isinstance(cfg_store, set):
+        cfg_store = set()
+        agent.cfg._task_generated_images = cfg_store
+    cfg_store.add(key)
+    return rel
+
+
+def _step_file_line_count(agent, rel: str) -> int:
+    """Lines of `rel` as tool_read will count them, 0 when unreadable."""
+    try:
+        lines = fileio.read_lines(agent.index.root / rel)
+    except OSError:
+        return 0
+    if lines and lines[-1] == "" and len(lines) > 1:
+        lines = lines[:-1]
+    return len(lines) if lines and lines != [""] else 0
+
+
+def clamp_read_step(agent, step: dict) -> tuple[dict, int, bool]:
+    """Clamp a plain-file `read` range to the file and to one deliverable page.
+
+    B9: `read src/constants.js L1-100` on a 57-line file must become a clean
+    `1-57` read that credits the read ledger. A whole-file range that is
+    larger than `max_read_lines` is narrowed to that page too: requesting the
+    full span makes `tool_read` return a SKELETON view whose header never
+    matched the ledger, so the model kept re-reading the same file and the
+    later edit was rejected as `unread`.
+
+    Returns ``(step, total_lines, page_cut)``; the step is the original dict
+    when no clamping applies. Only plain file reads are touched -- a symbol
+    read keeps its intentional skeleton/definition resolution."""
+    step = step if isinstance(step, dict) else {}
+    if str(step.get("action") or "").strip().lower() != "read":
+        return step, 0, False
+    if str(step.get("symbol") or "").strip():
+        return step, 0, False
+    raw_file = str(step.get("file") or "").strip()
+    if not raw_file:
+        return step, 0, False
+    rel = agent.index.resolve_file(raw_file) or fileio.normalise_rel(raw_file)
+    if not rel or not (agent.index.root / rel).is_file():
+        return step, 0, False
+    total = _step_file_line_count(agent, rel)
+    if total <= 0:
+        return step, 0, False
+    start = max(1, _as_step_int(step.get("start", 1), 1))
+    end = _as_step_int(step.get("end", 0), 0) or total
+    if start > total:
+        return step, total, False   # a genuinely out-of-range start stays an ERROR
+    new_end = min(end, total)
+    max_lines = max(1, int(getattr(agent.cfg, "max_read_lines", 200) or 200))
+    page_cut = new_end - start + 1 > max_lines
+    if page_cut:
+        new_end = start + max_lines - 1
+    if new_end == end and not page_cut:
+        return step, total, False
+    clamped = dict(step)
+    clamped["start"] = start
+    clamped["end"] = new_end
+    return clamped, total, page_cut
+
+
+def skeleton_read_range(obs: str) -> tuple[int, int] | None:
+    """The delivered range of a successful SKELETON read, or None."""
+    if "SKELETON view" not in str(obs or ""):
+        return None
+    m = _SKELETON_HEAD_RX.match(str(obs or ""))
+    if not m:
+        return None
+    start, end = int(m.group(1)), int(m.group(2))
+    return (start, end) if start <= end else None
+
+
 def inverted_read_range_error(step: dict) -> str:
     """The corrective observation for a `read` whose range is inverted.
 
@@ -1098,6 +1205,13 @@ def run_gather(agent, task: str, verbose: bool = True,
     agent.cfg._backup_dir = backup_dir
     if not is_repair:
         agent._failed_hypotheses = []
+    # B8: image paths this task wrote with `generate_image`. A repair reuses
+    # the set (the image was produced by the same task); a fresh task resets.
+    if (not is_repair
+            or not isinstance(getattr(agent.cfg, "_task_generated_images",
+                                      None), set)):
+        agent.cfg._task_generated_images = set()
+    agent._generated_images = agent.cfg._task_generated_images
     root = agent.index.root
     agent.cfg._root = str(root)
     agent.cfg._is_git = gitinfo.is_repo(root)
@@ -1815,6 +1929,15 @@ def run_gather(agent, task: str, verbose: bool = True,
         stepjson = {k: v for k, v in stepjson.items() if v is not None}
         action = str(stepjson.get("action") or "").strip()
         why = str(stepjson.get("reasoning") or "").strip()
+        # B9: clamp a plain-file read to the real EOF (and to one deliverable
+        # page) before its signature is computed, so `L1-100` on a 57-line
+        # file is the same successful `1-57` read every time and its range is
+        # credited to the read ledger.
+        read_total = 0
+        read_page_cut = False
+        if action == "read":
+            stepjson, read_total, read_page_cut = clamp_read_step(
+                agent, stepjson)
         if plain and not action:
             # A plain-word reply with no recognisable action: re-ask once
             # with the exact format, then give up and move to the answer.
@@ -2358,6 +2481,14 @@ def run_gather(agent, task: str, verbose: bool = True,
             # wording is flagged (small models are suggestible).
             obs = safety.frame(action, obs, agent.cfg)
             obs = agent._cap_observation(action, obs)
+            if action == "generate_image" and not obs.startswith("ERROR"):
+                note_generated_image(agent, obs)
+            if read_page_cut and read_total and not obs.startswith("ERROR"):
+                obs += (f"\n[This file has {read_total} lines total; this "
+                        f"read showed lines {stepjson.get('start')}-"
+                        f"{stepjson.get('end')}. Use "
+                        f"next_start={int(stepjson.get('end') or 0) + 1} "
+                        f"for the rest.]")
             if action in _CACHEABLE_ACTIONS and not obs.startswith("ERROR"):
                 ran[sig] = (step, agent.index.generation, agent.fold_count,
                             mutations)
@@ -2419,6 +2550,26 @@ def run_gather(agent, task: str, verbose: bool = True,
                            "[already read; this range contains no new "
                            "source. Do not repeat it -- choose `done` or "
                            "a different file/range.]")
+            elif action == "read" and not str(
+                    stepjson.get("symbol") or "").strip():
+                # B9 fallback: a whole-file read that still came back as a
+                # SKELETON view is a SUCCESSFUL read of that file. Credit its
+                # range to the ledger so a later edit is never rejected as
+                # "this file was never read", and count it as one progress
+                # step instead of re-reading the same file to the lease.
+                skel = skeleton_read_range(obs)
+                if skel:
+                    raw = str(stepjson.get("file") or "").strip()
+                    rel = (agent.index.resolve_file(raw)
+                           or fileio.normalise_rel(raw))
+                    if rel:
+                        key = _norm_key(rel)
+                        s_, e_ = skel
+                        spans.setdefault(key, []).append((s_, e_))
+                        step_progress = True
+                        if agent.requirements:
+                            agent.requirements.observe_read(
+                                rel, s_, e_, obs, agent.index)
             if not duplicate_read:
                 did_read = True
                 read_nudged = False     # progress re-arms the coverage nudge
