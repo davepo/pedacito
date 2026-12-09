@@ -306,6 +306,17 @@ def _span_payload(ev: dict) -> dict[str, Any]:
             out[safe_key] = val
         else:
             out[safe_key] = _redact(str(val))[:MAX_PAYLOAD_STR]
+    # H3: surface the structured thinking-policy and semantic-routing telemetry
+    # on the span itself, so the Execution Trace Inspector shows them per-span
+    # (`cost`/`thinking_level` already flow through as scalar fields above).
+    tp = _event_thinking_policy(ev)
+    if tp:
+        out["thinking_policy"] = tp
+    routed = _event_routing(ev)
+    if routed:
+        block = {k: v for k, v in routed.items() if k != "thinking_policy"}
+        if block:
+            out["routing"] = block
     return out
 
 

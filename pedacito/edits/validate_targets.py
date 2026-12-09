@@ -111,6 +111,31 @@ def resolve_inside(root_resolved: Path, rel: str) -> Path | None:
     return p
 
 
+def is_external_edit_target(root_resolved: Path, rel: str) -> bool:
+    """True when `rel` is an explicit absolute/`~` path that resolves OUTSIDE
+    the project root (an external edit target, WP-8521 BUG-015).
+
+    Only a genuine absolute (or `~`-expanded) path that resolves outside the
+    root qualifies, so it can be routed through the ``CAT_EXTERNAL_WRITE``
+    pipeline (``commit_batch._apply_external_group``) instead of being refused
+    as an escape. A project-relative path -- INCLUDING a relative traversal
+    such as ``../../etc/passwd`` -- is NOT external: it stays on the ordinary
+    in-root path, where the containment guard must keep refusing it. An
+    absolute path that stays inside the root (the model spelled a project
+    file with its full path) is also an ordinary in-root edit, not an
+    external one.
+    """
+    raw = str(rel or "").strip()
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        return False
+    try:
+        p.resolve().relative_to(root_resolved)
+        return False
+    except (OSError, ValueError):
+        return True
+
+
 _DEF_NAME_RE = re.compile(
     r"^[ \t]*(?:export\s+)?(?:async\s+)?"
     r"(?:def|function|class|func|type)\s+"

@@ -89,13 +89,23 @@ def _trace_runs(q, body=None):
 _LATEST_RUN_ALIASES = ("", "last", "latest")
 
 def _resolve_latest_run(root, session_id: str) -> str:
-    """The newest non-empty run the trace picker lists: this session's first,
-    then any session's, so `latest` shows what the picker shows at the top."""
+    """The newest non-empty run the trace picker lists, scoped to `session_id`
+    first: a GUI tab's runs are keyed `<tab-id>-<8hex>` (one per turn), so an
+    exact match is not enough -- a run *belongs* to the tab when its id equals
+    the tab id or starts with `<tab-id>-`. Falls back to the global latest only
+    when the session has no runs yet, so a hosted GUI tab no longer shows a CLI
+    `generate_image` run."""
     from .. import trace_store
-    for scope in (session_id or "", ""):
-        runs = trace_store.list_trace_runs(Path(root), session_id=scope, limit=1)
-        if runs and runs[0].get("run_id"):
-            return str(runs[0]["run_id"])
+    sid = str(session_id or "").strip()
+    if sid:
+        runs = trace_store.list_trace_runs(Path(root), session_id="", limit=200)
+        for row in runs:
+            rid = str(row.get("run_id") or "")
+            if rid == sid or rid.startswith(sid + "-"):
+                return rid
+    runs = trace_store.list_trace_runs(Path(root), session_id="", limit=1)
+    if runs and runs[0].get("run_id"):
+        return str(runs[0]["run_id"])
     return "last"
 
 

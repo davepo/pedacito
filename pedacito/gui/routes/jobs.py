@@ -536,6 +536,16 @@ def _chat_route_payload(decision) -> dict:
 
 @post("/api/run")
 def _run(q, body):
+    # H1: honour the JSON body's `session_id` (the header/query, already bound
+    # by the HTTP layer, still wins when both are present).
+    sid, err = gui_core.resolve_post_session(body)
+    if err is not None:
+        return err
+    with gui_core.use_session_scope(sid):
+        return _run_impl(q, body)
+
+
+def _run_impl(q, body):
     mode = str(body.get("mode", "") or "").strip().lower()
     if mode in ("auto-route", "plan"):
         prompt = str(body.get("text") or body.get("prompt") or "")
@@ -586,6 +596,16 @@ def _chat(q, body):
     resolved route metadata. Legacy `/api/ask`, `/api/auto`, `/api/run`,
     `/api/new` and `/api/how` keep their exact behaviour.
     """
+    # H1: route the intent on the addressed session (body `session_id`), not
+    # silently on the default tab.
+    sid, err = gui_core.resolve_post_session(body)
+    if err is not None:
+        return err
+    with gui_core.use_session_scope(sid):
+        return _chat_impl(q, body)
+
+
+def _chat_impl(q, body):
     from .. import intent_router
     prompt = str(body.get("prompt") or body.get("text") or "").strip()
     if not prompt:

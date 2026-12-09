@@ -97,7 +97,7 @@ _TIMELINE_FIELDS = (
     "cache_read_tokens", "duration_ms", "elapsed_ms", "seconds",
     "prefix_hash", "prefix_message_count", "model", "provider", "site",
     "finish", "reason", "decision", "kinds", "run_id", "section_count",
-    "schema_actions",
+    "schema_actions", "cost", "thinking_level",
     "router_backend", "router_model", "router_route", "router_specialty",
     "router_confidence", "router_latency_ms", "router_fallback_reason",
     "wp_id", "campaign_id", "requested_level", "effective_level",

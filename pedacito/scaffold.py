@@ -2183,6 +2183,39 @@ def _py_is_placeholder(stmt) -> bool:
     return False
 
 
+_DOC_EXTS = (".md", ".markdown")
+_DOC_SECTION_RE = re.compile(r"(?m)^#{2,6}\s+\S")
+_DOC_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+
+
+def _doc_is_stub(rel: str, text: str) -> bool:
+    """True when a documentation file is still the skeleton placeholder (H5).
+
+    `apply_skeleton` writes a bare header for every planned `.md` (the file's
+    own path plus a one-line purpose), and the build/docs pass is meant to
+    replace it. A short title-plus-placeholder body has no real section, so it
+    must never be mistaken for "already complete": doing that left `pdc new`
+    with a 3-line `README.md` stub. Real documentation with a `##` section is
+    accepted regardless of length."""
+    if Path(rel).suffix.lower() not in _DOC_EXTS:
+        return False
+    raw = text or ""
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        return True
+    # The bare skeleton header uses the file's own path as its opening line.
+    if lines[0] in (rel, Path(rel).name):
+        return True
+    # A title followed only by an HTML comment is a placeholder, not docs.
+    body = "\n".join(lines[1:])
+    if body and not _DOC_HTML_COMMENT_RE.sub("", body).strip():
+        return True
+    # A handful of lines without a single real section is a stub.
+    if len(lines) <= 5 and not _DOC_SECTION_RE.search(raw):
+        return True
+    return False
+
+
 def _stub_is_implemented(rel: str, purpose: str, text: str) -> bool:
     """Whether `rel`'s content is substantive enough that a zero-edit build
     reply can be honest: not the bare skeleton header, has real code lines,
@@ -2192,6 +2225,8 @@ def _stub_is_implemented(rel: str, purpose: str, text: str) -> bool:
     implemented" in every body (INTERFACE_SYSTEM), so that marker still
     present means the file is a stub."""
     if not text.strip():
+        return False
+    if _doc_is_stub(rel, text):
         return False
     if text.strip() == _header(rel, purpose).strip():
         return False
@@ -2263,6 +2298,8 @@ def _is_complete_non_stub_file(rel: str, text: str) -> bool:
     files defer to the same substance check the zero-edit reply uses."""
     if not text or not text.strip():
         return False
+    if _doc_is_stub(rel, text):
+        return False
     if _COMPLETE_STUB_MARKER_RE.search(text):
         return False
     if _COMPLETE_PLACEHOLDER_LINE_RE.search(text):
@@ -2325,65 +2362,75 @@ def build_pass(client, cfg, idx, plan: Plan, target: PlannedFile,
     from .testlinks import classify
 
     stub = fileio.read_text(idx.root / target.path, errors="replace")
-    spec = plan.spec.text if plan.spec else ""
-    budget = getattr(cfg, "max_spec_chars", MAX_SPEC_CHARS) // 2
-    # A test file is written against the implementation AS IT EXISTS ON DISK:
-    # the compact contract map truncates entries and omits methods/constants,
-    # so test targets get the full exact-symbol listing instead (no guessed
-    # `ClassName.main` for a module-level def, no log/ln mix-ups).
-    is_test = classify(target.path)[0]
-    if is_test:
-        api = (_test_interface_map(idx, plan, cfg, target.path)
-               or _interface_map(idx, plan, cfg) or "(nothing yet)")
-        api_header = ("PUBLIC API (exact symbols the implementation files "
-                      "expose on disk)")
+    is_doc = Path(target.path).suffix.lower() in _DOC_EXTS
+    if is_doc:
+        # H5: a documentation target is an empty-SEARCH whole-file rewrite, not
+        # a code interface to fill in. The docs contract keeps a README stub
+        # from being "built" into code-shaped prose and mandates the real
+        # sections (overview, quick start, tests) a reader needs.
+        messages = _docs_build_messages(plan, target, idx, cfg, stub)
+        if repair_note:
+            messages[-1]["content"] += "\n\n" + repair_note
     else:
-        api = _interface_map(idx, plan, cfg) or "(nothing yet)"
-        api_header = "PUBLIC API (signatures every file imports by)"
-    ctx = [
-        f"PROJECT: {plan.project_name}",
-        "",
-        f"SPECIFICATION\n{spec[:budget]}",
-        "",
-        "FILE TREE\n" + "\n".join(
-            f"  {f.path}" + ("  <- YOU ARE IMPLEMENTING THIS ONE" if f.path == target.path
-                             else f"  -- {f.purpose}" if f.purpose else "")
-            for f in plan.files),
-        "",
-        api_header + "\n" + api,
-        "",
-        f"YOUR FILE: {target.path}",
-        f"It currently contains this stubbed interface:\n```python\n{stub}\n```",
-        "",
-        "Implement it now, as one search/replace block that replaces the stub "
-        "with the same signatures and real, working bodies.",
-    ]
-    if done:
-        ctx.insert(-2, "DONE SO FAR: " + ", ".join(done) + "\n")
-    if is_test:
-        ctx.append("")
-        ctx.append("Test these exact symbols: import and call them as listed "
-                   "-- a module-level def main() is called as main(), never "
-                   "ClassName.main; do not invent methods or confuse "
-                   "similarly named functions (log vs ln have different "
-                   "semantics). Where the app has UI, drive the real "
-                   "button/key handlers end to end (press -> equals -> "
-                   "display state), not just isolated math helpers.")
-        if (_is_js_test_path(target.path)
-                and _is_node_js_project(plan, idx.root)):
-            ctx.append("This is a Node.js test (package.json uses "
-                       "`node --test` / `type: module`): import `test` from "
-                       "`node:test` and assertions from `node:assert/strict`. "
-                       "Never use `Deno.test` or Deno std imports, and do not "
-                       "touch browser globals (`localStorage`, `document`, "
-                       "`window`) unless the code under test supplies a shim.")
-    if repair_note:
-        ctx.append("")
-        ctx.append(repair_note)
-    messages = [
-        {"role": "system", "content": BUILD_SYSTEM + "\n\n" + ANSWER_SYSTEM},
-        {"role": "user", "content": "\n".join(ctx)},
-    ]
+        spec = plan.spec.text if plan.spec else ""
+        budget = getattr(cfg, "max_spec_chars", MAX_SPEC_CHARS) // 2
+        # A test file is written against the implementation AS IT EXISTS ON DISK:
+        # the compact contract map truncates entries and omits methods/constants,
+        # so test targets get the full exact-symbol listing instead (no guessed
+        # `ClassName.main` for a module-level def, no log/ln mix-ups).
+        is_test = classify(target.path)[0]
+        if is_test:
+            api = (_test_interface_map(idx, plan, cfg, target.path)
+                   or _interface_map(idx, plan, cfg) or "(nothing yet)")
+            api_header = ("PUBLIC API (exact symbols the implementation files "
+                          "expose on disk)")
+        else:
+            api = _interface_map(idx, plan, cfg) or "(nothing yet)"
+            api_header = "PUBLIC API (signatures every file imports by)"
+        ctx = [
+            f"PROJECT: {plan.project_name}",
+            "",
+            f"SPECIFICATION\n{spec[:budget]}",
+            "",
+            "FILE TREE\n" + "\n".join(
+                f"  {f.path}" + ("  <- YOU ARE IMPLEMENTING THIS ONE" if f.path == target.path
+                                 else f"  -- {f.purpose}" if f.purpose else "")
+                for f in plan.files),
+            "",
+            api_header + "\n" + api,
+            "",
+            f"YOUR FILE: {target.path}",
+            f"It currently contains this stubbed interface:\n```python\n{stub}\n```",
+            "",
+            "Implement it now, as one search/replace block that replaces the stub "
+            "with the same signatures and real, working bodies.",
+        ]
+        if done:
+            ctx.insert(-2, "DONE SO FAR: " + ", ".join(done) + "\n")
+        if is_test:
+            ctx.append("")
+            ctx.append("Test these exact symbols: import and call them as listed "
+                       "-- a module-level def main() is called as main(), never "
+                       "ClassName.main; do not invent methods or confuse "
+                       "similarly named functions (log vs ln have different "
+                       "semantics). Where the app has UI, drive the real "
+                       "button/key handlers end to end (press -> equals -> "
+                       "display state), not just isolated math helpers.")
+            if (_is_js_test_path(target.path)
+                    and _is_node_js_project(plan, idx.root)):
+                ctx.append("This is a Node.js test (package.json uses "
+                           "`node --test` / `type: module`): import `test` from "
+                           "`node:test` and assertions from `node:assert/strict`. "
+                           "Never use `Deno.test` or Deno std imports, and do not "
+                           "touch browser globals (`localStorage`, `document`, "
+                           "`window`) unless the code under test supplies a shim.")
+        if repair_note:
+            ctx.append("")
+            ctx.append(repair_note)
+        messages = [
+            {"role": "system", "content": BUILD_SYSTEM + "\n\n" + ANSWER_SYSTEM},
+            {"role": "user", "content": "\n".join(ctx)},
+        ]
     max_tokens = getattr(cfg, "max_tokens_build", 8000)
 
     reply = client.chat(messages, max_tokens=max_tokens, stream=verbose,
@@ -2423,6 +2470,14 @@ def build_pass(client, cfg, idx, plan: Plan, target: PlannedFile,
                            _NOOP_MSG + ": the file already satisfies the "
                            "interface (model declared no edits needed and the "
                            "content on disk parses clean)")], reply
+        # H5: never leave a documentation stub behind just because the model
+        # returned no block. The docs path's deterministic README fallback is
+        # grounded in the files on disk, so the reader still gets real content.
+        if is_doc and _write_fallback_readme(idx, plan, cfg, target.path,
+                                             verbose):
+            return [Result(False, target.path,
+                           "model returned no edit block for the documentation "
+                           "file; deterministic fallback README written")], reply
         return [Result(False, target.path,
                        "model returned no edit block (a thinking model may have "
                        "spent the budget on its <think> block; try "
@@ -2622,12 +2677,11 @@ def _cli_source_for_docs(idx, plan: Plan, max_chars: int = 6000) -> str:
 
 
 def _readme_is_stub(text: str) -> bool:
-    """True when a README is still the skeleton placeholder (BUG-004): a
-    handful of lines and no section headers. Real documentation -- even a
-    short one with a `##` section -- is never overwritten by the fallback."""
-    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
-    return len(lines) <= 4 and not any(
-        ln.lstrip().startswith("## ") for ln in lines)
+    """True when a README is still the skeleton placeholder (BUG-004/H5): a
+    handful of lines with no section headers, or a title followed only by an
+    HTML comment. Real documentation -- even a short one with a `##` section --
+    is never overwritten by the fallback."""
+    return _doc_is_stub("README.md", text)
 
 
 def _fallback_readme_text(root: Path, plan: Plan, cfg) -> str:
@@ -2697,6 +2751,53 @@ def _write_fallback_readme(idx, plan: Plan, cfg, rel: str,
     return True
 
 
+def _docs_build_messages(plan: Plan, target: PlannedFile, idx, cfg,
+                         stub: str) -> list[dict]:
+    """The documentation prompt: a whole-file, empty-SEARCH rewrite grounded in
+    the real tree, API and CLI source. Shared by `build_docs` and a Markdown
+    target routed through `build_pass` (H5), so a README stub is always
+    rewritten against what was actually built."""
+    from .agent import ANSWER_SYSTEM
+
+    spec = plan.spec.text if plan.spec else ""
+    budget = getattr(cfg, "max_spec_chars", MAX_SPEC_CHARS) // 2
+    tree = "\n".join(
+        f"  {f.path}" + (f"  -- {f.purpose}" if f.purpose else "")
+        for f in plan.files)
+    api = _interface_map(idx, plan, cfg) or "(nothing yet)"
+    cli_src = _cli_source_for_docs(idx, plan)
+    sections = [
+        f"PROJECT: {plan.project_name}",
+        "",
+        f"SPECIFICATION\n{spec[:budget]}",
+        "",
+        "FILE TREE\n" + tree,
+        "",
+        "PUBLIC API (what the code actually exposes)\n" + api,
+    ]
+    if cli_src:
+        sections += [
+            "",
+            "CLI SOURCE (the real entry point -- every README command "
+            "example must use exactly these subcommands and flags)\n"
+            + cli_src,
+        ]
+    sections += [
+        "",
+        f"YOUR FILE: {target.path}",
+        f"Purpose: {target.purpose or 'project documentation'}",
+        f"It currently contains only this placeholder:\n```\n{stub}\n```",
+        "",
+        "Write the complete documentation now, describing what was "
+        "actually built. One search/replace block, empty SEARCH, the "
+        "full file in REPLACE.",
+    ]
+    return [
+        {"role": "system", "content": DOCS_SYSTEM + "\n\n" + ANSWER_SYSTEM},
+        {"role": "user", "content": "\n".join(sections)},
+    ]
+
+
 def build_docs(client, cfg, idx, plan: Plan, verbose: bool = True,
                backup_dir=None) -> dict:
     """Write the planned Markdown docs against the code that was actually
@@ -2707,8 +2808,6 @@ def build_docs(client, cfg, idx, plan: Plan, verbose: bool = True,
     same {done, noop, failed, skipped} shape so its results merge into the
     build summary and reach the exit code. A doc that comes back with no edit
     block is a failure (the file is still a stub), not an honest no-op."""
-    from .agent import ANSWER_SYSTEM
-
     docs = [f for f in plan.files
             if f.path.lower().endswith((".md", ".markdown"))]
     done: list[str] = []
@@ -2718,13 +2817,6 @@ def build_docs(client, cfg, idx, plan: Plan, verbose: bool = True,
     if not docs:
         return {"done": done, "noop": noop, "failed": failed, "skipped": skipped}
 
-    spec = plan.spec.text if plan.spec else ""
-    budget = getattr(cfg, "max_spec_chars", MAX_SPEC_CHARS) // 2
-    tree = "\n".join(
-        f"  {f.path}" + (f"  -- {f.purpose}" if f.purpose else "")
-        for f in plan.files)
-    api = _interface_map(idx, plan, cfg) or "(nothing yet)"
-    cli_src = _cli_source_for_docs(idx, plan)
     max_tokens = getattr(cfg, "max_tokens_build", 8000)
 
     for t in docs:
@@ -2735,36 +2827,7 @@ def build_docs(client, cfg, idx, plan: Plan, verbose: bool = True,
         if verbose:
             print(f"\n--- documenting {t.path} ---", file=sys.stderr)
         stub = fileio.read_text(path, errors="replace")
-        sections = [
-            f"PROJECT: {plan.project_name}",
-            "",
-            f"SPECIFICATION\n{spec[:budget]}",
-            "",
-            "FILE TREE\n" + tree,
-            "",
-            "PUBLIC API (what the code actually exposes)\n" + api,
-        ]
-        if cli_src:
-            sections += [
-                "",
-                "CLI SOURCE (the real entry point -- every README command "
-                "example must use exactly these subcommands and flags)\n"
-                + cli_src,
-            ]
-        sections += [
-            "",
-            f"YOUR FILE: {t.path}",
-            f"Purpose: {t.purpose or 'project documentation'}",
-            f"It currently contains only this placeholder:\n```\n{stub}\n```",
-            "",
-            "Write the complete documentation now, describing what was "
-            "actually built. One search/replace block, empty SEARCH, the "
-            "full file in REPLACE.",
-        ]
-        messages = [
-            {"role": "system", "content": DOCS_SYSTEM + "\n\n" + ANSWER_SYSTEM},
-            {"role": "user", "content": "\n".join(sections)},
-        ]
+        messages = _docs_build_messages(plan, t, idx, cfg, stub)
         try:
             reply = client.chat(messages, max_tokens=max_tokens, stream=verbose,
                                 disable_thinking=True)

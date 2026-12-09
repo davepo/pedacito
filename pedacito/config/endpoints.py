@@ -28,7 +28,12 @@ def kv_quant_bits(value: str) -> float | None:
         raise ConfigError(str(exc)) from exc
 
 
-_LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1", "")
+# Docker/Podman publish their host machine under these aliases from inside a
+# container. A model server reached this way runs on the SAME box as the agent,
+# so it must stay local (local-only protections and local tuning apply) rather
+# than being classified as a hosted API.
+_LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1", "",
+                "host.docker.internal", "host.containers.internal")
 
 
 def _hostname(base_url: str) -> str:

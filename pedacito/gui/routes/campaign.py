@@ -28,7 +28,9 @@ def _campaign_call(fn, *args, **kwargs):
 def _campaign_id(q, body):
     raw = (body or {}).get("campaign_id") or (body or {}).get("id")
     if raw is None and q:
-        raw = (q.get("id") or [""])[0]
+        # M5: accept both `?id=` and `?campaign_id=` (the web client posts the
+        # latter), across every campaign endpoint that shares this helper.
+        raw = (q.get("campaign_id") or q.get("id") or [""])[0]
     return str(raw or "").strip()
 
 
@@ -86,8 +88,12 @@ def _campaign_pause(q, body):
     root = _campaign_root()
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
-    return _campaign_call(
-        cockpit.pause_campaign, root, _campaign_id(q, body))
+    try:
+        result = cockpit.pause_campaign(root, _campaign_id(q, body))
+    except cockpit.CockpitError as exc:
+        return exc.status, {"ok": False, "detail": exc.detail}
+    _signal_campaign_job()
+    return 200, result
 
 
 def _release_stale_campaign_job(timeout: float = 5.0) -> None:
@@ -110,6 +116,45 @@ def _release_stale_campaign_job(timeout: float = 5.0) -> None:
     with STATE.lock:
         if STATE.job is job and job.active and job.cancelled:
             job.active = False
+
+
+def _signal_campaign_job() -> None:
+    """Signal a running campaign worker to stop promptly (H4).
+
+    ``pause_campaign`` / ``takeover_campaign`` only flip the on-disk journal;
+    the background worker keeps its current WP alive until it finishes, so an
+    immediate resume used to answer 409 (``job.active`` stayed True). Mark the
+    job cancelled and set its cancel_event/client so the in-flight LLM call
+    stops, and ``_release_stale_campaign_job`` can join/release the slot cleanly
+    on the next resume instead of 409.
+
+    Deliberately no KeyboardInterrupt: a pause takes effect at the next
+    work-package boundary, so the WP already in flight still completes (and is
+    recorded "applied") while the cancelled flag releases the slot.
+    """
+    with STATE.lock:
+        job = STATE.job
+        if job is None or not job.active or job.kind != "campaign" or job.cancelled:
+            return
+        job.cancelled = True
+        job.stop_reason = job.stop_reason or "Paused by campaign operator"
+        event = getattr(job, "cancel_event", None)
+        if event is not None:
+            try:
+                event.set()
+            except (RuntimeError, ValueError, AttributeError):
+                pass
+        client = getattr(job, "client", None)
+        if client is not None and hasattr(client, "cancel_event"):
+            try:
+                client.cancel_event = event
+            except (AttributeError, TypeError, ValueError):
+                pass
+    try:
+        if client is not None:
+            client.cancel()
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        pass
 
 
 def _spawn_campaign_job(root, journal, run_cfg, *, channels=None,
@@ -265,5 +310,10 @@ def _campaign_takeover(q, body):
     root = _campaign_root()
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
-    return _campaign_call(cockpit.takeover_campaign, root, _campaign_id(q, body),
-                          body.get("wp_id"))
+    try:
+        result = cockpit.takeover_campaign(root, _campaign_id(q, body),
+                                           body.get("wp_id"))
+    except cockpit.CockpitError as exc:
+        return exc.status, {"ok": False, "detail": exc.detail}
+    _signal_campaign_job()
+    return 200, result

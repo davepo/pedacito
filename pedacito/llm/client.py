@@ -144,6 +144,22 @@ from .transports import (  # noqa: F401
 _RETRY_ECHO_MAX_FRACTION = 0.4
 
 
+def _format_usd(amount: float) -> str:
+    """A dollar figure that never displays a sub-cent budget as ``$0.00``.
+
+    Amounts below one cent keep four decimals (``$0.0005``). Larger amounts
+    keep two to four decimals, trailing zeros trimmed (``$0.05``, ``$0.015``,
+    ``$1.2345``)."""
+    value = float(amount or 0)
+    if abs(value) < 0.01:
+        return f"${value:.4f}"
+    whole, _, frac = f"{value:.4f}".partition(".")
+    frac = frac.rstrip("0")
+    if len(frac) < 2:
+        frac = (frac + "00")[:2]
+    return f"${whole}.{frac}"
+
+
 class LLMClient(
     _HttpTransportMixin,
     _BaseTransportMixin,
@@ -1359,8 +1375,9 @@ class LLMClient(
         cap_cost = float(getattr(self.cfg, "max_cost", 0) or 0)
         if cap_cost and cost >= cap_cost:
             raise self._budget_refusal(
-                f"Cost budget spent: ${cost:.4f} of max_cost="
-                f"${cap_cost:.2f}. Raise it (or pass --max-cost) to continue.",
+                f"Cost budget spent: {_format_usd(cost)} of max_cost="
+                f"{_format_usd(cap_cost)}. Raise it (or pass --max-cost) to "
+                "continue.",
                 "max_cost")
 
     def _reserve_call(self, messages: list[dict], max_tokens: int) -> str | None:
