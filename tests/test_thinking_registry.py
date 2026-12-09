@@ -14,8 +14,6 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import arch_defaults, modelcard, profiler, providers, servers
@@ -309,13 +307,13 @@ def _card(tmp_path, monkeypatch, model, **thinking_fields):
 
 
 def test_model_card_round_trip(tmp_path, monkeypatch):
-    saved = _card(tmp_path, monkeypatch, "qwen3-8b",
-                  thinking_mode="toggle",
-                  supported_thinking_levels=["off", "on"],
-                  thinking_default="on",
-                  thinking_wire_mechanism="chat_template_kwargs",
-                  thinking_verified=True,
-                  thinking_ui_hint="")
+    _card(tmp_path, monkeypatch, "qwen3-8b",
+          thinking_mode="toggle",
+          supported_thinking_levels=["off", "on"],
+          thinking_default="on",
+          thinking_wire_mechanism="chat_template_kwargs",
+          thinking_verified=True,
+          thinking_ui_hint="")
     loaded = modelcard._load_all()["http://127.0.0.1:11434/v1|qwen3-8b"]
     assert loaded["thinking_mode"] == "toggle"
     assert loaded["supported_thinking_levels"] == ["off", "on"]
