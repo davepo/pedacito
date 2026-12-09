@@ -141,6 +141,47 @@ def _package_scripts(root: Path) -> dict:
         return {}
 
 
+_ESLINT_CONFIG_FILES = (
+    ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json",
+    ".eslintrc.yaml", ".eslintrc.yml", "eslint.config.js",
+    "eslint.config.mjs", "eslint.config.cjs",
+)
+
+
+def _eslint_config_present(root: Path) -> bool:
+    return any(_has(root, name) for name in _ESLINT_CONFIG_FILES)
+
+
+def _eslint_available(root: Path, environment=None) -> bool:
+    """True when ESLint is actually usable for this project (WP-8522 /
+    BUG-006): installed locally under ``node_modules/.bin``, declared in
+    ``package.json`` (``dependencies``/``devDependencies``), or an explicit
+    eslint config plus a global ``eslint`` binary.
+
+    A zero-dependency vanilla JS repo has none of these, so ``npx
+    --no-install eslint`` would only fail with ``npx canceled due to missing
+    packages`` -- the check must be skipped cleanly, never run and failed.
+    """
+    bin_dir = root / "node_modules" / ".bin"
+    for name in ("eslint", "eslint.cmd", "eslint.exe"):
+        try:
+            if (bin_dir / name).exists():
+                return True
+        except OSError:
+            continue
+    try:
+        data = json.loads((root / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    deps = {**(data.get("dependencies") or {}),
+            **(data.get("devDependencies") or {})}
+    if "eslint" in deps:
+        return True
+    if _eslint_config_present(root) and _which_in("eslint", environment):
+        return True
+    return False
+
+
 def _ruff_check_argv(targets, *, quiet: bool = False) -> list[str]:
     """The project-configured ``ruff check`` argv shared by `detect` (the
     `pedacito diagnose` gate) and `_quick_python` (the post-edit lint).
@@ -198,7 +239,8 @@ def detect(root, files: list[str] | None = None, *,
                 and _which_in("npx", environment):
             checks.append(Check("tsc", ["npx", "--no-install", "tsc",
                                         "--noEmit"]))
-        elif _js_files(files) and _which_in("npx", environment):
+        elif _js_files(files) and _which_in("npx", environment) \
+                and _eslint_available(root, environment):
             checks.append(Check("eslint", ["npx", "--no-install", "eslint",
                                            *_js_files(files)]))
 

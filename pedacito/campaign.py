@@ -505,6 +505,71 @@ def _package_test_script(project_root: Path | None) -> bool:
         return False
 
 
+# Directories and file shapes that mark a file as a test, for the bounded
+# ``has_test_files`` probe (WP-8522 / BUG-005): an auto-defaulted test command
+# must not be assigned (or claimed in the review packet) when the project has
+# no test files on disk yet.
+_TEST_DIR_NAMES = frozenset({"tests", "test", "__tests__", "spec", "specs"})
+_TEST_FILE_SUFFIXES = (
+    ".test.js", ".test.jsx", ".test.ts", ".test.tsx",
+    ".test.mjs", ".test.cjs", ".spec.js", ".spec.jsx",
+    ".spec.ts", ".spec.tsx", ".spec.mjs", ".spec.cjs",
+)
+_SKIP_DIR_NAMES = frozenset({
+    ".git", ".hg", ".svn", ".venv", "venv", "env", "node_modules",
+    "__pycache__", ".pedacito", ".tox", ".nox", ".mypy_cache",
+    ".pytest_cache", "dist", "build", "target", ".idea", ".vscode",
+})
+
+
+def has_test_files(root: Path | None, *, max_entries: int = 2000,
+                   max_depth: int = 5) -> bool:
+    """True when at least one test file exists on disk under `root`.
+
+    Bounded and deterministic (entry + depth caps, vendored/cache dirs
+    skipped). Detects pytest-style (``test_*.py`` / ``*_test.py``) and
+    JS/TS-style (``*.test.*`` / ``*.spec.*``) test files, plus any source
+    file directly inside a ``tests``/``test``/``__tests__``/``spec``
+    directory. Returns ``False`` for a missing/None root (nothing to test).
+    """
+    if root is None:
+        return False
+    try:
+        root = Path(root)
+        if not root.is_dir():
+            return False
+    except OSError:
+        return False
+    seen = 0
+    try:
+        for current, dirs, files in os.walk(root):
+            rel_parts = Path(current).relative_to(root).parts
+            depth = len(rel_parts)
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in _SKIP_DIR_NAMES and not d.startswith("."))
+            if depth >= max_depth:
+                dirs[:] = []
+            seen += len(dirs) + len(files)
+            in_test_dir = bool(set(rel_parts) & _TEST_DIR_NAMES)
+            for name in files:
+                low = name.lower()
+                if low.endswith(_TEST_FILE_SUFFIXES):
+                    return True
+                if low.endswith(".py") and (low.startswith("test_")
+                                            or low.endswith("_test.py")):
+                    return True
+                if in_test_dir and low.endswith(
+                        (".py", ".js", ".jsx", ".ts", ".tsx", ".mjs",
+                         ".cjs")):
+                    return True
+            if seen >= max_entries:
+                return False
+    except OSError:
+        return False
+    return False
+
+
 def default_test_command(target_files, project_root=None) -> str:
     """A sensible per-language test command for a package's files.
 
@@ -512,6 +577,12 @@ def default_test_command(target_files, project_root=None) -> str:
     script) or ``node --test``; Rust/Go projects get ``cargo test`` /
     ``go test ./...``; everything else gets a targeted pytest command like
     ``python -m pytest tests/test_campaign.py -x -q``.
+
+    WP-8522 / BUG-005: an auto-defaulted JS/TS or pytest command is a guess
+    that only makes sense when the project actually has test files on disk;
+    with none, this returns ``""`` so a spurious ``npm test`` / ``node --test``
+    / pytest run can never fail the WP (and the review packet marks the suite
+    as honestly skipped).
     """
     from . import testlinks
 
@@ -525,6 +596,8 @@ def default_test_command(target_files, project_root=None) -> str:
         return "cargo test"
     if lang == "go":
         return "go test ./..."
+    if not has_test_files(root):
+        return ""
     if lang == "js":
         return "npm test" if _package_test_script(root) else "node --test"
     # No Rust/Go/JS signal from the targets themselves: a package.json test
@@ -819,6 +892,139 @@ def parse_spec(spec_text: str) -> tuple[str, list[dict[str, Any]]]:
     return goal, work_packages
 
 
+# --------------------------------------------------------------------------- #
+# freeform goal decomposition (WP-8522 / BUG-003)
+# --------------------------------------------------------------------------- #
+
+_PHASE_NUM_RE = re.compile(
+    r"^\s*(?:\d+|[ivxlcdm]+)\s*[.)]\s+(.+?)\s*$", re.IGNORECASE)
+_PHASE_BULLET_RE = re.compile(r"^\s*[-*+]\s+(.+?)\s*$")
+_PHASE_WP_RE = re.compile(
+    r"^\s*(?:WP|wp|Wp|TASK|Task|task|STEP|Step|step)[-_ ]?\d+"
+    r"\s*[:\-\u2013\u2014]\s*(.+?)\s*$")
+_TITLE_CAP = 100
+
+
+def _cap_title(text: str, cap: int = _TITLE_CAP) -> str:
+    """A single-line title, collapsed and cleanly capped (never a raw
+    multi-paragraph dump)."""
+    title = " ".join(str(text or "").split())
+    if len(title) <= cap:
+        return title
+    return title[: max(0, cap - 3)].rstrip() + "..."
+
+
+def _freeform_phase_title(text: str) -> str:
+    """A concise title for one freeform phase: the first sentence of its first
+    line, capped. Never a 950-char raw prompt dumped into ``wp.title``."""
+    first = next((ln.strip() for ln in str(text or "").splitlines()
+                  if ln.strip()), "")
+    if not first:
+        return ""
+    m = re.search(r"(?<=[.!?])\s+(?=\S)", first)
+    if m and m.start() > 8:
+        first = first[:m.start()]
+    return _cap_title(first)
+
+
+def _decompose_freeform_goal(goal: str) -> list[dict[str, Any]]:
+    """Turn a freeform multi-step goal (no ``--spec``, no explicit
+    ``work_packages``) into structured ``WorkPackage`` dicts.
+
+    Clear numbered (``1. ...`` / ``1) ...`` / roman) or bulleted (``- ...``)
+    or ``WP-N: ...`` phases become one package each with a concise title and a
+    full description; a single prose paragraph becomes one package whose title
+    is the first sentence (capped) and whose description is the full goal.
+    """
+    text = str(goal or "").strip()
+    if not text:
+        return []
+    lines = [ln.rstrip() for ln in text.splitlines()]
+    phases: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    body: list[str] = []
+
+    def flush() -> None:
+        nonlocal current, body
+        if current is None:
+            return
+        if body:
+            description = re.sub(r"\n{3,}", "\n\n",
+                                 "\n".join(body)).strip()
+        else:
+            description = ""
+        current["description"] = description or current["title"]
+        phases.append(current)
+        current = None
+        body = []
+
+    def start(title: str) -> None:
+        nonlocal current
+        flush()
+        current = {
+            "wp_id": "",
+            "title": _cap_title(title),
+            "description": "",
+        }
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            if current is not None:
+                body.append(line)
+            continue
+        m = (_PHASE_NUM_RE.match(stripped) or _PHASE_BULLET_RE.match(stripped)
+             or _PHASE_WP_RE.match(stripped))
+        if m:
+            start(m.group(1))
+            continue
+        if current is not None:
+            body.append(line)
+
+    flush()
+
+    if not phases:
+        # A single prose paragraph: one package, first-sentence title, full
+        # goal as the description.
+        title = _freeform_phase_title(text) or _cap_title(text)
+        return [{
+            "wp_id": "WP-1",
+            "title": title,
+            "description": text,
+        }]
+
+    # Assign sequential ids (preserving an explicit WP-N when the first phase
+    # carries one).
+    out: list[dict[str, Any]] = []
+    for i, phase in enumerate(phases, 1):
+        phase["wp_id"] = phase.get("wp_id") or f"WP-{i}"
+        out.append(phase)
+    return out
+
+
+def _is_monolithic_freeform(wps: list[Any], goal: str) -> bool:
+    """True when ``wps`` is the single-WP freeform dump the CLI/cockpit
+    synthesizes for a spec-less goal: ``{"wp_id": "WP-1", "title": <goal>}``
+    with no description, targets, dependencies or test command. Decompose it
+    into structured packages instead of carrying the raw goal in the title."""
+    g = " ".join(str(goal or "").split())
+    if not g or len(wps) != 1:
+        return False
+    wp = wps[0]
+    if isinstance(wp, WorkPackage):
+        title = " ".join(str(wp.title or "").split())
+        has_body = bool(wp.description or wp.target_files or wp.dependencies
+                        or wp.test_command or wp.mutex_groups)
+        return title == g and not has_body
+    if isinstance(wp, dict):
+        title = " ".join(str(wp.get("title") or "").split())
+        has_body = bool(wp.get("description") or wp.get("target_files")
+                        or wp.get("targets") or wp.get("dependencies")
+                        or wp.get("deps") or wp.get("test_command"))
+        return title == g and not has_body
+    return False
+
+
 def plan_campaign(
     goal: str,
     work_packages: list[WorkPackage | dict[str, Any]],
@@ -853,6 +1059,24 @@ def plan_campaign(
         if not work_packages:
             work_packages = spec_wps
 
+    # WP-8522 / BUG-003: a freeform goal with no spec and no explicit work
+    # packages is decomposed into structured packages (numbered/bulleted/WP-N
+    # phases, or one prose package) instead of being dropped into a single
+    # 950-char ``wp.title`` (or an empty plan). This also catches the
+    # monolithic ``{"wp_id": "WP-1", "title": goal}`` the CLI/cockpit
+    # synthesize for a spec-less goal.
+    freeform = False
+    if not work_packages and str(goal or "").strip():
+        decomposed = _decompose_freeform_goal(str(goal))
+        if decomposed:
+            work_packages = decomposed
+            freeform = True
+    elif _is_monolithic_freeform(list(work_packages), str(goal or "")):
+        decomposed = _decompose_freeform_goal(str(goal))
+        if decomposed:
+            work_packages = decomposed
+            freeform = True
+
     root = Path(project_root).expanduser().resolve() if project_root \
         else Path.cwd().resolve()
     wps = [_coerce_wp(w) for w in work_packages]
@@ -863,6 +1087,10 @@ def plan_campaign(
             is_git = bool(gitinfo.is_repo(root))
         except Exception:
             is_git = False
+
+    # WP-8522 / BUG-003: never record ``use_worktrees: true`` in a non-git
+    # directory (worktree isolation requires git).
+    use_worktrees = bool(use_worktrees) and bool(is_git)
 
     # Snapshot author-declared dependencies BEFORE inference so the cycle
     # breaker (CLI-12) can tell them apart from index-inferred back-edges.
@@ -905,6 +1133,13 @@ def plan_campaign(
     meta = dict(metadata or {})
     if dag_warnings:
         meta.setdefault("dag_warnings", []).extend(dag_warnings)
+    if freeform:
+        meta.setdefault(
+            "spec_hint",
+            "this plan was decomposed from a freeform goal; for a multi-"
+            "package campaign with explicit dependencies, pass --spec "
+            "<file> (or explicit work_packages) so each package carries its "
+            "own target files and ordering.")
 
     # CAM-06: warn at plan time when the repository is currently checked out on
     # a protected branch, so the operator branches off before running.
@@ -1086,12 +1321,18 @@ def _wp_task_text(wp: WorkPackage, ctx: WPExecutionContext) -> str:
             + _HANDOFF_END
         )
     facts = dict(wp.micro_facts or {})
+    repair_context = str(facts.pop("_repair_context", "") or "").strip()
     fact_lines = [
         f"- {key}: {value}" for key, value in sorted(facts.items())
         if not str(key).startswith("_") and str(value or "").strip()
     ]
     if fact_lines:
         parts.append("Micro-facts:\n" + "\n".join(fact_lines))
+    if repair_context:
+        # WP-8522 / BUG-004: the gate/repair failure output is fed back into
+        # the executor's prompt so a targeted repair actually sees what to fix.
+        parts.append("Repair instructions (fix these before anything else):\n"
+                     + repair_context)
     if wp.test_command:
         parts.append(f"Verify with: {wp.test_command}")
     text = "\n\n".join(parts).strip()
@@ -1149,6 +1390,18 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
     All heavy imports are lazy (inside the executor) so cold startup is
     unaffected, and the helper is injectable/monkeypatchable from the CLI.
     """
+    # WP-8522 / BUG-007: fit token budgets to the server's real context window
+    # so a Campaign worker honors the resolved auto-fit ``max_tokens_answer``
+    # (an un-fitted Config keeps the tier-preset floor, e.g. 8192, instead of
+    # the fitted value). Fitting is idempotent; probe/hardware failures are
+    # silent and must never abort a campaign worker.
+    if cfg is not None:
+        try:
+            from .config import auto_fit
+            auto_fit(cfg, verbose=False)
+        except Exception:  # noqa: BLE001 - a missing vram_gb pin must not abort
+            pass
+
     def executor(wp: WorkPackage, ctx: WPExecutionContext) -> dict[str, Any]:
         from .agent import Agent
         from .campaign_gates import (HostedRoutingBlockedError,
@@ -1625,9 +1878,12 @@ class CampaignRunner:
     def _gate_verdict(self, wp: WorkPackage) -> str | None:
         """Run the post-apply gate hook and return its verdict.
 
-        Returns ``"approved"``, ``"gated"``, ``"needs_repair"`` or ``None``
-        (no gate hook). A ``needs_repair`` verdict is NOT turned into ``gated``
-        here -- the runner routes it through the repair controller (CLI-09)."""
+        Returns ``"approved"``, ``"gated"``, ``"repair"`` or ``None``
+        (no gate hook). A recoverable verdict (``needs_repair``, or
+        ``rejected``/``request_changes`` with concrete fixes) is returned as
+        ``"repair"`` -- NOT turned into ``gated`` here -- so the runner routes
+        it through the repair controller (CLI-09 / WP-8522 BUG-004). A
+        rejection with no recoverable fixes is a hard ``"gated"`` block."""
         if self.gate_hook is None:
             return None
         try:
@@ -1638,12 +1894,85 @@ class CampaignRunner:
             return "gated"
         if approved is False:
             decision = (wp.micro_facts or {}).get("gate_decision") or {}
-            if decision.get("verdict") == "needs_repair":
-                return "needs_repair"
+            verdict = str(decision.get("verdict") or "").strip().lower()
+            if verdict == "needs_repair":
+                return "repair"
+            if verdict in ("rejected", "request_changes"):
+                fixes = [str(f).strip()
+                         for f in (decision.get("required_fixes") or [])
+                         if str(f).strip()]
+                reasons = [str(r).strip()
+                           for r in (decision.get("reasons") or [])
+                           if str(r).strip()]
+                if fixes or reasons:
+                    return "repair"
             wp.status = "gated"
             wp.error = wp.error or "blocked by campaign gate"
             return "gated"
         return "approved"
+
+    def _gate_fix_text(self, wp: WorkPackage) -> str:
+        """The concrete ``required_fixes`` / ``reasons`` a rejected gate
+        returned, formatted for the repair context (WP-8522 / BUG-004)."""
+        decision = (wp.micro_facts or {}).get("gate_decision") or {}
+        fixes = [str(f).strip() for f in (decision.get("required_fixes") or [])
+                 if str(f).strip()]
+        reasons = [str(r).strip() for r in (decision.get("reasons") or [])
+                   if str(r).strip()]
+        parts: list[str] = []
+        if fixes:
+            parts.append("Required fixes:\n"
+                         + "\n".join(f"- {f}" for f in fixes))
+        if reasons:
+            parts.append("Gate reasons:\n"
+                         + "\n".join(f"- {r}" for r in reasons))
+        return "\n\n".join(parts)
+
+    def _resolve_gate(self, wp: WorkPackage, work_root: Path, ws: Any,
+                      step: int, changed: list[str], summary: str,
+                      error: str,
+                      recommit: Callable[[list[str]], None] | None = None
+                      ) -> bool:
+        """Resolve the post-apply gate with a bounded repair loop (WP-8522 /
+        BUG-004).
+
+        A recoverable rejection (``needs_repair`` / ``rejected`` /
+        ``request_changes`` with fixes) feeds the gate's ``required_fixes`` /
+        ``reasons`` into a targeted repair, re-marks the WP applied, and
+        re-runs the gate -- up to ``max_repair_attempts``. Only after the cap
+        is exhausted (or a hard block with no recoverable fixes) is the WP
+        left ``gated``/``failed``. ``recommit`` (worktree mode) is called with
+        the repaired ``changed`` list after each successful repair. Returns
+        True when the WP stays applied, False otherwise.
+        """
+        self._mark_applied(wp, self.root, step, changed, summary)
+        while True:
+            verdict = self._gate_verdict(wp)
+            if verdict in (None, "approved"):
+                return True
+            if verdict == "gated":
+                return False
+            # verdict == "repair"
+            if self.repair_controller is None or \
+                    wp.repair_attempts >= self.max_repair_attempts:
+                wp.status = "gated"
+                wp.error = wp.error or (
+                    "blocked by campaign gate: repair attempts exhausted")
+                return False
+            context = (self._gate_fix_text(wp) or error
+                       or "gate requested repair")
+            repaired, changed, summary = self._repair_failure(
+                wp, work_root, ws, context, step)
+            if not repaired:
+                return False
+            if recommit is not None:
+                try:
+                    recommit(changed)
+                except CampaignError as exc:
+                    wp.error = f"commit/merge: {exc}"
+                    return False
+            self._mark_applied(wp, self.root, step, changed, summary)
+            # Loop to re-run the gate on the repaired WP.
 
     def _journal_hook(self, wp: WorkPackage, ok: bool) -> None:
         if self.journal_hook is None:
@@ -1964,16 +2293,8 @@ class CampaignRunner:
                     ok = True
 
             if ok:
-                self._mark_applied(wp, root, step, changed, summary)
-                verdict = self._gate_verdict(wp)
-                if verdict == "needs_repair" and self.repair_controller is not None:
-                    repaired, changed, summary = self._repair_failure(
-                        wp, root, ws, error or "gate requested repair", step)
-                    if repaired:
-                        self._mark_applied(wp, root, step, changed, summary)
-                        self._gate_verdict(wp)
-                    else:
-                        ok = False
+                ok = self._resolve_gate(wp, root, ws, step, changed,
+                                        summary, error)
             else:
                 if self.repair_controller is None:
                     wp.status = "failed"
@@ -2122,23 +2443,11 @@ class CampaignRunner:
                     changed = []
 
             if ok:
-                self._mark_applied(wp, root, step, changed, summary)
-                verdict = self._gate_verdict(wp)
-                if verdict == "needs_repair" and self.repair_controller is not None:
-                    repaired, changed, summary = self._repair_failure(
-                        wp, handle.path, ws,
-                        error or "gate requested repair", step)
-                    if repaired:
-                        try:
-                            self._commit_worktree(handle, changed, wp)
-                        except CampaignError as exc:
-                            repaired = False
-                            error = f"commit/merge: {exc}"
-                        if repaired:
-                            self._mark_applied(wp, root, step, changed, summary)
-                            self._gate_verdict(wp)
-                    if not repaired:
-                        ok = False
+                def _recommit(changed_files: list[str]) -> None:
+                    self._commit_worktree(handle, changed_files, wp)
+
+                ok = self._resolve_gate(wp, handle.path, ws, step, changed,
+                                        summary, error, recommit=_recommit)
                 if ok:
                     try:
                         worktree.remove_session_worktree(handle, force=True,

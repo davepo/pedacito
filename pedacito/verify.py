@@ -542,14 +542,130 @@ def _js_loop_bindings(root_node, spec_mod) -> set[str]:
     return out
 
 
+def _js_is_strict_module(text: str, suffix: str) -> bool:
+    """BUG-008: a file is strict when it is an ES module (`.mjs`, or any
+    `import`/`export`) OR opens with a file-level `"use strict"` directive.
+    A function-local `"use strict"` does not make the whole file strict, so
+    only the directive prologue (the first statement, after leading comments
+    and whitespace) counts."""
+    if suffix == ".mjs" or re.search(r"(?m)^\s*(?:import|export)\b", text or ""):
+        return True
+    head = re.sub(r"\A(?:\s|//[^\n]*\n|/\*.*?\*/)*", "", text or "",
+                  flags=re.DOTALL)
+    return bool(re.match(r"[\"']use strict[\"']", head))
+
+
+def _js_declared_bindings(root_node, spec_mod) -> set[str]:
+    """Names the file REALLY declares: imports, `let`/`const`/`var`, function
+    and class declarations, parameters, catch bindings, declared `for..in/of`
+    loop variables, named function/class expression inner names, and
+    `window`/`globalThis` property writes (which create a resolvable global).
+
+    Unlike `spec._js_bound_names`, a bare assignment target (`x = 1`) is NOT a
+    declaration: in strict mode it is an unbound WRITE that throws
+    `ReferenceError`, so counting it as bound would hide the very bug the
+    write check exists to catch (BUG-008)."""
+    out: set[str] = set()
+    for node in spec_mod._walk_ts(root_node):
+        k = node.type
+        if k == "import_statement":
+            clause = next((c for c in node.named_children
+                           if c.type == "import_clause"), None)
+            for child in (clause.children if clause is not None else []):
+                if child.type == "identifier":
+                    out.add(spec_mod._ts_text(child))
+                elif child.type == "named_imports":
+                    for spec in child.named_children:
+                        if spec.type != "import_specifier":
+                            continue
+                        alias = spec_mod._ts_text(
+                            spec.child_by_field_name("alias"))
+                        out.add(alias or spec_mod._ts_text(
+                            spec.child_by_field_name("name")))
+                elif child.type == "namespace_import":
+                    ident = next((x for x in child.named_children
+                                  if x.type == "identifier"), None)
+                    out.add(spec_mod._ts_text(ident))
+        elif k in ("formal_parameters", "catch_clause"):
+            for param in node.named_children:
+                out |= _js_pattern_bindings(param, spec_mod)
+        elif k == "variable_declarator":
+            out |= _js_pattern_bindings(
+                node.child_by_field_name("name"), spec_mod)
+        elif k in spec_mod._JS_DECL_NODES:
+            out.add(spec_mod._ts_text(node.child_by_field_name("name")))
+        elif k in ("function_expression", "generator_function", "function",
+                   "class_expression", "class"):
+            # A named function/class expression binds its own name inside its
+            # body (`const f = function g() { g = 1; }`); assigning to it is a
+            # TypeError, never an unbound ReferenceError.
+            nm = node.child_by_field_name("name")
+            if nm is not None:
+                out.add(spec_mod._ts_text(nm))
+        elif k == "for_in_statement":
+            if node.child_by_field_name("kind") is not None:
+                out |= _js_pattern_bindings(
+                    node.child_by_field_name("left"), spec_mod)
+        elif k in ("member_expression", "subscript_expression"):
+            obj = spec_mod._ts_text(node.child_by_field_name("object"))
+            if obj in ("window", "globalThis", "self", "global"):
+                field = "property" if k == "member_expression" else "index"
+                prop = node.child_by_field_name(field)
+                if prop is not None and prop.type == "property_identifier":
+                    out.add(spec_mod._ts_text(prop))
+                elif (prop is not None and prop.type == "string"
+                      and prop.text):
+                    raw = prop.text.decode("utf-8", "replace").strip("'\"")
+                    if re.fullmatch(r"[A-Za-z_$][\w$]*", raw):
+                        out.add(raw)
+    out |= _js_arrow_param_bindings(root_node, spec_mod)
+    out.discard("")
+    return out
+
+
+def _js_write_targets(root_node, spec_mod) -> list[tuple[str, int]]:
+    """(name, line) for every BARE-identifier write target: `x = ...`,
+    `x += ...`, `x++` / `++x`, and a declaration-less `for (x in/of ...)`.
+
+    Destructuring targets (`[a, b] = ...`, `({a} = ...)`), property writes
+    (`obj.x = ...`) and object keys are never bare `identifier` left/argument
+    nodes, so they are excluded by construction; a default parameter or
+    destructuring default (`function f(x = 1)`, `[a = 1] = arr`) is an
+    `assignment_pattern`, not an `assignment_expression`, and binds its name."""
+    out: list[tuple[str, int]] = []
+    for node in spec_mod._walk_ts(root_node):
+        k = node.type
+        if k in ("assignment_expression", "augmented_assignment_expression"):
+            left = node.child_by_field_name("left")
+            if left is not None and left.type == "identifier":
+                out.append((spec_mod._ts_text(left), node.start_point[0] + 1))
+        elif k == "update_expression":
+            arg = node.child_by_field_name("argument")
+            if arg is not None and arg.type == "identifier":
+                out.append((spec_mod._ts_text(arg), node.start_point[0] + 1))
+        elif k == "for_in_statement":
+            if node.child_by_field_name("kind") is None:
+                left = node.child_by_field_name("left")
+                if left is not None and left.type == "identifier":
+                    out.append((spec_mod._ts_text(left),
+                                node.start_point[0] + 1))
+    return out
+
+
 def check_js_undefined(results) -> list[Finding]:
     """Flag a JS/ESM edit whose buffer references a bare identifier with no
-    binding in the module and no host-global meaning (GUI-02 / GUI-04).
+    binding in the module and no host-global meaning (GUI-02 / GUI-04), and
+    (BUG-008) a bare-identifier WRITE target (`x =`, `x +=`, `x++`, `++x`, a
+    declaration-less `for (x in/of ...)`) that is never declared.
 
     Zero-false-positive by construction: a classic script (no `import`/
-    `export`, not `.mjs`) is skipped because a sibling `<script>` may define
-    the name in the page's global scope; a name bound anywhere in the file, a
-    browser/Node global, or a `typeof` operand is never reported."""
+    `export`, not `.mjs`, no file-level `"use strict"`) is skipped because a
+    sibling `<script>` may define the name in the page's global scope; a name
+    bound anywhere in the file, a browser/Node global, or a `typeof` operand
+    is never reported. The write check honours real declarations only -- a
+    bare assignment target is not a binding in strict mode -- and exempts
+    names already written unbound in a strict pre-edit baseline. Destructuring
+    targets, property writes and object keys are never bare identifiers."""
     out: list[Finding] = []
     for r in results or ():
         if not getattr(r, "ok", False) or not getattr(r, "file", ""):
@@ -560,8 +676,10 @@ def check_js_undefined(results) -> list[Finding]:
         after = getattr(r, "after", None)
         if after is None:
             continue
-        if suffix != ".mjs" and not re.search(
-                r"(?m)^\s*(?:import|export)\b", after):
+        is_module = suffix == ".mjs" or bool(
+            re.search(r"(?m)^\s*(?:import|export)\b", after))
+        is_strict = _js_is_strict_module(after, suffix)
+        if not is_strict:
             continue
         try:
             from . import spec as spec_mod
@@ -576,29 +694,79 @@ def check_js_undefined(results) -> list[Finding]:
                          | _js_arrow_param_bindings(root_node, spec_mod)
                          | _js_loop_bindings(root_node, spec_mod))
                 refs = _js_free_references(root_node, spec_mod)
+                declared = _js_declared_bindings(root_node, spec_mod)
+                writes = _js_write_targets(root_node, spec_mod)
         except Exception:
             continue
+        # READ check (unchanged): only ES modules; a free identifier with no
+        # binding and no host-global meaning throws on first read.
         flagged: list[tuple[str, int]] = []
-        told: set[str] = set()
-        for name, line in refs:
-            if name in bound or name in told:
+        if is_module:
+            told: set[str] = set()
+            for name, line in refs:
+                if name in bound or name in told:
+                    continue
+                if spec_mod._js_is_host_name(name) or name in _JS_UNDEF_EXTRA_GLOBALS:
+                    continue
+                told.add(name)
+                flagged.append((name, line))
+        if flagged:
+            first_line = min(ln for _n, ln in flagged)
+            out.append(Finding(
+                "static", "error", r.file,
+                "this edit references identifier(s) with no binding in this "
+                "module and no browser/Node global meaning, so the line throws "
+                "`ReferenceError: <name> is not defined` at runtime (no linter "
+                "or test process was run). Declare, import or remove each name:\n"
+                + "\n".join(f"- `{n}` (used near line {ln})"
+                            for n, ln in flagged[:15]),
+                line=first_line))
+        # WRITE check (BUG-008): a bare-identifier assignment target with no
+        # real declaration throws `ReferenceError: <name> is not defined` in
+        # strict mode / an ES module -- a `let`/`const`/`var`, parameter,
+        # import or function/class binding must declare it first. A name
+        # already written unbound in the pre-edit baseline is pre-existing,
+        # not introduced by this edit, so it is exempt (only when the baseline
+        # was itself strict; a sloppy baseline's globals do not carry over).
+        exempt: set[str] = set()
+        before = getattr(r, "before", None)
+        if before and _js_is_strict_module(before, suffix):
+            try:
+                with spec_mod._ts_guard():
+                    before_root = spec_mod._ts_parse(before, suffix)
+                    if before_root is not None:
+                        before_declared = _js_declared_bindings(
+                            before_root, spec_mod)
+                        for name, _ln in _js_write_targets(
+                                before_root, spec_mod):
+                            if name not in before_declared and \
+                                    not spec_mod._js_is_host_name(name) and \
+                                    name not in _JS_UNDEF_EXTRA_GLOBALS:
+                                exempt.add(name)
+            except Exception:
+                exempt = set()
+        wflagged: list[tuple[str, int]] = []
+        wtold: set[str] = set()
+        for name, line in writes:
+            if name in declared or name in exempt or name in wtold:
                 continue
             if spec_mod._js_is_host_name(name) or name in _JS_UNDEF_EXTRA_GLOBALS:
                 continue
-            told.add(name)
-            flagged.append((name, line))
-        if not flagged:
-            continue
-        first_line = min(ln for _n, ln in flagged)
-        out.append(Finding(
-            "static", "error", r.file,
-            "this edit references identifier(s) with no binding in this "
-            "module and no browser/Node global meaning, so the line throws "
-            "`ReferenceError: <name> is not defined` at runtime (no linter "
-            "or test process was run). Declare, import or remove each name:\n"
-            + "\n".join(f"- `{n}` (used near line {ln})"
-                        for n, ln in flagged[:15]),
-            line=first_line))
+            wtold.add(name)
+            wflagged.append((name, line))
+        if wflagged:
+            first_line = min(ln for _n, ln in wflagged)
+            out.append(Finding(
+                "static", "error", r.file,
+                "this edit assigns to identifier(s) that are never declared "
+                "in this module (no `let`/`const`/`var`, parameter, import or "
+                "function/class binding), so in strict mode the line throws "
+                "`ReferenceError: <name> is not defined` at runtime (no linter "
+                "or test process was run). Declare each name before assigning "
+                "to it:\n"
+                + "\n".join(f"- `{n}` (assigned near line {ln})"
+                            for n, ln in wflagged[:15]),
+                line=first_line))
     return out
 
 
@@ -3776,6 +3944,95 @@ def strip_handoff_context(text: str) -> str:
     return t
 
 
+# BUG-008: nested markdown briefs -- numbered section headers with leaf
+# bullets under them ("- 1.1 ..." or an indented "- ..."). The generic clause
+# splitter treated a section header as a clause and split a leaf's
+# continuation sentences into extra clauses, so the colon filter, the
+# planner's umbrella drop and the cap slice silently discarded real leaves.
+_NESTED_NUM_RE = re.compile(r"^[ \t]*\d+[.)][ \t]+(.*)$")
+_NESTED_BULLET_RE = re.compile(r"^[ \t]*[-*][ \t]+(.*)$")
+_NESTED_CHECKBOX_RE = re.compile(
+    r"^(\d+\.\d+[.)]?[ \t]+)?\[([ xX])\][ \t]*(.*)$")
+
+
+def _nested_markdown_task(text: str) -> bool:
+    """True for a brief that combines numbered section headers with
+    hierarchical leaf bullets: a decimal-numbered sub-bullet ("- 1.1 ...")
+    or an indented bullet under a numbered item. A flat numbered list or a
+    flat bullet list is NOT nested -- those keep the generic mining."""
+    if not re.search(r"(?m)^[ \t]*\d+[.)][ \t]+\S", text):
+        return False
+    return bool(re.search(r"(?m)^[ \t]*[-*][ \t]+\d+\.\d+", text)
+                or re.search(r"(?m)^[ \t]+[-*][ \t]+\S", text))
+
+
+def _nested_markdown_clauses(text: str) -> list[str]:
+    """The leaf requirements of a nested-markdown brief, each kept WHOLE.
+
+    Every leaf bullet becomes one clause: its continuation sentences merge
+    back in, never split into extra clauses. Section headers are structure,
+    not requirements -- except the FIRST one, which rides along as the
+    leading umbrella so the planner's introduction-drop eats the header
+    instead of a verb-less first leaf (BUG-008). A numbered item with no
+    bullets under it is itself a leaf. Completed checklist leaves are
+    history, exactly as in the generic path."""
+    sections: list[dict] = []
+    preamble: list[str] = []
+    cur: dict | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        mnum = _NESTED_NUM_RE.match(raw)
+        mbul = _NESTED_BULLET_RE.match(raw)
+        if mnum:
+            cur = {"header": line, "leaves": []}
+            sections.append(cur)
+        elif mbul:
+            if cur is None:
+                cur = {"header": "", "leaves": []}
+                sections.append(cur)
+            cur["leaves"].append(mbul.group(1).strip())
+        elif cur is not None and cur["leaves"]:
+            cur["leaves"][-1] += " " + line
+        elif cur is not None:
+            cur["header"] += " " + line
+        else:
+            preamble.append(line)
+
+    def _unbox(leaf: str) -> str | None:
+        box = _NESTED_CHECKBOX_RE.match(leaf)
+        if box:
+            if box.group(2) in "xX":
+                return None             # completed history, not a requirement
+            return (box.group(1) or "") + box.group(3)
+        return leaf
+
+    leaves: list[str] = []
+    for sec in sections:
+        if sec["leaves"]:
+            for leaf in sec["leaves"]:
+                leaf = _unbox(leaf)
+                if leaf:
+                    leaves.append(leaf)
+        elif sec["header"]:
+            # A numbered item with no sub-bullets is a requirement itself.
+            leaf = _unbox(re.sub(r"^\d+[.)][ \t]+", "", sec["header"]))
+            if leaf:
+                leaves.append(leaf)
+    umbrella = " ".join(preamble)
+    if not umbrella:
+        umbrella = next((s["header"] for s in sections
+                         if s["header"] and s["leaves"]), "")
+    if umbrella:
+        # A colon marks it as the list introduction the planner drops; the
+        # concrete leaves keep their slots.
+        if not umbrella.rstrip().endswith(":"):
+            umbrella += ":"
+        leaves.insert(0, umbrella)
+    return leaves
+
+
 def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
     # Only the CURRENT task is mined. An injected handoff/checkpoint carries
     # earlier session notes above a `NEW TASK` / `CURRENT TASK` / `TASK`
@@ -3787,45 +4044,52 @@ def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
     text = re.split(r"\n(?:NEW TASK|CURRENT TASK|TASK)\n", task or "")[-1].strip()
     if not text:
         return []
-    parts = [(p.strip(" \t\n.,;"), hard)
-             for p, hard in _split_clauses(text) if p.strip(" \t\n.,;")]
-    # A fragment with no verb of its own is a continuation of the clause
-    # before it ("... with sharps allowed"), not a requirement of its own:
-    # merge it back instead of letting it become a nonsense plan step. A
-    # hard clause (an explicit bullet/numbered item) is never merged: the
-    # author listed it as a separate requirement even if its verb ("document")
-    # is not one we recognise.
-    merged: list[str] = []
-    for p, hard in parts:
-        p = re.sub(r"^(?:[-*]|\d+[.)])\s+", "", p)   # drop the bullet marker
-        # A COMPLETED checklist item ("[x] ..." from a stale PLAN.md or
-        # handoff) is history, not a requirement of the current task: it
-        # must never seed plan steps, coverage seeds or follow-ups (D3).
-        if re.match(r"^\[[xX]\]", p):
-            continue
-        p = re.sub(r"^\[ \]\s*", "", p)              # unchecked box: keep text
-        if not p:
-            continue
-        if merged and not hard and not (
-                _REQ_EDIT_RE.search(p) or _REQ_REPORT_RE.search(p)):
-            merged[-1] = merged[-1] + " " + p
-        else:
-            merged.append(p)
-    # A clause that ends in ":" is a list introduction ("Required final public
-    # API and behavior:"), not a requirement of its own: it became R1 and ate a
-    # slot the concrete clauses needed (BUG-203/205). Drop it when concrete
-    # clauses follow; the full goal still rides along as the task background.
-    if len(merged) > 1:
-        merged = [p for p in merged if not p.rstrip().endswith(":")]
-        # The same introduction without its colon ("In this repository,
-        # please implement the following", "You need to update the app so
-        # that") is still a preamble, not R1 (consolidated sweep, item 2).
-        merged = _strip_lead_preamble(merged)
+    # BUG-008: a nested-markdown brief (numbered sections + leaf bullets)
+    # mines its leaves structurally -- each leaf stays whole, and the first
+    # section header rides along as the umbrella the planner drops.
+    nested = _nested_markdown_task(text)
+    if nested:
+        merged = _nested_markdown_clauses(text)
+    else:
+        parts = [(p.strip(" \t\n.,;"), hard)
+                 for p, hard in _split_clauses(text) if p.strip(" \t\n.,;")]
+        # A fragment with no verb of its own is a continuation of the clause
+        # before it ("... with sharps allowed"), not a requirement of its own:
+        # merge it back instead of letting it become a nonsense plan step. A
+        # hard clause (an explicit bullet/numbered item) is never merged: the
+        # author listed it as a separate requirement even if its verb ("document")
+        # is not one we recognise.
+        merged = []
+        for p, hard in parts:
+            p = re.sub(r"^(?:[-*]|\d+[.)])\s+", "", p)   # drop the bullet marker
+            # A COMPLETED checklist item ("[x] ..." from a stale PLAN.md or
+            # handoff) is history, not a requirement of the current task: it
+            # must never seed plan steps, coverage seeds or follow-ups (D3).
+            if re.match(r"^\[[xX]\]", p):
+                continue
+            p = re.sub(r"^\[ \]\s*", "", p)              # unchecked box: keep text
+            if not p:
+                continue
+            if merged and not hard and not (
+                    _REQ_EDIT_RE.search(p) or _REQ_REPORT_RE.search(p)):
+                merged[-1] = merged[-1] + " " + p
+            else:
+                merged.append(p)
+        # A clause that ends in ":" is a list introduction ("Required final public
+        # API and behavior:"), not a requirement of its own: it became R1 and ate a
+        # slot the concrete clauses needed (BUG-203/205). Drop it when concrete
+        # clauses follow; the full goal still rides along as the task background.
+        if len(merged) > 1:
+            merged = [p for p in merged if not p.rstrip().endswith(":")]
+            # The same introduction without its colon ("In this repository,
+            # please implement the following", "You need to update the app so
+            # that") is still a preamble, not R1 (consolidated sweep, item 2).
+            merged = _strip_lead_preamble(merged)
     task_kind = "edit" if _REQ_EDIT_RE.search(text) else (
         "report" if _REQ_REPORT_RE.search(text) else "edit")
     reqs: list[Requirement] = []
     for p in merged:
-        if len(p) < 8:
+        if len(p) < 8 and not nested:
             continue
         words = [w for w in _WORD_RE.findall(p) if w.lower() not in _VERBS]
         words += re.findall(r"\b\d+\b", p)
@@ -3875,6 +4139,34 @@ def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
     # to see and the run exited 0 after addressing only the head. Sixteen slots
     # hold a realistic multi-file brief (R6+ survived hunts #8-#12's twelve);
     # the cap still bounds a runaway split.
+    # BUG-008: the cap used to SLICE the overflow away silently -- the tail
+    # bullets of a long nested brief simply ceased to exist. Group the
+    # overflow into ONE final requirement instead, so every clause still
+    # rides along (the planner's limit+1 ledger and its own slice can then
+    # never drop a grouped tail). Constraints stay separate: they bind the
+    # model but are not steps, and must not be merged into an edit step.
+    if limit >= 3 and len(reqs) >= limit:
+        keep = reqs[:limit - 2]
+        overflow = reqs[limit - 2:]
+        edits = [r for r in overflow if r.kind != "constraint"]
+        constraints = [r for r in overflow if r.kind == "constraint"]
+        if edits:
+            text = "; ".join(r.text for r in edits)
+            terms = list(dict.fromkeys(
+                t for r in edits for t in r.terms))[:16]
+            literals = list(dict.fromkeys(
+                lit for r in edits for lit in r.literals))
+            kind = ("edit" if any(r.kind == "edit" for r in edits)
+                    else edits[0].kind)
+            keep.append(Requirement(
+                text, terms, kind, req_id=f"R{len(keep) + 1}",
+                literals=literals,
+                literal_remove=any(r.literal_remove for r in edits),
+                replace_from=next(
+                    (r.replace_from for r in edits if r.replace_from), []),
+                replace_to=next(
+                    (r.replace_to for r in edits if r.replace_to), [])))
+        reqs = keep + constraints
     return reqs[:limit]
 
 

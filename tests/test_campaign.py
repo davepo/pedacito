@@ -283,8 +283,9 @@ def test_planner_assigns_defaults_and_approved_false(tmp_path):
         project_root=root, index=idx, is_git=False)
     assert plan.approved is False
     assert plan.is_git is False
-    assert plan.work_packages[0].test_command == \
-        "python -m pytest tests/test_mod.py -x -q"
+    # WP-8522 / BUG-005: no test files exist on disk, so the auto-default test
+    # command is empty (never a spurious pytest guess that could fail the WP).
+    assert plan.work_packages[0].test_command == ""
     assert plan.work_packages[0].profile_tier == "worker_fast"
 
 
@@ -738,11 +739,15 @@ def test_default_test_command_is_language_aware(tmp_path):
     js.mkdir()
     (js / "package.json").write_text(
         '{"scripts": {"test": "vitest run"}}', encoding="utf-8")
-    # A JS/TS project with a package.json test script -> npm test.
+    (js / "src").mkdir()
+    (js / "src" / "app.test.js").write_text("assert(1)\n", encoding="utf-8")
+    # A JS/TS project with a package.json test script AND test files -> npm test.
     assert default_test_command(["src/app.js"], project_root=js) == "npm test"
-    # JS targets with no package.json test script -> node --test.
+    # JS targets with no package.json test script -> node --test (test files
+    # present on disk).
     bare = tmp_path / "bare"
     bare.mkdir()
+    (bare / "a.test.ts").write_text("assert(1)\n", encoding="utf-8")
     assert default_test_command(["a.ts", "b.jsx"], project_root=bare) == \
         "node --test"
     # Rust / Go markers win outright.
@@ -750,9 +755,23 @@ def test_default_test_command_is_language_aware(tmp_path):
     assert default_test_command(["main.go"]) == "go test ./..."
     # A package.json test script marks a JS/TS project even with .py targets.
     assert default_test_command(["mod.py"], project_root=js) == "npm test"
-    # Otherwise Python keeps the targeted pytest command.
-    assert default_test_command(["mod.py"], project_root=tmp_path) == \
+    # Otherwise Python keeps the targeted pytest command when a test file
+    # exists on disk.
+    py = tmp_path / "py"
+    py.mkdir()
+    (py / "tests").mkdir()
+    (py / "tests" / "test_mod.py").write_text(
+        "def test_x():\n    assert True\n", encoding="utf-8")
+    assert default_test_command(["mod.py"], project_root=py) == \
         "python -m pytest tests/test_mod.py -x -q"
+    # WP-8522 / BUG-005: with zero test files on disk, the auto-default is
+    # empty (never a spurious `npm test` / pytest that could fail the WP).
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (empty / "package.json").write_text(
+        '{"scripts": {"test": "vitest run"}}', encoding="utf-8")
+    assert default_test_command(["src/app.js"], project_root=empty) == ""
+    assert default_test_command(["mod.py"], project_root=empty) == ""
 
 
 # --------------------------------------------------------------------------- #

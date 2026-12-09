@@ -206,6 +206,19 @@ _CHAT_PROTOTYPES: dict[str, tuple[str, ...]] = {
         "migra los datos a una nueva base de datos",
         "migra los datos de una base de datos a otra",
         "construye un pipeline ETL para los archivos de datos",
+        # BUG-001: Spanish UI/CSS polish prompts ("Mejora el estilo CSS y la
+        # animación del sonar en el canvas") are clear one-shot edits. Without
+        # these prototypes the shared "CSS"/"canvas" words pulled them toward
+        # the read-only ask class and they fell back below threshold.
+        "improve the CSS style and canvas animation",
+        "adjust the CSS design of the interface",
+        "optimize the animation on the canvas",
+        "restyle the CSS and the animation in the canvas",
+        "mejora el estilo CSS y la animación del canvas",
+        "mejora el estilo CSS y la animación del sonar en el canvas",
+        "ajusta el diseño CSS de la interfaz",
+        "optimiza la animación en el canvas",
+        "rediseña el estilo CSS de la interfaz",
     ),
     "auto": (
         "you decide what to do",

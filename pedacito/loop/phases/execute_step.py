@@ -9,6 +9,7 @@ resolver.
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import sys
@@ -867,6 +868,27 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
                           getattr(agent, "schema_rejections", None) or []))
 
 
+def _baseline_index(idx, root: Path):
+    """BUG-010: the pre-edit baseline test subprocess must run in the SAME
+    directory as the post-edit verification -- the task's `root` (--root) --
+    never in whatever `idx.root` happens to carry. An embedded caller (GUI
+    job, ACP session, library use) can hand over an index whose root is
+    relative or stale; a relative cwd resolves against the PROCESS CWD, so
+    the baseline would test the wrong tree while the post-edit check tests
+    the right one. Anchor the index to the resolved task root (a shallow
+    copy shares the caches, exactly like the shadow-copy path); when the
+    roots already agree, the index rides along untouched."""
+    anchored = Path(root).expanduser().resolve()
+    try:
+        if Path(idx.root).expanduser().resolve() == anchored:
+            return idx
+    except (AttributeError, TypeError, ValueError, OSError):
+        pass
+    out = copy.copy(idx)
+    out.root = anchored
+    return out
+
+
 def run_task(root: Path, cfg, client, agent, idx, task: str, *,
              apply: bool = True, review: bool = False,
              answer_system: str | None = None,
@@ -1410,7 +1432,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                 cfg, "verify_tests", False) \
                 and (getattr(cfg, "allow_shell", False)
                      or _loop_attr("_test_run_consent", _test_run_consent)(cfg)):
-            baseline_tests = _loop_attr("_run_tests", _run_tests)(idx, cfg, edit_files)
+            baseline_tests = _loop_attr("_run_tests", _run_tests)(_baseline_index(idx, root), cfg, edit_files)
             _loop_attr("_note_baseline_lesson_run", _note_baseline_lesson_run)(root, cfg, baseline_tests)
         if apply and not review:
             _loop_attr("_capture_dom_baseline", _capture_dom_baseline)(root, cfg, edit_files)
@@ -1452,7 +1474,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
         if edit_files and getattr(cfg, "verify_tests", False) \
                 and (getattr(cfg, "allow_shell", False)
                      or _loop_attr("_test_run_consent", _test_run_consent)(cfg)):
-            baseline_tests = _loop_attr("_run_tests", _run_tests)(idx, cfg, edit_files)
+            baseline_tests = _loop_attr("_run_tests", _run_tests)(_baseline_index(idx, root), cfg, edit_files)
             _loop_attr("_note_baseline_lesson_run", _note_baseline_lesson_run)(root, cfg, baseline_tests)
         _loop_attr("_capture_dom_baseline", _capture_dom_baseline)(root, cfg, edit_files)
         lint_baseline: dict = {}
@@ -1560,7 +1582,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                     cfg, "verify_tests", False) \
                     and (getattr(cfg, "allow_shell", False)
                          or _loop_attr("_test_run_consent", _test_run_consent)(cfg)):
-                baseline_tests = _loop_attr("_run_tests", _run_tests)(idx, cfg, edit_files)
+                baseline_tests = _loop_attr("_run_tests", _run_tests)(_baseline_index(idx, root), cfg, edit_files)
                 _loop_attr("_note_baseline_lesson_run", _note_baseline_lesson_run)(root, cfg, baseline_tests)
             if apply and not review:
                 _loop_attr("_capture_dom_baseline", _capture_dom_baseline)(root, cfg, edit_files)

@@ -274,8 +274,17 @@ def pip_name(module: str) -> str:
 
 def _run_tests(idx, cfg, files: list[str]):
     """(passed, output, description) of the tests impacted by `files`; None
-    when no test command exists or the run itself failed to start."""
+    when no test command exists or the run itself failed to start.
+
+    BUG-010: the subprocess cwd is the project root, never the process CWD.
+    A relative index root (an embedded caller's index) is made absolute here
+    so `run_command` always receives an explicit directory; the pre-edit
+    baseline additionally anchors the index to the task's --root at the call
+    site (`execute_step._baseline_index`)."""
     try:
+        if not Path(idx.root).is_absolute():
+            idx = copy.copy(idx)
+            idx.root = Path(idx.root).resolve()
         ok, out, desc = testsel.run_impacted(idx, cfg, files)
     except Exception as e:
         print(f"  [tests: could not run ({type(e).__name__}: {e})]",

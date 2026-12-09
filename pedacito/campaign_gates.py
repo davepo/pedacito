@@ -450,10 +450,25 @@ class ReviewPacketBuilder:
             from . import autopsy as autopsy_mod
             if autopsy_result is _UNSET or autopsy_result is None:
                 autopsy_result = autopsy_mod.autopsy(self.root, "last")
-            return dict(autopsy_mod.payload(autopsy_result))
+            payload = dict(autopsy_mod.payload(autopsy_result))
         except Exception as exc:
             logger.debug("autopsy failed: %s", exc)
             return {}
+        # WP-8522 / BUG-005: a cleanly-completed run leaves no typed failure
+        # evidence, so the deterministic autopsy reports category='unknown',
+        # incomplete=True. In the review-packet context (the WP reached the
+        # gate, i.e. it applied) that is a *clean* WP, not a crash -- rewrite
+        # it so the zero-tool-loop reviewer never rejects a valid WP on a
+        # misleading autopsy.
+        if payload.get("category") == "unknown" and payload.get("incomplete"):
+            return {
+                "category": "clean",
+                "evidence": [],
+                "next_steps": [],
+                "incomplete": False,
+                "status": "ok",
+            }
+        return payload
 
     def _collect_telemetry(self, trace: Any, prompt_report: Any) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -527,21 +542,36 @@ class ReviewPacketBuilder:
         """The real executed test evidence from the work package, used when the
         caller did not pass an explicit ``test_output`` (CLI-08): the WP's
         declared ``test_command`` plus its captured ``_test_output``, so the
-        gate always sees the tests that actually ran."""
+        gate always sees the tests that actually ran. When there are zero test
+        files on disk, the suite is marked honestly skipped instead of leaving
+        a suspicious empty failure section (WP-8522 / BUG-005)."""
         if wp is None:
             return ""
         micro = getattr(wp, "micro_facts", None)
         micro = micro if isinstance(micro, dict) else {}
         command = str(getattr(wp, "test_command", "") or "").strip()
         output = str(micro.get("_test_output") or "").strip()
+        no_test_files = not self._has_test_files_on_disk()
         if not command and not output:
-            return ""
+            return ("skipped (no test files exist on disk yet)"
+                    if no_test_files else "")
         parts: list[str] = []
         if command:
             parts.append(f"command: {command}")
         if output:
             parts.append(output)
+        elif no_test_files:
+            parts.append("skipped (no test files exist on disk yet)")
         return "\n".join(parts)
+
+    def _has_test_files_on_disk(self) -> bool:
+        """Best-effort (never raising) probe: does the project have any test
+        file on disk? Backed by :func:`pedacito.campaign.has_test_files`."""
+        try:
+            from .campaign import has_test_files
+            return bool(has_test_files(self.root))
+        except Exception:
+            return True
 
     # -- build --------------------------------------------------------------
     def build(

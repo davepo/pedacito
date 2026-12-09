@@ -802,7 +802,8 @@ def _authorize_external_read(index, cfg, target: str) -> tuple[Path | None, str]
             risk_level="medium",
             reason="reading outside the project root requires approval",
             key=str(grant_dir),
-            project_root=str(index.root))
+            project_root=str(index.root),
+            target_path=str(resolved))
         return (resolved, "") if allowed else (None, msg)
     return None, security.EXTERNAL_READ_DENIED_MESSAGE
 

@@ -18,6 +18,7 @@ from .. import memory as memory_mod
 from .. import prompt_inspect as prompt_inspect_mod
 from .. import prompts as prompts_mod
 from .. import safety
+from .. import security
 from .. import select as select_mod
 from .. import sessions as sessions_mod
 from .. import skills as skills_mod
@@ -1035,6 +1036,19 @@ def scoped_rules(agent, rel: str) -> str:
     """Path-scoped rules (`.pedacito/rules/*.md`, nested AGENTS.md) for a
     file the model just read, once per rule per task."""
     if not getattr(agent.cfg, "use_memory", True):
+        return ""
+    rel = str(rel or "").strip()
+    if not rel:
+        return ""
+    # BUG-014: an approved CAT_EXTERNAL_READ target is an absolute path
+    # OUTSIDE the project. It carries no path-scoped project rules, and
+    # `memory.rules_for`'s ancestor walk climbs an absolute path all the way
+    # to the filesystem root and then spins forever (`Path("/").parent` is
+    # still `/`). Skip such targets before that walk; a `..` traversal is
+    # refused the same way for the same reason.
+    try:
+        security.resolve_safe_path(agent.index.root, rel)
+    except security.SecurityError:
         return ""
     try:
         found = memory_mod.rules_for(agent.index.root, rel)

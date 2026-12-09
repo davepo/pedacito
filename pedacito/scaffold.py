@@ -1180,10 +1180,11 @@ def plan_tasks(plan: Plan, idx=None, max_lines: int = 0,
         if root is not None:
             try:
                 path = root / f.path
-                if path.is_file() and _stub_is_implemented(
-                        f.path, f.purpose,
-                        path.read_text(encoding="utf-8", errors="replace")):
-                    continue
+                if path.is_file():
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                    if _stub_is_implemented(f.path, f.purpose, text) or \
+                            _is_complete_non_stub_file(f.path, text):
+                        continue
             except OSError:
                 pass
         purpose = f" -- {f.purpose}" if f.purpose else ""
@@ -1887,6 +1888,85 @@ def _stub_is_implemented(rel: str, purpose: str, text: str) -> bool:
     return "not implemented" not in text.lower()
 
 
+# BUG-002: markers that keep a file in the WRITING pass no matter how much
+# real code surrounds them -- any one present means "still a stub".
+_COMPLETE_STUB_MARKER_RE = re.compile(
+    r"\btodo\b|\bfixme\b|\bnot\s+implemented\b|throw\s+new\s+Error|"
+    r"\bplaceholder\b|\bstub\b", re.IGNORECASE)
+# A line that is ONLY `pass` or `...` (an optional trailing comment allowed)
+# is a placeholder body, not an implementation.
+_COMPLETE_PLACEHOLDER_LINE_RE = re.compile(
+    r"(?m)^[ \t]*(?:pass|\.\.\.)[ \t]*(?:#[^\n]*)?$")
+_COMPLETE_CONFIG_EXTS = (".toml", ".ini", ".cfg", ".conf", ".yaml", ".yml",
+                         ".env", ".properties")
+_COMPLETE_CONFIG_NAMES = ("makefile", "dockerfile", ".gitignore",
+                          ".editorconfig")
+
+
+def _is_complete_non_stub_file(rel: str, text: str) -> bool:
+    """BUG-002: True when `rel` already holds a complete, substantive,
+    marker-free implementation, so the WRITING pass can count it finished
+    without spending an LLM call on a "no changes needed" reply.
+
+    Conservative by design: an empty file, any stub marker (TODO / FIXME /
+    "not implemented" / `throw new Error` / a bare `pass` or `...` body /
+    placeholder / stub), the bare skeleton header, or any doubt about
+    substance keeps the file in the build. package.json must parse with a
+    complete manifest shape; other JSON must parse to a non-empty object or
+    array; CSS needs a real rule with a declaration; config needs
+    substantive lines (and a valid parse where a parser is available); code
+    files defer to the same substance check the zero-edit reply uses."""
+    if not text or not text.strip():
+        return False
+    if _COMPLETE_STUB_MARKER_RE.search(text):
+        return False
+    if _COMPLETE_PLACEHOLDER_LINE_RE.search(text):
+        return False
+    path = Path(rel)
+    ext = path.suffix.lower()
+    name = path.name.lower()
+    # The generic skeleton header (and the self-path echo a model sometimes
+    # writes) opens with the file's own path: never a finished file.
+    first = text.strip().splitlines()[0].strip()
+    if first in (rel, name):
+        return False
+    if name == "package.json":
+        return not _validate_package_json(text)
+    if ext == ".json":
+        try:
+            data = json.loads(text)
+        except (ValueError, TypeError):
+            return False
+        if isinstance(data, dict) and set(data) == {"_comment"}:
+            return False                # the skeleton's JSON header
+        return isinstance(data, (dict, list)) and bool(data)
+    if ext in (".css", ".scss", ".less"):
+        body = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+        return any(re.search(r"[A-Za-z_-][A-Za-z0-9_-]*\s*:\s*[^;{}\s]",
+                             block)
+                   for block in re.findall(r"\{([^{}]*)\}", body))
+    if ext in _COMPLETE_CONFIG_EXTS or name in _COMPLETE_CONFIG_NAMES:
+        lines = [ln.strip() for ln in text.splitlines()
+                 if ln.strip()
+                 and not ln.strip().startswith(("#", "//", ";"))]
+        if len(lines) < 3:
+            return False
+        if ext == ".toml":
+            try:
+                import tomllib
+                tomllib.loads(text)
+            except Exception:
+                return False
+        if ext in (".ini", ".cfg", ".conf"):
+            import configparser
+            try:
+                configparser.ConfigParser().read_string(text)
+            except configparser.Error:
+                return False
+        return True
+    return _stub_is_implemented(rel, "", text)
+
+
 def build_pass(client, cfg, idx, plan: Plan, target: PlannedFile,
                done: list[str], verbose: bool = True,
                backup_dir=None, repair_note: str = "") -> tuple[list, str]:
@@ -2034,7 +2114,8 @@ def _past_deadline(deadline: float | None) -> bool:
 def build_project(client, cfg, idx, plan: Plan, verbose: bool = True,
                   on_file=None, backup_dir=None,
                   tests_first: bool | None = None,
-                  deadline: float | None = None) -> dict:
+                  deadline: float | None = None,
+                  skip_complete: bool = False) -> dict:
     """Run a build pass for each planned source file, in plan order, stopping
     early if the server goes away. Returns
     {"done": [paths], "noop": [paths], "failed": [(path, message)],
@@ -2050,7 +2131,12 @@ def build_project(client, cfg, idx, plan: Plan, verbose: bool = True,
     `deadline` (a `time.monotonic()` value) is the run's time budget: it is
     checked BETWEEN files, never mid-call -- the same pattern as the auto
     loop's cap. Once it passes, the remaining files are skipped and `capped`
-    is set so the caller can close the run honestly (BUG-010)."""
+    is set so the caller can close the run honestly (BUG-010).
+
+    `skip_complete` (the WRITING pass of `new` sets it): a file that already
+    holds a complete, marker-free implementation is counted finished
+    (`noop`) BEFORE any build pass, so no LLM call is spent on a "no changes
+    needed" reply (BUG-002). Stubbed files still get their build pass."""
     sources = list(plan.sources or plan.files)
     tests = [t for t in plan.tests if t not in sources]
     if tests_first is None:
@@ -2074,6 +2160,22 @@ def build_project(client, cfg, idx, plan: Plan, verbose: bool = True,
         if not path.is_file():
             skipped.append(t.path)
             continue
+        if skip_complete:
+            try:
+                existing = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                existing = ""
+            if _is_complete_non_stub_file(t.path, existing):
+                # BUG-002: complete and marker-free -- finished without an
+                # LLM call. The noop bucket counts it as done, and later
+                # build passes see it in `done + noop` context.
+                noop.append(t.path)
+                if verbose:
+                    print(f"\n--- {t.path}: already complete; skipping the "
+                          f"build pass ---", file=sys.stderr)
+                if on_file is not None:
+                    on_file(t.path, idx)
+                continue
         if verbose:
             print(f"\n--- building {t.path} ---", file=sys.stderr)
         bad: list = []
@@ -3557,7 +3659,7 @@ def _run_new(root: Path, cfg, client, spec: Spec, *,
     summary = build_project(client, cfg, idx, plan, verbose=verbose,
                             backup_dir=backup_dir,
                             tests_first=True if design_doc else None,
-                            deadline=deadline)
+                            deadline=deadline, skip_complete=True)
     if summary.get("capped") or _past_deadline(deadline):
         return _close_capped(summary)
     if summary.get("aborted"):
