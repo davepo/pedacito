@@ -261,6 +261,25 @@ def forbidden_target_refusal(agent, rel: str, deny_paths: list[str],
     return None
 
 
+# M3: refusal messages that mean "a negative file scope / write allowlist said
+# no", not "the model wrote a bad hunk". An OPTIONAL coverage follow-up that
+# hits one of these must never turn an already-successful primary batch red.
+_NEGATIVE_SCOPE_REFUSAL_PREFIXES = (
+    "refused: task forbids modifying",
+    "blocked by the write allowlist",
+)
+
+
+def negative_scope_refusal(result) -> bool:
+    """True when a failed edit result was refused only by a negative file
+    scope: the task's "do not modify ..." rule or the auto allowlist."""
+    if getattr(result, "ok", False):
+        return False
+    message = str(getattr(result, "message", "") or "").strip().lower()
+    return any(message.startswith(prefix)
+               for prefix in _NEGATIVE_SCOPE_REFUSAL_PREFIXES)
+
+
 def parse_edit_intents(text: str) -> list[dict]:
     """Structured `[{file, symbol, intended_change}]` intents from a reply.
 
@@ -1590,6 +1609,24 @@ def coverage_pass(agent, task: str, gathered: str, results: list,
                 try:
                     agent._emit("coverage_followup_stopped",
                                 reason=str(exc)[:200])
+                except Exception:
+                    pass
+                return results, reply, verify_mod.dedupe_findings(findings)
+            primary_ok = any(getattr(r, "ok", False) for r in results)
+            if (primary_ok and more_results
+                    and all(negative_scope_refusal(r) for r in more_results)):
+                # M3: the coverage follow-up is OPTIONAL. Under a negative
+                # file scope ("do not modify any existing file") its plan can
+                # only name pre-existing files, so the allowlist refuses the
+                # whole follow-up -- that must not fail a run whose primary
+                # batch already landed its edits cleanly.
+                reason = str(getattr(more_results[0], "message", "") or "")
+                print(f"  [coverage follow-up skipped: {reason[:160]}; "
+                      "keeping the edits that landed]", file=sys.stderr)
+                try:
+                    agent._emit("coverage_followup_skipped",
+                                reason=reason[:200],
+                                clauses=[r.text for r in seeds])
                 except Exception:
                     pass
                 return results, reply, verify_mod.dedupe_findings(findings)

@@ -363,6 +363,11 @@ class LLMClient(
         self.last_thinking_level = ""
         self.last_thinking_mechanism = ""
         self.last_thinking_ui_hint = ""
+        # L2: the per-call thinking overrides the `call` event record needs.
+        # Native transports do not update `last_thinking_level`, so `_account`
+        # resolves the level from these plus the config for every call.
+        self._call_thinking_level: str | None = None
+        self._call_disable_thinking: bool | None = None
 
     @property
     def context_tokens(self) -> int:
@@ -570,6 +575,8 @@ class LLMClient(
         tooling that needs exactly one HTTP call (the speed probe). Returns
         the reply text; timing is available from :meth:`timing_record`.
         """
+        self._call_thinking_level = thinking_level
+        self._call_disable_thinking = disable_thinking
         return self._chat_once(
             messages, max_tokens, schema=schema, stream=stream,
             disable_thinking=disable_thinking, thinking_level=thinking_level,
@@ -1046,6 +1053,9 @@ class LLMClient(
                           or getattr(self, "cancel_event", None) is not None)
         if self._disable_thinking_after_empty:
             disable_thinking = True
+        # L2: remember the request's thinking choice for the `call` event.
+        self._call_thinking_level = thinking_level
+        self._call_disable_thinking = disable_thinking
         max_tokens = self._role_max_tokens(max_tokens)
         messages = merge_consecutive(messages)
         if self._no_system_role:
@@ -1073,6 +1083,7 @@ class LLMClient(
                           f"{max_tokens:,} -> {fit:,}]", file=sys.stderr)
                     max_tokens = fit
             try:
+                self._call_disable_thinking = disable_thinking
                 text = self._chat_once(messages, max_tokens, schema, stream,
                                        disable_thinking, json_schema=json_schema,
                                        thinking_level=thinking_level,
@@ -1401,6 +1412,23 @@ class LLMClient(
         except RunBudgetError as e:
             raise self._budget_refusal(str(e), "strict_cost") from e
 
+    def _recorded_thinking_level(self) -> str:
+        """The canonical thinking level the call being accounted for asked for.
+
+        ``last_thinking_level`` is only populated by the OpenAI-compatible
+        transport; native Anthropic/Gemini calls leave it stale, so resolve
+        the level from the per-call override, the config and the inline effort
+        (L2: every `call` event must be auditable)."""
+        try:
+            level = resolve_requested_thinking_level(
+                self.cfg,
+                thinking_level=getattr(self, "_call_thinking_level", None),
+                disable_thinking=getattr(self, "_call_disable_thinking", None),
+                inline_effort=self.inline_effort)
+        except Exception:
+            return ""
+        return str(level or "")
+
     def _account(self, usage: dict, timings: dict | None, seconds: float,
                  prompt_est: int, out_text: str = "") -> dict:
         """Fold one response's usage into the stats; returns the call record
@@ -1509,6 +1537,7 @@ class LLMClient(
                   "cost": round(cost, 6), "model": self.cfg.model,
                   "provider": self.provider_label(),
                   "hosted": _hosted_call,
+                  "thinking_level": self._recorded_thinking_level(),
                   "finish": self.last_finish_reason}
         try:
             from .. import prompt_inspect

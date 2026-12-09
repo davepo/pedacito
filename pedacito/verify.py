@@ -4407,15 +4407,125 @@ _GATE_CONTEXT_RES = (
 )
 
 
+# R-406: a rejected review gate stashes its decision on the WP's micro-facts
+# and the campaign renders it into the task as a "- gate_decision: {...}"
+# bullet (str(dict) repr or JSON, sometimes pretty-printed across lines); the
+# fail-closed reason ("Review gate returned unparseable verdict; ...") and
+# bare "profile_used:" / "token_usage:" telemetry lines can ride along too.
+# That telemetry sits MID-task, between user clauses: the section markers
+# above never match it, and a region cut from it would swallow the user's
+# trailing clauses. So it is removed line-by-line instead -- a gate_decision /
+# profile_used / token_usage line takes its whole balanced {...} payload with
+# it, a "Review gate returned ..." reason line goes whole. Keys are anchored
+# to the start of their line (after an optional bullet / quote) so user prose
+# that merely mentions the words stays byte-identical.
+_GATE_TELEMETRY_LINE_RE = re.compile(
+    r"(?m)^[ \t]*(?:[-*][ \t]+)?[\"']?"
+    r"(?:gate_decision|profile_used|token_usage)[\"']?[ \t]*:")
+_REVIEW_GATE_PROSE_RE = re.compile(
+    r"(?m)^[ \t]*(?:[-*][ \t]+)?Review gate returned\b[^\n]*")
+# The campaign's "Micro-facts:" header is scaffolding for the telemetry
+# bullets. Once stripping empties the section the orphaned header must go
+# too: it is a verb-less soft clause, so the fragment merger would glue it
+# onto the user's last clause and the colon filter would then eat that whole
+# clause. Only matched after a telemetry removal (never on a clean task).
+_ORPHAN_MICRO_FACTS_RE = re.compile(
+    r"(?m)^Micro-facts:[ \t]*(?:\n(?:[ \t]*\n)*(?![ \t]*[-*][ \t])|\Z)")
+
+
+def _gate_payload_end(text: str, start: int) -> int:
+    """The index just past the balanced ``{...}`` payload at ``text[start]``.
+
+    Quote-aware (JSON double quotes / repr single quotes, backslash escapes)
+    so a brace inside a string value never closes the block early. A payload
+    truncated by the packet budget (no closing brace) is consumed up to the
+    next NEW/CURRENT/TASK marker or the end of the text -- never into the
+    user's next task."""
+    depth = 0
+    quote = ""
+    esc = False
+    i = start
+    while i < len(text):
+        c = text[i]
+        if quote:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == quote:
+                quote = ""
+        elif c in "\"'":
+            quote = c
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        elif c == "\n" and _TASK_MARKER_RE.match(text, i):
+            return i
+        i += 1
+    return len(text)
+
+
+def _gate_line_end(text: str, pos: int) -> int:
+    """The end of the line at ``pos`` including its newline -- except a
+    newline that opens a NEW/CURRENT/TASK marker, which stays intact."""
+    nl = text.find("\n", pos)
+    if nl == -1:
+        return len(text)
+    if _TASK_MARKER_RE.match(text, nl):
+        return nl
+    return nl + 1
+
+
+def _strip_gate_telemetry(text: str) -> str:
+    """R-406: remove gate-decision / telemetry lines (with their balanced
+    JSON payloads) and bare "Review gate returned ..." reason prose, line by
+    line. Text carrying no gate telemetry comes back byte-identical."""
+    t = text or ""
+    removed = False
+    while True:
+        m = _GATE_TELEMETRY_LINE_RE.search(t)
+        if m is None:
+            break
+        removed = True
+        after = t[m.end():]
+        payload = after.lstrip(" \t")
+        if payload.startswith("{"):
+            off = m.end() + (len(after) - len(payload))
+            end = _gate_line_end(t, _gate_payload_end(t, off))
+        else:
+            end = _gate_line_end(t, m.end())
+        t = t[:m.start()] + t[end:]
+    while True:
+        m = _REVIEW_GATE_PROSE_RE.search(t)
+        if m is None:
+            break
+        removed = True
+        t = t[:m.start()] + t[_gate_line_end(t, m.end()):]
+    if removed:
+        # An emptied "Micro-facts:" header is scaffolding for the telemetry
+        # we just removed -- drop it before it can eat the user's last clause.
+        t = _ORPHAN_MICRO_FACTS_RE.sub("", t)
+        # A removed line can orphan a blank run; collapse it and trim the
+        # seam, guarded so a clean task never drifts.
+        t = re.sub(r"\n{3,}", "\n\n", t).rstrip()
+    return t
+
+
 def strip_review_packet_context(text: str) -> str:
     """Remove gate / review-packet / autopsy prose from a task before coverage
     mining (R-102 / F-03c / F-11). Cuts from the earliest gate-context marker
     (a REVIEW PACKET / TRACEBACK REPAIR PACKET rendering, the campaign repair
     lead-in, a "Gate reasons:" / "Required fixes:" block, or a standalone gate
     section heading / telemetry bullet) to the next NEW/CURRENT/TASK marker or
-    the end of the text. The user's own clauses above the gate context are never
-    touched, and a clean task comes back byte-identical."""
-    t = text or ""
+    the end of the text. R-406: gate_decision JSON blocks and "Review gate
+    returned ..." / profile_used / token_usage telemetry lines are removed
+    line-by-line first -- they sit mid-task, so the surrounding user clauses
+    survive. The user's own clauses above the gate context are never touched,
+    and a clean task comes back byte-identical."""
+    t = _strip_gate_telemetry(text or "")
     cut = len(t)
     for rx in _GATE_CONTEXT_RES:
         m = rx.search(t)

@@ -142,16 +142,26 @@ def _gui_sessions(q, body=None):
 
 @post("/api/gui/sessions/new")
 def _gui_sessions_new(q, body=None):
-    title = str((body or {}).get("title") or "").strip()[:120]
+    body = body or {}
+    title = str(body.get("title") or "").strip()[:120]
     # B14: honour an optional `profile` so a new tab is bound to the requested
     # profile's isolated session/LLMClient (validated here, never silently
     # falling back to the current/default tab's profile).
-    profile = str((body or {}).get("profile") or "").strip()
+    profile = str(body.get("profile") or "").strip()
+    # C2: `activate` (default true) switches the active tab to the new session
+    # atomically and reports it, so the caller can route the next message here.
+    activate = body.get("activate", True) is not False
     try:
-        st = REGISTRY.create_session(title=title, profile=profile)
+        st = REGISTRY.create_session(title=title, profile=profile,
+                                     activate=activate)
     except (ValueError, config_mod.ConfigError) as exc:
         return 400, {"ok": False, "detail": str(exc)}
+    active_id = REGISTRY.active_id()
+    resolved_profile = (
+        str(getattr(st.cfg, "active_profile", "") or "") or st.profile_request
+        or profile or (getattr(REGISTRY.default(), "profile_request", "") or ""))
     return 200, {"ok": True, "session_id": st.session_id,
+                 "active_session_id": active_id, "profile": resolved_profile,
                  "sessions": REGISTRY.list_summaries()}
 
 @post("/api/gui/sessions/close")

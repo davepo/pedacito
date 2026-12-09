@@ -66,21 +66,24 @@ def _run_id_ok(run_id: str) -> bool:
 
 @get("/api/trace/runs")
 def _trace_runs(q, body=None):
-    """The trace picker's run list, scoped to the open project and the active
-    session unless `?all=1`."""
+    """The trace picker's run list for the open project. Includes every GUI
+    session's runs by default (H3); `?session_id=` scopes to one tab."""
     from .. import trace_store
     with STATE.lock:
         root = STATE.root
-        session_id = STATE.session_id
     if root is None:
         return 200, {"ok": True, "runs": []}
+    scoped = str((q.get("session_id") or [""])[0] or "").strip()
     all_runs = str((q.get("all") or ["0"])[0]).lower() in ("1", "true", "yes")
+    if not scoped and not all_runs:
+        # Default to every session so non-default GUI tabs show up too (H3).
+        all_runs = True
     try:
         limit = int((q.get("limit") or ["30"])[0])
     except (TypeError, ValueError):
         limit = 30
     runs = trace_store.list_trace_runs(
-        Path(root), session_id="" if all_runs else session_id, limit=limit)
+        Path(root), session_id="" if all_runs else scoped, limit=limit)
     return 200, {"ok": True, "runs": runs}
 
 _LATEST_RUN_ALIASES = ("", "last", "latest")
@@ -94,6 +97,27 @@ def _resolve_latest_run(root, session_id: str) -> str:
         if runs and runs[0].get("run_id"):
             return str(runs[0]["run_id"])
     return "last"
+
+
+def _run_started_at(root, run_id: str) -> float:
+    """The wall-clock `started_at` the GUI recorded for a run via its `run_start`
+    event (the JSONL file stamp is shared by every turn of the long-lived GUI
+    process, so it cannot distinguish runs). 0.0 when there is no marker."""
+    try:
+        from .. import events as events_mod
+        for rec in events_mod.load(root, limit_files=8):
+            if str(rec.get("kind") or "") != "run_start":
+                continue
+            if str(rec.get("session_id") or "") != run_id:
+                continue
+            val = rec.get("started_at")
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return 0.0
+    except (OSError, ValueError, RuntimeError, ImportError):
+        pass
+    return 0.0
 
 @get("/api/trace")
 def _trace(q, body=None):
@@ -128,6 +152,11 @@ def _trace(q, body=None):
                     or routing.get("provider") or first_span.get("provider") or "")
     started_val = (payload.get("started_at") or summary.get("started_at")
                    or first_span.get("started_at") or 0.0)
+    # H3: prefer the per-run `run_start` timestamp over the shared file stamp,
+    # so `started_at` reflects this turn rather than the GUI process's start.
+    run_started = _run_started_at(root, run_val)
+    if run_started:
+        started_val = run_started
     # Top-level aliases of the run's identity, so a consumer reading the
     # envelope does not see an empty trace. `trace` stays nested and unchanged.
     return 200, {"ok": True,

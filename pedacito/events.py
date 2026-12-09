@@ -562,6 +562,7 @@ class RunTelemetry:
         self.seconds = 0.0
         self.model = ""
         self.provider = ""
+        self.thinking_level = ""
         self.hosted_calls = 0
 
     def note(self, rec: dict) -> None:
@@ -578,6 +579,8 @@ class RunTelemetry:
                 self.model = str(rec["model"])
             if rec.get("provider"):
                 self.provider = str(rec["provider"])
+            if rec.get("thinking_level"):
+                self.thinking_level = str(rec["thinking_level"])
 
     def summary(self) -> dict:
         with self._lock:
@@ -592,6 +595,7 @@ class RunTelemetry:
                     "tok_per_sec": round(tok_s, 1),
                     "model": self.model,
                     "provider": self.provider,
+                    "thinking_level": self.thinking_level,
                     "hosted_calls": self.hosted_calls}
 
 
