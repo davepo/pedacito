@@ -213,11 +213,44 @@ def _split_new(diagnostics: list[LangDiagnostic], baseline) -> tuple[
     return all_t, tuple(d for d in diagnostics if d.identity() not in base)
 
 
-def _status(rc, stopped: str, diagnostics: list[LangDiagnostic]) -> str:
+_MISSING_TOOL_MARKERS = re.compile(
+    r"(?:enoent|not found|command not found|cannot find module|"
+    r"cannot find package|is not recognized as an internal or external "
+    r"command|npx canceled due to missing packages)", re.I)
+_TOOL_NAME_RE = re.compile(
+    r"\b(?:eslint|biome|oxlint|tslint|stylelint|jshint|standard|prettier|"
+    r"tsc)\b", re.I)
+
+
+def _missing_tool_from_output(out: str) -> str:
+    """The checker binary a failed run could not start, or '' (B9).
+
+    `npx --no-install` still reaches the network-less fallback when the tool
+    is merely absent from node_modules, so the only signal is the runner's
+    own "not found"/ENOENT text. That is an unavailable toolchain, never a
+    lint verdict about the changed code."""
+    text = str(out or "")
+    if not _MISSING_TOOL_MARKERS.search(text):
+        return ""
+    match = _TOOL_NAME_RE.search(text)
+    if match:
+        return match.group(0).lower()
+    if "npx canceled due to missing packages" in text.lower():
+        return "the configured tool"
+    if "enoent" in text.lower() or "command not found" in text.lower() \
+            or "not found" in text.lower():
+        return "the configured tool"
+    return ""
+
+
+def _status(rc, stopped: str, diagnostics: list[LangDiagnostic],
+            out: str = "") -> str:
     if stopped == "error":
         return "unavailable"
     if stopped in ("timeout", "idle", "cancelled", "unreaped"):
         return "timeout"
+    if _missing_tool_from_output(out):
+        return "unavailable"
     if any(d.severity == "error" for d in diagnostics):
         return "failed"
     if rc not in (0, None):
@@ -426,7 +459,7 @@ def _finish(language: str, tool: str, rc, out: str, stopped: str, secs: float,
     all_t, new_t = _split_new(diagnostics, baseline)
     return GateResult(
         language=language, tool=tool,
-        status=_status(rc, stopped, diagnostics),
+        status=_status(rc, stopped, diagnostics, out),
         diagnostics=all_t, new_diagnostics=new_t,
         elapsed_s=float(secs), raw_summary=_summary(diagnostics, out))
 

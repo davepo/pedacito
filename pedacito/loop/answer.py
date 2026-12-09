@@ -28,6 +28,7 @@ from ..edits import (
 )
 from ..llm import (
     IMAGE_TOKENS_ESTIMATE,
+    BudgetExhausted,
     CancelledError,
     LLMError,
     _always_thinks,
@@ -1449,6 +1450,58 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                   file=sys.stderr)
     return results_all, reply, verify_mod.dedupe_findings(findings_all)
 
+def _last_model_call_seconds(agent) -> float:
+    """The longest most-recent model call across the task's clients.
+
+    A follow-up costs about as much as the call that just ran, so this is the
+    cheapest honest estimate of what another generation needs. A client that
+    has not recorded a call yet contributes 0 and the caller falls back to a
+    fraction of the task budget."""
+    durations: list[float] = []
+    clients = list(getattr(agent, "_task_clients", None) or [])
+    if not clients:
+        clients = [getattr(agent, "client", None)]
+    for client in clients:
+        if client is None:
+            continue
+        try:
+            durations.append(float(
+                getattr(client, "last_elapsed_s", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            continue
+    return max(durations) if durations else 0.0
+
+
+def _optional_followup_fits(agent, phase: str) -> tuple[bool, str]:
+    """(can_spend, why_not) for an OPTIONAL coverage/verification follow-up.
+
+    ``_task_budget_exceeded`` only refuses a call once the ceiling is already
+    spent, which is too late for a 240-260s full-file generation: it starts
+    another equally expensive call that then dies on ``BudgetExhausted`` and
+    throws away work that already landed. Before scheduling a follow-up,
+    require enough wall clock for another call of the size just observed --
+    or 15% of ``max_task_seconds`` when no call has been timed yet."""
+    if agent._task_budget_exceeded(phase):
+        return False, (getattr(agent, "_task_budget_hit", "")
+                       or "task budget exhausted")
+    cap_t = float(getattr(agent.cfg, "max_task_seconds", 0) or 0)
+    if cap_t <= 0:
+        return True, ""
+    try:
+        secs, _toks = agent._task_budget_spent()
+    except Exception:
+        return True, ""
+    remaining = cap_t - secs
+    last = _last_model_call_seconds(agent)
+    needed = max(last, cap_t * 0.15)
+    if remaining < needed:
+        return False, (
+            f"{remaining:.0f}s left of max_task_seconds={cap_t:.0f} "
+            f"(the last call took {last:.0f}s; {needed:.0f}s is needed "
+            "for another)")
+    return True, ""
+
+
 def coverage_pass(agent, task: str, gathered: str, results: list,
                    reply: str, findings: list, backup_dir=None,
                    verbose: bool = False):
@@ -1489,9 +1542,20 @@ def coverage_pass(agent, task: str, gathered: str, results: list,
     seeds = verify_mod.merge_unmet(seeds, verify_mod.unmet_requirements(
         agent.index.root, clean_task, evidence, tracker=tracker))
     if seeds:
-        if agent._task_budget_exceeded("coverage follow-up"):
-            # The task is out of wall-clock/token budget: do not spend
-            # another model call on the follow-up pass.
+        fits, why_not = _optional_followup_fits(
+            agent, "coverage follow-up")
+        if not fits:
+            # The task is out of budget, or what remains cannot pay for
+            # another call of the size just observed. Stop cleanly and keep
+            # every edit that already landed instead of starting a call that
+            # will die on BudgetExhausted (B6).
+            print(f"  [coverage follow-up skipped: {why_not}; keeping the "
+                  "edits that landed]", file=sys.stderr)
+            try:
+                agent._emit("coverage_followup_skipped", reason=why_not,
+                            clauses=[r.text for r in seeds])
+            except Exception:
+                pass
             return results, reply, verify_mod.dedupe_findings(findings)
         followup = agent._coverage_intents(seeds)
         # The receipt fires even when no clause resolves to a target: a
@@ -1511,10 +1575,24 @@ def coverage_pass(agent, task: str, gathered: str, results: list,
                       "an edit target; the coverage warnings stand]",
                       file=sys.stderr)
         if followup:
-            more_results, more_reply, more_findings = \
-                agent.apply_edit_intents(
-                    task, gathered, followup, backup_dir=backup_dir,
-                    verbose=verbose, _followup=True)
+            try:
+                more_results, more_reply, more_findings = \
+                    agent.apply_edit_intents(
+                        task, gathered, followup, backup_dir=backup_dir,
+                        verbose=verbose, _followup=True)
+            except BudgetExhausted as exc:
+                # The remaining-budget clamp fired inside the follow-up. The
+                # edits from the main batch are already written and valid;
+                # returning them (instead of letting the error bubble to the
+                # coordinator, which would undo the step) preserves that work.
+                print(f"  [coverage follow-up stopped: {str(exc)[:160]}; "
+                      "keeping the edits that landed]", file=sys.stderr)
+                try:
+                    agent._emit("coverage_followup_stopped",
+                                reason=str(exc)[:200])
+                except Exception:
+                    pass
+                return results, reply, verify_mod.dedupe_findings(findings)
             results.extend(more_results)
             findings.extend(more_findings)
             reply += ("\n\nCoverage follow-up (unaddressed task clauses):"

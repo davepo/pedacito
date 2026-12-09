@@ -497,27 +497,36 @@ class CommandsMixin:
 
     def _theme_high_contrast(self, arg: str) -> None:
         """`/theme high-contrast [on|off]`: the WCAG AAA toggle shared with the
-        GUI (themes.json plus gui_high_contrast in the user config)."""
+        GUI (themes.json plus gui_high_contrast in the user config).
+
+        The confirmation is a normal `system` line so it is never swallowed by
+        a headless/scripted session (B14)."""
         raw = str(arg or "").strip().lower()
         if not raw:
             key = ("tui.theme.hc_on" if themes_mod.high_contrast_enabled()
                    else "tui.theme.hc_off")
             self._append(i18n.t(key, lang=self.lang), "system")
+            self._dirty = True
             return
         if raw not in ("on", "off", "true", "false", "yes", "no", "1", "0"):
             self._append(i18n.t("tui.theme.hc_usage", lang=self.lang), "error")
+            self._dirty = True
             return
         on = raw in ("on", "true", "yes", "1")
         try:
             themes_mod.set_user_high_contrast(on)
-        except (OSError, ValueError) as exc:
+        except Exception as exc:
             self._append(i18n.t("tui.theme.hc_save_failed", lang=self.lang,
                                 error=exc), "error")
+            self._dirty = True
             return
         self.cfg.gui_high_contrast = on
         self._reload_theme()
-        self._append(i18n.t("tui.theme.hc_on" if on else "tui.theme.hc_off",
-                            lang=self.lang), "receipt")
+        message = i18n.t("tui.theme.hc_on" if on else "tui.theme.hc_off",
+                         lang=self.lang)
+        # `system` is the one kind every headless consumer (and the
+        # screen-reader tagger) always emits, so the toggle is never silent.
+        self._append(message, "system")
         self._dirty = True
 
     def _picard_command(self, arg: str) -> None:
@@ -3147,10 +3156,27 @@ class CommandsMixin:
         except Exception as exc:
             self._append(f"could not read local servers: {exc}", "error")
             return
-        self._append(
-            servers_mod.format_server_states(
-                payload.get("servers") or [], payload.get("memory")),
-            "system")
+        # B14: the probe's `all_models_loaded` is the authoritative residency
+        # set (the same one the GUI uses). Rebuild the row around it so a
+        # cached/stale `loaded_models` list can never mask what the server
+        # actually has resident right now.
+        states: list[dict] = []
+        for raw_state in payload.get("servers") or []:
+            state = dict(raw_state)
+            authoritative = state.get("all_models_loaded")
+            if isinstance(authoritative, list):
+                loaded = [str(m) for m in authoritative if str(m or "").strip()]
+                state["all_models_loaded"] = loaded
+                state["loaded_models"] = loaded
+                state["loaded_model"] = loaded[0] if len(loaded) == 1 else ""
+                state["loaded"] = bool(loaded)
+            states.append(state)
+        lines = [servers_mod.format_server_states(
+            states, payload.get("memory"))]
+        active_model = str(getattr(self.cfg, "model", "") or "").strip()
+        if active_model:
+            lines.append(f"  active model: {active_model}")
+        self._append("\n".join(lines), "system")
 
     def _unload(self, arg: str) -> None:
         """`/unload [server]`: unload one server, or every idle local server."""

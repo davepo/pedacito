@@ -1510,6 +1510,95 @@ def _manifest_description(text: str, limit: int = 200) -> str:
     return (head or cut).rstrip(" ,;:-")
 
 
+# Planner replies often describe the plan itself ("Plan includes exactly the
+# 9 files ...") instead of the project. That prose must never become a user-
+# facing description or page title (B3).
+_PLANNER_META_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:the\s+|a\s+|this\s+)?plan\b\s*"
+    r"(?::|includes?\b|proposes?\b|will\b|is\b|creates?\b|adds?\b|"
+    r"contains?\b|has\b|consists?\b)"
+    r"|planning\b"
+    r"|i(?:'ll|'ve| will| have| am|'m| created| implemented| added| built|"
+    r" propose)\b"
+    r"|here(?:'s| is| are)\b"
+    r"|the following\b"
+    r"|includes?\s+(?:exactly\s+)?\d*\s*files?"
+    r"|files?\s*:"
+    r"|created\s+\d+"
+    r")", re.IGNORECASE)
+
+
+def _is_planner_meta(text: str) -> bool:
+    """True for planner commentary about the plan rather than the project."""
+    body = " ".join(str(text or "").split())
+    return bool(body) and bool(_PLANNER_META_RE.match(body))
+
+
+def _clip_words(text: str, limit: int) -> str:
+    """Collapse whitespace and cut at a word boundary, never mid-word."""
+    body = " ".join(str(text or "").split())
+    if not body:
+        return ""
+    if len(body) <= limit:
+        return body.rstrip(" ,;:-.!?")
+    cut = body[:max(1, int(limit))]
+    head = cut.rsplit(" ", 1)[0] if " " in cut else ""
+    return (head or cut).rstrip(" ,;:-.!?")
+
+
+def _first_clean_sentence(text: str) -> str:
+    """The first prose sentence that is not a heading, bullet or plan meta.
+
+    Markdown headings and bullets are stripped so a spec that starts with
+    ``# Demo`` describes the project with the paragraph after it, not with the
+    label. Returns "" when no usable line exists."""
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("```", "~~~")):
+            continue
+        if line.startswith("#"):
+            # A markdown heading is a label, not the goal sentence.
+            continue
+        line = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", line)
+        line = " ".join(line.split())
+        if not line or _is_planner_meta(line):
+            continue
+        match = re.match(r"(.+?[.!?])(?:\s|$)", line)
+        return (match.group(1) if match else line).strip()
+    return ""
+
+
+def _project_description(plan: "Plan", limit: int = 100) -> str:
+    """A clean one-line project description for `package.json`/`pyproject`.
+
+    The user's goal/spec wins, then a planner summary only when it is real
+    prose (never "Plan includes ..."), then the project name. Always clipped
+    at a word boundary (B3)."""
+    spec_text = getattr(getattr(plan, "spec", None), "text", "") or ""
+    candidates = [
+        _first_clean_sentence(spec_text),
+        getattr(plan, "summary", "") or "",
+        getattr(plan, "project_name", "") or "",
+    ]
+    for candidate in candidates:
+        if not candidate or _is_planner_meta(candidate):
+            continue
+        cleaned = _clip_words(candidate, limit)
+        if cleaned:
+            return cleaned
+    return _clip_words(getattr(plan, "project_name", "") or "project", limit)
+
+
+def _project_title(plan: "Plan", limit: int = 60) -> str:
+    """A short page title derived from the project name, never a file purpose."""
+    name = _clip_words(getattr(plan, "project_name", "") or "", limit)
+    if name and not _is_planner_meta(name):
+        return name
+    text = _project_description(plan, limit)
+    return text or "project"
+
+
 def starter_package_json(name: str, summary: str = "", *,
                          typescript: bool = False) -> str:
     """A minimal, gate-ready package.json (zero runtime dependencies).
@@ -1572,10 +1661,38 @@ def starter_go_mod(name: str, go_version: str = "1.21") -> str:
     return f"module {module}\n\ngo {go_version}\n"
 
 
-def _header(rel: str, purpose: str) -> str:
+def _normalise_html_title(text: str, title: str, purpose: str = "",
+                          limit: int = 60) -> str:
+    """Replace a stub's stale/overlong `<title>` with the project title.
+
+    The model's HTML interface stub often echoes the file purpose into
+    `<title>` ("Plan includes exactly the 9 files ..."), and a purpose
+    sentence is never a page title (B3). A short, distinct title the model
+    wrote is left alone."""
+    match = re.search(r"<title\b[^>]*>(.*?)</title>", text,
+                      re.IGNORECASE | re.DOTALL)
+    if not match:
+        return text
+    existing = " ".join(match.group(1).split())
+    intended = " ".join(str(purpose or "").split())
+    stale = (not existing or len(existing) > limit
+             or _is_planner_meta(existing)
+             or (bool(intended) and existing == intended))
+    if not stale:
+        return text
+    safe = re.sub(r"[<>&\"']", "", _clip_words(title, limit)) or "project"
+    replacement = f"<title>{safe}</title>"
+    return text[:match.start()] + replacement + text[match.end():]
+
+
+def _header(rel: str, purpose: str, title: str | None = None) -> str:
     """Skeleton content for one planned file: a comment naming the file and its
     purpose. It is the anchor the build pass replaces, so it must parse in the
-    file's language."""
+    file's language.
+
+    `title` is the document title for an HTML shell. It is never the planned
+    file's purpose: a purpose sentence made `<title>` the whole project pitch
+    (B3). Callers without a project title fall back to the file stem."""
     safe = (purpose or rel).replace("\n", " ").strip()
     ext = Path(rel).suffix.lower()
     if ext == ".py":
@@ -1585,7 +1702,8 @@ def _header(rel: str, purpose: str) -> str:
     if ext in (".html", ".htm", ".xhtml"):
         # A real document shell, never a JS module: F-01 shipped an index.html
         # that held only `export { ... } from "./audio.js";`.
-        title = re.sub(r"[<>&\"']", "", safe) or Path(rel).stem
+        raw_title = _clip_words(title or Path(rel).stem, 60)
+        title = re.sub(r"[<>&\"']", "", raw_title) or Path(rel).stem
         return ("<!DOCTYPE html>\n"
                 '<html lang="en">\n'
                 "<head>\n"
@@ -1771,8 +1889,13 @@ def apply_skeleton(root: Path, plan: Plan, dry_run: bool = False,
     created: list[str] = []
     wanted: dict[str, str] = {}
     name = _manifest_name(plan.project_name)
-    summary = (plan.summary or name)[:120]
-    manifest_summary = plan.summary or plan.project_name
+    # B3: never copy planner prose ("Plan includes exactly the 9 files ...")
+    # into a manifest description or the HTML title. Both come from the user's
+    # own goal/spec or the project name, clipped at a word boundary.
+    description = _project_description(plan)
+    page_title = _project_title(plan)
+    summary = (description or name)[:120]
+    manifest_summary = description or plan.project_name
     paths = [f.path.lower() for f in plan.files]
     has_ts = any(p.endswith((".ts", ".tsx", ".mts", ".cts")) for p in paths)
     has_js = any(p.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx",
@@ -1805,11 +1928,14 @@ def apply_skeleton(root: Path, plan: Plan, dry_run: bool = False,
             # Never write a wrong-language stub: an `export` line in .html or
             # a Python body in .js falls back to the file's own starter.
             if _stub_language_error(f.path, stub) is None:
+                if Path(f.path).suffix.lower() in (".html", ".htm", ".xhtml"):
+                    stub = _normalise_html_title(stub, page_title, f.purpose)
                 wanted[f.path] = stub
             else:
-                wanted[f.path] = _header(f.path, f.purpose)
+                wanted[f.path] = _header(f.path, f.purpose,
+                                         title=page_title)
         else:
-            wanted[f.path] = _header(f.path, f.purpose)
+            wanted[f.path] = _header(f.path, f.purpose, title=page_title)
 
     readme = next((f.path for f in plan.files
                    if f.path.lower() in ("readme.md", "docs/readme.md")), None)
