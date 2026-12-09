@@ -1,14 +1,14 @@
 ﻿# Pedacito Canonical Dogfooding Prompt Library
 
 <!--
-last_audited_version: 0.8.5
+last_audited_version: 0.8.6
 last_updated: 2026-12-08
-total_scenarios: 100
+total_scenarios: 107
 -->
 
-- **last_audited_version:** `0.8.5`
+- **last_audited_version:** `0.8.6`
 - **last_updated:** `2026-12-08`
-- **total_scenarios:** `100`
+- **total_scenarios:** `107`
 
 ## Coverage Matrix Mapping (10 Dimensions)
 
@@ -18,16 +18,32 @@ retired, or materially repurposed.
 
 | # | Dimension | Primary scenarios |
 |---|---|---|
-| 1 | Onboarding/Config | DF-057, DF-003, DF-044, DF-074, DF-083, DF-085 |
-| 2 | Core Edit/Auto/New | DF-001, DF-055, DF-056, DF-061, DF-067, DF-071, DF-072, DF-073, DF-080, DF-081, DF-086, DF-090, DF-092, DF-097, DF-098 |
+| 1 | Onboarding/Config | DF-057, DF-003, DF-044, DF-074, DF-083, DF-085, DF-101 |
+| 2 | Core Edit/Auto/New | DF-001, DF-055, DF-056, DF-061, DF-067, DF-071, DF-072, DF-073, DF-080, DF-081, DF-086, DF-090, DF-092, DF-097, DF-098, DF-102, DF-103 |
 | 3 | Polyglot/Frontend Gates | DF-026, DF-060, DF-072 |
-| 4 | Daily-Driver CLI | DF-059, DF-058, DF-066, DF-067, DF-074, DF-083, DF-090, DF-093, DF-095, DF-098 |
-| 5 | Headless TUI Journey | DF-062, DF-040, DF-041, DF-076, DF-087, DF-095, DF-099 |
-| 6 | Live GUI HTTP/JS/Browser | DF-054, DF-025, DF-046, DF-053, DF-068, DF-075, DF-076, DF-082, DF-087, DF-089, DF-094, DF-100 |
-| 7 | Security/Sandbox/CSRF/Secrets | DF-003, DF-020, DF-044, DF-065, DF-069, DF-077, DF-086, DF-091, DF-092, DF-093, DF-096, DF-097, DF-098, DF-099 |
-| 8 | Sessions/Worktrees/Fault Resilience | DF-013, DF-022, DF-024, DF-050, DF-051, DF-064, DF-070, DF-084, DF-091, DF-093, DF-098 |
-| 9 | Packages/Creator/Audit DAG/Voice/Hosted Cost | DF-011, DF-047, DF-048, DF-049, DF-052, DF-077, DF-088, DF-092, DF-096 |
+| 4 | Daily-Driver CLI | DF-059, DF-058, DF-066, DF-067, DF-074, DF-083, DF-090, DF-093, DF-095, DF-098, DF-103, DF-104, DF-107 |
+| 5 | Headless TUI Journey | DF-062, DF-040, DF-041, DF-076, DF-087, DF-095, DF-099, DF-104 |
+| 6 | Live GUI HTTP/JS/Browser | DF-054, DF-025, DF-046, DF-053, DF-068, DF-075, DF-076, DF-082, DF-087, DF-089, DF-094, DF-100, DF-105 |
+| 7 | Security/Sandbox/CSRF/Secrets | DF-003, DF-020, DF-044, DF-065, DF-069, DF-077, DF-086, DF-091, DF-092, DF-093, DF-096, DF-097, DF-098, DF-099, DF-102, DF-105, DF-106 |
+| 8 | Sessions/Worktrees/Fault Resilience | DF-013, DF-022, DF-024, DF-050, DF-051, DF-064, DF-070, DF-084, DF-091, DF-093, DF-098, DF-106 |
+| 9 | Packages/Creator/Audit DAG/Voice/Hosted Cost | DF-011, DF-047, DF-048, DF-049, DF-052, DF-077, DF-088, DF-092, DF-096, DF-101, DF-102 |
 | 10 | Wheel Packaging & Windows Edge Cases | DF-012, DF-061, DF-063, DF-069, DF-077, DF-089 |
+
+> **v0.8.6 audit note:** v0.8.6 ships the **3-layer thinking capability
+> registry** (`ThinkingSpec`: verified model card → live server metadata →
+> family/provider DB → conservative fallback; `none`/`toggle`/
+> `always_on_levels`/`levels`) and its `pdc calibrate` probe, the
+> **cross-server/cross-provider wire adapters** with the 679-case contract
+> matrix, the **unified `thinking_level` / `max_thinking_level` /
+> `allow_orchestrator_thinking_override` config** with `--think`/`--no-think`,
+> inline `profile:level`/`model:level`, TUI `/think`, the dynamic GUI topbar
+> **Think** dropdown + Settings → Profiles controls + Trace policy card, and
+> the user-directed EN/ES orchestrator/campaign thinking policy. DF-101–DF-107
+> give each surface a self-contained scenario, including the negative paths
+> (invalid/non-thinking levels, `off` on always-on models, hostile vendor-field
+> leakage, unverified cards, disabled overrides, strict ceiling clamping, and
+> per-tab isolation without disk mutation). DF-012, DF-043, DF-046, DF-062,
+> DF-063, DF-079 and DF-091 were updated in place; scenario IDs are unchanged.
 
 > **v0.8.5 audit note:** v0.8.5 consolidates the unpublished v0.8.1–v0.8.4 work
 > and adds the **external-write broker** (`CAT_EXTERNAL_WRITE`, diff-gated
@@ -73,7 +89,7 @@ retired, or materially repurposed.
 
 ---
 
-## Scenarios (`v0.4.0` – `v0.8.5`)
+## Scenarios (`v0.4.0` – `v0.8.6`)
 
 ### DF-001: Structured Edit Mode, Lean Prompt Profile & Atomic Syntax-Gate Rollback [Updated in v0.8.1]
 - **Category:** Core Loop
@@ -651,9 +667,9 @@ retired, or materially repurposed.
   - `/tmp/pdc_df_011/diag.zip` is created, exits `0`, and inspecting its entries confirms zero `.env`, zero `app.py` source, and zero `sk-ant-secret-` strings inside the ZIP.
 - **Cleanup:** `rm -rf /tmp/pdc_df_011`
 
-### DF-012: Zero-Node / Zero-CDN Offline Guarantees & Cold-Import Lazy-Loading Gate [Updated in v0.8.5]
+### DF-012: Zero-Node / Zero-CDN Offline Guarantees & Cold-Import Lazy-Loading Gate [Updated in v0.8.6]
 - **Category:** Core Loop
-- **Introduced / Updated:** v0.5.0 / v0.8.0 / v0.8.2 / v0.8.3 / v0.8.4 / v0.8.5
+- **Introduced / Updated:** v0.5.0 / v0.8.0 / v0.8.2 / v0.8.3 / v0.8.4 / v0.8.5 / v0.8.6
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_012 && mkdir -p /tmp/pdc_df_012
@@ -744,6 +760,8 @@ retired, or materially repurposed.
       "import pedacito, pedacito.cli, pedacito.semantic_router, "
       "pedacito.hybrid_routing, pedacito.routing_benchmark\n"
       "import pedacito.external_backups\n"
+      "import pedacito.thinking, pedacito.llm.thinking_wire\n"
+      "import pedacito.providers, pedacito.arch_defaults\n"
       "import pedacito.gui.server, pedacito.gui.desktop\n"
       "bad = [m for m in sys.modules\n"
       "       if m in ('model2vec', 'numpy', 'PySide6', 'webview')\n"
@@ -789,6 +807,7 @@ retired, or materially repurposed.
   - **v0.8.3:** importing `pedacito.semantic_router`, `pedacito.hybrid_routing`, `pedacito.routing_benchmark`, `pedacito.gui.server` and `pedacito.gui.desktop` never loads `model2vec`, `numpy`, `PySide6` or `webview`; the cold-import probe prints `LEAK:`. The core cold-import load also excludes `PySide6`, `model2vec` and `numpy`.
   - **v0.8.4:** importing `pedacito`, `pedacito.cli` and `pedacito.tui` prints `CAMPAIGN_LEAK:` with no campaign module loaded, and importing `pedacito` + `pedacito.cli` prints `HEAVY:` with neither `pedacito.index` nor `pedacito.checkpoints` loaded. The GUI route module is allowed to register the campaign routes on import without changing this core guarantee.
   - **v0.8.5:** importing `pedacito.external_backups` alongside the package, CLI, router and GUI modules still prints `LEAK:` with no `PySide6`, `webview`, `model2vec` or `numpy` loaded, so the external `/undo` preimage store stays dependency-light.
+  - **v0.8.6:** importing the thinking registry, wire adapters, provider/family DBs and GUI modules in the same probe still prints `LEAK:` with no `PySide6`, `webview`, `model2vec`, `numpy` or `torch`, so the capability lookup and wire planning stay dependency-light.
 - **Cleanup:** `rm -rf /tmp/pdc_df_012`
 
 ### DF-013: SQLite `SessionStore` Branching, `pdc tree`, TUI `/fork`, `/branch`, `/clone` & `/rewind` [Updated in v0.8.1]
@@ -2355,9 +2374,9 @@ retired, or materially repurposed.
   - Missing package target exits `1` (`MISS_RC == 1`) with `"verdict": "fail"` in `pkg_missing.json`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_042`
 
-### DF-043: Unified Reasoning Effort (`--effort`, `model:effort`, `max_effort_level`) & `Ctrl+P`/`Ctrl+L` Cycling
+### DF-043: Unified Thinking Level (`--think` / `--effort` alias, `model:level`, `max_thinking_level`) & `Ctrl+P`/`Ctrl+L` Cycling [Updated in v0.8.6]
 - **Category:** Core Loop
-- **Introduced / Updated:** v0.7.1
+- **Introduced / Updated:** v0.7.1 / v0.8.6
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_043 && mkdir -p /tmp/pdc_df_043/.xdg_config
@@ -2370,6 +2389,7 @@ retired, or materially repurposed.
   python - <<'PY'
   import io
   from pathlib import Path
+  from pedacito import thinking
   from pedacito.cli.parser import build_parser
   from pedacito.config import Config
   from pedacito.llm.client import (
@@ -2381,22 +2401,41 @@ retired, or materially repurposed.
   from pedacito.tui import TuiSession
   from pedacito.tui.input import parse_escape_sequence
 
-  # 1. Effort CLI flag across primary commands
+  # 1. --think is canonical across primary commands; --effort is its alias.
   parser = build_parser()
   for argv in (["ask", ".", "-t", "x"], ["chat", "."], ["tui", "."], ["auto", "."], ["goal", ".", "-c", "done"], ["plan", "."], ["eval", "."]):
-      assert parser.parse_args([*argv, "--effort", "high"]).effort == "high"
+      for flag in ("--think", "--effort"):
+          assert parser.parse_args([*argv, flag, "high"]).effort == "high"
+      if argv[0] != "eval":
+          assert parser.parse_args([*argv, "--no-think"]).no_think is True
+  for level in ("default", "off", "on", "low", "medium", "high", "xhigh",
+                "minimal", "max"):
+      assert parser.parse_args(["ask", ".", "-t", "x", "--think", level]).effort == level
 
-  # 2. Inline model:effort preserves Ollama tags and URLs
+  # 2. Inline model:level preserves Ollama tags and URLs; legacy spellings fold.
   assert EFFORT_LEVELS == ("off", "minimal", "low", "medium", "high", "max")
   assert parse_model_effort("qwen3:8b") == ("qwen3:8b", "")
   assert parse_model_effort("qwen3:8b:low") == ("qwen3:8b", "low")
   assert parse_model_effort("deepseek-r1:none") == ("deepseek-r1", "off")
   assert parse_model_effort("https://example.test/model:high") == ("https://example.test/model:high", "")
+  assert thinking.parse_inline_thinking("qwen3:32b") == ("qwen3:32b", "")
+  assert thinking.parse_inline_thinking("qwen3:32b:off") == ("qwen3:32b", "off")
+  assert thinking.parse_inline_thinking("profile:minimal") == ("profile", "low")
+  assert thinking.parse_inline_thinking("profile:max") == ("profile", "xhigh")
 
-  # 3. max_effort_level strictly clamps CLI and inline effort
-  cfg = Config(reasoning_effort="minimal", max_effort_level="medium")
+  # 3. max_thinking_level / ThinkingSpec clamp CLI and inline requests.
+  cfg = Config(thinking_level="low", max_thinking_level="medium",
+               reasoning_effort="minimal", max_effort_level="medium")
   assert resolve_effective_effort(cfg, inline_effort="high") == "medium"
   assert resolve_effective_effort(cfg, inline_effort="minimal", cli_effort="max") == "medium"
+  gpt_oss = thinking.resolve_thinking_spec("gpt-oss-120b")
+  assert gpt_oss.mode == "always_on_levels" and gpt_oss.clamp_level("off") == "low"
+  gemini = thinking.resolve_thinking_spec(
+      "gemini-2.5-pro",
+      base_url="https://generativelanguage.googleapis.com/v1beta")
+  assert gemini.clamp_level("xhigh", max_level="medium") == "medium"
+  assert thinking.normalize_level("minimal") == "low"
+  assert thinking.normalize_level("max") == "xhigh"
 
   # 4. Transport mapping covers local, Anthropic, Gemini
   anth = Config(base_url="https://api.anthropic.com", model="claude-sonnet-4-5", provider="anthropic")
@@ -2425,7 +2464,7 @@ retired, or materially repurposed.
   ```
 - **Pass Assertions:**
   - Outputs `EFFORT_AND_CYCLE_OK` and exits `0`.
-  - `--effort` parses across all primary run commands, `model:effort` preserves model tags/URLs, `max_effort_level` clamps higher requests, transport payloads map cleanly, and `Ctrl+P`/`Ctrl+L` cycle profiles while idle and refuse mid-run.
+  - **v0.8.6:** `--think` parses across all primary run commands (with `--effort` as a compatible alias and `--no-think` on every non-eval command); `model:level`/`profile:level` preserve Ollama `model:tag` names and URLs while folding `minimal`→`low` and `max`→`xhigh`; `max_thinking_level` and each model's `ThinkingSpec` clamp higher requests; legacy `max_effort_level`/`reasoning_effort` transport mapping and `Ctrl+P`/`Ctrl+L` cycling/refusal stay intact.
 - **Cleanup:** `rm -rf /tmp/pdc_df_043`
 
 ### DF-044: Independent `sandbox_mode` x `approval_policy`, `--sandbox-mode` CLI & Linux bwrap/Landlock + Seatbelt Parity [Updated in v0.8.0]
@@ -2609,9 +2648,9 @@ retired, or materially repurposed.
 
 ## Scenarios (`v0.8.0`)
 
-### DF-046: Execution Trace Inspector â€” Live Span Tree, KV Prefix Boundary, Redaction & GUI Trace Pop-Out
+### DF-046: Execution Trace Inspector â€” Live Span Tree, KV Prefix Boundary, Redaction & GUI Trace Pop-Out [Updated in v0.8.6]
 - **Category:** GUI & Desktop
-- **Introduced / Updated:** v0.8.0
+- **Introduced / Updated:** v0.8.0 / v0.8.6
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_046 /tmp/pdc_df_046_escape
@@ -2641,7 +2680,16 @@ retired, or materially repurposed.
       {"t": 4.0, "kind": "call", "session_id": "s1", "seq": 5,
        "prompt_tokens": 100, "completion_tokens": 20, "cached_tokens": 40,
        "model": "mock-7b", "provider": "local", "seconds": 0.5},
-      {"t": 5.0, "kind": "exit", "session_id": "s1", "seq": 6, "code": 1},
+      {"t": 4.5, "kind": "thinking_policy", "session_id": "s1", "seq": 6,
+       "requested_level": "xhigh", "effective_level": "medium", "clamped": True,
+       "max_thinking_level": "medium", "reason": "xhigh clamped",
+       "source": "orchestrator_policy", "directive": "use xhigh thinking",
+       "allow_override": True},
+      {"t": 4.6, "kind": "campaign_wp_thinking", "session_id": "s1", "seq": 7,
+       "wp_id": "WP-9", "requested_level": "off", "effective_level": "low",
+       "clamped": True, "max_thinking_level": "medium",
+       "reason": "always-on", "source": "explicit_wp", "allow_override": True},
+      {"t": 5.0, "kind": "exit", "session_id": "s1", "seq": 8, "code": 1},
   ]
   (event_dir / "20260101-000000-1.jsonl").write_text(
       "".join(json.dumps(record) + "\n" for record in records),
@@ -2685,6 +2733,14 @@ retired, or materially repurposed.
   payload = trace_store.trace_to_dict(trace)
   assert payload["kv_cache_hit_pct"] == 40.0
   assert secret not in json.dumps(payload)
+  # v0.8.6: thinking policy spans and decisions feed the Trace Inspector card.
+  policy_spans = [s for s in trace.spans
+                  if s.name.startswith("gate:thinking_policy")]
+  assert len(policy_spans) == 2
+  assert trace.routing["thinking_policy"]["effective_level"] == "low"
+  assert trace.routing["thinking_decisions"][-1]["wp_id"] == "WP-9"
+  assert trace.routing["thinking_decisions"][-1]["clamped"] is True
+  assert "WP-9: off -> low (clamped)" in policy_spans[-1].summary
 
   filtered = trace_store.build_execution_trace(root, kind_filter="tool")
   assert filtered.spans and all(span.kind == "tool" for span in filtered.spans)
@@ -2761,6 +2817,7 @@ retired, or materially repurposed.
   - `TRACE_INSPECTOR_OK` prints and exits `0`.
   - The trace has one root `turn` span parenting every tool, gate, LLM and autopsy span; the LLM span surfaces `100` input tokens, `20` output tokens, `40` cached tokens, `kv_cache_hit_pct == 40.0`, prefix hash `a...` and `prefix_boundary_idx == 2`.
   - The credential-shaped filename and run id never appear in the redacted JSON, and an escaping event-directory symlink yields an empty `unknown` trace when symlinks are available.
+  - **v0.8.6:** two `gate:thinking_policy` spans appear (`xhigh -> medium (clamped)` and `WP-9: off -> low (clamped)`); `trace.routing` carries the latest `thinking_policy` plus per-WP `thinking_decisions` for the Trace Inspector card.
   - `GET /api/trace/runs` and `GET /api/trace` return `200` with `debug_report_ready: true`; `../bad` and a closed project return `400`; the `trace` pop-out is allowed and an unknown view is refused.
 - **Cleanup:** `rm -rf /tmp/pdc_df_046 /tmp/pdc_df_046_escape`
 
@@ -4661,9 +4718,9 @@ retired, or materially repurposed.
   - `checkpoints.create_checkpoint` succeeds and `IndexStore.close()` releases SQLite handles cleanly before cleanup.
 - **Cleanup:** `rm -rf /tmp/pdc_df_061`
 
-### DF-062: Full Interactive Headless TUI Daily-Driver Session [Updated in v0.8.1]
+### DF-062: Full Interactive Headless TUI Daily-Driver Session [Updated in v0.8.6]
 - **Category:** CLI
-- **Introduced / Updated:** v0.8.0 / v0.8.1
+- **Introduced / Updated:** v0.8.0 / v0.8.1 / v0.8.6
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_062
@@ -4682,7 +4739,7 @@ retired, or materially repurposed.
   ```
 - **Execution Steps:**
   ```bash
-  printf "/status\n/help\n/keys\n/tools\n/profiles\n/mode\n/effort\n/chat-mode\n/auto-delegate on\n/auto-delegate off\n/voice status\n/checkpoints\n/checkpoints --all\n/theme high-contrast on\n/theme high-contrast off\n/security\n/telemetry\n/quit\n" \
+  printf "/status\n/help\n/keys\n/tools\n/profiles\n/mode\n/think\n/think off\n/effort\n/chat-mode\n/auto-delegate on\n/auto-delegate off\n/voice status\n/checkpoints\n/checkpoints --all\n/theme high-contrast on\n/theme high-contrast off\n/security\n/telemetry\n/quit\n" \
     | pdc tui /tmp/pdc_df_062 --headless --width 120 --height 36 \
     > /tmp/pdc_df_062/tui_session.out 2> /tmp/pdc_df_062/tui_session.err
   python - <<'PY'
@@ -4698,6 +4755,9 @@ retired, or materially repurposed.
   # v0.8.1 TUI polish: checkpoint pagination and the shared contrast toggle.
   assert "Use /checkpoints --all" in out
   assert "High contrast: on." in out and "High contrast: off." in out
+  # v0.8.6: /think (no args) reports the active model's resolved support and
+  # /think off either applies or refuses cleanly -- never a traceback.
+  assert "Thinking:" in out and "Usage: /think" in out
   print("TUI_HEADLESS_JOURNEY_OK")
   PY
   ```
@@ -4705,11 +4765,12 @@ retired, or materially repurposed.
   - `pdc tui --headless` exits `0`, `TUI_HEADLESS_JOURNEY_OK` prints, and zero Python tracebacks appear in stdout or stderr.
   - All daily-driver slash commands render cleanly as valid UTF-8; `/auto-delegate on`/`off` print `Auto-Delegate: ON`/`OFF`, `/voice status` reports local voice status, and `/chat-mode` shows `auto-route`.
   - **v0.8.1:** with 12 checkpoints, `/checkpoints` prints `Use /checkpoints --all`; `/theme high-contrast on` and `off` print both receipts; no traceback appears.
+  - **v0.8.6:** `/think` prints the resolved support line (`Thinking: …`, `Usage: /think …`) and `/think off` either applies or refuses cleanly for a non-thinking/always-on model, still with zero tracebacks.
 - **Cleanup:** `rm -rf /tmp/pdc_df_062`
 
-### DF-063: Installed Wheel Packaging & Data-Files Verification [Updated in v0.8.5]
+### DF-063: Installed Wheel Packaging & Data-Files Verification [Updated in v0.8.6]
 - **Category:** CLI
-- **Introduced / Updated:** v0.8.0 / v0.8.1 / v0.8.2 / v0.8.3 / v0.8.4 / v0.8.5
+- **Introduced / Updated:** v0.8.0 / v0.8.1 / v0.8.2 / v0.8.3 / v0.8.4 / v0.8.5 / v0.8.6
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_063
@@ -4736,12 +4797,12 @@ retired, or materially repurposed.
 
   wheels = list(Path("/tmp/pdc_df_063/dist").glob("pedacito-*.whl"))
   assert len(wheels) == 1, wheels
-  assert "0.8.5" in wheels[0].name, wheels[0].name
+  assert "0.8.6" in wheels[0].name, wheels[0].name
   with zipfile.ZipFile(wheels[0]) as zf:
       names = set(zf.namelist())
       metadata = zf.read(next(n for n in names
                               if n.endswith(".dist-info/METADATA"))).decode("utf-8")
-  assert "Version: 0.8.5" in metadata
+  assert "Version: 0.8.6" in metadata
 
   assert any(n.startswith("pedacito/starter_packs/pedacito-security-audit/") for n in names)
   assert "pedacito/gui/static/views/trace.js" in names
@@ -4774,6 +4835,12 @@ retired, or materially repurposed.
   assert "pedacito/external_backups.py" in names
   assert any(n.endswith("share/pedacito/docs/SECURITY.md") for n in names)
   assert any(n.endswith("share/pedacito/docs/es/SECURITY.md") for n in names)
+  # v0.8.6: the thinking registry, wire adapters and thinking how/settings data
+  # ship with the package (lazy-import safe, pure stdlib at module level).
+  assert "pedacito/thinking.py" in names
+  assert "pedacito/llm/thinking_wire.py" in names
+  assert "pedacito/data/how/setting_gui.json" in names
+  assert "pedacito/data/how/setting_keywords.json" in names
   for line in ("Provides-Extra: router",
                'Requires-Dist: model2vec>=0.3; extra == "router"',
                'Requires-Dist: numpy>=1.24; extra == "router"',
@@ -4799,6 +4866,7 @@ retired, or materially repurposed.
   - **v0.8.3:** the wheel filename and `METADATA` record `0.8.3`; `pedacito/data/routing_benchmark_en_es.json` and `pedacito/gui/desktop.py` ship; `METADATA` carries the `router` (`model2vec`, `numpy`) and `desktop` (`PySide6`) extras and no `pywebview`/`desktop-qt` extra.
   - **v0.8.4:** the wheel filename and `METADATA` record `0.8.4`; `pedacito/campaign.py`, `campaign_gates.py`, `campaign_journal.py`, `campaign_cockpit.py`, `gui/routes/campaign.py` and `gui/static/views/campaign.js` ship, and `share/pedacito/docs/` includes EN and ES `CAMPAIGNS.md` plus `SELF_HOSTING_CUTOVER.md`.
   - **v0.8.5:** the wheel filename and `METADATA` record `0.8.5`; `pedacito/external_backups.py` and the EN/ES `SECURITY.md` guides ship, and all seven locale catalogs remain in the wheel.
+  - **v0.8.6:** the wheel filename and `METADATA` record `0.8.6`; `pedacito/thinking.py`, `pedacito/llm/thinking_wire.py` and the thinking `how` data (`setting_gui.json`, `setting_keywords.json`) ship.
 - **Cleanup:** `rm -rf /tmp/pdc_df_063`
 
 ### DF-064: TUI & GUI Session Recovery, `/compact` / `/consolidate` / Idle Compaction & Corrupt State File Resilience [Introduced in v0.8.0]
@@ -6659,9 +6727,9 @@ retired, or materially repurposed.
   - Remote Ollama advice names `OLLAMA_HOST=0.0.0.0`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_078`
 
-### DF-079: v0.8.5 Release Metadata, Read-Only Store Open Hygiene & JS Test-File Detection [Updated in v0.8.5]
+### DF-079: v0.8.6 Release Metadata, Read-Only Store Open Hygiene & JS Test-File Detection [Updated in v0.8.6]
 - **Category:** CLI
-- **Introduced / Updated:** v0.8.1 / v0.8.2 / v0.8.3 / v0.8.4 / v0.8.5
+- **Introduced / Updated:** v0.8.1 / v0.8.2 / v0.8.3 / v0.8.4 / v0.8.5 / v0.8.6
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_079
@@ -6688,25 +6756,24 @@ retired, or materially repurposed.
   root = Path("/tmp/pdc_df_079")
 
   # 1. Release metadata agrees everywhere.
-  assert pedacito.__version__ == "0.8.5"
+  assert pedacito.__version__ == "0.8.6"
   pyproject = (repo / "pyproject.toml").read_text(encoding="utf-8")
-  assert re.search(r'^version = "0\.8\.5"$', pyproject, re.M)
+  assert re.search(r'^version = "0\.8\.6"$', pyproject, re.M)
   changelog = (repo / "CHANGELOG.md").read_text(encoding="utf-8")
-  assert re.search(r"^## v0\.8\.5\b", changelog, re.M)
-  # v0.8.1, v0.8.2, v0.8.3 and v0.8.4 were never published separately: their
-  # notes live in the consolidated v0.8.5 entry.
-  assert not re.search(r"^## v0\.8\.1\b", changelog, re.M)
-  assert not re.search(r"^## v0\.8\.2\b", changelog, re.M)
-  assert not re.search(r"^## v0\.8\.3\b", changelog, re.M)
-  assert not re.search(r"^## v0\.8\.4\b", changelog, re.M)
-  entry = changelog.split("## v0.8.5", 1)[1].split("\n## ", 1)[0]
-  assert ("v0.8.1" in entry and "v0.8.2" in entry and "v0.8.3" in entry
-          and "v0.8.4" in entry and "consolidated" in entry)
+  assert re.search(r"^## v0\.8\.6\b", changelog, re.M)
+  # v0.8.1 ... v0.8.5 were never published separately: their notes live in the
+  # consolidated v0.8.6 entry.
+  for old in ("0.8.1", "0.8.2", "0.8.3", "0.8.4", "0.8.5"):
+      assert not re.search(rf"^## v{re.escape(old)}\b", changelog, re.M), old
+  entry = changelog.split("## v0.8.6", 1)[1].split("\n## ", 1)[0]
+  for needle in ("v0.8.1", "v0.8.2", "v0.8.3", "v0.8.4", "v0.8.5",
+                 "consolidated"):
+      assert needle in entry, needle
   version_cmd = subprocess.run(
       [sys.executable, "-m", "pedacito", "--version"],
       capture_output=True, text=True, encoding="utf-8", errors="replace")
   assert version_cmd.returncode == 0
-  assert version_cmd.stdout.strip() == "pedacito 0.8.5"
+  assert version_cmd.stdout.strip() == "pedacito 0.8.6"
 
   # 1b. The shared test fixture redirects every import-time USER_CONFIG /
   #     THEMES_FILE alias, so a test run never edits the developer's files.
@@ -6743,7 +6810,7 @@ retired, or materially repurposed.
   ```
 - **Pass Assertions:**
   - `RELEASE_HYGIENE_OK` prints and exits `0`.
-  - `pedacito.__version__`, `pyproject.toml`, `CHANGELOG.md` and `pdc --version` all report `0.8.5`; there are no separate `## v0.8.1`, `## v0.8.2`, `## v0.8.3` or `## v0.8.4` headings because every earlier release's notes are consolidated into the `## v0.8.5` entry.
+  - `pedacito.__version__`, `pyproject.toml`, `CHANGELOG.md` and `pdc --version` all report `0.8.6`; there are no separate `## v0.8.1` … `## v0.8.5` headings because every earlier release's notes are consolidated into the `## v0.8.6` entry.
   - `tests/conftest.py` redirects the `settings_api`, `gui.core`, `cli.common` and `THEMES_FILE` writer aliases into the per-test isolation directory.
   - Opening an existing `SessionStore` read-only leaves the DB file's SHA-256 unchanged and reports `PRAGMA user_version = 2`.
   - `testsel._has_js_tests` finds a nested `src/**/*.spec.tsx`, then returns `False` after removal even though `node_modules/pkg/ignored.spec.ts` still exists.
@@ -8474,9 +8541,9 @@ retired, or materially repurposed.
   rm -rf /tmp/pdc_df_090 /tmp/pdc_df_090_logs
   ```
 
-### DF-091: Git Worktree vs Non-Git Snapshot/Overlay Isolation, Protected-Branch Refusal & Failure Preservation [Updated in v0.8.5]
+### DF-091: Git Worktree vs Non-Git Snapshot/Overlay Isolation, Protected-Branch Refusal & Failure Preservation [Updated in v0.8.6]
 - **Category:** Worktrees
-- **Introduced / Updated:** v0.8.4 / v0.8.5
+- **Introduced / Updated:** v0.8.4 / v0.8.5 / v0.8.6
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_091 /tmp/pdc_df_091_logs
@@ -8495,7 +8562,7 @@ retired, or materially repurposed.
     git -C /tmp/pdc_df_091/$name commit -qm base
     git -C /tmp/pdc_df_091/$name branch -M main
   done
-  git -C /tmp/pdc_df_091/repo checkout -qb v0.8.5-dev
+  git -C /tmp/pdc_df_091/repo checkout -qb v0.8.6-dev
   git -C /tmp/pdc_df_091/failrepo checkout -qb feature/x
   mkdir -p /tmp/pdc_df_091/overlay
   printf 'VALUE = 1\n' > /tmp/pdc_df_091/overlay/core.py
@@ -8522,7 +8589,7 @@ retired, or materially repurposed.
   # 1. Clean git repo on a feature branch: parallel worktrees + GUI mutex.
   root = Path("/tmp/pdc_df_091/repo")
   before_main = git(root, "rev-parse", "main").strip()
-  assert git(root, "symbolic-ref", "--short", "HEAD").strip() == "v0.8.5-dev"
+  assert git(root, "symbolic-ref", "--short", "HEAD").strip() == "v0.8.6-dev"
   plan = plan_campaign(
       "parallel worktree campaign",
       [WorkPackage("WP-A", target_files=["a.txt"]),
@@ -8684,7 +8751,7 @@ retired, or materially repurposed.
   ```
 - **Pass Assertions:**
   - `CAMPAIGN_ISOLATION_OK` prints and exits `0`.
-  - With a clean git tree on `v0.8.5-dev`, non-conflicting packages run in parallel (`max >= 2`) while the two GUI packages stay serial (`gui_max == 1`); each package commits on its own branch, merges (`campaign: merge WP-…`), cleans up its worktree and leaves no worktree path; `main`'s ref and tree are unchanged.
+  - With a clean git tree on `v0.8.6-dev`, non-conflicting packages run in parallel (`max >= 2`) while the two GUI packages stay serial (`gui_max == 1`); each package commits on its own branch, merges (`campaign: merge WP-…`), cleans up its worktree and leaves no worktree path; `main`'s ref and tree are unchanged.
   - A dirty tree falls back to serial overlay execution with no worktree branch/path, applies the change and preserves the user's uncommitted edit.
   - A clean campaign on `main` raises `CampaignError: ... protected branch ...` before touching files: `main`'s ref is unchanged, the target file does not exist and no worktree directory is left behind.
   - A failing git package is marked `failed`, keeps its worktree on disk and its branch, records `repair_attempts == 1`/`escalated == False` and the executor error. A failing non-git package rolls back its new file via the checkpoint while an independent package still applies.
@@ -10557,6 +10624,1123 @@ retired, or materially repurposed.
   - The live loopback `/api/state` starts with `pending_permission: None`, then exposes the parked external-write request with its `diff_preview` and `target_path`; the live `POST /api/permission/decide` with `{"decision": "allow_session"}` returns 200/`ok: True`, unblocks the worker, caches the folder (never `"*"`) and makes `security.active_external_write_roots()` return the approved folder. The server is shut down and closed before cleanup.
   - `views/permission.js` (imported by `app.js`) provides `renderPermDiff`, which builds DOM nodes with `h(...)` and contains no `innerHTML`; the four external-write choices and the local-service `Allow for Session` text are present, and the `.pb-external_write`/`.perm-diff*`/`.perm-blocked-note` CSS classes exist. EN/ES `SECURITY.md` and all seven locale catalogs carry the v0.8.5 external-write/local-service strings.
 - **Cleanup:** `rm -rf /tmp/pdc_df_100 /tmp/pdc_df_100_home`
+
+---
+
+## Scenarios (`v0.8.6`)
+
+### DF-101: 3-Layer `ThinkingSpec` Registry, Four Model Classes, Strict Precedence & `pdc calibrate` Probe [Introduced in v0.8.6]
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.6
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_101
+  mkdir -p /tmp/pdc_df_101/.xdg_config /tmp/pdc_df_101/.xdg_state
+  mkdir -p /tmp/pdc_df_101/AppData/Roaming /tmp/pdc_df_101/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_101/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_101/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_101/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_101/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json
+  from pathlib import Path
+  from types import SimpleNamespace
+
+  from pedacito import arch_defaults, modelcard, profiler, providers, servers, thinking
+  from pedacito.config import Config
+
+  root = Path("/tmp/pdc_df_101")
+  root.mkdir(parents=True, exist_ok=True)
+
+  # 1. The four model classes resolve from the family/provider DB.
+  none = thinking.resolve_thinking_spec("qwen2.5-coder-14b")
+  assert none.mode == "none" and none.levels == () and none.dropdown_options() == ()
+  assert none.supports_thinking is False and none.supports_off is False
+
+  toggle = thinking.resolve_thinking_spec("qwen3-8b")
+  assert toggle.mode == "toggle" and toggle.levels == ("off", "on")
+  assert toggle.default == "on" and toggle.dropdown_options() == ("default", "off", "on")
+
+  always = thinking.resolve_thinking_spec("gpt-oss-120b")
+  assert always.mode == "always_on_levels"
+  assert always.levels == ("low", "medium", "high")
+  assert always.default == "medium" and always.supports_off is False
+  assert always.dropdown_options() == ("default", "low", "medium", "high")
+
+  levels = thinking.resolve_thinking_spec(
+      "gemini-2.5-pro",
+      base_url="https://generativelanguage.googleapis.com/v1beta")
+  assert levels.mode == "levels"
+  assert levels.levels == ("off", "low", "medium", "high", "xhigh")
+  assert levels.supports_off is True
+
+  # 2. Strict layer precedence: verified card > server metadata > DB > fallback.
+  verified = {
+      "thinking_verified": True,
+      "thinking_mode": "levels",
+      "supported_thinking_levels": ["off", "low", "medium", "high", "xhigh"],
+      "thinking_default": "medium",
+      "thinking_wire_mechanism": "anthropic_thinking",
+      "thinking_ui_hint": "",
+  }
+  meta = {"mode": "toggle", "levels": ["off", "on"], "default": "on",
+          "wire_hint": "ollama_think"}
+  card_spec = thinking.resolve_thinking_spec(
+      "qwen3-8b", server_metadata=meta, model_card=verified)
+  assert card_spec.source == "model_card" and card_spec.verified is True
+  assert card_spec.mode == "levels"
+
+  server_spec = thinking.resolve_thinking_spec("qwen3-8b", server_metadata=meta)
+  assert server_spec.source == "server_metadata" and server_spec.mode == "toggle"
+
+  raw = servers.parse_ollama_show_thinking(
+      {"thinking": {"values": [False, True], "default": True}})
+  assert raw == {"mode": "toggle", "levels": ["off", "on"],
+                 "default": "on", "wire_hint": "ollama_think"}
+  assert thinking.resolve_thinking_spec(
+      "qwen3-8b", server_metadata={"thinking": {"values": [False, True],
+                                                 "default": True}}
+  ).source == "server_metadata"
+
+  assert thinking.resolve_thinking_spec("qwen3-8b").source == "family_db"
+  assert thinking.resolve_thinking_spec(
+      "deepseek-reasoner", base_url="https://api.deepseek.com/v1"
+  ).source == "provider_db"
+  assert thinking.resolve_thinking_spec("totally-unknown-model").source == "fallback"
+  assert thinking.resolve_thinking_spec(
+      "qwen3-8b", model_card=dict(verified, thinking_verified=False)
+  ).source == "family_db"
+  assert arch_defaults.arch_thinking_spec("gpt-oss-120b")["mode"] == "always_on_levels"
+  assert providers.provider_thinking_spec("openai", "gpt-5")["mode"] == "levels"
+
+  # 3. Canonical normalization, clamping & round-trip.
+  assert thinking.normalize_level("minimal") == "low"
+  assert thinking.normalize_level("max") == "xhigh"
+  assert thinking.normalize_level("none") == "off"
+  assert thinking.normalize_level(True) == "on"
+  assert thinking.coerce_thinking_levels(["high", "off", "low"]) == (
+      "off", "low", "high")
+  assert thinking.classify_levels(["off", "on"]) == ("toggle", ("off", "on"))
+  assert thinking.classify_levels(["low", "medium", "high"]) == (
+      "always_on_levels", ("low", "medium", "high"))
+  assert toggle.clamp_level("high") == "on"
+  assert always.clamp_level("off") == "low"
+  assert always.clamp_level("xhigh") == "high"
+  assert levels.clamp_level("xhigh", max_level="medium") == "medium"
+  assert thinking.ThinkingSpec.from_dict(always.to_dict()) == always
+
+  # 4. The calibration probe verifies suppression and degrades cleanly.
+  class _ProbeClient:
+      def __init__(self, always_on=False):
+          self.always = always_on
+          self.last_reasoning_chars = 0
+          self.seen_off = []
+
+      def chat(self, messages, max_tokens, **kw):
+          disabled = bool(kw.get("disable_thinking"))
+          self.seen_off.append(disabled)
+          self.last_reasoning_chars = 0 if (disabled and not self.always) else 120
+          return "OK"
+
+  probe_cfg = SimpleNamespace(model="qwen3-8b", base_url="", provider="",
+                              server_kind="")
+  res = profiler.probe_thinking_control(_ProbeClient(False), probe_cfg)
+  assert res["thinking_verified"] is True
+  assert res["thinking_mode"] == "toggle"
+  assert res["supported_thinking_levels"] == ["off", "on"]
+
+  res_always = profiler.probe_thinking_control(_ProbeClient(True), probe_cfg)
+  assert res_always["thinking_mode"] == "always_on_levels"
+  assert res_always["supported_thinking_levels"] == ["low", "medium", "high"]
+
+  class _Broken:
+      def chat(self, messages, max_tokens, **kw):
+          raise RuntimeError("offline")
+
+  broken = profiler.probe_thinking_control(_Broken(), probe_cfg)
+  assert broken["thinking_verified"] is False
+  assert "skipped" in broken["thinking_ui_hint"]
+
+  # 5. `pdc calibrate` persists the verified fields onto the model card.
+  class _CalibrateClient:
+      chars_per_token = 3.2
+      stats = {"completion_tokens": 0, "seconds": 0.0}
+
+      def __init__(self):
+          self.last_reasoning_chars = 0
+          self.last_finish_reason = "stop"
+
+      def model_info(self):
+          return {}
+
+      def chat_json(self, messages, schema, max_tokens, **kw):
+          return {"action": "done"}
+
+      def chat(self, messages, max_tokens, **kw):
+          return "ok"
+
+  probe_result = {
+      "thinking_mode": "toggle",
+      "supported_thinking_levels": ["off", "on"],
+      "thinking_default": "on",
+      "thinking_wire_mechanism": "chat_template_kwargs",
+      "thinking_verified": True,
+      "thinking_ui_hint": "",
+  }
+  orig_probe = profiler.probe_thinking_control
+  profiler.probe_thinking_control = lambda client, cfg, **kw: dict(probe_result)
+  try:
+      card = modelcard.calibrate(
+          _CalibrateClient(),
+          Config(base_url="http://127.0.0.1:11434/v1", model="qwen3-8b"),
+          verbose=False, quick=True)
+  finally:
+      profiler.probe_thinking_control = orig_probe
+  assert card["thinking_mode"] == "toggle"
+  assert card["supported_thinking_levels"] == ["off", "on"]
+  assert card["thinking_verified"] is True
+  assert card["thinking_wire_mechanism"] == "chat_template_kwargs"
+
+  # An unverified pre-v0.8.6 card never outranks the family DB.
+  old_card = {"version": modelcard.CARD_VERSION,
+              "key": "http://127.0.0.1:11434/v1|old-model", "ts": 1.0,
+              "model": "old-model", "url": "http://127.0.0.1:11434/v1"}
+  assert thinking.resolve_thinking_spec(
+      "old-model", model_card=old_card).source == "fallback"
+  print("THINKING_REGISTRY_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `THINKING_REGISTRY_OK` prints and exits `0`.
+  - `qwen2.5-coder-14b` → `none`; `qwen3-8b` → `toggle` (`default|off|on`); `gpt-oss-120b` → `always_on_levels` (`default|low|medium|high`, never `off`); `gemini-2.5-pro` → `levels` (`off`…`xhigh`).
+  - A verified model card beats live server metadata; live Ollama `thinking.values=[False,True]` normalizes to `toggle`; a verified card for a `qwen3` family beats the DB, while an unverified card does not; unknown models fall back to `none`.
+  - `minimal`→`low`, `max`→`xhigh`, `none`→`off`, booleans normalize, sorting/deduping and `ThinkingSpec` round-trip hold; `clamp_level` folds effort onto toggles, refuses `off` on always-on models and applies `max_level`.
+  - The probe reports verified `toggle` when `disable_thinking` suppresses reasoning, degrades to `always_on_levels` when it never does, and returns `thinking_verified: False` with a `skipped` hint when the server errors; `pdc calibrate` persists `thinking_mode`, `supported_thinking_levels`, `thinking_verified` and `thinking_wire_mechanism`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_101`
+
+### DF-102: Cross-Server / Cross-Provider Thinking Wire Adapters, Vendor-Field Sanitizer & 679-Case Contract Matrix [Introduced in v0.8.6]
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.6
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_102
+  mkdir -p /tmp/pdc_df_102/.xdg_config /tmp/pdc_df_102/.xdg_state
+  mkdir -p /tmp/pdc_df_102/AppData/Roaming /tmp/pdc_df_102/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_102/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_102/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_102/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_102/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import subprocess
+  import sys
+  from pathlib import Path
+
+  import pedacito
+  from pedacito.config import Config
+  from pedacito.llm import thinking_wire
+
+  repo = Path(pedacito.__file__).resolve().parents[1]
+
+  def cfg(model, provider="", base_url="", server_kind=""):
+      c = Config(model=model, provider=provider, base_url=base_url)
+      c.server_kind = server_kind
+      return c
+
+  # 1. Local runtime adapters translate the canonical level to accepted fields.
+  ollama = cfg("qwen3:14b", "ollama", "http://127.0.0.1:11434/v1")
+  off = thinking_wire.build_thinking_wire(
+      ollama, level="off", endpoint_kind="ollama_native")
+  assert off.top_level == {"think": False} and off.mechanism == "ollama_think"
+  low = thinking_wire.build_thinking_wire(
+      ollama, level="low", endpoint_kind="ollama_native")
+  assert low.top_level == {"think": True}
+
+  vllm = cfg("qwen3-8b", "custom", "http://127.0.0.1:8000/v1", "vllm")
+  v_off = thinking_wire.build_thinking_wire(vllm, level="off", server_kind="vllm")
+  assert v_off.chat_template_kwargs == {"enable_thinking": False}
+  assert v_off.prompt_suffix == "/no_think"
+  v_low = thinking_wire.build_thinking_wire(vllm, level="low", server_kind="vllm")
+  assert v_low.chat_template_kwargs == {"enable_thinking": True}
+  assert v_low.prompt_suffix == "/think"
+
+  lm = cfg("custom-model", "lmstudio", "http://127.0.0.1:1234/v1")
+  from pedacito import modelcard
+  modelcard.save_card({
+      "version": modelcard.CARD_VERSION, "key": modelcard.card_key(lm),
+      "ts": __import__("time").time(), "model": lm.model, "url": lm.base_url,
+      "measured": {"overall": 0.9}, "choices": {}, "notes": [], "repeats": 1,
+      "seconds": 1.0,
+      "thinking_verified": True, "thinking_mode": "toggle",
+      "supported_thinking_levels": ["off", "on"], "thinking_default": "on",
+      "thinking_wire_mechanism": "server_toggle_only",
+  })
+  lm_wire = thinking_wire.build_thinking_wire(lm, level="off", server_kind="lmstudio")
+  assert "LM Studio" in lm_wire.ui_hint
+
+  llama = cfg("qwen3:14b", "llama-server", "http://127.0.0.1:8080/v1")
+  llama_wire = thinking_wire.build_thinking_wire(llama, level="off")
+  assert "--reasoning off" in llama_wire.ui_hint
+
+  # 2. Hosted providers get their exact wire shape and never leak foreign keys.
+  gemini = cfg("gemini-2.5-pro", "gemini",
+               "https://generativelanguage.googleapis.com/v1beta")
+  g_off = thinking_wire.build_thinking_wire(
+      gemini, level="off", endpoint_kind="gemini_native")
+  assert g_off.top_level["generationConfig"]["thinkingConfig"]["thinkingBudget"] == 0
+  g_low = thinking_wire.build_thinking_wire(
+      gemini, level="low", endpoint_kind="gemini_native")
+  assert g_low.top_level["generationConfig"]["thinkingConfig"] == {
+      "thinkingBudget": 2048, "includeThoughts": True}
+
+  anthropic = cfg("claude-sonnet-4-5", "anthropic", "https://api.anthropic.com")
+  a_off = thinking_wire.build_thinking_wire(
+      anthropic, level="off", endpoint_kind="anthropic_native")
+  assert a_off.top_level == {"thinking": {"type": "disabled"}}
+  a_low = thinking_wire.build_thinking_wire(
+      anthropic, level="low", endpoint_kind="anthropic_native")
+  assert a_low.top_level == {"thinking": {"type": "enabled", "budget_tokens": 2048}}
+
+  deepseek = cfg("deepseek-chat", "deepseek", "https://api.deepseek.com/v1")
+  ds = thinking_wire.build_thinking_wire(deepseek, level="off")
+  assert ds.top_level == {"thinking": {"type": "disabled"}}
+  assert ds.model_override == ""
+  ds_off = thinking_wire.build_thinking_wire(
+      cfg("deepseek-reasoner", "deepseek", "https://api.deepseek.com/v1"),
+      level="off")
+  assert ds_off.model_override == "deepseek-chat"
+  ds_on = thinking_wire.build_thinking_wire(
+      cfg("deepseek-reasoner", "deepseek", "https://api.deepseek.com/v1"),
+      level="on")
+  assert ds_on.top_level == {"thinking": {"type": "enabled"}}
+
+  # A non-thinking fallback emits nothing.
+  unknown = cfg("totally-unknown-model")
+  none = thinking_wire.build_thinking_wire(unknown, level="high")
+  assert none.mechanism == "none" and none.sends_fields is False
+
+  # 3. The centralized sanitizer strips every foreign vendor key except allowed
+  #    fields, and never mutates its input.
+  dirty = {
+      "model": "x", "messages": [],
+      "enable_thinking": True, "chat_template_kwargs": {"enable_thinking": True},
+      "think": True, "thinking": {"type": "enabled"},
+      "thinking_budget": 2048, "thinkingConfig": {"a": 1},
+      "generationConfig": {"b": 2}, "preserve_thinking": True,
+      "reasoning": {"effort": "high"}, "reasoning_effort": "high",
+  }
+  clean = thinking_wire.strip_unsupported_thinking_fields(
+      dirty, allowed_keys={"reasoning_effort"}, strip_fields=("think",))
+  assert clean["reasoning_effort"] == "high"
+  assert set(clean) == {"model", "messages", "reasoning_effort"}
+  assert dirty["think"] is True and dirty["enable_thinking"] is True
+
+  # 4. The 679-case contract matrix passes and still covers every dimension.
+  matrix = repo / "tests" / "test_thinking_wire_matrix.py"
+  assert matrix.is_file(), matrix
+  proc = subprocess.run(
+      [sys.executable, "-m", "pytest", str(matrix), "-q"],
+      capture_output=True, text=True, encoding="utf-8", errors="replace",
+      cwd=str(repo))
+  assert proc.returncode == 0, proc.stdout + proc.stderr
+  assert "679 passed" in proc.stdout, proc.stdout[-500:]
+  print("THINKING_WIRE_MATRIX_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `THINKING_WIRE_MATRIX_OK` prints and exits `0`; `tests/test_thinking_wire_matrix.py` reports `679 passed`.
+  - Ollama native sends `think: false|true`; vLLM/MLX sends `chat_template_kwargs.enable_thinking` plus `/no_think`/`/think`; LM Studio returns the honest server-side toggle hint; llama.cpp returns the `--reasoning off` startup hint.
+  - Gemini uses `generationConfig.thinkingConfig.thinkingBudget` (`0` for off, `2048` + `includeThoughts` for low); Anthropic uses `thinking.type=enabled|disabled` with `budget_tokens`; DeepSeek classic routing swaps `deepseek-chat`/`deepseek-reasoner` only for the two classic ids, and an unknown fallback sends nothing.
+  - The sanitizer keeps only `model`, `messages` and the allowed `reasoning_effort` from a payload carrying every vendor field, and never mutates the caller's dict.
+- **Cleanup:** `rm -rf /tmp/pdc_df_102`
+
+### DF-103: Unified `thinking_level` Config, `--think` / `--no-think` / `--effort` CLI & Inline `profile:level` / `model:level` [Introduced in v0.8.6]
+- **Category:** CLI
+- **Introduced / Updated:** v0.8.6
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_103
+  mkdir -p /tmp/pdc_df_103/.xdg_config /tmp/pdc_df_103/.xdg_state
+  mkdir -p /tmp/pdc_df_103/AppData/Roaming /tmp/pdc_df_103/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_103/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_103/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_103/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_103/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  from pathlib import Path
+
+  from pedacito import thinking
+  from pedacito.cli import dispatch
+  from pedacito.cli.parser import build_parser
+  from pedacito import config as config_mod
+  from pedacito.config import Config, ConfigError
+  from pedacito.llm.thinking_wire import resolve_requested_thinking_level
+
+  root = Path("/tmp/pdc_df_103")
+  root.mkdir(parents=True, exist_ok=True)
+  cfg_path = root / "config.toml"
+  cfg_path.write_text(
+      '[profiles.deepseek]\n'
+      'base_url = "https://api.deepseek.com/v1"\n'
+      'model = "deepseek-reasoner"\n'
+      '[profiles.gemini]\n'
+      'base_url = "https://generativelanguage.googleapis.com/v1beta"\n'
+      'provider = "gemini"\n'
+      'model = "gemini-3-pro"\n'
+      'max_thinking_level = "xhigh"\n'
+      '[profiles.local]\n'
+      'base_url = "http://127.0.0.1:11434/v1"\n'
+      'model = "qwen3:32b"\n'
+      'vram_gb = 24\n'
+      '[profiles.oss]\n'
+      'base_url = "http://127.0.0.1:11434/v1"\n'
+      'model = "gpt-oss-120b"\n'
+      'vram_gb = 48\n',
+      encoding="utf-8")
+
+  def load(profile=None, body=None):
+      path = cfg_path
+      if body is not None:
+          path = root / "case.toml"
+          path.write_text(body, encoding="utf-8")
+      return config_mod.load(explicit=path, profile=profile, use_env=False,
+                             require_hardware=False, warn_budgets=False)
+
+  # 1. Defaults, aliases, validation and legacy compatibility.
+  cfg = Config()
+  assert cfg.thinking_level == "default"
+  assert cfg.max_thinking_level == "high"
+  assert cfg.allow_orchestrator_thinking_override is True
+  for field in ("thinking_level", "max_thinking_level",
+                "allow_orchestrator_thinking_override"):
+      assert field in config_mod._FIELDS, field
+  for raw, expected in (("default", "default"), ("auto", "default"),
+                        ("off", "off"), ("none", "off"), ("on", "on"),
+                        ("minimal", "low"), ("low", "low"),
+                        ("medium", "medium"), ("high", "high"),
+                        ("max", "xhigh"), ("xhigh", "xhigh")):
+      assert load(body=f'[universal]\nthinking_level = "{raw}"\n').thinking_level == expected
+  for bad, field in (("turbo", "thinking_level"),
+                     (True, "allow_orchestrator_thinking_override")):
+      body = (f'[universal]\nthinking_level = "turbo"\n'
+              if field == "thinking_level"
+              else '[universal]\nallow_orchestrator_thinking_override = "yes"\n')
+      try:
+          load(body=body)
+          raise AssertionError(f"expected ConfigError for {field}")
+      except ConfigError as exc:
+          assert field in str(exc) or "bool" in str(exc)
+
+  legacy_off = load(body="[universal]\ndisable_thinking = true\n")
+  assert legacy_off.thinking_level == "default"
+  assert resolve_requested_thinking_level(legacy_off) == "off"
+  legacy_eff = load(body='[universal]\nreasoning_effort = "low"\nmax_effort_level = "medium"\n')
+  assert resolve_requested_thinking_level(legacy_eff) == "low"
+  assert resolve_requested_thinking_level(legacy_eff, thinking_level="high") == "medium"
+
+  # 2. --think is canonical; --effort stays a compatible alias; --no-think exists.
+  parser = build_parser()
+  for argv in (["ask", ".", "-t", "x"], ["chat", "."], ["tui", "."],
+               ["auto", "."], ["goal", ".", "-c", "done"], ["plan", "."],
+               ["eval", "."]):
+      for flag in ("--think", "--effort"):
+          assert parser.parse_args([*argv, flag, "high"]).effort == "high"
+      if argv[0] != "eval":
+          assert parser.parse_args([*argv, "--no-think"]).no_think is True
+  for level in ("default", "off", "on", "low", "medium", "high", "xhigh",
+                "minimal", "max"):
+      assert parser.parse_args(
+          ["ask", ".", "-t", "x", "--think", level]).effort == level
+
+  # 3. Inline profile:level and model:tag preservation.
+  cases = {
+      "qwen3:32b": ("qwen3:32b", ""),
+      "deepseek-r1:14b-q4": ("deepseek-r1:14b-q4", ""),
+      "https://example.test/model:high": ("https://example.test/model:high", ""),
+      "qwen3:32b:low": ("qwen3:32b", "low"),
+      "deepseek:off": ("deepseek", "off"),
+      "profile:xhigh": ("profile", "xhigh"),
+      "profile:minimal": ("profile", "low"),
+      "profile:max": ("profile", "xhigh"),
+      "profile:none": ("profile", "off"),
+  }
+  for raw, expected in cases.items():
+      assert thinking.parse_inline_thinking(raw) == expected, raw
+
+  assert load(profile="deepseek:off").active_profile == "deepseek"
+  assert load(profile="deepseek:off").thinking_level == "off"
+  assert load(profile="deepseek:off").disable_thinking is True
+  assert load(profile="gemini:xhigh").thinking_level == "xhigh"
+  assert load(profile="local:low").model == "qwen3:32b"
+  assert load(profile="local:low").thinking_level == "low"
+
+  # 4. Dispatch clamps --think to max_thinking_level and the model ThinkingSpec.
+  seen = []
+  import pedacito.evalrun as evalrun
+  orig_run = evalrun.run_cli
+  evalrun.run_cli = lambda args, cfg: seen.append(cfg) or 0
+  try:
+      rc = dispatch.main(["eval", ".", "--config", str(cfg_path),
+                          "--profile", "gemini:low", "--think", "xhigh"])
+      assert rc == 0 and seen[-1].thinking_level == "xhigh"
+      rc = dispatch.main(["eval", ".", "--config", str(cfg_path),
+                          "--profile", "deepseek:off", "--think", "high"])
+      assert rc == 0 and seen[-1].thinking_level == "on"
+      assert seen[-1].disable_thinking is False
+      rc = dispatch.main(["eval", ".", "--config", str(cfg_path),
+                          "--profile", "oss", "--think", "off"])
+      assert rc == 0 and seen[-1].thinking_level == "low"
+      assert seen[-1].disable_thinking is False
+  finally:
+      evalrun.run_cli = orig_run
+
+  # The saved profile file is never mutated by run-time thinking overrides.
+  assert "\nthinking_level =" not in cfg_path.read_text(encoding="utf-8")
+  print("THINKING_CONFIG_CLI_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `THINKING_CONFIG_CLI_OK` prints and exits `0`.
+  - `thinking_level` defaults to `default`, `max_thinking_level` to `high` and `allow_orchestrator_thinking_override` to `True`; all aliases (`auto`, `none`, `minimal`, `max`) normalize and invalid enum/non-string values raise `ConfigError` naming the field.
+  - Legacy `disable_thinking` still resolves to `off`, and `reasoning_effort`/`max_effort_level` still clamp (`low` + `high` request → `medium`).
+  - `--think` parses on ask/chat/tui/auto/goal/plan/eval with `--effort` as an alias; `--no-think` exists on every non-eval command; inline `profile:level`/`model:level` preserves Ollama `model:tag` names and URLs while folding `minimal`/`max`/`none`.
+  - Dispatch clamps `gemini:xhigh` through its profile cap, folds `deepseek --think high` to `on`, and refuses `off` on `gpt-oss` by clamping to `low`; the saved TOML is never rewritten.
+- **Cleanup:** `rm -rf /tmp/pdc_df_103`
+
+### DF-104: TUI `/think` Level Inspection & Mutation, `/effort` Compatibility Alias, `/status` & No-Disk-Mutation [Introduced in v0.8.6]
+- **Category:** CLI
+- **Introduced / Updated:** v0.8.6
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_104
+  mkdir -p /tmp/pdc_df_104/.xdg_config /tmp/pdc_df_104/.xdg_state
+  mkdir -p /tmp/pdc_df_104/AppData/Roaming /tmp/pdc_df_104/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_104/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_104/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_104/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_104/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import io
+  from pathlib import Path
+
+  from pedacito import config as config_mod
+  from pedacito.config import Config
+  from pedacito.tui import TuiSession
+
+  root = Path("/tmp/pdc_df_104")
+  root.mkdir(parents=True, exist_ok=True)
+
+  def session(cfg):
+      return TuiSession(root, cfg, headless=True, stdout=io.StringIO())
+
+  def text(sess):
+      return "\n".join(line for _kind, line in sess.transcript)
+
+  # 1. No-argument /think reports the resolved class and supported options.
+  cases = [
+      (Config(model="llama-3.1-8b"), "mode: none", "N/A (non-thinking)"),
+      (Config(model="qwen3-8b"), "mode: toggle", "default | off | on"),
+      (Config(model="gpt-oss-120b"), "mode: always_on_levels",
+       "default | low | medium | high"),
+      (Config(model="gemini-3-pro", provider="gemini",
+              base_url="https://generativelanguage.googleapis.com/v1beta"),
+       "mode: levels", "default | off | low | medium | high | xhigh"),
+  ]
+  for cfg, mode_line, options in cases:
+      sess = session(cfg)
+      try:
+          sess.handle_line("/think")
+          out = text(sess)
+          assert mode_line in out, (mode_line, out)
+          assert options in out, (options, out)
+          assert "Usage: /think" in out
+      finally:
+          sess.close()
+
+  # 2. llama-server surfaces its honest startup hint.
+  hint_cfg = Config(model="qwen3-8b", provider="llama-server")
+  hint_cfg.thinking_level = "off"
+  sess = session(hint_cfg)
+  try:
+      sess.handle_line("/think")
+      assert "--reasoning off" in text(sess)
+  finally:
+      sess.close()
+
+  # 3. Setting validates against the spec, refuses impossible levels, clamps.
+  cfg_none = Config(model="llama-3.1-8b")
+  sess = session(cfg_none)
+  try:
+      sess.handle_line("/think high")
+      assert cfg_none.thinking_level == "default"
+      assert "does not support thinking controls" in text(sess)
+  finally:
+      sess.close()
+
+  cfg_always = Config(model="gpt-oss-120b")
+  sess = session(cfg_always)
+  try:
+      sess.handle_line("/think off")
+      out = text(sess)
+      assert "always-thinking" in out and "low, medium, high" in out
+      assert cfg_always.thinking_level != "off"
+      assert cfg_always.disable_thinking is False
+  finally:
+      sess.close()
+
+  cfg_cap = Config(model="gemini-3-pro", provider="gemini",
+                   base_url="https://generativelanguage.googleapis.com/v1beta")
+  cfg_cap.max_thinking_level = "medium"
+  sess = session(cfg_cap)
+  try:
+      sess.handle_line("/think xhigh")
+      assert cfg_cap.thinking_level == "medium"
+      assert "clamped by max_thinking_level (medium)" in text(sess)
+  finally:
+      sess.close()
+
+  # 4. Toggle sets the live session and /status reports it; /effort aliases it.
+  disk_cfg = root / "config.toml"
+  disk_cfg.write_text(
+      '[profiles.p]\nbase_url = "http://127.0.0.1:11434/v1"\n'
+      'model = "qwen3-8b"\nthinking_level = "on"\n', encoding="utf-8")
+  before = disk_cfg.read_text(encoding="utf-8")
+  cfg_tog = config_mod.load(explicit=disk_cfg, profile="p", use_env=False,
+                            require_hardware=False)
+  sess = session(cfg_tog)
+  try:
+      sess.handle_line("/think off")
+      assert cfg_tog.thinking_level == "off"
+      assert cfg_tog.disable_thinking is True
+      assert "thinking off" in sess.status_report()
+      sess.handle_line("/effort max")
+      assert cfg_tog.thinking_level == "high"
+      assert cfg_tog.reasoning_effort == "high"
+      assert "Reasoning effort: high" in text(sess)
+      sess.handle_line("/think bogus")
+      assert "Usage: /think" in text(sess)
+  finally:
+      sess.close()
+  assert disk_cfg.read_text(encoding="utf-8") == before
+  print("TUI_THINK_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `TUI_THINK_OK` prints and exits `0`.
+  - `/think` with no arguments prints `mode: none|toggle|always_on_levels|levels`, the exact supported options (`N/A (non-thinking)` for none; `default | off | on`; `default | low | medium | high`; full levels) and `Usage: /think`.
+  - llama-server shows `--reasoning off`; a non-thinking model refuses concrete levels, an always-on model refuses `off` while listing `low, medium, high`, and `xhigh` clamps to `max_thinking_level=medium`.
+  - `/think off` updates the live `Config` and `disable_thinking`, `/status` reports `thinking off`, `/effort max` still works as the compatibility alias (clamped to `high` here), an invalid token prints usage, and the saved TOML is byte-identical afterward.
+- **Cleanup:** `rm -rf /tmp/pdc_df_104`
+
+### DF-105: GUI Topbar **Think** Dropdown, Per-Tab `/api/thinking`, Settings → Profiles Controls & Static Trace/Settings Markup [Introduced in v0.8.6]
+- **Category:** GUI & pywebview
+- **Introduced / Updated:** v0.8.6
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_105
+  mkdir -p /tmp/pdc_df_105/project /tmp/pdc_df_105/.xdg_config /tmp/pdc_df_105/.xdg_state
+  mkdir -p /tmp/pdc_df_105/AppData/Roaming /tmp/pdc_df_105/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_105/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_105/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_105/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_105/AppData/Local
+  echo "x = 1" > /tmp/pdc_df_105/project/app.py
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json
+  import threading
+  import urllib.error
+  import urllib.request
+  from pathlib import Path
+
+  from pedacito import config as config_mod
+  from pedacito.config import Config
+  from pedacito.gui import core, server
+  from pedacito.gui import settings as gui_settings
+  from pedacito.gui import settings_api
+
+  root = Path("/tmp/pdc_df_105")
+  proj = root / "project"
+  proj.mkdir(parents=True, exist_ok=True)
+  (proj / "app.py").write_text("x = 1\n", encoding="utf-8")
+  user_cfg = config_mod.USER_CONFIG
+  user_cfg.parent.mkdir(parents=True, exist_ok=True)
+  user_cfg.write_text(
+      'default_profile = "qwen"\n\n'
+      '[profiles.qwen]\n'
+      'provider = "ollama"\n'
+      'model = "qwen3:14b"\n'
+      'base_url = "http://127.0.0.1:11434/v1"\n'
+      'vram_gb = 16\n'
+      'thinking_level = "default"\n\n'
+      '[profiles.gptoss]\n'
+      'provider = "ollama"\n'
+      'model = "gpt-oss:20b"\n'
+      'base_url = "http://127.0.0.1:11434/v1"\n\n'
+      '[profiles.llama]\n'
+      'provider = "ollama"\n'
+      'model = "llama3.1:8b"\n'
+      'base_url = "http://127.0.0.1:11434/v1"\n',
+      encoding="utf-8")
+  before_disk = user_cfg.read_text(encoding="utf-8")
+
+  old_root, old_cfg = core.STATE.root, core.STATE.cfg
+  core.STATE.set_root(str(proj))
+  qwen = Config(model="qwen3:14b", provider="ollama",
+                base_url="http://127.0.0.1:11434/v1", thinking_level="default",
+                max_thinking_level="high")
+  with core.STATE.lock:
+      core.STATE.cfg = qwen
+      core.STATE.profile_request = "qwen"
+  srv = server.create_server(0)
+  port = srv.server_address[1]
+  thread = threading.Thread(target=srv.serve_forever, daemon=True)
+  thread.start()
+  tab = None
+  try:
+      base = f"http://127.0.0.1:{port}"
+
+      def get_state(query=""):
+          with urllib.request.urlopen(f"{base}/api/state{query}", timeout=5) as resp:
+              assert resp.status == 200
+              return json.loads(resp.read().decode("utf-8"))
+
+      def post(path, body):
+          req = urllib.request.Request(
+              f"{base}{path}", data=json.dumps(body).encode(), method="POST",
+              headers={"Content-Type": "application/json", "Origin": base})
+          try:
+              with urllib.request.urlopen(req, timeout=5) as resp:
+                  return resp.status, json.loads(resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as exc:
+              return exc.code, json.loads(exc.read().decode("utf-8"))
+
+      # 1. /api/state exposes the resolved spec and options for a toggle model.
+      st = get_state()
+      spec = st["thinking_spec"]
+      assert spec["mode"] == "toggle", spec
+      assert spec["options"] == ["default", "off", "on"], spec
+      assert spec["supports_thinking"] is True and spec["supports_off"] is True
+      for key in ("levels", "default", "wire_hint", "ui_hint", "verified", "source"):
+          assert key in spec, key
+      assert st["thinking_level"] == "default"
+      assert st["thinking_effective"] == "default"
+      assert st["max_thinking_level"] == "high"
+      assert st["allow_orchestrator_thinking_override"] is True
+
+      # 2. POST /api/thinking applies only to the active tab and never writes disk.
+      code, res = post("/api/thinking", {"level": "off"})
+      assert code == 200 and res["ok"] is True, res
+      assert res["thinking_level"] == "off" and res["thinking_effective"] == "off"
+      assert res["disable_thinking"] is True and res["persisted"] is False
+      assert user_cfg.read_text(encoding="utf-8") == before_disk
+
+      # 3. A second tab keeps its own override; the default tab stays untouched.
+      with core.STATE.lock:
+          core.STATE.cfg = Config(
+              model="qwen3:14b", provider="ollama",
+              base_url="http://127.0.0.1:11434/v1")
+          core.STATE.profile_request = "qwen"
+      tab = core.REGISTRY.create_session(title="Tab 2")
+      code, res = post("/api/thinking",
+                       {"level": "on", "session_id": tab.session_id})
+      assert code == 200 and res["thinking_level"] == "on", res
+      st_default = get_state()
+      assert st_default["thinking_level"] == "default"
+      st_tab = get_state(f"?session_id={tab.session_id}")
+      assert st_tab["thinking_level"] == "on"
+      assert st_tab["thinking_effective"] == "on"
+      assert user_cfg.read_text(encoding="utf-8") == before_disk
+
+      # 4. Rejections are clean 400s: invalid token, non-thinking, always-on "off".
+      code, res = post("/api/thinking", {"level": "turbo"})
+      assert code == 400 and res["ok"] is False
+      with core.STATE.lock:
+          core.STATE.cfg = Config(
+              model="llama3.1:8b", provider="ollama",
+              base_url="http://127.0.0.1:11434/v1")
+      for level in ("on", "off", "low", "high"):
+          code, res = post("/api/thinking", {"level": level})
+          assert code == 400 and "does not support thinking" in res["detail"]
+      for model in ("gpt-oss:20b", "Inkling-1"):
+          with core.STATE.lock:
+              core.STATE.cfg = Config(
+                  model=model, provider="ollama",
+                  base_url="http://127.0.0.1:11434/v1")
+          code, res = post("/api/thinking", {"level": "off"})
+          assert code == 400 and "cannot be turned off" in res["detail"], res
+          code, res = post("/api/thinking", {"level": "medium"})
+          assert code == 200 and res["thinking_effective"] == "medium"
+
+      # 5. Clamping + honest server hint (llama-server).
+      with core.STATE.lock:
+          core.STATE.cfg = Config(
+              model="gemini-2.5-pro", provider="gemini",
+              base_url="https://generativelanguage.googleapis.com/v1beta",
+              max_thinking_level="medium")
+      code, res = post("/api/thinking", {"level": "xhigh"})
+      assert code == 200 and res["requested_level"] == "xhigh"
+      assert res["thinking_level"] == "medium" and res["clamped"] is True
+      with core.STATE.lock:
+          core.STATE.cfg = Config(
+              model="qwen3:14b", provider="llama-server",
+              base_url="http://127.0.0.1:8080/v1")
+      code, res = post("/api/thinking", {"level": "off"})
+      assert code == 200 and "--reasoning off" in res["ui_hint"]
+      assert "--reasoning off" in res["thinking_spec"]["ui_hint"]
+
+      # 6. Settings -> Profiles exposes the three controls and per-profile specs,
+      #    and persists profile overrides to the user config.
+      schema = {item["name"]: item for item in gui_settings.schema()}
+      for key in ("thinking_level", "max_thinking_level",
+                  "allow_orchestrator_thinking_override"):
+          assert key in schema and schema[key]["label"] and schema[key]["help"]
+      payload = settings_api.payload()
+      specs = payload["thinking_specs"]
+      assert specs["gptoss"]["mode"] == "always_on_levels"
+      assert "off" not in specs["gptoss"]["options"]
+      assert specs["llama"]["mode"] == "none" and specs["llama"]["options"] == []
+      code, saved = post("/api/settings/set", {
+          "file": "user", "profile": "gptoss",
+          "changes": {"thinking_level": "medium",
+                      "max_thinking_level": "high",
+                      "allow_orchestrator_thinking_override": False},
+      })
+      assert code == 200 and saved["ok"] is True, saved
+      text = user_cfg.read_text(encoding="utf-8")
+      seg = text[text.index("[profiles.gptoss]"):]
+      assert 'thinking_level = "medium"' in seg
+      assert 'max_thinking_level = "high"' in seg
+      assert "allow_orchestrator_thinking_override = false" in seg
+      after = settings_api.payload()
+      prof = after["user"]["profiles"]["gptoss"]
+      assert prof["thinking_level"] == "medium"
+      assert prof["allow_orchestrator_thinking_override"] is False
+
+      # 7. Static topbar/Settings/Trace markup, and the retired composer effort
+      #    control is gone.
+      import pedacito
+      static = Path(pedacito.__file__).resolve().parent / "gui" / "static"
+      app_js = (static / "app.js").read_text(encoding="utf-8")
+      chat_js = (static / "views" / "chat.js").read_text(encoding="utf-8")
+      settings_js = (static / "settings.js").read_text(encoding="utf-8")
+      trace_js = (static / "views" / "trace.js").read_text(encoding="utf-8")
+      app_css = (static / "app.css").read_text(encoding="utf-8")
+      for needle in ('id="topbarThinkingControl"',
+                     'id="topbarThinkingSelect"',
+                     "function ThinkingSelect(",
+                     "'/api/thinking'", "persist: false",
+                     "gui.thinking.na_title", "spec.ui_hint",
+                     "<${ThinkingSelect}"):
+          assert needle in app_js, needle
+      assert 'id="effortControl"' not in chat_js
+      for needle in ("'thinking_level'", "'max_thinking_level'",
+                     "'allow_orchestrator_thinking_override'", "thinking_specs"):
+          assert needle in settings_js, needle
+      for needle in ("function thinkingPolicyCard(", "thinking_policy",
+                     "thinking_decisions", 'id="traceThinkingPolicy"',
+                     "campaign_wp_thinking"):
+          assert needle in trace_js, needle
+      assert ".thinking-control" in app_css and ".tr-thinking-policy" in app_css
+      print("GUI_THINKING_POLICY_OK")
+  finally:
+      if tab is not None:
+          core.REGISTRY.remove(tab.session_id)
+      srv.shutdown()
+      srv.server_close()
+      core.STATE.root, core.STATE.cfg = old_root, old_cfg
+  PY
+  ```
+- **Pass Assertions:**
+  - `GUI_THINKING_POLICY_OK` prints and exits `0` (the `config: added … default option(s) … your settings were untouched` notice is the documented first-open config upgrade and is not a thinking mutation).
+  - `GET /api/state` returns `thinking_spec` (`mode`, `levels`, `options`, `default`, `supports_thinking`, `supports_off`, `wire_hint`, `ui_hint`, `verified`, `source`), `thinking_level`, `thinking_effective`, `max_thinking_level` and `allow_orchestrator_thinking_override`.
+  - `POST /api/thinking {"level":"off"}` returns `200` with `persisted: false`, applies only to the active tab, leaves `config.toml` byte-identical, and a second tab's `on` override is visible only through `?session_id=…` while the default tab stays `default`.
+  - `turbo` returns `400`; every concrete level on `llama3.1:8b` returns `400` with `does not support thinking`; `off` on `gpt-oss:20b`/`Inkling-1` returns `400` with `cannot be turned off`, while `medium` succeeds; `xhigh` clamps to `medium` on a `max_thinking_level=medium` profile; llama-server returns the `--reasoning off` hint.
+  - Settings → Profiles exposes the three controls and per-profile `thinking_specs`; saving `thinking_level=medium`, `max_thinking_level=high`, `allow_orchestrator_thinking_override=false` writes those keys under `[profiles.gptoss]`.
+  - `app.js` carries `topbarThinkingControl`/`topbarThinkingSelect`/`ThinkingSelect` wired to `/api/thinking` with `persist: false`; `chat.js` no longer has `id="effortControl"`; `settings.js`, `trace.js` and `app.css` carry the thinking settings/spec, `thinkingPolicyCard`, `traceThinkingPolicy`, `campaign_wp_thinking` and `.thinking-control`/`.tr-thinking-policy`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_105`
+
+### DF-106: User-Directed EN/ES Orchestrator & Campaign Thinking Policy, Strict Clamping, `allow_orchestrator_thinking_override` & Trace Decisions [Introduced in v0.8.6]
+- **Category:** Multi-Repo & Agents
+- **Introduced / Updated:** v0.8.6
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_106
+  mkdir -p /tmp/pdc_df_106/.xdg_config /tmp/pdc_df_106/.xdg_state
+  mkdir -p /tmp/pdc_df_106/AppData/Roaming /tmp/pdc_df_106/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_106/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_106/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_106/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_106/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json
+  from pathlib import Path
+
+  from pedacito import campaign, intent_router, thinking, trace_store
+  from pedacito.campaign import (
+      CampaignPlan,
+      WorkPackage,
+      plan_campaign,
+      resolve_wp_thinking_decision,
+  )
+  from pedacito.config import Config
+
+  root = Path("/tmp/pdc_df_106")
+  root.mkdir(parents=True, exist_ok=True)
+
+  # 1. EN/ES natural-language directives parse into per-category levels.
+  en = thinking.parse_thinking_directive(
+      "use low thinking for routine WPs and high thinking for security review")
+  assert en.has_overrides is True and en.source == "user_directive"
+  assert en.routine_level == "low" and en.security_level == "high"
+  en2 = thinking.parse_thinking_directive(
+      "turn off thinking for quick edits, use xhigh for architecture review")
+  assert en2.routine_level == "off" and en2.architecture_level == "xhigh"
+  assert thinking.parse_thinking_directive("no thinking").default_level == "off"
+  assert thinking.parse_thinking_directive("think hard").default_level == "high"
+
+  es = thinking.parse_thinking_directive(
+      "usa pensamiento bajo para tareas rutinarias y alto para revisión de seguridad")
+  assert es.routine_level == "low" and es.security_level == "high"
+  assert thinking.parse_thinking_directive("sin pensamiento").default_level == "off"
+  assert thinking.parse_thinking_directive("pensamiento alto").default_level == "high"
+  assert thinking.parse_thinking_directive(
+      "pensamiento muy alto para arquitectura").architecture_level == "xhigh"
+  # No false positives on ordinary prompts.
+  for prompt in ("fix high priority bug in auth.py",
+                 "explain how low level memory works",
+                 "refactor the review endpoint with low latency",
+                 "add high contrast theme"):
+      assert thinking.parse_thinking_directive(prompt).has_overrides is False, prompt
+
+  # 2. Auto-routing records the decision on the config and in the decision dict.
+  cfg = Config(model="gemini-3-pro", provider="gemini",
+               base_url="https://generativelanguage.googleapis.com/v1beta",
+               semantic_router_enabled=False, log_events=True)
+  d = intent_router.route_intent("security audit auth.py", root, cfg)
+  tp = d.to_dict()["thinking_policy"]
+  assert tp["effective_level"] == "high" and tp["requested_level"] == "high"
+  assert "security" in tp["reason"]
+  assert cfg._last_thinking_telemetry["source"] == "orchestrator_policy"
+  d2 = intent_router.route_intent(
+      "use low thinking for routine WPs and high thinking for security review",
+      root, cfg)
+  assert d2.to_dict()["thinking_policy"]["directive"]
+
+  # 3. Campaign planning parses the directive, persists the policy and assigns
+  #    per-WP levels; the plan round-trips.
+  plan = plan_campaign(
+      "use low thinking for routine WPs and high thinking for security review",
+      [
+          {"wp_id": "WP-1", "title": "Update README docs",
+           "target_files": ["README.md"]},
+          {"wp_id": "WP-2", "title": "Security review of auth",
+           "target_files": ["auth.py"]},
+      ],
+      project_root=root, is_git=False, cfg=cfg,
+  )
+  assert plan.thinking_policy["routine_level"] == "low"
+  assert plan.thinking_policy["security_level"] == "high"
+  by_id = {wp.wp_id: wp for wp in plan.work_packages}
+  assert by_id["WP-1"].thinking_level == "low"
+  assert by_id["WP-2"].thinking_level == "high"
+  rebuilt = CampaignPlan.from_dict(json.loads(json.dumps(plan.to_dict())))
+  assert rebuilt.thinking_policy == plan.thinking_policy
+  assert [wp.thinking_level for wp in rebuilt.work_packages] == ["low", "high"]
+
+  # 4. Spec files accept an explicit `thinking:` key.
+  spec_goal, spec_wps = campaign.parse_spec(
+      "# Harden auth\n## WP-1: Audit tokens\nfiles: auth.py\n"
+      "thinking: high\nCheck token validation.\n")
+  assert spec_goal == "Harden auth" and spec_wps[0]["thinking_level"] == "high"
+
+  # 5. allow_orchestrator_thinking_override = false locks the static level.
+  locked = Config(model="gemini-3-pro", provider="gemini",
+                  base_url="https://generativelanguage.googleapis.com/v1beta",
+                  thinking_level="medium",
+                  allow_orchestrator_thinking_override=False)
+  locked_plan = plan_campaign(
+      "use low thinking for routine WPs and high thinking for security review",
+      [{"wp_id": "WP-1", "title": "Update README", "target_files": ["README.md"]},
+       {"wp_id": "WP-2", "title": "Security audit", "target_files": ["auth.py"]}],
+      project_root=root, is_git=False, cfg=locked)
+  assert all(wp.thinking_level == "" for wp in locked_plan.work_packages)
+
+  # 6. Execution-time clamping honors the worker ThinkingSpec and the global cap.
+  profiles = {
+      "fast_oss": {"base_url": "http://127.0.0.1:11434/v1",
+                   "model": "gpt-oss-120b", "provider": "ollama",
+                   "vram_gb": 48},
+      "deep_gemini": {
+          "base_url": "https://generativelanguage.googleapis.com/v1beta",
+          "model": "gemini-3-pro", "provider": "gemini"},
+  }
+  exec_cfg = Config(model="gemini-3-pro", provider="gemini",
+                    base_url="https://generativelanguage.googleapis.com/v1beta",
+                    max_thinking_level="medium", profiles=profiles,
+                    roles={"worker_fast": "fast_oss",
+                           "worker_systems": "deep_gemini"})
+  exec_plan = plan_campaign(
+      "turn off thinking for quick edits and use xhigh thinking for security review",
+      [
+          WorkPackage("WP-1", title="Quick typo fix", target_files=["mod.py"],
+                      profile_tier="worker_fast", thinking_level="off"),
+          WorkPackage("WP-2", title="Security review", target_files=["mod.py"],
+                      profile_tier="worker_systems", thinking_level="xhigh"),
+      ],
+      project_root=root, is_git=False, cfg=exec_cfg)
+  assert [wp.thinking_level for wp in exec_plan.work_packages] == ["low", "medium"]
+  exec_plan.work_packages[0].thinking_level = "off"
+  exec_plan.work_packages[1].thinking_level = "xhigh"
+  dec1 = resolve_wp_thinking_decision(exec_plan.work_packages[0], exec_plan, exec_cfg)
+  dec2 = resolve_wp_thinking_decision(exec_plan.work_packages[1], exec_plan, exec_cfg)
+  assert dec1["effective_level"] == "low" and dec1["clamped"] is True
+  assert dec2["effective_level"] == "medium" and dec2["clamped"] is True
+  assert dec2["max_thinking_level"] == "medium"
+
+  # 7. Trace Inspector consumes thinking_policy / campaign_wp_thinking events.
+  event_dir = root / ".pedacito" / "events"
+  event_dir.mkdir(parents=True, exist_ok=True)
+  records = [
+      {"t": 1.0, "kind": "step", "session_id": "s1", "seq": 1,
+       "action": "read", "file": "a.py"},
+      {"t": 2.0, "kind": "thinking_policy", "session_id": "s1", "seq": 2,
+       "requested_level": "xhigh", "effective_level": "medium",
+       "clamped": True, "max_thinking_level": "medium",
+       "reason": "xhigh clamped", "source": "orchestrator_policy",
+       "directive": "use xhigh thinking", "allow_override": True},
+      {"t": 3.0, "kind": "campaign_wp_thinking", "session_id": "s1", "seq": 3,
+       "wp_id": "WP-9", "requested_level": "off", "effective_level": "low",
+       "clamped": True, "max_thinking_level": "medium",
+       "reason": "always-on", "source": "explicit_wp", "allow_override": True},
+      {"t": 4.0, "kind": "exit", "session_id": "s1", "seq": 4, "code": 0},
+  ]
+  (event_dir / "20260101-000000-1.jsonl").write_text(
+      "".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+  trace = trace_store.build_execution_trace(root)
+  names = [span.name for span in trace.spans if span.kind == "gate"]
+  assert "gate:thinking_policy" in names
+  assert "gate:thinking_policy:WP-9" in names
+  assert trace.routing["thinking_policy"]["effective_level"] == "low"
+  decisions = trace.routing["thinking_decisions"]
+  assert decisions[-1]["wp_id"] == "WP-9" and decisions[-1]["clamped"] is True
+  print("THINKING_ORCHESTRATOR_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `THINKING_ORCHESTRATOR_OK` prints and exits `0`.
+  - EN (`use low thinking for routine WPs …`) and ES (`usa pensamiento bajo …`) directives fill the right `routine`/`security`/`architecture` fields; `no thinking`/`sin pensamiento` → `off`, `think hard`/`pensamiento alto` → `high`, and ordinary prompts produce no false positives.
+  - `route_intent` carries a `thinking_policy` block (`requested_level`, `effective_level`, `clamped`, `reason`, `directive`, `allow_override`) and stores `_last_thinking_telemetry`; a security prompt resolves `high` from `orchestrator_policy`.
+  - `plan_campaign` stores `thinking_policy`, assigns `low`/`high` per WP, round-trips through `CampaignPlan.from_dict`, and `parse_spec` reads `thinking: high`.
+  - `allow_orchestrator_thinking_override=false` leaves every WP level empty; execution-time resolution clamps `off` on the `gpt-oss` worker to `low` and `xhigh` on Gemini to the global `medium` cap, marking both `clamped`.
+  - The Trace Inspector sees `gate:thinking_policy` + `gate:thinking_policy:WP-9` spans and bounded `thinking_policy`/`thinking_decisions` records.
+- **Cleanup:** `rm -rf /tmp/pdc_df_106`
+
+### DF-107: EN/ES Thinking Docs Parity, Seven-Locale Catalog Keys & `how` Index Discovery [Introduced in v0.8.6]
+- **Category:** CLI
+- **Introduced / Updated:** v0.8.6
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_107
+  mkdir -p /tmp/pdc_df_107/.xdg_config /tmp/pdc_df_107/.xdg_state
+  mkdir -p /tmp/pdc_df_107/AppData/Roaming /tmp/pdc_df_107/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_107/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_107/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_107/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_107/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json
+  from pathlib import Path
+
+  import pedacito
+  from pedacito import how_index
+
+  repo = Path(pedacito.__file__).resolve().parents[1]
+
+  # 1. EN/ES reference docs describe the unified thinking system.
+  for rel in ("docs/CONFIG.md", "docs/es/CONFIG.md"):
+      text = (repo / rel).read_text(encoding="utf-8")
+      for token in ("thinking_level", "max_thinking_level",
+                    "allow_orchestrator_thinking_override", "ThinkingSpec",
+                    "always_on_levels", "--think", "profile:level"):
+          assert token in text, (rel, token)
+
+  for rel in ("docs/USAGE.md", "docs/es/USAGE.md"):
+      text = (repo / rel).read_text(encoding="utf-8")
+      for token in ("--think", "profile:level", "/think", "thinking_level",
+                    "max_thinking_level"):
+          assert token in text, (rel, token)
+
+  for rel in ("MODEL_GUIDE.md", "MODEL_GUIDE.es.md"):
+      text = (repo / rel).read_text(encoding="utf-8")
+      for token in ("thinking_level", "max_thinking_level", "--think", "Think"):
+          assert token in text, (rel, token)
+
+  # 2. All seven UI locales carry the thinking dropdown + trace-policy strings.
+  locale_keys = (
+      "gui.thinking.label", "gui.thinking.na", "gui.thinking.na_title",
+      "gui.thinking.err_invalid", "gui.thinking.err_unsupported",
+      "gui.thinking.err_always_on_off", "gui.thinking.clamped_toast",
+      "gui.thinking.level.off", "gui.thinking.level.on",
+      "gui.thinking.level.xhigh", "gui.trace.thinking_policy",
+      "gui.trace.thinking_decisions", "gui.trace.thinking_requested",
+      "gui.trace.thinking_effective", "gui.trace.thinking_max",
+      "gui.trace.thinking_source", "gui.trace.thinking_directive",
+      "gui.trace.thinking_override_on", "gui.trace.thinking_override_off",
+  )
+  for loc in ("en", "es", "fr", "de", "pt-br", "ja", "zh"):
+      data = json.loads((repo / "pedacito/locales" / f"{loc}.json").read_text(
+          encoding="utf-8"))
+      for key in locale_keys:
+          assert isinstance(data.get(key), str) and data[key].strip(), (loc, key)
+
+  # 3. The `how` index answers thinking questions and localizes the ES card.
+  en = how_index.search("turn off thinking")
+  assert en["gui"] and en["gui"][0]["id"] == "disable-thinking"
+  assert "--think" in en["gui"][0]["title"] or "thinking" in en["gui"][0]["title"]
+  how_index.localize_matches(en, lang="es")
+  assert "selector Pensar" in en["gui"][0].get("summary_es", "")
+  es_summaries = json.loads((repo / "pedacito/data/how/es_summaries.json").read_text(
+      encoding="utf-8"))
+  assert "selector Pensar" in es_summaries["gui:disable-thinking"]
+
+  common = json.loads((repo / "pedacito/data/how/common_flags.json").read_text(
+      encoding="utf-8"))
+  setting_gui = json.loads((repo / "pedacito/data/how/setting_gui.json").read_text(
+      encoding="utf-8"))
+  setting_kw = json.loads((repo / "pedacito/data/how/setting_keywords.json").read_text(
+      encoding="utf-8"))
+  assert any("--think" in str(item.get("flag", "")) for item in common)
+  for key in ("thinking_level", "max_thinking_level",
+              "allow_orchestrator_thinking_override"):
+      assert key in setting_gui and key in setting_kw
+
+  # 4. The bundled `how` data files stay schema-valid and complete.
+  payloads = how_index.validate_data_files()
+  for name in ("common_flags.json", "gui_topics.json", "setting_gui.json",
+               "setting_keywords.json", "es_summaries.json"):
+      assert payloads.get(name), name
+  print("THINKING_DOCS_I18N_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `THINKING_DOCS_I18N_OK` prints and exits `0`.
+  - EN/ES `CONFIG.md` and `USAGE.md` plus `MODEL_GUIDE.md`/`MODEL_GUIDE.es.md` all mention `thinking_level`, `max_thinking_level`, `--think`, `profile:level` and the GUI/TUI controls; `CONFIG.md` also explains `ThinkingSpec`, `always_on_levels` and `allow_orchestrator_thinking_override`.
+  - All seven locales (`en`, `es`, `fr`, `de`, `pt-br`, `ja`, `zh`) carry non-empty `gui.thinking.*` and `gui.trace.thinking_*` keys.
+  - `how_index.search("turn off thinking")` returns the `disable-thinking` card; localizing it to Spanish yields `selector Pensar`; `common_flags.json`, `setting_gui.json` and `setting_keywords.json` include `--think` and the three thinking settings; `validate_data_files()` succeeds for every bundled `how` payload.
+- **Cleanup:** `rm -rf /tmp/pdc_df_107`
 
 ---
 
