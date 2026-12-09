@@ -1577,7 +1577,14 @@ def rules_for(root, rel: str, max_chars: int = 600) -> list[tuple[str, str]]:
                     Path(rel).name, g) for g in globs):
                 out.append((rule_rel,
                             safety.strip_control(body).strip()[:max_chars]))
-    d = Path(rel).parent
+    # `rel` is expected to be project-relative. A direct caller passing an
+    # absolute path (or one that climbs out with `..`) would make the ancestor
+    # walk below reach the filesystem root and spin forever
+    # (`Path("/").parent == Path("/")`). Refuse the walk outright.
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        return out
+    d = rel_path.parent
     while str(d) not in (".", ""):
         for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "PEDACITO.md"):
             cand_rel = f"{d.as_posix()}/{name}"
@@ -1595,7 +1602,10 @@ def rules_for(root, rel: str, max_chars: int = 600) -> list[tuple[str, str]]:
                 except OSError:
                     pass
                 return out
-        d = d.parent
+        nxt = d.parent
+        if nxt == d:
+            break
+        d = nxt
     return out
 
 

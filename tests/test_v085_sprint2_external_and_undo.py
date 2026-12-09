@@ -40,6 +40,7 @@ from pedacito import config as config_mod  # noqa: E402
 from pedacito import edits as edits_mod  # noqa: E402
 from pedacito import external_backups  # noqa: E402
 from pedacito import index as index_mod  # noqa: E402
+from pedacito import memory  # noqa: E402
 from pedacito import security, session_ctx  # noqa: E402
 from pedacito.agent import Agent  # noqa: E402
 from pedacito.config import Config  # noqa: E402
@@ -305,6 +306,45 @@ def test_bug015_external_edit_refuses_host_denylist(tmp_path, monkeypatch):
     assert results and not results[0].ok
     assert "protected system path" in results[0].message
     assert not target.exists()
+
+
+def test_rules_for_absolute_path_returns_immediately(tmp_path):
+    # A direct caller passing an absolute path used to make the ancestor walk
+    # climb forever (`Path("/").parent == Path("/")`). It must simply return.
+    root = tmp_path / "proj"
+    root.mkdir()
+    assert memory.rules_for(root, "/tmp/some/abs/file.json") == []
+    # `..` escapes the same way: no walk beyond the root either.
+    assert memory.rules_for(root, "../../etc/passwd") == []
+
+
+def test_bug015_external_edit_denied_leaks_no_diff_or_preimage(tmp_path,
+                                                              monkeypatch):
+    monkeypatch.setattr(config_mod, "USER_STATE_DIR", _iso_state(tmp_path))
+    security.install_permission_hook(None)
+    proj, _ext = _project_and_external(tmp_path)
+    # Redirect the home directory so the denylisted `~/.ssh` is a throwaway
+    # tree: the target EXISTS with a recognizable preimage.
+    fake_home = tmp_path / "home"
+    (fake_home / ".ssh").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    target = fake_home / ".ssh" / "id_rsa"
+    preimage = "SECRET-PREIMAGE-DO-NOT-LEAK\n"
+    target.write_text(preimage, encoding="utf-8")
+
+    results = edits_mod.apply_edits(
+        proj,
+        [edits_mod.Edit(str(target), "SECRET-PREIMAGE-DO-NOT-LEAK", "pwned")],
+        cfg=Config())
+
+    assert results and not results[0].ok
+    assert "protected system path" in results[0].message
+    assert results[0].diff == ""
+    assert "SECRET-PREIMAGE" not in results[0].message
+    assert "SECRET-PREIMAGE" not in results[0].before
+    assert "SECRET-PREIMAGE" not in results[0].after
+    assert target.read_text(encoding="utf-8") == preimage
 
 
 def test_bug015_external_edit_refuses_symlink_escape(tmp_path, monkeypatch):

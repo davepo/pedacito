@@ -3174,24 +3174,24 @@ class SessionRegistry:
         title: str = "",
     ) -> State:
         """Open a new GUI tab. Unless given explicitly, the project root,
-        config clone, index and client are copied from the default tab so
-        the new tab is ready for the open project at once."""
+        config clone and profile are inherited from the active/default tab, and
+        any existing on-disk index is loaded into an isolated ``Index`` (never
+        shared across tabs)."""
         sid = str(session_id or "").strip() or f"gui-{uuid.uuid4().hex[:12]}"
         with self._lock:
             if sid in self._states:
                 raise ValueError(f"session {sid!r} already exists")
-        base = self.default()
+        base = self.resolve()
         with base.lock:
             base_root, base_cfg = base.root, base.cfg
-            base_idx, base_client = base.idx, base.client
+            base_client = base.client
+            base_profile_req = base.profile_request
         st = State(session_id=sid, load_global_threads=False)
         st.title = str(title or "").strip()
         if root is not None:
             st.root = Path(root)
         else:
             st.root = base_root
-            st.idx = base_idx
-            st.client = base_client
         if base_cfg is not None:
             st.cfg = session_ctx.clone_config(base_cfg)
             if profile:
@@ -3200,7 +3200,59 @@ class SessionRegistry:
                 except (AttributeError, TypeError, ValueError) as exc:
                     logger.debug("Could not set active profile: %s", exc)
                     pass
-        st.profile_request = str(profile or "")
+        st.profile_request = str(
+            profile or (base_profile_req if root is None else ""))
+        if st.root is not None:
+            st.index_meta = detect_index_meta(st.root)
+            st.args = args_for(str(st.root), st.profile_request or None)
+            loaded_idx = None
+            try:
+                from .. import index as index_mod
+                loaded_idx = index_mod.Index.load(st.root)
+            except _GUI_CORE_ERRORS as exc:
+                logger.debug("Could not auto-load index for session %s: %s",
+                             sid, exc)
+            if loaded_idx is not None:
+                st.idx = loaded_idx
+                st.apply_index(loaded_idx)
+                if st.cfg is None:
+                    try:
+                        st.cfg = config_mod.load(
+                            root=st.root,
+                            profile=st.profile_request or None,
+                            require_hardware=False,
+                            warn_budgets=False,
+                            upgrade_user_config=False,
+                        )
+                    except (config_mod.ConfigError, OSError) as exc:
+                        logger.debug("Could not load config for session %s: %s",
+                                     sid, exc)
+            if st.cfg is not None and (
+                st.idx is not None or (root is None and base_client is not None)
+            ):
+                if base_client is not None and root is None:
+                    try:
+                        st.client = type(base_client)(st.cfg)
+                    except (TypeError, RuntimeError, AttributeError):
+                        st.client = copy.copy(base_client)
+                        try:
+                            st.client.cfg = st.cfg
+                        except (AttributeError, TypeError):
+                            pass
+                else:
+                    try:
+                        from ..llm import LLMClient
+                        st.client = LLMClient(st.cfg)
+                    except _GUI_CORE_ERRORS as exc:
+                        logger.debug("Could not build client for session %s: %s",
+                                     sid, exc)
+                if st.idx is not None and st.client is not None:
+                    try:
+                        from ..agent import Agent
+                        st.agent = Agent(st.idx, st.client, st.cfg)
+                    except _GUI_CORE_ERRORS as exc:
+                        logger.debug("Could not build agent for session %s: %s",
+                                     sid, exc)
         with self._lock:
             if sid in self._states:
                 st.bus.close()
@@ -3216,7 +3268,7 @@ class SessionRegistry:
             states = list(self._states.values())
         rows: list[dict[str, Any]] = []
         for st in states:
-            cfg = st.cfg
+            cfg = st.cfg if st.cfg is not None else st._global_cfg
             thread = st.threads.get(st.thread_id) or {}
             pending = st.pending_permission is not None
             lease_info = st.lease_wait_state()

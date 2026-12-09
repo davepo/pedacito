@@ -168,6 +168,7 @@ def test_detail_rejects_unsafe_and_unknown_ids(gui, tmp_path, monkeypatch):
 
 
 def test_approve_pause_and_resume_persist_the_state(gui, tmp_path, monkeypatch):
+    import pedacito.campaign as campaign_mod
     root = _project(tmp_path, monkeypatch)
     cid = _seed(root)
     status, data = gui.post("/api/campaign/approve", {"campaign_id": cid})
@@ -179,11 +180,18 @@ def test_approve_pause_and_resume_persist_the_state(gui, tmp_path, monkeypatch):
     assert _journal_json(root, cid)["status"] == "paused"
 
     _edit_wp(root, cid, "WP-1", status="running", checkpoint_id="cp_green")
+    monkeypatch.setattr(campaign_mod, "build_agent_wp_executor",
+                        _fake_executor_factory())
     status, data = gui.post("/api/campaign/resume", {"campaign_id": cid})
-    assert status == 200 and data["status"] == "pending"
+    assert status == 200 and data["status"] == "running"
+    assert data["started"] is True and data["async"] is True and data["job_id"]
     assert data["recovered"]["resumed"] == ["WP-1"]
+    job = core.STATE.job
+    assert job is not None and job.thread is not None
+    job.thread.join(timeout=5)
+    assert not job.thread.is_alive()
     saved = _journal_json(root, cid)
-    assert saved["status"] == "pending"
+    assert saved["status"] == "completed"
     assert saved["ledger"]["resume_reason"] == "resumed by operator"
 
     status, data = gui.post("/api/campaign/pause", {"campaign_id": "camp_none"})

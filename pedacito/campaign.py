@@ -1654,6 +1654,67 @@ class CampaignRunner:
         self._merge_lock = threading.RLock()
         self._index_lock = threading.RLock()
         self._init_lock = threading.RLock()
+        self._externally_paused = False
+        self._pause_takeover_wp_id = ""
+
+    def _read_on_disk_pause(self) -> tuple[bool, str]:
+        """Return ``(paused, takeover_wp_id)`` from the on-disk campaign journal."""
+        cid = str(getattr(self.plan, "campaign_id", "") or "").strip()
+        if not cid:
+            return False, ""
+        try:
+            import json
+            from .campaign_journal import _journal_path
+            path = _journal_path(self.root, cid)
+            if not path.is_file():
+                return False, ""
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return False, ""
+        if not isinstance(data, dict):
+            return False, ""
+        status = str(data.get("status") or "").strip().lower()
+        takeover = str(
+            data.get("takeover_wp_id")
+            or data.get("manual_takeover_wp_id")
+            or ""
+        ).strip()
+        return (status == "paused" or bool(takeover)), takeover
+
+    def _check_external_pause(self) -> bool:
+        """True when an operator paused or took over the campaign on disk."""
+        if self._externally_paused:
+            return True
+        paused, takeover = self._read_on_disk_pause()
+        if paused:
+            self._externally_paused = True
+            if takeover:
+                self._pause_takeover_wp_id = takeover
+        return self._externally_paused
+
+    def _preserve_on_disk_pause(self) -> None:
+        """Ensure an in-memory hook save never clobbers an external pause."""
+        if not self._externally_paused:
+            return
+        cid = str(getattr(self.plan, "campaign_id", "") or "").strip()
+        if not cid:
+            return
+        try:
+            from .campaign_journal import _journal_path, load_campaign_journal
+            if not _journal_path(self.root, cid).is_file():
+                return
+            j = load_campaign_journal(self.root, cid)
+            changed = False
+            if j.status != "paused":
+                j.status = "paused"
+                changed = True
+            if self._pause_takeover_wp_id and not j.takeover_wp_id:
+                j.takeover_wp_id = self._pause_takeover_wp_id
+                changed = True
+            if changed:
+                j.save()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------- helpers
     def _require_approved(self) -> None:
@@ -1789,12 +1850,15 @@ class CampaignRunner:
             return self._step_counter
 
     def _emit(self, name: str, wp: WorkPackage | None, data: Any = None) -> None:
-        if self.event_callback is None:
-            return
-        try:
-            self.event_callback(name, wp, data)
-        except Exception:
-            pass
+        if name == "wp_end":
+            self._check_external_pause()
+        if self.event_callback is not None:
+            try:
+                self.event_callback(name, wp, data)
+            except Exception:
+                pass
+        if name == "wp_end" and self._externally_paused:
+            self._preserve_on_disk_pause()
 
     def _wp_holder(self, wp: WorkPackage) -> str:
         return f"{self._campaign_session_id or 'campaign'}:{wp.wp_id}"
@@ -1975,12 +2039,14 @@ class CampaignRunner:
             # Loop to re-run the gate on the repaired WP.
 
     def _journal_hook(self, wp: WorkPackage, ok: bool) -> None:
-        if self.journal_hook is None:
-            return
-        try:
-            self.journal_hook(self.plan, wp, "applied" if ok else "failed")
-        except Exception as exc:
-            logger.debug("journal hook failed: %s", exc)
+        self._check_external_pause()
+        if self.journal_hook is not None:
+            try:
+                self.journal_hook(self.plan, wp, "applied" if ok else "failed")
+            except Exception as exc:
+                logger.debug("journal hook failed: %s", exc)
+        if self._externally_paused:
+            self._preserve_on_disk_pause()
 
     def _default_executor(self, wp: WorkPackage, ctx: WPExecutionContext) -> Any:
         # CAMPAIGN-03: never silently succeed with "nothing changed". A real
@@ -2518,7 +2584,11 @@ class CampaignRunner:
             "gated": [],
         }
         remaining = list(order)
+        paused = False
         while remaining:
+            if self._check_external_pause():
+                paused = True
+                break
             wave = self._select_wave(remaining, limit)
             if not wave:
                 for wid in remaining:
@@ -2536,8 +2606,16 @@ class CampaignRunner:
                     list(pool.map(self.execute_wp, wave))
             else:
                 for wp in wave:
+                    if self._check_external_pause():
+                        paused = True
+                        break
                     self.execute_wp(wp)
+                    if self._check_external_pause():
+                        paused = True
+                        break
             for wp in wave:
+                if wp.status == "pending":
+                    continue
                 summary["statuses"][wp.wp_id] = wp.status
                 if wp.status == "applied":
                     summary["applied"].append(wp.wp_id)
@@ -2547,8 +2625,19 @@ class CampaignRunner:
                     summary["blocked"].append(wp.wp_id)
                 elif wp.status == "gated":
                     summary["gated"].append(wp.wp_id)
-            done_ids = {wp.wp_id for wp in wave}
+            done_ids = {wp.wp_id for wp in wave if wp.status != "pending"}
             remaining = [wid for wid in remaining if wid not in done_ids]
+            if paused or self._check_external_pause():
+                paused = True
+                break
+
+        if paused:
+            summary["ok"] = True
+            summary["status"] = "paused"
+            summary["paused"] = True
+            self._preserve_on_disk_pause()
+            self._emit("campaign_paused", None, summary)
+            return summary
 
         if summary["blocked"]:
             summary["ok"] = False
