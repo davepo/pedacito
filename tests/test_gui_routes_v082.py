@@ -18,7 +18,7 @@ def test_existing_route_registry_paths_and_methods_are_preserved():
     # POST action routes (including `run`) on top of the v0.8.2 baseline
     # (46 GET / 108 POST).
     assert len(server.GET_ROUTES) == 48
-    assert len(server.POST_ROUTES) == 118
+    assert len(server.POST_ROUTES) == 119
 
     for path in (
         "/api/state", "/api/files", "/api/git/status", "/api/preview",
