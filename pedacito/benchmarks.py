@@ -1938,10 +1938,22 @@ def default_benchmarks_root(cfg=None, current_root: Path | str | None = None,
         return Path(configured).expanduser()
     if current_root:
         try:
-            return Path(current_root).expanduser().resolve().parent / "benchmarks"
+            p = Path(current_root).expanduser().resolve()
+            # WP-8106: reuse an existing benchmarks/ parent instead of nesting
+            # benchmarks/benchmarks/benchmarks on consecutive runs. When the
+            # current root already IS the benchmarks folder, or is a run
+            # project directly inside one, keep that folder as the base.
+            if p.name == "benchmarks":
+                return p
+            if p.parent.name == "benchmarks":
+                return p.parent
+            return p.parent / "benchmarks"
         except OSError:
             pass
-    return Path(cwd or Path.cwd()).expanduser().resolve() / "benchmarks"
+    base = Path(cwd or Path.cwd()).expanduser().resolve()
+    if base.name == "benchmarks":
+        return base
+    return base / "benchmarks"
 
 
 def benchmark_project_dir(benchmark_id: str, profile_name: str,

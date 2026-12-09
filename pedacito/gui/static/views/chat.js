@@ -3,7 +3,8 @@
 // Chat transcript, message cards and the composer.
 
 import { html, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
-import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, btwClose, btwToggle, callSettings, composerHeightNow, dismissUpdateReminder, dragComposer, emit, h, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft } from '../app.js';
+import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, btwClose, btwToggle, callSettings, composerHeightNow, dismissUpdateReminder, dragComposer, emit, h, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setView, stop, switchToTaskMode, toggleComposer, writeDraft } from '../app.js';
+import { decide } from './review.js';
 
 let inputEl = null;
 
@@ -424,7 +425,9 @@ function ReviewCard(props) {
       <div class="title">${title}</div>
       <div class="muted small-text">${m.detail || m.text}</div>
       ${pending ? html`<div class="row">
-        <button class="small primary" onClick=${() => { S.ui.diffOpen = true; setView('diff'); }}>Open review</button>
+        <button class="small primary" onClick=${() => decide('apply')}>${PDC.t('gui.diff.accept', null, 'Apply')}</button>
+        <button class="small danger" onClick=${() => decide('reject')}>${PDC.t('gui.diff.reject', null, 'Reject')}</button>
+        <button class="small ghost" onClick=${() => { S.ui.diffOpen = true; setView('diff'); }}>${PDC.t('gui.diff.open_review', null, 'Open review')}</button>
       </div>` : null}
     </div>`;
 }
@@ -1174,20 +1177,6 @@ function Composer() {
                   }
                 }} />
       <div id="composerBtns">
-        <label id="effortControl" class="effort"
-               title=${PDC.t('gui.composer.effort_title', null, 'Reasoning effort forwarded as reasoning_effort to local-moe (Strata/Avalon) and reasoning-capable hosted models. Default sends no field.')}>
-          <span>${PDC.t('gui.composer.effort', null, 'Effort')}</span>
-          <select value=${s.reasoning_effort || 'default'}
-                  onChange=${(e) => setReasoningEffort(e.target.value)}>
-            <option value="default">${PDC.t('gui.effort.default', null, 'Default')}</option>
-            <option value="off">${PDC.t('gui.effort.off', null, 'Off')}</option>
-            <option value="minimal">${PDC.t('gui.effort.minimal', null, 'Minimal')}</option>
-            <option value="low">${PDC.t('gui.effort.low', null, 'Low')}</option>
-            <option value="medium">${PDC.t('gui.effort.medium', null, 'Medium')}</option>
-            <option value="high">${PDC.t('gui.effort.high', null, 'High')}</option>
-            <option value="max">${PDC.t('gui.effort.max', null, 'Max')}</option>
-          </select>
-        </label>
         <button id="btwBtn" class="small btw-btn" aria-expanded=${S.btw.open ? 'true' : 'false'}
                 title="Ask a side question that never touches this chat (/btw QUESTION)"
                 onClick=${btwToggle}>/btw${S.btw.unread ? html`<span class="btw-dot" role="img" aria-label="new /btw answer"></span>` : null}</button>

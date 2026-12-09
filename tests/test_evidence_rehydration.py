@@ -226,6 +226,11 @@ def test_need_rehydration_appends_at_tail_and_reasks(tmp_path):
 
 def test_need_rehydration_is_bounded(tmp_path):
     agent = _agent_with_read(tmp_path)
+    # WP-8105: in ask mode (`allow_write=False`) an unresolved NEED is never
+    # handed back verbatim -- it is forced to prose. This test locks the
+    # REHYDRATION BOUND, so run it in write mode where the edit loop owns
+    # satisfying a still-outstanding NEED line.
+    agent.cfg.allow_write = True
     calls = []
 
     def chat(msgs):
@@ -244,6 +249,9 @@ def test_need_rehydration_is_bounded(tmp_path):
 def test_need_rehydration_disabled_by_zero_rounds(tmp_path):
     agent, _ = gather(tmp_path, READ_THEN_GREP)
     agent.cfg.max_rehydration_rounds = 0
+    # Same ask/write distinction as above: the zero-rounds directive is what
+    # this test pins, so keep the edit loop in charge of the raw NEED line.
+    agent.cfg.allow_write = True
     calls = []
 
     def chat(msgs):

@@ -81,6 +81,8 @@ def test_infer_task_checks_honest_without_shell(tmp_path, capsys):
     print "enabling verify_tests for this run" and then retract it with
     "verify_tests/allow_shell is off"."""
     cfg = _cfg(allow_shell=False, verify_tests=False, verify_dom=False)
+    (tmp_path / "test_a.py").write_text(
+        "def test_a():\n    assert True\n", encoding="utf-8")
     loop._infer_task_checks(tmp_path, cfg, "make pytest pass")
     loop._infer_task_checks(tmp_path, cfg, "run the domcheck smoke suite")
     err = capsys.readouterr().err
@@ -92,6 +94,8 @@ def test_infer_task_checks_honest_without_shell(tmp_path, capsys):
 
 def test_infer_task_checks_announce_when_effective(tmp_path, capsys):
     cfg = _cfg(allow_shell=True, verify_tests=False, verify_dom=False)
+    (tmp_path / "test_a.py").write_text(
+        "def test_a():\n    assert True\n", encoding="utf-8")
     loop._infer_task_checks(tmp_path, cfg, "make pytest pass")
     err = capsys.readouterr().err
     assert "enabling verify_tests for this run" in err
@@ -179,6 +183,8 @@ def test_infer_task_checks_enablement_with_granted_test_command(
         tmp_path, capsys):
     cfg = _cfg(allow_shell=False, verify_tests=False,
                test_command="pytest -q")
+    (tmp_path / "test_a.py").write_text(
+        "def test_a():\n    assert True\n", encoding="utf-8")
     loop._infer_task_checks(tmp_path, cfg, "make pytest pass")
     err = capsys.readouterr().err
     assert "enabling verify_tests for this run" in err

@@ -1,0 +1,144 @@
+{
+  "version": 1,
+  "description": "Schema for the static reference data behind `pedacito how`. Validated by pedacito/how_index.py (pure stdlib) on first load and by tests/test_how_index_schema_v082.py. Kinds: 'records' = array of objects with the listed fields (unknown fields rejected, id_field unique); 'pairs' = array of two-string arrays; 'str_map' = object of string->string; 'str_list_map' = object of string->array-of-strings. Field types: 'str', 'bool', 'str_list', 'flag_list' (array of {flag, help} objects). 'nonempty' requires non-blank strings / non-empty arrays; 'items_nonempty' requires non-blank array items.",
+  "files": {
+    "common_flags.json": {
+      "kind": "records",
+      "id_field": "flag",
+      "fields": {
+        "flag": {
+          "type": "str",
+          "required": true,
+          "nonempty": true
+        },
+        "help": {
+          "type": "str",
+          "required": true,
+          "nonempty": true
+        }
+      }
+    },
+    "cli_commands.json": {
+      "kind": "records",
+      "id_field": "name",
+      "fields": {
+        "name": {
+          "type": "str",
+          "required": true,
+          "nonempty": true
+        },
+        "usage": {
+          "type": "str",
+          "required": true,
+          "nonempty": true
+        },
+        "summary": {
+          "type": "str",
+          "required": true,
+          "nonempty": true
+        },
+        "keywords": {
+          "type": "str_list",
+          "required": true,
+          "nonempty": true,
+          "items_nonempty": true
+        },
+        "examples": {
+          "type": "str_list",
+          "required": true,
+          "nonempty": true,
+          "items_nonempty": true
+        },
+        "flags": {
+          "type": "flag_list",
+          "required": true
+        },
+        "common": {
+          "type": "bool",
+          "required": false
+        },
+        "notes": {
+          "type": "str_list",
+          "required": false,
+          "items_nonempty": true
+        }
+      }
+    },
+    "gui_topics.json": {
+      "kind": "records",
+      "id_field": "id",
+      "fields": {
+        "id": {
+          "type": "str",
+          "required": true,
+          "nonempty": true
+        },
+        "title": {
+          "type": "str",
+          "required": true,
+          "nonempty": true
+        },
+        "summary": {
+          "type": "str",
+          "required": true,
+          "nonempty": true
+        },
+        "steps": {
+          "type": "str_list",
+          "required": true,
+          "nonempty": true,
+          "items_nonempty": true
+        },
+        "keywords": {
+          "type": "str_list",
+          "required": true,
+          "nonempty": true,
+          "items_nonempty": true
+        },
+        "settings": {
+          "type": "str_list",
+          "required": false,
+          "items_nonempty": true
+        },
+        "cli": {
+          "type": "str_list",
+          "required": false,
+          "items_nonempty": true
+        },
+        "flags": {
+          "type": "flag_list",
+          "required": false
+        }
+      }
+    },
+    "topics.json": {
+      "kind": "pairs",
+      "nonempty": true
+    },
+    "setting_gui.json": {
+      "kind": "str_map",
+      "nonempty": true
+    },
+    "setting_keywords.json": {
+      "kind": "str_list_map",
+      "nonempty": true,
+      "items_nonempty": true
+    },
+    "es_summaries.json": {
+      "kind": "str_map",
+      "nonempty": true,
+      "key_prefixes": [
+        "gui:",
+        "cli:"
+      ]
+    },
+    "es_card_text.json": {
+      "kind": "str_map",
+      "nonempty": true
+    },
+    "es_ui_terms.json": {
+      "kind": "pairs",
+      "nonempty": true
+    }
+  }
+}

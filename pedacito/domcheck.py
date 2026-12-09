@@ -322,7 +322,8 @@ _AUDIO_INIT_SCRIPT = """
   const A = {
     connectCalls: 0,
     nodes: [],        // {id, ctx, type, started}
-    edges: [],        // {from, to, param}
+    edges: [],        // {from, to, param} -- LIVE edges (disconnect removes them)
+    everEdges: [],    // {from, to, param} -- monotonic: never removed on disconnect
     starts: [],       // {node, ctx, time}
     paramIssues: [],  // {nodeType, method, kind, value}
     gains: {},        // nodeId -> {value, auto: [{m, v}]}
@@ -335,6 +336,7 @@ _AUDIO_INIT_SCRIPT = """
   const paramOwner = new WeakMap();
   let nId = 0, cId = 0;
   const MAX_NODES = 4000, MAX_EDGES = 8000, MAX_STARTS = 2000, MAX_ISSUES = 60;
+  const MAX_EVER_EDGES = 16000;
   const PARAM_NAMES = ['gain', 'frequency', 'Q', 'detune', 'delayTime',
                        'playbackRate', 'offset', 'pan', 'threshold', 'knee',
                        'ratio', 'attack', 'release'];
@@ -466,13 +468,26 @@ _AUDIO_INIT_SCRIPT = """
       A.connectCalls++;
       const from = nodeId(this);
       if (target instanceof AudioNode) {
+        const to = nodeId(target);
         if (A.edges.length < MAX_EDGES)
-          A.edges.push({ from, to: nodeId(target), param: false });
+          A.edges.push({ from, to, param: false });
+        // A monotonic edge set: reachability-to-destination is a
+        // historical fact (BUG-1013). A started source that later cleans
+        // itself up in `onended` still counts as having reached the
+        // destination, so `osc.disconnect()` / `gain.disconnect()` on an
+        // intermediate node (which never called start()) must not break the
+        // path the probe already observed.
+        if (A.everEdges.length < MAX_EVER_EDGES)
+          A.everEdges.push({ from, to, param: false });
       } else if (typeof AudioParam !== 'undefined' &&
                  target instanceof AudioParam) {
         const owner = paramOwner.get(target);
-        if (owner !== undefined && A.edges.length < MAX_EDGES)
-          A.edges.push({ from, to: owner, param: true });
+        if (owner !== undefined) {
+          if (A.edges.length < MAX_EDGES)
+            A.edges.push({ from, to: owner, param: true });
+          if (A.everEdges.length < MAX_EVER_EDGES)
+            A.everEdges.push({ from, to: owner, param: true });
+        }
       }
     } catch (e) {}
     return r;
@@ -601,7 +616,8 @@ _AUDIO_INIT_SCRIPT = """
                resumeInGesture: c.resumeInGesture,
                createdInGesture: c.createdInGesture, dest: c.dest };
     });
-    return { contexts, nodes: A.nodes, edges: A.edges, starts: A.starts,
+    return { contexts, nodes: A.nodes, edges: A.edges,
+             everEdges: A.everEdges, starts: A.starts,
              paramIssues: A.paramIssues, gains: A.gains,
              connectCalls: A.connectCalls };
   };
@@ -616,7 +632,14 @@ _AUDIO_INIT_SCRIPT = """
 _AUDIO_MARK_JS = """
 () => {
   const out = { stepMarked: false, stepsActive: 0, stepCandidates: 0,
-                playMarked: false, playLabel: '' };
+                playMarked: false, playLabel: '', audioMode: '' };
+  // WP-8104: an explicit data-audio-mode="effects" attribute opts the page
+  // out of the sequencer transport check (effects-driven games create an
+  // AudioContext and trigger sounds on game events, not on a Play click).
+  const modeEl = document.querySelector('[data-audio-mode]');
+  if (modeEl)
+    out.audioMode = (modeEl.getAttribute('data-audio-mode') || '')
+      .trim().toLowerCase();
   const isActive = (el) =>
     /(?:^|\\s)(?:[\\w-]*(?:active|lit|pressed|selected)[\\w-]*|on)(?:\\s|$)/i
       .test(el.className || '') ||
@@ -842,7 +865,8 @@ def _run_audio_probe(page) -> dict:
     raises: a probe that cannot click records what it managed to do."""
     probe = {"playClicked": False, "playLabel": "", "stepToggled": False,
              "stepsActiveBefore": 0, "stepCandidates": 0,
-             "startedBefore": 0, "startedAfter": 0, "mediaPlaying": 0}
+             "startedBefore": 0, "startedAfter": 0, "mediaPlaying": 0,
+             "audioMode": ""}
     try:
         probe["startedBefore"] = page.evaluate(
             "window.__pdcAudioReport ? "
@@ -852,6 +876,7 @@ def _run_audio_probe(page) -> dict:
         return probe
     probe["stepsActiveBefore"] = marks.get("stepsActive", 0)
     probe["stepCandidates"] = marks.get("stepCandidates", 0)
+    probe["audioMode"] = marks.get("audioMode", "")
     try:
         if marks.get("stepMarked"):
             page.click('[data-pdc-probe="step"]', timeout=2000)
@@ -925,18 +950,29 @@ def _audio_findings(report: dict | None, probe: dict) -> list[DomFinding]:
     adj: dict = {}
     for e in edges:
         adj.setdefault(e["from"], []).append(e["to"])
+    # A monotonic edge set (never pruned by disconnect): the disconnected-
+    # graph verdict asks whether a started source EVER reached its context's
+    # destination, so `onended = () => { osc.disconnect(); gain.disconnect(); }`
+    # cleanup on an intermediate GainNode (which never calls start()) must not
+    # break the historical path (DOM-01). Live `edges` stay authoritative for
+    # the current-state checks below. Fall back to `edges` for reports from
+    # callers that predate the everEdges field.
+    ever_adj: dict = {}
+    for e in (report.get("everEdges") or edges):
+        ever_adj.setdefault(e["from"], []).append(e["to"])
     source_nodes = [n for n in nodes.values() if n["type"] in _SOURCE_TYPES]
     any_started = bool(starts)
     play_clicked = bool(probe.get("playClicked"))
 
-    def reaches(start_id: int, dest: int, skip: set | None = None) -> bool:
+    def reaches_in(graph: dict, start_id: int, dest: int,
+                  skip: set | None = None) -> bool:
         seen = {start_id}
         stack = [start_id]
         while stack:
             cur = stack.pop()
             if cur == dest:
                 return True
-            for nxt in adj.get(cur, []):
+            for nxt in graph.get(cur, []):
                 if nxt in seen or (skip and nxt in skip):
                     continue
                 seen.add(nxt)
@@ -945,14 +981,16 @@ def _audio_findings(report: dict | None, probe: dict) -> list[DomFinding]:
 
     # 2. Disconnected graph: sources exist (or were started) but no path
     #    reaches their context's destination. Evaluated per context so an
-    #    offline render graph is judged against its own destination.
+    #    offline render graph is judged against its own destination. Uses the
+    #    monotonic edge set so post-`onended` cleanup never false-positives.
     if source_nodes and (any_started or play_clicked):
         disconnected = False
         for c in contexts:
             ctx_sources = [n for n in source_nodes if n["ctx"] == c["id"]]
             if not ctx_sources or not c.get("dest"):
                 continue
-            if not any(reaches(n["id"], c["dest"]) for n in ctx_sources):
+            if not any(reaches_in(ever_adj, n["id"], c["dest"])
+                       for n in ctx_sources):
                 disconnected = True
                 break
         if disconnected:
@@ -1008,13 +1046,24 @@ def _audio_findings(report: dict | None, probe: dict) -> list[DomFinding]:
     # 4. Dead transport: Play was clicked (with a step enabled if the grid
     #    was empty) yet zero sources started. Media-element playback and
     #    routed AudioWorklet synthesis do not call start() and are exempt.
+    #    WP-8104: scoped to SEQUENCER-style UIs. An effects-driven game
+    #    creates its AudioContext/webkitAudioContext and triggers sounds on
+    #    game events, not on the probe's Play click -- context creation with
+    #    no step grid and no pre-built source nodes is sufficient evidence
+    #    of a live audio design, and `data-audio-mode="effects"` is an
+    #    explicit opt-out.
     started_delta = probe.get("startedAfter", 0) - probe.get("startedBefore", 0)
     audio_wired = (source_nodes or report.get("connectCalls", 0)
                    or probe.get("stepCandidates", 0))
     worklet_routed = any(n["type"] == "AudioWorkletNode" and adj.get(n["id"])
                          for n in source_nodes)
+    sequencer_ui = bool(probe.get("stepCandidates", 0)) or bool(source_nodes)
+    effects_driven = (
+        str(probe.get("audioMode", "") or "").lower() == "effects"
+        or (bool(contexts) and not sequencer_ui))
     if (play_clicked and audio_wired and started_delta <= 0
-            and not probe.get("mediaPlaying") and not worklet_routed):
+            and not probe.get("mediaPlaying") and not worklet_routed
+            and not effects_driven):
         out.append(DomFinding(
             "audio_dead_transport", "error",
             "clicking Play started zero audio sources (OscillatorNode / "
@@ -1033,9 +1082,10 @@ def _audio_findings(report: dict | None, probe: dict) -> list[DomFinding]:
         routed = [s for s in starts
                   if nodes.get(s["node"]) and any(
                       c["id"] == nodes[s["node"]]["ctx"] and c.get("dest")
-                      and reaches(s["node"], c["dest"]) for c in contexts)]
+                      and reaches_in(adj, s["node"], c["dest"])
+                      for c in contexts)]
         if routed and all(
-                not reaches(s["node"], next(
+                not reaches_in(adj, s["node"], next(
                     c["dest"] for c in contexts
                     if c["id"] == nodes[s["node"]]["ctx"]), skip=pinned)
                 for s in routed):

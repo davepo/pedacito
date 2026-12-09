@@ -1,0 +1,1007 @@
+"""Settings routes and their domain helpers."""
+
+# ruff: noqa: F401, F403, F405
+
+from __future__ import annotations
+
+from . import get, post
+from ._context import *  # noqa: F403
+
+@get("/api/settings")
+def _settings(q, body=None):
+    return 200, settings_api.payload()
+
+@get("/api/autopsy")
+def _autopsy(q, body=None):
+    """"Why did this fail?": the same pure autopsy `pdc autopsy --last` runs,
+    over the open project's typed event logs. Read-only; no model call."""
+    from .. import autopsy as autopsy_mod
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": i18n.t("gui.autopsy.no_project")}
+    run_id = str((q.get("run") or ["last"])[0] or "last").strip()[:200]
+    result = autopsy_mod.autopsy(Path(root), run_id or "last")
+    out = autopsy_mod.payload(result)
+    out["ok"] = True
+    out["label"] = i18n.t(f"autopsy.category.{result.category}")
+    out["next_labels"] = [i18n.t(f"autopsy.next.{code}")
+                          for code in result.next_steps]
+    out["evidence_lines"] = [autopsy_mod.render_evidence(item)
+                             for item in result.evidence]
+    return 200, out
+
+@post("/api/debug-report")
+def _debug_report(q, body=None):
+    """The shareable Debug Report, the same redacted report `pdc debug-report`
+    writes. Local only: the Markdown is returned to this page and nothing is
+    uploaded; the user copies or saves it by hand."""
+    from .. import autopsy as autopsy_mod
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": i18n.t("gui.debug_report.no_project")}
+    run_id = str((body or {}).get("run") or "last").strip()[:200] or "last"
+    use_model = bool((body or {}).get("use_model", True))
+    client, cfg = _git_draft_client()
+    if not use_model:
+        client = None
+    if cfg is None:
+        cfg = _security_cfg()
+    report = autopsy_mod.generate_debug_report(
+        Path(root), cfg=cfg, run_id=run_id, client=client, use_model=use_model)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    return 200, {"ok": True, **autopsy_mod.debug_report_payload(report),
+                 "filename": f"pedacito-debug-report-{stamp}.md"}
+
+def _run_id_ok(run_id: str) -> bool:
+    """A run id that may address the trace store: `last` or a plain session /
+    file-stem token. `..` and path separators are refused so a run id can never
+    double as a traversal attempt."""
+    r = str(run_id or "")
+    if not r or len(r) > 200:
+        return False
+    if r == "last":
+        return True
+    return (".." not in r and "/" not in r and "\\" not in r
+            and not any(c in r for c in "\x00\r\n\t"))
+
+@get("/api/trace/runs")
+def _trace_runs(q, body=None):
+    """The trace picker's run list for the open project. Includes every GUI
+    session's runs by default (H3); `?session_id=` scopes to one tab."""
+    from .. import trace_store
+    with STATE.lock:
+        root = STATE.root
+    if root is None:
+        return 200, {"ok": True, "runs": []}
+    scoped = str((q.get("session_id") or [""])[0] or "").strip()
+    all_runs = str((q.get("all") or ["0"])[0]).lower() in ("1", "true", "yes")
+    if not scoped and not all_runs:
+        # Default to every session so non-default GUI tabs show up too (H3).
+        all_runs = True
+    try:
+        limit = int((q.get("limit") or ["30"])[0])
+    except (TypeError, ValueError):
+        limit = 30
+    runs = trace_store.list_trace_runs(
+        Path(root), session_id="" if all_runs else scoped, limit=limit)
+    return 200, {"ok": True, "runs": runs}
+
+_LATEST_RUN_ALIASES = ("", "last", "latest")
+
+def _resolve_latest_run(root, session_id: str) -> str:
+    """The newest non-empty run the trace picker lists, scoped to `session_id`
+    first: a GUI tab's runs are keyed `<tab-id>-<8hex>` (one per turn), so an
+    exact match is not enough -- a run *belongs* to the tab when its id equals
+    the tab id or starts with `<tab-id>-`. Falls back to the global latest only
+    when the session has no runs yet, so a hosted GUI tab no longer shows a CLI
+    `generate_image` run."""
+    from .. import trace_store
+    sid = str(session_id or "").strip()
+    if sid:
+        runs = trace_store.list_trace_runs(Path(root), session_id="", limit=200)
+        for row in runs:
+            rid = str(row.get("run_id") or "")
+            if rid == sid or rid.startswith(sid + "-"):
+                return rid
+    runs = trace_store.list_trace_runs(Path(root), session_id="", limit=1)
+    if runs and runs[0].get("run_id"):
+        return str(runs[0]["run_id"])
+    return "last"
+
+
+def _run_started_at(root, run_id: str) -> float:
+    """The wall-clock `started_at` the GUI recorded for a run via its `run_start`
+    event (the JSONL file stamp is shared by every turn of the long-lived GUI
+    process, so it cannot distinguish runs). 0.0 when there is no marker."""
+    try:
+        from .. import events as events_mod
+        for rec in events_mod.load(root, limit_files=8):
+            if str(rec.get("kind") or "") != "run_start":
+                continue
+            if str(rec.get("session_id") or "") != run_id:
+                continue
+            val = rec.get("started_at")
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return 0.0
+    except (OSError, ValueError, RuntimeError, ImportError):
+        pass
+    return 0.0
+
+@get("/api/trace")
+def _trace(q, body=None):
+    """One unified, redacted execution trace for `?run=<id|latest>` with optional
+    `?q=` search and `?kind=` span-kind filter. `latest` (or `last`, or no run)
+    resolves to the newest real run. Read-only, zero model calls."""
+    from .. import trace_store
+    with STATE.lock:
+        root = STATE.root
+        session_id = STATE.session_id
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    run_id = str((q.get("run") or ["latest"])[0] or "latest").strip()[:200]
+    if run_id.lower() in _LATEST_RUN_ALIASES:
+        run_id = _resolve_latest_run(root, session_id)
+    if not _run_id_ok(run_id):
+        return 400, {"ok": False, "detail": "Invalid run id."}
+    search = str((q.get("q") or [""])[0] or "").strip()
+    kind = str((q.get("kind") or [""])[0] or "").strip()
+    trace = trace_store.build_execution_trace(
+        Path(root), session_id=session_id, run_id=run_id,
+        search=search, kind_filter=kind)
+    payload = trace_store.trace_to_dict(trace)
+    summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
+    routing = payload.get("routing") if isinstance(payload.get("routing"), dict) else {}
+    spans = payload.get("spans") if isinstance(payload.get("spans"), list) else []
+    first_span = spans[0] if spans and isinstance(spans[0], dict) else {}
+    run_val = payload.get("run_id") or summary.get("run_id") or run_id or ""
+    model_val = (payload.get("model") or summary.get("model")
+                 or routing.get("model") or first_span.get("model") or "")
+    provider_val = (payload.get("provider") or summary.get("provider")
+                    or routing.get("provider") or first_span.get("provider") or "")
+    started_val = (payload.get("started_at") or summary.get("started_at")
+                   or first_span.get("started_at") or 0.0)
+    # H3: prefer the per-run `run_start` timestamp over the shared file stamp,
+    # so `started_at` reflects this turn rather than the GUI process's start.
+    run_started = _run_started_at(root, run_val)
+    if run_started:
+        started_val = run_started
+    # Top-level aliases of the run's identity, so a consumer reading the
+    # envelope does not see an empty trace. `trace` stays nested and unchanged.
+    return 200, {"ok": True,
+                 "run": run_val,
+                 "model": model_val,
+                 "provider": provider_val,
+                 "started_at": started_val,
+                 "trace": payload,
+                 "debug_report_ready": True}
+
+def _security_cfg():
+    """The live config (global fallback when no project is open)."""
+    return _how_config()
+
+@get("/api/security/status")
+def _security_status(q, body=None):
+    """Unacknowledged secrets and unignored sensitive files, masked."""
+    root = _project_root()
+    return 200, security.security_status(root, _security_cfg(),
+                                         use_cache=False)
+
+@post("/api/security/scan")
+def _security_scan(q, body):
+    """Preflight for an outbound prompt.
+
+    The page asks this before a run: `needs_confirmation` is True only when
+    the endpoint is external, the workspace policy is "warn", and the text
+    carries unacknowledged secrets. Localhost/LAN providers never trigger a
+    pause even when the prompt contains a key.
+    """
+    from .. import llm as llm_mod
+    root = _project_root()
+    cfg = _security_cfg()
+    parts = [str(body.get("text") or "")]
+    # Attachments are composed into the same outbound prompt; scan them too so
+    # a pasted `.env` cannot bypass the preflight.
+    for attachment in body.get("attachments") or []:
+        if isinstance(attachment, dict):
+            attached = str(attachment.get("text") or "")
+            if attached:
+                parts.append(attached)
+    text = "\n\n".join(part for part in parts if part)
+    prompt = security.unacknowledged_findings(
+        security.scan_text_for_secrets(text, "<prompt>"), root)
+    status = security.security_status(root, cfg, use_cache=False)
+    external = llm_mod.is_external_provider(cfg)
+    mode = security.outbound_mode(cfg)
+    out = {
+        **status,
+        "ok": True,
+        "external_provider": external,
+        "workspace_findings": status.get("findings", []),
+        "findings": [finding.to_dict() for finding in prompt],
+        "prompt_findings": [finding.to_dict() for finding in prompt],
+        "needs_confirmation": bool(prompt) and external and mode == "warn",
+    }
+    return 200, out
+
+@post("/api/security/ack")
+def _security_ack(q, body):
+    """Persist SHA-256 fingerprints only; the API never sees a raw secret."""
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    cfg = _security_cfg()
+    values = body.get("fingerprints") or []
+    if not isinstance(values, list):
+        values = [values]
+    if body.get("all"):
+        status = security.security_status(root, cfg, use_cache=False)
+        values = values + [f["fingerprint"] for f in status.get("findings", [])]
+    acknowledged = security.acknowledge_findings(root, values)
+    security.clear_security_cache(root)
+    return 200, {
+        "ok": True,
+        "acknowledged": sorted(acknowledged),
+        **security.security_status(root, cfg, use_cache=False),
+    }
+
+@post("/api/security/gitignore")
+def _security_gitignore(q, body):
+    """Append the missing `.env` patterns to the workspace `.gitignore`."""
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    patterns = body.get("patterns")
+    if not isinstance(patterns, list) or not patterns:
+        patterns = [".env", ".env.*"]
+    added = security.ensure_gitignore_entries(root, patterns)
+    security.clear_security_cache(root)
+    cfg = _security_cfg()
+    return 200, {
+        "ok": True,
+        "added": added,
+        **security.security_status(root, cfg, use_cache=False),
+    }
+
+@get("/api/mcp/tools")
+def _mcp_tools(q, body=None):
+    """The named-MCP-server tool inventory for the GUI: every listed tool
+    with its input schema and trust flag. A down server lists nothing (5s
+    budget each); the `servers` key still names what is configured."""
+    from .. import mcp
+    cfg = _how_config()
+    servers = mcp.named_servers(cfg)
+    tools = mcp.list_mcp_tools(cfg)
+    return 200, {"enabled": bool(getattr(cfg, "enable_mcp", True)),
+                 "servers": sorted(servers),
+                 "trusted": {n: bool(s.get("trusted"))
+                             for n, s in servers.items()},
+                 "tools": tools}
+
+def _how_config():
+    """The live config, or a harmless default when no project is open."""
+    from .. import config as config_mod
+    with STATE.lock:
+        root, cfg = STATE.root, STATE.cfg
+    if cfg is not None:
+        return cfg
+    if root is None:
+        return STATE.global_config()
+    try:
+        return config_mod.load(root=root,
+                               require_hardware=False, warn_budgets=False)
+    except ConfigError:
+        return config_mod.Config()
+
+def _how_reply(query: str, use_model: bool):
+    """Shared GET/POST implementation for the How / Help tab."""
+    from .. import how as how_mod
+    query = " ".join(str(query or "").split())
+    if not query:
+        return 400, {"ok": False, "detail": "Ask a question first."}
+    try:
+        return 200, how_mod.ask_how_ephemeral(
+            query, cfg=_how_config(), use_model=use_model)
+    except how_mod.HowError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+@get("/api/how")
+def _how_get(q, body=None):
+    raw = q.get("use_model", ["0"])[0].lower()
+    return _how_reply(q.get("q", [""])[0],
+                      raw in ("1", "true", "yes", "on"))
+
+@post("/api/how")
+def _how_post(q, body):
+    raw = body.get("use_model", False)
+    if isinstance(raw, str):
+        use_model = raw.strip().lower() in ("1", "true", "yes", "on")
+    else:
+        use_model = bool(raw)
+    return _how_reply(str(body.get("query", "")), use_model)
+
+@post("/api/btw")
+def _btw_post(q, body):
+    """`POST /api/btw` `{"question": ...}`: one ephemeral side question.
+
+    The transcript is copied under STATE.lock and the lock is released before
+    the model call. Nothing is appended to STATE.messages, the thread store or
+    a job: the answer lives only in the page that asked."""
+    from .. import btw as btw_mod
+    question = str(body.get("question") or "").strip()
+    if not question:
+        return 400, {"ok": False, "detail": "Ask a side question first."}
+    with STATE.lock:
+        root = STATE.root
+        cfg = STATE.cfg
+        snapshot = [{"role": str(m.get("role") or ""),
+                     "content": str(m.get("text") or "")}
+                    for m in jobs.model_transcript_snapshot(STATE.messages)]
+    if cfg is None:
+        cfg = STATE.global_config()
+    ans = btw_mod.ask_btw(root, cfg, question, transcript_snapshot=snapshot)
+    return 200, {"ok": ans.ok, "question": ans.question, "answer": ans.answer,
+                 "model": ans.model, "elapsed_s": ans.elapsed_s,
+                 "error": ans.error}
+
+@get("/api/mcp/servers")
+def _mcp_servers(q, body=None):
+    """Every configured [mcp_servers.<name>] entry plus its live tools."""
+    return 200, {"ok": True, **settings_api.mcp_servers_payload()}
+
+@post("/api/mcp/servers")
+def _mcp_server_save(q, body):
+    try:
+        return 200, {"ok": True, **settings_api.save_mcp_server(body)}
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+@post("/api/mcp/servers/delete")
+def _mcp_server_delete(q, body):
+    try:
+        return 200, {"ok": True, **settings_api.delete_mcp_server(body)}
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+@post("/api/mcp/servers/test")
+def _mcp_server_test(q, body):
+    try:
+        result = settings_api.test_mcp_server(body)
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+    return 200, {"ok": True, **result}
+
+@post("/api/thinking")
+def _thinking(q, body):
+    """Set the active session tab's thinking_level (without persisting by default).
+
+    Validates and clamps against the active session's ThinkingSpec and
+    max_thinking_level. Rejects invalid levels, non-thinking models
+    (mode == 'none'), and 'off' on always_on_levels models (gpt-oss / Inkling).
+    When ``persist`` is false/omitted (default for the topbar dropdown),
+    applies ONLY to the active session tab and never mutates config.toml.
+    """
+    from pedacito import thinking as thinking_mod
+
+    body = body if isinstance(body, dict) else {}
+    sid = str(
+        body.get("session_id")
+        or body.get("tab_id")
+        or (q.get("session_id") or [""])[0]
+        or (q.get("tab_id") or [""])[0]
+        or ""
+    ).strip()
+    if sid:
+        target = REGISTRY.get(sid, create=False)
+        if target is None:
+            return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
+    else:
+        target = STATE._resolve() if hasattr(STATE, "_resolve") else STATE
+
+    lang = target.user_language()
+    raw_level = body.get("level", body.get("thinking_level"))
+    if raw_level is None or str(raw_level).strip() == "":
+        return 400, {
+            "ok": False,
+            "detail": i18n.t(
+                "gui.thinking.err_invalid", lang=lang,
+                fallback="Thinking level must be default, off, on, low, medium, high or xhigh.",
+            ),
+        }
+    raw_str = str(raw_level).strip().lower()
+    norm = "default" if raw_str == "auto" else thinking_mod.normalize_level(raw_level)
+    if norm not in thinking_mod.CANONICAL_THINKING_LEVELS:
+        return 400, {
+            "ok": False,
+            "detail": i18n.t(
+                "gui.thinking.err_invalid", lang=lang,
+                fallback="Thinking level must be default, off, on, low, medium, high or xhigh.",
+            ),
+        }
+
+    with target.lock:
+        cfg = target.cfg
+    if cfg is None:
+        cfg = target.global_config()
+
+    raw_model = str(getattr(cfg, "model", "") or "")
+    clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
+    model_id = clean_model or raw_model
+    card = getattr(cfg, "_card", None)
+    spec = thinking_mod.resolve_thinking_spec(
+        model_id,
+        base_url=str(getattr(cfg, "base_url", "") or ""),
+        provider=str(getattr(cfg, "provider", "") or ""),
+        server_kind=str(getattr(cfg, "server_kind", "") or ""),
+        model_card=card if isinstance(card, dict) else None,
+        cfg=cfg,
+    )
+    ceiling = thinking_mod.max_thinking_ceiling(cfg) or "high"
+
+    if spec.mode == "none" or not spec.supports_thinking:
+        return 400, {
+            "ok": False,
+            "detail": i18n.t(
+                "gui.thinking.err_unsupported", lang=lang,
+                model=model_id or "(none)",
+                fallback=f"Model '{model_id or '(none)'}' does not support thinking controls (mode: none).",
+            ),
+        }
+
+    if spec.mode == "always_on_levels" and norm == "off":
+        levels_txt = ", ".join(spec.levels)
+        return 400, {
+            "ok": False,
+            "detail": i18n.t(
+                "gui.thinking.err_always_on_off", lang=lang,
+                model=model_id or "(none)",
+                levels=levels_txt,
+                fallback=f"Model '{model_id or '(none)'}' always thinks and cannot be turned off. Valid levels: {levels_txt}.",
+            ),
+        }
+
+    if norm == "default":
+        effective = "default"
+    else:
+        effective = spec.clamp_level(norm, max_level=ceiling)
+    clamped = (norm != "default" and effective != norm)
+
+    target.set_thinking_level(effective)
+    persist = bool(body.get("persist", False))
+    if persist:
+        try:
+            settings_api.apply_changes(
+                "user",
+                None,
+                {"thinking_level": effective,
+                 "disable_thinking": (effective == "off")},
+                [],
+            )
+        except ConfigError as exc:
+            return 400, {"ok": False, "detail": str(exc)}
+
+    with target.lock:
+        live_cfg = target.cfg
+    if live_cfg is None:
+        live_cfg = target.global_config()
+    fields = gui_core.thinking_status_fields(live_cfg)
+    try:
+        target.bus.publish(
+            "status",
+            thinking_level=fields["thinking_level"],
+            thinking_effective=fields["thinking_effective"],
+        )
+    except Exception:
+        pass
+    return 200, {
+        "ok": True,
+        "session_id": target.session_id,
+        "requested_level": norm,
+        "clamped": clamped,
+        "persisted": persist,
+        "ui_hint": fields["thinking_spec"]["ui_hint"],
+        **fields,
+    }
+
+@post("/api/effort")
+def _effort(q, body):
+    """Set reasoning_effort for the live run and persist it as a user setting.
+
+    Local-MoE and reasoning-capable hosted models both read the key; the
+    transport omits it for "default" and for models without the control."""
+    from .. import config as config_mod
+    level = str(body.get("level",
+                         body.get("reasoning_effort", "default"))).strip().lower()
+    if level not in ("default", "off", "minimal", "low", "medium", "high", "max"):
+        return 400, {"ok": False,
+                     "detail": "reasoning effort must be default, off, minimal, "
+                               "low, medium, high or max"}
+    with STATE.lock:
+        cfg = STATE.cfg
+        if cfg is not None:
+            if level != "default":
+                from ..llm.client import resolve_effective_effort
+                level = resolve_effective_effort(cfg, cli_effort=level)
+            cfg.reasoning_effort = level
+            cfg.sources["reasoning_effort"] = "GUI Effort selector"
+    try:
+        settings_api.apply_changes("user", None,
+                                   {"reasoning_effort": level}, [])
+    except ConfigError:
+        # A scratchpad/no-config session still gets the live switch; the
+        # setting is persisted as soon as a config file exists.
+        pass
+    return 200, {"ok": True, "reasoning_effort": level,
+                 "model_class": (config_mod.capability_profile(cfg)
+                                 if cfg is not None else "")}
+
+def _profile_switch_refusal(cfg, name: str):
+    """409 when the cached /api/servers map proved this profile's model gone.
+
+    Only "unavailable" is refused. "unknown" (no cache, hosted profile, an
+    unconfigured URL or an empty model list) and "offline" fail open, so a
+    sleeping server or a not-yet-polled page can never lock the picker."""
+    if not name or cfg is None:
+        return None
+    with STATE.lock:
+        state = (STATE.profile_availability or {}).get(name)
+    if state != "unavailable":
+        return None
+    from .. import servers
+    body = (cfg.profiles or {}).get(name) or {}
+    body = body if isinstance(body, dict) else {}
+    model = str(body.get("model") or getattr(cfg, "model", "") or "")
+    base = str(body.get("base_url") or getattr(cfg, "base_url", "") or "")
+    server = base or "its server"
+    if base:
+        try:
+            for candidate in servers.configured_local_servers(cfg):
+                if servers.normalize_url(
+                        candidate.get("base_url") or "") == \
+                        servers.normalize_url(base):
+                    server = str(candidate.get("name") or base)
+                    break
+        except Exception:
+            pass
+    return 409, {"ok": False, "detail": (
+        f"model {model or '(none)'} is not available on {server} \u2014 "
+        "it may have been deleted; update the profile in Settings")}
+
+@post("/api/profile")
+def _profile_switch(q, body):
+    """Switch the active model profile.
+
+    With a project open this re-opens it on the chosen profile. With no
+    project it still switches the global selection (and accepts the two
+    topbar toggles), so the user can pick a model before opening or creating
+    anything."""
+    name = str(body.get("profile", "")).strip()
+    toggles = {k: body[k] for k in ("auto_route_specialties",
+                                    "disable_thinking") if k in body}
+    with STATE.lock:
+        root = STATE.root
+        cfg = STATE.cfg
+    if root is None:
+        try:
+            cfg = STATE.global_config()
+            known = sorted(cfg.profiles or {})
+        except Exception:
+            known = []
+        if name and known and name not in known:
+            return 400, {"ok": False, "detail": f"no profile named {name!r}"}
+        refusal = _profile_switch_refusal(cfg, name)
+        if refusal:
+            return refusal
+        if toggles:
+            try:
+                settings_api.apply_changes("user", None, toggles, [])
+            except ConfigError as e:
+                return 400, {"ok": False, "detail": str(e)}
+        if "profile" in body:
+            STATE.set_profile(name)
+        cfg = STATE.global_config()
+        return 200, {"ok": True, "profile": cfg.active_profile,
+                     "model": cfg.model,
+                     "profiles": sorted(cfg.profiles or {}),
+                     "auto_route_specialties": bool(
+                         cfg.auto_route_specialties),
+                     **gui_core.thinking_status_fields(cfg)}
+    known = sorted(cfg.profiles) if cfg else []
+    if name and known and name not in known:
+        return 400, {"ok": False, "detail": f"no profile named {name!r}"}
+    refusal = _profile_switch_refusal(cfg, name)
+    if refusal:
+        return refusal
+    if toggles:
+        try:
+            settings_api.apply_changes("user", None, toggles, [])
+        except ConfigError as e:
+            return 400, {"ok": False, "detail": str(e)}
+    # SYNCHRONOUS: swap config/client/index wiring in place. This route must
+    # never claim the single job slot -- a profile switch is not a task run,
+    # and a background "project" job made the Run button show Stop.
+    return 200, jobs.switch_profile(name)
+
+@post("/api/index")
+def _index(q, body):
+    summarise = bool(body.get("summarise", True))
+    # A workspace with 0 indexable files is indexed synchronously: a valid
+    # empty index is written and the project marked indexed, answered 200 with
+    # a clear status. The old background job died silently on the empty case
+    # (SystemExit is not an Exception) and left the page stuck on "no index".
+    empty = jobs.empty_workspace_index()
+    if empty is not None:
+        return 200, empty
+    return _busy_reply(jobs.spawn(
+        "index", "building index" + ("" if summarise else " (no summaries)"),
+        lambda job: jobs.build_index(job, summarise)))
+
+@post("/api/check_model")
+def _check_model(q, body):
+    return _busy_reply(jobs.spawn("check", "checking model", jobs.check_model))
+
+def _reload_after_settings() -> dict:
+    """Re-resolve the open project's config so a saved change applies now."""
+    with STATE.lock:
+        root, profile = STATE.root, STATE.profile_request
+    if root is None:
+        return {"reloaded": False}
+    job = jobs.spawn("project", "applying settings",
+                     lambda j: jobs.open_project(str(root), profile,
+                                                 announce=False))
+    return {"reloaded": bool(job),
+            "reload_pending": job is None}
+
+def _settings_write(fn):
+    def route(q, body):
+        try:
+            data = fn(body)
+        except ConfigError as e:
+            return 400, {"ok": False, "detail": str(e)}
+        return 200, {"ok": True, **data, **_reload_after_settings()}
+    return route
+
+post("/api/settings/set")(_settings_write(
+    lambda b: settings_api.apply_changes(
+        b.get("file", "user"), b.get("profile") or None,
+        dict(b.get("changes") or {}), list(b.get("removes") or []))))
+
+post("/api/settings/profile")(_settings_write(
+    lambda b: settings_api.profile_action(
+        b.get("file", "user"), b.get("action", ""), str(b.get("name", "")),
+        dict(b.get("values") or {}), str(b.get("source", "")))))
+
+post("/api/settings/raw")(_settings_write(
+    lambda b: settings_api.save_raw(b.get("file", "user"),
+                                    str(b.get("text", "")))))
+
+post("/api/settings/setup")(_settings_write(
+    lambda b: settings_api.create_user_config(
+        str(b.get("base_url", "")).strip(), str(b.get("model", "")).strip(),
+        b.get("vram_gb"))))
+
+post("/api/settings/trust")(_settings_write(
+    lambda b: settings_api.trust_project_config()))
+
+@post("/api/profiles/rename")
+def _profiles_rename(q, body):
+    """Rename a profile; `rename_profile` already reloads STATE synchronously."""
+    try:
+        return 200, {"ok": True, **settings_api.rename_profile(
+            body.get("file", "user"), str(body.get("old_name", "")),
+            str(body.get("new_name", "")))}
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+@post("/api/settings/scout")
+def _settings_scout(q, body):
+    """Save a Scout + Architect pairing; `configure_scout` already reloads STATE."""
+    try:
+        return 200, {"ok": True, **settings_api.configure_scout(dict(body or {}))}
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+@post("/api/settings/theme")
+def _theme(q, body):
+    """Persist the GUI colorscheme in the user config. Cosmetic only: no
+    project reload, no jobs touched."""
+    try:
+        return 200, {"ok": True, **settings_api.save_theme(
+            str(body.get("gui_theme", "")))}
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+@get("/api/i18n")
+def _i18n_get(q, body=None):
+    """Active interface language, supported codes, and full flat catalogs."""
+    return 200, {
+        "ok": True,
+        "lang": STATE.user_language(),
+        "supported": list(i18n.SUPPORTED_LANGUAGES),
+        "catalogs": i18n.all_catalogs(),
+    }
+
+@post("/api/settings/language")
+def _settings_language(q, body):
+    """Persist the interface language in the user config. UI-only: no
+    project reload, no jobs touched."""
+    try:
+        res = settings_api.save_language(str((body or {}).get("language", "")))
+        return 200, {"ok": True, **res, "catalogs": i18n.all_catalogs()}
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+def _themes_payload() -> dict:
+    data = themes_mod.list_themes(STATE.root)
+    # The nine CSS-native gui_theme schemes: the Theme Manager offers them
+    # alongside the engine presets, painted by their crafted app.css blocks.
+    schemes = list(config_mod._ENUM_FIELDS["gui_theme"])
+    data["css_schemes"] = schemes
+    # The Theme Manager labels a CSS-native scheme with gui_theme (the saved
+    # GUI choice); `active_theme` stays the shared themes.json selection.
+    data["gui_theme"] = STATE.user_theme()
+    data["high_contrast"] = STATE.user_high_contrast()
+    # The WCAG AAA tokens for every palette the GUI may paint (each CSS-native
+    # scheme, plus the active theme), keyed by name.
+    data["high_contrast_tokens"] = None
+    if data["high_contrast"]:
+        data["high_contrast_tokens"] = {
+            name: themes_mod.to_high_contrast(data["themes"][name])
+            for name in dict.fromkeys(schemes + [data["active_theme"]])
+            if name in data["themes"]}
+    return {"ok": True, **data}
+
+@get("/api/themes")
+def _themes(q, body=None):
+    """Every built-in and custom palette, plus the active theme's name."""
+    return 200, _themes_payload()
+
+@post("/api/themes/select")
+def _themes_select(q, body):
+    """Activate a theme. A project with an override updates that override."""
+    name = str((body or {}).get("name") or "").strip()
+    try:
+        themes_mod.set_active_theme(name, STATE.root)
+    except ValueError as e:
+        raise ConfigError(str(e)) from e
+    active = themes_mod.get_active_theme_name(STATE.root)
+    low = active.lower()
+    if low in config_mod._ENUM_FIELDS["gui_theme"]:
+        if not themes_mod._project_theme_name(STATE.root):
+            settings_api.save_theme(low)
+        else:
+            with STATE.lock:
+                if STATE.cfg is not None:
+                    STATE.cfg.gui_theme = low
+    return 200, _themes_payload()
+
+@post("/api/themes/high-contrast")
+def _themes_high_contrast(q, body):
+    """Turn the universal high-contrast mode on or off for the GUI and TUI."""
+    body = body or {}
+    # `on` is the JS contract; `enabled` is accepted for API clients that
+    # name the flag that way.
+    raw = body.get("on", body.get("enabled"))
+    if not isinstance(raw, bool):
+        raise ConfigError("on must be true or false")
+    settings_api.save_high_contrast(raw)
+    return 200, _themes_payload()
+
+@post("/api/themes/save")
+def _themes_save(q, body):
+    """Validate, store and activate a user-created theme."""
+    body = body or {}
+    try:
+        themes_mod.save_custom_theme(str(body.get("name") or ""),
+                                     body.get("tokens"), STATE.root)
+        themes_mod.set_active_theme(str(body.get("name") or ""), STATE.root)
+    except ValueError as e:
+        raise ConfigError(str(e)) from e
+    return 200, _themes_payload()
+
+@post("/api/themes/delete")
+def _themes_delete(q, body):
+    """Delete a custom theme; built-in presets are immutable."""
+    name = str((body or {}).get("name") or "").strip()
+    if not name:
+        raise ConfigError("theme name is required")
+    if not themes_mod.delete_custom_theme(name):
+        if name in themes_mod.BUILTIN_THEMES:
+            raise ConfigError(f"{name!r} is a built-in theme and cannot be deleted")
+        raise ConfigError(f"no custom theme named {name!r}")
+    return 200, _themes_payload()
+
+@post("/api/settings/autotune")
+def _autotune(q, body):
+    """Auto-Tune Universal Settings: preview the recommendations for four
+    questions (writes nothing), or apply them to the user config when
+    `apply` is true (then the live config reloads in place)."""
+    try:
+        return 200, {"ok": True, **settings_api.autotune(
+            dict(body or {}), bool(body.get("apply")))}
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+@post("/api/settings/models")
+def _models(q, body):
+    return 200, settings_api.probe_server(
+        str(body.get("base_url", "")), str(body.get("api_key", "")),
+        str(body.get("file", "user")), str(body.get("profile", "")))
+
+@post("/api/settings/discover")
+def _discover(q, body):
+    from ..discovery import discover_servers
+    flat, profiles = settings_api._user_scan_config()
+    auth = settings_api._endpoint_auth(flat, profiles)
+    found = discover_servers(
+        timeout=1.5,
+        profile_urls=settings_api._scan_profile_urls(flat, profiles),
+        auth=auth)
+    return 200, {"servers": [{"label": a, "base_url": b, "models": c}
+                             for a, b, c in found]}
+
+@post("/api/settings/scan")
+def _scan(q, body):
+    return 200, settings_api.scan_servers()
+
+@post("/api/settings/reset")
+def _settings_reset(q, body):
+    """Wipe all profiles/roles and restore the recommended baseline defaults,
+    after backing the current user config up as config.toml.reset.<stamp>.bak."""
+    try:
+        return 200, {"ok": True, **settings_api.reset_to_baseline()}
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+@post("/api/models/scan")
+def _models_scan(q, body):
+    """Discover local model servers (and any explicit URLs) and list every
+    importable model WITHOUT writing anything to the config."""
+    urls = body.get("urls") or body.get("url") or []
+    if isinstance(urls, str):
+        urls = [urls]
+    try:
+        out = settings_api.scan_models(
+            urls, vram_gb=body.get("vram_gb") or 0)
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+    return 200, {"ok": True, **out}
+
+@post("/api/models/import")
+def _models_import(q, body):
+    """Write only the profiles the user selected in the discovery table."""
+    try:
+        return 200, {"ok": True,
+                     **settings_api.import_models(body.get("models") or [])}
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+@post("/api/models/calibrate")
+def _models_calibrate(q, body):
+    """Run `pedacito calibrate`'s suite against one profile as a background
+    job (it takes about a minute; progress streams to the terminal pane).
+    Hosted provider profiles are refused: calibration is local-only."""
+    name = str(body.get("profile", "")).strip()
+    mode = "full" if str(body.get("mode", "")) == "full" else "quick"
+    if not name:
+        return 400, {"ok": False, "detail": "Pick a profile to calibrate."}
+    known = settings_api.known_profiles()
+    if name not in known:
+        hint = ", ".join(known) if known else "none configured yet"
+        return 400, {"ok": False,
+                     "detail": f"no profile named {name!r} (profiles: {hint})"}
+    hosted_err = settings_api.hosted_profile_error(name)
+    if hosted_err:
+        return 400, {"ok": False, "detail": hosted_err}
+    job = jobs.spawn("calibrate", f"calibrating profile {name}",
+                     lambda j: jobs.run_calibrate(j, {"profile": name,
+                                                      "mode": mode}))
+    return _busy_reply(job)
+
+post("/api/calibrate")(_models_calibrate)
+
+@post("/api/calibrate/all")
+def _calibrate_all(q, body):
+    """Calibrate selected local profiles, or all when `profiles` is omitted.
+
+    Hosted profiles are excluded; `recalibrate` re-measures fresh cards too
+    and `stale_only` calibrates only profiles whose card is missing or stale.
+    An explicit selection that leaves no eligible local profile is refused
+    instead of spawning a job that silently does nothing.
+    """
+    recalibrate = bool(body.get("recalibrate"))
+    stale_only = bool(body.get("stale_only"))
+    mode = "full" if str(body.get("mode", "")) == "full" else "quick"
+    requested = body.get("profiles")
+    if isinstance(requested, list):
+        from .. import roles
+        selected = [name for name in requested if isinstance(name, str)]
+        with STATE.lock:
+            root = STATE.root
+        try:
+            base = config_mod.load(root=root, require_hardware=False,
+                                   warn_budgets=False)
+        except ConfigError:
+            base = config_mod.Config()
+        known = set((base.profiles or {}))
+        unknown = [name for name in selected if name not in known]
+        hosted_names = [name for name in selected
+                        if name in known and roles.profile_is_hosted(base, name)]
+        valid = [name for name in selected
+                 if name in known and name not in hosted_names]
+        if not valid:
+            reasons = []
+            if not selected:
+                reasons.append("no profiles were selected")
+            if unknown:
+                reasons.append("unknown: " + ", ".join(unknown))
+            if hosted_names:
+                reasons.append("hosted, calibration is local-only: "
+                               + ", ".join(hosted_names))
+            return 400, {"ok": False,
+                         "detail": "No valid local profile(s) matched: "
+                                   + "; ".join(reasons)}
+        profiles = valid
+    else:
+        profiles = None
+    title = ("calibrating selected local profiles" if profiles is not None
+             else "calibrating all local profiles")
+    job = jobs.spawn("calibrate", title,
+                     lambda j: jobs.run_calibrate_all(
+                         j, {"recalibrate": recalibrate, "mode": mode,
+                             "stale_only": stale_only,
+                             "profiles": profiles}))
+    return _busy_reply(job)
+
+@get("/api/profiles")
+def _profiles(q, body=None):
+    return 200, settings_api.list_profiles()
+
+@get("/api/providers/presets")
+def _provider_presets(q, body=None):
+    """The quick-add catalog: major hosted providers with their base URLs,
+    env-var names and curated model ids (no secrets, no probing). Carries
+    `ok` like the POST sibling: the UI treats a truthful `ok` as "the server
+    knows this endpoint" and replaces its built-in fallback catalog."""
+    return 200, {"ok": True, **settings_api.provider_presets()}
+
+@post("/api/providers/add")
+def _provider_add(q, body):
+    """Create one hosted provider profile from a preset: only an API key (or
+    the name of the env var holding it) is needed. Writes the profile, reloads
+    the live config, and returns the fresh settings payload -- the topbar
+    Profile dropdown can select it immediately."""
+    try:
+        return 200, {"ok": True, **settings_api.add_provider_preset(body)}
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+@post("/api/providers/probe")
+def _provider_probe(q, body):
+    """Verify a hosted provider key live: one GET to `<base_url>/models` with
+    the pasted key (or the env var that holds it), Anthropic headers included
+    for Claude. Returns the provider's real model list -- each id paired with
+    a profile name derived from the model -- or, when authentication/network
+    access fails, `{"ok": False, "error": ...}` plus the curated fallback so
+    the dialog stays usable. A probe reads nothing and writes nothing."""
+    try:
+        return 200, settings_api.probe_provider(body or {})
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+@post("/api/providers/import")
+def _provider_import(q, body):
+    """Import one or many models from the hosted-provider dialog: each becomes
+    its own profile named after the MODEL (never the vendor), sharing the
+    dialog's base URL and key/env var and the preset's hosted budgets."""
+    try:
+        return 200, {"ok": True, **settings_api.import_hosted_models(body or {})}
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+@post("/api/providers/refresh")
+def _provider_refresh(q, body):
+    """Force-refresh the cached models.dev provider catalog (model_catalog.json)."""
+    res = settings_api.refresh_provider_catalog(body or {})
+    return (200 if res.get("ok") else 502), res

@@ -22,6 +22,11 @@ from .types import TaskResult, _loop_attr, _snapshot_stats, _task_stats
 _TASK_LINE = re.compile(
     r"^(\s*(?:[-*]|\d+\.)\s*)\[([ xX])\]\s*(.*)$")
 
+# A terminal failed box (`[!]`). `_TASK_LINE` only matches unchecked/done
+# boxes, so reopening a failed task for the final repair pass needs its own.
+_FAILED_LINE = re.compile(
+    r"^(\s*(?:[-*]|\d+\.)\s*)\[!\]\s*(.*)$")
+
 PLAN_HEADER = "# Plan\n\n"
 
 _INVESTIGATE_START = (
@@ -60,7 +65,16 @@ def _is_investigation_task(task: str) -> bool:
 def _lint_plan_titles(root: Path, plan_path: Path) -> None:
     """Advisory check at loop start: a title bundling 2+ distinct edit verbs
     usually means several changes in one task, which blurs verification and
-    rollback. Warns on stderr and in the run log; never edits the plan."""
+    rollback. Warns on stderr and in the run log; never edits the plan.
+
+    Planner-generated plans are exempt: the planner's titles are already the
+    split, and warning that its own wording "bundles changes" is noise."""
+    try:
+        raw = plan_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        raw = ""
+    if PLANNER_GENERATED_MARKER in raw:
+        return
     for ln in _loop_attr("read_plan", read_plan)(plan_path):
         m = _loop_attr("_is_unchecked", _is_unchecked)(ln)
         if not m:
@@ -334,7 +348,8 @@ def _set_box(path: Path, task: str, box: str, notify=None) -> bool:
         return False
     if notify is not None:
         try:
-            notify(path, "done" if box == "x" else "failed")
+            notify(path, "done" if box == "x"
+                   else "unverified" if box == "?" else "failed")
         except Exception:
             pass
     return True
@@ -351,6 +366,40 @@ def mark_failed(path: Path, task: str, notify=None) -> bool:
     A failed box is neither unchecked (so the loop never re-picks it and
     spins) nor done (so a human can see what to revisit)."""
     return _loop_attr("_set_box", _set_box)(path, task, "!", notify=notify)
+
+
+def mark_unverified(path: Path, task: str, notify=None) -> bool:
+    """WP-8104: flag the first unchecked task matching `task` as UNVERIFIED
+    (`[?]`) -- its edits landed, but the last gate round was red or the
+    tests never ran (infrastructure stop). Like `[!]`, the box is terminal
+    (never re-picked) and is NOT a done tick: a human (or a rerun) can see
+    exactly which tasks still owe verification."""
+    return _loop_attr("_set_box", _set_box)(path, task, "?", notify=notify)
+
+
+def reopen_failed(path: Path, notify=None) -> int:
+    """TUI-01/P3-01: reopen every failed (`[!]`) box in a plan to unchecked
+    (`[ ]`) so a bounded final repair pass can re-attempt them. Returns the
+    number of tasks reopened. A done (`[x]`) or unverified (`[?]`) box is
+    terminal and is never reopened."""
+    changed = [0]
+
+    def updater(text: str) -> str:
+        lines = text.split("\n") if text else []
+        for i, ln in enumerate(lines):
+            m = _FAILED_LINE.match(ln)
+            if m:
+                lines[i] = f"{m.group(1)}[ ] {m.group(2)}"
+                changed[0] += 1
+        return "\n".join(lines)
+
+    workspace.atomic_update_text(path, updater)
+    if changed[0] and notify is not None:
+        try:
+            notify(path, "reopened")
+        except Exception:
+            pass
+    return changed[0]
 
 
 def insert_task_before(path: Path, task: str, new_title: str,
@@ -451,7 +500,11 @@ def archive_plan(path: Path, root: Path, reason: str = "superseded") -> Path | N
     return dest
 
 
-def write_plan(path: Path, goal: str, titles: list[str]) -> None:
+PLANNER_GENERATED_MARKER = "> planner-generated: one title = one intended change"
+
+
+def write_plan(path: Path, goal: str, titles: list[str],
+               generated: bool = False) -> None:
     """Write a fresh plan file: the goal text plus one unchecked task per
     title.
 
@@ -459,8 +512,14 @@ def write_plan(path: Path, goal: str, titles: list[str]) -> None:
     line, continuation lines get a `> ` quote prefix so they can never parse
     as task lines. The resume path reads it back with ``read_plan_goal`` --
     workers on a resumed run otherwise see no goal at all.
+
+    ``generated=True`` marks a model-planned list; the bundle lint is skipped
+    for those titles because the planner already splits on its own rules and
+    a compound-sounding title can still be one cohesive change.
     """
     body = [PLAN_HEADER.rstrip()]
+    if generated:
+        body.append(PLANNER_GENERATED_MARKER)
     gl = (goal or "").strip()
     if gl:
         first, *rest = gl.splitlines()
@@ -497,6 +556,72 @@ def read_plan_goal(path: Path) -> str:
         else:
             break
     return "\n".join(out).strip() if seen else ""
+
+
+_GOAL_STOPWORDS = frozenset((
+    "a", "an", "and", "the", "to", "of", "in", "on", "for", "with", "by",
+    "it", "its", "this", "that", "these", "those", "is", "are", "be", "was",
+    "were", "i", "we", "you", "my", "our", "your", "please", "make", "then",
+    "so", "as", "at", "from", "into", "via", "using", "use", "all", "any",
+))
+
+
+def _goal_tokens(text: str) -> set[str]:
+    """Significant lowercase words of a goal/plan, for a content comparison."""
+    return {tok for tok in re.findall(r"[a-z0-9_]+", str(text or "").lower())
+            if len(tok) > 1 and tok not in _GOAL_STOPWORDS}
+
+
+def normalize_goal(text: str) -> str:
+    """A goal reduced to comparable words: case, punctuation, whitespace and
+    markdown punctuation differences must never read as a new goal."""
+    return " ".join(re.findall(r"[a-z0-9_]+", str(text or "").lower()))
+
+
+def _tokens_match(existing: str, goal: str,
+                  threshold: float = 0.85) -> bool:
+    """True when `goal`'s significant words are (almost) all the existing
+    ones: a re-worded summary of the same ask matches, a goal that adds a new
+    requirement does not."""
+    want = _goal_tokens(goal)
+    have = _goal_tokens(existing)
+    if not want or not have:
+        return False
+    return len(want & have) / len(want) >= threshold
+
+
+def plan_matches_goal(path: Path, goal: str) -> bool:
+    """TUI-05: does the plan at `path` belong to `goal`?
+
+    `run_auto` used to reuse whatever plan file was on disk, so `/auto! <new
+    goal>` silently ran the previous goal's checklist. A plan records its goal
+    on the `Goal:` line, so the comparison is deterministic: the normalized
+    texts must be equal, or the goal's significant words must (almost) all
+    appear in the recorded goal (a paraphrase of the same ask). When the plan
+    is legacy/hand-written and carries no `Goal:` line, its task text is the
+    fallback: the goal's words must appear there, so a genuinely new goal
+    starts fresh instead of replaying old tasks.
+
+    A missing/empty plan is never a match; the caller writes a fresh one.
+    """
+    goal_text = str(goal or "").strip()
+    if not goal_text:
+        return False
+    try:
+        if not Path(path).is_file():
+            return False
+    except OSError:
+        return False
+    recorded = read_plan_goal(Path(path))
+    if recorded:
+        if normalize_goal(recorded) == normalize_goal(goal_text):
+            return True
+        return _tokens_match(recorded, goal_text)
+    try:
+        body = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return _tokens_match(body, goal_text)
 
 
 TASK_SCHEMA = {
@@ -721,6 +846,149 @@ def _titles_from(raw) -> list[str]:
     return titles
 
 
+# TUI-02: a plan item that only re-runs a check the loop already performs after
+# every edit task ("verify ...", "run tests to confirm ..."). Pure filler: no
+# edit verb, so it never changes code and its evidence gate duplicates the
+# per-task verification.
+_VERIFY_ONLY_FILLER_RE = re.compile(
+    r"^\s*(?:verify\b|run\s+(?:the\s+)?tests?\b|"
+    r"check\s+that\b|test\s+that\b|confirm\b)",
+    re.IGNORECASE)
+
+# TUI-02: files a fresh plan must NOT re-create when they already exist as real
+# (non-stub) files, unless the goal explicitly asks to modify them.
+_REDUNDANT_CREATE_FILES = ("package.json", "index.html", "styles.css")
+_CREATE_VERB_RE = re.compile(
+    r"^\s*(?:create|add|write|scaffold)\b", re.IGNORECASE)
+
+
+def _is_verify_only_filler(task: str) -> bool:
+    """True for a verification-only filler task (no edit verb, nothing to
+    implement): its deliverable is already covered by the loop's per-task
+    verification."""
+    low = (task or "").strip().lower()
+    if not _VERIFY_ONLY_FILLER_RE.match(low):
+        return False
+    return not _EDIT_WORDS_RE.search(low)
+
+
+def _file_is_non_stub(root: Path, rel: str) -> bool:
+    """True when `rel` exists and carries more than a skeleton header."""
+    path = Path(root) / rel
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    if not text:
+        return False
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    code = [ln for ln in lines
+            if not ln.lstrip().startswith(("#", "//", "/*", "*", "<!--"))]
+    return bool(code)
+
+
+def _redundant_create_task(title: str, spec_text: str, root: Path) -> bool:
+    """TUI-02: a "create package.json/index.html/styles.css" task is redundant
+    when the file already exists as a real file and the goal does not name it."""
+    low = (title or "").strip().lower()
+    if not _CREATE_VERB_RE.match(low):
+        return False
+    mentions = _loop_attr("_mode_file_mentions", _mode_file_mentions)(low)
+    if not mentions:
+        return False
+    goal = (spec_text or "").lower()
+    for rel in mentions:
+        base = rel.rsplit("/", 1)[-1].lower()
+        if base not in _REDUNDANT_CREATE_FILES:
+            continue
+        if not _loop_attr("_file_is_non_stub", _file_is_non_stub)(root, rel):
+            continue
+        if base in goal:
+            return False            # the goal explicitly asks to touch it
+        return True
+    return False
+
+
+# C5-M9: a trivial single-file documentation/comment append ("Append 'Smoke:
+# verified locally.' to docs/GUI-SMOKE.md") is ONE edit. The planner still
+# invents redundant verification sub-tasks for it; collapse those to the
+# single append so the loop does not run a pointless re-check after the edit
+# already landed cleanly.
+_TRIVIAL_APPEND_VERB_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:append|add)\b", re.IGNORECASE)
+_TRIVIAL_APPEND_QUOTE_RE = re.compile(r"[\"'\u2018\u2019\u201c\u201d`]")
+
+
+def _trivial_append_goal(text: str) -> bool:
+    """True for a goal that is a single-file quoted append: it opens with an
+    append/add verb, carries one quoted literal, and names exactly one file.
+    Such a goal needs exactly one edit task -- any further planner tasks are
+    redundant verification the loop already runs after the edit."""
+    if not _TRIVIAL_APPEND_VERB_RE.match(text or ""):
+        return False
+    if not _TRIVIAL_APPEND_QUOTE_RE.search(text or ""):
+        return False
+    files = _loop_attr("_mode_file_mentions", _mode_file_mentions)(text)
+    return len(files) == 1
+
+
+def _filter_fresh_plan_titles(titles: list[str], spec_text: str,
+                              root: Path | None) -> list[str]:
+    """TUI-02/TUI-05: prune a fresh plan of filler and redundant tasks.
+
+    Drops verification-only filler only when real implementation tasks remain
+    (verification already runs after every edit task), and skips "create
+    package.json/index.html/styles.css" when those files already exist. Never
+    returns an empty list: the caller's fallback fills a genuinely empty plan."""
+    if root is not None:
+        titles = [t for t in titles
+                  if not _loop_attr("_redundant_create_task",
+                                    _redundant_create_task)(t, spec_text, root)]
+    # C5-M9: a trivial single-file append is one edit -- drop every extra
+    # verification sub-task the planner invented after it.
+    if _loop_attr("_trivial_append_goal", _trivial_append_goal)(spec_text):
+        impl = [t for t in titles
+                if not _loop_attr("_is_verify_only_filler",
+                                  _is_verify_only_filler)(t)]
+        # The append itself carries the append/add verb; prefer it over any
+        # remaining re-check prose the filler filter did not drop.
+        verb = next((t for t in impl
+                     if re.search(r"\b(?:append|add)\b", t, re.IGNORECASE)),
+                    None)
+        return [verb] if verb is not None else (impl or titles)[:1]
+    implementation = [t for t in titles
+                      if not _loop_attr("_is_verify_only_filler",
+                                        _is_verify_only_filler)(t)]
+    return implementation or titles
+
+
+def grant_auto_test_command(root: Path, cfg) -> str:
+    """TUI-03/CLI-04: `/auto!` is an explicit user-approved autonomous loop, so
+    a declared, safe project test command (package.json ``scripts.test`` ->
+    ``npm test``, or a pytest suite) is granted for the run: set
+    ``test_command`` and ``verify_tests`` so the per-task impacted tests and
+    the final gate actually run. Only when real test files exist; an explicit
+    user ``test_command`` already wins and is never overridden."""
+    if (getattr(cfg, "test_command", "") or "").strip():
+        return ""
+    from .. import testsel
+    try:
+        if not testsel.has_test_files_on_disk(root):
+            return ""
+        detected = str(testsel.detect_test_command(root, cfg) or "").strip()
+    except Exception:
+        return ""
+    if not detected:
+        return ""
+    cfg.test_command = detected
+    cfg.verify_tests = True
+    try:
+        cfg.sources["test_command"] = "tui /auto! (granted)"
+    except Exception:
+        pass
+    return detected
+
+
 def generate_tasks(spec_text: str, client, cfg,
                    root: Path | None = None, with_deps: bool = False):
     """Ask the model to break `spec_text` into an ordered task list.
@@ -829,7 +1097,11 @@ def generate_tasks(spec_text: str, client, cfg,
         return (only, [[]]) if with_deps else only
     if with_deps:
         return titles, _loop_attr("deps_from", deps_from)(raw, len(titles))
-    return titles
+    # TUI-02/TUI-05: prune filler and redundant tasks from a fresh plan. The
+    # dependency-carrying path (`make_plan`) skips this to keep its 1-based
+    # `depends_on` indexes aligned with the returned titles.
+    return _loop_attr("_filter_fresh_plan_titles", _filter_fresh_plan_titles)(
+        titles, body, root)
 
 _HYBRID_SYSTEM = """\
 You are the ARCHITECT in a split-stage coding pipeline. A faster editor model

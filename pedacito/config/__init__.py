@@ -27,6 +27,13 @@ WP-5001A split the former single-module `pedacito/config.py` into this package
 old module exposed is still importable from `pedacito.config`, and the
 submodules resolve monkeypatchable collaborators through this package at call
 time so `monkeypatch.setattr(config, "USER_CONFIG", ...)` keeps working.
+
+WP-8204b: the documented public contract of this package is `__all__` (at the
+bottom of this module), enforced by `tests/test_shim_contracts_v082.py`.
+Private `_` re-exports and stdlib imports remain importable for backwards
+compatibility but are not part of the public contract; the same holds for the
+submodule attributes (`paths`, `schema`, `endpoints`, `budgets`, `loader`,
+`templates`).
 """
 
 # ruff: noqa: F401
@@ -88,12 +95,15 @@ from .schema import (
     NOTIFY_EVENTS,
     PRESETS,
     PRESET_TIERS,
+    PROFILE_EXTRA_FIELDS,
     PROFILE_SECTION,
+    RETIRED_FIELDS,
     RUNTIME_ONLY_FIELDS,
     SANDBOX_MODES,
     SPECIALTIES,
     Config,
     ConfigError,
+    USER_ONLY_FIELDS,
     apply_safe_mode,
     atomic_edits_enabled,
     normalize_specialty,
@@ -138,13 +148,17 @@ from .endpoints import (
 
 # --- budgets ----------------------------------------------------------------
 from .budgets import (
+    CONTEXT_CLAMP_RATIO,
     _GIB,
     _is_explicit_limit,
     apply_local_moe_defaults,
     auto_fit,
     budget_warnings,
+    clamp_context_to_hardware,
+    hardware_context_estimate,
     hardware_context_tokens,
     missing_hardware,
+    oversized_context_pin,
     resolve_execution_mode,
 )
 
@@ -154,12 +168,14 @@ from .loader import (
     _apply_preset,
     _coerce,
     _drop_untrusted,
+    _drop_user_only,
     _file_digest,
     _flatten,
     _parse_env,
     _read,
     _read_utf8_toml,
     _trust_path,
+    _user_only_warned,
     _warned_untrusted,
     add_project_shell_pattern,
     is_trusted,
@@ -187,3 +203,82 @@ from .templates import (
     project_template,
     write_template,
 )
+
+# WP-8204b: documented public contract. Private compatibility re-exports above
+# stay importable but are intentionally excluded from __all__.
+__all__ = [
+    # paths
+    "PROJECT_CONFIG_NAMES",
+    "PROJECT_STATE_CONFIG",
+    "USER_CONFIG",
+    "USER_STATE_DIR",
+    "USER_THEMES",
+    "find_project_config",
+    "is_project_config_path",
+    "user_config_dir",
+    "xdg_shadow_note",
+    # schema
+    "EXEC_FIELDS",
+    "NOTIFY_EVENTS",
+    "PRESETS",
+    "PRESET_TIERS",
+    "PROFILE_EXTRA_FIELDS",
+    "PROFILE_SECTION",
+    "RETIRED_FIELDS",
+    "RUNTIME_ONLY_FIELDS",
+    "SANDBOX_MODES",
+    "SPECIALTIES",
+    "Config",
+    "ConfigError",
+    "USER_ONLY_FIELDS",
+    "apply_safe_mode",
+    "atomic_edits_enabled",
+    "normalize_specialty",
+    # endpoints
+    "EXECUTION_PROFILES",
+    "LOCAL_MOE_MAX_TOKENS",
+    "LOCAL_MOE_MAX_TOKENS_COMPLEX",
+    "LOCAL_MOE_PROVIDERS",
+    "LOCAL_MOE_TIMEOUT",
+    "capability_profile",
+    "classify_model",
+    "cost_blind_warning",
+    "detect_local_moe",
+    "effective_creative_temperature",
+    "effective_tier",
+    "execution_profile",
+    "fill_default_prices",
+    "is_hosted",
+    "is_local_moe",
+    "is_sparse_moe",
+    "kv_quant_bits",
+    "local_moe",
+    "local_moe_output_budget",
+    "model_profile",
+    # budgets
+    "apply_local_moe_defaults",
+    "auto_fit",
+    "budget_warnings",
+    "clamp_context_to_hardware",
+    "hardware_context_estimate",
+    "hardware_context_tokens",
+    "missing_hardware",
+    "oversized_context_pin",
+    "resolve_execution_mode",
+    # loader
+    "TRUST_FILE",
+    "add_project_shell_pattern",
+    "is_trusted",
+    "load",
+    "trust_project",
+    "validate_utf8_toml",
+    # templates
+    "REFERENCE_ANNOTATION_HEADER",
+    "REFERENCE_TEMPLATE",
+    "TEMPLATE",
+    "interactive_setup",
+    "project_template",
+    "write_template",
+    # discovery re-export
+    "discover_servers",
+]

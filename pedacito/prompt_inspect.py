@@ -28,7 +28,7 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -85,6 +85,9 @@ class PromptReport:
     prefix_hash: str
     schema_actions: tuple[str, ...]
     pruned: dict[str, str]
+    # Optional semantic-routing telemetry (router backend, route, specialty,
+    # confidence, CPU latency, fallback reason). Empty when no router ran.
+    router: dict[str, Any] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------- primitives
@@ -141,6 +144,39 @@ def _section_id(value: Any) -> str:
     return _bounded(value, MAX_ID)
 
 
+_ROUTER_KEYS = ("route", "specialty", "backend", "model", "confidence",
+                "latency_ms", "fallback_reason")
+
+
+def router_meta(value: Any) -> dict[str, Any]:
+    """Bounded, redacted semantic-routing telemetry; {} when there is none."""
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key in _ROUTER_KEYS:
+        if key not in value or value.get(key) in (None, ""):
+            continue
+        raw = value.get(key)
+        if key in ("confidence", "latency_ms"):
+            try:
+                out[key] = round(float(raw), 4 if key == "confidence" else 3)
+            except (TypeError, ValueError):
+                continue
+        else:
+            out[key] = _bounded(raw, MAX_MODEL if key == "model" else 80)
+    tp = value.get("thinking_policy")
+    if isinstance(tp, dict) and tp:
+        out["thinking_policy"] = {
+            "requested_level": _bounded(tp.get("requested_level"), 24),
+            "effective_level": _bounded(tp.get("effective_level"), 24),
+            "clamped": bool(tp.get("clamped")),
+            "reason": _bounded(tp.get("reason"), MAX_REASON),
+            "directive": _bounded(tp.get("directive"), MAX_REASON),
+            "allow_override": bool(tp.get("allow_override", True)),
+        }
+    return out
+
+
 def _unique(items: Iterable[str], cap: int = 12) -> tuple[str, ...]:
     out: list[str] = []
     for item in items or ():
@@ -173,6 +209,7 @@ def build_report(*, run_id: str, model: str,
                  prefix_message_count: int = 0, prefix_hash: str = "",
                  schema_actions: Iterable[str] = (),
                  pruned: dict[str, str] | None = None,
+                 router: dict[str, Any] | None = None,
                  version: int = VERSION) -> PromptReport:
     """Build a bounded, deterministic-order report from section records."""
     ordered = sorted(sections, key=lambda s: (int(s.ordinal), s.name))
@@ -191,6 +228,7 @@ def build_report(*, run_id: str, model: str,
         prefix_hash=_bounded(prefix_hash, 64),
         schema_actions=actions,
         pruned=safe_pruned,
+        router=router_meta(router),
     )
 
 
@@ -208,7 +246,7 @@ def section_to_dict(section: PromptSection) -> dict[str, Any]:
 
 
 def report_to_dict(report: PromptReport) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "version": int(report.version),
         "run_id": report.run_id,
         "model": report.model,
@@ -218,6 +256,9 @@ def report_to_dict(report: PromptReport) -> dict[str, Any]:
         "schema_actions": list(report.schema_actions),
         "pruned": dict(report.pruned),
     }
+    if report.router:
+        out["router"] = dict(report.router)
+    return out
 
 
 def report_from_dict(data: Any) -> PromptReport | None:
@@ -258,6 +299,7 @@ def report_from_dict(data: Any) -> PromptReport | None:
         prefix_hash=str(raw.get("prefix_hash") or ""),
         schema_actions=actions,
         pruned={str(k): str(v) for k, v in pruned_raw.items()},
+        router=raw.get("router") if isinstance(raw.get("router"), dict) else None,
         version=int(raw.get("version") or VERSION),
     )
 
@@ -515,6 +557,24 @@ def _short_hash(value: str) -> str:
     return (value or "-")[:12]
 
 
+def router_summary(router: dict[str, Any]) -> str:
+    """One line: backend, route, specialty, confidence, CPU latency, fallback."""
+    bits = [str(router.get("backend") or "heuristic")]
+    if router.get("model"):
+        bits.append(str(router["model"]))
+    if router.get("route"):
+        bits.append(f"route={router['route']}")
+    if router.get("specialty"):
+        bits.append(f"specialty={router['specialty']}")
+    if "confidence" in router:
+        bits.append(f"confidence={router['confidence']:.2f}")
+    if "latency_ms" in router:
+        bits.append(f"latency={router['latency_ms']:g} ms")
+    if router.get("fallback_reason"):
+        bits.append(f"fallback={router['fallback_reason']}")
+    return " | ".join(bits)
+
+
 def render_report(report: PromptReport, translate=None) -> list[str]:
     """Human lines for one report (English literals for a plain caller)."""
     def t(key: str, fallback: str, **kw) -> str:
@@ -544,6 +604,9 @@ def render_report(report: PromptReport, translate=None) -> list[str]:
             f"{count:>7}  {section.count_method:<24} "
             f"{section.disposition:<9} #{_short_hash(section.content_hash)}"
             + (f"  {section.reason}" if section.reason else ""))
+    if report.router:
+        lines.append(t("cli.prompt.router", "routing: {summary}",
+                       summary=router_summary(report.router)))
     if report.pruned:
         lines.append(t("cli.prompt.pruned", "pruned/dropped:"))
         for name, reason in report.pruned.items():
@@ -648,6 +711,7 @@ class PromptCapture:
         self._sections: dict[str, PromptSection] = {}
         self._order: list[str] = []
         self._pruned: dict[str, str] = {}
+        self.router: dict[str, Any] = {}
         self._lock = threading.Lock()
         self._last_save = 0.0
         self.saved_path: Path | None = None
@@ -722,6 +786,11 @@ class PromptCapture:
         with self._lock:
             if len(self._pruned) < MAX_PRUNED or _safe_name(name) in self._pruned:
                 self._pruned[_safe_name(name)] = _bounded(reason, MAX_REASON)
+
+    def set_router(self, snapshot: dict[str, Any] | None) -> None:
+        """Attach the semantic-routing telemetry that routed this run."""
+        with self._lock:
+            self.router = router_meta(snapshot)
 
     def set_schema_actions(self, actions: Iterable[str]) -> None:
         with self._lock:
@@ -807,6 +876,7 @@ class PromptCapture:
             prefix_count = self.prefix_message_count
             prefix_hash = self.prefix_hash
             actions = self.schema_actions
+            router = dict(self.router)
         return build_report(
             run_id=self.run_id,
             model=self.model,
@@ -815,6 +885,7 @@ class PromptCapture:
             prefix_hash=prefix_hash,
             schema_actions=actions,
             pruned=pruned,
+            router=router,
             version=self.version,
         )
 
@@ -868,11 +939,14 @@ def clear_current() -> None:
 
 def begin_capture(*, model: str = "", root=None, run_id: str | None = None,
                   session_id: str = "", schema_actions: Iterable[str] = (),
+                  router: dict[str, Any] | None = None,
                   version: int = VERSION) -> PromptCapture:
     """Create and activate one session-scoped capture."""
     capture = PromptCapture(model=model, root=root, run_id=run_id,
                             session_id=session_id,
                             schema_actions=schema_actions, version=version)
+    if router:
+        capture.set_router(router)
     activate(capture)
     return capture
 
@@ -930,7 +1004,7 @@ def note_exact_usage(prompt_tokens: int | None) -> None:
 
 def event_payload(report: PromptReport) -> dict[str, Any]:
     """Bounded, redacted metadata for the `prompt_report` session event."""
-    return {
+    out: dict[str, Any] = {
         "run_id": _section_id(report.run_id),
         "version": int(report.version),
         "model": _bounded(report.model, MAX_MODEL),
@@ -947,6 +1021,10 @@ def event_payload(report: PromptReport) -> dict[str, Any]:
             for s in report.sections[:40]
         ],
     }
+    # Flat scalars: the timeline reader keeps scalar event fields only.
+    for key, value in router_meta(report.router).items():
+        out[f"router_{key}"] = value
+    return out
 
 
 def trace_metadata(report: PromptReport) -> dict[str, Any]:
@@ -954,7 +1032,7 @@ def trace_metadata(report: PromptReport) -> dict[str, Any]:
     stable prefix hash and message count (the `messages[0:2]` boundary), the
     schema action names, and bounded section summaries. IDs, hashes, counts
     and dispositions only -- never prompt text."""
-    return {
+    out: dict[str, Any] = {
         "prefix_message_count": int(report.prefix_message_count or 0),
         "prefix_hash": _bounded(report.prefix_hash, 64),
         "prefix_boundary_idx": (int(report.prefix_message_count)
@@ -969,3 +1047,6 @@ def trace_metadata(report: PromptReport) -> dict[str, Any]:
             for s in report.sections[:40]
         ],
     }
+    if report.router:
+        out["router"] = router_meta(report.router)
+    return out

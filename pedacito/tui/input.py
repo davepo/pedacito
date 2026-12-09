@@ -1161,10 +1161,21 @@ class InputMixin:
         return self.feed_keys(keys, col=col)
 
     # --- permission/confirmation input -------------------------------------
+    def _read_headless_answer(self) -> str | None:
+        """A scripted answer. A slash command piped while a prompt waits is
+        not an answer: queue it to run, in order, once the task finishes."""
+        while True:
+            line = self._readline()
+            if line is None or not line.strip().startswith("/"):
+                return line
+            self._headless_pending.append(line.strip())
+            self._append(f"queued until the task finishes: {line.strip()}",
+                         "system")
+
     def _read_answer_line(self) -> str | None:
         """Permission/confirmation input: raw keystrokes when interactive."""
         if not self.interactive:
-            return self._readline()
+            return self._read_headless_answer()
         buf = ""
         self.input_buf = ""
         self.cursor_pos = 0

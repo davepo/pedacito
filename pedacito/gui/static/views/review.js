@@ -105,6 +105,9 @@ function decide(action) {
     if (j.ok) PDC.toast(action === 'apply' ? j.detail || 'Changes written.' : 'Rejected. No files were changed.');
     else PDC.toast(j.detail || 'failed', true);
     loadReview(); refreshState();
+  }).catch((err) => {
+    PDC.toast((err && err.message) || 'failed', true);
+    loadReview(); refreshState();
   });
 }
 

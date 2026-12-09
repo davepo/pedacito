@@ -20,17 +20,31 @@ from .. import prompts as prompts_mod
 from .. import todo as todo_mod
 from ..config import atomic_edits_enabled, is_hosted
 from ..edits import (
+    BLOCK_RE,
     Result,
+    _ANCHOR_RE,
+    _replace_already_present,
     apply_edits,
     apply_edits_atomic,
+    locate,
     malformed_blocks,
     parse_edits,
 )
 from ..llm import (
     IMAGE_TOKENS_ESTIMATE,
+    BudgetExhausted,
     CancelledError,
     LLMError,
+    _always_thinks,
+    _is_gemma_reasoning,
+    _is_glm_reasoning,
+    _is_granite_reasoning,
+    _is_liquid_reasoning,
     _is_local_server,
+    _is_magistral,
+    _is_nanbeige,
+    _is_qwen_soft,
+    _is_seed_oss,
     estimate_messages,
     estimate_tokens,
 )
@@ -108,7 +122,7 @@ Rules for edits:
   per reply, never a whole large file in one REPLACE/SEARCH section. If the
   task needs changes to several files, edit ONE file (or a few small blocks)
   this turn and say what remains; the next turn continues where you left off.
-  Long replies get cut off mid-block at the token limit and are discarded.
+  Long replies get cut off mid-block by the output budget and are discarded.
 - Do not output the whole file. Do not output a diff or patch format.
 - Do not wrap the blocks in triple-backtick fences; emit them as plain text.
 - When SEVERAL changes land in ONE HTML section or ONE function, combine them
@@ -163,6 +177,111 @@ Rules:
 
 _MAX_EDIT_INTENTS = 8
 _INTERNAL_SYMBOLS = {"", "file", "whole file", "*", "(file)", "(whole file)"}
+
+# BUG-008 / WP-8512: symbols that mark whole-file CREATION rather than a
+# definition to edit. The planner emits "" for a new file, but small models
+# write "new file", "create", or "(file)" -- all of which used to be treated
+# as a definition name and failed with "cannot be resolved to a project file".
+_CREATE_SYMBOL_MARKERS = frozenset({
+    "new file", "newfile", "new_file", "new-file", "new", "create",
+    "create file", "createfile", "create_file", "create-file",
+    "(new file)", "(create)", "(file)", "n/a", "none", "file",
+})
+
+# BUG-007 / WP-8512: negative file constraints in the task prompt. These mirror
+# verify.py's hard-deny parsing but add the "only create new files" phrasing
+# and the "never touch existing files" shape (no any/all/every quantifier),
+# because the incremental edit loop and the ordinary apply path must honor the
+# same forbiddance at apply time, before a file is ever written.
+_NO_EXISTING_FILES_RE = re.compile(
+    r"\b(?:do not|don'?t|never|avoid)\s+"
+    r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
+    r"overwrite|update|write to)\s+"
+    r"(?:any|all|every|each|no|an|the)?\s*"
+    r"(?:existing|current|other|present|pre[- ]existing)\s+files?\b",
+    re.IGNORECASE)
+_ONLY_CREATE_FILES_RE = re.compile(
+    r"\b(?:only|just|merely|solely)\s+(?:create|add|write|make|produce)\s+"
+    r"(?:new|fresh|additional)?\s*files?\b",
+    re.IGNORECASE)
+
+
+def _create_intent(symbol: str) -> bool:
+    """True when an intent's `symbol` marks whole-file creation rather than a
+    definition to edit (BUG-008 / WP-8512)."""
+    s = (symbol or "").strip()
+    if not s:
+        return True
+    low = s.lower()
+    return low in _INTERNAL_SYMBOLS or low in _CREATE_SYMBOL_MARKERS
+
+
+def negative_file_scope(task: str):
+    """``(deny_paths, forbids_existing, exempt_paths)`` parsed from the task.
+
+    `deny_paths` are the explicit "do not modify <path>" hard-deny paths
+    (reusing ``verify.deny_paths_from_task``). `forbids_existing` is True when
+    the task forbids modifying ANY existing file ("do not modify any existing
+    file", "never touch existing files", or "only create new files"), so only
+    fresh creations are in scope (BUG-007 / WP-8512). `exempt_paths` are the
+    files a blanket rule explicitly leaves in scope -- an exception tail
+    ("... other than src/main.js") or a positive edit scope ("Modify only
+    src/main.js") -- so a scoped edit request is not misread as a blanket ban
+    (R-102 / F-03a)."""
+    from ..verify import blanket_exempt_paths, deny_paths_from_task
+    deny_paths = deny_paths_from_task(task or "")
+    forbids_existing = bool(_NO_EXISTING_FILES_RE.search(task or "")
+                            or _ONLY_CREATE_FILES_RE.search(task or ""))
+    exempt_paths = blanket_exempt_paths(task or "") if forbids_existing else []
+    return deny_paths, forbids_existing, exempt_paths
+
+
+def forbidden_target_refusal(agent, rel: str, deny_paths: list[str],
+                             forbids_existing: bool,
+                             created_keys: set[str],
+                             exempt_paths: list[str] | tuple = ()) -> str | None:
+    """The refusal message when editing `rel` is forbidden by the task's
+    negative file scope, or None when it is allowed (BUG-007 / WP-8512).
+
+    A file named by "do not modify <path>" (exact path or bare basename) is
+    always refused; under a "do not modify any existing file" blanket rule an
+    EXISTING file is refused unless this same task created it (`created_keys`)
+    or the rule explicitly exempts it (`exempt_paths`, R-102 / F-03a)."""
+    rel = fileio.normalise_rel(rel or "")
+    if not rel:
+        return None
+    key = fileio.path_key(rel)
+    deny_keys = {fileio.path_key(p) for p in deny_paths}
+    deny_bases = {p.rsplit("/", 1)[-1].lower() for p in deny_paths}
+    if key in deny_keys or rel.rsplit("/", 1)[-1].lower() in deny_bases:
+        return f"refused: task forbids modifying this file ({rel})"
+    if forbids_existing and key not in created_keys \
+            and (agent.index.root / rel).is_file():
+        exempt_keys = {fileio.path_key(p) for p in exempt_paths}
+        exempt_bases = {p.rsplit("/", 1)[-1].lower() for p in exempt_paths}
+        if key in exempt_keys or rel.rsplit("/", 1)[-1].lower() in exempt_bases:
+            return None
+        return f"refused: task forbids modifying existing files ({rel})"
+    return None
+
+
+# M3: refusal messages that mean "a negative file scope / write allowlist said
+# no", not "the model wrote a bad hunk". An OPTIONAL coverage follow-up that
+# hits one of these must never turn an already-successful primary batch red.
+_NEGATIVE_SCOPE_REFUSAL_PREFIXES = (
+    "refused: task forbids modifying",
+    "blocked by the write allowlist",
+)
+
+
+def negative_scope_refusal(result) -> bool:
+    """True when a failed edit result was refused only by a negative file
+    scope: the task's "do not modify ..." rule or the auto allowlist."""
+    if getattr(result, "ok", False):
+        return False
+    message = str(getattr(result, "message", "") or "").strip().lower()
+    return any(message.startswith(prefix)
+               for prefix in _NEGATIVE_SCOPE_REFUSAL_PREFIXES)
 
 
 def parse_edit_intents(text: str) -> list[dict]:
@@ -354,7 +473,8 @@ def answer_structured(agent, task: str, gathered: str,
         try:
             raw = agent.client.chat(
                 msgs, max_tokens=reply_room,
-                json_schema=STRUCTURED_SCHEMA, stream=False)
+                json_schema=STRUCTURED_SCHEMA, stream=False,
+                **edit_generation_thinking_off(agent))
         except CancelledError:
             raise
         except LLMError as e:
@@ -407,6 +527,100 @@ def emit_creative_mode(agent) -> None:
     except Exception:
         pass
 
+def edit_generation_thinking_off(agent) -> dict:
+    """Kwargs for an edit-generation/answer call on a reasoning model.
+
+    Always-thinking models get the switch unconditionally. Local thinking
+    models (Qwen3/SmolLM3 soft switch, Gemma 4 reasoning, ...) also get it --
+    unless the user explicitly asked to keep thinking -- so the answer/edit
+    budget is not burned on hidden reasoning before the block (CLI-06)."""
+    try:
+        model = str(getattr(agent.cfg, "model", "") or "")
+        if _always_thinks(model):
+            return {"disable_thinking": True}
+        if (_is_local_server(agent.cfg)
+                and _local_reasoning_model(model)
+                and not _thinking_preserved(agent.cfg)):
+            return {"disable_thinking": True}
+    except Exception:
+        pass
+    return {}
+
+
+def _local_reasoning_model(model: str) -> bool:
+    """A local model family with a working thinking-off switch that still
+    reasons by default (burns the answer budget on hidden reasoning)."""
+    low = str(model or "").lower().replace("_", "-").replace(" ", "-")
+    return any(_detect(low) for _detect in (
+        _is_qwen_soft, _is_gemma_reasoning, _is_nanbeige,
+        _is_liquid_reasoning, _is_glm_reasoning, _is_granite_reasoning,
+        _is_magistral, _is_seed_oss))
+
+
+def _thinking_preserved(cfg) -> bool:
+    """True when the user explicitly asked to keep thinking on this local
+    model: ``thinking_level`` set to a thinking-on level, ``disable_thinking
+    = false`` set by hand, or ``preserve_thinking`` in the sampler's
+    chat-template kwargs (CLI-06)."""
+    try:
+        tl = str(getattr(cfg, "thinking_level", "default") or "default").strip().lower()
+        if tl == "off":
+            return False
+        if tl in ("on", "low", "medium", "high", "xhigh"):
+            return True
+        if bool(getattr(cfg, "disable_thinking", False)):
+            return False          # already disabled elsewhere
+        sources = getattr(cfg, "sources", None) or {}
+        src = str(sources.get("disable_thinking", "default") or "default")
+        if src != "default":
+            return True           # explicitly set to false
+        sampler = getattr(cfg, "sampler", None) or {}
+        ctk = (sampler or {}).get("chat_template_kwargs") or {}
+        if isinstance(ctk, dict) and ctk.get("preserve_thinking"):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def recover_empty_answer(agent, task: str, gathered: str, stream: bool,
+                         brief: str, max_tokens: int | None,
+                         images: list[dict] | None, reply: str) -> str:
+    """Retry ONE empty visible answer that stopped at the output budget.
+
+    An always-thinking model can spend the whole reply on hidden reasoning
+    and return no visible text with `finish_reason=length`. Give it a larger
+    budget and an explicit "emit the edit block only" instruction, and record
+    `reasoning_only` telemetry so the run report names the cause.
+    """
+    if str(reply or "").strip():
+        return reply
+    if str(getattr(agent.client, "last_finish_reason", "") or "") != "length":
+        return reply
+    reasoning_chars = int(getattr(agent.client, "last_reasoning_chars", 0) or 0)
+    try:
+        agent._emit("reasoning_only", phase="answer",
+                    reasoning_chars=reasoning_chars,
+                    finish="length")
+    except Exception:
+        pass
+    base = int(max_tokens or getattr(agent.cfg, "max_tokens_answer", 0) or 0)
+    retry_tokens = max(base * 2, 2048)
+    ctx = int(getattr(agent.cfg, "context_tokens", 0) or 0)
+    if ctx > 0:
+        retry_tokens = min(retry_tokens,
+                           max(2048, ctx - int(getattr(
+                               agent.cfg, "reserve_tokens", 0) or 0)))
+    retry_brief = (brief.rstrip()
+                   + "\n\nCRITICAL: emit the edit block now, nothing else. "
+                     "Do not plan or explain; the block is the entire reply.")
+    print(f"[empty answer (finish 'length', {reasoning_chars:,} chars of "
+          f"hidden reasoning); retrying with max_tokens={retry_tokens} and "
+          "an edit-block-only instruction]", file=sys.stderr)
+    return agent._answer_rebuild(task, gathered, stream, retry_brief,
+                                 retry_tokens, images=images)
+
+
 def answer_inner(agent, task: str, gathered: str, stream: bool,
             system: str | None, max_tokens: int | None,
             include_edit_format: bool,
@@ -428,16 +642,22 @@ def answer_inner(agent, task: str, gathered: str, stream: bool,
         reply = agent._answer_continue(task, brief, stream, max_tokens)
         if reply is not None and (mode == "continue"
                                   or not _unusable_continuation(reply)):
-            agent.answer_mode_used = "continue"
-            agent._emit("answer", mode="continue",
-                       reply_chars=len(reply or ""))
-            return reply
+            reply = recover_empty_answer(
+                agent, task, gathered, stream, brief, max_tokens,
+                active_images, reply)
+            if str(reply or "").strip():
+                agent.answer_mode_used = "continue"
+                agent._emit("answer", mode="continue",
+                           reply_chars=len(reply or ""))
+                return reply
         if reply is not None:
             print("  [the continued answer was unusable; rebuilding the "
                   "answer prompt]", file=sys.stderr)
     agent.answer_mode_used = "rebuild"
     reply = agent._answer_rebuild(task, gathered, stream, brief, max_tokens,
                                  images=active_images)
+    reply = recover_empty_answer(agent, task, gathered, stream, brief,
+                                 max_tokens, active_images, reply)
     agent._emit("answer", mode="rebuild", reply_chars=len(reply or ""))
     return reply
 
@@ -511,7 +731,7 @@ def plan_edit_intents(agent, task: str, gathered: str,
             "temperature_answer", messages,
             max_tokens=min(int(getattr(agent.cfg, "max_tokens_answer",
                                         3000) or 3000), 1200),
-            stream=False)
+            stream=False, **edit_generation_thinking_off(agent))
     except CancelledError:
         raise
     except LLMError as e:
@@ -537,8 +757,7 @@ def resolve_edit_intent(agent, intent: dict):
     if not rel and raw_file:
         cand = fileio.normalise_rel(raw_file)
         if cand and ((agent.index.root / cand).exists()
-                     or not symbol
-                     or symbol.lower() in _INTERNAL_SYMBOLS):
+                     or _create_intent(symbol)):
             rel = cand
     if not rel and symbol:
         hits = agent.index.find_symbol(symbol)
@@ -551,8 +770,39 @@ def resolve_edit_intent(agent, intent: dict):
             f"edit intent cannot be resolved to a project file "
             f"(file={raw_file!r}, symbol={symbol!r})")
 
+    # B8: a binary asset `generate_image` already wrote in this run is
+    # complete. An intent to "edit" it is a no-op confirmation, not a
+    # failure and not a text write into the image bytes.
+    from ..edits.validate_targets import generated_asset_text_skip
+    skip = generated_asset_text_skip(
+        rel, getattr(agent.cfg, "_task_generated_images", None) or ())
+    if skip:
+        return {"file": rel, "symbol": "", "start": 0, "end": 0,
+                "intended_change": change, "already_generated": True,
+                "skip_note": skip}, None
+
+    # BUG-008: a create intent still must resolve to a safe, project-contained,
+    # non-binary path -- an escaping RELATIVE path (``../..``) or a binary
+    # asset is refused here, before any hunk is prompted for or applied. A
+    # genuine external absolute/`~` path is NOT refused: it is an external edit
+    # target that `apply_edits` routes through `_apply_external_group` ->
+    # CAT_EXTERNAL_WRITE at apply time (R-502), so only the binary-asset
+    # refusal still applies to it.
+    if _create_intent(symbol):
+        from .. import security as security_mod
+        from ..edits import binary_asset_text_refusal as _binary_refusal
+        from ..edits.validate_targets import is_external_edit_target
+        if not is_external_edit_target(Path(agent.index.root).resolve(), rel):
+            try:
+                security_mod.resolve_safe_path(agent.index.root, rel)
+            except security_mod.SecurityError as exc:
+                return None, Result(False, rel, f"refused: {exc}")
+        refusal = _binary_refusal(rel)
+        if refusal:
+            return None, Result(False, rel, refusal)
+
     path = agent.index.root / rel
-    if not symbol or symbol.lower() in _INTERNAL_SYMBOLS:
+    if _create_intent(symbol):
         if path.is_file():
             try:
                 lines = fileio.read_lines(path)
@@ -669,7 +919,10 @@ def check_incremental_hunk(agent, task: str, gathered: str, rel: str,
     stranded the feature half-implemented (BUG-206). Blocks for any
     OTHER file still refuse -- the microloop owns one target at a time."""
     from .. import verify as verify_mod
-    parsed = _agent_attr("parse_edits", parse_edits)(reply)
+    # B8: a confirmation block for an image this run already generated is not
+    # part of this hunk's edit set (it would otherwise read as another file).
+    check_reply = _without_generated_asset_blocks(agent, reply)
+    parsed = _agent_attr("parse_edits", parse_edits)(check_reply)
     mine = [b for b in parsed if _same_rel(b.file, rel)]
     others = [b for b in parsed if not _same_rel(b.file, rel)]
     if not mine:
@@ -718,7 +971,7 @@ def check_incremental_hunk(agent, task: str, gathered: str, rel: str,
                     f">>>>>>> END_SYMBOL\n"
                     f"Never copy a whole file into a reply: it runs past the "
                     f"output limit and is cut off mid-line.")], []
-    results = agent._apply_once(reply, dry_run=True,
+    results = agent._apply_once(check_reply, dry_run=True,
                                 allow_whole_file=not symbol)
     # Run the syntax gate explicitly (verify.check also invokes it; the
     # duplicate is cheap and keeps this microloop's contract self-evident).
@@ -728,7 +981,7 @@ def check_incremental_hunk(agent, task: str, gathered: str, rel: str,
     # checks coverage once, against the whole batch's edit evidence.
     syntax = verify_mod.check_syntax(results)
     findings = syntax + [
-        f for f in verify_mod.check(agent, task, reply, results, gathered)
+        f for f in verify_mod.check(agent, task, check_reply, results, gathered)
         if getattr(f, "kind", "") not in ("syntax", "coverage")]
     return results, findings
 
@@ -741,6 +994,43 @@ def incremental_receipt(rel: str, symbol: str, ok: bool,
     tail = f" -- {reason}" if reason else ""
     return f"[FAILED {name}{tail}]"
 
+def coverage_scope_keys(agent) -> set | None:
+    """C4-M5: the file keys an OPTIONAL coverage follow-up may target.
+
+    Only files the task explicitly named or the primary batch already
+    touched/created are in scope. A clause that resolves to a foreign file
+    (auto-grep found its term in unrelated code -- a docs task quoting
+    `src/ui.js`) is dropped, not chased into an out-of-scope edit.
+
+    Returns None when there is no signal at all (no task text and nothing
+    touched), which disables the gate so a bare agent (some callers and tests
+    construct one without a task) keeps the old behaviour."""
+    touched = {fileio.path_key(r)
+               for r in (getattr(agent, "_coverage_edit_targets", None) or ())
+               if r}
+    text = (getattr(agent, "_coverage_task", "")
+            or getattr(agent, "task_targets", None)
+            or getattr(agent, "_targets_text", "")
+            or str(getattr(getattr(agent, "cfg", None), "_task_text", "") or ""))
+    named: set = set()
+    if text:
+        try:
+            tokens = agent._task_file_targets(text)
+        except Exception:
+            tokens = set()
+        files = list(getattr(getattr(agent, "index", None), "files", None) or ())
+        for f in files:
+            fk = fileio.path_key(f)
+            for tok in tokens:
+                if fk == tok or fk.endswith("/" + tok):
+                    named.add(fk)
+                    break
+        # A task may name a file the batch will create (not yet indexed);
+        # keep the bare token as a key so that creation stays in scope.
+        named |= {fileio.path_key(t) for t in tokens}
+    scope = touched | named
+    return scope or None
+
 def coverage_intents(agent, reqs) -> list[dict]:
     """Deterministic follow-up intents for unaddressed edit clauses: no
     planner call. Each requirement's located anchors, its most specific
@@ -749,6 +1039,21 @@ def coverage_intents(agent, reqs) -> list[dict]:
     coverage warning stays advisory)."""
     intents: list[dict] = []
     seen: set[tuple[str, str]] = set()
+    # WP-8103: a coverage follow-up may only target a file the task is allowed
+    # to modify (its title, its reads, its own creations) minus hard-deny
+    # paths. An out-of-scope follow-up (a clause that resolved to a foreign
+    # file) is dropped, not chased.
+    try:
+        allowlist = agent._write_allowlist()
+    except Exception:
+        allowlist = None
+    allowed_keys = ({fileio.path_key(p) for p in allowlist}
+                    if allowlist is not None else None)
+    # C4-M5: an optional coverage follow-up may only target a file the task
+    # named or the primary batch touched/created. A clause that resolves to a
+    # foreign file (a docs task quoting src/ui.js) is dropped here, before any
+    # hunk is prompted for.
+    in_scope = coverage_scope_keys(agent)
 
     def add(rel: str, symbol: str, change: str, clause: str) -> None:
         # A code clause must not be "fixed" by editing a prose document.
@@ -762,6 +1067,16 @@ def coverage_intents(agent, reqs) -> list[dict]:
         if _is_prose_doc(rel) and not _clause_names_file(rel, clause):
             return
         if not rel:
+            return
+        # C4-M5: an out-of-scope file (not named by the task, not touched by
+        # the batch) must not be edited by a coverage follow-up.
+        if in_scope is not None and fileio.path_key(rel) not in in_scope:
+            return
+        # Out-of-scope: a file outside the task write allowlist must not be
+        # edited by a coverage follow-up (a new file is still allowed: the
+        # allowlist only gates existing files).
+        if allowed_keys is not None and fileio.path_key(rel) not in allowed_keys \
+                and (agent.index.root / rel).is_file():
             return
         key = (fileio.path_key(rel), fileio.path_key(symbol))
         if key in seen:
@@ -842,6 +1157,54 @@ def coverage_intents(agent, reqs) -> list[dict]:
                     break
     return intents
 
+def noop_edit_signature(reply: str, root=None) -> str:
+    """C5-H6: a stable signature for a reply whose edit blocks are ALL no-ops.
+
+    A no-op block changes nothing: its SEARCH equals its REPLACE (parse_edits
+    drops those), or -- when `root` is given -- its SEARCH already matches a
+    region whose text equals its REPLACE (the edit is already applied). A
+    reply with any real edit block, or no blocks at all, returns "" so only a
+    fully-no-op reply can stall. Two consecutive attempts that share the same
+    non-empty signature are a stalled edit, not a re-anchor failure.
+    """
+    text = (reply or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
+        return ""
+    sigs: list[str] = []
+    any_real = False
+    for m in BLOCK_RE.finditer(text):
+        search = m.group("search").removesuffix("\n")
+        replace = m.group("replace").removesuffix("\n")
+        raw_file = m.group("file").strip()
+        fname = fileio.normalise_rel(raw_file)
+        anchored = bool(_ANCHOR_RE.match(raw_file))
+        if search == replace and search.strip():
+            sigs.append(f"{fileio.path_key(fname)}:{search.strip()!r}")
+            continue
+        if anchored or not search.strip():
+            # An anchored or whole-file block is a real edit shape, not this
+            # stall; the loop's other gates judge it.
+            any_real = True
+            continue
+        if root is None:
+            any_real = True
+            continue
+        path = Path(root) / fname
+        try:
+            current = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            any_real = True
+            continue
+        span = locate(current, search, None)
+        if span is not None and _replace_already_present(current, replace,
+                                                         span.start):
+            sigs.append(f"{fileio.path_key(fname)}:{search.strip()!r}")
+            continue
+        any_real = True
+    if any_real or not sigs:
+        return ""
+    return "|".join(sigs)
+
 def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                        backup_dir=None, verbose: bool = False,
                        _followup: bool = False):
@@ -883,6 +1246,19 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
     full_answer = max(512, int(getattr(agent.cfg, "max_tokens_answer",
                                        40000) or 40000))
     total = len(intents)
+    # BUG-007 / WP-8512: negative file constraints from the task forbid editing
+    # pre-existing files (a blanket rule) or named deny paths. Refused before
+    # any hunk is prompted for or written; `created_keys` grows with each file
+    # THIS task creates, so a later micro-step in the same task may still edit
+    # it under a "do not modify any existing file" rule.
+    deny_paths, forbids_existing, exempt_paths = negative_file_scope(task)
+    # `created_keys` is shared with `agent._task_created_keys` so the per-hunk
+    # `apply_once` gate (which reads `cfg._task_text`, set during gather) also
+    # knows which files THIS task created and does not re-refuse them.
+    created_keys = getattr(agent, "_task_created_keys", None)
+    if created_keys is None:
+        created_keys = set()
+        agent._task_created_keys = created_keys
     # BUG-304: distinct intents can resolve to the SAME target -- three
     # describe() titles that are not definitions each fall back to the
     # whole file. Re-asking a target an earlier hunk already wrote burns
@@ -907,8 +1283,35 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
             agent._emit("incremental_edit", target=n, of=total, ok=False,
                        reason=reason[:160])
             continue
+        if target.get("already_generated"):
+            rel = target["file"]
+            note = target.get("skip_note") or (
+                "already generated by generate_image during gather")
+            results_all.append(Result(True, rel, note))
+            receipts.append(f"[ALREADY DONE {rel} -- {note}]")
+            agent._emit("incremental_edit", target=n, of=total, ok=True,
+                       skipped=True, reason="generate_image")
+            if verbose:
+                print(f"  [incremental {n}/{total}: {rel}: already generated "
+                      "by generate_image; text edit skipped]", file=sys.stderr)
+            continue
         rel = target["file"]
         symbol = target["symbol"]
+        # BUG-007 / WP-8512: honor negative file constraints BEFORE prompting
+        # or applying anything for this target.
+        refusal = forbidden_target_refusal(
+            agent, rel, deny_paths, forbids_existing, created_keys, exempt_paths)
+        if refusal:
+            results_all.append(Result(False, rel, refusal))
+            receipts.append(agent._incremental_receipt(
+                rel, symbol, False, refusal[:120]))
+            agent._emit("incremental_edit", target=n, of=total, ok=False,
+                        reason=refusal[:160])
+            if verbose:
+                print(f"  [incremental {n}/{total}: {rel}:"
+                      f"{symbol or '(file)'} refused -- {refusal[:120]}]",
+                      file=sys.stderr)
+            continue
         target_key = (fileio.path_key(rel), fileio.path_key(symbol))
         if target_key in applied_targets:
             receipt = agent._incremental_receipt(rel, symbol, True)
@@ -950,6 +1353,7 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
         last_results: list = []
         last_findings: list = []
         last_reason = ""               # why the last draft was rejected
+        last_noop_sig = ""             # C5-H6: signature of the last no-op reply
         accepted = None
         shell_done = False             # BUG-207: satisfied by a shell edit
         for attempt in range(attempts):
@@ -963,7 +1367,8 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
             try:
                 reply = agent._chat_at(
                     "temperature_answer", msgs,
-                    max_tokens=hunk_tokens, stream=False)
+                    max_tokens=hunk_tokens, stream=False,
+                    **edit_generation_thinking_off(agent))
             except CancelledError:
                 raise
             except LLMError as e:
@@ -1051,6 +1456,21 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                        errors=len(errors),
                        failed=sum(1 for r in hunk_results
                                   if not getattr(r, "ok", False)))
+            # C5-H6: a repeated identical no-op (SEARCH == REPLACE, or a block
+            # whose file already holds its replacement) is a stall, not a
+            # re-anchor miss. Re-asking the same null edit again only burns a
+            # turn, so treat it as a failed attempt instead.
+            noop_sig = noop_edit_signature(reply, agent.index.root)
+            if noop_sig and noop_sig == last_noop_sig:
+                last_results = [Result(
+                    False, rel,
+                    "stalled: the model re-emitted the same no-op edit block "
+                    "(its SEARCH equals its REPLACE, or the file already "
+                    "holds the replacement); treating it as a failed edit "
+                    "instead of re-asking again")]
+                last_findings = []
+                break
+            last_noop_sig = noop_sig
             if attempt + 1 >= attempts:
                 break
             problems = verify_mod.render(errors) or "\n".join(
@@ -1070,6 +1490,11 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
             results_all.extend(applied)
             findings_all.extend(hunk_findings)
             applied_targets.add(target_key)
+            if target.get("end", 0) == 0:
+                # This hunk CREATED a new file: register it so a later
+                # micro-step in the same task may still edit it under a
+                # "do not modify any existing file" blanket rule.
+                created_keys.add(fileio.path_key(rel))
             try:
                 from .. import index as index_mod
                 index_mod.reindex_file(agent.index, rel, agent.cfg,
@@ -1143,8 +1568,16 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                  if len(failed_files) > 6 else "")
         undo = (f" restore the pre-edit backup at {backup_dir}"
                 if backup_dir else " undo the applied targets by hand")
+        # WP-8522 / BUG-005: a failed block whose file also landed a block in
+        # this batch is *reconciled* (the file's final state is whole) -- it
+        # must not read as a partial failure to the autopsy.
+        ok_files = {fileio.normalise_rel(r.file) for r in results_all
+                    if getattr(r, "ok", False) and r.file}
+        reconciled = sum(1 for r in mixed
+                         if r.file and fileio.normalise_rel(r.file) in ok_files)
         agent._emit("incremental_partial", applied=len(results_all)
-                   - len(mixed), failed=len(mixed), files=names)
+                    - len(mixed), failed=len(mixed), files=names,
+                    reconciled=reconciled)
         if verbose:
             print(f"\n[INCREMENTAL BATCH PARTIALLY APPLIED: "
                   f"{len(results_all) - len(mixed)} of "
@@ -1155,6 +1588,58 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                   f"them sees the mix. To start over:{undo}.",
                   file=sys.stderr)
     return results_all, reply, verify_mod.dedupe_findings(findings_all)
+
+def _last_model_call_seconds(agent) -> float:
+    """The longest most-recent model call across the task's clients.
+
+    A follow-up costs about as much as the call that just ran, so this is the
+    cheapest honest estimate of what another generation needs. A client that
+    has not recorded a call yet contributes 0 and the caller falls back to a
+    fraction of the task budget."""
+    durations: list[float] = []
+    clients = list(getattr(agent, "_task_clients", None) or [])
+    if not clients:
+        clients = [getattr(agent, "client", None)]
+    for client in clients:
+        if client is None:
+            continue
+        try:
+            durations.append(float(
+                getattr(client, "last_elapsed_s", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            continue
+    return max(durations) if durations else 0.0
+
+
+def _optional_followup_fits(agent, phase: str) -> tuple[bool, str]:
+    """(can_spend, why_not) for an OPTIONAL coverage/verification follow-up.
+
+    ``_task_budget_exceeded`` only refuses a call once the ceiling is already
+    spent, which is too late for a 240-260s full-file generation: it starts
+    another equally expensive call that then dies on ``BudgetExhausted`` and
+    throws away work that already landed. Before scheduling a follow-up,
+    require enough wall clock for another call of the size just observed --
+    or 15% of ``max_task_seconds`` when no call has been timed yet."""
+    if agent._task_budget_exceeded(phase):
+        return False, (getattr(agent, "_task_budget_hit", "")
+                       or "task budget exhausted")
+    cap_t = float(getattr(agent.cfg, "max_task_seconds", 0) or 0)
+    if cap_t <= 0:
+        return True, ""
+    try:
+        secs, _toks = agent._task_budget_spent()
+    except Exception:
+        return True, ""
+    remaining = cap_t - secs
+    last = _last_model_call_seconds(agent)
+    needed = max(last, cap_t * 0.15)
+    if remaining < needed:
+        return False, (
+            f"{remaining:.0f}s left of max_task_seconds={cap_t:.0f} "
+            f"(the last call took {last:.0f}s; {needed:.0f}s is needed "
+            "for another)")
+    return True, ""
+
 
 def coverage_pass(agent, task: str, gathered: str, results: list,
                    reply: str, findings: list, backup_dir=None,
@@ -1196,10 +1681,22 @@ def coverage_pass(agent, task: str, gathered: str, results: list,
     seeds = verify_mod.merge_unmet(seeds, verify_mod.unmet_requirements(
         agent.index.root, clean_task, evidence, tracker=tracker))
     if seeds:
-        if agent._task_budget_exceeded("coverage follow-up"):
-            # The task is out of wall-clock/token budget: do not spend
-            # another model call on the follow-up pass.
+        fits, why_not = _optional_followup_fits(
+            agent, "coverage follow-up")
+        if not fits:
+            # The task is out of budget, or what remains cannot pay for
+            # another call of the size just observed. Stop cleanly and keep
+            # every edit that already landed instead of starting a call that
+            # will die on BudgetExhausted (B6).
+            print(f"  [coverage follow-up skipped: {why_not}; keeping the "
+                  "edits that landed]", file=sys.stderr)
+            try:
+                agent._emit("coverage_followup_skipped", reason=why_not,
+                            clauses=[r.text for r in seeds])
+            except Exception:
+                pass
             return results, reply, verify_mod.dedupe_findings(findings)
+        agent._coverage_task = clean_task
         followup = agent._coverage_intents(seeds)
         # The receipt fires even when no clause resolves to a target: a
         # silent skip is indistinguishable from "nothing was owed"
@@ -1218,10 +1715,42 @@ def coverage_pass(agent, task: str, gathered: str, results: list,
                       "an edit target; the coverage warnings stand]",
                       file=sys.stderr)
         if followup:
-            more_results, more_reply, more_findings = \
-                agent.apply_edit_intents(
-                    task, gathered, followup, backup_dir=backup_dir,
-                    verbose=verbose, _followup=True)
+            try:
+                more_results, more_reply, more_findings = \
+                    agent.apply_edit_intents(
+                        task, gathered, followup, backup_dir=backup_dir,
+                        verbose=verbose, _followup=True)
+            except BudgetExhausted as exc:
+                # The remaining-budget clamp fired inside the follow-up. The
+                # edits from the main batch are already written and valid;
+                # returning them (instead of letting the error bubble to the
+                # coordinator, which would undo the step) preserves that work.
+                print(f"  [coverage follow-up stopped: {str(exc)[:160]}; "
+                      "keeping the edits that landed]", file=sys.stderr)
+                try:
+                    agent._emit("coverage_followup_stopped",
+                                reason=str(exc)[:200])
+                except Exception:
+                    pass
+                return results, reply, verify_mod.dedupe_findings(findings)
+            primary_ok = any(getattr(r, "ok", False) for r in results)
+            if (primary_ok and more_results
+                    and all(negative_scope_refusal(r) for r in more_results)):
+                # M3: the coverage follow-up is OPTIONAL. Under a negative
+                # file scope ("do not modify any existing file") its plan can
+                # only name pre-existing files, so the allowlist refuses the
+                # whole follow-up -- that must not fail a run whose primary
+                # batch already landed its edits cleanly.
+                reason = str(getattr(more_results[0], "message", "") or "")
+                print(f"  [coverage follow-up skipped: {reason[:160]}; "
+                      "keeping the edits that landed]", file=sys.stderr)
+                try:
+                    agent._emit("coverage_followup_skipped",
+                                reason=reason[:200],
+                                clauses=[r.text for r in seeds])
+                except Exception:
+                    pass
+                return results, reply, verify_mod.dedupe_findings(findings)
             results.extend(more_results)
             findings.extend(more_findings)
             reply += ("\n\nCoverage follow-up (unaddressed task clauses):"
@@ -1268,6 +1797,103 @@ def incremental_edit(agent, task: str, gathered: str, backup_dir=None,
     return agent.apply_edit_intents(task, gathered, intents,
                                    backup_dir=backup_dir, verbose=verbose)
 
+def _strip_files_from_reply(reply: str, files) -> str:
+    """Remove every edit block (search/replace, symbol splice, DELETE) whose
+    file matches one of `files`, returning the remaining reply text.
+
+    Used to hard-reject a 0-assertion test stub BEFORE ``apply_edits`` is ever
+    called (WP-8522 / BUG-009): the model's retry still emitted the identical
+    empty stub, so the harness strips it instead of writing it to disk.
+    """
+    if not reply or not files:
+        return reply
+    from ..edits._common import (
+        BLOCK_RE, SYMBOL_BLOCK_RE, DELETE_BLOCK_RE, DELETE_FILE_RE,
+        _ANCHOR_RE,
+    )
+    refused = {fileio.normalise_rel(str(f)) for f in files if str(f)}
+    if not refused:
+        return reply
+    text = reply.replace("\r\n", "\n").replace("\r", "\n")
+
+    def _norm(raw: str) -> str:
+        raw = (raw or "").strip()
+        am = _ANCHOR_RE.match(raw)
+        if am:
+            raw = am.group("path").strip()
+        return fileio.normalise_rel(raw)
+
+    spans: list[tuple[int, int]] = []
+    for regex, group in ((BLOCK_RE, "file"), (SYMBOL_BLOCK_RE, "file"),
+                         (DELETE_BLOCK_RE, "file"), (DELETE_FILE_RE, "file")):
+        for m in regex.finditer(text):
+            if _norm(m.group(group)) in refused:
+                spans.append((m.start(), m.end()))
+    if not spans:
+        return reply
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    out: list[str] = []
+    prev = 0
+    for start, end in merged:
+        out.append(text[prev:start])
+        prev = end
+    out.append(text[prev:])
+    return "".join(out)
+
+
+def _without_generated_asset_blocks(agent, reply: str) -> str:
+    """Drop text edit blocks for binary assets `generate_image` already wrote.
+
+    B8: those blocks confirm an asset the run produced; they are not edits and
+    must not be judged as "unread source" by the preflight verifier. DELETE
+    blocks are left alone (an explicit removal still takes its normal path).
+    """
+    if not reply:
+        return reply
+    from ..edits._common import BLOCK_RE, SYMBOL_BLOCK_RE, _ANCHOR_RE
+    from ..edits.validate_targets import generated_asset_text_skip
+    generated = getattr(agent.cfg, "_task_generated_images", None) or ()
+    if not generated:
+        return reply
+
+    def _norm(raw: str) -> str:
+        raw = (raw or "").strip()
+        am = _ANCHOR_RE.match(raw)
+        if am:
+            raw = am.group("path").strip()
+        return fileio.normalise_rel(raw)
+
+    text = reply.replace("\r\n", "\n").replace("\r", "\n")
+    spans: list[tuple[int, int]] = []
+    for regex in (BLOCK_RE, SYMBOL_BLOCK_RE):
+        for m in regex.finditer(text):
+            rel = _norm(m.group("file"))
+            if generated_asset_text_skip(rel, generated):
+                spans.append((m.start(), m.end()))
+    if not spans:
+        return reply
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    out: list[str] = []
+    prev = 0
+    for start, end in merged:
+        out.append(text[prev:start])
+        prev = end
+    out.append(text[prev:])
+    return "".join(out)
+
+
 def preflight(agent, task: str, reply: str, gathered: str = "",
               verbose: bool = True):
     """Check an edit reply BEFORE anything is written: dry-apply every
@@ -1282,11 +1908,21 @@ def preflight(agent, task: str, reply: str, gathered: str = "",
     agent._set_site("verify")
     findings: list = []
     for round_ in range(2):          # the check, and at most one repair
-        results = agent._apply_once(reply, dry_run=True)
-        findings = verify_mod.check(agent, task, reply, results, gathered)
+        # B8: a text block for an image this run already generated is not an
+        # edit -- keep it out of the deterministic checks (it stays in the
+        # reply so the apply pass records the informational no-op Result).
+        check_reply = _without_generated_asset_blocks(agent, reply)
+        if check_reply != reply:
+            agent._emit("generated_asset_skip", round=round_)
+            if verbose:
+                print("  [generated asset: a text edit block for a binary "
+                      "image already written by generate_image is skipped as "
+                      "already satisfied]", file=sys.stderr)
+        results = agent._apply_once(check_reply, dry_run=True)
+        findings = verify_mod.check(agent, task, check_reply, results, gathered)
         if mode == "full" and round_ == 0 and not any(
                 f.severity == "error" for f in findings):
-            findings += agent._model_verify(task, reply, gathered)
+            findings += agent._model_verify(task, check_reply, gathered)
         errors = [f for f in findings if f.severity == "error"]
         agent._emit("verify", round=round_, errors=len(errors),
                    warnings=len(findings) - len(errors),
@@ -1299,12 +1935,35 @@ def preflight(agent, task: str, reply: str, gathered: str = "",
                   file=sys.stderr)
             for f in errors[:4]:
                 print("  " + f.render(), file=sys.stderr)
-        fixed = agent._repair_from_findings(task, reply, errors, results,
+        fixed = agent._repair_from_findings(task, check_reply, errors, results,
                                            findings=findings,
                                            test_lock=False)
         if not fixed:
             break
         reply = fixed
+    # WP-8522 / BUG-009: a test file that STILL has zero real assertions after
+    # the (at most one) repair must be hard-rejected before it reaches
+    # apply_edits -- never write a 0-assertion stub to disk, and record the
+    # refusal so the task can never report `[verify: passed]` on a stub that
+    # verifies nothing. The empty_tests error findings stay in `findings` as
+    # the refusal record.
+    empty_errors = [f for f in findings
+                    if getattr(f, "kind", "") == "empty_tests"
+                    and f.severity == "error"]
+    if empty_errors:
+        refused = sorted({getattr(f, "file", "") for f in empty_errors
+                          if getattr(f, "file", "")})
+        stripped = _strip_files_from_reply(reply, refused)
+        if stripped != reply:
+            reply = stripped
+            results = agent._apply_once(
+                _without_generated_asset_blocks(agent, reply), dry_run=True)
+            agent._refused_empty_tests = list(refused)
+            if verbose:
+                print(f"\n[preflight: refusing {len(refused)} empty test "
+                      f"file(s) ({', '.join(refused)}): zero real assertions "
+                      "after retry; the stub will NOT be written]",
+                      file=sys.stderr)
     tracker = getattr(agent, "requirements", None)
     if tracker is not None and getattr(tracker, "task", "") == task:
         tracker.observe_edit(results)
@@ -1605,7 +2264,7 @@ def answer_continue(agent, task: str, brief: str, stream: bool,
         return agent._chat_needs(
             lambda m: agent.client.chat(
                 m, max_tokens=agent._answer_max_tokens(max_tokens),
-                stream=stream),
+                stream=stream, **edit_generation_thinking_off(agent)),
             msgs)
     except CancelledError:
         raise
@@ -1829,7 +2488,7 @@ def answer_rebuild(agent, task: str, gathered: str, stream: bool,
     return agent._chat_needs(
         lambda m: agent.client.chat(
             m, max_tokens=effective_reply,
-            stream=stream),
+            stream=stream, **edit_generation_thinking_off(agent)),
         [{"role": "system", "content": brief},
          {"role": "user", "content": user_content}])
 
@@ -1882,6 +2541,60 @@ def apply_structured(agent, reply: str, dry_run: bool, task: str = "",
             allowlist=allowlist)
     return results, reply
 
+def block_already_applied(agent, block) -> bool:
+    """True when the target file already holds this block's intended result.
+
+    A repair round that re-emits an edit whose effect is already on disk (a
+    gather-phase shell mutation, an earlier partial apply, or a retry after a
+    successful write) must be treated as success, not looped forever."""
+    rel = fileio.normalise_rel(getattr(block, "file", "") or "")
+    if not rel:
+        return False
+    path = Path(agent.index.root) / rel
+    if getattr(block, "delete", False):
+        return not path.exists()
+    try:
+        current = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    replace = str(getattr(block, "replace", "") or "")
+    search = str(getattr(block, "search", "") or "")
+    if not search.strip():
+        return bool(replace.strip()) and \
+            current.rstrip() == replace.rstrip()
+    # Anchored blocks cannot be compared without re-running the locator; an
+    # exact SEARCH miss + present REPLACE is still strong evidence.
+    if search and search not in current:
+        return bool(replace.strip()) and replace.rstrip() in current
+    return False
+
+
+def failure_already_applied(agent, reply: str, failure) -> bool:
+    if getattr(failure, "ok", False):
+        return False
+    for block in parse_edits(reply):
+        if _same_rel(block.file, failure.file) \
+                and block_already_applied(agent, block):
+            return True
+    return False
+
+
+def reply_was_cut(client) -> bool:
+    """True when the last reply stopped at the output budget (stream or
+    non-stream finish_reason=length)."""
+    return bool(getattr(client, "stream_truncated", False)) or \
+        str(getattr(client, "last_finish_reason", "") or "") == "length"
+
+
+def task_names_file(task: str, rel: str) -> bool:
+    """Whether the user's task names `rel` (so its failure is not optional)."""
+    name = fileio.normalise_rel(rel)
+    if not name:
+        return False
+    low = str(task or "").lower()
+    return name.lower() in low or Path(name).name.lower() in low
+
+
 def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None,
           task: str = "", gathered: str = "",
           backup_dir=None) -> tuple[list, str]:
@@ -1911,6 +2624,10 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
         max(1, int(getattr(agent.cfg, "max_tokens_answer", 40000))) * 4
     cont_rounds = 0
     empty_rounds = 0
+    chunk_mode = False
+    chunk_rounds = 0
+    chunk_cap = 6       # WP-8522 / BUG-007: bound the single-chunk continuation
+    last_cut_key: tuple = ()
     cont_cap = max(0, int(getattr(agent.cfg, "max_continuation_rounds", 0)
                           or 0))
     # Each continuation is a fresh conversation, so the source already seen
@@ -1924,7 +2641,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             cont_source = ("[earlier gathered source trimmed]\n"
                            + cont_source[-limit:])
         cont_source = f"SOURCE YOU REQUESTED\n\n{cont_source}\n\n"
-    while getattr(agent.client, "stream_truncated", False) \
+    while (reply_was_cut(agent.client) or chunk_mode) \
             and cont_budget > 0 \
             and not agent._task_budget_exceeded("continuation"):
         cont_rounds += 1
@@ -1936,14 +2653,36 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
         done_files = {_norm_key(b.file) for b in parsed}
         # Drop the unfinished block at the cut-off point; the model is
         # about to re-emit it, and it would poison later repair rounds.
-        if getattr(agent.client, "stream_truncated", False):
+        if reply_was_cut(agent.client):
             trimmed = agent._trim_dangling_block(reply)
             if trimmed != reply:
                 print("[dropped the unfinished block at the cut-off "
                       "point; asking for it again]", file=sys.stderr)
                 reply = trimmed
         cont_budget -= len(reply)
-        if done_files:
+        if chunk_mode and not reply_was_cut(agent.client):
+            # WP-8522 / BUG-007: the previous single-small-chunk reply landed
+            # cleanly (finish == stop). Ask for the NEXT chunk so the rest of
+            # the file is not silently dropped after the first chunk.
+            chunk_rounds += 1
+            if chunk_rounds > chunk_cap:
+                print(f"\n[chunk continuation reached its {chunk_cap}"
+                      "-chunk cap; stopping]", file=sys.stderr)
+                break
+            print(f"\n[continuing with the next chunk ({chunk_rounds}/"
+                  f"{chunk_cap}); {len(done_files)} file(s) in progress]",
+                  file=sys.stderr)
+            prompt = (
+                f"TASK\n{task}\n\n{cont_source}"
+                "FILES IN PROGRESS (you delivered the first chunk of these):\n"
+                + "\n".join(f"- {f}" for f in sorted(done_files)) +
+                "\n\nEmit the NEXT chunk of the remaining edits for the "
+                "files above: a few small search/replace blocks covering "
+                "the next portion. Never re-emit a chunk you already sent, "
+                "and never emit a whole large file in one block. If "
+                "everything is now covered, reply with a single line: "
+                "NOTHING MORE.")
+        elif done_files:
             empty_rounds = 0
             print(f"\n[reply hit the output limit mid-way; continuing with "
                   f"{len(done_files)} file(s) done so far]", file=sys.stderr)
@@ -1960,6 +2699,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
         elif empty_rounds:
             # The generic re-ask was also cut off: escalate once to a
             # single-small-chunk demand.
+            chunk_mode = True
             print("\n[reply was cut off before any complete block again; "
                   "asking for a single small chunk]", file=sys.stderr)
             prompt = (
@@ -1988,12 +2728,13 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
              {"role": "user", "content": prompt}],
             max_tokens=agent._answer_max_tokens(None),
             stream=True,
+            **edit_generation_thinking_off(agent),
         )
         more_has_edits = bool(_agent_attr("parse_edits", parse_edits)(more))
         if "NOTHING MORE" in more and not more_has_edits:
             break
         if not more_has_edits:
-            if getattr(agent.client, "stream_truncated", False):
+            if reply_was_cut(agent.client):
                 # The re-ask was also cut off: one escalated attempt, then stop.
                 empty_rounds += 1
                 if empty_rounds >= 2:
@@ -2004,14 +2745,23 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                 print("[re-ask was truncated too; trying once more]",
                       file=sys.stderr)
                 continue
-            # No blocks at all: keep the parseable original and stop.
+            # No blocks at all (NOTHING MORE / DONE / prose): stop.
             break
         empty_rounds = 0
         reply = (reply.rstrip() + "\n\n" + more) if reply.strip() else more
+        # Stop after the SAME cut twice: re-asking an identical truncated
+        # suffix cannot produce a different result.
+        cut_key = (len(reply), reply[-160:]) if reply_was_cut(agent.client) \
+            else ()
+        if cut_key and cut_key == last_cut_key:
+            print("\n[the same continuation suffix was cut twice; stopping "
+                  "the continuation loop]", file=sys.stderr)
+            break
+        last_cut_key = cut_key
     # Trim a dangling tail the loop above did not (a truncated first
     # reply, or the last round when the budget ran out), so repair prompts
     # never echo half a block.
-    if getattr(agent.client, "stream_truncated", False):
+    if reply_was_cut(agent.client):
         reply = agent._trim_dangling_block(reply)
     # Post-edit check baseline: the findings these files ALREADY had
     # before this call touches them, so only new problems get fed back.
@@ -2044,6 +2794,42 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
         failures = [r for r in results if not r.ok]
         if not failures:
             break
+        # A repair whose intended final state is ALREADY on disk is a
+        # success. This stops the "already applied" loop after an earlier
+        # partial apply or a gather-phase write.
+        if not dry_run:
+            fixed = []
+            for r in results:
+                if not r.ok and failure_already_applied(agent, reply, r):
+                    fixed.append(Result(
+                        True, r.file,
+                        "already applied: the file already matches the "
+                        "intended final state", fuzzy=getattr(r, "fuzzy",
+                                                             False)))
+                else:
+                    fixed.append(r)
+            if any(not r.ok for r in results) and all(r.ok for r in fixed):
+                results = fixed
+                print("[repair skipped: the target already matches the "
+                      "intended final state]", file=sys.stderr)
+                break
+            results = fixed
+            failures = [r for r in results if not r.ok]
+            if not failures:
+                break
+        # After ONE failure, a file the user did not ask about is optional:
+        # do not keep spending repair rounds on it. Only narrow when at least
+        # one requested file still needs work (a generic "implement the
+        # project" task names none, so it keeps the normal path).
+        if _round >= 1:
+            named = [r for r in failures if task_names_file(task, r.file)]
+            if named and len(named) < len(failures):
+                skipped = sorted({r.file for r in failures
+                                  if not task_names_file(task, r.file)})
+                print(f"[repair skipping optional non-requested file(s) "
+                      f"after one failure: {', '.join(skipped)}]",
+                      file=sys.stderr)
+                failures = named
         if all("denied by policy" in str(r.message or "").lower()
                for r in failures):
             ev_log = getattr(agent, "events", None)
@@ -2163,6 +2949,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             ],
             max_tokens=repair_tokens,
             stream=True,
+            **edit_generation_thinking_off(agent),
         )
         if getattr(agent.client, "stream_truncated", False):
             reply = agent._trim_dangling_block(reply)
@@ -2192,6 +2979,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                 ],
                 max_tokens=repair_tokens,
                 stream=True,
+                **edit_generation_thinking_off(agent),
             )
             if getattr(agent.client, "stream_truncated", False):
                 reply = agent._trim_dangling_block(reply)
@@ -2241,6 +3029,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                 ],
                 max_tokens=agent.cfg.max_tokens_answer,
                 stream=True,
+                **edit_generation_thinking_off(agent),
             )
             more_edits = _agent_attr("parse_edits", parse_edits)(more)
             if not more_edits:
@@ -2309,6 +3098,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                 ],
                 max_tokens=agent.cfg.max_tokens_answer,
                 stream=True,
+                **edit_generation_thinking_off(agent),
             )
             if getattr(agent.client, "stream_truncated", False):
                 fix = agent._trim_dangling_block(fix)
@@ -2518,6 +3308,23 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
                     False, f, "refused: this file has unresolved git merge "
                               "conflicts; resolve them first"))
             edits = [e for e in edits if e not in blocked]
+    # BUG-007 / WP-8512: negative file constraints ("do not modify any existing
+    # file" / "do not modify <path>") gate the ordinary answer path too, before
+    # `apply_edits`/`apply_edits_atomic` is ever called. A dry run filters the
+    # same way, so a preflight sees exactly what the write would refuse.
+    deny_paths, forbids_existing, exempt_paths = negative_file_scope(
+        str(getattr(agent.cfg, "_task_text", "") or ""))
+    if deny_paths or forbids_existing:
+        created = getattr(agent, "_task_created_keys", None) or set()
+        kept_edits: list = []
+        for e in edits:
+            refusal = forbidden_target_refusal(
+                agent, e.file, deny_paths, forbids_existing, created, exempt_paths)
+            if refusal:
+                failed.append(Result(False, e.file, refusal))
+            else:
+                kept_edits.append(e)
+        edits = kept_edits
     if edits and not dry_run and atomic_edits_enabled(agent.cfg):
         # Staged all-or-nothing transaction (WP-4105C): every candidate is
         # validated and snapshotted to a durable WAL before the first
@@ -2548,7 +3355,9 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
 
 def write_allowlist(agent):
     """Normalised paths this task may modify when cfg.auto_allowlist is
-    on: the files its title names plus the files gather actually read.
+    on: the files its title names, the files gather actually read, and the
+    files gather already created (write/append/move/delete), MINUS the
+    hard-deny paths the task forbids ("do not modify <path>", WP-8103).
     New creations stay allowed (apply_edits only gates existing files).
     None disables the gate."""
     if not getattr(agent.cfg, "auto_allowlist", False):
@@ -2558,6 +3367,17 @@ def write_allowlist(agent):
         return None          # no gather ever armed the ledger
     allowed = set(getattr(agent.cfg, "_task_allowlist", None) or ())
     allowed |= set(reads)
+    # Task-created paths: a file this task itself wrote during gather is by
+    # definition in scope, even if no later read re-armed the ledger.
+    allowed |= {fileio.normalise_rel(m)
+                for m in (getattr(agent.cfg, "_task_mutations", None) or ())
+                if m}
+    # Hard-deny paths outrank everything: a task that says "do not modify X"
+    # must never write X, even if it read X.
+    deny = {fileio.path_key(p)
+            for p in (getattr(agent.cfg, "_task_deny", None) or ())}
+    if deny:
+        allowed = {p for p in allowed if fileio.path_key(p) not in deny}
     return allowed
 
 def resolve_symbol_anchors(agent, edits: list) -> tuple[list, list]:

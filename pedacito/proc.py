@@ -18,6 +18,7 @@ game prints a banner and then nothing, while a test runner keeps printing.
 from __future__ import annotations
 
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -30,6 +31,43 @@ from pathlib import Path
 # console/process-group flags), so spell the flag out: the child is created
 # frozen and the caller resumes it after wrapping it in a job object.
 _CREATE_SUSPENDED = 0x00000004
+
+
+def _strip_outer_quotes(token: str) -> str:
+    """Drop one matched pair of surrounding quotes (single or double) that
+    `shlex.split(..., posix=False)` keeps around a quoted Windows token."""
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
+        return token[1:-1]
+    return token
+
+
+def split_command(command) -> list[str]:
+    """Split a command string into argv without invoking a shell.
+
+    The single canonical command tokenizer (WP-8101): every command-splitting
+    site in the codebase routes through here. POSIX uses `shlex.split` (POSIX
+    quoting). Windows uses `shlex.split` in non-POSIX mode so path backslashes
+    survive (`C:\\tools\\x.exe`), then strips the surrounding quote characters
+    shlex keeps, so `python "my app.py"` becomes two argv tokens.
+
+    An unterminated quote raises `ValueError` (let the caller decide how to
+    answer); an empty command returns `[]`.
+    """
+    text = str(command or "")
+    if not text.strip():
+        return []
+    if os.name != "nt":
+        return shlex.split(text)
+    return [_strip_outer_quotes(p) for p in shlex.split(text, posix=False)]
+
+
+def join_command(argv) -> str:
+    """Join argv into one command string: POSIX `shlex.join` quoting on POSIX,
+    the Windows command-line quoting (`subprocess.list2cmdline`) on Windows."""
+    args = [str(a) for a in (argv or [])]
+    if os.name == "nt":
+        return subprocess.list2cmdline(args)
+    return shlex.join(args)
 
 
 def venv_bin_dirs(root) -> list[str]:
@@ -76,7 +114,105 @@ def with_venv_path(env: dict | None, root, *,
         prepend = [d for d in dirs if d not in parts]
         if prepend:
             base[path_key] = os.pathsep.join(prepend + parts)
+    if os.name == "nt" and not any(str(k).upper() == "PATHEXT" for k in base):
+        # WP-8104: a scrubbed child env without PATHEXT cannot resolve the
+        # .cmd/.bat shims (npm.cmd, npx.cmd) even for its OWN children.
+        # Restore the ambient value, or the Windows factory default.
+        base["PATHEXT"] = os.environ.get("PATHEXT") or _DEFAULT_PATHEXT
     return base
+
+
+# WP-8104: Windows resolves a bare command name through PATHEXT (`npm` ->
+# `npm.cmd`, `npx` -> `npx.cmd`). A scrubbed child environment may drop
+# PATHEXT entirely, and `shutil.which` / CreateProcess then fail to find the
+# .cmd/.bat shims even though they sit on PATH. The default below is the
+# Windows factory order, used only when neither env carries PATHEXT.
+_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
+
+
+def pathext_entries(env: dict | None = None) -> list[str]:
+    """The PATHEXT extensions (lowercase, dot-prefixed) to try for a bare
+    command name: from `env` (the child environment), then the ambient
+    environment, then the Windows default. Never empty."""
+    raw = ""
+    for src in (env, os.environ):
+        if not src:
+            continue
+        for k, v in src.items():
+            if str(k).upper() == "PATHEXT" and str(v or "").strip():
+                raw = str(v)
+                break
+        if raw:
+            break
+    out: list[str] = []
+    for part in (raw or _DEFAULT_PATHEXT).split(";"):
+        part = part.strip().lower()
+        if part.startswith(".") and part not in out:
+            out.append(part)
+    return out or [".com", ".exe", ".bat", ".cmd"]
+
+
+def _path_dirs(env: dict | None) -> list[str]:
+    """The PATH directories of `env` (case-insensitive key lookup)."""
+    src = env if env is not None else os.environ
+    for k, v in (src or {}).items():
+        if str(k).upper() == "PATH":
+            return [p for p in str(v or "").split(os.pathsep) if p]
+    return []
+
+
+def resolve_executable(argv, env: dict | None = None, cwd=None) -> list:
+    """WP-8104: PATHEXT-aware executable resolution for a Windows argv.
+
+    `subprocess.Popen` (and `shutil.which`) cannot find a bare `npm`/`npx`
+    when only the `npm.cmd`/`npx.cmd` shim exists and the child environment
+    was scrubbed of PATHEXT. This resolves argv[0] against the PATH of the
+    environment the child will actually get (`env`, already merged by
+    `with_venv_path`), trying the name as-is and then each PATHEXT extension
+    (`npm` -> `npm.cmd`, `tool` -> `tool.exe`/`tool.bat`/...).
+
+    A name that already points at an existing file (absolute or relative to
+    `cwd`) is left untouched, as is everything on POSIX, a string command
+    (shell path), or a name nothing resolves -- the original argv then
+    reaches Popen and fails with the usual, honest error. Only argv[0] is
+    ever rewritten; the arguments pass through verbatim.
+    """
+    if os.name != "nt" or not isinstance(argv, (list, tuple)) or not argv:
+        return list(argv) if isinstance(argv, (list, tuple)) else argv
+    name = str(argv[0])
+    if not name or not name.strip():
+        return list(argv)
+    exts = pathext_entries(env)
+    has_ext = any(name.lower().endswith(e) for e in exts)
+    # An explicit path (or a bare name that already exists in cwd) wins.
+    direct = Path(name)
+    if not direct.is_absolute():
+        direct = Path(cwd or ".") / name
+    try:
+        if direct.is_file():
+            return list(argv)
+    except OSError:
+        pass
+    if "\\" in name or "/" in name:
+        # A relative/absolute path that did not exist as-is: try its
+        # directory with the PATHEXT extensions before giving up.
+        bases = [Path(name) if Path(name).is_absolute()
+                 else Path(cwd or ".") / name]
+        search = [(b.parent, b.name) for b in bases]
+    else:
+        # CreateProcess searches the current directory before PATH; mirror
+        # that order so resolution picks the same file the launcher would.
+        dirs = ([str(cwd)] if cwd else []) + _path_dirs(env)
+        search = [(Path(d), name) for d in dirs if d]
+    for base, stem in search:
+        for cand in ([stem] if has_ext else []) + [stem + e for e in exts]:
+            try:
+                p = base / cand
+                if p.is_file():
+                    return [str(p)] + [str(a) for a in argv[1:]]
+            except OSError:
+                continue
+    return list(argv)
 
 
 def _run_deadline() -> float | None:
@@ -179,10 +315,13 @@ def spawn(command, *, cwd, env: dict | None = None,
         kwargs["start_new_session"] = True
     elif suspended:
         kwargs["creationflags"] = _CREATE_SUSPENDED
+    child_env = with_venv_path(env, cwd, bin_dirs=bin_dirs)
+    if os.name == "nt" and isinstance(command, (list, tuple)):
+        command = resolve_executable(command, child_env, cwd)
     return subprocess.Popen(
         command, cwd=str(cwd), stdin=subprocess.DEVNULL,
         stdout=stdout, stderr=stderr,
-        env=with_venv_path(env, cwd, bin_dirs=bin_dirs), **kwargs)
+        env=child_env, **kwargs)
 
 
 def terminate(proc: subprocess.Popen) -> None:
@@ -278,19 +417,42 @@ def _cancel_requested_proc(cancel_event: threading.Event | None) -> bool:
 
 def _run_windows_sandboxed(command, *, cwd, timeout, idle_timeout, max_output,
                            env, stdin_text, cancel_event, writable_dirs=(),
-                           bin_dirs=None, sandbox_mode="workspace-write"):
+                           bin_dirs=None, sandbox_mode="workspace-write",
+                           extra_rw_paths=(), allowed_loopback_ports=()):
     """Run `command` through the Windows Job Object + restricted-token sandbox
-    and map the result onto `run()`'s (rc, output, stopped, seconds) shape."""
+    and map the result onto `run()`'s (rc, output, stopped, seconds) shape.
+
+    `extra_rw_paths` (WP-8502a/b) are extra directories to relabel Low
+    Integrity so the child can write them (merged into `writable_dirs` only in
+    `workspace-write` mode, mirroring `sandbox_win.run_sandboxed`).
+    `allowed_loopback_ports` are validated defensively but carry no per-port
+    kernel filtering without an AppContainer (the honest fallback is disclosed
+    by `sandbox.wrap`)."""
     from . import sandbox_win
     started = time.monotonic()
     full_env = with_venv_path(env, cwd, bin_dirs=bin_dirs)
+    command = resolve_executable(list(command), full_env, cwd)
+    # Merge the dynamic extra-rw paths into the writable dirs the child may
+    # write (Low-Integrity relabel), matching `sandbox_win.run_sandboxed`; in
+    # `read-only` mode dynamic writes never grant the child write access.
+    writable = tuple(Path(p) for p in (writable_dirs or ()))
+    extra = tuple(Path(p) for p in (extra_rw_paths or ()) if p is not None)
+    if sandbox_mode != "read-only" and extra:
+        writable = tuple(dict.fromkeys((*writable, *extra)))
+    # Defensively keep only well-formed ports (the strict fail-closed check
+    # already ran in `sandbox.wrap`).
+    try:
+        ports = sandbox_win._sanitize_ports(allowed_loopback_ports)
+    except Exception:
+        ports = ()
+    del ports  # recorded; no per-port kernel filtering without AppContainer
     try:
         rc, out, err, _elapsed, stopped = sandbox_win._run_nt(
             list(command), cwd=Path(cwd), env=full_env,
             timeout=timeout or None, idle_timeout=idle_timeout,
             max_output=max_output, stdin_text=stdin_text,
             cancel_event=cancel_event,
-            writable_dirs=tuple(Path(p) for p in (writable_dirs or ())),
+            writable_dirs=writable,
             sandbox_mode=sandbox_mode)
     except Exception as exc:            # sandbox unavailable at dispatch time
         return None, str(exc), "error", time.monotonic() - started
@@ -312,6 +474,8 @@ def run(command, *, cwd, timeout: float | None = None,
         writable_dirs: tuple = (),
         bin_dirs: tuple | list | None = None,
         sandbox_mode: str = "workspace-write",
+        sandbox_extra_rw: tuple = (),
+        sandbox_loopback_ports: tuple[int, ...] = (),
         ) -> tuple[int | None, str, str, float]:
     """Run `command` and return (returncode, output, stopped, seconds).
 
@@ -337,6 +501,10 @@ def run(command, *, cwd, timeout: float | None = None,
     `sandbox_mode` (Windows sandbox only) is "read-only" or "workspace-write":
     in "read-only" mode the project root is NOT relabeled Low Integrity, so the
     child cannot write the workspace.
+    `sandbox_extra_rw` / `sandbox_loopback_ports` (Windows sandbox only,
+    WP-8502b) are the dynamic per-command grants: extra directories to relabel
+    writable and the exact loopback ports a `CAT_LOCAL_SERVICE` command may
+    reach, forwarded to the Windows sandbox backend.
     `bin_dirs` overrides the legacy venv PATH probe with a resolved
     environment's bin directories (see `env_resolve.command_env`).
     """
@@ -348,7 +516,10 @@ def run(command, *, cwd, timeout: float | None = None,
             command, cwd=cwd, timeout=timeout, idle_timeout=idle_timeout,
             max_output=max_output, env=env, stdin_text=stdin_text,
             cancel_event=cancel_event, writable_dirs=writable_dirs,
-            bin_dirs=bin_dirs, sandbox_mode=sandbox_mode)
+            bin_dirs=bin_dirs, sandbox_mode=sandbox_mode,
+            extra_rw_paths=tuple(Path(p) for p in (sandbox_extra_rw or ())
+                                 if p is not None),
+            allowed_loopback_ports=tuple(sandbox_loopback_ports or ()))
     timeout = float(timeout or 0)
     idle_timeout = float(idle_timeout or 0)
     cap = max(200, int(max_output or 8000))
@@ -360,11 +531,16 @@ def run(command, *, cwd, timeout: float | None = None,
         # Its own session lets us signal the whole group on timeout.
         kwargs["start_new_session"] = True
     try:
+        child_env = with_venv_path(env, cwd, bin_dirs=bin_dirs)
+        if os.name == "nt" and not shell and isinstance(command, (list, tuple)):
+            # WP-8104: resolve .cmd/.exe/.bat shims via PATHEXT against the
+            # child's own PATH (a scrubbed env may have dropped PATHEXT).
+            command = resolve_executable(command, child_env, cwd)
         p = subprocess.Popen(
             command, cwd=str(cwd),
             stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            shell=shell, env=with_venv_path(env, cwd, bin_dirs=bin_dirs),
+            shell=shell, env=child_env,
             **kwargs)
     except (OSError, ValueError) as e:
         return None, str(e), "error", time.monotonic() - started

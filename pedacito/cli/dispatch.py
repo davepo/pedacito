@@ -8,6 +8,7 @@ from importlib import import_module
 from pathlib import Path
 
 from .common import *  # noqa: F401, F403
+from . import registry as _registry
 
 _RUNTIME = None
 _RUNTIME_DEFAULTS = None
@@ -15,7 +16,7 @@ _RUNTIME_MODULES = ()
 _SKIP_OVERRIDE_NAMES = frozenset({
     "main", "_main", "build_parser", "_compat", "common", "parser",
     "formatters", "cmd_run", "cmd_models", "cmd_state", "cmd_ops",
-    "cmd_tools", "dispatch",
+    "cmd_tools", "cmd_campaign", "dispatch",
 })
 
 
@@ -32,6 +33,40 @@ def _ask_reply_for_stdout(reply: str, applied: bool) -> str:
     """Drop edit-protocol output after application, retaining any prose."""
     text = str(reply or "")
     return text.split("--- FILE:", 1)[0].rstrip() if applied else text
+
+
+def _resolve_ask_task(args):
+    """Fill ``args.task`` from ``--task-file`` (or stdin for '-') when given.
+
+    Returns None on success, or an exit code (2) when neither a task nor a
+    readable task file is available. ``-t`` wins when both are given.
+    """
+    task = str(getattr(args, "task", "") or "").strip()
+    if task:
+        args.task = task
+        return None
+    path = getattr(args, "task_file", None)
+    if not path:
+        print("ERROR: `ask` needs a task: pass -t TEXT or --task-file PATH.",
+              file=sys.stderr)
+        return 2
+    try:
+        if str(path) == "-":
+            text = sys.stdin.read()
+        else:
+            text = Path(path).expanduser().read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"ERROR: cannot read --task-file {path}: {exc}", file=sys.stderr)
+        return 2
+    except UnicodeDecodeError as exc:
+        print(f"ERROR: --task-file {path} is not UTF-8: {exc}", file=sys.stderr)
+        return 2
+    text = text.strip()
+    if not text:
+        print(f"ERROR: --task-file {path} is empty.", file=sys.stderr)
+        return 2
+    args.task = text
+    return None
 
 
 def _sync_runtime_overrides():
@@ -70,6 +105,7 @@ def _load_runtime():
         import_module(".cmd_state", __package__),
         import_module(".cmd_ops", __package__),
         import_module(".cmd_tools", __package__),
+        import_module(".cmd_campaign", __package__),
     ]
     namespace = {}
     for module in modules:
@@ -89,6 +125,17 @@ def _load_runtime():
     _RUNTIME_MODULES = tuple(runtime_modules)
     _sync_runtime_overrides()
     return _RUNTIME
+
+
+def _resolve_handler(cmd):
+    """The registered handler for ``cmd`` (WP-8203b).
+
+    The registry names each handler explicitly; resolution goes through the
+    synced runtime namespace at call time, so monkeypatch overrides applied
+    to ``pedacito.cli`` behave exactly as they did with the old inline
+    dispatch tables."""
+    _module, name = _registry.COMMAND_HANDLERS[cmd]
+    return globals()[name]
 
 
 def _resume_from_session_store(root, mode: str, ref: str) -> str:
@@ -326,7 +373,7 @@ def _main(argv=None) -> int:
         from .. import recipes as recipes_mod
         if getattr(args, "recipe_action", "") in ("list", "show") \
                 or getattr(args, "dry_run", False):
-            return _cmd_recipe(args)
+            return _resolve_handler("recipe")(args)
         try:
             _prepare_recipe_run(args)
         except recipes_mod.RecipeError as exc:
@@ -400,26 +447,17 @@ def _main(argv=None) -> int:
         print(json.dumps(rpc_mod.describe(), indent=2))
         return 0
 
-    # Recovery is a local journal operation: no config, model or index is
-    # needed, and even the preview must work while another run holds the lock.
-    if args.cmd == "recover":
-        return _cmd_recover(args)
-
-    # Imports are offline and read-only unless the caller explicitly opts in.
-    if args.cmd == "import":
-        return _cmd_import(args)
-
-    # The daemon is loopback-only and needs no model/config/index to answer
-    # `status`, `sessions` or `stop`: it must exit 0 cleanly offline.
-    if args.cmd == "daemon":
-        return _cmd_daemon(args)
-
-    # `agents` supervises a live daemon over loopback (offline == empty list /
-    # "daemon not running"); `sessions` is the unified SessionStore picker.
-    if args.cmd in ("agents", "sessions"):
-        if args.cmd == "sessions":
-            return _cmd_sessions(args)
-        return _cmd_agents(args)
+    # Early offline dispatch (WP-8203b): these commands need no config, model
+    # or index. Recovery is a local journal operation (even the preview must
+    # work while another run holds the lock); imports are offline and
+    # read-only unless the caller opts in; daemon/agents/sessions are
+    # loopback-only and must exit 0 cleanly offline; worktree/update/deps/
+    # dataset/train/distill/bundle/setup/profile own their lightweight local
+    # reads and must work on a machine with no valid config. Handlers come
+    # from the explicit registry, resolved through the synced runtime
+    # namespace so monkeypatch overrides keep working.
+    if args.cmd in _registry.EARLY_COMMANDS:
+        return _resolve_handler(args.cmd)(args)
 
     # `acp` owns stdout for JSON-RPC 2.0. Point every human line at stderr
     # before config/index work starts, so not even setup chatter can corrupt
@@ -450,96 +488,34 @@ def _main(argv=None) -> int:
                     browser_only=getattr(args, "browser_only", False))
         return 0
 
-    if args.cmd == "worktree":
-        return _cmd_worktree(args)
     # Workflows/workspaces are inert local data: list/validate/status need no
     # model or index, but run/resume/index load a (light) config inside their
     # handler, so an invalid `.pedacito.toml` must still surface a clean
     # config error instead of an unhandled traceback (R2-05).
-    if args.cmd in ("workflow", "workspace", "diagnose", "diag"):
+    if args.cmd in _registry.GUARDED_EARLY_COMMANDS:
         try:
-            if args.cmd == "workflow":
-                return _cmd_workflow(args)
-            if args.cmd == "workspace":
-                return _cmd_workspace(args)
-            return _cmd_diagnose(args)
+            return _resolve_handler(args.cmd)(args)
         except ConfigError as e:
             print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
             return 2
-    # `update` needs no model, index or vram budget -- and must work on a
-    # machine with no config at all (the opt-out then comes from env/user cfg).
-    if args.cmd == "update":
-        return _cmd_update(args)
-    # `deps` needs no model, index or vram -- and works with no config at all
-    # (install-method detection is purely local).
-    if args.cmd == "deps":
-        return _cmd_deps(args)
-    # Data export and foundry operations own their lightweight config reads;
-    # dataset construction is fully offline and does not require a model.
-    if args.cmd == "dataset":
-        return _cmd_dataset(args)
-    if args.cmd == "train":
-        return _cmd_train(args)
-    if args.cmd == "distill":
-        return _cmd_distill(args)
-    # `models` and `profile` read hardware/measurement state and must work on
-    # a machine with no valid config (they only inspect the active profile).
-    if args.cmd == "bundle":
-        return _cmd_bundle(args)
-    if args.cmd == "setup":
-        return _cmd_setup(args)
     if args.cmd == "models":
         action = getattr(args, "action", "show")
         if action == "list":  # BUG-001: `models list` is an alias of `show`
             action = "show"
-        if action == "scan":
-            return _cmd_models_scan(args)
-        if action == "refresh":
-            return _cmd_models_refresh(args)
-        if action == "pull":
-            return _cmd_models_pull(args)
-        if action == "serve":
-            return _cmd_models_serve(args)
-        if action == "pack":
-            return _cmd_models_pack(args)
         # `show` prints the available/configured models with the active
-        # profile's tuned numbers.
-        return _cmd_models_show(args)
-    if args.cmd == "profile":
-        return _cmd_profile(args)
+        # profile's tuned numbers; it is also the fall-through default.
+        name = _registry.MODELS_ACTION_HANDLERS.get(action, "_cmd_models_show")
+        return globals()[name](args)
     if args.cmd == "profiles":
         try:
-            return _cmd_profiles(args, _light_config(args))
+            return _resolve_handler("profiles")(args, _light_config(args))
         except ConfigError as e:
             print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
             return 2
-    light = {"prune": _cmd_prune, "reset": _cmd_reset, "memory": _cmd_memory,
-              "trust": _cmd_trust, "pkg": _cmd_pkg,
-             "create-skill": _cmd_create_skill,
-             "tests": _cmd_tests,
-             "webcheck": _cmd_webcheck, "domcheck": _cmd_domcheck,
-             "skills": _cmd_skills, "plan": _cmd_plan,
-             "autopsy": _cmd_autopsy, "debug-report": _cmd_debug_report,
-             "tools": _cmd_tools,
-             "prompt": _cmd_prompt,
-             "codemod": _cmd_codemod, "workflow": _cmd_workflow,
-             "redteam": _cmd_redteam, "artifacts": _cmd_artifacts,
-             "rename": _cmd_rename,
-             "undo": _cmd_undo, "checkpoints": _cmd_checkpoints,
-             "checkout": _cmd_checkout, "tree": _cmd_tree,
-             "export": _cmd_export, "context": _cmd_context,
-             "history": _cmd_history,
-             "parsers": _cmd_parsers,
-             "serve": _cmd_serve, "procs": _cmd_procs, "lsp": _cmd_lsp,
-             "connect": _cmd_connect,
-             "mcp": _cmd_mcp, "image": _cmd_image, "commit": _cmd_commit,
-             "schedule": _cmd_schedule, "watch": _cmd_watch,
-             "pr": _cmd_pr, "issue": _cmd_issue, "review": _cmd_review,
-             "fix-ci": _cmd_fix_ci, "tune": _cmd_tune,
-             "scorecard": _cmd_scorecard, "audit": _cmd_audit}
-    if args.cmd in light:
+    # The light commands: handler(args), ConfigError -> exit 2 (registry).
+    if args.cmd in _registry.LIGHT_COMMANDS:
         try:
-            return light[args.cmd](args)
+            return _resolve_handler(args.cmd)(args)
         except ConfigError as e:
             print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
             return 2
@@ -563,7 +539,7 @@ def _main(argv=None) -> int:
     # full config (and therefore the server settings) inside _cmd_bench.
     if args.cmd == "bench":
         try:
-            return _cmd_bench(args)
+            return _resolve_handler("bench")(args)
         except ConfigError as e:
             print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
             return 2
@@ -591,7 +567,7 @@ def _main(argv=None) -> int:
     # before `_config` so a missing --config/--path gets a helpful message
     # instead of the loader's "does not exist" error.
     if args.cmd == "config" and getattr(args, "upgrade", False):
-        return _cmd_config(args, None)
+        return _resolve_handler("config")(args, None)
 
     try:
         cfg = _config(args)
@@ -599,14 +575,59 @@ def _main(argv=None) -> int:
         print(f"Config error: {e}", file=sys.stderr)
         return 2
 
+    no_think = bool(getattr(args, "no_think", False))
     cli_effort = getattr(args, "effort", None)
-    if cli_effort:
+    inline_profile_think = getattr(cfg, "_inline_profile_thinking", "")
+    raw_think = "off" if no_think else (cli_effort or inline_profile_think or None)
+    if raw_think:
+        from .. import thinking as thinking_mod
         from ..llm.client import resolve_effective_effort
-        cfg._cli_effort = cli_effort
-        cfg.reasoning_effort = resolve_effective_effort(
-            cfg, cli_effort=cli_effort)
+        from ..llm.thinking_wire import resolve_requested_thinking_level
+
+        norm_think = thinking_mod.normalize_level(raw_think)
+        raw_model = str(getattr(cfg, "model", "") or "")
+        clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
+        spec = thinking_mod.resolve_thinking_spec(
+            clean_model or raw_model,
+            base_url=str(getattr(cfg, "base_url", "") or ""),
+            provider=str(getattr(cfg, "provider", "") or ""),
+            server_kind=str(getattr(cfg, "server_kind", "") or ""),
+            cfg=cfg,
+        )
+        if norm_think == "default":
+            effective_think = "default"
+        else:
+            capped = resolve_requested_thinking_level(
+                cfg, thinking_level=norm_think)
+            effective_think = (
+                spec.clamp_level(capped) if spec.supports_thinking else capped
+            )
+
+        src = ("--no-think" if no_think
+               else ("--think" if cli_effort else "profile:level"))
+        cfg.thinking_level = effective_think
+        cfg.disable_thinking = (effective_think == "off")
+        if cli_effort or no_think:
+            legacy_arg = "off" if no_think else cli_effort
+            if legacy_arg == "xhigh":
+                legacy_arg = "max"
+            elif legacy_arg == "on":
+                legacy_arg = "default"
+            cfg._cli_effort = legacy_arg
+            if legacy_arg == "default":
+                cfg.reasoning_effort = "default"
+            else:
+                cfg.reasoning_effort = resolve_effective_effort(
+                    cfg, cli_effort=legacy_arg)
+        else:
+            cfg.reasoning_effort = (
+                "max" if effective_think == "xhigh"
+                else ("default" if effective_think == "on" else effective_think)
+            )
         try:
-            cfg.sources["reasoning_effort"] = "--effort"
+            cfg.sources["thinking_level"] = src
+            cfg.sources["disable_thinking"] = src
+            cfg.sources["reasoning_effort"] = src
         except Exception:
             pass
 
@@ -628,6 +649,14 @@ def _main(argv=None) -> int:
         if hasattr(args, "review"):
             args.review = False
 
+    # WP-8106: `ask --task-file PATH` (or '-') reads the task from a file/stdin
+    # so long tasks never fight PowerShell quoting. Resolve it into args.task
+    # before the background submit or the foreground run reads it.
+    if args.cmd == "ask":
+        code = _resolve_ask_task(args)
+        if code is not None:
+            return code
+
     # `ask`/`auto`/`new --background` submit to the daemon and print the
     # session id immediately: no client, index build or model load here.
     if getattr(args, "background", False) and args.cmd in ("ask", "auto", "new"):
@@ -635,7 +664,7 @@ def _main(argv=None) -> int:
 
     try:
         if args.cmd == "config":
-            return _cmd_config(args, cfg)
+            return _resolve_handler("config")(args, cfg)
 
         if args.cmd == "tui":
             from .. import tui as tui_mod
@@ -645,9 +674,6 @@ def _main(argv=None) -> int:
             except (OSError, ValueError) as e:
                 print(f"ERROR: {e}", file=sys.stderr)
                 return 2
-            if getattr(args, "no_think", False):
-                cfg.disable_thinking = True
-                cfg.sources["disable_thinking"] = "--no-think"
             if getattr(args, "apply", True):
                 try:
                     workspace.acquire_lock(root)
@@ -673,12 +699,13 @@ def _main(argv=None) -> int:
             return tui_mod.run_tui(
                 root, cfg, initial_task=str(getattr(args, "task", "") or ""),
                 initial_images=cli_images,
+                apply=bool(getattr(args, "apply", True)),
                 headless=headless, stdin=sys.stdin, stdout=sys.stdout,
                 lang=getattr(args, "lang", None),
                 screen_reader=screen_reader)
 
         if args.cmd == "calibrate":
-            return _cmd_calibrate(args, cfg)
+            return _resolve_handler("calibrate")(args, cfg)
 
         if args.cmd == "eval":
             from .. import evalrun
@@ -915,6 +942,7 @@ def _main(argv=None) -> int:
                     keep_going=args.keep_going,
                     design=bool(getattr(args, "design", False)),
                     no_complex=bool(getattr(args, "no_complex", False)),
+                    no_git=bool(getattr(args, "no_git", False)),
                     auto_install=bool(getattr(args, "auto_install", False)
                                       or cfg.auto_install_deps),
                     log_command="command: " + " ".join(sys.argv))
@@ -987,7 +1015,13 @@ def _main(argv=None) -> int:
         events_mod.attach(client, elog)
         elog.emit("session_start", cmd=args.cmd, model=cfg.model,
                   tier=cfg.active_tier, pack=prompts_pack(cfg),
-                  fingerprint=prompts_fingerprint(cfg))
+                  fingerprint=prompts_fingerprint(cfg),
+                  # WP-8106: record whether auto-fit sized this run's budgets
+                  # and the effective context window + its provenance.
+                  auto_fit=bool(getattr(cfg, "auto_fit", True)),
+                  context_tokens=int(getattr(cfg, "context_tokens", 0) or 0),
+                  context_origin=(getattr(cfg, "sources", None) or {}).get(
+                      "context_tokens", "default"))
         hooks_mod.fire(cfg, _root(args), "session_start", cmd=args.cmd) \
             if hooks_mod.has_hooks(cfg, "session_start", _root(args)) else None
 
@@ -1038,7 +1072,8 @@ def _main(argv=None) -> int:
             cfg._force_tools = forced
 
         if args.cmd == "explain":
-            return _cmd_explain(args, client, agent, images=cli_images or None)
+            return _resolve_handler("explain")(args, client, agent,
+                                                 images=cli_images or None)
 
         def _run_task_inner(task: str, apply=None, refine=None, plan=None):
             """Execute one task end to end through the shared inner loop.
@@ -1153,12 +1188,14 @@ def _main(argv=None) -> int:
 
         if args.cmd == "acp":
             # Agent Client Protocol bridge over the exact same warm engine.
-            return cmd_acp(args, cfg, client, idx, root, locals_ref,
-                           run, save_checkpoint, elog)
+            return _resolve_handler("acp")(args, cfg, client, idx, root,
+                                           locals_ref, run, save_checkpoint,
+                                           elog)
         if args.cmd == "rpc" or getattr(args, "rpc", False):
             # machine-client transport instead of the terminal REPL
-            return _cmd_rpc(args, cfg, client, idx, root, locals_ref,
-                            run, save_checkpoint, elog)
+            return _resolve_handler("rpc")(args, cfg, client, idx, root,
+                                           locals_ref, run, save_checkpoint,
+                                           elog)
 
         if args.cmd == "auto" and _auto_mode_nudge(args, root):
             # The user accepted the nudge: run the very same prompt as a
@@ -1380,12 +1417,14 @@ def _main(argv=None) -> int:
                 str(getattr(args, "task", "") or "auto plan run")).start()
             locals_ref["mirror"] = mirror
             try:
+                auto_handler = _resolve_handler("auto")
                 try:
-                    code = _cmd_auto(args, cfg, client, idx, root, mirror=mirror)
+                    code = auto_handler(args, cfg, client, idx, root,
+                                        mirror=mirror)
                 except TypeError as exc:
                     if "mirror" not in str(exc):
                         raise
-                    code = _cmd_auto(args, cfg, client, idx, root)
+                    code = auto_handler(args, cfg, client, idx, root)
             finally:
                 _close_session_mirror(locals_ref)
                 _clear_forced_tools(cfg)
@@ -1408,7 +1447,8 @@ def _main(argv=None) -> int:
                 str(getattr(args, "condition", "") or "goal")).start()
             locals_ref["mirror"] = mirror
             try:
-                code = _cmd_goal(args, cfg, client, idx, root, mirror=mirror)
+                code = _resolve_handler("goal")(args, cfg, client, idx, root,
+                                                mirror=mirror)
             finally:
                 _close_session_mirror(locals_ref)
                 run_summary = events_mod.end_run()

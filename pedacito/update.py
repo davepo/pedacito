@@ -124,8 +124,8 @@ def release_channel(cfg=None) -> str:
             return channel
     try:
         import tomllib
-        with open(config_mod.USER_CONFIG, "rb") as fh:
-            data = tomllib.load(fh)
+        data = tomllib.loads(config_mod.USER_CONFIG.read_text(
+            encoding="utf-8-sig"))
         value = (data.get("universal") or {}).get("update_channel")
         if isinstance(value, str) and value.strip().lower() in _CHANNELS:
             return value.strip().lower()
@@ -490,8 +490,8 @@ def updates_enabled(cfg=None) -> bool:
         return bool(getattr(cfg, "check_for_updates", True))
     try:
         import tomllib
-        with open(config_mod.USER_CONFIG, "rb") as fh:
-            data = tomllib.load(fh)
+        data = tomllib.loads(config_mod.USER_CONFIG.read_text(
+            encoding="utf-8-sig"))
         val = (data.get("universal") or {}).get("check_for_updates")
         if isinstance(val, bool):
             return val

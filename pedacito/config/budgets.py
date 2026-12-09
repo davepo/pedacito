@@ -6,6 +6,7 @@ re-exported from `pedacito.config`, so existing imports keep working.
 
 from __future__ import annotations
 
+import copy
 import sys
 
 from .. import kvcache as kv_cache_mod
@@ -24,42 +25,370 @@ def _live(name):
     return getattr(_cfg_pkg, name)
 
 
+def _calibrate_command(cfg: Config) -> str:
+    """The actionable re-measure command for this config's active profile."""
+    profile = str(getattr(cfg, "active_profile", "") or "").strip()
+    return (f"`pdc calibrate --profile {profile}`" if profile
+            else "`pdc calibrate`")
+
+
+def _context_pin_vram_warning(cfg: Config) -> str:
+    """CFG-02: an explicit context pin that VRAM cannot hold, with a fix hint.
+
+    A pinned window far above ``hardware_context_tokens`` spills the K/V cache
+    to system RAM (tokens/sec collapse) instead of failing loudly, so name
+    the mismatch and how to correct it. Returns "" when the pin fits, the
+    model size is unknown, or the VRAM figure describes a remote LAN server
+    rather than the machine serving the model."""
+    vram = int(getattr(cfg, "vram_gb", 0) or 0)
+    size = int(getattr(cfg, "model_size_bytes", 0) or 0)
+    if vram <= 0 or size <= 0:
+        return ""
+    if not _is_explicit_limit(cfg.sources.get("context_tokens", "default")):
+        return ""
+    try:
+        ctx = int(getattr(cfg, "context_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        return ""
+    if ctx <= 0:
+        return ""
+    # CFG-04: `auto_clamp_context` sizes this run to the hardware before any
+    # request goes out, so the "the KV cache will spill" warning would
+    # contradict the effective window the resolved listing shows right below.
+    if bool(getattr(cfg, "auto_clamp_context", False)) \
+            and oversized_context_pin(cfg):
+        return ""
+    # `[universal] vram_gb` describes the CLIENT; on a LAN/Tailscale server it
+    # says nothing about the serving machine unless the profile pinned it.
+    host = _endpoints._hostname(cfg.base_url)
+    is_loopback = host in _endpoints._LOCAL_HOSTS
+    is_lan = (not is_loopback) and _endpoints._endpoint_is_local(
+        cfg.base_url, getattr(cfg, "provider", ""))
+    vram_src = str((getattr(cfg, "sources", None) or {}).get(
+        "vram_gb", "default"))
+    vram_on_profile = (("profile " in vram_src and "explicit" in vram_src)
+                       or vram_src.startswith(("--", "env ")))
+    if is_lan and not vram_on_profile:
+        return ""
+    try:
+        hw_ctx = hardware_context_tokens(
+            vram, size, cfg.k_cache_quant, cfg.v_cache_quant,
+            int(cfg.kv_cache_bytes_per_token or 0))
+    except (ConfigError, TypeError, ValueError):
+        return ""
+    if hw_ctx <= 0 or ctx <= hw_ctx:
+        return ""
+    # C5-M1: `pdc calibrate` measures the model and writes a model card; it
+    # never edits config.toml, so it cannot lower an explicit pin. Point the
+    # user at the file that actually holds the value instead.
+    return (f"configured context_tokens is pinned to {ctx:,} but {vram} GB "
+            f"VRAM fits about {hw_ctx:,} tokens for this model; the KV cache "
+            f"will spill to system RAM and tokens/sec will drop. Remove the "
+            f"context_tokens pin (or lower it to ~{hw_ctx:,}) in config.toml "
+            f"and let auto-fit size the window. Set "
+            f"`auto_clamp_context = true` to clamp this run's effective "
+            f"window in memory instead (config.toml is never rewritten)")
+
+
+# CFG-02: a pin more than this many times the local VRAM estimate is treated
+# as stale when `auto_clamp_context` asks for the clamp.
+CONTEXT_CLAMP_RATIO = 2.0
+
+# C2-B13: a pin at or below this is the old server-probed 4096 shape left by
+# imports; anything larger is treated as a deliberate (smaller) explicit cap.
+LEGACY_TINY_PIN_TOKENS = 4096
+
+
+def _vram_describes_remote(cfg: Config) -> bool:
+    """True when `vram_gb` is the CLIENT's figure, not the serving machine's.
+
+    `[universal] vram_gb` says nothing about a LAN/Tailscale server unless the
+    profile itself pinned it (the same rule auto_fit and the pin warning use).
+    """
+    host = _endpoints._hostname(cfg.base_url)
+    is_loopback = host in _endpoints._LOCAL_HOSTS
+    is_lan = (not is_loopback) and _endpoints._endpoint_is_local(
+        cfg.base_url, getattr(cfg, "provider", ""))
+    vram_src = str((getattr(cfg, "sources", None) or {}).get(
+        "vram_gb", "default"))
+    vram_on_profile = (("profile " in vram_src and "explicit" in vram_src)
+                       or vram_src.startswith(("--", "env ")))
+    return bool(is_lan and not vram_on_profile)
+
+
+def hardware_context_estimate(cfg: Config) -> int:
+    """Context tokens the LOCAL VRAM estimate holds for cfg's model, or 0.
+
+    0 means "can't tell": hosted API, unknown model size, no VRAM figure, a
+    LAN server whose VRAM belongs to the client, or weights that do not fit.
+    """
+    try:
+        if _live("is_hosted")(cfg):
+            return 0
+    except Exception:
+        pass
+    vram = int(getattr(cfg, "vram_gb", 0) or 0)
+    size = int(getattr(cfg, "model_size_bytes", 0) or 0)
+    if vram <= 0 or size <= 0 or _vram_describes_remote(cfg):
+        return 0
+    try:
+        return hardware_context_tokens(
+            vram, size, cfg.k_cache_quant, cfg.v_cache_quant,
+            int(cfg.kv_cache_bytes_per_token or 0))
+    except (ConfigError, TypeError, ValueError):
+        return 0
+
+
+def oversized_context_pin(cfg: Config,
+                          ratio: float = CONTEXT_CLAMP_RATIO) -> bool:
+    """CFG-02: is an explicit context pin beyond `ratio` x the VRAM estimate?"""
+    if not _is_explicit_limit(cfg.sources.get("context_tokens", "default")):
+        return False
+    hw_ctx = hardware_context_estimate(cfg)
+    try:
+        ctx = int(getattr(cfg, "context_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if hw_ctx <= 0 or ctx <= 0:
+        return False
+    return ctx > hw_ctx * float(ratio)
+
+
+def clamp_context_to_hardware(cfg: Config, *,
+                              ratio: float = CONTEXT_CLAMP_RATIO,
+                              force: bool = False) -> int:
+    """CFG-02: opt-in clamp of a wildly oversized context pin.
+
+    Applies only when ``cfg.auto_clamp_context`` is on (or ``force``), the
+    pin came from a user/config source, and it exceeds the local VRAM estimate
+    by more than ``ratio`` (2x by default). The EFFECTIVE ``context_tokens``
+    is lowered in memory for this process; `config.toml` on disk is never
+    rewritten, so the pin is not silently lost. Returns the tokens removed
+    (0 = untouched).
+    """
+    if not (force or bool(getattr(cfg, "auto_clamp_context", False))):
+        return 0
+    if not oversized_context_pin(cfg, ratio=ratio):
+        return 0
+    hw_ctx = hardware_context_estimate(cfg)
+    before = int(cfg.context_tokens)
+    if hw_ctx <= 0 or hw_ctx >= before:
+        return 0
+    cfg.context_tokens = hw_ctx
+    cfg.sources["context_tokens"] = (
+        "auto-fit (auto_clamp_context, in memory only)")
+    return before - hw_ctx
+
+
 def budget_warnings(cfg: Config) -> list[str]:
     """Check token/character budgets against `context_tokens`. Returns
-    warnings (empty = fits); never raises."""
+    warnings (empty = fits); never raises.
+
+    CFG-01: these run BEFORE `auto_fit` in the config/calibrate path, so a
+    raw tier/default value is compared with the window even though auto-fit
+    resolves it one step later -- and the post-fit listing below then showed
+    the opposite numbers. The overflow checks therefore use the values
+    auto-fit WOULD resolve (a side-effect-free projection) while a user's
+    explicit pin is always reported as written.
+    """
     w: list[str] = []
     # Hosted APIs have no local window: context_tokens is a budget there, so
     # the "cannot fit" warnings would only be noise.
     if _live("is_hosted")(cfg):
         return w
-    usable = cfg.context_tokens - cfg.reserve_tokens
-    if usable <= 0:
-        w.append(f"reserve_tokens ({cfg.reserve_tokens}) leaves nothing of "
-                 f"context_tokens ({cfg.context_tokens}) for prompts; lower "
-                 f"reserve_tokens or raise context_tokens")
+    # WP-8106: an image-generator profile has no text window to fit -- the
+    # text-context budget warnings would only be noise there too.
+    if str(getattr(cfg, "modality", "") or "").strip().lower() == "image":
         return w
-    if cfg.max_tokens_answer > cfg.context_tokens:
-        w.append(f"max_tokens_answer ({cfg.max_tokens_answer}) exceeds "
-                 f"context_tokens ({cfg.context_tokens}); the answer will be "
+    try:
+        from .. import imagegen
+        if imagegen.profile_is_image_model(cfg):
+            return w
+    except Exception:
+        pass
+    expected = _post_auto_fit_values(cfg)
+    ctx = _effective_context_tokens(cfg, expected)
+    reserve = _budget_value(cfg, expected, "reserve_tokens")
+    usable = ctx - reserve
+    if usable <= 0:
+        w.append(f"reserve_tokens ({reserve}) leaves nothing of "
+                 f"context_tokens ({ctx}) for prompts; lower "
+                 f"reserve_tokens or raise context_tokens (or run "
+                 f"{_calibrate_command(cfg)} to re-measure the window)")
+        return w
+    # WP-8106: a stale explicit context pin (e.g. a server-probed 4096 written
+    # into a profile at import time) is called out loudly instead of silently
+    # starving every prompt.
+    if _is_explicit_limit(cfg.sources.get("context_tokens", "default")):
+        # The "barely fits" check uses the reserve exactly as configured: it
+        # describes the pin the user wrote, even though auto-fit will shrink a
+        # default reserve before a run.
+        raw_reserve = int(getattr(cfg, "reserve_tokens", 0) or 0)
+        if ctx <= raw_reserve + 1024:
+            w.append(
+                f"context_tokens ({ctx}) is an explicit pin "
+                f"that leaves at most 1024 tokens beyond reserve_tokens "
+                f"({raw_reserve}); prompts will barely fit. Raise "
+                f"context_tokens to the server's real window, or remove the "
+                f"pin and let auto-fit / `pedacito calibrate` size it")
+        card = getattr(cfg, "_card", None)
+        card_ctx = 0
+        if isinstance(card, dict):
+            try:
+                card_ctx = int((card.get("choices") or {}).get(
+                    "context_tokens") or 0)
+            except (TypeError, ValueError):
+                card_ctx = 0
+        if card_ctx > 0 and ctx < card_ctx:
+            # CFG-02: `[universal] context_tokens = 8192` is inherited, not an
+            # explicit per-profile pin; calling it "an explicit stale pin"
+            # told the user to remove a pin they never wrote in the profile.
+            if _context_pin_scope(cfg) == "profile":
+                # C2-B13: "stale" is reserved for a legacy tiny pin (a
+                # server-probed 4096 left in an imported profile). A larger
+                # explicit pin below the card window is usually a deliberate
+                # memory/speed cap, so describe it neutrally instead.
+                if ctx <= LEGACY_TINY_PIN_TOKENS:
+                    w.append(
+                        f"explicit context_tokens ({ctx}) is below the "
+                        f"calibrated model-card window ({card_ctx}); the pin "
+                        f"is stale. Remove it, or run `pedacito calibrate "
+                        f"--recalibrate` to refresh it")
+                else:
+                    w.append(
+                        f"explicit context_tokens ({ctx}) is smaller than the "
+                        f"calibrated model-card window ({card_ctx}); this is a "
+                        f"deliberate smaller cap. Raise it to {card_ctx}, or "
+                        f"remove it so the card / auto-fit sizes the window")
+            else:
+                w.append(
+                    f"default context_tokens ({ctx}) is below the calibrated "
+                    f"model-card window ({card_ctx}); it is inherited from the "
+                    f"universal/default settings, not pinned in the profile. "
+                    f"Raise it, or remove it so the card / auto-fit sizes it")
+        mismatch = _context_pin_vram_warning(cfg)
+        if mismatch:
+            w.append(mismatch)
+    answer = _budget_value(cfg, expected, "max_tokens_answer")
+    if answer > ctx:
+        w.append(f"max_tokens_answer ({answer}) exceeds "
+                 f"context_tokens ({ctx}); the answer will be "
                  f"cut off by the server no matter what pedacito asks for")
-    if cfg.max_tokens_step > usable:
-        w.append(f"max_tokens_step ({cfg.max_tokens_step}) exceeds the usable "
+    # CFG-01: auto-fit always reallocates the step/map/source budgets to the
+    # window, so these checks report the projected values (never the raw
+    # default that the resolved listing below replaces).
+    step = _projected_value(cfg, expected, "max_tokens_step")
+    if step > usable:
+        w.append(f"max_tokens_step ({step}) exceeds the usable "
                  f"window (context_tokens - reserve_tokens = {usable}); a "
                  f"gather step can never finish before the window runs out")
     # ~4 chars/token is the BUDGETING ratio the tier presets and auto_fit are
     # tuned with; fit checks on live prompts use the client's calibrated ratio
     # (llm.CHARS_PER_TOKEN = 3.6 until `--doctor` measures the real one).
-    gathered_tok = cfg.max_gathered_chars // 4
-    map_tok = cfg.flat_map_token_budget
-    step_headroom = max(cfg.max_tokens_step, cfg.max_tokens_summary)
+    gathered_chars = _projected_value(cfg, expected, "max_gathered_chars")
+    gathered_tok = gathered_chars // 4
+    map_tok = _projected_value(cfg, expected, "flat_map_token_budget")
+    summary = _projected_value(cfg, expected, "max_tokens_summary")
+    step_headroom = max(step, summary)
     if map_tok + gathered_tok + step_headroom > usable:
         w.append(f"flat_map_token_budget ({map_tok}) + gathered source "
                  f"(~{gathered_tok} tok from max_gathered_chars="
-                 f"{cfg.max_gathered_chars}) + one step (~{step_headroom} tok) "
+                 f"{gathered_chars}) + one step (~{step_headroom} tok) "
                  f"overflows the usable window ({usable} tok). Lower "
                  f"max_gathered_chars or flat_map_token_budget, or raise "
                  f"context_tokens if your server really has more room.")
     return w
+
+
+def _budget_value(cfg: Config, expected: Config | None, key: str):
+    """The value a warning should report for `key`.
+
+    A user's explicit value is reported exactly as written (so an impossible
+    pin is still called out); a default/preset/model-card value uses the
+    post-auto-fit projection, because that is what the run will use.
+    """
+    if expected is None or _is_user_budget(cfg, key):
+        return getattr(cfg, key)
+    return getattr(expected, key)
+
+
+def _projected_value(cfg: Config, expected: Config | None, key: str):
+    """Post-auto-fit value for a budget auto_fit always reallocates."""
+    if expected is None:
+        return getattr(cfg, key)
+    return getattr(expected, key)
+
+
+def _is_user_budget(cfg: Config, key: str) -> bool:
+    """CFG-01: True only for a value the user really chose.
+
+    Internal adaptive defaults (`local-moe default`, a model card, a provider
+    output cap) are not user choices even though `_is_explicit_limit` sees a
+    non-"default" source; auto-fit is expected to resize them.
+    """
+    src = str((getattr(cfg, "sources", None) or {}).get(key, "default"))
+    if not _is_explicit_limit(src):
+        return False
+    low = src.strip().lower()
+    return not (low == "preset" or low.endswith(" default")
+                or src.startswith(("model card", "max_output_tokens")))
+
+
+def _effective_context_tokens(cfg: Config, expected: Config | None) -> int:
+    """The window this run will actually use.
+
+    CFG-04: with `auto_clamp_context` on, the effective window is the clamped
+    one, not the (superseded) pin still written in config.toml.
+    """
+    try:
+        raw = int(getattr(cfg, "context_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        raw = 0
+    if expected is not None and bool(getattr(cfg, "auto_clamp_context", False)):
+        try:
+            fitted = int(getattr(expected, "context_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            fitted = raw
+        if fitted > 0 and fitted != raw:
+            return fitted
+    return raw
+
+
+def _context_pin_scope(cfg: Config) -> str:
+    """Where an explicit `context_tokens` came from (CFG-02).
+
+    ``"profile"`` for a pin written in the active ``[profiles.<name>]`` block,
+    ``"default"`` for one inherited from ``[universal]``/the defaults, and
+    ``"explicit"`` for any other user source (env, `--config`, CLI).
+    """
+    src = str((getattr(cfg, "sources", None) or {}).get(
+        "context_tokens", "default"))
+    low = src.strip().lower()
+    if "profile '" in low and "explicit" in low:
+        return "profile"
+    if (src == "default" or low.startswith(("user config", "project config",
+                                            "tier "))
+            or "preset" in low):
+        return "default"
+    return "explicit"
+
+
+def _post_auto_fit_values(cfg: Config) -> Config | None:
+    """Project the budgets `auto_fit` would resolve, without touching `cfg`.
+
+    Offline and side-effect-free: no server probe and no stderr output. Returns
+    None when auto-fit cannot run for this config (e.g. missing vram_gb), in
+    which case callers fall back to the raw pre-fit values.
+    """
+    if not bool(getattr(cfg, "auto_fit", True)):
+        return None
+    try:
+        clone = copy.copy(cfg)
+        clone.sources = dict(getattr(cfg, "sources", None) or {})
+        auto_fit(clone, verbose=False, _probe=False, _quiet=True)
+    except Exception:
+        return None
+    return clone
 
 
 _GIB = 1024 ** 3
@@ -86,6 +415,24 @@ def missing_hardware(cfg: Config) -> list[str]:
     if _is_explicit_limit(cfg.sources.get("context_tokens", "default")):
         return []
     return ["vram_gb"] if int(cfg.vram_gb or 0) <= 0 else []
+
+
+def _clamp_reserve(ctx: int, reserve: int) -> int:
+    """Reply headroom that still leaves a usable prompt window.
+
+    Never more than half the window: an explicit reserve at (or above) the
+    context pin used to make ``context_tokens - reserve_tokens`` zero or
+    negative, so the budget math distributed tokens over a window that did not
+    exist."""
+    try:
+        ctx = max(1, int(ctx or 1))
+    except (TypeError, ValueError):
+        ctx = 1
+    try:
+        reserve = max(0, int(reserve or 0))
+    except (TypeError, ValueError):
+        reserve = 0
+    return min(reserve, max(1, ctx // 2))
 
 
 def hardware_context_tokens(vram_gb: int, model_size_bytes: int,
@@ -131,7 +478,33 @@ def _is_explicit_limit(source: str) -> bool:
     return not source.startswith(("auto-fit", "auto-detected"))
 
 
-def auto_fit(cfg: Config, verbose: bool = True) -> list[str]:
+def _is_moe_config(cfg: Config) -> bool:
+    """True when ``cfg`` describes a local sparse Mixture-of-Experts model.
+
+    MoE weights can exceed VRAM and still run fast with partial CPU/RAM
+    offload, so auto-fit keeps the configured window instead of treating the
+    missing VRAM headroom as fatal. Detection mirrors the rest of the codebase:
+    the explicit ``local-moe`` tier, :mod:`pedacito.tiers` parameter parsing
+    (``a3b``/``moe``/arch metadata), then the endpoint/provider classifier.
+    """
+    if str(getattr(cfg, "active_tier", "") or "").strip().lower() == "local-moe":
+        return True
+    try:
+        from .. import tiers as tiers_mod
+
+        _total, _active, is_moe = tiers_mod.model_param_counts(cfg)
+        if is_moe:
+            return True
+    except Exception:
+        pass
+    try:
+        return bool(_endpoints.is_local_moe(cfg))
+    except Exception:
+        return False
+
+
+def auto_fit(cfg: Config, verbose: bool = True, *,
+             _probe: bool = True, _quiet: bool = False) -> list[str]:
     """Fit every token budget to the server's real context window.
 
     Built-in budgets assume a roomy window, while servers often default to a
@@ -156,6 +529,10 @@ def auto_fit(cfg: Config, verbose: bool = True) -> list[str]:
 
     Returns notes about what changed (empty = nothing). Raises ConfigError if
     `vram_gb` is missing for a local server.
+
+    ``_probe=False`` and ``_quiet=True`` are for the offline budget projection
+    `budget_warnings` uses: they skip the server/hardware probes and every
+    stderr message, so projecting the post-fit budgets never has side effects.
     """
     notes: list[str] = []
 
@@ -204,7 +581,7 @@ def auto_fit(cfg: Config, verbose: bool = True) -> list[str]:
         preset_size = int(cfg.model_size_bytes or 0)
         need_probe = preset_size <= 0 or (
             cfg.auto_detect_context and origin == "default")
-        if need_probe:
+        if need_probe and _probe:
             try:
                 from ..llm import LLMClient
                 info = LLMClient(cfg).model_info() or {}
@@ -220,6 +597,19 @@ def auto_fit(cfg: Config, verbose: bool = True) -> list[str]:
         if model_bytes > 0:
             cfg.sources.setdefault("model_size_bytes",
                                    "auto-detected from server")
+            # CFG-01: a model id with no `*B*` token (Inkling-2-Mini) only
+            # learns its tier from the file size auto-fit just resolved.
+            # Record it so profile listings / status show a real tier, not "-".
+            if not str(getattr(cfg, "active_tier", "") or ""):
+                try:
+                    from .. import tiers as tiers_mod
+                    inferred = tiers_mod.tier_from_size_bytes(
+                        model_bytes,
+                        str(getattr(cfg, "model_quant", "") or ""))
+                    if inferred:
+                        cfg.active_tier = inferred
+                except Exception:
+                    pass
         # Only the configured/loaded length is safe to fit to, not the
         # model's advertised maximum (max_context_length).
         detected = info.get("context_length")
@@ -269,7 +659,7 @@ def auto_fit(cfg: Config, verbose: bool = True) -> list[str]:
                 kv_hint = (f"; KV cache K={cfg.k_cache_quant or 'f16'}, "
                            f"V={cfg.v_cache_quant or 'f16'}")
             if hw_ctx <= 0:
-                if is_loopback and not vram_on_profile:
+                if is_loopback and not vram_on_profile and _probe and not _quiet:
                     try:
                         from .. import servers as servers_mod
                         hw_mem = servers_mod.get_hardware_memory()
@@ -298,36 +688,71 @@ def auto_fit(cfg: Config, verbose: bool = True) -> list[str]:
                     det = int(detected) if detected else 0
                 except (TypeError, ValueError):
                     det = 0
+                moe_model = _is_moe_config(cfg)
                 if 0 < det < ctx:
-                    notes.append(
-                        f"memory: model is {size_gb:.1f} GB and {mem} leaves "
-                        f"no room after the 0.5 GB system reserve; clamping "
-                        f"the fallback window {ctx:,} -> {det:,} (server-"
-                        f"reported) so the budgets stay honest{kv_hint}")
+                    if moe_model:
+                        notes.append(
+                            f"memory: {size_gb:.1f} GB MoE exceeds {mem} "
+                            f"(partial RAM offload); clamping the fallback "
+                            f"window {ctx:,} -> {det:,} (server-reported) so "
+                            f"the budgets stay honest{kv_hint}")
+                    else:
+                        notes.append(
+                            f"memory: model is {size_gb:.1f} GB and {mem} "
+                            f"leaves no room after the 0.5 GB system "
+                            f"reserve; clamping the fallback window "
+                            f"{ctx:,} -> {det:,} (server-reported) so the "
+                            f"budgets stay honest{kv_hint}")
                     ctx = det
                     cfg.context_tokens = ctx
                     cfg.sources["context_tokens"] = (
                         "auto-fit (no VRAM headroom; server window)")
                 else:
-                    notes.append(
-                        f"memory: model is {size_gb:.1f} GB and {mem} leaves no "
-                        f"room after the 0.5 GB system reserve; keeping the "
-                        f"configured/fallback window ({ctx:,} tokens){kv_hint}")
+                    if moe_model:
+                        notes.append(
+                            f"memory: {size_gb:.1f} GB MoE exceeds {mem} "
+                            f"(partial RAM offload); keeping the configured/"
+                            f"fallback window ({ctx:,} tokens){kv_hint}")
+                    else:
+                        notes.append(
+                            f"memory: model is {size_gb:.1f} GB and {mem} "
+                            f"leaves no room after the 0.5 GB system "
+                            f"reserve; keeping the configured/fallback window "
+                            f"({ctx:,} tokens){kv_hint}")
             else:
                 notes.append(
                     f"memory: model {size_gb:.1f} GB on {mem} leaves about "
                     f"{hw_ctx:,} context tokens (0.5 GB kept for the "
                     f"system{kv_hint})")
+                # CFG-04: when `auto_clamp_context` is on, the clamp below
+                # already sizes this run to the hardware. Printing the "the KV
+                # cache will spill" mismatch here contradicted the clamped
+                # window the resolved listing shows right afterwards.
+                will_clamp = (bool(getattr(cfg, "auto_clamp_context", False))
+                              and oversized_context_pin(cfg))
                 if user_ctx:
                     new_ctx = ctx
                     if hw_ctx < ctx:
-                        notes.append(
-                            f"warning: configured context is {ctx:,} tokens "
-                            f"but the VRAM estimate only fits about "
-                            f"{hw_ctx:,} -- the KV cache will spill to system "
-                            f"RAM and tokens/sec will drop; lower the "
-                            f"configured context or set k_cache_quant/"
-                            f"v_cache_quant to match the server")
+                        mismatch = (
+                            f"configured context is {ctx:,} tokens but {mem} "
+                            f"fits about {hw_ctx:,} for this model; the KV "
+                            f"cache will spill to system RAM and tokens/sec "
+                            f"will drop. Lower context_tokens to ~{hw_ctx:,}, "
+                            f"remove the pin and let auto-fit size it, or run "
+                            f"{_calibrate_command(cfg)} to re-measure it")
+                        if will_clamp:
+                            notes.append(
+                                f"context: auto_clamp_context sizes this run "
+                                f"to {hw_ctx:,} tokens; config.toml keeps the "
+                                f"pinned value")
+                        else:
+                            notes.append("warning: " + mismatch)
+                            # --resolved runs auto_fit(verbose=False); a
+                            # hardware mismatch is actionable, so surface it
+                            # regardless.
+                            if not _quiet:
+                                print(f"[config warning] {mismatch}",
+                                      file=sys.stderr)
                     else:
                         notes.append(
                             f"context: keeping configured {ctx:,} (fits the "
@@ -371,6 +796,24 @@ def auto_fit(cfg: Config, verbose: bool = True) -> list[str]:
                 "memory: server did not report the model file size; using "
                 "the server/fallback window without a VRAM estimate")
 
+        if clamp_context_to_hardware(cfg) > 0:
+            # CFG-02: the opt-in clamp runs AFTER the mismatch warning above,
+            # so the run is honest about what changed and why. `ctx` and the
+            # derived budgets below all use the clamped window; the file on
+            # disk still holds the user's pin.
+            ctx = int(cfg.context_tokens)
+            notes.append(
+                f"context_tokens: clamped to {ctx:,} for this run "
+                f"(auto_clamp_context: the pin exceeded the local VRAM "
+                f"estimate by more than {CONTEXT_CLAMP_RATIO:g}x; "
+                f"config.toml is unchanged)")
+            if not _quiet:
+                print(f"[config warning] auto_clamp_context: using "
+                      f"{ctx:,} context tokens for this run; the pinned value "
+                      f"exceeds the local VRAM estimate by more than "
+                      f"{CONTEXT_CLAMP_RATIO:g}x and config.toml was not "
+                      f"modified", file=sys.stderr)
+
     def setv(key: str, value):
         cur = getattr(cfg, key)
         if cur == value:
@@ -391,7 +834,22 @@ def auto_fit(cfg: Config, verbose: bool = True) -> list[str]:
     # Reserve: needs at least ~512 tokens of reply room; ideally >= answer.
     reserve = min(cfg.reserve_tokens, max(512, ctx // 4))
     setv("reserve_tokens", reserve)
-    usable = max(ctx - cfg.reserve_tokens, ctx // 2)
+    if not hosted:
+        # CFG-02: a reserve can never consume the whole window -- not even an
+        # explicit one. An 8192 reserve on an 8192 pin leaves 0 prompt tokens
+        # and makes every derived budget meaningless; keep half the window.
+        reserve_cap = _clamp_reserve(ctx, cfg.reserve_tokens)
+        if cfg.reserve_tokens > reserve_cap:
+            before = cfg.reserve_tokens
+            cfg.reserve_tokens = reserve_cap
+            cfg.sources["reserve_tokens"] = f"auto-fit (window {ctx:,} tok)"
+            notes.append(
+                f"reserve_tokens: {before:,} -> {reserve_cap:,} (kept "
+                f"context_tokens - reserve_tokens usable)")
+        usable = max(1, ctx - cfg.reserve_tokens)
+    else:
+        # Hosted runs are grow-only and have no local window to protect.
+        usable = max(ctx - cfg.reserve_tokens, ctx // 2)
 
     # Per-request output caps must fit inside the window itself.
     cap = max(256, min(cfg.request_max_tokens_cap, usable))
@@ -508,10 +966,10 @@ def auto_fit(cfg: Config, verbose: bool = True) -> list[str]:
             setv("max_tokens_summary", summary_ceiling)
 
         # Answer/build budgets: never ask for more than fits after the prompt.
-        setv("max_tokens_answer", min(cfg.max_tokens_answer, cap,
-                                      usable - 256))
-        setv("max_tokens_build", min(cfg.max_tokens_build, cap, usable - 256))
-        setv("max_tokens_plan", min(cfg.max_tokens_plan, cap, usable - 256))
+        answer_room = max(1, usable - 256)
+        setv("max_tokens_answer", min(cfg.max_tokens_answer, cap, answer_room))
+        setv("max_tokens_build", min(cfg.max_tokens_build, cap, answer_room))
+        setv("max_tokens_plan", min(cfg.max_tokens_plan, cap, answer_room))
 
         # Provider per-message output ceiling: clamp reply budgets to it
         # (setv leaves explicit budgets alone unless the cap is user-set).
@@ -544,6 +1002,22 @@ def auto_fit(cfg: Config, verbose: bool = True) -> list[str]:
             v = getattr(cfg, key)
             if v > hard_cap:
                 setv(key, hard_cap)
+        # WP-8106: clean final clamp against the USABLE window
+        # (context_tokens - reserve_tokens). A reply budget above it can
+        # never complete with the prompt headroom reserve_tokens holds back,
+        # so even an explicit value is clamped (with a note saying why).
+        usable_cap = max(128, ctx - cfg.reserve_tokens)
+        for key in ("max_tokens_step", "max_tokens_summary", "max_tokens_answer",
+                    "max_tokens_build", "max_tokens_plan"):
+            v = getattr(cfg, key)
+            if v > usable_cap:
+                setattr(cfg, key, usable_cap)
+                cfg.sources[key] = (
+                    f"auto-fit (clamped to context_tokens - reserve_tokens "
+                    f"= {usable_cap:,})")
+                notes.append(
+                    f"{key}: {v:,} -> {usable_cap:,} (clamped to "
+                    f"context_tokens - reserve_tokens)")
 
     if notes and verbose:
         print("[auto-fit] " + "; ".join(notes), file=sys.stderr)
@@ -565,6 +1039,12 @@ def resolve_execution_mode(cfg) -> str:
     if mode in ("two_phase", "interleaved"):
         return mode
     if mode != "auto":
+        return "two_phase"
+    # A model card that measured its native tool channel as unusable must
+    # never be dropped into the interleaved engine (where there is no grammar
+    # fallback): stay on the two_phase ladder that speaks the JSON step
+    # grammar.
+    if _grammar_only_card(cfg):
         return "two_phase"
     try:
         from .. import tiers
@@ -596,6 +1076,36 @@ def resolve_execution_mode(cfg) -> str:
     if tier != "large":
         return "two_phase"
     return "interleaved" if _calibrated_native(cfg) else "two_phase"
+
+
+def _grammar_only_card(cfg) -> bool:
+    """True when the model card says this model only works in grammar mode.
+
+    A card whose chosen ``tool_mode`` is ``"grammar"`` and whose measured
+    native tool-choice score is below the interleaved cut (or missing) is a
+    grammar-only model. The interleaved engine has no grammar fallback, so
+    ``auto`` must prefer two_phase for it even on a hosted/local-MoE band.
+    """
+    card = getattr(cfg, "_card", None)
+    if not isinstance(card, dict):
+        try:
+            from .. import modelcard
+            card = modelcard.load(cfg)
+        except Exception:
+            return False
+    if not isinstance(card, dict):
+        return False
+    choices = card.get("choices") or {}
+    if str(choices.get("tool_mode") or "").strip().lower() != "grammar":
+        return False
+    measured = card.get("measured") or {}
+    native = measured.get("tool_choice_native")
+    if native is None:
+        return True
+    try:
+        return float(native) < 0.85
+    except (TypeError, ValueError):
+        return True
 
 
 def _calibrated_native(cfg) -> bool:

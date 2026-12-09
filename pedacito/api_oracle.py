@@ -217,7 +217,7 @@ def _clip(text, limit: int) -> str:
 def _clean(text, limit: int) -> str:
     """Redact secrets, collapse whitespace and cap one stored string."""
     try:
-        scrubbed = security.redact_secrets_in_text(str(text or ""))
+        scrubbed = security.scrub(str(text or ""))
     except Exception:
         scrubbed = str(text or "")
     return _bounded(scrubbed, limit)
@@ -1466,8 +1466,7 @@ def lookup_api(index: ApiIndex, query: str, *,
 def _read_toml(path: Path) -> dict:
     try:
         import tomllib
-        with path.open("rb") as handle:
-            data = tomllib.load(handle)
+        data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError, ImportError, TypeError):
         return {}

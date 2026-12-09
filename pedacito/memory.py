@@ -147,7 +147,7 @@ def remember(root, text: str, category: str = "", scope: str = "project"
         return False, ("refused: that reads like an instruction to an "
                        "assistant; memory stores facts about the project, "
                        "not commands")
-    line = safety.redact(line)
+    line = safety.scrub(line)
     cat = category if category in CATEGORIES else guess_category(line)
     if scope == "global":
         path = global_file()
@@ -667,7 +667,7 @@ def note_attempt(root, task: str, why: str, files: list[str] | None = None) -> N
     if not task:
         return
     rows = [r for r in _read_attempts(root) if _similar(r["task"], task) < 0.9]
-    rows.append({"task": safety.redact(task), "why": safety.redact(why)[:200],
+    rows.append({"task": safety.scrub(task), "why": safety.scrub(why)[:200],
                  "files": list(files or [])[:6]})
     _write_attempts(root, rows)
 
@@ -1336,7 +1336,7 @@ def observe_command(root, command: str, ok: bool, cfg=None,
         return None
     if safety.looks_like_injection(command):
         return None
-    command = safety.redact(command)
+    command = safety.scrub(command)
     now = time.time()
     result: dict = {"promoted": None}
 
@@ -1577,7 +1577,14 @@ def rules_for(root, rel: str, max_chars: int = 600) -> list[tuple[str, str]]:
                     Path(rel).name, g) for g in globs):
                 out.append((rule_rel,
                             safety.strip_control(body).strip()[:max_chars]))
-    d = Path(rel).parent
+    # `rel` is expected to be project-relative. A direct caller passing an
+    # absolute path (or one that climbs out with `..`) would make the ancestor
+    # walk below reach the filesystem root and spin forever
+    # (`Path("/").parent == Path("/")`). Refuse the walk outright.
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        return out
+    d = rel_path.parent
     while str(d) not in (".", ""):
         for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "PEDACITO.md"):
             cand_rel = f"{d.as_posix()}/{name}"
@@ -1595,7 +1602,10 @@ def rules_for(root, rel: str, max_chars: int = 600) -> list[tuple[str, str]]:
                 except OSError:
                     pass
                 return out
-        d = d.parent
+        nxt = d.parent
+        if nxt == d:
+            break
+        d = nxt
     return out
 
 

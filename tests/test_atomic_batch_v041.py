@@ -428,7 +428,7 @@ def test_clean_gather_write_stays_ok(tmp_path):
     agent = _GatherWriter(root, cfg, [("currency.py", "# atomic probe\n")])
     tr = _run(root, cfg, agent)
     assert "# atomic probe" in (root / "currency.py").read_text(encoding="utf-8")
-    assert tr.applied is True
+    assert tr.settled is True
     assert tr.ok is None
 
 

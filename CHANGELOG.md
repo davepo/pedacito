@@ -2,6 +2,170 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.8.6 — 2026-12-09
+
+Release delivering **v0.8.6**. **v0.8.1, v0.8.2, v0.8.3, v0.8.4 and v0.8.5 were not published separately**; all five are consolidated into this release, with their highlights retained below. This entry adds a 3-layer thinking capability registry and calibration probe, cross-server and cross-provider thinking wire adapters with a mocked contract matrix, unified thinking configuration with a dynamic GUI dropdown and user-directed orchestrator policy, alongside the retained external-write/local-service/2-tier GUI, campaign, routing, desktop, decomposition, reliability and security work. Core installs remain pure Python 3.11+, and every optional backend (semantic router, desktop shell, voice, trace) stays strictly lazy-loaded.
+
+### 3-Layer Thinking Capability Registry & Calibration Probe (WP-8601)
+
+- **3-layer capability registry (`pedacito/thinking.py`, `pedacito/arch_defaults.py`, `pedacito/providers.py`, `pedacito/servers.py`)**: resolves structured `ThinkingSpec` capabilities with priority **verified model card → live server metadata (such as Ollama `POST /api/show`) → family & provider DB → conservative fallback**, classifying models accurately into `none`, `toggle`, `always_on_levels` (e.g., `gpt-oss`, `Inkling`), and multi-level `levels` (`off` through `xhigh`).
+- **Calibration probe (`pedacito/profiler.py`, `pedacito/modelcard.py`)**: verifies during `pdc calibrate` whether disabling or lowering thinking suppresses reasoning output on each `(server, model)` pair and persists verified `supported_thinking_levels`, `thinking_mode`, and working wire mechanism onto the model card.
+
+### Cross-Server & Cross-Provider Thinking Wire Adapters & Contract Matrix (WP-8602)
+
+- **Thinking wire adapters (`pedacito/llm/thinking_wire.py`)**: translates canonical thinking levels (`default`, `off`, `on`, `low`, `medium`, `high`, `xhigh`) across **Lemonade Server** (`enable_thinking` precedence + `chat_template_kwargs` + `reasoning_effort`), **Ollama** (native `think` on `/api/chat` & `/api/generate`, `reasoning_effort` on `/v1/chat/completions`), **llama.cpp** (`reasoning_effort`, `chat_template_kwargs`, and `--reasoning on/off` advisor hint), **LM Studio** (`reasoning_effort`, `chat_template_kwargs`/`preserve_thinking`, and honest server-toggle UI hint), **vLLM & MLX-LM** (`chat_template_kwargs`, `reasoning_effort`, and Qwen `/no_think`/`/think` suffix fallback), and hosted providers (**Gemini** `thinkingConfig`, **DeepSeek**, **Qwen / DashScope**, **Z.ai / GLM**, **Kimi**, **OpenAI**, **Anthropic**, plus generic OpenAI-compatible gateways), stripping unsupported vendor keys before dispatch.
+- **Mocked contract matrix (`tests/test_thinking_wire_matrix.py`)**: 679 contract tests across all 16 server/provider endpoints, all 4 model classes, and all 7 canonical levels verify **0 HTTP 400 errors** and **0 leaked unsupported parameters**.
+
+### Unified Thinking Config, Dynamic GUI Dropdown, TUI/CLI & User-Directed Orchestrator Policy (WP-8603)
+
+- **Unified config & dynamic GUI dropdown**: `thinking_level` (`default`, `off`, `on`, `low`, `medium`, `high`, `xhigh`), `max_thinking_level`, and `allow_orchestrator_thinking_override` supersede scattered `disable_thinking`/`effort` settings while keeping backwards-compatible aliases. A compact topbar thinking dropdown beside the GUI model/profile selector (and in **Settings → Profiles**) populates only levels valid for the active model/server (disabled `N/A` for non-thinking, `Off`/`On` for toggle-only, omitting `Off` for always-thinking models) and applies immediately per session tab without mutating the saved profile on disk.
+- **TUI `/think`, CLI `--think` & inline `profile:level`**: `/think [off|on|low|medium|high|xhigh|default]` prints supported options when called with no args; CLI adds `--think <level>` (aliased with `--effort`) and inline `profile:level` syntax without breaking Ollama `model:tag` names.
+- **User-directed orchestrator policy & trace logging**: auto-routing (`pedacito/intent_router.py`) and Campaign orchestration (`pedacito/campaign.py`) parse EN/ES natural-language thinking directives, strictly clamp per-WP thinking to the model's supported levels and `max_thinking_level`, respect `allow_orchestrator_thinking_override` and `auto_route_allow_hosted = false`, and log every decision in the Execution Trace Inspector with full EN/ES docs and 7-locale parity.
+
+### Consolidated Release Gate & 5-Cycle Dogfooding Hardening (WP-8604)
+
+- **Version**: the consolidated `0.8.6` version is consistent across `pyproject.toml`, `pedacito/__init__.py`, `pdc --version` and this changelog.
+- **5-cycle overnight dogfooding & hardening**: validated end-to-end across 3 local-only, 1 hosted-only, and 1 hybrid local+hosted game builds (85 defects and polish items resolved across thinking controls, external-write diff/undo broker, hybrid per-WP campaign routing, GUI multi-tab/trace/spend telemetry, scaffold/loop gates, and 7-locale i18n parity).
+- **Verification**: full security audit, dead-code sweep, `perf_budget.json`, prompt-bloat and lazy-import gates, doc/i18n parity, wheel packaging verification and the full pytest suite (11,132 passed across Linux, macOS, and Windows) all pass.
+
+### External-Write Broker, Host Denylist & External `/undo` Backups (WP-8501)
+
+- **`CAT_EXTERNAL_WRITE`**: an out-of-tree write (for example a host application's config) is classified and requires diff-gated approval through the GUI/TUI/RPC Permission Broker. The prompt shows the exact target and diff with **Allow This Edit** (`allow_once`), **Allow Folder for Session** (`allow_session`) and **Always Allow Folder** (`allow_always`, persisted per project).
+- **`USER_ONLY_FIELDS`**: `allowed_read_roots` and `allowed_write_roots` are never honored from a repository `.pedacito/` config, even after `pedacito trust`; only the user config or an interactive grant can add them.
+- **Hard-Blocked Host Denylist**: sensitive host locations (shell startup files, credential stores, system services and similar) are refused outright, with the same containment guards for `realpath()` and Windows junctions/reparse points and the union secret scanner applied to diffs and preimages.
+- **Never auto-approved**: external writes are never auto-approved under `auto-safe`, `auto-classified`, unattended, campaign or tainted sessions; they always fall back to an explicit human decision.
+- **External `/undo`**: `pedacito/external_backups.py` records timestamped preimages under `external_backups/`, so `/undo` can roll an approved out-of-tree edit back to its exact prior bytes.
+
+### Dynamic OS Sandbox Bind-Mounts & `CAT_LOCAL_SERVICE` (WP-8502)
+
+- **`CAT_LOCAL_SERVICE`**: a Permission Broker category for local admin CLIs and loopback services, including recursive detection through shell and environment wrappers, so a wrapped command cannot slip past the classifier.
+- **Tight per-command sandbox mounts**: approved local services pass only the needed `extra_rw_paths` and `allowed_loopback_ports` to the OS sandbox, instead of widening the whole run.
+- **Cross-platform parity**: dynamic bind-mounts and loopback port scoping land on Linux (`bwrap` plus Landlock ABI v4 `LANDLOCK_RULE_NET_PORT`), macOS (`seatbelt`) and Windows (`win_restricted`, with an honest fallback when the host cannot enforce the scope).
+
+### 2-Tier GUI Simplification & External-Access UI/Docs (WP-8503)
+
+- **Clean 2-tier launch**: the interim Chromium/Edge/Brave `--app=` intermediary mode is retired from `pedacito/gui/desktop.py` and `pedacito/gui/server.py`. The ladder is now an optional, lazy-loaded `PySide6` desktop extra or the default system browser (`--browser` forces the browser tier).
+- **Wired approval prompts**: the pure-DOM diff-approval prompt reaches the GUI, TUI and RPC clients, and a session grant bridges the approved folder into the OS sandbox.
+- **Docs and locales**: the English and Spanish guides, the `how` index and all seven UI locales are updated for external-write, local-service and 2-tier launch behaviour.
+
+### Index-Backed Campaign Planner, WP DAG & Git/Non-Git Snapshot/Worktree Isolation (WP-8401)
+
+- **Plan-first campaign engine**: campaigns build a validated WP dependency DAG from the code index, infer mutex locks for overlapping file ownership, and require explicit approval before execution. Git clean-tree campaigns isolate packages in worktrees; non-git, dirty-tree and no-worktree runs use serialized checkpoint-backed virtual workspaces.
+
+### Zero-Tool-Loop Review Packets, Tiered Gates & Escalation Caps (WP-8402)
+
+- **Bounded review gates**: scrubbed review packets let tiered gates inspect diffs and test evidence without sending secrets to a model. Gate decisions are explicit and journaled; repair/escalation attempts are capped and unresolved work waits for operator action.
+
+### Crash-Proof `CampaignJournal`, Self-Hosting Bootstrap Guard & Optional CI-Watch (WP-8403)
+
+- **Durable orchestration**: atomic, locked `CampaignJournal` writes and resume recovery preserve completed work across crashes. The self-hosting bootstrap guard refuses unsafe in-place editable self-campaigns; optional CI-watch reports status without granting merge authority.
+
+### Live Campaign Cockpit (GUI/TUI), Manual Takeover, `--channels` Alerts & EN/ES Parity (WP-8404)
+
+- **Operator control**: the GUI cockpit and TUI expose campaign state, budgets, gates, pause/resume and one-click manual takeover. Configured `--channels` relay campaign events, with English and Spanish campaign guidance kept in parity.
+
+### Self-Hosting Cutover Checklist & Consolidated Release Gate (WP-8405)
+
+- **v0.9.0+ operator cutover**: bilingual `docs/SELF_HOSTING_CUTOVER.md` guides isolated native building inside Pedacito, profile and budget policy, campaign execution, pre-merge verification and human Go/No-Go sign-off. Release verification keeps manual merge to `main` mandatory; zero auto-merge.
+
+### Optional CPU-Only Semantic Routing (WP-8301)
+
+- **`pedacito[router]`**: an opt-in CPU-only semantic routing backend (`pedacito/semantic_router.py`) built on `model2vec` static embeddings and `numpy`, with **zero GPU VRAM** and no server process. Ships `minishlab/potion-multilingual-128M` (EN/ES) plus `potion-base-8M` and `blink-8M` presets; weights are cached on demand for offline use.
+- **Strict lazy-loading**: importing `pedacito`, `pedacito.cli` or `pedacito.routing_benchmark` never imports `model2vec` or `numpy`; availability uses `find_spec` only, the backend loads on first scored turn, and a missing extra degrades cleanly to the deterministic heuristic router.
+
+### Three-Tier Hybrid Intent & Specialty Delegation Routing (WP-8302)
+
+- **Three-tier router**: Tier 1 deterministic safety/intent gates (`intent_router.py`), Tier 2 advisory semantic routing, and Tier 3 specialty/cost delegation (`hybrid_routing.py`, `roles.py`, `cost_router.py`, `llm/routing.py`). The semantic tier never overrides a safety gate.
+- **Strict advisory boundary**: semantic advice is ignored when `auto_route_allow_hosted = false` would select a hosted band, and read-only prompts and `mode_escalation` decisions keep their deterministic floor, so a model can never silently turn a question into edits or a hosted call.
+
+### Config, GUI Settings, Trace Inspector & TUI Routing Telemetry (WP-8303)
+
+- **Config and GUI Settings**: semantic router model, threshold and enablement are documented settings (EN/ES) in `docs/CONFIG.md`, the generated reference and the GUI Settings pane.
+- **Telemetry parity**: the same bounded routing record (`route`, `specialty`, `backend`, `model`, `confidence`, `latency_ms`, `fallback_reason`) reaches the Trace Inspector, `prompt_inspect` reports and the TUI `/status` line, with EN/ES labels at parity.
+
+### Native Desktop Shell Migration (WP-8304)
+
+- **Direct `PySide6` (`QWebEngineView`) shell**: `pedacito/gui/desktop.py` replaces `pywebview` with a thin, lazy-loaded Qt shell (native context menus, DevTools suppressed outside debug, native clipboard, file pickers, drag-and-drop paths and pop-outs), and `launch_app_mode` refuses any non-loopback or non-HTTP(S) URL.
+- **3-tier launch ladder**: native `PySide6` window → frameless `--app` Chromium-family browser → default browser tab (`--browser` forces the fallback). `pywebview` is fully retired from extras, `pedacito/deps.py` and the EN/ES docs. **WP-8503 later simplified this to a 2-tier ladder, retiring the `--app=` intermediary mode.**
+
+### EN/ES Routing A/B Benchmark & Release Gate (WP-8305)
+
+- **Curated 260-prompt EN/ES corpus** (`pedacito/data/routing_benchmark_en_es.json`) and `pedacito/routing_benchmark.py`: a deterministic A/B runner compares the heuristic baseline with the hybrid semantic arm on route, specialty and complexity, reporting overall/EN/ES accuracy, median/p95 CPU latency and the `read_only_violations` / `hosted_guard_violations` safety counters (both must be zero).
+- **Release gate**: `pedacito.evalrun.run_routing_benchmark(...)` exposes the runner lazily, the corpus ships in the wheel, and the consolidated version is `0.8.5` in `pyproject.toml`, `pedacito/__init__.py`, `pdc --version` and this changelog.
+
+### Behavior-Preserving Monolith Decomposition (WP-8201–WP-8203)
+
+- **`pedacito/tools` and `pedacito/edits` (WP-8201)**: the former single modules are split by concern (navigation, execution, write, MCP, web; anchor resolution, target validation, structured edits, batch commit). Importing the old module paths still works through compatibility shims.
+- **Loop and LLM (WP-8202)**: `RunCoordinator` delegates to the `pedacito/loop/phases/` package (prepare, execute-step, verify, repair, finalize), and `pedacito/llm/client.py` keeps a small public surface over `pedacito/llm/transports/` and `pedacito/llm/diagnostics.py`.
+- **GUI, CLI and `how` (WP-8203)**: `pedacito/gui/server.py` is split into `pedacito/gui/routes/`, the browser app's scripts into `pedacito/gui/static/views/`, the CLI parser into declarative specs with an explicit handler registry, and the `how` index entries into schema-validated JSON data. Routes, flags and help output are unchanged.
+
+### Store Consolidation, Facades & Exception Hygiene (WP-8204)
+
+- **`SessionStore` (WP-8204a)**: `checkpoint.py` and `sessions.py` consolidate under `SessionStore`, so checkpoints, turns and branch queries share one store and one cross-process lock.
+- **Facade contracts (WP-8204b)**: every compatibility shim declares an explicit `__all__`, and the dead-code allowlist is categorized (public API, dynamic CLI entry point, test helper) instead of accepting unnamed exceptions.
+- **`pedacito/best_effort.py` (WP-8204c)**: a narrow helper replaces 96 silent `except Exception: pass` sites, so an expected non-critical failure is explicit and still never breaks the turn.
+
+### Command Security & Redaction (WP-8101)
+
+- **One command gate** in `pedacito/security.py` covers the runner, hooks, processes, MCP, LSP, review and shell tools, so a new caller cannot bypass the allow/deny policy. Delete handling gains the same policy checks, and Windows junction/reparse-point traversal is refused.
+- **Union scrubber**: the canonical scrubber also removes scanner-only token shapes (for example a `pypi-...` token that only the history scanner saw), so debug reports cannot leak them.
+
+### Concurrency, Index & Sessions (WP-8102)
+
+- **Isolated `Index` and `LLMClient` instances**: per-instance locking replaces process-wide state, and a cross-process lock protects checkpoint metadata, so concurrent runs and GUI jobs no longer corrupt each other.
+- **Session FTS5 backfill**: a database without its `turns_fts` table is backfilled on reopen, and reindexing batches writes instead of holding the SQLite writer per file.
+
+### Edit Honesty & Atomic Review (WP-8103)
+
+- **Review write-ahead log**: a batch review is journaled atomically, so an interrupted batch leaves no half-applied edit set.
+- **Shrink guard and applied honesty**: a targeted rewrite that would drop most of a file is refused, `/goal` and the loop report an edit as applied only when it really reached disk, and a coverage allowlist keeps generated tests from masking missing coverage.
+
+### Verification Gates & Test Runner (WP-8104)
+
+- **Creation-aware contract gate**: a task that asks for new files is verified against the files it was asked to create instead of failing on a missing pre-existing target.
+- **Test runner and stub gate**: the runner resolves executables through `PATHEXT` on Windows, stub tests are rejected as proof of work, and `domcheck` covers audio elements.
+
+### Loop Resilience (WP-8105)
+
+- **Write chunking and truncation continuation**: oversized writes are chunked, a truncated model reply continues instead of losing the tail, and the thinking budget is capped per turn.
+- **Vertical-slice scaffold and events**: complex tasks scaffold an end-to-end vertical slice first, and new loop events expose the decisions to the trace inspector.
+
+### Config, Calibration & Size Tiers (WP-8106)
+
+- **Calibration precedence**: model-card calibration, size bands and explicit settings resolve in a documented order, and `size_bytes` tiers select the prompt pack for each window.
+- **Dead config cleanup**: `draft_model`, `draft_profile`, `prefix_affinity_routing`, `schedules` and `watch_rules` are retired; old files still load, but no runtime path reads them.
+- **Benchmark and CLI fixes**: `pdc bench`, checkpoint GC and state commands work without a running model server.
+
+### Image Generation & Server Residency (WP-8107)
+
+- **Lemonade VRAM handoff**: image generation asks Lemonade to evict or load the right model instead of racing the text model for VRAM, `all_models_loaded` reports residency honestly, and the 2x2 tile preview is seamless.
+
+### UI, High Contrast & TUI Polish (WP-8108)
+
+- **Preview shim**: the live-preview iframe gets a CORS/localStorage shim so a generated page runs without a console error.
+- **Universal High-Contrast WCAG AAA toggle**: the shared theme transform reaches 7:1 text and 3:1 border contrast against every surface, is idempotent, and applies to every built-in palette.
+- **TUI polish**: receipts, status lines and theme commands stay consistent across the seven UI locales.
+
+### Cross-Platform Parity (WP-8109)
+
+- **Sandbox honesty**: `sandbox.status()` names the backend actually in use (bwrap, Landlock, seatbelt, `win_restricted`) instead of claiming a stronger confinement than the host provides.
+- **Desktop and remote parity**: WebView2 and WKWebView context menus and icons, ratchet/inotify fallbacks, and SSH, voice, training and ACP paths behave the same on Windows, macOS and Linux.
+
+### Provider Compatibility (WP-8110)
+
+- **Cross-server and provider adapters** normalize OpenAI-compatible, Anthropic, Gemini and Responses endpoints, and wire-parameter sanitization drops fields a server rejects. A mocked contract matrix pins each provider's request shape.
+
+### Config Robustness & Release Hygiene (WP-8111)
+
+- **UTF-8 BOM tolerance**: configuration readers accept a BOM-prefixed TOML file and save without one.
+- **Test isolation**: tests no longer write to the real user config, theme or session files, and the full suite is green on Linux, Windows and macOS.
+
+### Release Gate (WP-8205)
+
+- **Version**: the consolidated `0.8.5` version is consistent in `pyproject.toml`, `pedacito/__init__.py`, and `pdc --version`.
+- **Packaging**: the decomposed subpackages (`pedacito.tools`, `pedacito.edits`, `pedacito.loop.phases`, `pedacito.llm.transports`, `pedacito.gui.routes`) and the `pedacito/data/how/*.json` index ship in the wheel.
+- **Quality gate**: the AST dead-code reachability sweep understands packages and shims, so every decomposed module stays checked, and the static-gate fallback understands `bind_routes` namespace injection and PEP 562 `__getattr__` lazy exports instead of reporting false positives on them.
+
 ## v0.8.0 — 2026-12-05
 
 Release delivering **v0.8.0** an Execution Trace Inspector, Creator Mode and a security-audit DAG, optional local voice and rate-limit auto-continue, End-of-Conversation Compaction (EoCC) with size-agnostic model bands, hosted cost minimization, a unified chat composer with intent routing, context-aware model calibration with Tailscale/LAN parity, native cross-platform desktop icons and right-click restoration, and documentation, locale and version hygiene across all seven UI languages. Core installs remain pure Python 3.11+, and `faster_whisper`, `pedacito.voice` and `pedacito.trace_store` load only on use.

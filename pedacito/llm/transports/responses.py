@@ -1,0 +1,164 @@
+"""Opt-in OpenAI ``/v1/responses`` transport."""
+from __future__ import annotations
+
+import time
+
+from ..diagnostics import _close, _hosted_sampling, _omit_hosted_temp
+from ..routing import _api_key, _is_local_server
+from ..tokens import estimate_messages
+
+
+class _OpenAIResponsesTransportMixin:
+    """One OpenAI ``/v1/responses`` request."""
+
+    def _chat_once_openai_responses(
+        self, messages: list[dict], max_tokens: int,
+        schema: dict | None = None, stream: bool = False,
+        disable_thinking: bool | None = None,
+        thinking_level: str | None = None,
+        json_schema: dict | None = None,
+        cancel_event=None, on_stream=None,
+        _count_call: bool = True,
+        trip_circuit: bool = True,
+        cost_decision=None,
+    ) -> str:
+        """One OpenAI ``/v1/responses`` request."""
+        from ... import transport_openai
+        from ...providers import cache_key
+
+        external_cancel = (cancel_event if cancel_event is not None
+                           else getattr(self, "cancel_event", None))
+        fmt_schema = json_schema if json_schema is not None else schema
+        msgs = self._attach_cached_reasoning_items(
+            [dict(m) for m in messages], transport="openai-responses")
+        want_off = (disable_thinking if disable_thinking is not None
+                    else self.cfg.disable_thinking)
+        effective_effort = self._routed_effort(cost_decision)
+        want_off = want_off or effective_effort == "off"
+
+        native = self._native_for(schema, stream)
+        openai_tools = None
+        openai_tool_choice = None
+        resp_schema = None
+        if native:
+            openai_tools = [{"type": "function", "function": {
+                "name": "step",
+                "description": "Choose the next action for the task.",
+                "parameters": fmt_schema}}]
+            openai_tool_choice = {"type": "function", "function": {"name": "step"}}
+        elif fmt_schema is not None and self.cfg.json_mode != "object":
+            resp_schema = fmt_schema
+
+        msgs = self._apply_outbound_guard({"messages": msgs}).get("messages", msgs)
+
+        hosted, pinned_temp = _hosted_sampling(self.cfg)
+        omit_temp = _omit_hosted_temp(self.cfg, hosted, pinned_temp)
+        temp = (pinned_temp if pinned_temp is not None
+                else self._temp_override if self._temp_override is not None
+                else self.cfg.temperature)
+        if omit_temp:
+            temp = None
+
+        pkey = ""
+        is_local = _is_local_server(self.cfg)
+        cache_provider = (str(getattr(self.cfg, "provider", "") or "")
+                         or ("local" if is_local else "openai"))
+        tagged_msgs = self.context_manager.apply_cache_breakpoints(
+            msgs, provider=cache_provider,
+            ttl=str(getattr(self.cfg, "prompt_cache_ttl", "5m") or "5m"))
+        cache_hint = dict(
+            tagged_msgs[0].get("_pedacito_cache") or {}) if tagged_msgs else {}
+        msgs = tagged_msgs
+        for message in msgs:
+            message.pop("_pedacito_cache", None)
+            message.pop("cache_control", None)
+        if getattr(self.cfg, "prompt_cache_key", "") and not is_local:
+            pkey = cache_key(self.cfg)
+        elif cache_hint.get("prompt_cache_key") and not is_local:
+            from ...providers import provider_for
+            if provider_for(self.cfg.base_url,
+                            self.cfg.model).cache_key_ok:
+                pkey = str(cache_hint["prompt_cache_key"])
+
+        payload = transport_openai.build_request(
+            self.cfg, msgs, max_tokens, stream=stream, disable_thinking=want_off,
+            tools=openai_tools, tool_choice=openai_tool_choice, temperature=temp,
+            prompt_cache_key=pkey, json_schema=resp_schema,
+            effective_effort=effective_effort,
+            thinking_level=thinking_level,
+            model=self._routed_wire_model(cost_decision))
+        service_tier = self._openai_service_tier(cost_decision)
+        if service_tier:
+            payload["service_tier"] = service_tier
+        headers = transport_openai.build_headers(
+            _api_key(self.cfg), idempotency_key=self.idempotency_key())
+        url = transport_openai.responses_endpoint(self.cfg.base_url)
+
+        if _count_call:
+            with self._stats_lock:
+                self.stats["calls"] += 1
+        prompt_est = estimate_messages(msgs, self.estimate_tokens)
+        t0 = self._begin_native_call(stream, prompt_est)
+        auth_hint = (
+            "OpenAI rejected the credentials\n"
+            "  - Set your key via OPENAI_API_KEY (or api_key_env), or api_key / "
+            "api_key_keyring in the profile.")
+
+        if not stream:
+            r = self._native_http_post(url, payload, headers, stream=False,
+                                       auth_hint=auth_hint,
+                                       trip_circuit=trip_circuit)
+            try:
+                with self._active_response_lock:
+                    self._active_response = r
+                if self._response_is_sse(r):
+                    return self._run_native_stream(
+                        r,
+                        parse_stream_fn=transport_openai.parse_sse_stream,
+                        stream_cancelled_cls=transport_openai.StreamCancelled,
+                        stream_error_cls=transport_openai.StreamError,
+                        on_json_fallback=lambda d: self._consume_openai_responses_data(
+                            d, native=native, prompt_est=prompt_est, t0=t0),
+                        native=native, prompt_est=prompt_est, t0=t0,
+                        external_cancel=external_cancel, on_stream=on_stream,
+                        provider_name="OpenAI Responses",
+                        on_parsed_extra=self._record_responses_state)
+                data = r.json()
+            finally:
+                with self._active_response_lock:
+                    if self._active_response is r:
+                        self._active_response = None
+                _close(r)
+            return self._consume_openai_responses_data(
+                data, native=native, prompt_est=prompt_est, t0=t0)
+
+        r = self._native_http_post(url, payload, headers, stream=True,
+                                   auth_hint=auth_hint,
+                                   trip_circuit=trip_circuit)
+        return self._run_native_stream(
+            r,
+            parse_stream_fn=transport_openai.parse_sse_stream,
+            stream_cancelled_cls=transport_openai.StreamCancelled,
+            stream_error_cls=transport_openai.StreamError,
+            on_json_fallback=lambda d: self._consume_openai_responses_data(
+                d, native=native, prompt_est=prompt_est, t0=t0),
+            native=native, prompt_est=prompt_est, t0=t0,
+            external_cancel=external_cancel, on_stream=on_stream,
+            provider_name="OpenAI Responses",
+            on_parsed_extra=self._record_responses_state)
+
+    def _consume_openai_responses_data(self, data: dict, *, native: bool,
+                                       prompt_est: int, t0: float) -> str:
+        from ... import transport_openai
+        parsed = transport_openai.parse_response(data)
+        self.last_finish_reason = parsed["finish_reason"]
+        if parsed["finish_reason"] == "length":
+            self.stream_truncated = True
+        self.last_reasoning_chars = len(parsed.get("reasoning") or "")
+        text = self._anthropic_text(parsed, native)
+        if native and self._native_ok is None and text:
+            self._native_ok = True
+        self._record_responses_state(parsed, text)
+        self._account(parsed.get("usage") or {}, None, time.time() - t0,
+                      prompt_est, text)
+        return text

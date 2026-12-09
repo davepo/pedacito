@@ -20,6 +20,7 @@ from .. import fileio
 from .. import i18n
 from .. import imagegen
 from .. import providers
+from .. import themes as themes_mod
 from .._lazy import LazyModule
 from ..config import USER_CONFIG, ConfigError
 from . import settings
@@ -46,13 +47,17 @@ def config_path(which: str) -> Path:
 
 def _read_text(path: Path) -> str:
     try:
-        return path.read_text(encoding="utf-8")
+        # utf-8-sig drops a leading UTF-8 BOM (Notepad / PowerShell 5.1
+        # `Set-Content -Encoding UTF8`), which tomllib rejects at 1:1.
+        return path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return ""
 
 
 def write_config(path: Path, text: str) -> None:
     """Validate, back up the old file as `<name>.bak`, and write atomically."""
+    if text.startswith(fileio.BOM):
+        text = text[1:]
     settings.validate_text(text, str(path))
     with _CONFIG_WRITE_LOCK:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -180,6 +185,60 @@ def hosted_profile_error(name: str) -> str:
     return modelcard.hosted_calibration_error(name, model)
 
 
+def _thinking_specs(cfg, out: dict) -> dict:
+    """Per-profile resolved ThinkingSpec map for Settings -> Profiles."""
+    import copy
+    from .. import thinking as thinking_mod
+    from ..llm import thinking_wire
+
+    view = _merged_profile_view(cfg, out)
+    specs: dict = {}
+    for name in sorted(view.profiles):
+        body = view.profiles.get(name) or {}
+        prof_cfg = copy.copy(view)
+        for key in ("model", "base_url", "provider", "server_kind",
+                    "thinking_level", "max_thinking_level",
+                    "disable_thinking", "reasoning_effort", "thinking_suffix"):
+            if key in body and body[key] is not None:
+                try:
+                    setattr(prof_cfg, key, body[key])
+                except (AttributeError, TypeError, ValueError):
+                    pass
+        try:
+            prof_cfg.active_profile = name
+        except (AttributeError, TypeError, ValueError):
+            pass
+        raw_model = str(getattr(prof_cfg, "model", "") or "")
+        clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
+        model_id = clean_model or raw_model
+        card = getattr(prof_cfg, "_card", None)
+        spec = thinking_mod.resolve_thinking_spec(
+            model_id,
+            base_url=str(getattr(prof_cfg, "base_url", "") or ""),
+            provider=str(getattr(prof_cfg, "provider", "") or ""),
+            server_kind=str(getattr(prof_cfg, "server_kind", "") or ""),
+            model_card=card if isinstance(card, dict) else None,
+            cfg=prof_cfg,
+        )
+        hint_level = spec.levels[0] if spec.levels and not spec.ui_hint else "default"
+        wire = thinking_wire.build_thinking_wire_for_cfg(
+            prof_cfg, level=hint_level, spec=spec,
+        )
+        specs[name] = {
+            "mode": spec.mode,
+            "levels": list(spec.levels),
+            "options": list(spec.dropdown_options()),
+            "default": spec.default,
+            "supports_thinking": bool(spec.supports_thinking),
+            "supports_off": bool(spec.supports_off),
+            "wire_hint": spec.wire_hint,
+            "ui_hint": str(spec.ui_hint or wire.ui_hint or ""),
+            "verified": bool(spec.verified),
+            "source": spec.source,
+        }
+    return specs
+
+
 def payload() -> dict:
     cfg = STATE.cfg
     if cfg is None and STATE.root is None:
@@ -210,10 +269,35 @@ def payload() -> dict:
         "project_open": STATE.root is not None,
         "specialty_tags": [{"tag": t, "label": m["label"]}
                            for t, m in config_mod.SPECIALTIES.items()],
+        "semantic_router": _semantic_router_status(cfg),
     }
     out["specialty_hints"] = _specialty_hints(cfg, out)
     out["calibration"] = _calibration_map(cfg, out)
+    out["thinking_specs"] = _thinking_specs(cfg, out)
     return out
+
+
+def _semantic_router_status(cfg) -> dict:
+    """The optional CPU semantic router's settings and whether its package
+    (`pedacito[router]`: model2vec + numpy) is importable. Never imports it."""
+    from .. import semantic_router as semantic_router_mod
+    base = config_mod.Config()
+    src = cfg if cfg is not None else base
+    try:
+        threshold = float(getattr(src, "semantic_router_threshold",
+                                  base.semantic_router_threshold))
+    except (TypeError, ValueError):
+        threshold = base.semantic_router_threshold
+    return {
+        "enabled": bool(getattr(src, "semantic_router_enabled", False)),
+        "model": str(getattr(src, "semantic_router_model", "")
+                     or semantic_router_mod.DEFAULT_ROUTER_MODEL),
+        "threshold": min(1.0, max(0.0, threshold)),
+        "backend": "model2vec",
+        "router_available": bool(semantic_router_mod.router_available()),
+        "models": list(semantic_router_mod.SUPPORTED_ROUTER_MODELS),
+        "install_hint": "pip install 'pedacito[router]'",
+    }
 
 
 def _changes_clean(changes: dict) -> dict:
@@ -232,12 +316,14 @@ def apply_changes(which: str, profile: str | None, changes: dict,
     new = settings.set_values(text, _changes_clean(changes), removes,
                               profile=profile or None)
     write_config(path, new)
+    if which == "user" and not profile and "gui_high_contrast" in changes:
+        themes_mod.set_high_contrast(bool(changes["gui_high_contrast"]))
     with STATE.lock:
         STATE._user_cfg_stamp = None
         STATE._user_raw_prefs = None
         STATE._global_cfg_stamp = None
         if STATE.cfg is not None and not profile:
-            for k in ("picard_mode", "show_update_reminder"):
+            for k in ("picard_mode", "show_update_reminder", "gui_high_contrast"):
                 if k in changes:
                     setattr(STATE.cfg, k, bool(changes[k]))
                 elif k in removes:
@@ -702,8 +788,33 @@ def save_theme(name: str) -> dict:
         STATE._user_cfg_stamp = None
         STATE._user_raw_prefs = None
         STATE._global_cfg_stamp = None
+    # gui_theme is the single source for a built-in scheme; themes.json mirrors
+    # it so the TUI's `/theme` and the GUI agree on the same palette name.
+    try:
+        themes_mod.set_active_theme(name)
+    except (ValueError, OSError):
+        pass
     return {"gui_theme": name, "themes": themes, "persisted": True,
             "created": created}
+
+
+def save_high_contrast(on: bool) -> dict:
+    """Persist `gui_high_contrast` in the user config and the shared
+    `themes.json` flag, so the TUI follows the same toggle. Cosmetic: nothing
+    is reloaded or restarted."""
+    value = bool(on)
+    created = not USER_CONFIG.exists()
+    text = _read_text(USER_CONFIG) if not created else config_mod.TEMPLATE
+    write_config(USER_CONFIG, settings.set_values(text, {"gui_high_contrast": value}))
+    with STATE.lock:
+        for cfg in (STATE.cfg, STATE._user_cfg, STATE._global_cfg):
+            if cfg is not None:
+                cfg.gui_high_contrast = value
+        STATE._user_cfg_stamp = None
+        STATE._user_raw_prefs = None
+        STATE._global_cfg_stamp = None
+    themes_mod.set_high_contrast(value)
+    return {"gui_high_contrast": value, "persisted": True, "created": created}
 
 
 def save_language(lang: str) -> dict:
@@ -1507,8 +1618,17 @@ def import_models(models) -> dict:
             tier = config_mod._guess_tier(name, values) or ""
         if tier:
             values["tier"] = tier
+        # WP-8106: do not pin a local server's probed context window into the
+        # profile. A scan/import reads the server's CURRENT n_ctx (e.g. 4096),
+        # which is stale the moment the user raises it; as an explicit pin it
+        # blocks auto-fit and the calibrated card. Let auto-fit/calibrate size
+        # the window for local endpoints. Hosted catalog windows are static
+        # facts and are handled by import_hosted_models.
+        is_local_endpoint = config_mod._endpoint_is_local(base, provider)
         for key, raw in (("vram_gb", sel.get("vram_gb")),
                          ("context_tokens", sel.get("context_length"))):
+            if key == "context_tokens" and is_local_endpoint:
+                continue
             try:
                 n = int(raw or 0)
             except (TypeError, ValueError):
@@ -2077,7 +2197,6 @@ def import_hosted_models(body: dict) -> dict:
     from .. import servers as servers_mod
     is_local = servers_mod.is_local_url(base_url)
     local_provider = ""
-    local_ctx = 0
     if is_local:
         root = servers_mod._root(base_url)
         try:
@@ -2088,11 +2207,6 @@ def import_hosted_models(body: dict) -> dict:
         if isinstance(data, dict) and \
                 str(data.get("service") or "").lower() in ("strata", "avalon"):
             local_provider = str(data["service"]).lower()
-            try:
-                local_ctx = int(data.get("max_context")
-                                or data.get("context_length") or 0)
-            except (TypeError, ValueError):
-                local_ctx = 0
     for sel in sels:
         if not isinstance(sel, dict):
             continue
@@ -2119,11 +2233,11 @@ def import_hosted_models(body: dict) -> dict:
             continue
         if local_provider:
             # A local Strata/Avalon reached through this dialog: a local-MoE
-            # runtime, not a cloud API. Its context window comes from /health.
+            # runtime, not a cloud API. WP-8106: do NOT pin the /health-probed
+            # window (local_ctx) -- it is the server's current setting, stale
+            # as an explicit pin; auto-fit/calibrate size the window instead.
             values: dict = {"base_url": base_url, "model": mid,
                             "provider": local_provider, "tier": "local-moe"}
-            if local_ctx > 0:
-                values["context_tokens"] = local_ctx
         elif is_local:
             # Any other local server (Lemonade/LM Studio/llama.cpp): classify
             # it like the scan would, not as a hosted tier.

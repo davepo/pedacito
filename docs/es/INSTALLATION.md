@@ -57,25 +57,27 @@ navegador headless (playwright). O elige una: `pip install -e ".[vision]"` o
 
 ### Shell de escritorio (`pedacito[desktop]`)
 
-`pip install -e ".[desktop]"` agrega el shell de escritorio nativo pywebview para
-`pedacito gui` (Windows WebView2 / macOS WKWebView / Linux Qt o GTK), con
-selectores nativos de archivos/carpetas, rutas de arrastrar y soltar y ventanas
-emergentes. En Windows y macOS, `pywebview` usa el runtime integrado del sistema
-(WebView2 / WKWebView); en **Linux**, `pywebview` necesita un enlace Qt
-WebEngine o GTK/GObject WebKit2 en el mismo entorno de Python:
+`pip install -e ".[desktop]"` agrega el shell de escritorio nativo PySide6
+(QtWebEngine) para `pedacito gui` (Windows / macOS / Linux), con selectores
+nativos de archivos/carpetas, rutas de arrastrar y soltar y ventanas
+emergentes. QtWebEngine de PySide6 incluye su propio motor Chromium en todas
+las plataformas, por lo que no hay un runtime WebView del sistema aparte que
+instalar:
 
-- `pip install "pedacito[desktop]"` (o `pip install "pedacito[desktop-qt]"` /
-  `pip install "pywebview[qt]"`) instala el backend Qt WebEngine en Linux.
-- Para GTK (`WebKit2` / `PyGObject`), instala `pip install "pedacito[desktop-gtk]"`
-  (`pip install "pywebview[gtk]"`), o crea el entorno virtual con
-  `--system-site-packages` para exponer los paquetes Python de Qt/GTK de tu
-  distribución.
+- `pip install "pedacito[desktop]"` instala las ruedas `PySide6>=6.7` (LGPL)
+  para tu plataforma.
 
-`pedacito gui` vuelve automáticamente a la interfaz del navegador cuando el extra
-(o su runtime WebView/Qt/GTK) no está disponible, y `pdc gui --browser` fuerza la
-interfaz del navegador. El clic derecho (Cortar/Copiar/Pegar/Seleccionar todo)
-funciona de forma nativa en Windows WebView2 y Linux Qt/GTK, manteniendo
-desactivadas las DevTools.
+`pedacito gui` ejecuta automáticamente un modelo de lanzamiento limpio de 2 niveles:
+
+- **Nivel 1 (shell de escritorio nativo)**: abre la ventana nativa `PySide6`
+  (`QWebEngineView`) cuando `pedacito[desktop]` está instalado.
+- **Nivel 2 (respaldo en navegador)**: abre el panel de control local en tu
+  navegador predeterminado del sistema (`webbrowser.open`) cuando
+  `pedacito[desktop]` no está instalado o no puede iniciarse, o cuando pasas
+  `pdc gui --browser`.
+
+El clic derecho (Cortar/Copiar/Pegar/Seleccionar todo) funciona de forma nativa
+en el shell de escritorio, manteniendo desactivadas las DevTools.
 
 <details>
 <summary>Instalar desde el código fuente (desarrollo)</summary>

@@ -352,6 +352,12 @@ class TaskResult:
     # treats the run as clean -- a recorded pre-existing failure is not a task
     # failure (BUG-220). False whenever a gate or a new test failure is red.
     tests_preexisting_only: bool = False
+    # WP-8104: the infrastructure kind ('timeout', 'missing_dependency',
+    # 'collection_error', 'infra') when the test run stopped BEFORE any test
+    # verdict -- a not_run outcome, not a failed test. '' when real test
+    # evidence exists (or no run happened). The CLI reports 'not_run' and
+    # the plan marks the task unverified instead of ticking it done.
+    tests_infra: str = ""
     # Green-ratchet bookkeeping (`auto` only): True when this task's step
     # failed its check after all repair rounds and was UNDONE -- files
     # restored from the step's snapshot, step-created files removed -- and
@@ -363,6 +369,19 @@ class TaskResult:
     # SessionStore turns so `/rewind` restores files in lockstep.
     checkpoint_id: str = ""
     pre_checkpoint_id: str = ""
+    # WP-8103: `applied` is strictly "at least one edit Result.ok"; `settled`
+    # means ANY work landed (edit results OR gather-phase write/move/delete
+    # mutations); `no_change_needed` means the task correctly concluded that
+    # no change was required (an honest no-op, not a silent skip). `settled`
+    # is None by default and falls back to `applied` in `__post_init__`, so a
+    # caller that constructs a TaskResult with only the legacy `applied` flag
+    # (mocks, out-of-tree consumers) keeps the old "work landed" reading.
+    settled: bool | None = None
+    no_change_needed: bool = False
+
+    def __post_init__(self):
+        if self.settled is None:
+            self.settled = bool(self.applied)
 
 
 def _snapshot_stats(client) -> dict:
@@ -393,7 +412,7 @@ def safe_text(text: str, cfg=None) -> str:
     lines and session files must not become a secret store)."""
     if cfg is not None and not getattr(cfg, "redact_secrets", True):
         return text
-    return safety.redact(text)
+    return safety.scrub(text)
 
 
 def _fire(cfg, root, event: str, **fields):

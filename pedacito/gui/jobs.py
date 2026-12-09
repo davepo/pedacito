@@ -11,11 +11,14 @@ answered in the chat, and reviews are signed off in the page.
 
 from __future__ import annotations
 
+import copy
 import ctypes
+import logging
 import re
 import threading
 import time
 import traceback
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,7 +37,14 @@ from ..agent import Agent
 from ..config import ConfigError
 from ..llm import CancelledError, LLMClient, LLMError
 from ..llm.errors import RateLimitPausedError
-from .core import REGISTRY, RUN_KINDS, STATE, Job, args_for, remember_recent
+from .core import (REGISTRY, RUN_KINDS, STATE, Job, apply_thinking_override,
+                   args_for, remember_recent, thinking_status_fields)
+
+logger = logging.getLogger(__name__)
+_GUI_JOB_ERRORS = (
+    OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+    ImportError,
+)
 
 MAX_TEXT_CHARS = 60000
 _EDIT_BLOCK_RE = re.compile(
@@ -135,6 +145,194 @@ def _uninterruptible(fn, *args, **kwargs):
 
 # --- running jobs -------------------------------------------------------------
 
+STALL_NOTE_AFTER_S = 45.0
+_STALL_POLL_S = 5.0
+
+
+def _waiting_on_human(target_state) -> bool:
+    """True while a Permission or Review modal is open waiting for human input."""
+    if target_state is None:
+        return False
+    if getattr(target_state, "pending_permission", None) is not None:
+        return True
+    if getattr(target_state, "_perm_slots", None):
+        return True
+    if getattr(target_state, "pending_review", None) is not None:
+        return True
+    rv = getattr(target_state, "review", None)
+    if rv is not None and not getattr(rv, "outcome", ""):
+        return True
+    rq = getattr(target_state, "review_queue", None)
+    pending_fn = getattr(rq, "pending_reviews", None)
+    if callable(pending_fn):
+        try:
+            if pending_fn():
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def stall_status(job: Job | None, llm_call: dict | None, now: float) -> str:
+    """The visible status for an active job that has streamed no tokens for
+    `STALL_NOTE_AFTER_S` seconds (a stalled or uncalibrated model). `""` when
+    the job is healthy, finished, or still producing tokens."""
+    if job is None or not job.active or job.live_tokens:
+        return ""
+    since = max(
+        float(job.started or 0.0),
+        float(job.live_updated or 0.0),
+        float(getattr(job, "stall_reset_at", 0.0) or 0.0),
+    )
+    idle = now - since
+    if since <= 0.0 or idle < STALL_NOTE_AFTER_S:
+        return ""
+    call = llm_call or {}
+    model = str(call.get("model") or "").strip()
+    where = f" ({model})" if model else ""
+    return (f"waiting on model / uncalibrated profile{where}: no tokens for "
+            f"{int(idle)}s. Check the active profile or press Stop.")
+
+
+def _watch_stall(job: Job, target_state) -> None:
+    """Keep a silent job visible: publish `stall_status` into the session's
+    note (carried by /api/state) and the transcript while the job is quiet."""
+    noted = ""
+    was_waiting = False
+    while job.active:
+        time.sleep(_STALL_POLL_S)
+        if not job.active:
+            break
+        try:
+            now = time.time()
+            publish_clear = False
+            with target_state.lock:
+                if _waiting_on_human(target_state):
+                    was_waiting = True
+                    job.stall_reset_at = now
+                    if noted and target_state.note == noted:
+                        target_state.note = ""
+                        noted = ""
+                        publish_clear = True
+                    text = None
+                else:
+                    if was_waiting:
+                        was_waiting = False
+                        prev_reset = float(
+                            getattr(job, "stall_reset_at", 0.0) or 0.0)
+                        job.stall_reset_at = max(prev_reset, now)
+                    text = stall_status(
+                        job, dict(target_state.llm_call or {}), now)
+                    if text != noted:
+                        target_state.note = text
+            if publish_clear:
+                target_state.bus.publish("status")
+            if text is None or text == noted:
+                continue
+            if text:
+                target_state.add_message("system", text, kind="stall")
+            target_state.bus.publish("status")
+            noted = text
+        except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+            logger.debug("Could not publish job stall status: %s", exc)
+            return
+    if noted:
+        with target_state.lock:
+            if target_state.note == noted:
+                target_state.note = ""
+
+
+def _emit_run_start(run_key: str, root, run_cfg, job: Job) -> None:
+    """Write a per-run marker into the event log so the trace inspector can
+    report an accurate `started_at` for this turn (the file stamp is shared by
+    every turn of the long-lived GUI process). Best-effort: never disturbs the
+    run and never writes for a project-less scope."""
+    if root is None:
+        return
+    try:
+        started = float(getattr(job, "started", None) or time.time())
+        fields = {
+            "run_id": run_key,
+            "started_at": round(started, 3),
+            "model": str(getattr(run_cfg, "model", "") or "")[:160],
+            "provider": str(getattr(run_cfg, "provider", "") or "")[:160],
+        }
+        events_mod.get(root, run_cfg, session_id=run_key).emit(
+            "run_start", **fields)
+    except _GUI_JOB_ERRORS:
+        pass
+
+
+def _merge_client_usage(shared, isolated) -> None:
+    """Fold a per-job client's accumulated usage/cache telemetry back into the
+    shared session client so `/api/state` reflects real calls/tokens/cost and a
+    warm cache TTL immediately after a run (H4)."""
+    if shared is None or isolated is None or shared is isolated:
+        return
+    try:
+        s_src = getattr(isolated, "stats", None)
+        s_dst = getattr(shared, "stats", None)
+        if isinstance(s_src, dict) and isinstance(s_dst, dict):
+            with getattr(isolated, "_stats_lock", threading.RLock()):
+                src = dict(s_src)
+            with getattr(shared, "_stats_lock", threading.RLock()):
+                for key in ("prompt_tokens", "completion_tokens", "total_tokens",
+                            "reasoning_tokens", "cached_tokens",
+                            "cache_write_tokens"):
+                    try:
+                        s_dst[key] = int(s_dst.get(key, 0) or 0) + int(src.get(key, 0) or 0)
+                    except (TypeError, ValueError):
+                        pass
+                for key in ("calls",):
+                    try:
+                        s_dst[key] = int(s_dst.get(key, 0) or 0) + int(src.get(key, 0) or 0)
+                    except (TypeError, ValueError):
+                        pass
+                for key in ("seconds", "cost"):
+                    try:
+                        s_dst[key] = float(s_dst.get(key, 0.0) or 0.0) + float(src.get(key, 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        pass
+                by_src = src.get("by_site")
+                if isinstance(by_src, dict):
+                    by_dst = s_dst.setdefault("by_site", {})
+                    for site, row in by_src.items():
+                        if not isinstance(row, dict):
+                            continue
+                        target = by_dst.setdefault(site, {
+                            "calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+                            "cached_tokens": 0, "cache_write_tokens": 0,
+                            "cost": 0.0})
+                        for k in ("calls", "prompt_tokens", "completion_tokens",
+                                  "cached_tokens", "cache_write_tokens"):
+                            try:
+                                target[k] = int(target.get(k, 0) or 0) + int(row.get(k, 0) or 0)
+                            except (TypeError, ValueError):
+                                pass
+                        try:
+                            target["cost"] = float(target.get("cost", 0.0) or 0.0) + float(row.get("cost", 0.0) or 0.0)
+                        except (TypeError, ValueError):
+                            pass
+        lc = float(getattr(isolated, "last_cache_hit_at", 0.0) or 0.0)
+        if lc:
+            try:
+                cur = float(getattr(shared, "last_cache_hit_at", 0.0) or 0.0)
+                shared.last_cache_hit_at = max(cur, lc)
+            except (TypeError, ValueError):
+                pass
+        for key in ("last_prompt_tokens", "last_completion_tokens",
+                    "last_total_tokens", "last_reasoning_tokens",
+                    "last_elapsed_s", "last_tok_per_s"):
+            val = getattr(isolated, key, None)
+            if val not in (None, 0, 0.0, ""):
+                try:
+                    setattr(shared, key, val)
+                except (AttributeError, TypeError):
+                    pass
+    except Exception:  # noqa: BLE001 - usage merging must never break a run
+        pass
+
+
 def spawn(kind: str, title: str, fn, *, echo=None,
           _target_state=None) -> Job | None:
     """Run `fn(job)` on a background thread; None while another job runs.
@@ -151,7 +349,8 @@ def spawn(kind: str, title: str, fn, *, echo=None,
     if echo is not None:
         try:
             echo()
-        except Exception:
+        except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+            logger.debug("Could not echo job output: %s", exc)
             pass                    # a chat echo must never block the job
 
     outer = session_ctx.current_session()
@@ -162,9 +361,17 @@ def spawn(kind: str, title: str, fn, *, echo=None,
         idx = getattr(target_state, "idx", None)
         client = getattr(target_state, "client", None)
     run_cfg = session_ctx.clone_config(base_cfg)
+    # H3: each turn gets a distinct trace-run key so the Execution Trace
+    # Inspector shows one run per turn (model/started_at/tokens stay accurate)
+    # instead of merging every turn on the tab's session id. `run_key` tags the
+    # JSONL events via the run bus's sink; `run_ctx.session_id` stays the tab id
+    # so session isolation is preserved.
+    run_key = f"{sid}-{uuid.uuid4().hex[:8]}"
+    job.run_id = run_key
+    run_log = events_mod._get_root_log(root, run_cfg)
     run_bus = events_mod.SessionEventBus(
-        sid,
-        sink=None,
+        run_key,
+        sink=run_log,
         redact=bool(getattr(run_cfg, "redact_secrets", True)) if run_cfg is not None else True,
     )
     run_ctx = session_ctx.SessionContext(
@@ -183,6 +390,7 @@ def spawn(kind: str, title: str, fn, *, echo=None,
         ),
         mode="interactive",
     )
+    _emit_run_start(run_key, root, run_cfg, job)
 
     def worker():
         err = ""
@@ -237,7 +445,8 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                     kind="rate_limit_pause")
                 try:
                     target_state.bus.publish("rate_limit_pause", **fields)
-                except Exception:
+                except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+                    logger.debug("Could not publish rate-limit pause event: %s", exc)
                     pass
             except (ConfigError, LLMError) as e:
                 err = str(e)
@@ -259,6 +468,10 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             job.telemetry = _uninterruptible(events_mod.end_run)
             _uninterruptible(_notify_job, job, err, run_cfg,
                              Path(str(root or "")).name, sid)
+            # H4: fold the per-job client's usage/cache telemetry back into the
+            # session's shared client so /api/state reflects real calls, tokens,
+            # cost and a warm cache TTL the moment the run settles.
+            _uninterruptible(_merge_client_usage, STATE.client, job.client)
             _uninterruptible(STATE.end_job, job, err)
             if parked_record is not None:
                 with _PARKED_RATE_LIMITS_LOCK:
@@ -295,6 +508,8 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             daemon=True,
             name=f"pedacito-gui-job-{job.id}",
         )
+    threading.Thread(target=_watch_stall, args=(job, target_state),
+                     daemon=True, name=f"pedacito-gui-stall-{job.id}").start()
     return job
 
 
@@ -347,7 +562,8 @@ def _record_resolved_route(cfg, route: str) -> None:
         STATE.last_resolved_route = route
     try:
         cfg._last_intent_route = route
-    except Exception:
+    except (AttributeError, TypeError, ValueError) as exc:
+        logger.debug("Could not remember intent route: %s", exc)
         pass
 
 
@@ -370,7 +586,8 @@ def _escalation_blocked(cfg, root, opts: dict, to_route: str) -> str:
         decision = engine.evaluate_escalation(
             from_route=previous, to_route=to_route,
             prompt_preview=str(opts.get("text") or "")[:240])
-    except Exception:
+    except _GUI_JOB_ERRORS as exc:
+        logger.warning("Route escalation guard failed: %s", exc)
         return ("Route escalation guard unavailable; refusing the mutating "
                 "turn.")
     if decision.decision == "deny":
@@ -379,7 +596,7 @@ def _escalation_blocked(cfg, root, opts: dict, to_route: str) -> str:
     if decision.decision == "ask":
         detail = str(opts.get("text") or "")[:240]
         allowed, message = security_mod.request_permission(
-            security_mod.CAT_SHELL,
+            security_mod.CAT_MODE_ESCALATION,
             "Unified chat: switch from read-only Q&A to edits",
             detail=detail, risk_level="medium",
             reason=decision.reason, key="unified_chat_escalation",
@@ -389,7 +606,8 @@ def _escalation_blocked(cfg, root, opts: dict, to_route: str) -> str:
                     f"edits: {message or decision.reason}")
     try:
         cfg._last_intent_route = to_route
-    except Exception:
+    except (AttributeError, TypeError, ValueError) as exc:
+        logger.debug("Could not remember escalated intent route: %s", exc)
         pass
     return ""
 
@@ -407,7 +625,8 @@ def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
         note = notify_mod.make_notification(
             event, detail, session_id=sid, project=project)
         notify_mod.dispatch_async(cfg, note, gui_sink=STATE.notify_gui)
-    except Exception:
+    except _GUI_JOB_ERRORS as exc:
+        logger.debug("Could not dispatch job notification: %s", exc)
         pass
 
 
@@ -431,13 +650,17 @@ def stop_job() -> bool:
         if event is not None:
             try:
                 event.set()
-            except Exception:
+            except (RuntimeError, ValueError, AttributeError) as exc:
+                logger.debug("Could not signal job cancellation event: %s", exc)
                 pass
-        client = getattr(job, "client", None) or STATE.client
+        # WP-8102 (F10): only the job's own client is signalled -- never fall
+        # back to STATE.client, which a concurrent tab's job may be using.
+        client = getattr(job, "client", None)
         if client is not None and hasattr(client, "cancel_event"):
             try:
                 client.cancel_event = event
-            except Exception:
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.debug("Could not attach cancellation event to client: %s", exc)
                 pass
         thread = job.thread
         if thread is not None and thread.is_alive() and thread.ident:
@@ -446,7 +669,8 @@ def stop_job() -> bool:
     try:
         if client is not None:
             client.cancel()
-    except Exception:
+    except (OSError, RuntimeError, ValueError, AttributeError) as exc:
+        logger.debug("Client cancellation failed: %s", exc)
         pass
     STATE.bus.publish("job", job=job.id, state="stopping", kind=job.kind,
                       reason=job.stop_reason)
@@ -454,6 +678,36 @@ def stop_job() -> bool:
 
 
 # --- wiring a model client to the page ------------------------------------------
+
+_CANCELLED_KINDS = frozenset({"cancelled", "stopped", "partial",
+                              "stream", "activity"})
+
+
+def model_transcript_snapshot(messages) -> list[dict]:
+    """The transcript rows safe to feed into the NEXT model turn.
+
+    A Stop leaves the streamed partial assistant row and a cancelled system
+    card behind. They are UI evidence, not conversation: including them made
+    the next Ask/Task believe a half-finished answer was part of the task.
+    """
+    out: list[dict] = []
+    for m in messages or ():
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        kind = str(m.get("kind") or "").lower()
+        if role in ("stream", "activity", "diff"):
+            continue
+        if kind in _CANCELLED_KINDS:
+            continue
+        if m.get("cancelled") or m.get("partial") or m.get("job_cancelled"):
+            continue
+        text = str(m.get("content") or m.get("text") or "").strip()
+        if role in ("user", "assistant") and not text:
+            continue
+        out.append(dict(m))
+    return out
+
 
 class _Feed:
     """Routes one job's streamed tokens and lookup steps into the chat."""
@@ -599,6 +853,10 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
     if cfg is not None and cfg is STATE.cfg:
         cfg = session_ctx.clone_config(cfg)
         p.cfg = cfg
+    # WP-8102: isolate the shared client per job so concurrent tabs never
+    # clobber each other's cancel_event / cfg / stream_callback.
+    client = _isolated_client(client, cfg)
+    p.client = client
     sess = session_ctx.current_session()
     if sess is not None:
         with sess._lock:
@@ -612,21 +870,35 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
     saved_client_cfg = getattr(client, "cfg", _MISSING)
     agent = getattr(p, "agent", None)
     saved_agent_cfg = getattr(agent, "cfg", _MISSING) if agent is not None else _MISSING
+    saved_agent_client = (getattr(agent, "client", _MISSING)
+                          if agent is not None else _MISSING)
     try:
         client.cancel_event = job.cancel_event
-    except Exception:
+    except (AttributeError, TypeError, ValueError) as exc:
+        logger.debug("Could not attach job cancellation event: %s", exc)
         pass
     if cfg is not None:
         if saved_client_cfg is not _MISSING:
             try:
                 client.cfg = cfg
-            except Exception:
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.debug("Could not attach job config to client: %s", exc)
                 pass
         if agent is not None and saved_agent_cfg is not _MISSING:
             try:
                 agent.cfg = cfg
-            except Exception:
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.debug("Could not attach config to agent: %s", exc)
                 pass
+    # WP-8102: the agent's answer step reads `agent.client` (not the passed
+    # client), so re-point it at the per-job client for this run or the shared
+    # agent would stream/cancel through the shared STATE.client.
+    if agent is not None and saved_agent_client is not _MISSING:
+        try:
+            agent.client = client
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.debug("Could not attach job client to agent: %s", exc)
+            pass
     client.stream_callback = feed.token
     elog = events_mod.get(root, cfg)
     bus = sess.event_bus if sess is not None else None
@@ -646,6 +918,16 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
     # only for a real workspace (root None is the diskless scratchpad log).
     if root is None or Path(root).is_dir():
         events_mod.attach(client, elog)
+    # H3: keep the pre-request heartbeat on the SSE bus (the pulsing indicator)
+    # but do not write a 0-token `llm_start` span into the JSONL trace -- the
+    # `call` event already carries the real tokens/cache/cost.
+    if bus is not None and hasattr(client, "on_start"):
+        def _on_start_heartbeat(info):
+            try:
+                bus.emit("llm_start", **info)
+            except Exception:
+                pass
+        client.on_start = _on_start_heartbeat
     held = False
     had = {k: cfg.__dict__.get(k, _MISSING)
            for k in ("_steer", "_interactive", "_ask_user", "_cancel_event")}
@@ -673,17 +955,26 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
                         delattr(client, "cancel_event")
                 else:
                     client.cancel_event = saved_cancel
-            except Exception:
+            except _GUI_JOB_ERRORS as exc:
+                logger.debug("Could not restore client cancellation state: %s", exc)
                 pass
             if saved_client_cfg is not _MISSING:
                 try:
                     client.cfg = saved_client_cfg
-                except Exception:
+                except (AttributeError, TypeError, ValueError) as exc:
+                    logger.debug("Could not restore client config: %s", exc)
                     pass
             if agent is not None and saved_agent_cfg is not _MISSING:
                 try:
                     agent.cfg = saved_agent_cfg
-                except Exception:
+                except (AttributeError, TypeError, ValueError) as exc:
+                    logger.debug("Could not restore agent config: %s", exc)
+                    pass
+            if agent is not None and saved_agent_client is not _MISSING:
+                try:
+                    agent.client = saved_agent_client
+                except (AttributeError, TypeError, ValueError) as exc:
+                    logger.debug("Could not restore agent client: %s", exc)
                     pass
             if bus is not None and bus_listener is not None:
                 bus.remove_listener(bus_listener)
@@ -699,11 +990,63 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
                     cfg.__dict__[k] = v
 
         _uninterruptible(_restore_session)
+        # WP-8102 (F11): release the per-job client's transport session so a
+        # long-lived GUI never leaks socket pools. Never touches STATE.client.
+        _uninterruptible(_close_client, client)
         if held:
             _uninterruptible(workspace.release_lock, root)
 
 
 _MISSING = object()
+
+
+def _close_client(client) -> None:
+    """Best-effort close of a per-job client (release its transport session and
+    any in-flight response). Works for the real ``LLMClient`` (which has a
+    ``close()``) and for test doubles that only expose a ``_session``."""
+    if client is None:
+        return
+    close = getattr(client, "close", None)
+    if callable(close):
+        try:
+            close()
+        except _GUI_JOB_ERRORS as exc:
+            logger.debug("Could not close streaming event source: %s", exc)
+            pass
+        return
+    sess = getattr(client, "_session", None)
+    if sess is not None:
+        try:
+            sess.close()
+        except _GUI_JOB_ERRORS as exc:
+            logger.debug("Could not close session store: %s", exc)
+            pass
+
+
+def _isolated_client(client, cfg=None):
+    """WP-8102: a per-job client instance.
+
+    Concurrent tabs share one ``STATE.client``; mutating its ``cancel_event``,
+    ``cfg`` and ``stream_callback`` for one job clobbered a sibling tab's job.
+    Constructing a fresh instance of the same class (passing the run's config)
+    isolates every run-scoped slot, and keeps a test double that tracks
+    instances in ``__init__`` working. Falls back to a shallow copy (with its
+    own ``_cancel`` token and run-scoped slots) when the class cannot be
+    constructed from a bare config."""
+    if client is None:
+        return None
+    cfg = cfg if cfg is not None else getattr(client, "cfg", None)
+    try:
+        return type(client)(cfg)
+    except (TypeError, RuntimeError, AttributeError) as exc:
+        logger.debug("Could not construct isolated LLM client: %s", exc)
+        c = copy.copy(client)
+        c._cancel = threading.Event()
+        c._active_response = None
+        c._active_reservation = None
+        c.cancel_event = None
+        c.stream_callback = None
+        return c
 
 
 def _project(need_index: bool = True) -> SimpleNamespace:
@@ -718,8 +1061,12 @@ def _project(need_index: bool = True) -> SimpleNamespace:
         if need_index and STATE.agent is None:
             raise ConfigError("This project has no index yet -- build it "
                               "first (the banner in the chat has a button).")
+        cfg = session_ctx.clone_config(STATE.cfg)
+        override = getattr(STATE, "thinking_override", None)
+        if override is not None:
+            apply_thinking_override(cfg, override)
         return SimpleNamespace(root=STATE.root, args=STATE.args,
-                               cfg=session_ctx.clone_config(STATE.cfg),
+                               cfg=cfg,
                                client=STATE.client, idx=STATE.idx,
                                agent=STATE.agent)
 
@@ -730,7 +1077,11 @@ def _global_project(profile: str = "") -> SimpleNamespace:
     The question is answered directly by `LLMClient(cfg)` on the selected
     global profile; there is no index and no project root, and nothing is
     written. The header reports it as the scratchpad."""
-    cfg = STATE.global_config(profile=profile or None)
+    cfg = session_ctx.clone_config(STATE.global_config(profile=profile or None))
+    with STATE.lock:
+        override = getattr(STATE, "thinking_override", None)
+    if override is not None:
+        apply_thinking_override(cfg, override)
     return SimpleNamespace(root=None, args=None, cfg=cfg,
                            client=LLMClient(cfg), idx=None, agent=None)
 
@@ -746,7 +1097,8 @@ def _push_hardware() -> None:
         from .. import profiler
         STATE.bus.publish("hardware",
                           memory=profiler.snapshot(use_cache=False))
-    except Exception:
+    except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+        logger.debug("Could not publish hardware profile: %s", exc)
         pass
 
 
@@ -762,7 +1114,8 @@ def _evict_other_servers(cfg) -> None:
             getattr(cfg, "active_profile", "") or cfg.base_url, cfg)
         # The freed VRAM/RAM must reach the topbar chip right away.
         _push_hardware()
-    except Exception:
+    except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+        logger.debug("Could not publish resource-release result: %s", exc)
         return
     evicted = [r for r in result.get("evicted", []) if r]
     if evicted:
@@ -909,7 +1262,8 @@ def _sync_index_watcher(idx, cfg) -> None:
     if prev is not None:
         try:
             prev.stop(timeout=0.5)
-        except Exception:
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.debug("Could not stop previous index watcher: %s", exc)
             pass
         STATE.index_watcher = None
     if idx is not None and bool(getattr(cfg, "index_watch", False)):
@@ -919,7 +1273,8 @@ def _sync_index_watcher(idx, cfg) -> None:
             STATE.index_watcher = index_watcher.IndexWatcher(
                 idx, cfg, debounce_ms=debounce)
             STATE.index_watcher.start()
-        except Exception:
+        except (OSError, RuntimeError, ValueError, AttributeError) as exc:
+            logger.debug("Could not start index watcher: %s", exc)
             STATE.index_watcher = None
 
 
@@ -946,6 +1301,7 @@ def open_project(path: str, profile: str, announce: bool = True) -> None:
         STATE.args, STATE.cfg = args, cfg
         STATE.client, STATE.idx, STATE.agent = client, idx, agent
         STATE.profile_request = profile or ""
+        STATE.thinking_override = None
         STATE.index_gen += 1
         STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
         STATE.review = None
@@ -1000,6 +1356,7 @@ def switch_profile(profile: str) -> dict:
         STATE.args, STATE.cfg = args, cfg
         STATE.client, STATE.agent = client, agent
         STATE.profile_request = name
+        STATE.thinking_override = None
         STATE.model_checked, STATE.model_ok = False, None
         STATE.model_status = "profile switched; click the model chip to check"
         STATE.index_gen += 1
@@ -1007,7 +1364,7 @@ def switch_profile(profile: str) -> dict:
     return {"ok": True, "profile": cfg.active_profile, "model": cfg.model,
             "profiles": sorted(cfg.profiles or {}),
             "auto_route_specialties": bool(cfg.auto_route_specialties),
-            "disable_thinking": bool(cfg.disable_thinking)}
+            **thinking_status_fields(cfg)}
 
 
 def switch_session_profile(target_state, profile_name: str, *, model: str = "") -> dict:
@@ -1043,7 +1400,8 @@ def switch_session_profile(target_state, profile_name: str, *, model: str = "") 
     if name:
         try:
             cfg.active_profile = name
-        except Exception:
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.debug("Could not set active GUI profile: %s", exc)
             pass
     model = str(model or "").strip()
     if model:
@@ -1057,12 +1415,14 @@ def switch_session_profile(target_state, profile_name: str, *, model: str = "") 
         target_state.agent = agent
         target_state.profile_request = name
         target_state.model_override = model
+        target_state.thinking_override = None
         target_state.model_checked, target_state.model_ok = False, None
         target_state.model_status = "profile switched; click the model chip to check"
         target_state.index_gen += 1
     target_state.bus.publish("status", profile=cfg.active_profile, model=cfg.model)
     return {"ok": True, "session_id": target_state.session_id,
-            "profile": cfg.active_profile, "model": cfg.model}
+            "profile": cfg.active_profile, "model": cfg.model,
+            **thinking_status_fields(cfg)}
 
 
 def _probe_server(client, cfg) -> None:
@@ -1446,9 +1806,25 @@ def build_index(job: Job, summarise: bool = True) -> None:
                           f"{len(idx.files)} files.", kind="indexed")
 
 
+def _undo_external_writes(root) -> list[str]:
+    """Revert the most recent pending external write for `root` (best effort).
+
+    Returns the restored absolute paths (possibly empty). GUI Undo folds this
+    into the same click as a workspace restore, so a broken out-of-tree host
+    config is reverted even when the project tree itself had no snapshot.
+    """
+    try:
+        from .. import external_backups
+        ext = external_backups.undo_last_external_write(root)
+        return [str(p) for p in ext.get("external_restored", [])]
+    except Exception:
+        return []
+
+
 def restore_snapshot(name: str = "") -> tuple[bool, str]:
     """Copy a backup snapshot back over the working tree (`pedacito restore`).
-    Files created since the snapshot stay on disk."""
+    Files created since the snapshot stay on disk. A pending external write is
+    also reverted in the same click (even when no workspace snapshot exists)."""
     with STATE.lock:
         root, cfg, idx = STATE.root, STATE.cfg, STATE.idx
         if STATE.job is not None and STATE.job.active:
@@ -1459,6 +1835,14 @@ def restore_snapshot(name: str = "") -> tuple[bool, str]:
         root = STATE.scratchpad_path()
     snaps = workspace.list_backups(root)
     if not snaps:
+        # WP F-05 / R-103: no workspace snapshot, but a pending external write
+        # (an approved out-of-tree edit) must still be reverted by Undo.
+        external_restored = _undo_external_writes(root)
+        if external_restored:
+            detail = (f"Reverted {len(external_restored)} external file(s): "
+                      + ", ".join(external_restored) + ".")
+            STATE.add_message("system", detail, kind="restored")
+            return True, detail
         return False, "No snapshots exist for this workspace yet."
     snap = snaps[0]
     if name:
@@ -1472,6 +1856,12 @@ def restore_snapshot(name: str = "") -> tuple[bool, str]:
             idx = index_mod.reindex_file(idx, rel, cfg)
         _swap_index(idx)
     detail = f"Restored {len(restored)} file(s) from {snap.name}."
+    # WP-8501: also revert the most recent approved external file edit, so
+    # GUI Undo fixes a broken host-app config in the same click.
+    external_restored = _undo_external_writes(root)
+    if external_restored:
+        detail += f" Reverted {len(external_restored)} external file(s): " \
+                  + ", ".join(external_restored) + "."
     STATE.add_message("system", detail, kind="restored")
     return True, detail
 
@@ -1490,7 +1880,8 @@ def _apply_security_choices(cfg, opts: dict) -> None:
         cfg._outbound_acknowledge_secrets = bool(
             opts.get("acknowledge_secrets"))
         cfg._outbound_redact_secrets = bool(opts.get("redact_secrets"))
-    except Exception:
+    except (AttributeError, TypeError, ValueError) as exc:
+        logger.debug("Could not set GUI secret-redaction options: %s", exc)
         pass
 
 
@@ -1514,8 +1905,38 @@ def _set_pinned_refs(cfg, opts: dict) -> None:
             refs.append(text)
     try:
         cfg._pinned_refs = refs
-    except Exception:
+    except (AttributeError, TypeError, ValueError) as exc:
+        logger.debug("Could not pin GUI references: %s", exc)
         pass
+
+
+_EXECUTION_MODES = ("two_phase", "interleaved", "auto")
+
+
+def _apply_execution_mode(cfg, opts: dict) -> None:
+    """Apply an explicit `execution_mode` from the `/api/run` payload to this
+    run's config (WP F-05 / R-103).
+
+    `cfg` is the per-run clone built by `jobs._project` / `_global_project`
+    (`session_ctx.clone_config(STATE.cfg)`), so setting `execution_mode` here
+    never mutates a sibling tab, the shared project config, or the on-disk
+    config. A valid value (`two_phase`, `interleaved`, `auto`) is applied
+    verbatim and recorded in `sources`; an absent, empty, or invalid value is
+    ignored so the run keeps the config's existing engine choice.
+    """
+    value = opts.get("execution_mode")
+    if value is None or value == "":
+        return
+    mode = str(value).strip().lower()
+    if mode not in _EXECUTION_MODES:
+        return
+    cfg.execution_mode = mode
+    sources = getattr(cfg, "sources", None)
+    if isinstance(sources, dict):
+        try:
+            sources["execution_mode"] = "gui /api/run"
+        except (TypeError, ValueError):
+            pass
 
 
 def _apply_hybrid_opts(cfg, opts: dict) -> None:
@@ -1580,7 +2001,8 @@ def _security_post_run(root, cfg, files=None) -> None:
         security_mod.clear_security_cache(root)
         if status.get("secrets_found") or status.get("env_unignored"):
             STATE.bus.publish("security", security=status)
-    except Exception:
+    except _GUI_JOB_ERRORS as exc:
+        logger.debug("Could not publish GUI security status: %s", exc)
         pass
 
 
@@ -1604,6 +2026,7 @@ def run_task(job: Job, opts: dict) -> None:
     cfg, client, root = p.cfg, p.client, p.root
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
+    _apply_execution_mode(cfg, opts)
     blocked = _escalation_blocked(cfg, root, opts, "task")
     if blocked:
         STATE.add_message("assistant", blocked, kind="error", level="warn",
@@ -1630,6 +2053,10 @@ def run_task(job: Job, opts: dict) -> None:
         cfg.creative_mode = bool(opts.get("creative"))
     try:
         with session(p, job, interactive=True, lock=apply) as feed:
+            # WP-8102: session() installed a per-job client on `p`; use it (not
+            # the shared client captured above) so streaming/cancel/stats are
+            # this job's alone.
+            client = p.client
             if opts.get("reindex"):
                 _refresh_index(p)
                 p.agent.index = STATE.idx
@@ -1897,6 +2324,7 @@ def run_auto(job: Job, opts: dict) -> None:
         STATE.plan_path = plan_path
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
+    _apply_execution_mode(cfg, opts)
     if apply:
         blocked = _escalation_blocked(cfg, root, opts, "auto")
         if blocked:
@@ -1931,6 +2359,7 @@ def run_auto(job: Job, opts: dict) -> None:
         cfg._task_images = list(images)
     try:
         with session(p, job, interactive=False, lock=apply) as feed:
+            client = p.client      # per-job client installed by session()
             client.warmup()
             code = cli_mod._cmd_auto(ns, cfg, client, STATE.idx, root)
             feed.end_stream()
@@ -2024,6 +2453,10 @@ def run_new(job: Job, opts: dict) -> None:
             parent = parent.parent
         args = args_for(str(parent), profile)
         cfg = cli_mod._config(args)
+        with STATE.lock:
+            override = getattr(STATE, "thinking_override", None)
+        if override is not None:
+            apply_thinking_override(cfg, override)
         _apply_security_choices(cfg, opts)
         if "creative" in opts:
             cfg.creative_mode = bool(opts.get("creative"))
@@ -2060,9 +2493,16 @@ def run_new(job: Job, opts: dict) -> None:
     spec = scaffold.load_spec(prompt=spec_text, max_chars=cfg.max_spec_chars)
     p = SimpleNamespace(cfg=cfg, client=client, root=target)
     with session(p, job, interactive=False, lock=False) as feed:
+        client = p.client          # per-job client installed by session()
         client.warmup()
         if images:
             cfg._task_images = list(images)
+        # The scaffold's interface and plan calls are not token-streamed, so
+        # without this the page shows an empty phase and 0 tokens for minutes.
+        with STATE.lock:
+            job.stream_phase = "scaffold"
+            job.live_updated = time.time()
+        STATE.bus.publish("status")
         try:
             code = scaffold.run_new(
                 target, cfg, client, spec,
@@ -2113,7 +2553,7 @@ def run_new(job: Job, opts: dict) -> None:
 
 _PLAN_LINE = re.compile(r"^\s*[-*]\s*\[(.)\]\s*(.*\S)?\s*$")
 _STATUS = {" ": "todo", "x": "done", "X": "done", "!": "failed", "-": "skipped",
-           "~": "skipped"}
+           "~": "skipped", "?": "unverified"}
 
 
 def parse_plan(text: str) -> list[dict]:

@@ -308,7 +308,7 @@ def load_manifest(path: Path | str) -> PackageManifest:
     except OSError as exc:
         raise ValueError(f"cannot read {manifest_path}: {exc}") from exc
     try:
-        data = tomllib.loads(raw.decode("utf-8"))
+        data = tomllib.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, ValueError) as exc:
         raise ValueError(f"invalid TOML in {manifest_path}: {exc}") from exc
     errors = validate_manifest(data)

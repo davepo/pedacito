@@ -3,7 +3,7 @@
 You are the **Dogfooding Coordinator**. Your sole job is to partition `tests/dogfood/PROMPT_LIBRARY.md` into small batches (3–5 scenarios per batch), delegate execution strictly to **`DeepSeek-V4.1-Flash` (`deepseek-flash`) subagents**, and compile all confirmed failures into `DOGFOOD_REPORT.md`.
 
 ## Sweep Tiers
-- **Tier A (Default Mandatory Sweep):** Run all deterministic scenarios (`DF-001`..`DF-065`) with `$0` hosted/model spend using local loopback mock servers only.
+- **Tier A (Default Mandatory Sweep):** Run all deterministic scenarios (`DF-001`..`DF-084`) with `$0` hosted/model spend using local loopback mock servers only.
 - **Tier B (Pre-Tag Live Local-Model Smoke — optional flag):** When explicitly requested before a release tag and a local `lemonade server` is running, execute 3–4 live tasks (`pdc ask`, `pdc auto`, `pdc bench compare` EoCC vs. legacy, and `pdc audit`) against the local server.
 - **Tier C (Pre-Tag Headless Browser GUI Smoke — optional when Playwright is installed):** Boot a live GUI server (`pedacito.gui.server.create_server`) and click through Unified Chat pills (`Auto-route` / `Ask` / `Task` / `Auto` / `Plan`), `? Help`, `/btw`, Trace Inspector, and Settings in headless Chromium with `0` console/page errors.
 

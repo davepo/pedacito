@@ -149,6 +149,10 @@ and the Theme Manager's scheme pills both write it. A browser with no `gui_theme
 follows the theme selected in the Theme Manager or the TUI (`themes.json`); custom palettes are
 stored there too. A saved preference naming a removed legacy preset falls back to `slate`.
 
+The Active label in the Theme Manager follows `gui_theme` whenever a CSS-native scheme is painted; a `/theme` pick in the TUI cannot relabel it.
+
+**High contrast (any theme).** `gui_high_contrast = true` (or the High Contrast toggle in Settings or the Theme Manager, or `/theme high-contrast on` in the TUI) applies a WCAG AAA transform to the active palette: the surfaces move toward black or white, every text color (`text`, `muted`, `accent`, `success`, `warning`, `danger`) reaches 7:1 against all three surfaces, the border reaches 3:1, and focus rings become a crisp 2px outline. The TUI reads the same toggle from `themes.json`, so both interfaces agree.
+
 ### Create a custom scheme
 
 Custom schemes live in `themes.json`, beside your user config. You can create one from the GUI's
@@ -345,10 +349,9 @@ ours, and is left alone.
 
 ## Persistent prefix KV cache and speculative decoding
 
-Three opt-in accelerations build on the local-inference keys above, and all
-stay off until you turn them on (`kv_cache_persist = false`, `draft_model = ""`
-and `prefix_affinity_routing = false` by default), so a default install behaves
-exactly as before:
+The opt-in acceleration that builds on the local-inference keys above stays
+off until you turn it on (`kv_cache_persist = false` by default), so a default
+install behaves exactly as before:
 
 - `kv_cache_persist = true` asks a llama.cpp server to save its slot KV cache
   (`POST /slots/{id}?action=save`) under a filename derived from the SHA-256 of
@@ -357,13 +360,13 @@ exactly as before:
   warm-starts by replaying the cached map/task prefix instead of re-prefilling
   it. Every call is time-boxed and best-effort: a server without the slot API is
   silently skipped.
-- `draft_model` (with an optional `draft_profile` naming the profile or server
-  that serves it) turns on speculative decoding: a small draft model proposes
-  tokens that the target verifies. Pedacito checks the draft fits in VRAM beside
-  the target before using it, and records an acceptance-rate telemetry event from
-  llama.cpp's `draft_n` / `draft_n_accepted` timings.
-- `prefix_affinity_routing = true` prefers the warm local server already holding
-  the best-matching prompt prefix when more than one server serves a model.
+
+> **Retired in v0.8.1 (WP-8106):** the `draft_model`, `draft_profile` and
+> `prefix_affinity_routing` config keys were removed because no runtime path
+> ever read them. The speculative-decoding and prefix-affinity helpers in
+> `pedacito/inference_opt.py` remain available as library functions that take
+> explicit arguments. Old config files keep loading: the retired keys are
+> accepted and ignored.
 
 `pedacito profile --advise` prints the hardware-aware server flags the active
 model should run with — the `-ngl` layer offload, `-ctk`/`-ctv` KV quantization,
@@ -571,28 +574,21 @@ notify_webhook_events = ["failed", "permission"]
 ## Local scheduler and file watcher (`schedules`, `watch_rules`)
 
 `pedacito schedule` runs local, cron-style tasks and `pedacito watch` runs a
-task when files change. Both store their rules as a list of tables in the
-config (`schedules` and `watch_rules`), but the CLI is the intended way to
-manage them (`pdc schedule add`, `pdc watch`).
+task when files change. Manage them with the CLI (`pdc schedule add`,
+`pdc watch`): the scheduler persists its own store (`schedules.json`) and the
+watcher builds its rule from the command line.
 
-| Setting | Default | What it does |
-|---|---|---|
-| `schedules` | `[]` | A list of local cron tasks, each a table with `id`, `cron` (5 fields), `project`, `task`, `mode` (auto/two_phase/interleaved), `max_cost_usd`, `max_minutes` and `enabled`. |
-| `watch_rules` | `[]` | A list of debounced file-triggered tasks, each a table with `id`, `project`, `patterns`, `ignore`, `task`, `debounce_ms`, `max_cost_usd` and `max_minutes`. |
+> **Retired in v0.8.1 (WP-8106):** the `schedules` and `watch_rules` config
+> fields were removed because no runtime path read them (the CLI owns the
+> stores). Old config files keep loading: the retired keys are accepted and
+> ignored.
 
 Every triggered run — a due schedule or a watched-file change — runs
 `pedacito ask` under the shared execution guard: a cross-process project lock,
 the D14 unattended OS-sandbox gate (refused when no sandbox backend is
 active), worktree isolation for git repositories, a `RunBudget` cost/time cap,
 `redact` on logs and notifications, and a `notify.dispatch` on done/failed/
-budget. Because these settings cause Pedacito to execute tasks on your behalf,
-they are execution settings: a project's own `.pedacito.toml` cannot set them
-until `pedacito trust`.
-
-```toml
-# schedules = []
-# watch_rules = []
-```
+budget.
 
 ## Hooks
 
@@ -812,6 +808,49 @@ do not expose the control, and they never change sampling. `max_effort_level`
 (default `high`) is a strict ceiling on the effective level: CLI `--effort`, an
 inline `model:effort` suffix and the GUI/TUI effort selectors are all clamped to
 it. `disable_thinking = true` wins over any effort level.
+
+### Unified thinking capability system (`thinking_level`, `max_thinking_level`, `allow_orchestrator_thinking_override`)
+
+Pedacito v0.8.6 unifies `disable_thinking` and `reasoning_effort` under a canonical
+thinking-level system (`default`, `off`, `on`, `low`, `medium`, `high`, `xhigh`;
+legacy `minimal` → `low`, `max` → `xhigh`, `none` → `off`):
+
+- **3-layer capability resolution (`ThinkingSpec`).** For every model, Pedacito
+  resolves capabilities in order: (1) a verified model card (`pedacito calibrate`),
+  (2) live server metadata (e.g. Ollama `/api/show`), (3) the local family and
+  hosted provider registry, and (4) a conservative `none` fallback. Each model
+  falls into one of four classes:
+  - `none` — non-thinking model (controls disabled / `N/A`).
+  - `toggle` — binary switch (`default`, `off`, `on`).
+  - `always_on_levels` — always reasons, never allows `off` (`gpt-oss`, `Inkling`:
+    `default`, `low`, `medium`, `high`).
+  - `levels` — full multi-level control (`default`, `off`, `low`, `medium`, `high`,
+    `xhigh`).
+- **Cross-server & cross-provider wire adapters.** Before sending a request,
+  Pedacito translates the effective level to the exact wire payload each runtime
+  expects and strips unsupported vendor keys:
+  - **Local runtimes:** Lemonade (`enable_thinking` + `chat_template_kwargs` +
+    `reasoning_effort`), Ollama native `/api/chat` (`think: false|true|low|medium|high`)
+    and `/v1` (`reasoning_effort`), llama.cpp (`chat_template_kwargs.enable_thinking`
+    and `reasoning_effort`, with startup `--reasoning on/off` UI hints), LM Studio
+    (`reasoning_effort` / `enable_thinking`, or an honest server-side toggle hint),
+    and vLLM / MLX-LM (`chat_template_kwargs.enable_thinking`, `reasoning_effort`,
+    or `/think` / `/no_think` soft suffix).
+  - **Hosted providers:** Gemini (`generationConfig.thinkingConfig.thinkingLevel`
+    or `thinkingBudget`), DeepSeek (`deepseek-chat` / `deepseek-reasoner` or
+    `thinking`), Qwen / DashScope (`enable_thinking` + `thinking_budget`), Z.ai and
+    Kimi / Moonshot (`thinking: {"type": "enabled"|"disabled"}`), OpenAI Chat
+    (`reasoning_effort`) and Responses (`reasoning.effort`), and Anthropic
+    (`thinking: {"type": "enabled"|"disabled", "budget_tokens": ...}`).
+- **User-directed orchestrator policy & strict clamping.** `max_thinking_level`
+  (default `high`) caps `thinking_level` across config, CLI (`--think`,
+  `profile:level`, `model:level`), TUI (`/think`), the GUI topbar selector, and
+  orchestrator/campaign work-package decisions. When
+  `allow_orchestrator_thinking_override = true` (default), natural-language user
+  directives (e.g. *"use low thinking for routine WPs and high for security
+  review"*) and task complexity policy may adjust thinking per task or work
+  package, strictly clamped by `max_thinking_level` and `ThinkingSpec`; setting it
+  `false` locks runs to your static `thinking_level`.
 
 ## Advanced system profiling and auto-tune
 
@@ -1329,6 +1368,60 @@ Local servers are never throttled by these settings.
 |---|---|---|---|
 | `unified_chat_default_mode` | `"auto-route"` | `"auto-route"`, `"ask"`, `"task"`, `"auto"`, `"plan"` | Starting mode of the unified chat composer. `auto-route` lets the intent router choose per message; any other value pins the mode until you change it. |
 
+## Optional CPU semantic router (`semantic_router_*`)
+
+Unified chat picks a route (`ask`, `task`, `auto` or `plan`) and delegation picks a
+specialist tag from deterministic keyword rules, with no model call. The optional
+semantic router can sharpen both choices with a small static-embedding model
+([model2vec](https://github.com/MinishLab/model2vec)) that runs on the CPU. It is
+**off by default**, it never calls a model server, and it needs the optional extra:
+
+```bash
+pip install 'pedacito[router]'      # model2vec + numpy, CPU only
+```
+
+| Key | Default | Allowed values | What it does |
+|---|---|---|---|
+| `semantic_router_enabled` | `false` | `true`, `false` | Turns the semantic router on. Off keeps the heuristic routing exactly as it was. |
+| `semantic_router_model` | `"minishlab/potion-multilingual-128M"` | `"minishlab/potion-multilingual-128M"` (bilingual EN/ES), `"minishlab/potion-base-8M"`, `"minishlab/blink-8M"` (English only). The short names `potion-base-8M` and `blink-8M` are also accepted. | The model2vec weights to load. The 8M models are smaller, for CPUs with little RAM. |
+| `semantic_router_threshold` | `0.65` | a number from `0.0` to `1.0`; out-of-range values are clamped | Minimum confidence for a semantic verdict to win over the heuristic. Lower values route more prompts semantically and make more mistakes. |
+
+```toml
+[universal]
+semantic_router_enabled = true
+semantic_router_model = "minishlab/potion-multilingual-128M"
+semantic_router_threshold = 0.65
+```
+
+How a prompt is routed:
+
+- **Tier 1, deterministic (0 ms).** Explicit mode pins, empty prompts, questions and
+  hypotheticals, explicit planning requests, and explicitly read-only wording always
+  win. The semantic router is not consulted for them.
+- **Tier 2, semantic (about 2 ms on CPU).** The model scores the prompt. A verdict
+  below `semantic_router_threshold` is ignored.
+- **Tier 3, heuristic fallback.** The existing heuristic decides when the feature is
+  off, the package is missing, the weights are not in the local cache, or the
+  answer is unsure.
+
+The router only narrows toward read-only: a semantic `auto` without multi-step or
+architecture intent is demoted, and the other safety floors still apply. Specialist
+tags are advisory. A semantic verdict can nudge the tag score but never forces a
+profile, and `auto_route_allow_hosted` still decides whether a hosted profile may be
+picked.
+
+The weights are read from the local Hugging Face cache only (`local_files_only`), so
+routing never touches the network. If the weights are not cached yet, the router
+falls back to the heuristic. The setup wizard offers to pre-cache them, with your
+confirmation.
+
+**Telemetry.** The TUI `/status` shows the router state, backend, model, threshold,
+package status, and the last decision: route, specialty, confidence, CPU latency in
+milliseconds and the fallback reason. Each prompt report records the same fields, and
+the GUI Execution Trace shows them for the run. In the GUI, **Settings → All settings**
+has the switch, the model picker and the threshold, and reports whether
+`pedacito[router]` is installed.
+
 ## Configuration reference
 
 `pedacito config` lists every setting with its value and origin; `pedacito
@@ -1399,6 +1492,9 @@ config --reference` prints the annotated template. Key settings:
 | `circuit_breaker` / `circuit_failures` / `circuit_cooldown` | true / 4 / 60 | Fail fast after repeated transport/server failures; rate limits, context overflows and 4xx errors do not trip it. |
 | `allow_diff` | true | Read-only `diff` action. |
 | `disable_thinking` | false | Ask for non-thinking mode using the model family's switch; output blocks are stripped regardless. |
+| `thinking_level` | `"default"` | Unified thinking control: `default`, `off`, `on`, `low`, `medium`, `high`, or `xhigh` (`minimal` → `low`, `max` → `xhigh`, `none` → `off`). Filtered by the model's `ThinkingSpec` and clamped to `max_thinking_level`. |
+| `max_thinking_level` | `"high"` | Strict ceiling (`off`, `on`, `low`, `medium`, `high`, `xhigh`) applied to `thinking_level` across config, CLI (`--think`, `profile:level`), TUI (`/think`), GUI topbar dropdown, and orchestrator overrides. |
+| `allow_orchestrator_thinking_override` | true | Allow the orchestrator/router and user natural-language thinking directives to adjust `thinking_level` per task or work package (always clamped to `max_thinking_level`). |
 | `default_profile` | `""` | Profile used when `--profile` isn't given. |
 | `default_persona` | `""` | Persona applied to `ask`/`chat` (and workflow nodes with no persona) when `--persona` isn't given: a name from `.pedacito/agents/NAME.md`, the user agents directory, or a bundled persona (`planner`, `builder`, `reviewer`, `tester`, `documenter`). A persona can only narrow permissions, tools and budgets. |
 | `scout_profile` | `""` | Profile whose client runs gather's lookup steps while the active (architect) profile plans and edits; empty = no scout. |
@@ -1444,7 +1540,7 @@ config --reference` prints the annotated template. Key settings:
 | `strict_cost_budget` | false | Enforce `max_cost` strictly: reserve a conservative maximum from known pricing/output bound before each billable call and refuse unknown pricing, unknown usage after a call, or unbounded output. Default false keeps the legacy estimate-only `max_cost`. Billed-provider corrections beyond reported usage are outside the local guarantee. |
 | `prompt_cache` / `prompt_cache_ttl` / `prompt_cache_key` | `auto` / `5m` / `""` | Hosted prompt caching (see [Hosted prompt caching](#hosted-prompt-caching)): `auto` lets the provider table decide, `implicit`/`explicit`/`off` override it, `prompt_cache_key = "auto"` derives a stable cache-affinity key. |
 | `enable_prompt_cache` / `enable_prompt_lookup` / `prompt_lookup_num_tokens` | true / false / 10 | Local server acceleration (see [Local inference acceleration](#local-inference-acceleration)): send `cache_prompt` and/or `prompt_lookup_num_tokens` to self-hosted endpoints only; a 400/422 refusal strips the key and is remembered per server+model. |
-| `kv_cache_persist` / `draft_model` / `draft_profile` / `prefix_affinity_routing` | false / `""` / `""` / false | Opt-in persistent prefix KV cache and speculative decoding (see [Persistent prefix KV cache and speculative decoding](#persistent-prefix-kv-cache-and-speculative-decoding)): save/restore a llama.cpp slot cache across restarts, name a draft model, and prefer the warm server holding the best prefix. |
+| `kv_cache_persist` | false | Opt-in persistent prefix KV cache (see [Persistent prefix KV cache and speculative decoding](#persistent-prefix-kv-cache-and-speculative-decoding)): save/restore a llama.cpp slot cache across restarts. (`draft_model` / `draft_profile` / `prefix_affinity_routing` were retired in v0.8.1.) |
 | `enable_mcp` / `mcp_servers` | true / `{}` | The named-server MCP bridge (see [Named MCP servers](#named-mcp-servers)): `[mcp_servers.<name>]` tables with `command`/`args`/`url`/`env`/`enabled`/`trusted`; the legacy `mcp_servers = ["cmd", ...]` list keeps feeding the `mcp` action. Servers defined by an untrusted project's `.pedacito.toml` are ignored. |
 | `stuck_recovery` | true | One targeted recovery prompt before gather gives up. |
 | `use_model_card` | true | Let `pedacito calibrate`'s card fill unset settings. |
@@ -1511,11 +1607,13 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `kv_cache_bytes_per_token` | `0` | Measured KV-cache bytes per token. `0` = estimate from the model size. A non-zero value bypasses both the size proxy and the quantization adjustment. |
 | `auto_fit` | `true` | Fit every token budget to the real context window before each run: shrink oversized budgets and grow them when there is room. |
 | `auto_detect_context` | `true` | Probe the server for its configured context length and use it in place of `context_tokens`, unless you set that key explicitly. `false` trusts your file verbatim. |
+| `auto_clamp_context` | `false` | Opt-in: when an explicit `context_tokens` pin exceeds what the local VRAM estimate can hold by more than 2x, lower the effective window for this run only. `config.toml` is never rewritten, so the pin is not lost. |
 | `sampler` | `{}` | Extra sampler parameters (`top_k`, `min_p`, `repeat_penalty`, `seed`, `stop`, ...) merged verbatim into every `/chat/completions` body. `model`, `messages` and `stream` cannot be overridden. |
 | `thinking_suffix` | `""` | Soft switch appended to the last message, such as `/no_think`. Empty = automatic (`/no_think` for Qwen3 and SmolLM3 only). |
 | `reasoning_effort` | `"default"` | `default` sends no field. `off`, `minimal`, `low`, `medium`, `high` and `max` are forwarded as `reasoning_effort` on models that expose it; the effective level never exceeds `max_effort_level`. |
 | `max_effort_level` | `"high"` | Strict ceiling (`off`, `minimal`, `low`, `medium`, `high`, `max`) applied to CLI `--effort`, inline `model:effort` and UI effort requests. A higher request is clamped down to it. |
 | `gui_theme` | `"slate"` | Colour scheme of `pedacito gui`. Unknown names fall back to the built-in default. See [Color schemes](#color-schemes). |
+| `gui_high_contrast` | `false` | WCAG AAA high contrast (text 7:1, borders 3:1) for the active theme in the GUI and the TUI. See [Color schemes](#color-schemes). |
 
 </details>
 
@@ -1546,7 +1644,8 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `default_projects_dir` | `""` | Parent folder new projects open into by default (`pedacito new NAME`, the TUI `/new` and the GUI folder browser). Empty means the current directory or the open project's parent; `~` is expanded. |
 | `workspace_roots` | `[]` | External repository roots (relative to the project, or absolute) to coordinate with this project as a multi-repo workspace. In-tree monorepo members are discovered automatically from `pyproject.toml`, `package.json`, `Cargo.toml` and `go.work`; these are sibling/out-of-tree roots, so it is an `EXEC_FIELDS` setting — an untrusted `.pedacito.toml` cannot mount an external directory without `pedacito trust`. |
 | `workspace_manifest` | `""` | Alternate path to a workspace manifest — a `.pedacito/workspace.toml`-style TOML listing external roots (`[[roots]]` with `alias`, `path`, optional `package_name`, `language`, `policy_file`, `read_only`). Relative to the project or absolute; trusted-only (also `EXEC_FIELDS`). |
-| `allowed_read_roots` | `[]` | Read-only external folders (relative to the project, or absolute) the model may read — file reads, directory listings, `find` and `grep` — without a per-file prompt. Reads stay strictly read-only: writes, edits, moves, deletes, renames and codemods are always confined to the project root, and every read still passes the sensitive-file gate and realpath symlink containment. It is an `EXEC_FIELDS` setting, so an untrusted `.pedacito.toml` cannot grant reads of an out-of-tree directory without `pedacito trust`; the GUI's "Always Allow" answer persists the root to your user state store instead, never to the project config. |
+| `allowed_read_roots` | `[]` | Read-only external folders (relative to the project, or absolute) the model may read — file reads, directory listings, `find` and `grep` — without a per-file prompt. **User-only** (`USER_ONLY_FIELDS`): never honoured from a repository's `.pedacito.toml`, even after `pedacito trust` — set it in your user `config.toml` (or `--config`); the GUI/TUI/RPC "Always Allow" answer persists the root to your user state store (`external_read_roots.json`), never to the project config. Every read still passes the sensitive-file gate and `realpath()` symlink containment. |
+| `allowed_write_roots` | `[]` | External folders (relative to the project, or absolute) outside the project root where approved writes/edits may land without a per-edit prompt. **User-only** (`USER_ONLY_FIELDS`): never honoured from a repository's `.pedacito.toml`, even after `pedacito trust` — set it in your user `config.toml` (or `--config`). Hard-blocked host denylist paths (such as `~/.ssh`, shell startup profiles, keychains, or `/etc`) and overly broad roots (`/`, `~`, drive roots) are always refused for pre-approval and Always-Allow persistence, and every external write still captures a preimage backup first for `/undo` and fails closed under taint quarantine. |
 | `use_ripgrep` | `true` | Use ripgrep for `grep` when installed (same output format). |
 
 </details>

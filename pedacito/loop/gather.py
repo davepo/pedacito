@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import time
 
@@ -17,6 +18,7 @@ from .. import memory as memory_mod
 from .. import prompt_inspect as prompt_inspect_mod
 from .. import prompts as prompts_mod
 from .. import safety
+from .. import security
 from .. import select as select_mod
 from .. import sessions as sessions_mod
 from .. import skills as skills_mod
@@ -32,6 +34,7 @@ from ..llm import (
     estimate_tokens,
 )
 from ..tools import TOOL_HELP, dispatch, mcp_injection, schema_for
+from ..tools.write import trim_to_complete_lines
 from .context import (
     _OSCILLATION_WINDOW,
     _TAIL_PRIORITY_ACTIONS,
@@ -78,6 +81,154 @@ _MAX_DUPLICATE_READS = 2
 _MAX_CONSECUTIVE_ERRORS = 4
 _MAX_REPEATED_STEPS = 3
 
+# BUG-012a: an identical FAILED step (bad path, inverted line range) is
+# redirected by the failure cache below. BUG-320 pinned two redirect notes
+# (a small model gets the exact cause twice); a third repeat with an
+# unchanged world stops gather instead of resetting the repeat counter and
+# letting the same bad `read` run 6+ times.
+_MAX_FAILED_STEP_REPEATS = 3
+
+
+def _as_step_int(value, default: int) -> int:
+    """Coerce a step's start/end value to int, falling back to `default`."""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+# `tool_generate_image`'s success summary names the saved project-relative
+# path. B8: that path was written by the image tool, so an answer-phase text
+# block for it is a no-op confirmation, not a corrupting edit.
+_GENERATED_IMAGE_RX = re.compile(
+    r"Generated image saved to (.+?) \([^()]*\)")
+
+# A numbered read header ("rel lines A-B:") is what credits the read ledger.
+# A skeleton view ("rel [module]  [lines A-B] -- SKELETON view ...") is a
+# successful read too, but its header does not match that pattern -- so the
+# file used to stay "unread" forever (B9).
+_SKELETON_HEAD_RX = re.compile(
+    r"^.+? \[[^\]]*\]\s+\[lines (\d+)-(\d+)\] -- SKELETON view")
+
+
+def note_generated_image(agent, obs: str) -> str:
+    """Record one `generate_image` output path in this task's run ledger.
+
+    Returns the normalised path when the observation is a successful image
+    save, else "". The set is shared with `cfg._task_generated_images` so the
+    answer/commit layers can tell an image this run produced (skip a text
+    block as already satisfied) from a foreign binary asset (still refuse)."""
+    m = _GENERATED_IMAGE_RX.search(str(obs or ""))
+    if not m:
+        return ""
+    rel = fileio.normalise_rel(m.group(1).strip())
+    if not rel:
+        return ""
+    key = fileio.path_key(rel)
+    store = getattr(agent, "_generated_images", None)
+    if not isinstance(store, set):
+        store = set()
+        agent._generated_images = store
+    store.add(key)
+    cfg_store = getattr(agent.cfg, "_task_generated_images", None)
+    if not isinstance(cfg_store, set):
+        cfg_store = set()
+        agent.cfg._task_generated_images = cfg_store
+    cfg_store.add(key)
+    return rel
+
+
+def _step_file_line_count(agent, rel: str) -> int:
+    """Lines of `rel` as tool_read will count them, 0 when unreadable."""
+    try:
+        lines = fileio.read_lines(agent.index.root / rel)
+    except OSError:
+        return 0
+    if lines and lines[-1] == "" and len(lines) > 1:
+        lines = lines[:-1]
+    return len(lines) if lines and lines != [""] else 0
+
+
+def clamp_read_step(agent, step: dict) -> tuple[dict, int, bool]:
+    """Clamp a plain-file `read` range to the file and to one deliverable page.
+
+    B9: `read src/constants.js L1-100` on a 57-line file must become a clean
+    `1-57` read that credits the read ledger. A whole-file range that is
+    larger than `max_read_lines` is narrowed to that page too: requesting the
+    full span makes `tool_read` return a SKELETON view whose header never
+    matched the ledger, so the model kept re-reading the same file and the
+    later edit was rejected as `unread`.
+
+    Returns ``(step, total_lines, page_cut)``; the step is the original dict
+    when no clamping applies. Only plain file reads are touched -- a symbol
+    read keeps its intentional skeleton/definition resolution."""
+    step = step if isinstance(step, dict) else {}
+    if str(step.get("action") or "").strip().lower() != "read":
+        return step, 0, False
+    if str(step.get("symbol") or "").strip():
+        return step, 0, False
+    raw_file = str(step.get("file") or "").strip()
+    if not raw_file:
+        return step, 0, False
+    rel = agent.index.resolve_file(raw_file) or fileio.normalise_rel(raw_file)
+    if not rel or not (agent.index.root / rel).is_file():
+        return step, 0, False
+    total = _step_file_line_count(agent, rel)
+    if total <= 0:
+        return step, 0, False
+    start = max(1, _as_step_int(step.get("start", 1), 1))
+    end = _as_step_int(step.get("end", 0), 0) or total
+    if start > total:
+        return step, total, False   # a genuinely out-of-range start stays an ERROR
+    new_end = min(end, total)
+    max_lines = max(1, int(getattr(agent.cfg, "max_read_lines", 200) or 200))
+    page_cut = new_end - start + 1 > max_lines
+    if page_cut:
+        new_end = start + max_lines - 1
+    if new_end == end and not page_cut:
+        return step, total, False
+    clamped = dict(step)
+    clamped["start"] = start
+    clamped["end"] = new_end
+    return clamped, total, page_cut
+
+
+def skeleton_read_range(obs: str) -> tuple[int, int] | None:
+    """The delivered range of a successful SKELETON read, or None."""
+    if "SKELETON view" not in str(obs or ""):
+        return None
+    m = _SKELETON_HEAD_RX.match(str(obs or ""))
+    if not m:
+        return None
+    start, end = int(m.group(1)), int(m.group(2))
+    return (start, end) if start <= end else None
+
+
+def inverted_read_range_error(step: dict) -> str:
+    """The corrective observation for a `read` whose range is inverted.
+
+    BUG-012a: `read src/main.js` with start=226, end=223 used to be tolerated
+    (or reported only as "has only N lines"), so a small model re-picked it
+    until the loop lease died. Returns "" for every other step.
+    """
+    step = step if isinstance(step, dict) else {}
+    if str(step.get("action") or "").strip().lower() != "read":
+        return ""
+    start = _as_step_int(step.get("start", 1), 1)
+    end = _as_step_int(step.get("end", 0), 0)
+    if start > 0 and end > 0 and start > end:
+        target = str(step.get("file") or step.get("symbol")
+                     or "(no file)").strip()
+        return (f"ERROR: inverted line range start={start} > end={end} for "
+                f"{target}. This is an invalid line range: start must be <= "
+                f"end (e.g. start={end}, end={start}).")
+    return ""
+
+
+def _failed_repeat_should_stop(count: int) -> bool:
+    """True once an identical FAILED step has repeated enough (BUG-012a)."""
+    return count >= _MAX_FAILED_STEP_REPEATS
+
 # Read-only steps whose result cannot change when the previous step is the
 # identical call. `read` has its own duplicate-range guard.
 _DEDUP_STEP_ACTIONS = {"grep", "find", "outline", "usages", "callers",
@@ -96,6 +247,89 @@ _MUTATING = {"write", "append", "move", "delete", "undo", "rename",
 
 # Steps discarded for a cut-off payload before gather gives up.
 _MAX_PAYLOAD_CUTS = 2
+
+# Bounded salvage rounds for a whole-file write whose continuations keep
+# arriving cut off: beyond this many, gather stops instead of thrashing
+# (GUI-01 / TUI-04).
+_MAX_WRITE_CONTINUATIONS = 4
+
+# A write-capable gather turn must not be starved below this reply budget when
+# the model is emitting a whole-file write/append: the schema caps `content`
+# at 8000 chars (~2.2k tokens), and anything less turns every large file into
+# a cut-off payload that needs several continuation rounds (CLI-09 / TUI-04).
+_WRITE_STEP_TOKEN_FLOOR = 3072
+
+# Tool-call verbs that carry a whole file in `content`. The step schema only
+# offers `write`/`append`, but the interleaved/native path and plain-word
+# replies also use `create` / `write_file`; every spelling maps to a real
+# write verb so a truncated payload is salvaged instead of discarded.
+_WRITE_VERB_ALIASES = {"write": "write", "append": "append",
+                       "create": "write", "write_file": "write",
+                       "create_file": "write"}
+
+
+def _write_step_budget(agent, step_schema: dict) -> int:
+    """max_tokens_step for one gather turn, raised for write-capable steps.
+
+    The window-fit inside chat() may still lower it when headroom is truly
+    gone, but it must never be starved below a workable write chunk while the
+    context window allows it (CLI-09 / TUI-04). A whole-file write is raised
+    toward the answer budget, capped by the usable headroom, so one `content`
+    payload fits instead of being force-closed at the schema cap (GUI-01 /
+    TUI-04)."""
+    budget = int(getattr(agent.cfg, "max_tokens_step", 0) or 0)
+    enum = ((step_schema or {}).get("properties", {}).get("action", {})
+            .get("enum", []) or [])
+    if "write" in enum or "append" in enum:
+        budget = max(budget, _WRITE_STEP_TOKEN_FLOOR)
+        answer = int(getattr(agent.cfg, "max_tokens_answer", 0) or 0)
+        if answer > budget:
+            ctx = int(getattr(agent.cfg, "context_tokens", 0) or 0)
+            reserve = int(getattr(agent.cfg, "reserve_tokens", 0) or 0)
+            headroom = max(0, ctx - reserve) if ctx > reserve else 0
+            if headroom > budget:
+                budget = min(answer, max(budget, headroom))
+    return budget
+
+
+def salvage_write_prefix(stepjson: dict) -> dict | None:
+    """Salvage the complete-line prefix of a truncated write payload.
+
+    Accepts the step schema's ``write``/``append`` plus the ``create`` /
+    ``write_file`` / ``create_file`` spellings the interleaved and plain-word
+    paths use, mapping every one onto a real ``write``/``append`` verb.
+
+    Returns {"action", "file", "content", "lines"} where ``content`` is the
+    partial body trimmed to its last whole line and ``lines`` is how many
+    lines it holds -- or None when the step is not a write or holds no usable
+    partial content (CLI-09 / TUI-04 / GUI-01)."""
+    if not isinstance(stepjson, dict):
+        return None
+    action = str(stepjson.get("action") or "").strip()
+    verb = _WRITE_VERB_ALIASES.get(action)
+    if verb is None:
+        return None
+    file = str(stepjson.get("file") or "").strip()
+    content = stepjson.get("content")
+    if not isinstance(content, str):
+        return None
+    text, lines = trim_to_complete_lines(content)
+    if not lines:
+        return None
+    return {"action": verb, "file": file, "content": text, "lines": lines}
+
+
+def write_continuation_prompt(prefix: dict) -> str:
+    """The instruction that asks the model to continue a cut write via
+    `append` from the next line, without repeating the head (CLI-09/TUI-04)."""
+    nxt = int(prefix.get("lines", 0)) + 1
+    return (
+        f"[Your `{prefix['action']}` payload was cut off mid-content and "
+        f"NOT applied. The harness kept the first {prefix['lines']} line(s) "
+        f"of {prefix['file']}. Continue writing {prefix['file']} from line "
+        f"{nxt}: emit ONLY the remaining lines via `append` -- do not repeat "
+        f"any line already kept and do not re-send the file header. They "
+        "will be joined to the preserved text and applied then.]")
 
 
 def _obs_code_fields(obs: str) -> dict:
@@ -800,6 +1034,32 @@ def chat_needs(agent, chat, msgs: list[dict]) -> str:
                 "you have already seen and say what you could not "
                 "verify."})
         reply = chat(msgs)
+    # Ask mode has no edit loop to satisfy a NEED line. If the model still
+    # returned one after the rehydration rounds were spent, force ONE prose
+    # reply and never hand an unresolved `NEED path:...` back as the answer.
+    wants = verify_mod.find_needs(reply or "")
+    if wants and not getattr(agent.cfg, "allow_write", False):
+        msgs.append({"role": "assistant", "content": reply})
+        msgs.append({"role": "user", "content":
+            "Do NOT output another NEED line: no more source can be fetched. "
+            "Answer the user's task now in prose using the source shown, and "
+            "say plainly what you could not verify."})
+        agent._emit("rehydrate", mode="needs_forced", asked=len(wants),
+                    fetched=0, round=agent.rehydration_rounds)
+        reply = chat(msgs)
+        still = verify_mod.find_needs(reply or "")
+        if still:
+            # Last resort: an unresolved NEED is a protocol leak, not an
+            # answer. Strip those lines and state the limitation honestly.
+            keep = [ln for ln in str(reply or "").splitlines()
+                    if not re.match(
+                        r"^\s*(?:[-*]|\d+[.)])?\s*\^?NEED\s+\S+:\d+", ln,
+                        re.IGNORECASE)]
+            body = "\n".join(keep).strip()
+            reply = ((body + "\n\n") if body else "") + (
+                "(I could not fetch the exact source needed for "
+                f"{len(still)} unresolved NEED request(s); the answer above "
+                "is limited to what was already shown.)")
     return reply
 
 def auto_rehydrate(agent, findings) -> str:
@@ -884,6 +1144,19 @@ def scoped_rules(agent, rel: str) -> str:
     file the model just read, once per rule per task."""
     if not getattr(agent.cfg, "use_memory", True):
         return ""
+    rel = str(rel or "").strip()
+    if not rel:
+        return ""
+    # BUG-014: an approved CAT_EXTERNAL_READ target is an absolute path
+    # OUTSIDE the project. It carries no path-scoped project rules, and
+    # `memory.rules_for`'s ancestor walk climbs an absolute path all the way
+    # to the filesystem root and then spins forever (`Path("/").parent` is
+    # still `/`). Skip such targets before that walk; a `..` traversal is
+    # refused the same way for the same reason.
+    try:
+        security.resolve_safe_path(agent.index.root, rel)
+    except security.SecurityError:
+        return ""
     try:
         found = memory_mod.rules_for(agent.index.root, rel)
     except Exception:
@@ -932,6 +1205,13 @@ def run_gather(agent, task: str, verbose: bool = True,
     agent.cfg._backup_dir = backup_dir
     if not is_repair:
         agent._failed_hypotheses = []
+    # B8: image paths this task wrote with `generate_image`. A repair reuses
+    # the set (the image was produced by the same task); a fresh task resets.
+    if (not is_repair
+            or not isinstance(getattr(agent.cfg, "_task_generated_images",
+                                      None), set)):
+        agent.cfg._task_generated_images = set()
+    agent._generated_images = agent.cfg._task_generated_images
     root = agent.index.root
     agent.cfg._root = str(root)
     agent.cfg._is_git = gitinfo.is_repo(root)
@@ -1310,6 +1590,15 @@ def run_gather(agent, task: str, verbose: bool = True,
     # files the task title names. Reset per task, like _backup_dir above.
     agent.cfg._task_reads = spans
     agent.cfg._task_allowlist = agent._task_file_targets(agent._targets_text)
+    # WP-8103: hard-deny paths ("do not modify game.js") are computed once per
+    # task and exclude those files from the write allowlist, so a gather write
+    # or an answer edit to a forbidden file is refused, not merely ungated.
+    try:
+        from .. import verify as verify_mod
+        agent.cfg._task_deny = verify_mod.deny_paths_from_task(
+            agent._targets_text or "")
+    except Exception:
+        agent.cfg._task_deny = []
     # Charged per NEW byte, so re-reading lines already in context is free.
     # Explicit pins are allocated first: automatic retrieval only gets
     # what remains after their (already-injected) source.
@@ -1349,6 +1638,9 @@ def run_gather(agent, task: str, verbose: bool = True,
     last_sig = None          # previous step's action+args, for loops
     repeated = 0
     payload_cuts = 0         # steps discarded for a cut-off payload
+    payload_cut_signatures: set[tuple] = set()
+    pending_write_suffix: dict = {}   # partial write payload awaiting a suffix
+    write_continuations = 0  # salvaged whole-file write continuations so far
     malformed_streak = 0     # consecutive steps rejected before dispatch
     # One targeted recovery prompt per distress signal before gather gives
     # up (cfg.stuck_recovery): a small model often escapes a loop when
@@ -1363,6 +1655,7 @@ def run_gather(agent, task: str, verbose: bool = True,
     # no-progress lease. Remember each failure's signature; a repeat with
     # an unchanged world is redirected, not dispatched again.
     seen_failures: dict = {}
+    failed_repeats: dict = {}    # sig -> identical failed-step repeats (BUG-012a)
     mutations = 0            # bumps when something that can change results ran
     recover_on = bool(getattr(agent.cfg, "stuck_recovery", True))
     # Action-independent global leases: they bound gather even when
@@ -1589,17 +1882,18 @@ def run_gather(agent, task: str, verbose: bool = True,
         model_calls += 1
         plain = getattr(agent.cfg, "tool_mode", "grammar") == "plain"
         raw = ""
+        step_budget = _write_step_budget(agent, step_schema)
         try:
             if plain:
                 raw = gclient.chat(messages,
-                                   max_tokens=agent.cfg.max_tokens_step,
+                                   max_tokens=step_budget,
                                    stream=False, disable_thinking=True)
                 stepjson = tools_mod.parse_plain_step(raw, step_schema)
                 if stepjson is None:
                     stepjson = {}
             else:
                 stepjson = gclient.chat_json(messages, step_schema,
-                                             agent.cfg.max_tokens_step,
+                                             step_budget,
                                              disable_thinking=True)
         except CancelledError:
             raise
@@ -1635,6 +1929,15 @@ def run_gather(agent, task: str, verbose: bool = True,
         stepjson = {k: v for k, v in stepjson.items() if v is not None}
         action = str(stepjson.get("action") or "").strip()
         why = str(stepjson.get("reasoning") or "").strip()
+        # B9: clamp a plain-file read to the real EOF (and to one deliverable
+        # page) before its signature is computed, so `L1-100` on a 57-line
+        # file is the same successful `1-57` read every time and its range is
+        # credited to the read ledger.
+        read_total = 0
+        read_page_cut = False
+        if action == "read":
+            stepjson, read_total, read_page_cut = clamp_read_step(
+                agent, stepjson)
         if plain and not action:
             # A plain-word reply with no recognisable action: re-ask once
             # with the exact format, then give up and move to the answer.
@@ -1664,20 +1967,20 @@ def run_gather(agent, task: str, verbose: bool = True,
             last_sig = sig
             repeated = 1
 
-        # Never dispatch a step whose payload arrived cut off: either the
-        # reply hit the token limit and the salvage kept half a field
-        # (client.truncated_field), or constrained sampling closed a string
-        # at exactly its schema maxLength. Discard without a live-step log
-        # line (it would falsely satisfy the live-evidence gate) and ask
-        # for a shorter or split payload.
+        # A payload that arrived cut off is preserved, not thrown away.
+        # Either the reply hit the token limit and the salvage kept half a
+        # field (client.truncated_field), or constrained sampling closed a
+        # string at its schema maxLength. For file content we ask for ONE
+        # bounded continuation suffix and join it on the next step; after an
+        # identical cut we stop instead of looping.
         cut = ""
         note = ""
         if getattr(gclient, "step_truncated", False):
             tf = getattr(gclient, "truncated_field", "")
             if tf and tf != "reasoning":
                 cut = tf
-                note = (f"your `{tf}` value was cut off by the reply "
-                        f"token limit before it finished")
+                note = (f"your `{tf}` value was cut off by the reply's "
+                        f"output budget before it finished")
         if not cut:
             props = (step_schema or {}).get("properties", {})
             for tf, val in stepjson.items():
@@ -1692,17 +1995,67 @@ def run_gather(agent, task: str, verbose: bool = True,
                     break
         if cut:
             payload_cuts += 1
-            agent._emit("payload_cut", n=step, field=cut)
-            agent.steps_log.append(
-                f"{step}. (discarded: `{cut}` payload cut off; NOT "
-                f"executed)")
-            obs = (f"[Step NOT executed: {note}, so running it would "
-                   f"send half a payload. Send ONE shorter step now: "
-                   f"minify it (short names, no comments or extra "
-                   f"spaces), or split the work across two calls"
-                   + ("; build large file content with `write` then "
-                      "`append` chunks" if cut == "content" else "")
-                   + ".]")
+            partial = stepjson.get(cut) if isinstance(stepjson.get(cut), str) \
+                else ""
+            signature = (str(stepjson.get("action") or ""),
+                         str(stepjson.get("file") or ""), cut,
+                         len(partial), hash(partial))
+            identical = signature in payload_cut_signatures
+            payload_cut_signatures.add(signature)
+            agent._emit("payload_cut", n=step, field=cut,
+                        preserved_chars=len(partial), identical=identical)
+            # A cut file body is salvaged as a complete-line prefix, not
+            # discarded (CLI-09 / TUI-04 / GUI-01): the prefix is trimmed to
+            # its last whole line, held, and joined to the model's `append`
+            # suffix on the next turn -- so the existing file is never
+            # truncated. A `write`/`create`/`write_file` whose `content` was
+            # cut is ALWAYS salvageable: `cut == "content"` (the normal
+            # truncation signal) OR `step_truncated` with a non-empty
+            # `content` and `file` (the truncation landed somewhere the cut
+            # detector could not name, but the payload clearly is a file body).
+            _truncated_write = cut == "content" or (
+                getattr(gclient, "step_truncated", False)
+                and isinstance(stepjson.get("content"), str)
+                and str(stepjson.get("content") or "").strip()
+                and str(stepjson.get("file") or "").strip())
+            salvaged = salvage_write_prefix(stepjson) if _truncated_write \
+                else None
+            if salvaged:
+                _file = salvaged["file"]
+                _partial = salvaged["content"]
+                _action = salvaged["action"]
+                prev = pending_write_suffix
+                if prev and prev.get("file") == _file:
+                    if _partial.startswith(prev["partial"]):
+                        # The model re-sent the whole head; keep the longer
+                        # new prefix and its verb.
+                        _action = salvaged["action"]
+                    else:
+                        # A continuation suffix that was itself cut: accumulate
+                        # it onto the held prefix.
+                        _partial = prev["partial"] + _partial
+                        _action = prev.get("action") or salvaged["action"]
+                pending_write_suffix = {
+                    "action": _action, "file": _file, "partial": _partial,
+                }
+                write_continuations += 1
+                _lines = _partial.count("\n")
+                agent.steps_log.append(
+                    f"{step}. (partial `content` preserved, "
+                    f"{_lines} line(s); waiting for the suffix)")
+                obs = write_continuation_prompt(
+                    {"action": _action, "file": _file, "content": _partial,
+                     "lines": _lines})
+                agent._emit("write_chunk_salvaged", n=step, file=_file,
+                            lines=_lines)
+            if not salvaged:
+                agent.steps_log.append(
+                    f"{step}. (discarded: `{cut}` payload cut off; NOT "
+                    f"executed)")
+                obs = (f"[Step NOT executed: {note}, so running it would "
+                       "send half a payload. Send ONE smaller step now, or "
+                       "split the work across two calls. Never minify code "
+                       "to fit.]")
             messages.append({"role": "assistant",
                              "content": _compact(stepjson)})
             messages.append({"role": "user",
@@ -1710,26 +2063,66 @@ def run_gather(agent, task: str, verbose: bool = True,
             budget = max(0, budget - len(obs))
             agent._fit(messages, gclient)
             if verbose:
-                print(f"  [step {step} discarded: `{cut}` payload cut "
-                      f"off ({payload_cuts}/{_MAX_PAYLOAD_CUTS}); NOT "
-                      f"executed]", file=sys.stderr)
-            if payload_cuts >= _MAX_PAYLOAD_CUTS or budget <= 0:
+                print(f"  [step {step} cut: `{cut}` payload incomplete "
+                      f"({payload_cuts}/{_MAX_PAYLOAD_CUTS}); "
+                      f"{'salvaged' if salvaged else 'not executed'}]",
+                      file=sys.stderr)
+            # An identical cut re-echoes the same partial payload: stop. A
+            # salvaged whole-file write is progress, so it is allowed a few
+            # more continuation rounds than a bare cut (GUI-01 / TUI-04);
+            # a non-salvageable cut still stops at the ordinary bound.
+            exhausted = (
+                payload_cuts >= _MAX_PAYLOAD_CUTS
+                and (not salvaged
+                     or write_continuations >= _MAX_WRITE_CONTINUATIONS))
+            if identical or exhausted or budget <= 0:
                 if verbose:
                     print("  [gather stopped: payloads keep arriving "
                           "cut off; moving to answer]", file=sys.stderr)
                 break
-            # A discarded payload made no retrieval progress.
+            # A cut payload made no retrieval progress either way.
             if note_progress(False):
                 break
             continue
+        # The previous reply was a partial file body: this step is its
+        # suffix. Join before the cut/schema checks so the assembled payload
+        # is what dispatch sees.
+        if pending_write_suffix:
+            pend = pending_write_suffix
+            pending_write_suffix = {}
+            if (str(stepjson.get("file") or "") == pend["file"]
+                    and str(stepjson.get("action") or "") in _WRITE_VERB_ALIASES):
+                suffix = stepjson.get("content")
+                if isinstance(suffix, str) and suffix.strip():
+                    partial = pend["partial"]
+                    stepjson["content"] = (
+                        suffix if suffix.startswith(partial)
+                        else partial + suffix)
+                    # Dispatch with the ORIGINAL verb: a whole-file rewrite
+                    # (`write`) must replace the file, not append to it
+                    # (CLI-09 / TUI-04).
+                    stepjson["action"] = (pend.get("action")
+                                          or stepjson.get("action"))
+                    agent._emit("payload_continuation",
+                                file=pend["file"],
+                                joined_chars=len(stepjson["content"]))
+                    if verbose:
+                        print(f"  [joined the preserved write payload for "
+                              f"{pend['file']} "
+                              f"({len(stepjson['content'])} chars)]",
+                              file=sys.stderr)
 
         # BUG-209: a `read` with neither a file nor a symbol names nothing
         # to fetch. Dispatching it only produces an ERROR observation the
         # model re-picks ("read (no file) L1-end" three times in a row)
-        # until the no-progress lease dies. Reject it before dispatch, as
-        # a failed step: the failure cache redirects repeats and the
-        # error streak bounds the stall, without spending a live lookup.
-        if action == "read" and not str(stepjson.get("file") or "").strip() \
+        # until the no-progress lease dies. BUG-012a: the same applies to an
+        # inverted range (`start=226, end=223`), which used to be tolerated
+        # six times in a row. Reject both before dispatch, as a failed step:
+        # the failure cache redirects repeats and the error streak bounds
+        # the stall, without spending a live lookup.
+        reject = inverted_read_range_error(stepjson)
+        if not reject and action == "read" \
+                and not str(stepjson.get("file") or "").strip() \
                 and not str(stepjson.get("symbol") or "").strip():
             # Name a concrete, copyable example -- a real path from the
             # index when there is one -- instead of only saying what is
@@ -1741,15 +2134,23 @@ def run_gather(agent, task: str, verbose: bool = True,
                 example = (' Example: {"action":"read","file":'
                            + json.dumps(indexed[0])
                            + ',"start":1,"end":100}')
-            obs = ("ERROR: `read` needs a `file` (or a `symbol`) to read. "
-                   "Pick an exact path from the PROJECT MAP, or use "
-                   "`find`/`outline` to locate one first." + example)
+            reject = ("ERROR: `read` needs a `file` (or a `symbol`) to read. "
+                      "Pick an exact path from the PROJECT MAP, or use "
+                      "`find`/`outline` to locate one first." + example)
+        if reject:
+            obs = reject
+            inverted = reject.startswith("ERROR: inverted line")
+            rejected_why = ("inverted range" if inverted
+                            else "no file or symbol given")
+            rejected_label = ("(inverted range)" if inverted
+                              else "(no file)")
             seen_failures.setdefault(
                 sig, (step, agent.index.generation, agent.fold_count,
                       mutations))
             agent.steps_log.append(
-                f"{step}. read (rejected: no file or symbol given)")
-            agent._emit("step", n=step, action=action, detail="(no file)",
+                f"{step}. read (rejected: {rejected_why})")
+            agent._emit("step", n=step, action=action,
+                       detail=rejected_label,
                        obs_chars=len(obs), error=True)
             messages.append({"role": "assistant",
                              "content": _compact(stepjson)})
@@ -1760,8 +2161,8 @@ def run_gather(agent, task: str, verbose: bool = True,
             malformed_streak += 1
             agent._emit("step_rejected", n=step, reason="malformed")
             if verbose:
-                print("  [step rejected: `read` (no file) -- no file or "
-                      f"symbol given ({malformed_streak}/"
+                print(f"  [step rejected: `read` {rejected_label} -- "
+                      f"{rejected_why} ({malformed_streak}/"
                       f"{_MAX_MALFORMED_STEPS})]", file=sys.stderr)
             # This path never dispatches, so the ERROR streak below
             # cannot see it: bound the stall here too.
@@ -2009,6 +2410,18 @@ def run_gather(agent, task: str, verbose: bool = True,
             # A mutation may have created the missing file or fixed the
             # cause: the same step is legitimate work again.
             failed_earlier = None
+        if failed_earlier is not None:
+            # BUG-012a: the repeat guard below resets its counter after one
+            # recovery prompt, so an identical FAILED read could run six
+            # times. Bound the failed repeats themselves.
+            failed_tries = failed_repeats.get(sig, 0) + 1
+            failed_repeats[sig] = failed_tries
+            if _failed_repeat_should_stop(failed_tries):
+                if verbose:
+                    print(f"  [gather stopped: the same `{action}` step "
+                          f"already failed and was repeated {failed_tries} "
+                          "times; moving to answer]", file=sys.stderr)
+                break
         if dedup_step:
             # Identical to the previous (read-only) step: skip the dispatch.
             obs = (f"[This exact `{action}` step already ran and its "
@@ -2068,6 +2481,14 @@ def run_gather(agent, task: str, verbose: bool = True,
             # wording is flagged (small models are suggestible).
             obs = safety.frame(action, obs, agent.cfg)
             obs = agent._cap_observation(action, obs)
+            if action == "generate_image" and not obs.startswith("ERROR"):
+                note_generated_image(agent, obs)
+            if read_page_cut and read_total and not obs.startswith("ERROR"):
+                obs += (f"\n[This file has {read_total} lines total; this "
+                        f"read showed lines {stepjson.get('start')}-"
+                        f"{stepjson.get('end')}. Use "
+                        f"next_start={int(stepjson.get('end') or 0) + 1} "
+                        f"for the rest.]")
             if action in _CACHEABLE_ACTIONS and not obs.startswith("ERROR"):
                 ran[sig] = (step, agent.index.generation, agent.fold_count,
                             mutations)
@@ -2089,12 +2510,15 @@ def run_gather(agent, task: str, verbose: bool = True,
             if action in ("write", "append") and \
                     len((stepjson.get("content") or "").splitlines()) > \
                     max(1, int(getattr(agent.cfg, "max_write_lines", 0) or 0)):
+                _budget = max(1, int(getattr(agent.cfg, "max_write_lines", 0)
+                                      or 0))
                 obs += (f"\n[Your `{action}` was CUT OFF mid-content by the "
-                        "output token limit -- it was NOT applied. Split it: "
-                        f"`write` at most ~80 lines now; then `append` the "
-                        "next ~80. Repeat `append` until the file is "
-                        "complete. Never put a whole large file in one "
-                        "reply.]")
+                        "reply's output budget -- it was NOT applied. The "
+                        "per-step limit is "
+                        f"{_budget} lines / "
+                        f"{int(getattr(agent.cfg, 'max_write_chars', 200_000) or 200_000):,} "
+                        "chars. The harness can join a continuation suffix; "
+                        "never minify the code to fit.]")
         duplicate_read = False
         read_delta = None
         step_progress = False
@@ -2126,6 +2550,26 @@ def run_gather(agent, task: str, verbose: bool = True,
                            "[already read; this range contains no new "
                            "source. Do not repeat it -- choose `done` or "
                            "a different file/range.]")
+            elif action == "read" and not str(
+                    stepjson.get("symbol") or "").strip():
+                # B9 fallback: a whole-file read that still came back as a
+                # SKELETON view is a SUCCESSFUL read of that file. Credit its
+                # range to the ledger so a later edit is never rejected as
+                # "this file was never read", and count it as one progress
+                # step instead of re-reading the same file to the lease.
+                skel = skeleton_read_range(obs)
+                if skel:
+                    raw = str(stepjson.get("file") or "").strip()
+                    rel = (agent.index.resolve_file(raw)
+                           or fileio.normalise_rel(raw))
+                    if rel:
+                        key = _norm_key(rel)
+                        s_, e_ = skel
+                        spans.setdefault(key, []).append((s_, e_))
+                        step_progress = True
+                        if agent.requirements:
+                            agent.requirements.observe_read(
+                                rel, s_, e_, obs, agent.index)
             if not duplicate_read:
                 did_read = True
                 read_nudged = False     # progress re-arms the coverage nudge

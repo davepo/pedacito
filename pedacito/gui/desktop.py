@@ -1,16 +1,23 @@
-"""Optional native desktop shell for `pedacito gui` (WP-5204).
+"""Optional native desktop shell for `pedacito gui` (WP-8304).
 
-`pywebview` is a strictly optional extra (`pedacito[desktop]`) and is imported
-LAZILY inside functions, never at module top level: importing `pedacito`,
-`pedacito.cli` and `pedacito.gui.server` must never pull `webview` into
-`sys.modules`, so cold-import budgets stay green without the extra installed.
+`pedacito[desktop]` ships the pure-Python **PySide6** (QtWebEngine) stack — LGPL
+wheels on Windows, macOS and Linux, zero Node.js. `PySide6` is imported LAZILY
+inside functions, never at module top level: importing `pedacito`,
+`pedacito.cli` and `pedacito.gui.server` must never pull `PySide6` (or the old
+`webview`) into `sys.modules`, so the cold-import budget stays green without the
+extra installed. Availability probes use ``importlib.util.find_spec`` only.
 
-The desktop shell wraps the exact same loopback HTTP GUI in a native OS WebView
-window (Windows WebView2 / macOS WKWebView / Linux GTK-Qt) and adds the pieces
-a browser cannot: native OS file/folder pickers, drag-and-drop full filesystem
-paths, and pop-out secondary windows. When `pywebview` (or its WebView runtime)
-is missing or fails to initialise, `pedacito gui` falls back to the legacy
-browser GUI automatically.
+`launch_desktop(...)` runs the 2-tier launch ladder:
+
+  * **Tier 1** — `pedacito[desktop]` installed: a native `QMainWindow` +
+    `QWebEngineView` shell over the loopback HTTP/SSE GUI (a blocking Qt event
+    loop on the caller's thread).
+  * **Tier 2** — fallback (or an explicit ``--browser``): the default system
+    browser tab (`webbrowser.open` in `pedacito.gui.server`).
+
+The shell preserves the legacy API surface for existing callers:
+`launch`, `desktop_available`, `preflight_desktop`, `last_launch_error`,
+`close_windows`, `DesktopBridge`, `validate_drop_paths` and `drag_drop_handler`.
 """
 
 from __future__ import annotations
@@ -20,18 +27,18 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import webbrowser
 from pathlib import Path
 from typing import Any
 
 __all__ = [
-    "LINUX_QT_BACKENDS",
-    "LINUX_GTK_BACKENDS",
-    "probe_linux_backend",
+    "preflight_desktop",
     "desktop_available",
     "last_launch_error",
     "DesktopBridge",
     "launch",
+    "launch_desktop",
     "close_windows",
     "drag_drop_handler",
     "validate_drop_paths",
@@ -40,14 +47,27 @@ __all__ = [
 # Pop-out views the bridge may open; anything else is refused.
 _POPOUT_VIEWS = ("agent", "diff", "trace")
 
-LINUX_QT_BACKENDS: tuple[str, ...] = (
-    "PyQt6.QtWebEngineWidgets",
-    "PySide6.QtWebEngineWidgets",
-    "PyQt5.QtWebEngineWidgets",
-)
-LINUX_GTK_BACKENDS: tuple[str, ...] = ("gi",)
+# Right-click edit actions the native context menu exposes; every other
+# QtWebEngine action (Inspect Element / View Source / ...) stays suppressed.
+_EDIT_ACTION_NAMES = ("Cut", "Copy", "Paste", "SelectAll")
 
-_LAST_LAUNCH_ERROR: str = ""
+_DESKTOP_APP_ID = "dev.pedacito.gui"
+
+_LAST_LAUNCH_ERROR = ""
+
+# Open native QMainWindow instances (plain Python refs; closed by close_windows).
+_WINDOWS: list[Any] = []
+
+# A tiny QObject created on the Qt main thread inside `_run_native_shell`.
+# `close_windows()` marshals the close-and-quit onto it via
+# `QMetaObject.invokeMethod(..., QueuedConnection)` when called from a worker
+# thread, because touching QWidget/QWebEngineView from a non-GUI thread is
+# undefined behaviour (it freezes the window and SIGABRTs on close). The bridge
+# is ``None`` when no native shell is running, so unit tests with plain mock
+# windows fall back to a direct close. `_QT_MAIN_THREAD` is the Python thread
+# that created the QApplication and runs ``app.exec()``.
+_SHUTDOWN_BRIDGE: Any = None
+_QT_MAIN_THREAD: threading.Thread | None = None
 
 
 def _find_spec(module: str) -> bool:
@@ -58,29 +78,34 @@ def _find_spec(module: str) -> bool:
         return False
 
 
-def _linux_missing_backend_reason() -> str:
-    return (
-        "no Linux WebView backend found (PyQt6/PySide6/PyQt5 WebEngine or PyGObject `gi`); "
-        "install one in this virtualenv with `pip install \"pywebview[qt]\"` "
-        "(or `pip install \"pywebview[gtk]\"`), or recreate the venv with "
-        "`--system-site-packages` to expose your distro's Qt/GTK Python packages"
-    )
+def desktop_available() -> tuple[bool, str]:
+    """``(available, reason)`` for the native PySide6 desktop shell."""
+    if not _find_spec("PySide6.QtWebEngineWidgets"):
+        return False, (
+            "PySide6 is not installed; install it with "
+            "`pip install \"pedacito[desktop]\"`")
+    return True, ""
 
 
-def probe_linux_backend() -> tuple[str | None, str]:
-    """Probe for a usable Linux GUI backend without importing heavy toolkits.
+def preflight_desktop() -> tuple[bool, str]:
+    """Honest per-OS preflight for the native PySide6 desktop shell.
 
-    Checks ``LINUX_QT_BACKENDS`` then ``LINUX_GTK_BACKENDS`` via
-    ``importlib.util.find_spec``. Returns ``("qt", module_name)``,
-    ``("gtk", module_name)``, or ``(None, reason)``.
+    PySide6's QtWebEngine bundles its own Chromium engine on every platform, so
+    there is no per-OS WebView runtime to check; only the package must be
+    present. Returns ``(available, reason)`` with an actionable reason on
+    failure.
     """
-    for mod in LINUX_QT_BACKENDS:
-        if _find_spec(mod):
-            return "qt", mod
-    for mod in LINUX_GTK_BACKENDS:
-        if _find_spec(mod):
-            return "gtk", mod
-    return None, _linux_missing_backend_reason()
+    if not _find_spec("PySide6.QtWebEngineWidgets"):
+        return False, (
+            "PySide6 is not installed; install it with "
+            "`pip install \"pedacito[desktop]\"`")
+    if sys.platform == "win32":
+        return True, "Windows QtWebEngine (PySide6) detected"
+    if sys.platform == "darwin":
+        return True, "macOS QtWebEngine (PySide6) detected"
+    if sys.platform.startswith("linux"):
+        return True, "Linux QtWebEngine (PySide6) detected"
+    return False, f"no desktop shell is supported on {sys.platform!r}"
 
 
 def last_launch_error() -> str:
@@ -88,37 +113,7 @@ def last_launch_error() -> str:
     return _LAST_LAUNCH_ERROR
 
 
-def desktop_available() -> tuple[bool, str]:
-    """``(available, reason)`` for the pywebview desktop shell.
-
-    Checks ``importlib.util.find_spec("webview")`` without importing it, and
-    on Linux probes ``probe_linux_backend()`` before ``webview`` is imported or
-    ``webview.start`` is ever reached.
-    """
-    if not _find_spec("webview"):
-        return False, (
-            "pywebview is not installed; install it with "
-            "`pip install \"pedacito[desktop]\"`")
-    if sys.platform.startswith("linux"):
-        backend, detail = probe_linux_backend()
-        if backend is None:
-            return False, detail or _linux_missing_backend_reason()
-    try:
-        import webview  # noqa: F401  (lazy: only reached when installed)
-        _ = webview
-    except Exception as exc:  # a broken install: treat as unavailable
-        return False, f"pywebview failed to import: {exc}"
-    return True, ""
-
-
-def _active_window(webview: Any):
-    """The first live webview window, or None when none is open."""
-    try:
-        windows = webview.windows or []
-        return windows[0] if windows else None
-    except Exception:
-        return None
-
+# --- drop-path validation ------------------------------------------------------
 
 def validate_drop_paths(files: Any) -> list[str]:
     """Resolve dropped filesystem paths to their full, canonical form.
@@ -126,9 +121,7 @@ def validate_drop_paths(files: Any) -> list[str]:
     Accepts a list of paths (or a single path string, or a dict/event carrying
     a ``files`` / ``paths`` / ``dataTransfer`` payload). Each entry is
     canonicalised with ``Path(...).expanduser().resolve()`` (collapsing ``..``
-    and symlinks), empty entries are dropped, and duplicates collapse to one,
-    so a drag payload yields the real local paths the composer/project opener
-    can open.
+    and symlinks), empty entries are dropped, and duplicates collapse to one.
     """
     raw: list[str] = []
     if isinstance(files, str):
@@ -164,1048 +157,110 @@ def validate_drop_paths(files: Any) -> list[str]:
 
 
 def drag_drop_handler(files: Any) -> list[str]:
-    """pywebview drag-and-drop handler: deliver full, validated filesystem paths.
+    """Drag-and-drop handler: deliver full, validated filesystem paths.
 
-    Bound via ``webview.start(drag_drop_handler, ...)`` (and, when supported by
-    pywebview >= 5, through ``webview.dom.DOMEventHandler``) so a dropped file
-    reaches the GUI composer/project opener as a real local path.
+    Kept for the legacy API contract (and any caller that still passes dropped
+    files through it); the browser GUI itself reads dropped files in-page.
     """
     return validate_drop_paths(files)
 
 
-def _read_clipboard_text() -> str | None:
-    """Best-effort clipboard read without importing heavy GUI toolkits eagerly."""
-    # 1. Reuse an already-running Qt GUI application if present.
-    for pkg in ("PyQt6", "PySide6", "PyQt5"):
-        if pkg in sys.modules:
-            try:
-                gui_mod = __import__(f"{pkg}.QtGui", fromlist=["QGuiApplication"])
-                app = gui_mod.QGuiApplication.instance()
-                if app is not None:
-                    cb = app.clipboard()
-                    if cb is not None:
-                        return str(cb.text() or "")
-            except Exception:
-                pass
+# --- context menu: Cut/Copy/Paste/Select All, DevTools suppressed --------------
 
-    # 2. Reuse an already-loaded GTK clipboard if present.
-    if "gi" in sys.modules or "gi.repository.Gtk" in sys.modules:
-        try:
-            gtk_mod = __import__("gi.repository", fromlist=["Gtk", "Gdk"])
-            gtk = getattr(gtk_mod, "Gtk", None)
-            gdk = getattr(gtk_mod, "Gdk", None)
-            if gtk is not None and gdk is not None and hasattr(gtk, "Clipboard"):
-                cb = gtk.Clipboard.get(gdk.SELECTION_CLIPBOARD)
-                if cb is not None:
-                    val = cb.wait_for_text()
-                    return "" if val is None else str(val)
-        except Exception:
-            pass
+def _is_devtools_action(name: Any) -> bool:
+    """True for a QtWebEngine action that must never run (Inspect Element, View
+    Source, ...). Accepts an enum member or its ``name`` string."""
+    text = str(getattr(name, "name", name) or "").lower()
+    return "inspect" in text or "viewsource" in text
 
-    # 3. Platform clipboard commands (shell=False, bounded timeout).
-    cmds: list[list[str]] = []
-    if sys.platform.startswith("linux"):
-        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
-            cmds.append(["wl-paste", "--no-newline"])
-        if os.environ.get("DISPLAY"):
-            if shutil.which("xclip"):
-                cmds.append(["xclip", "-selection", "clipboard", "-o"])
-            if shutil.which("xsel"):
-                cmds.append(["xsel", "--clipboard", "--output"])
-    elif sys.platform == "darwin" and shutil.which("pbpaste"):
-        cmds.append(["pbpaste"])
 
-    for argv in cmds:
-        try:
-            res = subprocess.run(
-                argv, capture_output=True, text=True, encoding="utf-8",
-                errors="replace", timeout=2.0, check=False
-            )
-            if res.returncode == 0:
-                return res.stdout
-        except Exception:
+def _show_edit_menu(view: Any, actions: list[Any], pos: Any = None) -> None:
+    """Pop `actions` up as a native menu (QMenu when available, else the view's
+    ``show_context_menu`` hook so the logic unit-tests without PySide6)."""
+    qmenu_cls = _qt_menu_class()
+    if qmenu_cls is not None:
+        menu = qmenu_cls(view)
+        for idx, act in enumerate(actions):
+            if idx == 3:
+                add_sep = getattr(menu, "addSeparator", None)
+                if callable(add_sep):
+                    add_sep()
+            menu.addAction(act)
+        global_pos = (view.mapToGlobal(pos)
+                      if callable(getattr(view, "mapToGlobal", None)) else pos)
+        exec_fn = getattr(menu, "exec", None) or getattr(menu, "exec_", None)
+        if callable(exec_fn):
+            exec_fn(global_pos)
+    elif callable(getattr(view, "show_context_menu", None)):
+        view.show_context_menu(actions, pos)
+
+
+def _qt_menu_class() -> Any:
+    """The QMenu class from an already-loaded Qt binding, else ``None``."""
+    for pkg in ("PySide6", "PyQt6", "PyQt5"):
+        widgets = sys.modules.get(f"{pkg}.QtWidgets")
+        if widgets is None:
             continue
-
-    # 4. Stdlib tkinter fallback when a display is present.
-    if sys.platform.startswith("linux") and not (
-        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
-    ):
-        return None
-    try:
-        import tkinter as tk
-
-        root = tk.Tk()
-        try:
-            root.withdraw()
-            return str(root.clipboard_get())
-        finally:
-            try:
-                root.destroy()
-            except Exception:
-                pass
-    except Exception:
-        return None
-
-
-def _write_clipboard_text(text: str) -> bool:
-    """Best-effort clipboard write without importing heavy GUI toolkits eagerly."""
-    # 1. Reuse an already-running Qt GUI application if present.
-    for pkg in ("PyQt6", "PySide6", "PyQt5"):
-        if pkg in sys.modules:
-            try:
-                gui_mod = __import__(f"{pkg}.QtGui", fromlist=["QGuiApplication"])
-                app = gui_mod.QGuiApplication.instance()
-                if app is not None:
-                    cb = app.clipboard()
-                    if cb is not None:
-                        cb.setText(text)
-                        return True
-            except Exception:
-                pass
-
-    # 2. Reuse an already-loaded GTK clipboard if present.
-    if "gi" in sys.modules or "gi.repository.Gtk" in sys.modules:
-        try:
-            gtk_mod = __import__("gi.repository", fromlist=["Gtk", "Gdk"])
-            gtk = getattr(gtk_mod, "Gtk", None)
-            gdk = getattr(gtk_mod, "Gdk", None)
-            if gtk is not None and gdk is not None and hasattr(gtk, "Clipboard"):
-                cb = gtk.Clipboard.get(gdk.SELECTION_CLIPBOARD)
-                if cb is not None:
-                    cb.set_text(text, -1)
-                    if hasattr(cb, "store"):
-                        cb.store()
-                    return True
-        except Exception:
-            pass
-
-    # 3. Platform clipboard commands (shell=False, bounded timeout).
-    cmds: list[list[str]] = []
-    if sys.platform.startswith("linux"):
-        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
-            cmds.append(["wl-copy"])
-        if os.environ.get("DISPLAY"):
-            if shutil.which("xclip"):
-                cmds.append(["xclip", "-selection", "clipboard", "-i"])
-            if shutil.which("xsel"):
-                cmds.append(["xsel", "--clipboard", "--input"])
-    elif sys.platform == "darwin" and shutil.which("pbcopy"):
-        cmds.append(["pbcopy"])
-
-    for argv in cmds:
-        try:
-            res = subprocess.run(
-                argv, input=text, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=2.0, check=False
-            )
-            if res.returncode == 0:
-                return True
-        except Exception:
-            continue
-
-    # 4. Stdlib tkinter fallback when a display is present.
-    if sys.platform.startswith("linux") and not (
-        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
-    ):
-        return False
-    try:
-        import tkinter as tk
-
-        root = tk.Tk()
-        try:
-            root.withdraw()
-            root.clipboard_clear()
-            root.clipboard_append(text)
-            root.update()
-            return True
-        finally:
-            try:
-                root.destroy()
-            except Exception:
-                pass
-    except Exception:
-        return False
-
-
-class DesktopBridge:
-    """The JS-visible API, exposed to the page as ``window.pywebview.api``."""
-
-    def __init__(self, base_url: str = "", debug: bool = False) -> None:
-        self.base_url = (base_url or "http://127.0.0.1/").rstrip("/")
-        self._debug = bool(debug)
-
-    def get_capabilities(self) -> dict:
-        """The desktop shell's capabilities, reported by the page."""
-        return {
-            "desktop": True,
-            "native_pickers": True,
-            "drag_drop_paths": True,
-            "popouts": True,
-        }
-
-    def pick_folder(self, initial_dir: str = "") -> str | None:
-        """Native OS folder dialog; ``None`` when cancelled or unavailable."""
-        available, _reason = desktop_available()
-        if not available:
-            return None
-        import webview
-
-        window = _active_window(webview)
-        if window is None:
-            return None
-        directory = str(initial_dir or "").strip() or None
-        try:
-            selected = window.create_file_dialog(
-                webview.FOLDER_DIALOG, directory=directory)
-        except Exception:
-            return None
-        return str(selected[0]) if selected else None
-
-    def pick_files(self, initial_dir: str = "", multiple: bool = True) -> list[str]:
-        """Native OS file picker; ``[]`` when cancelled or unavailable."""
-        available, _reason = desktop_available()
-        if not available:
-            return []
-        import webview
-
-        window = _active_window(webview)
-        if window is None:
-            return []
-        directory = str(initial_dir or "").strip() or None
-        try:
-            selected = window.create_file_dialog(
-                webview.OPEN_DIALOG, directory=directory,
-                allow_multiple=bool(multiple))
-        except Exception:
-            return []
-        return [str(p) for p in (selected or [])]
-
-    def popout_window(self, view: str, title: str = "") -> dict:
-        """Open a secondary window for `view` ("agent" | "diff" | "trace") on
-        the same loopback server URL, requested as ``?view=<view>&popout=1``.
-
-        A native secondary WebView window is attempted when webview is running;
-        otherwise (and always as a safe fallback) the URL opens in the default
-        browser. Unknown views are refused.
-        """
-        view = str(view or "").strip().lower()
-        if view not in _POPOUT_VIEWS:
-            return {"ok": False, "detail": f"unknown pop-out view {view!r}"}
-        from urllib.parse import urlencode
-
-        url = f"{self.base_url}/?{urlencode({'view': view, 'popout': '1'})}"
-        title = str(title or "").strip() or f"Pedacito · {view}"
-        opened_native = False
-        try:
-            available, _reason = desktop_available()
-            if available:
-                import webview
-
-                if _active_window(webview) is not None:
-                    pop = webview.create_window(
-                        title, url, text_select=True, zoomable=True)
-                    is_debug = self._debug or bool(
-                        getattr(getattr(webview, "_state", None), "get",
-                                lambda *_: False)("debug")
-                    )
-                    if sys.platform == "win32" and not is_debug:
-                        _enable_windows_context_menu(pop)
-                    elif sys.platform.startswith("linux") and not is_debug:
-                        _enable_linux_context_menu(pop)
-                    _wire_desktop_taskbar_icon(pop, _desktop_icon_path())
-                    opened_native = True
-        except Exception:
-            opened_native = False
-        if not opened_native:
-            try:
-                webbrowser.open(url)
-            except Exception:
-                pass
-        return {"ok": True, "url": url, "view": view, "title": title,
-                "native": opened_native}
-
-    def close_app(self) -> dict:
-        """Close all native pywebview windows for this desktop session."""
-        return {"ok": True, "closed": close_windows()}
-
-    def clipboard_read(self) -> dict:
-        """Optional clipboard read fallback; never raises when unavailable."""
-        try:
-            text = _read_clipboard_text()
-            if text is not None:
-                return {"ok": True, "text": text}
-        except Exception:
-            pass
-        return {"ok": False, "text": "", "detail": "clipboard unavailable"}
-
-    def clipboard_write(self, text: str) -> dict:
-        """Optional clipboard write fallback; never raises when unavailable."""
-        payload = "" if text is None else str(text)
-        try:
-            if _write_clipboard_text(payload):
-                return {"ok": True}
-        except Exception:
-            pass
-        return {"ok": False, "detail": "clipboard unavailable"}
-
-
-_QT_EDIT_ACTION_NAMES = ("Cut", "Copy", "Paste", "SelectAll")
-_GTK_EDIT_ACTION_NAMES = (
-    "CUT",
-    "COPY",
-    "PASTE",
-    "PASTE_AS_PLAIN_TEXT",
-    "DELETE",
-    "SELECT_ALL",
-)
-
-
-def _find_platform_browser_instance(window: Any, module_name: str) -> Any:
-    """Look up pywebview's ``BrowserView.instances[window.uid]`` without
-    triggering eager imports unless the platform module is already loaded or
-    matches the current OS."""
-    uid = getattr(window, "uid", None)
-    if uid is None:
-        return None
-    try:
-        mod = sys.modules.get(module_name)
-        if mod is None:
-            if module_name.endswith(".winforms") and sys.platform == "win32":
-                mod = __import__(module_name, fromlist=["BrowserView"])
-            elif (
-                module_name.endswith((".gtk", ".qt"))
-                and sys.platform.startswith("linux")
-            ):
-                mod = __import__(module_name, fromlist=["BrowserView"])
-        if mod is not None:
-            instances = getattr(
-                getattr(mod, "BrowserView", None), "instances", None
-            )
-            if isinstance(instances, dict):
-                return instances.get(uid)
-    except Exception:
-        return None
+        qmenu = getattr(widgets, "QMenu", None)
+        if qmenu is not None:
+            return qmenu
     return None
 
 
-def _find_qt_view(window: Any) -> Any:
-    browser = _find_platform_browser_instance(window, "webview.platforms.qt")
-    native = getattr(window, "native", None)
-    # In pywebview/platforms/qt.py, `window.native` is `BrowserView` (a
-    # QMainWindow, which also implements setContextMenuPolicy), while the
-    # actual QWebEngineView lives at `browser.webview` / `native.webview`.
-    # Always prefer `.webview` / `.view` before falling back to `native`.
-    for candidate in (
-        getattr(browser, "webview", None),
-        getattr(native, "webview", None),
-        getattr(window, "webview", None),
-        getattr(native, "view", None),
-        getattr(window, "view", None),
-        native,
-        window,
-    ):
-        if candidate is not None and callable(
-            getattr(candidate, "setContextMenuPolicy", None)
-        ):
-            return candidate
-    return None
+def _enable_native_context_menu(view: Any, *, debug: bool = False) -> bool:
+    """Right-click Cut/Copy/Paste/Select All on a QWebEngineView, with every
+    DevTools action (Inspect Element / View Source) suppressed.
 
-
-def _resolve_qt_classes(view: Any) -> tuple[Any, Any, Any]:
-    mod_name = (getattr(type(view), "__module__", "") or "").split(".")[0]
-    candidates = (
-        (mod_name, "qtpy")
-        if mod_name in ("PyQt6", "PySide6", "PyQt5", "qtpy")
-        else ("qtpy", "PyQt6", "PySide6", "PyQt5")
-    )
-    for pkg in candidates:
-        if pkg not in sys.modules and not _find_spec(pkg):
-            continue
-        try:
-            qt_core = __import__(f"{pkg}.QtCore", fromlist=["Qt"])
-            qt_widgets = __import__(f"{pkg}.QtWidgets", fromlist=["QMenu"])
-            qt_web = None
-            for sub in ("QtWebEngineCore", "QtWebEngineWidgets"):
-                try:
-                    qt_web = __import__(f"{pkg}.{sub}", fromlist=["QWebEnginePage"])
-                    if getattr(qt_web, "QWebEnginePage", None) is not None:
-                        break
-                except Exception:
-                    qt_web = None
-            page_cls = getattr(qt_web, "QWebEnginePage", None) if qt_web else None
-            return qt_core.Qt, qt_widgets.QMenu, page_cls
-        except Exception:
-            continue
-    return None, None, None
-
-
-def _enable_qt_context_menu(view: Any) -> bool:
-    qt_cls, qmenu_cls, page_cls = _resolve_qt_classes(view)
-    if qt_cls is not None:
-        policy_enum = getattr(qt_cls, "ContextMenuPolicy", qt_cls)
-        custom_policy = getattr(policy_enum, "CustomContextMenu", 3)
-    else:
-        custom_policy = getattr(view, "CustomContextMenu", 3)
-
-    view.setContextMenuPolicy(custom_policy)
-
-    if getattr(view, "_pedacito_qt_ctx_connected", False):
+    Duck-typed so it unit-tests without importing PySide6: `view` needs
+    `setContextMenuPolicy`, a `customContextMenuRequested` signal, and `page()`
+    returning a page whose `action(<WebAction>)` resolves the edit actions.
+    In ``debug`` mode the default menu is left alone so DevTools stays reachable.
+    """
+    if view is None:
+        return False
+    if debug:
         return True
+    try:
+        custom_policy = getattr(view, "CustomContextMenu", 3)
+        view.setContextMenuPolicy(custom_policy)
+        if getattr(view, "_pedacito_ctx_connected", False):
+            return True
+        signal = getattr(view, "customContextMenuRequested", None)
+        if signal is None or not callable(getattr(signal, "connect", None)):
+            return False
+        page = (view.page() if callable(getattr(view, "page", None))
+                else getattr(view, "page", None))
+        if page is None:
+            return False
+        web_action = (getattr(type(page), "WebAction", None)
+                      or getattr(page, "WebAction", None))
 
-    signal = getattr(view, "customContextMenuRequested", None)
-    if signal is not None and callable(getattr(signal, "connect", None)):
-
-        def _on_qt_context_menu(pos: Any = None) -> list[Any]:
-            page = (
-                view.page()
-                if callable(getattr(view, "page", None))
-                else getattr(view, "page", None)
-            )
-            web_action = (
-                getattr(page_cls, "WebAction", page_cls)
-                if page_cls is not None
-                else None
-            )
+        def _on_context_menu(pos: Any = None) -> list[Any]:
             actions: list[Any] = []
-            if page is not None and callable(getattr(page, "action", None)):
-                for name in _QT_EDIT_ACTION_NAMES:
-                    act_id = (
-                        getattr(web_action, name, None)
-                        if web_action is not None
-                        else name
-                    )
-                    if act_id is None:
-                        act_id = name
-                    try:
-                        act = page.action(act_id)
-                    except Exception:
-                        act = None
-                    if act is not None:
-                        actions.append(act)
-
-            if qmenu_cls is not None:
-                menu = qmenu_cls(view)
-                for idx, act in enumerate(actions):
-                    if idx == 3 and hasattr(menu, "addSeparator"):
-                        menu.addSeparator()
-                    menu.addAction(act)
-                global_pos = (
-                    view.mapToGlobal(pos)
-                    if callable(getattr(view, "mapToGlobal", None))
-                    else pos
-                )
-                exec_fn = getattr(menu, "exec", None) or getattr(menu, "exec_", None)
-                if callable(exec_fn):
-                    exec_fn(global_pos)
-            elif callable(getattr(view, "show_context_menu", None)):
-                view.show_context_menu(actions, pos)
+            for name in _EDIT_ACTION_NAMES:
+                act_id = (getattr(web_action, name, None)
+                          if web_action is not None else name)
+                try:
+                    act = page.action(act_id)
+                except Exception:
+                    act = None
+                if act is not None:
+                    actions.append(act)
+            _show_edit_menu(view, actions, pos)
             return actions
 
-        signal.connect(_on_qt_context_menu)
-        # Keep a reference on the view in case a signal wrapper uses weakrefs.
+        signal.connect(_on_context_menu)
         try:
-            view._pedacito_context_menu_cb = _on_qt_context_menu
-            view._pedacito_qt_ctx_connected = True
+            view._pedacito_ctx_connected = True
+            view._pedacito_context_menu_cb = _on_context_menu
         except Exception:
             pass
-    return True
-
-
-def _is_webkit_widget(obj: Any) -> bool:
-    if obj is None or not callable(getattr(obj, "connect", None)):
-        return False
-    mod = getattr(type(obj), "__module__", "") or ""
-    name = getattr(type(obj), "__name__", "") or ""
-    return "WebKit" in mod or "WebKit" in name
-
-
-def _walk_gtk_children_for_webkit(root: Any, *, max_depth: int = 8) -> Any:
-    """Walk a GTK container hierarchy (Gtk.ApplicationWindow -> ScrolledWindow
-    -> WebKit2.WebView) to locate the embedded WebKit WebView widget."""
-    if root is None:
-        return None
-    queue: list[tuple[Any, int]] = [(root, 0)]
-    seen: set[int] = set()
-    while queue:
-        node, depth = queue.pop(0)
-        if node is None or id(node) in seen:
-            continue
-        seen.add(id(node))
-        if _is_webkit_widget(node):
-            return node
-        if depth >= max_depth:
-            continue
-        children: list[Any] = []
-        get_children = getattr(node, "get_children", None)
-        if callable(get_children):
-            try:
-                children.extend(get_children() or ())
-            except Exception:
-                pass
-        get_child = getattr(node, "get_child", None)
-        if callable(get_child):
-            try:
-                child = get_child()
-                if child is not None:
-                    children.append(child)
-            except Exception:
-                pass
-        for child in children:
-            if child is not None and id(child) not in seen:
-                queue.append((child, depth + 1))
-    return None
-
-
-def _find_gtk_webview(window: Any) -> Any:
-    # In pywebview/platforms/gtk.py, `window.native` is the
-    # `Gtk.ApplicationWindow` (which has no `.webview` attribute), while the
-    # `WebKit2.WebView` lives on `BrowserView.instances[window.uid].webview`
-    # and inside `window.native`'s child `Gtk.ScrolledWindow`.
-    browser = _find_platform_browser_instance(window, "webview.platforms.gtk")
-    native = getattr(window, "native", None)
-    for candidate in (
-        getattr(browser, "webview", None),
-        getattr(native, "webview", None),
-        getattr(window, "webview", None),
-    ):
-        if candidate is not None and callable(getattr(candidate, "connect", None)):
-            return candidate
-    for container in (native, window):
-        found = _walk_gtk_children_for_webkit(container)
-        if found is not None:
-            return found
-    return None
-
-
-def _disconnect_gtk_context_menu_blockers(webkit_view: Any) -> None:
-    if "gi" in sys.modules or _find_spec("gi"):
-        try:
-            gi_repo = __import__("gi.repository", fromlist=["GObject"])
-            gobject = getattr(gi_repo, "GObject", None)
-            if gobject is not None:
-                gtype = getattr(webkit_view, "__gtype__", None) or type(webkit_view)
-                sig_id = gobject.signal_lookup("context-menu", gtype)
-                if not sig_id and gtype is not type(webkit_view):
-                    sig_id = gobject.signal_lookup("context-menu", type(webkit_view))
-                if sig_id:
-                    mask = gobject.SignalMatchType.ID
-                    # Prefer disconnecting via signal_handler_find loop; some
-                    # PyGObject builds expect `0` rather than `None` for C
-                    # gpointer args so try both cleanly.
-                    for ptr_null in (None, 0):
-                        try:
-                            while True:
-                                hid = gobject.signal_handler_find(
-                                    webkit_view,
-                                    mask,
-                                    sig_id,
-                                    0,
-                                    None,
-                                    ptr_null,
-                                    ptr_null,
-                                )
-                                if not hid:
-                                    break
-                                gobject.signal_handler_disconnect(webkit_view, hid)
-                            return
-                        except TypeError:
-                            continue
-                    # Secondary GObject path: disconnect all matching handlers
-                    # in a single call.
-                    disc_matched = getattr(
-                        gobject, "signal_handlers_disconnect_matched", None
-                    )
-                    if callable(disc_matched):
-                        for ptr_null in (None, 0):
-                            try:
-                                disc_matched(
-                                    webkit_view,
-                                    mask,
-                                    sig_id,
-                                    0,
-                                    None,
-                                    ptr_null,
-                                    ptr_null,
-                                )
-                                return
-                            except TypeError:
-                                continue
-                    return
-        except Exception:
-            pass
-
-    # Fallback for test doubles that expose disconnect helpers.
-    if callable(getattr(webkit_view, "disconnect_context_menu", None)):
-        webkit_view.disconnect_context_menu()
-        return
-    for attr in ("handlers", "signal_handlers", "_handlers"):
-        mapping = getattr(webkit_view, attr, None)
-        if isinstance(mapping, dict) and "context-menu" in mapping:
-            existing = list(mapping.get("context-menu") or [])
-            disconnect = getattr(webkit_view, "disconnect", None)
-            if callable(disconnect):
-                for entry in existing:
-                    hid = entry[0] if isinstance(entry, tuple) else entry
-                    try:
-                        disconnect(hid)
-                    except Exception:
-                        pass
-            if isinstance(mapping.get("context-menu"), list):
-                mapping["context-menu"].clear()
-            return
-
-
-def _resolve_gtk_webkit_action_enum(webkit_view: Any) -> Any:
-    """Resolve ``WebKit2.ContextMenuAction`` (or WebKit 6 ``WebKit.ContextMenuAction``)
-    without triggering a ``gi.require_version`` mismatch."""
-    mod_name = getattr(type(webkit_view), "__module__", "") or ""
-    if mod_name:
-        mod = sys.modules.get(mod_name)
-        action_enum = getattr(mod, "ContextMenuAction", None)
-        if action_enum is not None:
-            return action_enum
-    for candidate in ("gi.repository.WebKit2", "gi.repository.WebKit"):
-        mod = sys.modules.get(candidate)
-        action_enum = getattr(mod, "ContextMenuAction", None)
-        if action_enum is not None:
-            return action_enum
-    if "gi" in sys.modules or _find_spec("gi"):
-        for attr in ("WebKit2", "WebKit"):
-            try:
-                gi_repo = __import__("gi.repository", fromlist=[attr])
-                wk = getattr(gi_repo, attr, None)
-                action_enum = getattr(wk, "ContextMenuAction", None)
-                if action_enum is not None:
-                    return action_enum
-            except Exception:
-                continue
-    return None
-
-
-def _enable_gtk_context_menu(webkit_view: Any) -> bool:
-    if getattr(webkit_view, "_pedacito_gtk_ctx_enabled", False):
         return True
-    _disconnect_gtk_context_menu_blockers(webkit_view)
-
-    allowed_actions: set[Any] = set()
-    inspect_action: Any = None
-    action_enum = _resolve_gtk_webkit_action_enum(webkit_view)
-    if action_enum is not None:
-        for name in _GTK_EDIT_ACTION_NAMES:
-            val = getattr(action_enum, name, None)
-            if val is not None:
-                allowed_actions.add(val)
-        inspect_action = getattr(action_enum, "INSPECT_ELEMENT", None)
-
-    def _on_gtk_context_menu(web_view: Any, context_menu: Any, *args: Any) -> bool:
-        if context_menu is None:
-            return True
-        get_items = getattr(context_menu, "get_items", None)
-        remove_item = getattr(context_menu, "remove", None)
-        if not callable(get_items):
-            return False
-        items = list(get_items() or ())
-        for item in items:
-            stock = (
-                item.get_stock_action()
-                if callable(getattr(item, "get_stock_action", None))
-                else getattr(item, "action", None)
-            )
-            if allowed_actions:
-                keep = stock in allowed_actions and stock != inspect_action
-            else:
-                label = str(getattr(stock, "name", stock) or "").upper()
-                keep = (
-                    "INSPECT" not in label
-                    and "DEVTOOLS" not in label
-                    and any(
-                        tok in label
-                        for tok in (
-                            "CUT",
-                            "COPY",
-                            "PASTE",
-                            "DELETE",
-                            "SELECT_ALL",
-                            "SELECTALL",
-                        )
-                    )
-                )
-            if not keep and callable(remove_item):
-                remove_item(item)
-        remaining = list(get_items() or ())
-        return len(remaining) == 0
-
-    webkit_view.connect("context-menu", _on_gtk_context_menu)
-    try:
-        webkit_view._pedacito_context_menu_cb = _on_gtk_context_menu
-        webkit_view._pedacito_gtk_ctx_enabled = True
-    except Exception:
-        pass
-    return True
-
-
-def _enable_linux_context_menu(window: Any) -> bool:
-    """Enable Cut/Copy/Paste/Select All on Linux Qt/GTK WebViews while keeping
-    DevTools (Inspect Element) suppressed.
-
-    Because pywebview creates the native GTK/Qt ``BrowserView`` asynchronously
-    during ``webview.start()`` (after pre-start setup and often after
-    ``_on_started`` begins), this applies immediately when the view already
-    exists and hooks ``before_show``, ``shown``, ``before_load``, and
-    ``loaded`` so the blocker is stripped right after ``BrowserView.__init__``
-    finishes on the GUI main thread. Returns True when configured."""
-    if window is None:
-        return False
-    try:
-
-        def _apply_now(*_args: Any, **_kwargs: Any) -> bool:
-            try:
-                qt_view = _find_qt_view(window)
-                if qt_view is not None:
-                    return _enable_qt_context_menu(qt_view)
-                gtk_view = _find_gtk_webview(window)
-                if gtk_view is not None:
-                    return _enable_gtk_context_menu(gtk_view)
-            except Exception:
-                return False
-            return False
-
-        configured = _apply_now()
-
-        def _on_linux_event(*_args: Any, **_kwargs: Any) -> None:
-            _apply_now()
-
-        try:
-            refs = getattr(window, "_pedacito_linux_context_menu_cbs", None)
-            if not isinstance(refs, list):
-                refs = []
-                window._pedacito_linux_context_menu_cbs = refs
-            if _on_linux_event not in refs:
-                refs.append(_on_linux_event)
-        except Exception:
-            pass
-
-        events = getattr(window, "events", None)
-        if events is not None:
-            for ev_name, flag_name in (
-                ("before_show", "_pedacito_linux_ctx_bshow_bound"),
-                ("shown", "_pedacito_linux_ctx_shown_bound"),
-                ("before_load", "_pedacito_linux_ctx_bload_bound"),
-                ("loaded", "_pedacito_linux_ctx_loaded_bound"),
-            ):
-                try:
-                    if getattr(window, flag_name, False):
-                        continue
-                    ev = getattr(events, ev_name, None)
-                    if ev is None:
-                        continue
-                    attached = False
-                    try:
-                        ev += _on_linux_event
-                        attached = True
-                    except Exception:
-                        connect = getattr(ev, "connect", None)
-                        if callable(connect):
-                            connect(_on_linux_event)
-                            attached = True
-                    if attached:
-                        configured = True
-                        try:
-                            setattr(window, flag_name, True)
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-
-        return configured
     except Exception:
         return False
 
 
-def _find_windows_webview2(window: Any) -> Any:
-    """Locate the WinForms EdgeChromium WebView2 control for `window`, or None."""
-    if window is None:
-        return None
-    form = None
-    try:
-        uid = getattr(window, "uid", None)
-        winforms_mod = sys.modules.get("webview.platforms.winforms")
-        if winforms_mod is None and sys.platform == "win32":
-            try:
-                import webview.platforms.winforms as winforms_mod
-            except Exception:
-                winforms_mod = None
-        if winforms_mod is not None:
-            instances = getattr(
-                getattr(winforms_mod, "BrowserView", None), "instances", None
-            )
-            if isinstance(instances, dict):
-                form = instances.get(uid)
-    except Exception:
-        form = None
-
-    for container in (
-        form,
-        getattr(window, "native", None),
-        getattr(window, "gui", None),
-        window,
-    ):
-        if container is None:
-            continue
-        try:
-            browser = getattr(container, "browser", None)
-            for candidate in (
-                getattr(browser, "webview", None),
-                getattr(container, "webview", None),
-            ):
-                if candidate is not None:
-                    return candidate
-            if (
-                hasattr(container, "CoreWebView2")
-                or hasattr(container, "CoreWebView2InitializationCompleted")
-            ):
-                return container
-        except Exception:
-            continue
-    return None
-
-
-def _apply_webview2_context_menu(
-    wv2_control: Any, *, reload_if_needed: bool = False
-) -> bool:
-    """Enable native right-click Cut/Copy/Paste/Select All on WebView2 while
-    keeping DevTools suppressed. Dispatches onto the WinForms UI thread when
-    ``InvokeRequired`` is True.
-
-    In Microsoft WebView2, ``AreDefaultContextMenusEnabled`` changes made
-    after ``NavigationStarting`` do not take effect until the next top-level
-    navigation. When ``reload_if_needed=True`` (used only as a late fallback on
-    ``loaded``) and the setting was still ``False``, triggers a one-shot
-    ``CoreWebView2.Reload()`` so the active page picks up the enabled menu.
-    Returns True when applied, False otherwise."""
-    if wv2_control is None:
-        return False
-    try:
-        applied = [False]
-
-        def _apply() -> bool:
-            core = getattr(wv2_control, "CoreWebView2", None)
-            settings = getattr(core, "Settings", None)
-            if settings is None:
-                return False
-            was_disabled = (
-                getattr(settings, "AreDefaultContextMenusEnabled", None) is False
-            )
-            settings.AreDefaultContextMenusEnabled = True
-            settings.AreBrowserAcceleratorKeysEnabled = True
-            settings.AreDevToolsEnabled = False
-            if (
-                reload_if_needed
-                and was_disabled
-                and not getattr(wv2_control, "_pedacito_win_ctx_reloaded", False)
-            ):
-                reload_fn = getattr(core, "Reload", None)
-                if callable(reload_fn):
-                    try:
-                        wv2_control._pedacito_win_ctx_reloaded = True
-                    except Exception:
-                        pass
-                    try:
-                        reload_fn()
-                    except Exception:
-                        pass
-            applied[0] = True
-            return True
-
-        if getattr(wv2_control, "InvokeRequired", False) and callable(
-            getattr(wv2_control, "Invoke", None)
-        ):
-            action: Any = _apply
-            if "clr" in sys.modules:
-                try:
-                    import System  # type: ignore[import-not-found]
-
-                    action = System.Action(lambda: _apply())
-                except Exception:
-                    action = _apply
-            wv2_control.Invoke(action)
-            return applied[0]
-        return _apply()
-    except Exception:
-        return False
-
-
-def _enable_windows_context_menu(window: Any) -> bool:
-    """Restore native Cut/Copy/Paste/Select All on Windows WebView2 while
-    keeping DevTools suppressed.
-
-    Because pywebview's ``edgechromium.on_webview_ready`` disables
-    ``AreDefaultContextMenusEnabled`` when ``debug=False`` and Microsoft
-    WebView2 only applies ``AreDefaultContextMenusEnabled`` changes made
-    before or during ``NavigationStarting`` (ignoring changes made only at
-    ``loaded`` until the next navigation), this hooks ``before_show`` /
-    ``shown`` (where ``window.native`` is first created before
-    ``CoreWebView2InitializationCompleted`` fires) to attach both
-    ``CoreWebView2InitializationCompleted`` and ``NavigationStarting`` on the
-    underlying ``WebView2`` control, plus ``before_load`` and ``loaded`` as
-    fallbacks. Never raises.
-    """
-    if window is None:
-        return False
-    try:
-        configured = False
-
-        def _keep_ref(obj: Any, cb: Any) -> None:
-            try:
-                refs = getattr(obj, "_pedacito_win_context_menu_cbs", None)
-                if not isinstance(refs, list):
-                    refs = []
-                    obj._pedacito_win_context_menu_cbs = refs
-                if cb not in refs:
-                    refs.append(cb)
-            except Exception:
-                pass
-
-        def _reapply(*_args: Any, **_kwargs: Any) -> None:
-            try:
-                target = _find_windows_webview2(window)
-                if target is None and _args:
-                    cand = _args[0]
-                    if hasattr(cand, "CoreWebView2"):
-                        target = cand
-                if target is not None:
-                    _apply_webview2_context_menu(target, reload_if_needed=False)
-            except Exception:
-                pass
-
-        def _bind_wv2(target: Any, *, reload_if_needed: bool = False) -> bool:
-            if target is None:
-                return False
-            bound_any = _apply_webview2_context_menu(
-                target, reload_if_needed=reload_if_needed
-            )
-            _keep_ref(window, _reapply)
-            for ev_name, flag_name in (
-                (
-                    "CoreWebView2InitializationCompleted",
-                    "_pedacito_win_ctx_init_bound",
-                ),
-                ("NavigationStarting", "_pedacito_win_ctx_nav_bound"),
-            ):
-                try:
-                    if getattr(target, flag_name, False):
-                        continue
-                    ev = getattr(target, ev_name, None)
-                    if ev is None:
-                        continue
-                    attached = False
-                    try:
-                        if ev_name == "CoreWebView2InitializationCompleted":
-                            target.CoreWebView2InitializationCompleted += _reapply
-                        else:
-                            target.NavigationStarting += _reapply
-                        attached = True
-                    except Exception:
-                        connect = getattr(ev, "connect", None)
-                        if callable(connect):
-                            connect(_reapply)
-                            attached = True
-                    if attached:
-                        bound_any = True
-                        try:
-                            setattr(target, flag_name, True)
-                            _keep_ref(target, _reapply)
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-            return bound_any
-
-        def _on_window_ready(*_args: Any, **_kwargs: Any) -> None:
-            try:
-                _bind_wv2(_find_windows_webview2(window))
-            except Exception:
-                pass
-
-        def _on_loaded(*_args: Any, **_kwargs: Any) -> None:
-            try:
-                target = _find_windows_webview2(window)
-                if target is not None:
-                    _bind_wv2(target, reload_if_needed=True)
-            except Exception:
-                pass
-
-        _keep_ref(window, _reapply)
-        _keep_ref(window, _on_window_ready)
-        _keep_ref(window, _on_loaded)
-
-        wv2 = _find_windows_webview2(window)
-        if wv2 is not None and _bind_wv2(wv2):
-            configured = True
-
-        events = getattr(window, "events", None)
-        if events is not None:
-            for ev_name, handler, flag_name in (
-                ("before_show", _on_window_ready, "_pedacito_win_ctx_bshow_bound"),
-                ("shown", _on_window_ready, "_pedacito_win_ctx_shown_bound"),
-                ("before_load", _on_window_ready, "_pedacito_win_ctx_bload_bound"),
-                ("loaded", _on_loaded, "_pedacito_win_ctx_loaded_bound"),
-            ):
-                try:
-                    if getattr(window, flag_name, False):
-                        continue
-                    ev = getattr(events, ev_name, None)
-                    if ev is None:
-                        continue
-                    attached = False
-                    try:
-                        ev += handler
-                        attached = True
-                    except Exception:
-                        connect = getattr(ev, "connect", None)
-                        if callable(connect):
-                            connect(handler)
-                            attached = True
-                    if attached:
-                        configured = True
-                        try:
-                            setattr(window, flag_name, True)
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-
-        return configured
-    except Exception:
-        return False
-
-
-def close_windows() -> int:
-    """Destroy every open pywebview window without importing webview eagerly.
-
-    Called by ``pedacito.gui.server.shutdown_server`` when the user clicks Exit
-    inside the standalone desktop shell so the native window closes together
-    with the loopback server. Returns the number of windows destroyed.
-    """
-    webview = sys.modules.get("webview")
-    if webview is None:
-        return 0
-    windows = list(getattr(webview, "windows", None) or ())
-    closed = 0
-    for win in windows:
-        destroy = getattr(win, "destroy", None)
-        if not callable(destroy):
-            continue
-        try:
-            destroy()
-            closed += 1
-        except Exception:
-            pass
-    return closed
-
-
-_DESKTOP_APP_ID = "dev.pedacito.gui"
-
+# --- OS taskbar / dock identity ------------------------------------------------
 
 def _desktop_icon_path(platform: str | None = None) -> str | None:
     """Return the OS-appropriate desktop window icon path, or ``None``."""
@@ -1229,22 +284,16 @@ def _desktop_icon_path(platform: str | None = None) -> str | None:
 
 def _ensure_linux_desktop_entry(icon_path: str | None) -> Path | None:
     """Write a user-local XDG icon and ``.desktop`` entry for ``_DESKTOP_APP_ID``
-    so Wayland compositors (GNOME, KDE, Sway, Hyprland) and X11 docks resolve
-    Pedacito's cake icon instead of falling back to the generic Python icon.
-
-    Writes strictly inside ``$XDG_DATA_HOME`` (default ``~/.local/share``).
-    Idempotent and never raises.
-    """
+    so Wayland compositors and X11 docks resolve Pedacito's cake icon instead of
+    the generic Python icon. Idempotent and never raises."""
     if not icon_path:
         return None
     try:
         src = Path(icon_path)
         if not src.is_file():
             return None
-        xdg_data = Path(
-            os.environ.get("XDG_DATA_HOME")
-            or (Path.home() / ".local" / "share")
-        )
+        xdg_data = Path(os.environ.get("XDG_DATA_HOME")
+                        or (Path.home() / ".local" / "share"))
         icons_dir = xdg_data / "icons" / "hicolor" / "256x256" / "apps"
         apps_dir = xdg_data / "applications"
         icons_dir.mkdir(parents=True, exist_ok=True)
@@ -1267,30 +316,65 @@ def _ensure_linux_desktop_entry(icon_path: str | None) -> Path | None:
             "StartupNotify=true\n"
             f"StartupWMClass={_DESKTOP_APP_ID}\n"
         )
-        if (
-            not desktop_file.is_file()
-            or desktop_file.read_text(encoding="utf-8", errors="ignore") != entry
-        ):
+        if (not desktop_file.is_file()
+                or desktop_file.read_text(encoding="utf-8", errors="ignore")
+                != entry):
             desktop_file.write_text(entry, encoding="utf-8")
         return desktop_file
     except Exception:
         return None
 
 
-def _prepare_desktop_app_identity(
-    icon_path: str | None, platform: str | None = None
-) -> bool:
+def _desktop_file_installed(app_id: str) -> bool:
+    """True when an ``<app_id>.desktop`` file is visible to the host XDG portal.
+
+    On Linux, ``QApplication.setDesktopFileName`` makes Qt register the app
+    with ``org.freedesktop.portal.Desktop``; when no matching ``.desktop`` file
+    exists in the XDG application directories the portal logs a ``QDBusError``
+    ("App info not found for ..."). Check the user-local location (``~/.local/
+    share`` or ``$XDG_DATA_HOME``) and every ``$XDG_DATA_DIRS`` entry (default
+    ``/usr/local/share:/usr/share``); a file in any of them satisfies the
+    portal.
+    """
+    filename = f"{app_id}.desktop"
+    bases = [Path.home() / ".local" / "share"]
+    xdg_home = os.environ.get("XDG_DATA_HOME")
+    if xdg_home:
+        bases.append(Path(xdg_home))
+    raw = os.environ.get("XDG_DATA_DIRS") or os.pathsep.join(("/usr/local/share", "/usr/share"))
+    bases.extend(Path(entry) for entry in raw.split(os.pathsep) if entry.strip())
+    return any((base / "applications" / filename).is_file() for base in bases)
+
+
+def _apply_desktop_file_name(app: Any) -> None:
+    """Call ``app.setDesktopFileName`` only when the host portal can resolve it.
+
+    On Linux this avoids the XDG portal ``QDBusError`` when no ``.desktop`` file
+    is installed. The window icon is applied separately (always), so the
+    taskbar/dock identity is unaffected. Never raises.
+    """
+    setter = getattr(app, "setDesktopFileName", None)
+    if not callable(setter):
+        return
+    if sys.platform.startswith("linux") and not _desktop_file_installed(
+            _DESKTOP_APP_ID):
+        return
+    try:
+        setter(_DESKTOP_APP_ID)
+    except Exception:
+        pass
+
+
+def _prepare_desktop_app_identity(icon_path: str | None,
+                                  platform: str | None = None) -> bool:
     """Configure process-level OS desktop identity BEFORE any native window is
-    created so the OS taskbar/dock does not override our icon with Python's.
+    created so the taskbar/dock does not override our icon with Python's.
 
     - Windows: ``SetCurrentProcessExplicitAppUserModelID`` detaches the taskbar
       button from ``python.exe`` / ``pdc.exe``.
-    - Linux: registers user-local XDG icon + ``.desktop`` file and sets
-      ``GLib.set_prgname`` / ``GLib.set_application_name`` when ``gi`` is
-      available so Wayland ``app_id`` and X11 ``WM_CLASS`` match
-      ``dev.pedacito.desktop``.
-    - macOS: eagerly applies ``NSApplication.setApplicationIconImage_`` if
-      AppKit is already loaded.
+    - Linux: registers a user-local XDG icon + ``.desktop`` entry.
+    - macOS: the Dock icon is applied in the Qt shell via
+      ``QApplication.setWindowIcon``, so this is a no-op there.
     Never raises.
     """
     plat = (platform or sys.platform).lower()
@@ -1299,482 +383,509 @@ def _prepare_desktop_app_identity(
             import ctypes
 
             shell32 = getattr(getattr(ctypes, "windll", None), "shell32", None)
-            setter = getattr(
-                shell32, "SetCurrentProcessExplicitAppUserModelID", None
-            )
+            setter = getattr(shell32,
+                             "SetCurrentProcessExplicitAppUserModelID", None)
             if setter is not None:
                 setter.argtypes = [ctypes.c_wchar_p]
                 setter.restype = ctypes.c_long
                 setter(_DESKTOP_APP_ID)
                 return True
             return False
-
         if plat.startswith("linux"):
-            ok = _ensure_linux_desktop_entry(icon_path) is not None
-            if "gi" in sys.modules or _find_spec("gi"):
-                try:
-                    gi_repo = __import__("gi.repository", fromlist=["GLib"])
-                    glib = getattr(gi_repo, "GLib", None)
-                    if glib is not None:
-                        if callable(getattr(glib, "set_prgname", None)):
-                            glib.set_prgname(_DESKTOP_APP_ID)
-                            ok = True
-                        if callable(getattr(glib, "set_application_name", None)):
-                            glib.set_application_name("Pedacito")
-                except Exception:
-                    pass
-            return ok
-
-        if plat == "darwin" and icon_path and "AppKit" in sys.modules:
-            return _apply_macos_dock_icon(None, icon_path)
+            return _ensure_linux_desktop_entry(icon_path) is not None
     except Exception:
         return False
     return False
 
 
-def _extract_win32_hwnd(form: Any) -> int:
-    """Return an integer Win32 HWND from a WinForms Form, or 0."""
-    if form is None:
-        return 0
-    handle = getattr(form, "Handle", None)
-    if handle is None:
-        return 0
-    for meth in ("ToInt64", "ToInt32"):
-        fn = getattr(handle, meth, None)
-        if callable(fn):
-            try:
-                val = int(fn())
-                if val:
-                    return val
-            except Exception:
-                pass
+# --- clipboard -----------------------------------------------------------------
+
+def _clipboard_for(pkg: str) -> Any:
+    """The Qt clipboard for an already-loaded binding, else ``None``."""
+    gui = sys.modules.get(f"{pkg}.QtGui")
+    if gui is None:
+        return None
     try:
-        return int(handle)
+        app = gui.QGuiApplication.instance()
+        if app is not None:
+            return app.clipboard()
     except Exception:
-        return 0
+        pass
+    return None
 
 
-def _apply_windows_taskbar_icon(window: Any, icon_path: str | None) -> bool:
-    """Force Windows titlebar, high-DPI taskbar, and Alt+Tab icons via Win32
-    ``LoadImageW`` + ``WM_SETICON`` (``ICON_BIG`` & ``ICON_SMALL``) +
-    ``SetClassLongPtrW`` (``GCLP_HICON`` & ``GCLP_HICONSM``). Never raises."""
-    if window is None or not icon_path:
-        return False
-    try:
-        form = _find_platform_browser_instance(
-            window, "webview.platforms.winforms"
-        ) or getattr(window, "native", None)
-        hwnd = _extract_win32_hwnd(form)
-        if not hwnd:
-            return False
+def _clipboard_commands() -> list[list[str]]:
+    """Platform clipboard command argv lists (``shell=False``)."""
+    cmds: list[list[str]] = []
+    if sys.platform.startswith("linux"):
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+            cmds.append(["wl-paste", "--no-newline"])
+        if os.environ.get("DISPLAY"):
+            if shutil.which("xclip"):
+                cmds.append(["xclip", "-selection", "clipboard", "-o"])
+            if shutil.which("xsel"):
+                cmds.append(["xsel", "--clipboard", "--output"])
+    elif sys.platform == "darwin" and shutil.which("pbpaste"):
+        cmds.append(["pbpaste"])
+    return cmds
 
-        import ctypes
 
-        user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
-        if user32 is None:
-            return False
-
-        IMAGE_ICON = 1
-        LR_LOADFROMFILE = 0x0010
-        LR_DEFAULTSIZE = 0x0040
-        WM_SETICON = 0x0080
-        ICON_SMALL = 0
-        ICON_BIG = 1
-        SM_CXICON = 11
-        SM_CYICON = 12
-        SM_CXSMICON = 49
-        SM_CYSMICON = 50
-        GCLP_HICON = -14
-        GCLP_HICONSM = -34
-
-        load_image = user32.LoadImageW
-        load_image.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_wchar_p,
-            ctypes.c_uint,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_uint,
-        ]
-        load_image.restype = ctypes.c_void_p
-
-        send_msg = user32.SendMessageW
-        send_msg.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint,
-            ctypes.c_size_t,
-            ctypes.c_ssize_t,
-        ]
-        send_msg.restype = ctypes.c_ssize_t
-
-        get_metric = getattr(user32, "GetSystemMetrics", None)
-        cx_big = int(get_metric(SM_CXICON)) if callable(get_metric) else 0
-        cy_big = int(get_metric(SM_CYICON)) if callable(get_metric) else 0
-        cx_sm = int(get_metric(SM_CXSMICON)) if callable(get_metric) else 0
-        cy_sm = int(get_metric(SM_CYSMICON)) if callable(get_metric) else 0
-
-        big_flags = LR_LOADFROMFILE | (0 if (cx_big and cy_big) else LR_DEFAULTSIZE)
-        sm_flags = LR_LOADFROMFILE | (0 if (cx_sm and cy_sm) else LR_DEFAULTSIZE)
-        hicon_big = load_image(
-            None, icon_path, IMAGE_ICON, cx_big or 0, cy_big or 0, big_flags
-        )
-        hicon_small = load_image(
-            None, icon_path, IMAGE_ICON, cx_sm or 0, cy_sm or 0, sm_flags
-        )
-        if not hicon_big and not hicon_small:
-            return False
-
-        # Keep handles alive on the window so Windows can draw them until close.
+def _read_clipboard_text() -> str | None:
+    """Best-effort clipboard read without importing heavy GUI toolkits eagerly."""
+    for pkg in ("PySide6", "PyQt6", "PyQt5"):
+        cb = _clipboard_for(pkg)
+        if cb is not None:
+            try:
+                return str(cb.text() or "")
+            except Exception:
+                return None
+    for argv in _clipboard_commands():
         try:
-            window._pedacito_win_hicons = (hicon_big, hicon_small)
+            res = subprocess.run(argv, capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace",
+                                 timeout=2.0, check=False)
+            if res.returncode == 0:
+                return res.stdout
         except Exception:
-            pass
-
-        set_class_long = getattr(user32, "SetClassLongPtrW", None) or getattr(
-            user32, "SetClassLongW", None
-        )
-        if set_class_long is not None:
-            set_class_long.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_ssize_t,
-            ]
-            set_class_long.restype = ctypes.c_ssize_t
-
-        if hicon_big:
-            send_msg(hwnd, WM_SETICON, ICON_BIG, int(hicon_big))
-            if set_class_long is not None:
-                set_class_long(hwnd, GCLP_HICON, int(hicon_big))
-        if hicon_small:
-            send_msg(hwnd, WM_SETICON, ICON_SMALL, int(hicon_small))
-            if set_class_long is not None:
-                set_class_long(hwnd, GCLP_HICONSM, int(hicon_small))
-        return True
-    except Exception:
-        return False
+            continue
+    return None
 
 
-def _apply_macos_dock_icon(window: Any, icon_path: str | None) -> bool:
-    """Force the macOS Dock icon via AppKit ``NSApplication.setApplicationIconImage_``
-    and ``dockTile().display()`` so running under Python/CLI does not show the
-    default Python rocket icon. Never raises."""
-    if not icon_path:
-        return False
-    try:
-        appkit = sys.modules.get("AppKit")
-        if appkit is None:
-            appkit = __import__("AppKit")
-        ns_app_cls = getattr(appkit, "NSApplication", None)
-        ns_img_cls = getattr(appkit, "NSImage", None)
-        if ns_app_cls is None or ns_img_cls is None:
-            return False
-        app = ns_app_cls.sharedApplication()
-        if app is None:
-            return False
-        if callable(getattr(app, "setActivationPolicy_", None)):
-            regular = getattr(appkit, "NSApplicationActivationPolicyRegular", 0)
+def _write_clipboard_text(text: str) -> bool:
+    """Best-effort clipboard write without importing heavy GUI toolkits eagerly."""
+    for pkg in ("PySide6", "PyQt6", "PyQt5"):
+        cb = _clipboard_for(pkg)
+        if cb is not None:
             try:
-                app.setActivationPolicy_(regular)
+                cb.setText(text)
+                return True
             except Exception:
-                pass
-        alloc = ns_img_cls.alloc()
-        ns_image = None
-        if callable(getattr(alloc, "initWithContentsOfFile_", None)):
-            ns_image = alloc.initWithContentsOfFile_(icon_path)
-        elif callable(getattr(alloc, "initByReferencingFile_", None)):
-            ns_image = alloc.initByReferencingFile_(icon_path)
-        if ns_image is None:
-            return False
-        app.setApplicationIconImage_(ns_image)
-        dock = app.dockTile() if callable(getattr(app, "dockTile", None)) else None
-        if dock is not None and callable(getattr(dock, "display", None)):
-            dock.display()
-        if window is not None:
-            try:
-                window._pedacito_macos_icon = ns_image
-            except Exception:
-                pass
-        return True
-    except Exception:
-        return False
-
-
-def _apply_linux_taskbar_icon(window: Any, icon_path: str | None) -> bool:
-    """Force the Linux taskbar/dock icon on both Wayland and X11 for Qt and
-    GTK backends (setting desktop file name / prgname / WM_CLASS / window icon
-    and user-local XDG ``.desktop`` entry). Never raises."""
-    if window is None or not icon_path:
-        return False
-    applied = False
-    try:
-        _ensure_linux_desktop_entry(icon_path)
-
-        # Qt backend (Wayland desktopFileName + app-wide & window QIcon)
-        qt_browser = _find_platform_browser_instance(
-            window, "webview.platforms.qt"
-        )
-        native = getattr(window, "native", None)
-        qt_win = qt_browser or (
-            native if callable(getattr(native, "setWindowIcon", None)) else None
-        )
-        if qt_win is not None:
-            qapp = None
-            qicon = None
-            for pkg in ("qtpy", "PyQt6", "PySide6", "PyQt5"):
-                if pkg not in sys.modules and not _find_spec(pkg):
-                    continue
-                try:
-                    qt_widgets = __import__(
-                        f"{pkg}.QtWidgets", fromlist=["QApplication"]
-                    )
-                    qt_gui = __import__(f"{pkg}.QtGui", fromlist=["QIcon"])
-                    qapp_cls = getattr(qt_widgets, "QApplication", None)
-                    qicon_cls = getattr(qt_gui, "QIcon", None)
-                    if qapp_cls is not None and callable(
-                        getattr(qapp_cls, "instance", None)
-                    ):
-                        qapp = qapp_cls.instance()
-                    if qicon_cls is not None:
-                        qicon = qicon_cls(icon_path)
-                    if qapp is not None or qicon is not None:
-                        break
-                except Exception:
-                    continue
-            if qapp is not None:
-                for meth, val in (
-                    ("setDesktopFileName", _DESKTOP_APP_ID),
-                    ("setApplicationName", "Pedacito"),
-                    ("setApplicationDisplayName", "Pedacito"),
-                ):
-                    fn = getattr(qapp, meth, None)
-                    if callable(fn):
-                        try:
-                            fn(val)
-                            applied = True
-                        except Exception:
-                            pass
-                if qicon is not None and callable(
-                    getattr(qapp, "setWindowIcon", None)
-                ):
-                    try:
-                        qapp.setWindowIcon(qicon)
-                        applied = True
-                    except Exception:
-                        pass
-            if qicon is not None and callable(
-                getattr(qt_win, "setWindowIcon", None)
-            ):
-                try:
-                    qt_win.setWindowIcon(qicon)
-                    applied = True
-                except Exception:
-                    pass
-            elif callable(getattr(qt_win, "setWindowIcon", None)):
-                try:
-                    qt_win.setWindowIcon(icon_path)
-                    applied = True
-                except Exception:
-                    pass
-
-        # GTK backend (Wayland prgname -> dev.pedacito.desktop + X11 icon/wmclass)
-        gtk_browser = _find_platform_browser_instance(
-            window, "webview.platforms.gtk"
-        )
-        gtk_win = getattr(gtk_browser, "window", None) or (
-            native
-            if callable(getattr(native, "set_icon_from_file", None))
-            else None
-        )
-        if gtk_win is not None:
-            if "gi" in sys.modules or _find_spec("gi"):
-                try:
-                    gi_repo = __import__(
-                        "gi.repository", fromlist=["GLib", "Gtk"]
-                    )
-                    glib = getattr(gi_repo, "GLib", None)
-                    if glib is not None:
-                        if callable(getattr(glib, "set_prgname", None)):
-                            glib.set_prgname(_DESKTOP_APP_ID)
-                            applied = True
-                        if callable(getattr(glib, "set_application_name", None)):
-                            glib.set_application_name("Pedacito")
-                    gtk_mod = getattr(gi_repo, "Gtk", None)
-                    gtk_win_cls = getattr(gtk_mod, "Window", None)
-                    set_def = getattr(
-                        gtk_win_cls, "set_default_icon_from_file", None
-                    )
-                    if callable(set_def):
-                        set_def(icon_path)
-                        applied = True
-                except Exception:
-                    pass
-            if callable(getattr(gtk_win, "set_wmclass", None)):
-                try:
-                    gtk_win.set_wmclass(_DESKTOP_APP_ID, "Pedacito")
-                    applied = True
-                except Exception:
-                    pass
-            for meth in ("set_default_icon_from_file", "set_icon_from_file"):
-                fn = getattr(gtk_win, meth, None)
-                if callable(fn):
-                    try:
-                        fn(icon_path)
-                        applied = True
-                    except Exception:
-                        pass
-    except Exception:
-        return applied
-    return applied
-
-
-def _wire_desktop_taskbar_icon(
-    window: Any, icon_path: str | None, platform: str | None = None
-) -> bool:
-    """Force-apply the OS taskbar/dock icon immediately (if the native window
-    already exists) and on ``before_show`` / ``shown`` lifecycle events so it
-    always beats the OS's default Python logo. Never raises."""
-    if window is None or not icon_path:
-        return False
-    plat = (platform or sys.platform).lower()
-    try:
-
-        def _apply_now(*_args: Any, **_kwargs: Any) -> bool:
-            if plat == "win32":
-                return _apply_windows_taskbar_icon(window, icon_path)
-            if plat == "darwin":
-                return _apply_macos_dock_icon(window, icon_path)
-            if plat.startswith("linux"):
-                return _apply_linux_taskbar_icon(window, icon_path)
-            return False
-
-        configured = _apply_now()
-
-        def _on_icon_event(*_args: Any, **_kwargs: Any) -> None:
-            _apply_now()
-
+                return False
+    cmds: list[list[str]] = []
+    if sys.platform.startswith("linux"):
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+            cmds.append(["wl-copy"])
+        if os.environ.get("DISPLAY"):
+            if shutil.which("xclip"):
+                cmds.append(["xclip", "-selection", "clipboard", "-i"])
+            if shutil.which("xsel"):
+                cmds.append(["xsel", "--clipboard", "--input"])
+    elif sys.platform == "darwin" and shutil.which("pbcopy"):
+        cmds.append(["pbcopy"])
+    for argv in cmds:
         try:
-            refs = getattr(window, "_pedacito_icon_cbs", None)
-            if not isinstance(refs, list):
-                refs = []
-                window._pedacito_icon_cbs = refs
-            if _on_icon_event not in refs:
-                refs.append(_on_icon_event)
+            res = subprocess.run(argv, input=text, capture_output=True,
+                                 text=True, encoding="utf-8",
+                                 errors="replace", timeout=2.0, check=False)
+            if res.returncode == 0:
+                return True
         except Exception:
-            pass
-
-        events = getattr(window, "events", None)
-        if events is not None:
-            for ev_name, flag_name in (
-                ("before_show", "_pedacito_icon_bshow_bound"),
-                ("shown", "_pedacito_icon_shown_bound"),
-            ):
-                try:
-                    if getattr(window, flag_name, False):
-                        continue
-                    ev = getattr(events, ev_name, None)
-                    if ev is None:
-                        continue
-                    attached = False
-                    try:
-                        ev += _on_icon_event
-                        attached = True
-                    except Exception:
-                        connect = getattr(ev, "connect", None)
-                        if callable(connect):
-                            connect(_on_icon_event)
-                            attached = True
-                    if attached:
-                        configured = True
-                        try:
-                            setattr(window, flag_name, True)
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-
-        return configured
-    except Exception:
-        return False
+            continue
+    return False
 
 
-def launch(server, url: str, *, project: str | None = None,
-           profile: str | None = None, debug: bool = False) -> str:
-    """Run the native desktop shell for the already-bound `server`.
+# --- the bridge and window registry -------------------------------------------
 
-    ``server.serve_forever()`` runs on a daemon thread while ``webview.start``
-    runs on the caller's (main) thread, as pywebview requires. When the main
-    native window closes, the server is shut down cleanly.
+def _desktop_page_class(debug: bool):
+    """A ``QWebEnginePage`` subclass that suppresses DevTools when not debugging.
 
-    Returns ``"started"`` when the window opened and closed cleanly, or
-    ``"failed"`` when ``webview.start`` raised a WebView init error (the caller
-    then falls back to the browser GUI). Never raises.
+    Imported lazily so this helper is only reached from an actual Qt launch.
     """
-    global _LAST_LAUNCH_ERROR
-    import threading
+    from PySide6.QtWebEngineCore import QWebEnginePage
 
-    _LAST_LAUNCH_ERROR = ""
-    icon_path = _desktop_icon_path()
-    # Set OS process identity BEFORE creating any native window so Windows
-    # Explorer, macOS Dock, and Linux Wayland/X11 do not override our icon
-    # with the default Python interpreter logo.
-    _prepare_desktop_app_identity(icon_path)
+    class _DesktopPage(QWebEnginePage):
+        def triggerAction(self, action, checked=False):  # noqa: N802
+            if not debug and _is_devtools_action(action):
+                return
+            try:
+                super().triggerAction(action, checked)
+            except Exception:
+                pass
+
+    return _DesktopPage
+
+
+def _install_desktop_page(view: Any, *, debug: bool = False) -> None:
+    """Give `view` the DevTools-suppressing page when not in debug mode."""
+    if debug:
+        return
     try:
-        import webview  # lazy: only reached after desktop_available() passed
+        view.setPage(_desktop_page_class(debug)(view))
+    except Exception:
+        pass
 
-        bridge = DesktopBridge(base_url=url, debug=debug)
-        window = webview.create_window(
-            "Pedacito", url, js_api=bridge, width=1180, height=820,
-            min_size=(720, 480), text_select=True, zoomable=True)
+
+def _open_popout(url: str, title: str, *, debug: bool = False) -> bool:
+    """Open `url` in a secondary native QWebEngineView window, or False."""
+    if not _find_spec("PySide6.QtWebEngineWidgets"):
+        return False
+    try:
+        from PySide6.QtCore import QUrl
+        from PySide6.QtWidgets import QMainWindow
+        from PySide6.QtWebEngineWidgets import QWebEngineView
+
+        _ensure_qapplication()
+        win = QMainWindow()
+        win.setWindowTitle(title)
+        view = QWebEngineView(win)
+        win.setCentralWidget(view)
+        _install_desktop_page(view, debug=debug)
+        view.setUrl(QUrl(url))
+        _enable_native_context_menu(view, debug=debug)
+        _WINDOWS.append(win)
+        win.resize(1180, 820)
+        win.show()
+        return True
+    except Exception:
+        return False
+
+
+class DesktopBridge:
+    """The desktop shell's native-picker/pop-out/clipboard API.
+
+    The browser GUI drives the app over HTTP; this class preserves the legacy
+    desktop bridge surface (native file/folder pickers, pop-out windows and
+    the clipboard) for existing callers and tests.
+    """
+
+    def __init__(self, base_url: str = "", debug: bool = False) -> None:
+        self.base_url = (base_url or "http://127.0.0.1/").rstrip("/")
+        self._debug = bool(debug)
+
+    def get_capabilities(self) -> dict:
+        """The desktop shell's capabilities, reported by the page."""
+        return {"desktop": True, "native_pickers": True,
+                "drag_drop_paths": True, "popouts": True}
+
+    def pick_folder(self, initial_dir: str = "") -> str | None:
+        """Native OS folder dialog; ``None`` when cancelled or unavailable."""
+        available, _ = desktop_available()
+        if not available:
+            return None
+        try:
+            from PySide6.QtWidgets import QFileDialog
+
+            directory = str(initial_dir or "").strip() or None
+            selected = QFileDialog.getExistingDirectory(
+                None, "Choose folder", directory or "")
+            return str(selected) if selected else None
+        except Exception:
+            return None
+
+    def pick_files(self, initial_dir: str = "", multiple: bool = True) -> list[str]:
+        """Native OS file picker; ``[]`` when cancelled or unavailable."""
+        available, _ = desktop_available()
+        if not available:
+            return []
+        try:
+            from PySide6.QtWidgets import QFileDialog
+
+            directory = str(initial_dir or "").strip() or None
+            if multiple:
+                selected, _ = QFileDialog.getOpenFileNames(
+                    None, "Choose files", directory or "")
+            else:
+                selected, _ = QFileDialog.getOpenFileName(
+                    None, "Choose file", directory or "")
+            return [str(p) for p in (selected or []) if p]
+        except Exception:
+            return []
+
+    def popout_window(self, view: str, title: str = "") -> dict:
+        """Open a secondary window for `view` ("agent" | "diff" | "trace") on
+        the same loopback server URL, requested as ``?view=<view>&popout=1``.
+
+        A native secondary QWebEngineView window is attempted when PySide6 is
+        running; otherwise (and always as a safe fallback) the URL opens in the
+        default browser. Unknown views are refused.
+        """
+        view = str(view or "").strip().lower()
+        if view not in _POPOUT_VIEWS:
+            return {"ok": False, "detail": f"unknown pop-out view {view!r}"}
+        from urllib.parse import urlencode
+
+        url = f"{self.base_url}/?{urlencode({'view': view, 'popout': '1'})}"
+        title = str(title or "").strip() or f"Pedacito · {view}"
+        opened_native = _open_popout(url, title, debug=self._debug)
+        if not opened_native:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+        return {"ok": True, "url": url, "view": view, "title": title,
+                "native": opened_native}
+
+    def close_app(self) -> dict:
+        """Close all native desktop windows for this desktop session."""
+        return {"ok": True, "closed": close_windows()}
+
+    def clipboard_read(self) -> dict:
+        """Optional clipboard read fallback; never raises when unavailable."""
+        try:
+            text = _read_clipboard_text()
+            if text is not None:
+                return {"ok": True, "text": text}
+        except Exception:
+            pass
+        return {"ok": False, "text": "", "detail": "clipboard unavailable"}
+
+    def clipboard_write(self, text: str) -> dict:
+        """Optional clipboard write fallback; never raises when unavailable."""
+        payload = "" if text is None else str(text)
+        try:
+            if _write_clipboard_text(payload):
+                return {"ok": True}
+        except Exception:
+            pass
+        return {"ok": False, "detail": "clipboard unavailable"}
+
+
+def _running_qapplication() -> Any:
+    """The running ``QApplication`` from an already-imported binding, or None."""
+    widgets = sys.modules.get("PySide6.QtWidgets")
+    if widgets is None:
+        return None
+    app_cls = getattr(widgets, "QApplication", None)
+    if app_cls is None or not callable(getattr(app_cls, "instance", None)):
+        return None
+    try:
+        return app_cls.instance()
+    except Exception:
+        return None
+
+
+def _quit_running_app() -> None:
+    """Ask the running Qt event loop to exit (safe to post from any thread)."""
+    app = _running_qapplication()
+    if app is not None:
+        try:
+            app.quit()
+        except Exception:
+            pass
+
+
+def _stop_window_views(win: Any) -> None:
+    """Best-effort ``stop()`` of any QWebEngineView inside `win` (its central
+    widget, or a ``.view`` / ``._view`` attribute) so Chromium tears down
+    cleanly before the window closes."""
+    candidates: list[Any] = []
+    central = getattr(win, "centralWidget", None)
+    if callable(central):
+        try:
+            central = central()
+        except Exception:
+            central = None
+    if central is not None:
+        candidates.append(central)
+    for attr in ("view", "_view"):
+        value = getattr(win, attr, None)
+        if value is not None:
+            candidates.append(value)
+    for view in candidates:
+        stop = getattr(view, "stop", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:
+                pass
+
+
+def _close_all_windows_direct(windows: list[Any]) -> int:
+    """Close `windows` on the current (Qt main) thread and quit the app.
+
+    This is the only place ``QWidget.close()`` may run. It clears ``_WINDOWS``
+    and asks the running event loop to exit; it never raises.
+    """
+    closed = 0
+    for win in windows:
+        _stop_window_views(win)
+        close_fn = getattr(win, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+                closed += 1
+            except Exception:
+                pass
+    _WINDOWS.clear()
+    _quit_running_app()
+    return closed
+
+
+def _current_is_qt_main_thread() -> bool:
+    """True when the caller is the thread that runs the Qt event loop."""
+    return (_QT_MAIN_THREAD is not None
+            and threading.current_thread() is _QT_MAIN_THREAD)
+
+
+def close_windows() -> int:
+    """Close every open native desktop window without importing PySide6 eagerly.
+
+    Called by ``pedacito.gui.server.shutdown_server`` (and the legacy
+    ``DesktopBridge.close_app``) when the user clicks Exit inside the desktop
+    shell. When a native shell is running and this is NOT the Qt main thread,
+    the close-and-quit is marshalled onto the main thread via a queued
+    ``QMetaObject.invokeMethod`` — never calling ``QWidget.close()`` directly
+    from a worker thread (which corrupts Qt/QWebEngine state and SIGABRTs).
+    When no native shell is running (plain Python mock windows in tests, or no
+    ``QApplication``), the windows are closed directly. Returns the number of
+    windows closed synchronously (0 when the close was deferred).
+    """
+    windows = list(_WINDOWS)
+    if not windows:
+        _WINDOWS.clear()
+        _quit_running_app()
+        return 0
+
+    bridge = _SHUTDOWN_BRIDGE
+    if (bridge is not None and _running_qapplication() is not None
+            and not _current_is_qt_main_thread()):
+        # A worker thread must not touch QWidget/QWebEngineView. Queue the
+        # close-and-quit onto the Qt main thread and return immediately.
+        try:
+            from PySide6.QtCore import QMetaObject, Qt
+            QMetaObject.invokeMethod(bridge, "close_all", Qt.QueuedConnection)
+            return 0
+        except Exception:
+            # A mock/missing Qt binding (no real QMetaObject) has no real Qt
+            # main thread running, so a direct close is the clean fallback.
+            pass
+
+    return _close_all_windows_direct(windows)
+
+
+def _make_shutdown_bridge() -> Any:
+    """A main-thread ``QObject`` whose ``close_all`` slot runs the teardown."""
+    from PySide6.QtCore import QObject, Slot
+
+    class _ShutdownBridge(QObject):
+        @Slot()
+        def close_all(self) -> None:
+            _close_all_windows_direct(list(_WINDOWS))
+
+    return _ShutdownBridge()
+
+
+# --- Tier 1: the native PySide6 shell ------------------------------------------
+
+# Chromium flags that keep QtWebEngine off the GPU on Linux: its compositor can
+# abort the whole process with an eglDupNativeFenceFDANDROID SIGTRAP when the
+# local LLM has saturated VRAM, and leaving the GPU free also gives the model
+# the full VRAM budget.
+_QT_GPU_DISABLE_FLAGS = ("--disable-gpu", "--disable-gpu-compositing")
+_QT_GPU_OPTOUT_VALUES = ("1", "true", "yes")
+
+
+def _configure_qtwebengine_env(platform: str | None = None) -> None:
+    """Keep QtWebEngine off the GPU on Linux unless explicitly opted out.
+
+    Chromium's GPU compositor can fail ``eglDupNativeFenceFDANDROID`` with
+    error=-1 (notably AMD Mesa/ROCm under heavy VRAM load from a local LLM) and
+    abort the entire ``pdc gui`` process with SIGTRAP. Disabling the GPU for the
+    embedded browser both avoids that crash and keeps all VRAM available to the
+    model. An existing ``QTWEBENGINE_CHROMIUM_FLAGS`` value is preserved; set
+    ``PEDACITO_DESKTOP_GPU=1`` (or include ``--enable-gpu`` yourself) to opt out.
+    Non-Linux platforms are untouched.
+    """
+    plat = (platform or sys.platform).lower()
+    if not plat.startswith("linux"):
+        return
+    if os.environ.get("PEDACITO_DESKTOP_GPU", "").strip().lower() \
+            in _QT_GPU_OPTOUT_VALUES:
+        return
+    current = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+    tokens = current.split()
+    if "--enable-gpu" in tokens:
+        return
+    missing = [flag for flag in _QT_GPU_DISABLE_FLAGS if flag not in tokens]
+    if not missing:
+        return
+    updated = current.rstrip()
+    for flag in missing:
+        updated = f"{updated} {flag}" if updated else flag
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = updated
+
+
+def _ensure_qapplication() -> Any:
+    """The running QApplication (created on first use)."""
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(sys.argv)
+    return app
+
+
+def _run_native_shell(server: Any, url: str, *, debug: bool = False,
+                      icon_path: str | None = None) -> str:
+    """Run the blocking native PySide6 QWebEngineView shell (Tier 1).
+
+    The HTTP server is served on a daemon thread while the Qt event loop runs on
+    the caller's thread. Returns ``"started"`` or ``"failed"``; never raises.
+    """
+    global _LAST_LAUNCH_ERROR, _SHUTDOWN_BRIDGE, _QT_MAIN_THREAD
+    _SHUTDOWN_BRIDGE = None
+    _QT_MAIN_THREAD = None
+    # Must run before PySide6/QtWebEngine is imported (it reads the env at
+    # module load) and before QApplication exists.
+    _configure_qtwebengine_env()
+    try:
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QIcon
+        from PySide6.QtWidgets import QMainWindow
+        from PySide6.QtWebEngineWidgets import QWebEngineView
     except Exception as exc:
         _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
         return "failed"
 
-    _wire_desktop_taskbar_icon(window, icon_path)
-    if sys.platform == "win32" and not debug:
-        _enable_windows_context_menu(window)
-    elif sys.platform.startswith("linux") and not debug:
-        _enable_linux_context_menu(window)
-
-    def _on_started(win: Any = None) -> None:
-        target = window if win is None else win
-        drag_drop_handler(target)
-        _wire_desktop_taskbar_icon(target, icon_path)
-        if sys.platform.startswith("linux") and not debug:
-            _enable_linux_context_menu(target)
-        elif sys.platform == "win32" and not debug:
-            _enable_windows_context_menu(target)
-
-    # Serve HTTP on a daemon thread so the main thread is free for WebView.
-    serve_thread = threading.Thread(
-        target=server.serve_forever, name="pedacito-desktop-server",
-        daemon=True)
-    serve_thread.start()
     try:
-        start_kwargs: dict[str, Any] = {"debug": debug}
-        if icon_path is not None:
-            try:
-                import inspect
+        app = _ensure_qapplication()
+        app.setApplicationName("Pedacito")
+        _apply_desktop_file_name(app)
+        if callable(getattr(app, "setQuitOnLastWindowClosed", None)):
+            # Clicking the window's X button must close the app cleanly: quit
+            # the event loop as soon as the last native window closes.
+            app.setQuitOnLastWindowClosed(True)
+        if icon_path:
+            app.setWindowIcon(QIcon(icon_path))
 
-                params = inspect.signature(webview.start).parameters
-                if "icon" in params or any(
-                    p.kind is inspect.Parameter.VAR_KEYWORD
-                    for p in params.values()
-                ):
-                    start_kwargs["icon"] = icon_path
-            except Exception:
-                pass
-        webview.start(_on_started, window, **start_kwargs)
+        # The shutdown bridge lives on the Qt main thread (this thread), so a
+        # worker-thread `close_windows()` can queue its teardown here.
+        _SHUTDOWN_BRIDGE = _make_shutdown_bridge()
+        _QT_MAIN_THREAD = threading.current_thread()
+
+        window = QMainWindow()
+        window.setWindowTitle("Pedacito")
+
+        view = QWebEngineView(window)
+        _install_desktop_page(view, debug=debug)
+        window.setCentralWidget(view)
+        # Start serving before the page navigates, so the first request cannot
+        # race a not-yet-running HTTP thread.
+        serve_thread = threading.Thread(target=server.serve_forever,
+                                        name="pedacito-desktop-server",
+                                        daemon=True)
+        serve_thread.start()
+        view.setUrl(QUrl(url))
+        _enable_native_context_menu(view, debug=debug)
+        _WINDOWS.append(window)
+        window.resize(1180, 820)
+        window.setMinimumSize(720, 480)
+        if icon_path:
+            window.setWindowIcon(QIcon(icon_path))
+        window.show()
     except Exception as exc:
-        # WebView runtime missing or failed to initialise: stop the HTTP thread
-        # but leave the socket bound so the caller can fall back to browser
-        # serving on the same server.
+        _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
+        return "failed"
+
+    try:
+        app.exec()
+    except Exception as exc:
         _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
         try:
             server.shutdown()
         except Exception:
             pass
         return "failed"
-    # The main native window closed: shut the HTTP server down cleanly.
     try:
         server.shutdown()
     except Exception:
@@ -1784,3 +895,51 @@ def launch(server, url: str, *, project: str | None = None,
     except Exception:
         pass
     return "started"
+
+
+def launch(server: Any, url: str, *, project: str | None = None,
+           profile: str | None = None, debug: bool = False) -> str:
+    """Run the native Tier-1 PySide6 desktop shell for the already-bound `server`.
+
+    Returns ``"started"`` when the window opened and closed cleanly, or
+    ``"failed"`` when PySide6 is missing or Qt failed to initialise (the caller
+    then falls back to the browser GUI). Never raises.
+    """
+    global _LAST_LAUNCH_ERROR
+    _LAST_LAUNCH_ERROR = ""
+    icon_path = _desktop_icon_path()
+    _prepare_desktop_app_identity(icon_path)
+    return _run_native_shell(server, url, debug=debug, icon_path=icon_path)
+
+
+def launch_desktop(server: Any, url: str, *, project: str | None = None,
+                   profile: str | None = None, debug: bool = False,
+                   browser_only: bool = False) -> dict:
+    """The 2-tier desktop launch ladder (see the module docstring).
+
+    Returns structured info::
+
+        {"tier": 1|2, "native": bool, "opened": bool, "blocking": bool,
+         "reason": str}
+
+    Tier 1 blocks until the window closes and has already shut the server down
+    (``blocking=True``); Tier 2 is non-blocking and the caller keeps serving on
+    its own thread (opening the default browser unless ``--no-open``). Never
+    raises.
+    """
+    detail = ""
+    if not browser_only:
+        available, reason = desktop_available()
+        if available:
+            result = launch(server, url, project=project, profile=profile,
+                            debug=debug)
+            if result == "started":
+                return {"tier": 1, "native": True, "opened": True,
+                        "blocking": True, "reason": ""}
+            detail = last_launch_error() or reason
+        else:
+            detail = reason
+    else:
+        detail = "explicit --browser"
+    return {"tier": 2, "native": False, "opened": False,
+            "blocking": False, "reason": detail}

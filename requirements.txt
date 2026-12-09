@@ -10,7 +10,8 @@ requests>=2.31
 tree-sitter>=0.23,<0.26
 
 # Grammars for JS/TS, Go, Rust, Java, C/C++, C#, Ruby, and more.
-tree-sitter-language-pack>=1.0
+# 2.0.0 removed get_parser(), which the pinned tree-sitter<0.26 still needs.
+tree-sitter-language-pack>=1.0,<2.0
 
 # Runs the holdout rubric and generated projects' tests (`pytest -q`).
 pytest>=8

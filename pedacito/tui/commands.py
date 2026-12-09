@@ -39,6 +39,7 @@ from .. import update as update_mod
 from .. import workspace
 from .. import agent as agent_mod
 from . import common as _tui_common
+from .common import sr_rows
 from .common import _FILES_LIMIT, _MAP_FILE_LIMIT, _MAP_SYMBOL_KINDS, _MAP_SYMBOL_LIMIT, _SWAP_ARROW, _active_label, _as_int, _meter, _safe_glyph
 
 if "/create-skill" not in _tui_common._SLASH_COMMANDS:
@@ -87,9 +88,10 @@ Pedacito TUI commands
   /arena A:B PROMPT         run PROMPT on two contestants (profile names or
                             provider:model) in isolated sandboxes, compare
   /arena apply a|b          adopt a winner's changes (checkpointed, undoable)
-  /think [on|off]           thinking on/off (off sets disable_thinking)
-  /effort [LEVEL]           reasoning effort: default, low, medium or high
-                            (forwarded to local-moe and reasoning APIs)
+  /think [LEVEL]            thinking level: default, off, on, low, medium,
+                            high, or xhigh (no argument shows model support)
+  /effort [LEVEL]           compatibility alias for /think (default, off,
+                            minimal, low, medium, high, max)
   /mode [MODE]              execution engine: two_phase, interleaved or auto
                             (alias /exec-mode; no argument shows the active
                             and the resolved mode)
@@ -101,6 +103,7 @@ Pedacito TUI commands
   /creative [on|off|auto]   design mode: on=every task, auto=detect design tasks,
                             off=surgical edits (warmer sampling + whole-file CSS/HTML)
   /theme [NAME]             list color themes, or switch to NAME and save it
+  /theme high-contrast [on|off]  WCAG AAA contrast for any theme (GUI + TUI)
                             (shared with the GUI Theme Manager)
   /lang [en|es]             switch interface language (F3 toggles EN/ES)
   /picard [on|off]          toggle Captain Picard Mode ('Make it so.')
@@ -123,6 +126,15 @@ Pedacito TUI commands
                             remove skill:NAME or /pin clear unpins it
   /memory [list|add FACT|forget TEXT]
   /procs [list|logs NAME|stop NAME]
+  /campaign [ID|list]       live campaign DAG: status, leases, spend and time burn
+  /campaign plan GOAL       plan a campaign (unapproved); approve it before running
+  /campaign approve|pause|resume ID
+  /campaign run ID           run the campaign's pending packages (real agent)
+  /campaign steer ID WP NOTE
+  /campaign reassign ID WP PROFILE
+  /campaign gate ID WP approve|reject [REASON]
+  /campaign restore ID WP   roll WP back to its pre-run checkpoint
+  /campaign takeover ID WP  pause and hand WP to you (Task/Diff), then resume
   /pin [list|add REF|remove REF|clear]
                             explicit context pins for this session; REF is
                             a file path or indexed symbol (Class.method)
@@ -137,7 +149,7 @@ Pedacito TUI commands
   /git [status|stage PATH|unstage PATH|commit [MSG]|branch NAME]
                             guided local git: stage, scan for secrets and
                             commit (never pushes), or create a branch
-  /checkpoints [N]          show the time-travel checkpoint tree
+  /checkpoints [N|--all]    last 10 checkpoints (N for more, --all for every one)
   /export [html|md|json] [FILE]
                             export the last session log, secrets masked
                             (default file: session-<name>.<ext> in the project)
@@ -270,8 +282,10 @@ Comandos de Pedacito TUI
   /hybrid [off | PROV MOD]  ruteo híbrido: arquitecto planifica, editor edita
   /arena A:B PROMPT         comparar dos modelos en entornos aislados
   /arena apply a|b          aplicar los cambios del modelo ganador
-  /think [on|off]           activar o desactivar el razonamiento del modelo
-  /effort [NIVEL]           esfuerzo de razonamiento: default, low, medium, high
+  /think [NIVEL]            nivel de pensamiento: default, off, on, low, medium,
+                            high o xhigh (sin argumento muestra soporte del modelo)
+  /effort [NIVEL]           alias compatible de /think (default, off, minimal,
+                            low, medium, high, max)
   /mode [MODO]              motor de ejecución: two_phase, interleaved o auto
                             (alias /exec-mode; sin argumento muestra el modo
                             activo y el resuelto)
@@ -279,6 +293,7 @@ Comandos de Pedacito TUI
   /unload [SERVIDOR]        descargar modelos del servidor local
   /creative [on|off|auto]   modo diseño/creativo para cambios de interfaz
   /theme [NOMBRE]           listar temas de color o cambiar a NOMBRE
+  /theme high-contrast [on|off]  contraste WCAG AAA para cualquier tema (GUI + TUI)
   /lang [en|es]             cambiar idioma de la interfaz (F3 alterna EN/ES)
   /picard [on|off]          activar o desactivar el Modo Capitán Picard ('Hágalo así.')
   /image PROMPT [--out ARCHIVO] [--size WxH]
@@ -293,6 +308,15 @@ Comandos de Pedacito TUI
   /skill NOMBRE             cargar la lista de verificación de una habilidad
   /memory [list|add|forget] consultar o actualizar la memoria del proyecto
   /procs [list|logs|stop]   administrar procesos en segundo plano
+  /campaign [ID|list]       DAG de la campaña: estado, leases, gasto y tiempo
+  /campaign plan OBJETIVO   planificar una campaña (sin aprobar); apruébala antes
+  /campaign approve|pause|resume ID
+  /campaign run ID           ejecuta los paquetes pendientes (agente real)
+  /campaign steer ID WP NOTA
+  /campaign reassign ID WP PERFIL
+  /campaign gate ID WP approve|reject [MOTIVO]
+  /campaign restore ID WP   volver el WP a su punto de control previo
+  /campaign takeover ID WP  pausar y tomar el WP (Task/Diff), luego reanudar
   /pin [list|add|remove|clear] fijar archivos o símbolos al contexto
   /rules [list|set|clear]   ver o editar .pedacito/rules.md
   /security [ack|gitignore] escanear secretos o archivos .env expuestos
@@ -300,7 +324,7 @@ Comandos de Pedacito TUI
   /git [status|stage RUTA|unstage RUTA|commit [MSG]|branch NOMBRE]
                             git local guiado: preparar, escanear secretos y
                             confirmar (nunca hace push) o crear una rama
-  /checkpoints [N]          mostrar el árbol de checkpoints
+  /checkpoints [N|--all]    últimos 10 checkpoints (N para más, --all para todos)
   /export [html|md|json] [FILE]
                             exporta el último registro de sesión, con secretos
                             enmascarados (archivo por defecto: session-<nombre>.<ext>)
@@ -376,6 +400,21 @@ def _diff_file_lines(path: Path) -> list[str]:
     return data.decode("utf-8", "replace").splitlines()
 
 
+_CHECKPOINTS_PAGE = 10
+_TREE_MARKDOWN_LIMIT = 10
+_COMPLETED_PLAN_ITEM = re.compile(r"^\s*-\s*\[[xX]\]\s*(.+?)\s*$", re.MULTILINE)
+
+
+def _plan_title_key(title) -> str:
+    return " ".join(str(title or "").split()).casefold()
+
+
+def _completed_plan_titles(markdown: str) -> set[str]:
+    """Titles of the `- [x]` items in a plan file, normalized for matching."""
+    return {_plan_title_key(m.group(1))
+            for m in _COMPLETED_PLAN_ITEM.finditer(markdown or "")}
+
+
 class CommandsMixin:
     """Slash-command handlers and task runners."""
 
@@ -413,8 +452,13 @@ class CommandsMixin:
                     self._append(f"    \u2502 {ln}", "system")
 
     def _theme(self, arg: str) -> None:
-        """`/theme` lists palettes; `/theme NAME` switches and saves."""
+        """`/theme` lists palettes; `/theme NAME` switches and saves;
+        `/theme high-contrast [on|off]` toggles the WCAG AAA variant."""
         name = (arg or "").strip()
+        head, _, rest = name.partition(" ")
+        if head.lower() in ("high-contrast", "high_contrast", "hc"):
+            self._theme_high_contrast(rest)
+            return
         if not name:
             data = themes_mod.list_themes(self.root)
             builtin = list(data.get("builtin_names") or [])
@@ -434,6 +478,9 @@ class CommandsMixin:
             if override:
                 lines.append(i18n.t("tui.theme.override", lang=self.lang,
                                     name=override))
+            lines.append(i18n.t(
+                "tui.theme.hc_on" if data.get("high_contrast")
+                else "tui.theme.hc_off", lang=self.lang))
             lines.append(i18n.t("tui.theme.hint", lang=self.lang))
             self._append("\n".join(lines), "system")
             return
@@ -446,6 +493,40 @@ class CommandsMixin:
         self._reload_theme()
         self._append(i18n.t("tui.theme.saved", lang=self.lang,
                             name=self.theme_name), "receipt")
+        self._dirty = True
+
+    def _theme_high_contrast(self, arg: str) -> None:
+        """`/theme high-contrast [on|off]`: the WCAG AAA toggle shared with the
+        GUI (themes.json plus gui_high_contrast in the user config).
+
+        The confirmation is a normal `system` line so it is never swallowed by
+        a headless/scripted session (B14)."""
+        raw = str(arg or "").strip().lower()
+        if not raw:
+            key = ("tui.theme.hc_on" if themes_mod.high_contrast_enabled()
+                   else "tui.theme.hc_off")
+            self._append(i18n.t(key, lang=self.lang), "system")
+            self._dirty = True
+            return
+        if raw not in ("on", "off", "true", "false", "yes", "no", "1", "0"):
+            self._append(i18n.t("tui.theme.hc_usage", lang=self.lang), "error")
+            self._dirty = True
+            return
+        on = raw in ("on", "true", "yes", "1")
+        try:
+            themes_mod.set_user_high_contrast(on)
+        except Exception as exc:
+            self._append(i18n.t("tui.theme.hc_save_failed", lang=self.lang,
+                                error=exc), "error")
+            self._dirty = True
+            return
+        self.cfg.gui_high_contrast = on
+        self._reload_theme()
+        message = i18n.t("tui.theme.hc_on" if on else "tui.theme.hc_off",
+                         lang=self.lang)
+        # `system` is the one kind every headless consumer (and the
+        # screen-reader tagger) always emits, so the toggle is never silent.
+        self._append(message, "system")
         self._dirty = True
 
     def _picard_command(self, arg: str) -> None:
@@ -485,6 +566,7 @@ class CommandsMixin:
             key = "tui.a11y.current_on" if self.screen_reader \
                 else "tui.a11y.current_off"
             self._append(i18n.t(key, lang=self.lang), "system")
+            self._append(i18n.t("tui.a11y.hc_link", lang=self.lang), "system")
             return
         if raw in ("", "toggle"):
             enable = not self.screen_reader
@@ -503,6 +585,8 @@ class CommandsMixin:
             self._headless_activity_sent = len(self.activity)
         key = "tui.a11y.on" if enable else "tui.a11y.off"
         self._append(i18n.t(key, lang=self.lang), "system")
+        if enable:
+            self._append(i18n.t("tui.a11y.hc_link", lang=self.lang), "system")
         self._dirty = True
 
     def _set_lang(self, new_lang: str, *, persist: bool = True) -> str:
@@ -1336,14 +1420,38 @@ class CommandsMixin:
 
         def work():
             lines = loop.read_plan(plan_path)
-            if not lines or loop.next_task(lines) is None:
+            same_goal = not lines or loop.plan_matches_goal(plan_path, goal)
+            reuse_plan = (bool(lines) and same_goal
+                          and loop.next_task(lines) is not None)
+            if lines and not same_goal:
+                # TUI-05: `/auto! <new goal>` used to resume the PREVIOUS
+                # goal's still-unchecked plan. A plan whose recorded goal is
+                # a different ask is superseded: archive it (the old run stays
+                # inspectable) and generate a fresh checklist for this goal.
+                archived = loop.archive_plan(plan_path, self.root,
+                                             reason="goal changed")
+                note = ("new /auto goal: starting a fresh plan instead of "
+                        "resuming the previous goal's")
+                if archived is not None:
+                    note += f" (archived to {archived})"
+                self._append(note, "system")
+                workspace.log_event(self.root, note, "INFO")
+            if not reuse_plan:
                 titles = loop.generate_tasks(
                     goal, roles_mod.client_for(cfg, "planner", client), cfg,
                     root=self.root)
-                loop.write_plan(plan_path, goal, titles)
+                loop.write_plan(plan_path, goal, titles, generated=True)
+                self._active_plan_path = plan_path
             self._append(f"plan: {plan_path}", "system")
-            for checked, text in self.plan_items():
-                self._append(f"[{'x' if checked else ' '}] {text}", "system")
+            for box, text in self.plan_items():
+                self._append(f"[{box}] {text}", "system")
+            # TUI-03/CLI-04: `/auto!` is an explicit user-approved autonomous
+            # loop, so a declared, safe project test command (package.json
+            # scripts.test -> npm test, or pytest) is granted for the run.
+            granted = loop.grant_auto_test_command(self.root, cfg)
+            if granted:
+                self._append(f"granted test command for the run: {granted}",
+                             "system")
             return loop.run_loop(
                 self.root, cfg, client, idx, plan_path, apply=self.apply,
                 verify=cfg.auto_verify, repair_rounds=cfg.auto_repair_rounds,
@@ -1381,6 +1489,51 @@ class CommandsMixin:
         if not condition:
             self._append("Usage: /goal <condition>", "error")
             return
+        # TUI-10: `/goal` mutates through the autonomous loop, so after a
+        # read-only Q&A turn the unified-chat escalation guard applies. A
+        # headless denial must be loud and actionable -- never a silent
+        # 2-iteration stall -- and `--yes`/`approval_policy="never"` are
+        # honoured by the same PolicyEngine the loop uses.
+        if self._last_route == "ask":
+            verdict = None
+            try:
+                from .. import policy as policy_mod
+                verdict = policy_mod.PolicyEngine(
+                    self.cfg, root=self.root).evaluate_escalation(
+                        from_route="ask", to_route="auto",
+                        prompt_preview=condition[:240])
+            except Exception:
+                pass
+            if verdict is not None and verdict.decision != "allow":
+                if not self.interactive:
+                    self._append(
+                        "goal: mode_escalation denied in headless mode -- "
+                        're-run with --yes or permission_mode="accept-edits"',
+                        "error")
+                    self._dirty = True
+                    self._redraw(force=True)
+                    return
+                allowed, message = security.request_permission(
+                    security.CAT_MODE_ESCALATION,
+                    "Unified chat: switch from read-only Q&A to the /goal "
+                    "loop",
+                    detail=condition[:240], risk_level="medium",
+                    reason=getattr(verdict, "reason", ""),
+                    key="unified_chat_escalation",
+                    project_root=str(self.root))
+                if not allowed:
+                    self._append(
+                        "goal: escalation denied: "
+                        + str(message or getattr(verdict, "reason", "")),
+                        "error")
+                    self._dirty = True
+                    self._redraw(force=True)
+                    return
+        self._last_route = "goal"
+        try:
+            self.cfg._last_intent_route = "goal"
+        except Exception:
+            pass
         self._evict_servers()
         client, agent, idx = self._ensure_backend()
         cfg = self.cfg
@@ -1552,44 +1705,73 @@ class CommandsMixin:
     def show_plan(self, goal: str = "") -> None:
         goal = " ".join(str(goal or "").split())
         if goal:
-            client, _agent, _idx = self._ensure_backend()
-            self._refresh_warmup(client)
-            old_path = self._plan_path()
-            try:
-                old_md = old_path.read_text(encoding="utf-8")
-            except OSError:
-                old_md = ""
             self._append(f"\u00bb /plan {goal}", "user")
-            try:
-                titles = loop.generate_tasks(
-                    goal, roles_mod.client_for(self.cfg, "planner", client),
-                    self.cfg, root=self.root)
-            except Exception as exc:
-                self._append(i18n.t("tui.plan.failed", lang=self.lang,
-                                    error=exc), "error")
-                return
-            stamp = workspace.stamp()
-            path = self.root / ".pedacito" / "plans" / f"{stamp}.md"
-            suffix = 1
-            while path.exists():
-                path = self.root / ".pedacito" / "plans" / f"{stamp}-{suffix}.md"
-                suffix += 1
-            loop.write_plan(path, goal, titles)
-            self._active_plan_path = path
-            new_md = path.read_text(encoding="utf-8")
+            previous_mode = str(getattr(self.cfg, "permission_mode", "ask")
+                                or "ask")
             self._set_plan_mode(True)
-            self._append(i18n.t("tui.plan.wrote", lang=self.lang,
-                                path=path), "system")
-            diff = plan_mod.diff_plan_text(old_md, new_md)
-            self._append(diff or i18n.t("tui.plan.diff_empty",
-                                        lang=self.lang), "receipt")
+            try:
+                if not self._write_goal_plan(goal):
+                    return
+            finally:
+                self._restore_mode_after_plan(previous_mode)
         items = self.plan_items()
         if not items:
             self._append(i18n.t("tui.plan.none", lang=self.lang,
                                 path=self._plan_path()), "system")
             return
-        for checked, text in items:
-            self._append(f"[{'x' if checked else ' '}] {text}", "system")
+        for box, text in items:
+            self._append(f"[{box}] {text}", "system")
+
+    def _write_goal_plan(self, goal: str) -> bool:
+        """Generate a fresh plan file for `goal`. Items the previous plan
+        already completed are dropped, so a new goal never replays finished
+        scaffold work. False when the planner failed (already reported)."""
+        client, _agent, _idx = self._ensure_backend()
+        self._refresh_warmup(client)
+        try:
+            old_md = self._plan_path().read_text(encoding="utf-8")
+        except OSError:
+            old_md = ""
+        try:
+            titles = loop.generate_tasks(
+                goal, roles_mod.client_for(self.cfg, "planner", client),
+                self.cfg, root=self.root)
+        except Exception as exc:
+            self._append(i18n.t("tui.plan.failed", lang=self.lang,
+                                error=exc), "error")
+            return False
+        done = _completed_plan_titles(old_md)
+        kept = [t for t in titles if _plan_title_key(t) not in done]
+        stamp = workspace.stamp()
+        path = self.root / ".pedacito" / "plans" / f"{stamp}.md"
+        suffix = 1
+        while path.exists():
+            path = self.root / ".pedacito" / "plans" / f"{stamp}-{suffix}.md"
+            suffix += 1
+        loop.write_plan(path, goal, kept, generated=True)
+        self._active_plan_path = path
+        new_md = path.read_text(encoding="utf-8")
+        self._append(i18n.t("tui.plan.wrote", lang=self.lang,
+                            path=path), "system")
+        if len(kept) < len(titles):
+            self._append(i18n.t("tui.plan.scaffold_dropped", lang=self.lang,
+                                count=len(titles) - len(kept)), "system")
+        diff = plan_mod.diff_plan_text(old_md, new_md)
+        self._append(diff or i18n.t("tui.plan.diff_empty",
+                                    lang=self.lang), "receipt")
+        return True
+
+    def _restore_mode_after_plan(self, previous: str) -> None:
+        """`/plan GOAL` is a planning step: once it finishes, the permission
+        mode from before it comes back. `/plan execute` never reaches here."""
+        if str(getattr(self.cfg, "permission_mode", "ask") or "ask") != "plan":
+            return
+        restored = previous or "ask"
+        self.cfg.permission_mode = restored
+        self._append(i18n.t("tui.plan.restored", lang=self.lang,
+                            mode=restored), "system")
+        self._dirty = True
+        self._redraw(force=True)
 
     def _set_plan_mode(self, enabled: bool) -> None:
         current = str(getattr(self.cfg, "permission_mode", "ask") or "ask")
@@ -1816,7 +1998,7 @@ class CommandsMixin:
             self._mouse_command(arg)
             return
         if cmd in ("status", "telemetry"):
-            self._append(self.status_report(), "system")
+            self._append(self.status_report(route_prompt=arg), "system")
             return
         if cmd == "security":
             self._security(arg)
@@ -1942,6 +2124,9 @@ class CommandsMixin:
         if cmd == "procs":
             self._procs(arg)
             return
+        if cmd == "campaign":
+            self._campaign(arg)
+            return
         if cmd == "diff":
             self._diff_command(arg)
             return
@@ -2032,7 +2217,31 @@ class CommandsMixin:
         """Compatibility alias for callers that drive the session directly."""
         return self.handle_line(line)
 
-    def status_report(self) -> str:
+    def status_report(self, *, route_prompt: str = "") -> str:
+        # F-09: `/status <prompt>` routes that prompt through the same
+        # three-tier intent router a real turn uses (semantic when configured,
+        # heuristic otherwise) and records its telemetry, so the table below
+        # shows the route/specialty/confidence/backend/CPU-ms for the prompt
+        # instead of "no routing decision yet".
+        prompt = " ".join(str(route_prompt or "").split())
+        decision = None
+        if prompt:
+            try:
+                from .. import intent_router
+                decision = intent_router.route_intent(
+                    prompt, self.root, self.cfg, pinned_mode="auto-route",
+                    previous_route=self._last_route)
+            except Exception:
+                decision = None
+            try:
+                from .. import hybrid_routing
+                _advice, specialty_telemetry = (
+                    hybrid_routing.semantic_specialty_route(prompt, self.cfg))
+                self.cfg.__dict__["_semantic_specialty_telemetry"] = (
+                    specialty_telemetry if isinstance(specialty_telemetry, dict)
+                    else {})
+            except Exception:
+                pass
         t = self.telemetry()
         bar, _color, state = _meter(t["context_utilization_pct"], 16)
         lang = self.lang
@@ -2042,9 +2251,21 @@ class CommandsMixin:
             "ON" if getattr(self.cfg, "creative_mode", False)
             else ("auto" if getattr(self.cfg, "creative_auto", True) else "off")
         )
-        route_val = "ON" if getattr(self.cfg, "auto_route_specialties", False) else "OFF"
-        think_val = "off" if getattr(self.cfg, "disable_thinking", False) else "on"
-        effort_val = getattr(self.cfg, "reasoning_effort", "default") or "default"
+        # WP-8106: show "ON (local only)" when delegation stays on local
+        # profiles (auto_route_allow_hosted off), so the status is honest about
+        # whether a cloud profile can be delegated to.
+        if getattr(self.cfg, "auto_route_specialties", False):
+            route_val = ("ON" if getattr(self.cfg, "auto_route_allow_hosted",
+                                         False) else "ON (local only)")
+        else:
+            route_val = "OFF"
+        from ..llm.thinking_wire import resolve_requested_thinking_level
+        think_val = resolve_requested_thinking_level(self.cfg)
+        effort_val = (
+            getattr(self.cfg, "thinking_level", "default")
+            if getattr(self.cfg, "thinking_level", "default") != "default"
+            else (getattr(self.cfg, "reasoning_effort", "default") or "default")
+        )
         streams_val = getattr(self.cfg, "max_concurrency", 0) or "auto"
         lines = [
             tr("title"),
@@ -2083,7 +2304,14 @@ class CommandsMixin:
                 card = None
         if isinstance(card, dict):
             score = (card.get("measured") or {}).get("overall")
-            score_txt = score if score is not None else "?"
+            if isinstance(score, (int, float)):
+                # Cards store a 0..1 fraction from calibration; older/mock
+                # cards may already hold a 10-point score. Scale only the
+                # fraction so both shapes render on the same /10 scale.
+                value = float(score)
+                score_txt = f"{(value * 10 if value <= 1.0 else value):.1f}"
+            else:
+                score_txt = "?"
             lines.append(
                 f"  {tr('model_card')}: "
                 + tr("model_card_calibrated", score=score_txt))
@@ -2097,6 +2325,7 @@ class CommandsMixin:
         lines.append(
             f"  {tr('specialties')}: "
             + (", ".join(specs) if specs else tr("none")))
+        lines.extend(self._router_status_lines(tr, decision=decision))
         stats = t.get("stats") if isinstance(t.get("stats"), dict) else {}
         by_site = stats.get("by_site") if isinstance(stats, dict) else {}
         lines.append(f"  {tr('by_site')}")
@@ -2111,6 +2340,68 @@ class CommandsMixin:
         else:
             lines.append(f"    {tr('no_calls')}")
         return "\n".join(lines)
+
+    def _router_status_lines(self, tr, *, decision=None) -> list[str]:
+        """The optional CPU semantic router: enabled state, backend, model,
+        threshold, package availability, and the last routing decision.
+
+        `decision` is the preview from `/status <prompt>`; when supplied its
+        real confidence is shown even on a heuristic fallback (whose router
+        confidence is 0.00), and the backend is appended to the last-route
+        line so every routing field is visible."""
+        cfg = self.cfg
+        enabled = bool(getattr(cfg, "semantic_router_enabled", False))
+        try:
+            from .. import semantic_router as semantic_router_mod
+            installed = bool(semantic_router_mod.router_available())
+            default_model = semantic_router_mod.DEFAULT_ROUTER_MODEL
+        except Exception:
+            installed = False
+            default_model = ""
+        try:
+            threshold = float(getattr(cfg, "semantic_router_threshold", 0.65))
+        except (TypeError, ValueError):
+            threshold = 0.65
+        model = str(getattr(cfg, "semantic_router_model", "") or default_model)
+        state = tr("router_on") if enabled else tr("router_off")
+        backend = "model2vec" if enabled else "heuristic"
+        package = tr("router_pkg_ok") if installed else tr("router_pkg_missing")
+        if enabled and not installed:
+            # No model2vec: the router really runs heuristic, so say that
+            # instead of "ON (model2vec)" next to "package missing".
+            lines = [f"  {tr('router'):<8}: fallback -> heuristic ({package})"]
+        else:
+            lines = [f"  {tr('router'):<8}: "
+                     + tr("router_value", state=state, backend=backend,
+                          model=model, threshold=f"{threshold:.2f}",
+                          package=package)]
+        try:
+            from .. import hybrid_routing
+            last = hybrid_routing.last_routing(cfg)
+        except Exception:
+            last = {}
+        if last:
+            latency = last.get("latency_ms")
+            confidence = last.get("confidence")
+            if decision is not None and not float(confidence or 0.0):
+                # A heuristic fallback records router_confidence 0.00; the
+                # decision's own confidence is the useful number to show.
+                confidence = decision.confidence
+            line = (
+                f"  {tr('last_route'):<8}: "
+                + tr("last_route_value",
+                     route=last.get("route") or "-",
+                     specialty=last.get("specialty") or "-",
+                     confidence=f"{float(confidence or 0.0):.2f}",
+                     latency="-" if latency is None else f"{float(latency):.1f}",
+                     fallback=last.get("fallback_reason") or "-"))
+            backend = str(last.get("backend") or "")
+            if backend:
+                line += f" | backend {backend}"
+            lines.append(line)
+        else:
+            lines.append(f"  {tr('last_route'):<8}: {tr('last_route_none')}")
+        return lines
 
     def _model_class(self) -> str:
         try:
@@ -2364,26 +2655,160 @@ class CommandsMixin:
                      "system")
 
     def _think(self, arg: str) -> None:
+        """`/think [default|off|on|low|medium|high|xhigh]`: inspect or set the
+        live session thinking level for the active model."""
+        from .. import thinking as thinking_mod
+        from ..llm.thinking_wire import (
+            build_thinking_wire,
+            resolve_requested_thinking_level,
+        )
+
+        raw_model = str(getattr(self.cfg, "model", "") or "")
+        clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
+        model_id = clean_model or raw_model
+        base_url = str(getattr(self.cfg, "base_url", "") or "")
+        provider = str(getattr(self.cfg, "provider", "") or "")
+        server_kind = str(getattr(self.cfg, "server_kind", "") or "")
+        card = getattr(self.cfg, "_card", None)
+        spec = thinking_mod.resolve_thinking_spec(
+            model_id, base_url=base_url, provider=provider,
+            server_kind=server_kind,
+            model_card=card if isinstance(card, dict) else None,
+            cfg=self.cfg)
+
         value = arg.strip().lower()
-        if value in ("", "toggle"):
-            self.cfg.disable_thinking = not bool(self.cfg.disable_thinking)
-        elif value in ("on", "true", "yes", "1"):
-            self.cfg.disable_thinking = False
-        elif value in ("off", "false", "no", "0"):
-            self.cfg.disable_thinking = True
-        else:
-            self._append("Usage: /think on|off", "error")
+        if not value:
+            inline_eff = (getattr(self.client, "inline_effort", "")
+                          if self.client is not None else "")
+            requested = resolve_requested_thinking_level(
+                self.cfg, inline_effort=inline_eff)
+            effective = (
+                "default" if requested == "default"
+                else (spec.clamp_level(requested)
+                      if spec.supports_thinking else requested)
+            )
+            ceiling = thinking_mod.max_thinking_ceiling(self.cfg)
+            options = spec.dropdown_options()
+            supported_txt = (
+                "N/A (non-thinking)"
+                if spec.mode == "none" or not options
+                else " | ".join(options)
+            )
+            hint_level = (
+                spec.levels[0]
+                if requested == "default" and spec.levels and not spec.ui_hint
+                else requested
+            )
+            wire = build_thinking_wire(
+                self.cfg, level=hint_level, spec=spec,
+                server_kind=server_kind, provider_id=provider)
+            hint = spec.ui_hint or wire.ui_hint
+            configured = str(getattr(self.cfg, "thinking_level", "default")
+                             or "default")
+            lines = [
+                f"Thinking: {effective} (configured: {configured})",
+                f"Model: {model_id} | mode: {spec.mode} | supported: {supported_txt}",
+            ]
+            if ceiling:
+                lines.append(f"Ceiling (max_thinking_level): {ceiling}")
+            if hint:
+                lines.append(f"Note: {hint}")
+            lines.append("Usage: /think [default|off|on|low|medium|high|xhigh]")
+            self._append("\n".join(lines), "system")
             return
+
+        if value == "toggle":
+            norm = ("on" if bool(getattr(self.cfg, "disable_thinking", False))
+                    else "off")
+        elif value == "auto":
+            norm = "default"
+        else:
+            norm = thinking_mod.normalize_level(value)
+        if norm not in thinking_mod.CANONICAL_THINKING_LEVELS:
+            self._append(
+                "Usage: /think [default|off|on|low|medium|high|xhigh]",
+                "error",
+            )
+            return
+
+        if spec.mode == "none":
+            if norm == "default":
+                self.cfg.thinking_level = "default"
+                self.cfg.disable_thinking = False
+                self.cfg.reasoning_effort = "default"
+                try:
+                    self.cfg.sources["thinking_level"] = "tui /think"
+                except Exception:
+                    pass
+                self._append(
+                    f"Thinking: default (model '{model_id}' is non-thinking; mode: none)",
+                    "system",
+                )
+                return
+            self._append(
+                f"Model '{model_id}' does not support thinking controls "
+                "(mode: none; supported: N/A (non-thinking)).",
+                "error",
+            )
+            return
+
+        if spec.mode == "always_on_levels" and norm == "off":
+            valid = ", ".join(spec.levels)
+            self._append(
+                f"Model '{model_id}' is always-thinking ({spec.mode}) and "
+                f"cannot be turned off. Valid levels: {valid}.",
+                "error",
+            )
+            return
+
+        if norm == "default":
+            capped = "default"
+            effective = "default"
+        else:
+            capped = resolve_requested_thinking_level(
+                self.cfg, thinking_level=norm)
+            effective = spec.clamp_level(capped)
+
+        if self.client is not None and hasattr(self.client, "inline_effort"):
+            self.client.inline_effort = ""
+        self.cfg.thinking_level = effective
+        self.cfg.disable_thinking = (effective == "off")
+        self.cfg.reasoning_effort = (
+            "max" if effective == "xhigh"
+            else ("default" if effective == "on" else effective)
+        )
         try:
-            self.cfg.sources["disable_thinking"] = "tui toggle"
+            self.cfg.sources["thinking_level"] = "tui /think"
+            self.cfg.sources["disable_thinking"] = "tui /think"
+            self.cfg.sources["reasoning_effort"] = "tui /think"
         except Exception:
             pass
-        self._append("Thinking: "
-                     f"{'OFF' if self.cfg.disable_thinking else 'ON'}", "system")
+
+        wire = build_thinking_wire(
+            self.cfg, level=effective, spec=spec,
+            server_kind=server_kind, provider_id=provider)
+        hint = spec.ui_hint or wire.ui_hint
+        notes: list[str] = []
+        if norm != "default" and capped != norm:
+            ceiling = thinking_mod.max_thinking_ceiling(self.cfg)
+            notes.append(f"clamped by max_thinking_level ({ceiling})")
+        elif norm != "default" and effective != capped:
+            notes.append(f"clamped to {spec.mode} spec ({effective})")
+        if hint:
+            notes.append(hint)
+        label = ("OFF" if effective == "off"
+                 else ("ON" if effective == "on" else effective))
+        msg = f"Thinking: {label} ({spec.mode})"
+        if notes:
+            msg += " \u2014 " + "; ".join(notes)
+        self._append(msg, "system")
 
     def _effort(self, arg: str) -> None:
-        """`/effort [default|off|minimal|low|medium|high|max]`: effort forwarded to
-        local-MoE runtimes and reasoning-capable hosted APIs."""
+        """`/effort [default|off|minimal|low|medium|high|max]`: compatibility
+        alias delegating to the unified thinking-level logic."""
+        from .. import thinking as thinking_mod
+        from ..llm.thinking_wire import resolve_requested_thinking_level
+
         value = arg.strip().lower()
         if not value:
             current = str(getattr(self.cfg, "reasoning_effort", "default")
@@ -2394,20 +2819,34 @@ class CommandsMixin:
             return
         if value in ("auto", "none"):
             value = "off" if value == "none" else "default"
-        if value not in ("default", "off", "minimal", "low", "medium",
-                         "high", "max"):
+        if value not in ("default", "off", "on", "minimal", "low", "medium",
+                         "high", "max", "xhigh"):
             self._append(
                 "Usage: /effort default|off|minimal|low|medium|high|max",
                 "error")
             return
         if self.client is not None:
             self.client.inline_effort = ""
-        if value != "default":
-            from ..llm.client import resolve_effective_effort
-            value = resolve_effective_effort(self.cfg, cli_effort=value)
-        self.cfg.reasoning_effort = value
+        canonical = thinking_mod.normalize_level(value)
+        if canonical == "default":
+            unified = "default"
+            legacy = "default"
+        else:
+            unified = resolve_requested_thinking_level(
+                self.cfg, thinking_level=canonical)
+            if value in ("minimal", "low", "medium", "high", "max", "off"):
+                from ..llm.client import resolve_effective_effort
+                legacy = resolve_effective_effort(self.cfg, cli_effort=value)
+            else:
+                legacy = ("max" if unified == "xhigh"
+                          else ("default" if unified == "on" else unified))
+        self.cfg.reasoning_effort = legacy
+        self.cfg.thinking_level = unified
+        self.cfg.disable_thinking = (unified == "off")
         try:
             self.cfg.sources["reasoning_effort"] = "tui /effort"
+            self.cfg.sources["thinking_level"] = "tui /effort"
+            self.cfg.sources["disable_thinking"] = "tui /effort"
         except Exception:
             pass
         klass = ""
@@ -2417,10 +2856,10 @@ class CommandsMixin:
         except Exception:
             pass
         self._append(
-            f"Reasoning effort: {value}"
+            f"Reasoning effort: {legacy}"
             + (f" ({klass})" if klass else "")
             + (" \u2014 no field is sent at default"
-               if value == "default" else
+               if legacy == "default" else
                " \u2014 sent as reasoning_effort, clamped by "
                "max_effort_level"),
             "system")
@@ -2717,10 +3156,27 @@ class CommandsMixin:
         except Exception as exc:
             self._append(f"could not read local servers: {exc}", "error")
             return
-        self._append(
-            servers_mod.format_server_states(
-                payload.get("servers") or [], payload.get("memory")),
-            "system")
+        # B14: the probe's `all_models_loaded` is the authoritative residency
+        # set (the same one the GUI uses). Rebuild the row around it so a
+        # cached/stale `loaded_models` list can never mask what the server
+        # actually has resident right now.
+        states: list[dict] = []
+        for raw_state in payload.get("servers") or []:
+            state = dict(raw_state)
+            authoritative = state.get("all_models_loaded")
+            if isinstance(authoritative, list):
+                loaded = [str(m) for m in authoritative if str(m or "").strip()]
+                state["all_models_loaded"] = loaded
+                state["loaded_models"] = loaded
+                state["loaded_model"] = loaded[0] if len(loaded) == 1 else ""
+                state["loaded"] = bool(loaded)
+            states.append(state)
+        lines = [servers_mod.format_server_states(
+            states, payload.get("memory"))]
+        active_model = str(getattr(self.cfg, "model", "") or "").strip()
+        if active_model:
+            lines.append(f"  active model: {active_model}")
+        self._append("\n".join(lines), "system")
 
     def _unload(self, arg: str) -> None:
         """`/unload [server]`: unload one server, or every idle local server."""
@@ -3300,6 +3756,124 @@ class CommandsMixin:
             return
         self._append("Usage: /procs [list|logs NAME|stop NAME]", "error")
 
+    def _campaign(self, arg: str) -> None:
+        """`/campaign` cockpit: status and operator actions, shared with the GUI."""
+        from .. import campaign_cockpit as cockpit
+        from . import render as render_mod
+        lang = self.lang
+
+        def tr(key, **kw):
+            return i18n.t(f"tui.campaign.{key}", lang=lang, **kw)
+
+        words = arg.split(None, 1)
+        action = words[0].lower() if words else ""
+        rest = words[1].strip() if len(words) > 1 else ""
+        known = ("plan", "approve", "pause", "resume", "run", "steer",
+                 "reassign", "gate", "restore", "takeover", "list", "status")
+        try:
+            if action == "plan":
+                if not rest:
+                    self._append(tr("usage_plan"), "error")
+                    return
+                out = cockpit.plan_campaign_action(self.root, rest)
+                self._append(tr("planned", id=out["campaign_id"],
+                                path=out["journal_path"]), "system")
+                self._append(tr("approve_hint", id=out["campaign_id"]), "system")
+                return
+            if action == "list":
+                rows = cockpit.list_payload(self.root)["campaigns"]
+                if not rows:
+                    self._append(tr("none_yet"), "system")
+                    return
+                self._append("\n".join(
+                    f"{row['campaign_id']:<28} {row['status']:<10} "
+                    f"{row.get('goal', '')[:60]}" for row in rows), "system")
+                return
+            if action in ("", "status") or action not in known:
+                target = rest if action in ("", "status") else arg.strip()
+                cid = target.split()[0] if target else ""
+                cid = cid or cockpit.latest_campaign_id(self.root)
+                if not cid:
+                    self._append(tr("none_yet"), "system")
+                    return
+                detail = cockpit.detail_payload(self.root, cid)
+                self._append("\n".join(
+                    render_mod.campaign_dag_lines(detail, tr)), "system")
+                return
+            parts = rest.split(None, 3)
+            cid = parts[0] if parts else ""
+            if action == "run":
+                if not cid:
+                    self._append(tr("usage_id", action="run"), "error")
+                    return
+                out = cockpit.run_campaign(self.root, cid, cfg=self.cfg)
+                applied = len(out.get("applied") or [])
+                failed = len(out.get("failed") or [])
+                self._append(
+                    f"Campaign {out.get('campaign_id') or cid}: "
+                    f"{out.get('status') or 'done'} "
+                    f"(applied {applied}, failed {failed})", "system")
+                return
+            if action in ("approve", "pause", "resume"):
+                fn = {"approve": cockpit.approve_campaign,
+                      "pause": cockpit.pause_campaign,
+                      "resume": cockpit.resume_campaign}[action]
+                if not cid:
+                    self._append(tr("usage_id", action=action), "error")
+                    return
+                out = fn(self.root, cid)
+                self._append(tr(f"done_{action}", id=out["campaign_id"]), "system")
+                if action == "resume" and out.get("budget_exceeded"):
+                    self._append(tr("budget_still_paused", reason=out["budget_reason"]),
+                                 "error")
+                return
+            if action == "steer":
+                if len(parts) < 3:
+                    self._append(tr("usage_steer"), "error")
+                    return
+                out = cockpit.steer_campaign(self.root, cid, parts[1],
+                                             " ".join(parts[2:]))
+                self._append(tr("done_steer", id=out["campaign_id"],
+                                wp=out["wp_id"]), "system")
+                return
+            if action == "reassign":
+                if len(parts) < 3:
+                    self._append(tr("usage_reassign"), "error")
+                    return
+                out = cockpit.reassign_campaign(self.root, cid, parts[1], parts[2])
+                self._append(tr("done_reassign", wp=out["wp_id"],
+                                profile=out["profile_tier"]), "system")
+                return
+            if action == "gate":
+                if len(parts) < 3 or parts[2].lower() not in ("approve", "reject"):
+                    self._append(tr("usage_gate"), "error")
+                    return
+                reason = parts[3] if len(parts) > 3 else ""
+                out = cockpit.gate_campaign(self.root, cid, parts[1],
+                                            parts[2].lower(), reason=reason)
+                self._append(tr("done_gate", wp=out["wp_id"],
+                                decision=out["decision"], status=out["status"]),
+                             "system")
+                return
+            if action in ("restore", "takeover"):
+                if len(parts) < 2:
+                    self._append(tr("usage_wp", action=action), "error")
+                    return
+                if action == "restore":
+                    out = cockpit.restore_campaign_checkpoint(self.root, cid, parts[1])
+                    self._append(tr("done_restore", wp=out["wp_id"],
+                                    checkpoint=out["checkpoint_id"]), "system")
+                else:
+                    out = cockpit.takeover_campaign(self.root, cid, parts[1])
+                    self._append(tr("done_takeover", wp=out["takeover_wp_id"],
+                                    id=out["campaign_id"],
+                                    path=out["worktree_path"] or "-"), "system")
+                return
+        except cockpit.CockpitError as exc:
+            self._append(tr("error", detail=exc.detail), "error")
+            return
+        self._append(tr("usage"), "error")
+
     # --- git, checkpoints and runs -----------------------------------------
     def _diff(self) -> None:
         if self.idx is None:
@@ -3525,6 +4099,18 @@ class CommandsMixin:
             if not self.btw_open:
                 self.btw_unread = True
             self._dirty = True
+        if self.headless or self.screen_reader:
+            self._emit_btw_block(question, text)
+
+    def _emit_btw_block(self, question: str, answer: str) -> None:
+        """A scripted or screen-reader session reads the side answer as its own
+        `[BTW]` stdout block. It is never written to the coding transcript."""
+        encoding = self._output_encoding()
+        rows = sr_rows("BTW", i18n.t("tui.btw.question", lang=self.lang,
+                                     text=question), encoding)
+        rows += sr_rows("BTW", i18n.t("tui.btw.answer", lang=self.lang,
+                                      text=answer), encoding)
+        self._write("\n".join(rows) + "\n")
 
     def _btw_snapshot(self, limit: int = 200) -> list[dict]:
         """A read-only copy of recent transcript turns for a side question."""
@@ -3607,18 +4193,36 @@ class CommandsMixin:
             self._append(f"git: {exc}", "error")
 
     def _checkpoints(self, arg: str = "") -> None:
-        limit = 0
-        text = str(arg or "").strip()
-        if text:
+        """`/checkpoints` shows the last 10 entries; `/checkpoints N` shows the
+        last N; `/checkpoints --all` shows the whole tree."""
+        words = str(arg or "").split()
+        show_all = any(w.lower() in ("--all", "-a", "all") for w in words)
+        limit = _CHECKPOINTS_PAGE
+        for word in words:
+            if word.lower() in ("--all", "-a", "all"):
+                continue
             try:
-                limit = max(1, int(text))
+                limit = max(1, int(word))
             except ValueError:
-                limit = 0
+                pass
+        if show_all:
+            limit = 0
         try:
-            self._append(checkpoints_mod.render_list(self.root, limit=limit),
-                         "system")
+            total = len(checkpoints_mod.list_checkpoints(self.root))
+            body = checkpoints_mod.render_list(self.root, limit=limit)
         except OSError as exc:
             self._append(f"checkpoints: {exc}", "error")
+            return
+        if total:
+            shown = min(total, limit) if limit else total
+            if shown < total:
+                header = i18n.t("tui.checkpoints.summary", lang=self.lang,
+                                shown=shown, total=total)
+            else:
+                header = i18n.t("tui.checkpoints.summary_all", lang=self.lang,
+                                total=total)
+            body = header + "\n" + body
+        self._append(body, "system")
 
     def _export(self, arg: str = "") -> None:
         from .. import export as export_mod, sessions as sessions_mod
@@ -3691,18 +4295,45 @@ class CommandsMixin:
                 self._append(f"  restored {rel}", "system")
             for rel in result["deleted"]:
                 self._append(f"  deleted  {rel}", "system")
+            for rel in result.get("external_restored") or ():
+                self._append(f"  reverted external {rel}", "system")
+            if result.get("external_note"):
+                self._append(f"  {result['external_note']}", "system")
             if result.get("safety_id"):
                 self._append(f"  safety snapshot: {result['safety_id']}",
                              "system")
             return
+        # BUG-019: a git-HEAD move or a workspace clobber refused the workspace
+        # undo. Show the reason and hint clearly instead of silently falling
+        # through to a legacy restore that would skip the external backup too.
+        if result.get("clobber"):
+            self._append(f"undo: {result.get('detail') or 'refused'}", "error")
+            hint = result.get("hint")
+            if hint:
+                self._append(f"  {hint}", "system")
+            for rel in result.get("external_restored") or ():
+                self._append(f"  reverted external {rel}", "system")
+            if result.get("external_note"):
+                self._append(f"  {result['external_note']}", "system")
+            return
         # Projects that predate the checkpoint tree still have backup
-        # snapshots; keep the original one-step undo working there.
+        # snapshots; keep the original one-step undo working there. A pending
+        # external backup is reverted in the same step (BUG-019).
         try:
             snapshots = workspace.list_backups(self.root)
         except OSError as exc:
             self._append(f"could not list backups: {exc}", "error")
             return
         if not snapshots:
+            # No workspace snapshots either: still revert any pending external
+            # backup before giving up.
+            ext = checkpoints_mod._undo_pending_external_backup(self.root)
+            if ext.get("ok"):
+                for rel in ext.get("external_restored") or ():
+                    self._append(f"  reverted external {rel}", "system")
+                self._append("undo: reverted external file(s); no workspace "
+                             "backups to restore.", "system")
+                return
             self._append("No checkpoints or backups to restore.", "system")
             return
         snapshot = snapshots[0]
@@ -3715,28 +4346,56 @@ class CommandsMixin:
                      f"{snapshot.name}", "system")
         for rel in files:
             self._append(f"  restored {rel}", "system")
+        # BUG-019: a legacy (checkpoint-less) restore still reverts a pending
+        # external backup in the same step.
+        ext = checkpoints_mod._undo_pending_external_backup(self.root)
+        if ext.get("ok"):
+            for rel in ext.get("external_restored") or ():
+                self._append(f"  reverted external {rel}", "system")
 
     # -- SessionStore branching (/tree, /fork, /clone, /rewind) ----------------
     def _tree(self, arg: str = "") -> None:
-        from .. import session_store
+        """The branching SessionStore tree, synchronized with the markdown
+        session records under `.pedacito/sessions/` (listed beneath it)."""
+        from .. import session_store, sessions as sessions_mod
         sid = str(arg or "").strip()
+        markdown = [p.stem for p in sessions_mod.paths(self.root)]
+        lines: list[str] = []
         try:
             with session_store.SessionStore(self.root) as store:
                 if sid:
                     record = store.get_session(sid)
                     if record is None:
-                        self._append(f"tree: no session matches {sid!r}", "error")
-                        return
-                    target = record.session_id
+                        md_path = (sessions_mod.resolve_ref(self.root, sid)
+                                   if sid else None)
+                        if md_path is None:
+                            self._append(f"tree: no session matches {sid!r}",
+                                         "error")
+                            return
+                        lines.append(i18n.t("tui.tree.markdown_only",
+                                            lang=self.lang, name=md_path.stem))
+                    else:
+                        lines.append(store.render_tree(record.session_id,
+                                                       ascii_only=True))
                 else:
                     latest = store.latest_session()
-                    if latest is None:
-                        self._append("tree: no sessions recorded yet.", "system")
-                        return
-                    target = latest.session_id
-                self._append(store.render_tree(target, ascii_only=True), "system")
+                    if latest is not None:
+                        lines.append(store.render_tree(latest.session_id,
+                                                       ascii_only=True))
         except Exception as exc:
             self._append(f"tree: {exc}", "error")
+            return
+        if markdown:
+            lines.append(i18n.t("tui.tree.markdown_header", lang=self.lang,
+                                count=len(markdown)))
+            lines += [f"  {name}" for name in markdown[:_TREE_MARKDOWN_LIMIT]]
+            if len(markdown) > _TREE_MARKDOWN_LIMIT:
+                lines.append(i18n.t("tui.tree.markdown_more", lang=self.lang,
+                                    count=len(markdown) - _TREE_MARKDOWN_LIMIT))
+        if not lines:
+            self._append("tree: no sessions recorded yet.", "system")
+            return
+        self._append("\n".join(lines), "system")
 
     def _fork(self, arg: str) -> None:
         from .. import session_store

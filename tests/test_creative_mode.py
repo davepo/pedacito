@@ -428,7 +428,7 @@ def test_preview_lists_only_html_pages(gui, tmp_path):
 
 
 def test_preview_serves_pages_with_framing_headers_and_mime(gui, tmp_path):
-    root = _preview_project(tmp_path)
+    _preview_project(tmp_path)
     resp = gui.req("GET", "/preview/index.html")
     assert resp[0] == 200
     h = _headers(resp)
@@ -438,7 +438,14 @@ def test_preview_serves_pages_with_framing_headers_and_mime(gui, tmp_path):
     assert "frame-ancestors 'self'" in csp
     assert "script-src 'self' 'unsafe-inline'" in csp
     assert "unsafe-eval" not in csp                    # preview CSP is eval-free
-    assert resp[2] == (root / "index.html").read_bytes()
+    # WP-8108: previewed HTML gets the opaque-origin localStorage shim injected
+    # (right after the doctype, since this fixture has no <head>), so the served
+    # body is the page plus that <script> -- the page's own markup survives
+    # byte-for-byte but is no longer the whole response.
+    body = resp[2]
+    assert b"<title>Home</title>" in body
+    assert b"<h1>Hi</h1>" in body
+    assert b"localStorage" in body and b"sessionStorage" in body
     # nested pages and relative assets resolve through the same route
     assert gui.req("GET", "/preview/sub/page.html")[0] == 200
     css = gui.req("GET", "/preview/style.css")

@@ -57,6 +57,11 @@ def test_user_goal_and_current_task_can_name_checks(tmp_path):
     cfg.allow_shell = False
     cfg.verify_tests = False
     cfg.verify_dom = False
+    # WP-8104: verify_tests is auto-enabled only when a real test file exists
+    # on disk (a prose mention of `pytest` is not a suite).
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    (tmp_path / "tests" / "test_verification.py").write_text(
+        "def test_x():\n    assert True\n", encoding="utf-8")
     task = ("ORIGINAL USER GOAL: Improve verification.\n"
             "CURRENT TASK: Run pytest and domcheck.")
 
@@ -95,6 +100,10 @@ def _ladder_task():
 def test_run_ladder_restores_inferred_flags_after_normal_return(
         tmp_path, monkeypatch):
     cfg = _ladder_cfg()
+    # WP-8104: verify_tests inference needs a real test file on disk.
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    (tmp_path / "tests" / "test_checks.py").write_text(
+        "def test_x():\n    assert True\n", encoding="utf-8")
     seen = []
 
     def fake_once(root, active_cfg, client, agent, idx, task, **kwargs):

@@ -27,6 +27,7 @@ lazily by ``Index.hydrate`` when a unit is actually read.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -36,9 +37,16 @@ from typing import Any
 
 from .chunker import Chunk
 
+logger = logging.getLogger(__name__)
+
 INDEX_DIR = ".pedacito"
 INDEX_DB_FILE = "index.db"
 INDEX_DB_SCHEMA_VERSION = 1
+# `PRAGMA user_version` marker, written on open so a reopened DB can be told
+# apart from a pre-FTS5 one. Kept separate from `meta.schema_version` (which
+# describes the table layout) so bumping the FTS backfill logic never forces a
+# table migration.
+INDEX_DB_USER_VERSION = 2
 
 # Field weights for FTS5 bm25 ranking, in FTS column order.  They mirror
 # `search.FIELD_WEIGHTS` so a SQLite-backed query ranks the same way the
@@ -158,6 +166,9 @@ class IndexStore:
         with self._lock:
             self._conn.executescript(_SCHEMA_SQL)
             self._create_fts()
+            self._backfill_fts()
+            self._conn.execute(
+                f"PRAGMA user_version = {INDEX_DB_USER_VERSION}")
             self._conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                 ("schema_version", str(INDEX_DB_SCHEMA_VERSION)))
@@ -230,6 +241,41 @@ class IndexStore:
         except sqlite3.OperationalError:
             pass
 
+    def _backfill_fts(self) -> int:
+        """Populate ``chunks_fts`` from any ``chunks`` rows that predate the
+        FTS index (a pre-FTS5 DB reopened with FTS5 enabled, or an earlier run
+        on a SQLite build without FTS5). Idempotent and cheap: it returns 0 as
+        soon as the FTS table already covers every chunk. Returns the number of
+        rows (re)indexed.
+
+        WP-8102 (F4): any schema drift in ``chunks_fts`` degrades cleanly to 0
+        (mirroring ``_create_fts``'s graceful fallback) instead of crashing
+        ``IndexStore.__init__``."""
+        if not self._fts5_enabled:
+            return 0
+        try:
+            total = int(self._conn.execute(
+                "SELECT COUNT(*) FROM chunks").fetchone()[0])
+            if not total:
+                return 0
+            fts = int(self._conn.execute(
+                "SELECT COUNT(*) FROM chunks_fts").fetchone()[0])
+            if fts >= total:
+                return 0
+            # Rebuild the whole FTS table (a partial index cannot be trusted),
+            # then re-insert every chunk under its own `id` as the FTS rowid
+            # (matching the AFTER INSERT trigger's `new.id`).
+            self._conn.execute("DELETE FROM chunks_fts")
+            cur = self._conn.execute(
+                "INSERT INTO chunks_fts(rowid, qualname, signature, file,"
+                " summary_doc, refs, lex_text)"
+                " SELECT id, qualname, signature, file,"
+                " summary || ' ' || docline,"
+                " calls_json || ' ' || members_json, lex_text FROM chunks")
+            return int(cur.rowcount)
+        except (sqlite3.OperationalError, sqlite3.DatabaseError):
+            return 0
+
     # -- redaction --------------------------------------------------------
     @staticmethod
     def _redact(text: str) -> str:
@@ -239,11 +285,13 @@ class IndexStore:
         try:
             from . import safety, security
             return security.redact_secrets_in_text(safety.redact(text))
-        except Exception:
+        except (ImportError, OSError, ValueError, TypeError, RuntimeError) as exc:
+            logger.debug("Full index-store redaction failed: %s", exc)
             try:
                 from . import safety
                 return safety.redact(text)
-            except Exception:
+            except (ImportError, OSError, ValueError, TypeError, RuntimeError) as fallback_exc:
+                logger.debug("Fallback index-store redaction failed: %s", fallback_exc)
                 return text
 
     # -- read helpers -----------------------------------------------------

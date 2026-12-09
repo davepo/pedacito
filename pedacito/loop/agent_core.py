@@ -13,7 +13,7 @@ from .. import hooks as hooks_mod
 from .. import prompt_inspect as prompt_inspect_mod
 from .. import prompts as prompts_mod
 from .. import tools as tools_mod
-from ..llm import _is_local_server
+from ..llm import _always_thinks, _is_local_server
 from ..tools import schema_for
 from . import answer as _answer_mod
 from . import context as _context_mod
@@ -179,8 +179,22 @@ class Agent:
         return client.temperature(float(value))
 
     def _chat_at(self, setting: str, messages, client=None, **kw):
-        """`client.chat(messages, **kw)` at the phase temperature `setting`."""
+        """`client.chat(messages, **kw)` at the phase temperature `setting`.
+
+        Edit generation and repair calls ask for non-thinking mode for models
+        that always reason. Such families mostly ignore the switch, but the
+        request is harmless and the servers that honour it stop burning the
+        whole reply budget on hidden reasoning before the edit block."""
         client = self.client if client is None else client
+        if setting in ("temperature_answer", "temperature_repair") \
+                and "disable_thinking" not in kw:
+            try:
+                model = str(getattr(getattr(client, "cfg", None), "model",
+                                    "") or "")
+                if _always_thinks(model):
+                    kw["disable_thinking"] = True
+            except Exception:
+                pass
         with self._phase_temp(setting, client):
             return client.chat(messages, **kw)
 
@@ -281,12 +295,19 @@ class Agent:
             actions = tools_mod.schema_action_names(schema_for(self.cfg))
         except Exception:
             actions = ()
+        router: dict = {}
+        try:
+            from .. import hybrid_routing
+            router = hybrid_routing.last_routing(self.cfg)
+        except Exception:
+            router = {}
         self._prompt_prev = prompt_inspect_mod.current_capture()
         self._prompt_capture = prompt_inspect_mod.begin_capture(
             model=str(getattr(self.cfg, "model", "") or ""),
             root=root,
             session_id=session_id,
             schema_actions=actions,
+            router=router,
         )
 
     def _prompt_rest(self) -> None:

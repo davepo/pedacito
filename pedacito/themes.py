@@ -18,9 +18,11 @@ the TUI slash command both call the same functions.
 
 from __future__ import annotations
 
+import colorsys
 import json
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Mapping
 
@@ -33,6 +35,10 @@ __all__ = [
     "list_themes", "get_active_theme", "get_active_theme_name",
     "set_active_theme", "save_custom_theme", "delete_custom_theme",
     "set_project_theme", "clear_project_theme", "themes_path",
+    "high_contrast_enabled", "set_high_contrast", "set_user_high_contrast",
+    "to_high_contrast",
+    "relative_luminance", "contrast_ratio",
+    "HC_TEXT_MIN_RATIO", "HC_BORDER_MIN_RATIO",
     "hex_to_rgb", "nearest_ansi256", "supports_truecolor",
     "ansi_fg", "ansi_bg", "style_text",
 ]
@@ -231,7 +237,118 @@ def validate_theme(tokens) -> dict[str, str]:
     return {key: normalize_hex(normal[key]) for key in THEME_KEYS}
 
 
+# ------------------------------------------------------ high-contrast transform
+
+HC_TEXT_MIN_RATIO = 7.0      # WCAG AAA for text, against every surface
+HC_BORDER_MIN_RATIO = 3.0    # WCAG non-text contrast for borders
+_HC_TEXT_TOKENS = ("text", "muted", "accent", "success", "warning", "danger")
+_HC_SURFACES = ("bg", "surface", "surface_alt")
+# Surface lightness limits (HSL L).  Dark palettes push the surfaces toward
+# black (caps); light palettes push them toward white (floors).  The 0.005
+# slack absorbs 8-bit rounding so an already-clamped palette is a fixed point.
+_HC_DARK_SURFACE_CAPS = {"bg": 0.02, "surface": 0.06, "surface_alt": 0.12}
+_HC_LIGHT_SURFACE_FLOORS = {"bg": 0.98, "surface": 0.95, "surface_alt": 0.88}
+_HC_LIGHTNESS_SLACK = 0.005
+_HC_POLARITY_LUMINANCE = 0.179   # where black and white contrast equally
+
+
+def relative_luminance(hex_str) -> float:
+    """WCAG relative luminance of a ``#rrggbb`` color, 0.0 (black) to 1.0."""
+    channels = []
+    for value in hex_to_rgb(hex_str):
+        c = value / 255
+        channels.append(c / 12.92 if c <= 0.03928
+                        else ((c + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def contrast_ratio(a, b) -> float:
+    """WCAG contrast ratio between two hex colors, 1.0 to 21.0."""
+    hi, lo = sorted((relative_luminance(a), relative_luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _hls(hex_str) -> tuple[float, float, float]:
+    r, g, b = (value / 255 for value in hex_to_rgb(hex_str))
+    h, lightness, s = colorsys.rgb_to_hls(r, g, b)
+    return h, lightness, s
+
+
+def _from_hls(h: float, lightness: float, s: float) -> str:
+    channels = colorsys.hls_to_rgb(h, min(1.0, max(0.0, lightness)), s)
+    return "#" + "".join(f"{round(c * 255):02x}" for c in channels)
+
+
+def _clamp_surface(color: str, *, cap: float | None = None,
+                   floor: float | None = None) -> str:
+    h, lightness, s = _hls(color)
+    target = lightness
+    if cap is not None and lightness > cap + _HC_LIGHTNESS_SLACK:
+        target = cap
+    if floor is not None and lightness < floor - _HC_LIGHTNESS_SLACK:
+        target = floor
+    return color if target == lightness else _from_hls(h, target, s)
+
+
+def _meets(color: str, surfaces, ratio: float) -> bool:
+    return min(contrast_ratio(color, surface) for surface in surfaces) >= ratio
+
+
+def _push_lightness(color: str, surfaces, ratio: float, *,
+                    lighter: bool) -> str:
+    """The least HLS-lightness move (hue and saturation fixed) that makes
+    `color` reach `ratio` against every surface.  Binary search on the rounded
+    8-bit result, so the returned hex is itself guaranteed to comply."""
+    if _meets(color, surfaces, ratio):
+        return color
+    h, lightness, s = _hls(color)
+    end = 1.0 if lighter else 0.0
+    end_color = _from_hls(h, end, s)
+    if not _meets(end_color, surfaces, ratio):
+        return "#ffffff" if lighter else "#000000"
+    failing, passing = lightness, end
+    for _ in range(48):
+        mid = (failing + passing) / 2
+        if _meets(_from_hls(h, mid, s), surfaces, ratio):
+            passing = mid
+        else:
+            failing = mid
+    return _from_hls(h, passing, s)
+
+
+def to_high_contrast(tokens: Mapping[str, str]) -> dict[str, str]:
+    """A WCAG AAA variant of any ten-token palette.
+
+    The polarity comes from the `bg` relative luminance.  Surfaces are pushed
+    toward black (dark) or white (light) until they pass a headroom limit, with
+    their hue kept, which gives the text the most room.  Each text-like token
+    (text, muted, accent, success, warning, danger) gets the smallest
+    hue-preserving lightness step that reaches 7:1 against all three surfaces,
+    and the border reaches 3:1.  A color that already complies is returned
+    unchanged, so the high-contrast presets map to themselves.
+    """
+    clean = validate_theme(tokens)
+    dark = relative_luminance(clean["bg"]) < _HC_POLARITY_LUMINANCE
+    out = dict(clean)
+    for key in _HC_SURFACES:
+        if dark:
+            out[key] = _clamp_surface(clean[key], cap=_HC_DARK_SURFACE_CAPS[key])
+        else:
+            out[key] = _clamp_surface(clean[key],
+                                      floor=_HC_LIGHT_SURFACE_FLOORS[key])
+    surfaces = [out[key] for key in _HC_SURFACES]
+    for key in _HC_TEXT_TOKENS:
+        out[key] = _push_lightness(clean[key], surfaces, HC_TEXT_MIN_RATIO,
+                                   lighter=dark)
+    out["border"] = _push_lightness(clean["border"], surfaces,
+                                    HC_BORDER_MIN_RATIO, lighter=dark)
+    return {key: out[key] for key in THEME_KEYS}
+
+
 # ------------------------------------------------------------------- store
+
+_STORE_LOCK = threading.RLock()
+
 
 def _store_path() -> Path:
     return themes_path()
@@ -253,14 +370,51 @@ def _load_store() -> dict:
     active = data.get("active_theme", data.get("theme", DEFAULT_THEME))
     if not isinstance(active, str) or not active.strip():
         active = DEFAULT_THEME
-    return {"active_theme": active.strip(), "custom_themes": custom}
+    return {"active_theme": active.strip(), "custom_themes": custom,
+            "high_contrast": data.get("high_contrast") is True}
 
 
 def _save_store(store: dict) -> None:
     _write_json(_store_path(), {
         "active_theme": str(store.get("active_theme") or DEFAULT_THEME),
         "custom_themes": dict(store.get("custom_themes") or {}),
+        "high_contrast": bool(store.get("high_contrast", False)),
     })
+
+
+def high_contrast_enabled() -> bool:
+    """Whether the shared high-contrast toggle is on (GUI and TUI)."""
+    return bool(_load_store().get("high_contrast", False))
+
+
+def set_high_contrast(on: bool) -> bool:
+    """Persist the shared high-contrast toggle in `themes.json`.
+
+    The load-modify-save runs under `_STORE_LOCK`, so rapid on/off toggles in
+    one process land in call order and the last one always persists."""
+    with _STORE_LOCK:
+        store = _load_store()
+        store["high_contrast"] = bool(on)
+        _save_store(store)
+    return bool(on)
+
+
+def set_user_high_contrast(on: bool) -> bool:
+    """The TUI's toggle: the shared `themes.json` flag plus `gui_high_contrast`
+    in the user config, so the GUI shows the same palette. Raises OSError when
+    the config cannot be written."""
+    # Lazy: the GUI settings module is heavy and only needed to edit the file.
+    from .gui import settings as gui_settings
+    with _STORE_LOCK:
+        value = set_high_contrast(on)
+        path = Path(config_mod.USER_CONFIG).expanduser()
+        created = not path.exists()
+        text = (config_mod.TEMPLATE if created
+                else path.read_text(encoding="utf-8-sig"))
+        new_text = gui_settings.set_values(text, {"gui_high_contrast": value})
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fileio.write_bytes(path, new_text.encode("utf-8"))
+    return value
 
 
 def _find_name(name: str, names) -> str | None:
@@ -365,6 +519,7 @@ def list_themes(root=None) -> dict:
         "builtin_names": list(BUILTIN_THEMES),
         "custom_names": custom,
         "project_theme": _project_theme_name(root),
+        "high_contrast": bool(store.get("high_contrast", False)),
     }
 
 
@@ -374,9 +529,11 @@ def get_active_theme_name(root=None) -> str:
 
 
 def get_active_theme(root=None) -> dict[str, str]:
-    """The active palette as a fresh ten-token dict."""
+    """The active palette as a fresh ten-token dict.  With the shared
+    high-contrast toggle on, the WCAG AAA transform is applied first."""
     data = list_themes(root)
-    return dict(data["themes"][data["active_theme"]])
+    tokens = dict(data["themes"][data["active_theme"]])
+    return to_high_contrast(tokens) if data.get("high_contrast") else tokens
 
 
 def _validate_theme_name(name: str, themes) -> str:
@@ -400,17 +557,18 @@ def set_active_theme(name: str, root=None) -> dict[str, str]:
     project override changes.  Otherwise the global store is updated.  The
     selected palette is returned.  Unknown names raise ``ValueError``.
     """
-    store = _load_store()
-    themes = _merged(store)
-    match = _find_name(name, themes)
-    if not match:
-        raise ValueError(f"unknown theme {name!r}. Available: "
-                         + ", ".join(themes))
-    if _project_theme_name(root):
-        set_project_theme(match, root)
-    else:
-        store["active_theme"] = match
-        _save_store(store)
+    with _STORE_LOCK:
+        store = _load_store()
+        themes = _merged(store)
+        match = _find_name(name, themes)
+        if not match:
+            raise ValueError(f"unknown theme {name!r}. Available: "
+                             + ", ".join(themes))
+        if _project_theme_name(root):
+            set_project_theme(match, root)
+        else:
+            store["active_theme"] = match
+            _save_store(store)
     return dict(themes[match])
 
 
@@ -422,12 +580,13 @@ def save_custom_theme(name: str, tokens, root=None) -> dict[str, str]:
     reused across projects.
     """
     del root
-    store = _load_store()
-    themes = _merged(store)
-    clean_name = _validate_theme_name(name, themes)
-    clean = validate_theme(tokens)
-    store.setdefault("custom_themes", {})[clean_name] = clean
-    _save_store(store)
+    with _STORE_LOCK:
+        store = _load_store()
+        themes = _merged(store)
+        clean_name = _validate_theme_name(name, themes)
+        clean = validate_theme(tokens)
+        store.setdefault("custom_themes", {})[clean_name] = clean
+        _save_store(store)
     return dict(clean)
 
 
@@ -438,15 +597,16 @@ def delete_custom_theme(name: str) -> bool:
         return False
     if _find_name(wanted, BUILTIN_THEMES):
         return False
-    store = _load_store()
-    custom = store.get("custom_themes") or {}
-    match = _find_name(wanted, custom)
-    if not match:
-        return False
-    del custom[match]
-    if str(store.get("active_theme", "")).casefold() == match.casefold():
-        store["active_theme"] = DEFAULT_THEME
-    _save_store(store)
+    with _STORE_LOCK:
+        store = _load_store()
+        custom = store.get("custom_themes") or {}
+        match = _find_name(wanted, custom)
+        if not match:
+            return False
+        del custom[match]
+        if str(store.get("active_theme", "")).casefold() == match.casefold():
+            store["active_theme"] = DEFAULT_THEME
+        _save_store(store)
     return True
 
 

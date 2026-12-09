@@ -20,6 +20,8 @@ cleanups never hit a locked ``index.db``.
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass
@@ -28,6 +30,12 @@ from typing import Any, Callable
 from . import index as index_mod
 from . import index_store
 from . import watcher
+
+logger = logging.getLogger(__name__)
+_WATCH_ERRORS = (
+    OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+    sqlite3.Error,
+)
 
 
 @dataclass(frozen=True)
@@ -42,7 +50,8 @@ def _indexable_patterns(cfg: Any) -> tuple[str, ...]:
     """fnmatch globs for every extension ``index.build`` would select."""
     try:
         exts = index_mod.indexable_exts(cfg)
-    except Exception:
+    except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+        logger.debug("Could not determine indexable extensions: %s", exc)
         exts = ()
     return tuple("*" + (e if e.startswith(".") else "." + e) for e in exts)
 
@@ -92,12 +101,19 @@ class IndexWatcher:
         for rel in removed:
             if rel in self.index.files:
                 self.index.forget(rel)
+        # WP-8102: track per-file reindex success so a file that failed to
+        # re-chunk (locked, unreadable, undecodable) is never upserted into the
+        # SQLite store with fresh stat bytes -- its stale chunks would then look
+        # current until the next full build.
+        reindexed: set[str] = set()
         for rel in added + modified:
             try:
-                index_mod.reindex_file(self.index, rel, self.cfg, save=False)
-            except Exception:
+                if index_mod._reindex_file_into(self.index, rel, self.cfg):
+                    reindexed.add(rel)
+            except _WATCH_ERRORS as exc:
                 # A transient read/parse failure leaves the index stale but
                 # must never take down the host process.
+                logger.debug("Could not reindex watched file %s: %s", rel, exc)
                 continue
 
         # Persist the changes incrementally into the SQLite backing store.
@@ -106,7 +122,7 @@ class IndexWatcher:
                 with _store_factory(root) as store:
                     for rel in removed:
                         store.remove_file(rel)
-                    for rel in added + modified:
+                    for rel in reindexed:
                         if rel not in self.index.files:
                             continue
                         st = index_mod.file_stat(root / rel) or [0, 0]
@@ -120,7 +136,8 @@ class IndexWatcher:
                             file_summary=self.index.file_summaries.get(rel, ""),
                             is_reference=self.index.is_reference(rel),
                         )
-            except Exception:
+            except _WATCH_ERRORS as exc:
+                logger.debug("Could not persist watched index changes: %s", exc)
                 pass  # persistence is best-effort; the in-memory Index is updated
 
         return WatchBatchResult(added, modified, removed,
@@ -139,9 +156,10 @@ class IndexWatcher:
         while not self._stop.is_set():
             try:
                 self.poll_once()
-            except Exception:
+            except _WATCH_ERRORS as exc:
                 # The loop is best-effort: a single bad snapshot must not stop
                 # future passes (a stop() still terminates the thread).
+                logger.debug("Index watcher pass failed: %s", exc)
                 pass
 
     def stop(self, timeout: float = 2.0) -> None:

@@ -73,7 +73,7 @@ La interfaz de Pedacito está disponible en inglés y español, y en traduccione
 | **Preajustes de proveedores alojados** | Configuración con un clic para Claude, ChatGPT, DeepSeek, Qwen, Gemini y OpenRouter. Las claves pueden venir de una variable de entorno en lugar del archivo de configuración | [Configurar](CONFIG.md#configurar) |
 | **Enrutamiento de roles** | Envía el trabajo de planificador, verificador o escalamiento a un perfil distinto, por trabajo o por proyecto | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#enrutamiento-de-roles-híbrido-local--nube) |
 | **Asistente Auto-Tune** | Responde cuatro preguntas sobre tu hardware y tu base de código, previsualiza los presupuestos y luego aplícalos | [../../QUICKSTART.es.md](../../QUICKSTART.es.md#parte-a-la-gui) |
-| **Razonamiento por perfil** | Activa o desactiva el razonamiento para cada perfil de modelo, desde la GUI o con `disable_thinking` | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#razonamiento-por-perfil) |
+| **Razonamiento por perfil** | Controla el razonamiento por perfil en **Settings → Profiles**, por pestaña en el selector **Pensar** de la barra superior de la GUI, o por ejecución con `--think` / `profile:level` / `/think` | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#razonamiento-por-perfil) |
 | **Benchmarks de modelos** | Ocho proyectos pequeños con una rúbrica oculta de evaluación, puntuados por perfil —incluidos `sqlite_ledger_cli`, `canvas_3d_viewer` y una prueba de dibujo SVG paramétrico cuyo resultado se muestra en línea—, para que puedas comparar modelos en tu propio hardware | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#compara-modelos-con-los-benchmarks-de-diagnóstico) |
 | **Arquitecto de prompts** | `✦ Refine Prompt` convierte una idea de una línea en una especificación consciente del repositorio con archivos objetivo fijados y firmas de interfaz. `↶ Undo Refine` restaura tu texto | [../../TECHNIQUES.es.md](../../TECHNIQUES.es.md) |
 | **Contratos de interfaz** | Auto fija las firmas públicas del proyecto en cada paso, y verifica las importaciones entre archivos y la aridad de las llamadas antes de que corran las pruebas | [../../TECHNIQUES.es.md](../../TECHNIQUES.es.md) |
@@ -126,8 +126,10 @@ adicionales, así que funciona sin conexión. Ejecuta el mismo motor que los com
 - **Changes** muestra las ediciones propuestas como código antiguo y nuevo lado a lado, con
   aceptar, rechazar o editar a mano por archivo.
 - Los diálogos **Permission requested** pausan una ejecución cuando el modelo pide acceso web,
-  la instalación de un paquete, un comando de shell no aprobado o un archivo sensible.
-  Consulta [Seguridad y confianza](SECURITY.md).
+  la instalación de un paquete, un comando de shell no aprobado, un archivo sensible, una
+  escritura externa (con diff, ruta exacta y copia previa para `/undo`) o acceso a un
+  servicio local (CLI acotada y puertos `localhost:<port>`). Consulta
+  [Seguridad y confianza](SECURITY.md).
 - **Settings** edita tus perfiles, cada ajuste, el asistente Auto-Tune, los servidores
   MCP con nombre y el archivo de configuración sin procesar, sin borrar tus comentarios.
 - **Benchmarks** ejecuta los ocho proyectos de diagnóstico (incluidos
@@ -181,7 +183,8 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito audit [PROJECT] [--offline] [--fix ID ...] [--severity LEVEL] [--max-cost USD] [--max-minutes M] [--json]` | Revisión de seguridad: un escaneo previo determinista (`--offline` no hace llamadas al modelo) y luego el DAG de revisión de seguridad multiagente. `--fix` aplica solo los hallazgos seleccionados, dentro de un worktree de git aislado. Ver [Auditoría de seguridad con pdc audit](#auditoría-de-seguridad-con-pdc-audit) |
 | `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--scope project\|user] [--prompt TEXT \| --from-chat] [--dry-run] [--json]` | Modo creador: escribe un paquete validado de skill, comando, hook o codemod, y lo audita y evalúa antes de recargarlo. Ver [Modo creador y create-skill](#modo-creador-y-create-skill) |
 | `pedacito package eval NAME_OR_PATH [--offline \| --live] [--tasks ID ...] [--json]` | Alias de `pedacito pkg`: evalúa el costo en prompt y los disparadores de un paquete (ver [Diagnóstico de skills y evaluación de paquetes](SKILLS_AND_TOOLS.md#diagnóstico-de-skills-y-evaluación-de-paquetes)) |
-| `pedacito gui [PROJECT]` | Abre el panel de control en el navegador (o el shell de escritorio nativo pywebview cuando `pedacito[desktop]` está instalado; `--browser` fuerza el navegador, `--desktop` solicita el shell) |
+| `pedacito campaign plan\|approve\|run\|resume\|status\|list\|report\|self-check [OBJETIVO\|ID_CAMPAÑA]` | Campañas de varios paquetes de trabajo con aprobación previa. `plan` construye el DAG de WP (dependencias, bloqueos mutex, niveles, comandos de prueba) y guarda un diario sin aprobar en `.pedacito/campaigns/`; `approve` lo desbloquea; `run` ejecuta a través de `CampaignRunner`; `status` y `report` muestran los puntos de control por WP, el ledger de gasto y tiempo y el informe de traspaso. `--channels NOMBRE` envía alertas de puerta, fallo y finalización; `--allow-unsafe-self-edit` es necesario para una autocampaña editable en su sitio. Guía completa: [CAMPAIGNS.md](CAMPAIGNS.md) |
+| `pedacito gui [PROJECT]` | Lanzamiento en 2 niveles: abre el shell de escritorio nativo PySide6 cuando `pedacito[desktop]` está instalado (Nivel 1), o el panel de control en el navegador predeterminado (Nivel 2; `--browser` fuerza el navegador, `--desktop` solicita el shell, `--no-open` solo imprime la URL) |
 | `pedacito setup [--offline BUNDLE_DIR] [--non-interactive] [--runtime NAME] [--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]` | Asistente guiado de primera ejecución: inspecciona el hardware (etiquetando la VRAM desconocida como `"unknown"`), recomienda modelos `tiny`/`small`/`medium` sin conexión, ejecuta `models pull`/`serve` con consentimiento, escribe la configuración, autocalibra y ejecuta una prueba rápida opcional. `--offline` verifica primero un paquete, no descubre servidores, omite pull/serve/calibración y fija `check_for_updates = false` y `auto_refresh_model_catalog = false` para cero llamadas de red |
 | `pedacito bundle create OUT_DIR [--include-wheels] [--json]` | Crea un paquete sin conexión: documentación, idiomas EN/ES, metadatos de gramáticas de parsers, metadatos de paquetes de prompts/modelos y wheels locales opcionales, con un `bundle-manifest.json` SHA-256 |
 | `pedacito bundle verify BUNDLE_DIR [--json]` | Verifica el esquema, la contención de rutas, el rechazo de enlaces simbólicos/junctions, el conjunto de archivos y cada digest SHA-256. Sale con 0 si es válido y 1 si no |
@@ -458,9 +461,14 @@ run es la predeterminada), filtra por tipo (LLM, Tools, Gates, Compaction, Error
 en tramos, cargas útiles y hashes.
 
 Cada tramo muestra su duración, los conteos de tokens y el límite del prefijo KV, es decir,
-el punto donde termina el prefijo de prompt en caché. La carga útil se redacta antes de
-mostrarse. La vista lee solo los registros locales y no hace ninguna llamada al modelo.
-**Informe de depuración** guarda un informe redactado que copias o compartes tú; no se envía nada.
+el punto donde termina el prefijo de prompt en caché. Cuando intervino la política de
+pensamiento del orquestador o del usuario, la cabecera de **Trace** también muestra la
+tarjeta **Política de razonamiento** (`thinking_policy` y `thinking_decisions` por
+paquete de trabajo, incluyendo nivel solicitado frente a efectivo, limitación por
+`max_thinking_level`, estado de anulación y tramos `gate:thinking_policy`). La carga útil
+se redacta antes de mostrarse. La vista lee solo los registros locales y no hace ninguna
+llamada al modelo. **Informe de depuración** guarda un informe redactado que copias o
+compartes tú; no se envía nada.
 
 ### Modo creador y create-skill
 
@@ -569,20 +577,35 @@ trabajo junto a la transcripción. Necesita al menos 100 columnas; `/diff off` l
 cierra, y un `/diff` sin argumentos imprime el diff como texto. Con el prompt vacío,
 `Esc` restaura en el editor tu último mensaje enviado para corregirlo.
 
-### Esfuerzo de razonamiento: `--effort`, `/effort` y `model:effort`
+### Nivel de pensamiento y esfuerzo de razonamiento: `--think`, `profile:level`, `/think` y controles de la GUI
 
-El esfuerzo usa una sola escala en la CLI, la TUI y la GUI: `default`, `off`,
-`minimal`, `low`, `medium`, `high` o `max`. `default` no envía ningún campo
-`reasoning_effort`. Defínelo por ejecución con `--effort NIVEL` en los comandos de
-ejecución, con `/effort NIVEL` en la TUI, o con el selector de Esfuerzo del
-compositor de la GUI. También puedes poner un esfuerzo reconocido como sufijo final
-del id del modelo, como `mi-modelo:high`; un sufijo no reconocido sigue formando
-parte del nombre del modelo. La precedencia es CLI, luego sufijo en línea, y después
-el ajuste `reasoning_effort`.
+Pedacito unifica el razonamiento en la CLI, la TUI y la GUI con la escala canónica
+`default`, `off`, `on`, `low`, `medium`, `high` y `xhigh` (`--effort` y `/effort`
+siguen siendo alias compatibles que aceptan `minimal`/`max`):
 
-`max_effort_level` (por defecto `high`) es un techo estricto para todos ellos: una
-petición por encima se reduce al techo. Consulta
-[CONFIG.md](CONFIG.md#política-unificada-y-sandbox-de-capacidades-permission_mode-approval_policy-policy_file).
+- **Selector Pensar en la barra superior de la GUI.** Junto al selector de **Perfil**
+  en la barra superior aparece un desplegable compacto **Pensar**. Muestra **solo** los
+  niveles válidos para el modelo de la pestaña activa (`N/D` deshabilitado en modelos
+  `none`, `Predeterminado / Apagado / Activado` en modelos con interruptor, omitiendo
+  `Apagado` en modelos siempre activos como `gpt-oss` / `Inkling`, y niveles completos
+  en modelos multinivel) y expone avisos honestos del servidor (como el interruptor en
+  servidor de LM Studio o `--reasoning on/off` de llama-server) en su descripción emergente.
+  Cambiarlo llama a `POST /api/thinking` **solo para la pestaña activa** sin modificar
+  `config.toml` ni otras pestañas.
+- **GUI Ajustes → Perfiles.** En **Reasoning & Execution Overrides**, configura
+  `thinking_level` (filtrado según la capacidad del modelo del perfil),
+  `max_thinking_level` y `allow_orchestrator_thinking_override`.
+- **CLI y sufijos en línea.** Pasa `--think NIVEL` (o `--no-think` / `--effort NIVEL`),
+  o añade `:nivel` a `--profile NOMBRE:NIVEL` o `--model MODELO:NIVEL` (por ejemplo
+  `--profile deepseek:high` o `qwen3:32b:off`; las etiquetas de versión/cuantización
+  como `qwen3:32b` se conservan intactas).
+- **TUI.** Usa `/think [default|off|on|low|medium|high|xhigh]` (o `/effort NIVEL`).
+- **Techo y política del orquestador.** `max_thinking_level` (por defecto `high`)
+  limita todas las peticiones. Cuando `allow_orchestrator_thinking_override = true`,
+  las directivas del usuario (p. ej. *"usa pensamiento bajo para tareas rutinarias y
+  alto para revisión de seguridad"*) y la política por complejidad ajustan el nivel
+  dentro de ese techo. Consulta
+  [CONFIG.md](CONFIG.md#sistema-unificado-de-capacidad-de-pensamiento-thinking_level-max_thinking_level-allow_orchestrator_thinking_override).
 
 ### Cambio de modelo: `Ctrl+P` y `Ctrl+L`
 
@@ -1325,15 +1348,40 @@ El pie se actualiza después de cada llamada al modelo y evento: un
 **Burn Rate** (tasa de consumo de tokens) del turno y de la sesión, `Speed: 44.2 tok/s (avg 41.8 tok/s)`,
 la tasa de aciertos de caché KV, la cuenta de pliegues y `Active: <profile> [<role>/<specialty>]` con `$cost`
 cuando hay precios. `pedacito tui` registra el intermediario de permisos en vivo, de modo que una herramienta MCP
-no confiable, la lectura de un archivo sensible o un comando de shell preguntan en la barra de prompt:
-`y` permite una vez, `a` permite esa clave durante la sesión, `n` deniega.
+no confiable, la lectura de un archivo sensible, una escritura externa, un comando de servicio local
+o un comando de shell preguntan en la barra de prompt: `y` permite una vez, `s` (o `a`) permite en
+la sesión, `w` permite siempre una carpeta externa elegible y `n` deniega.
+
+#### Ediciones externas del host, `/undo` y servicios locales
+
+Cuando una tarea interactiva necesita editar un archivo de configuración fuera del proyecto
+(o hablar con un demonio local como Lemonade u Ollama):
+
+- **Escrituras externas por diff (`CAT_EXTERNAL_WRITE`).** Los avisos en GUI, TUI y RPC
+  muestran la ruta de destino resuelta y un diff unificado antes/después depurado. Elige
+  **Permitir esta edición** (`allow_once`), **Permitir carpeta en esta sesión**
+  (`allow_session`), **Permitir carpeta siempre** (`allow_always` — guardado por proyecto en
+  el estado de usuario, nunca en `.pedacito.toml`) o **Denegar y redirigir**. Tanto
+  `allowed_read_roots` como `allowed_write_roots` son **solo de usuario** (`USER_ONLY_FIELDS`)
+  y se ignoran en el `.pedacito.toml` de un repositorio.
+- **Lista de denegación del host.** Los almacenes de credenciales (`~/.ssh`, `~/.aws`,
+  `~/.gnupg`, llaveros del SO, `~/.config/pedacito`), perfiles de inicio de shell/PowerShell,
+  directorios del sistema (`/etc/sudoers`, `/usr`, `C:/Windows`) y raíces amplias (`/`, `~`,
+  raíces de unidad) quedan bloqueados para Permitir siempre, caché en sesión y preaprobación.
+- **Respaldos externos para `/undo`.** Cada escritura externa aprobada guarda antes su
+  imagen previa en `USER_STATE_DIR/external_backups/` (fallando cerrado si no puede). `/undo`
+  (CLI, TUI y Restaurar en GUI) revierte la última edición externa junto con el checkpoint.
+- **Puentes a servicios locales (`CAT_LOCAL_SERVICE`).** Los comandos dirigidos a CLIs locales
+  (`lemonade`, `ollama`, `docker`, etc.) o `localhost:<port>` piden confirmación mostrando la
+  CLI y los puertos exactos, puenteando solo esos puertos loopback y las carpetas de escritura
+  referenciadas dentro del sandbox del SO. Consulta [Seguridad y confianza](SECURITY.md).
 
 Comandos slash: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`,
 `/auto! GOAL`, `/plan [GOAL]`, `/consolidate` (`/compact`), `/profile [NAME]`,
-`/profiles`, `/model ID`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [on|off]`,
+`/profiles`, `/model ID`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [default|off|on|low|medium|high|xhigh]`,
 `/effort [default|off|minimal|low|medium|high|max]`, `/creative [on|off|auto]`, `/servers`,
 `/unload [NAME]`, `/apply [on|off]`, `/verify on|off|status`, `/skills`,
-`/skill NAME`, `/skill-doctor`, `/btw PREGUNTA` (`/btw` reabre, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme`, `/pin`, `/rules`,
+`/skill NAME`, `/skill-doctor`, `/btw PREGUNTA` (`/btw` reabre, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme` (`/theme high-contrast [on|off]`), `/pin`, `/rules`,
 `/hybrid`, `/arena`, `/diff [pane|live|off]`, `/expand [N|all]`, `/collapse [N|all]`, `/checkpoints`, `/undo`, `/checkout ID`, `/run`,
 `/fix`, `/image PROMPT`, `/update`, `/reset`, `/sidebar`, `/scroll up|down|top|bottom|N`,
 `/mouse [on|off]`, `/a11y [on|off|status]`, `/lang CODE`, `/clear`, `/quit` (`/exit`). Una línea simple es una
@@ -1341,7 +1389,8 @@ tarea y corre por el ciclo normal de recolección/edición/verificación. `/crea
 la persona Builder en cada tarea, `auto` (el valor por defecto) detecta las tareas de diseño,
 `off` mantiene ediciones quirúrgicas en todas partes; `/verify` controla el comando de verificación posterior a la edición
 (consulta [los tres niveles](#los-tres-niveles-de-verificación-tal-como-se-entregan));
-`/status` muestra el estado actual.
+`/status` muestra el estado actual, incluido el enrutador semántico (activo o no, backend,
+modelo, umbral, estado del paquete) y la última decisión de enrutamiento.
 
 ### SessionStore, ramas y reanudación
 
@@ -2016,7 +2065,10 @@ aplicado globalmente o a un perfil), **MCP Servers** (agrega, edita, prueba, hab
 confía y elimina servidores `[mcp_servers.<name>]` con nombre) y **Raw file /
 reset**. Sin ninguna configuración, un formulario de primer uso (con *Find servers* para LM
 Studio/Ollama) construye una. Los ajustes de ejecución de la configuración de un proyecto siguen ignorados
-hasta que confíes en ella (*Review & trust…*, lo mismo que `pedacito trust`).
+hasta que confíes en ella (*Review & trust…*, lo mismo que `pedacito trust`). La tarjeta
+**Enrutador semántico (CPU, opcional)** al inicio de **Todos los ajustes** activa el
+enrutador semántico en CPU, elige su modelo y ajusta su umbral, y muestra si
+`pedacito[router]` está instalado; consulta [el enrutador semántico en CPU](CONFIG.md#enrutador-semántico-opcional-en-cpu-semantic_router_).
 
 Cómo se mantiene seguro: rechaza las peticiones con `Host`/`Origin` ajenos, acepta
 solo `POST` en JSON, envía una Content-Security-Policy estricta y sirve los archivos de un proyecto

@@ -68,6 +68,7 @@ __all__ = [
     "clear_cache", "clear_snapshot_cache", "detect_context_window",
     "estimate_model_footprint", "format_profile_report", "kv_bytes_per_token",
     "maybe_probe_async", "probe_cache_key", "probe_model_speed",
+    "probe_thinking_control",
     "quant_bytes_per_param", "read_cached_probe", "reset",
     "resolve_architecture", "snapshot", "store_probe", "tune_profile",
 ]
@@ -102,6 +103,88 @@ _PROBE_REPLY = "OK"
 _PROBE_FILLER = (
     "The quick brown fox jumps over the lazy dog while the server measures "
     "prompt processing speed across a deliberately ordinary paragraph.\n")
+
+
+# --- thinking capability calibration probe (WP-8601) -------------------------
+
+_THINKING_PROBE_MSGS = [
+    {"role": "user", "content": "Reply with only the single word: OK."},
+]
+
+
+def _probe_reasoning(client, cfg, *, disable_thinking: bool) -> bool:
+    """True when a tiny deterministic prompt yields hidden reasoning blocks."""
+    try:
+        reply = client.chat(_THINKING_PROBE_MSGS, max_tokens=32,
+                            disable_thinking=disable_thinking)
+    except Exception:
+        raise
+    if int(getattr(client, "last_reasoning_chars", 0) or 0) > 0:
+        return True
+    text = str(reply or "")
+    return bool(re.search(r"<think\b|reasoning_content|reasoning\b",
+                          text, re.IGNORECASE))
+
+
+def _merge_thinking_hint(base: str, extra: str) -> str:
+    """Join a spec ui_hint with a probe note, dropping the empty half."""
+    base = str(base or "").strip()
+    extra = str(extra or "").strip()
+    return f"{base} {extra}".strip()
+
+
+def probe_thinking_control(client, cfg, *, server_metadata: dict | None = None,
+                           arch_spec: dict | None = None) -> dict:
+    """Resolve and best-effort live-verify a model's thinking capability.
+
+    Consults the 3-layer resolver (server metadata / family & provider DB),
+    then -- when the model is expected to think -- sends one tiny prompt with
+    thinking on vs off to confirm reasoning is actually suppressed when
+    disabled. A mocked/offline client, or one that returns no reasoning blocks,
+    degrades gracefully to the resolved spec with ``thinking_verified=False``.
+
+    Returns the model-card thinking fields (consumed by ``modelcard.calibrate``).
+    """
+    from . import thinking
+    model_id = str(getattr(cfg, "model", "") or "")
+    spec = thinking.resolve_thinking_spec(
+        model_id,
+        base_url=str(getattr(cfg, "base_url", "") or ""),
+        provider=str(getattr(cfg, "provider", "") or ""),
+        server_kind=str(getattr(cfg, "server_kind", "") or ""),
+        server_metadata=server_metadata,
+        family_spec=arch_spec)
+    result = spec.to_card_fields()
+    if spec.mode == "none":
+        return result
+    try:
+        on_reasoning = _probe_reasoning(client, cfg, disable_thinking=False)
+        off_reasoning = _probe_reasoning(client, cfg, disable_thinking=True)
+    except Exception:
+        result["thinking_ui_hint"] = _merge_thinking_hint(
+            result.get("thinking_ui_hint", ""),
+            "thinking probe skipped (server unavailable)")
+        return result
+    if not on_reasoning:
+        result["thinking_ui_hint"] = _merge_thinking_hint(
+            result.get("thinking_ui_hint", ""),
+            "no reasoning observed during probe")
+        return result
+    result["thinking_verified"] = True
+    if off_reasoning:
+        # Reasoning persists even when disabled: an always-on model.
+        result["thinking_mode"] = "always_on_levels"
+        result["supported_thinking_levels"] = ["low", "medium", "high"]
+        result["thinking_default"] = "medium"
+        result["thinking_ui_hint"] = _merge_thinking_hint(
+            result.get("thinking_ui_hint", ""),
+            "thinking cannot be disabled (always-on)")
+    elif result["thinking_mode"] in ("toggle", "levels") \
+            and "off" not in result["supported_thinking_levels"]:
+        result["supported_thinking_levels"] = (
+            ["off"] + list(result["supported_thinking_levels"]))
+    return result
+
 
 
 # --- small helpers ------------------------------------------------------------

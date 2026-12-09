@@ -8,7 +8,9 @@ environment used for other external commands.
 from __future__ import annotations
 
 import hashlib
+import platform
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -47,6 +49,7 @@ class TrainPlan:
     vram_fits: bool = True
     license_ok: bool = True
     license_note: str = ""
+    backend_note: str = ""
     argv: tuple[str, ...] = ()
 
 
@@ -165,6 +168,75 @@ def _training_argv(backend: str, base_model: str, train: Path, val: Path,
     return prefix + common
 
 
+def _machine() -> str:
+    """The normalized CPU architecture ('' when unknown)."""
+    try:
+        return (platform.machine() or "").lower()
+    except Exception:
+        return ""
+
+
+def _have_cuda() -> bool:
+    """Best-effort, detection-only CUDA presence (never imports torch)."""
+    return bool(shutil.which("nvidia-smi") or shutil.which("nvcc"))
+
+
+def _have_rocm() -> bool:
+    """Best-effort, detection-only ROCm presence (never imports torch)."""
+    return bool(shutil.which("rocm-smi") or shutil.which("hipcc"))
+
+
+def backend_preflight(backend: str) -> tuple[bool, str]:
+    """``(ok, warning)`` for a training backend on this OS/accelerator.
+
+    ``ok`` is False only when the backend cannot run here at all (mlx outside
+    macOS Apple Silicon). Otherwise ``warning`` is a clear, actionable note
+    for a suboptimal host (empty when the host is fully supported): Unsloth
+    targets Linux/CUDA/ROCm, LLaMA-Factory is tested on Linux, Axolotl targets
+    Linux/CUDA. Detection-only: no imports and no subprocess.
+    """
+    backend = str(backend or "").strip().lower()
+    plat = sys.platform
+    is_mac = plat == "darwin"
+    is_linux = plat.startswith("linux")
+    apple_silicon = _machine() in ("arm64", "aarch64")
+    if backend == "mlx":
+        if not is_mac:
+            return False, (
+                "the mlx backend (MLX-LM) requires macOS on Apple Silicon "
+                "(arm64); use unsloth or llama_factory on a Linux/CUDA machine")
+        if not apple_silicon:
+            return False, (
+                "the mlx backend (MLX-LM) requires Apple Silicon (arm64); "
+                "this Mac is Intel, where MLX-LM has no GPU acceleration")
+        return True, ""
+    if backend == "unsloth":
+        if not is_linux:
+            return True, (
+                "unsloth targets Linux with a CUDA (or ROCm) GPU; this host "
+                f"is {plat!r} -- use mlx on Apple Silicon or "
+                "llama_factory/axolotl on Linux")
+        if not (_have_cuda() or _have_rocm()):
+            return True, (
+                "no CUDA/ROCm GPU detected (nvidia-smi/rocm-smi); unsloth on "
+                "CPU-only Linux will be very slow -- install an NVIDIA or AMD "
+                "driver first")
+        return True, ""
+    if backend == "llama_factory":
+        if not is_linux:
+            return True, (
+                "llama_factory is tested on Linux (CUDA/ROCm); this host is "
+                f"{plat!r} -- expect a slower CPU/other-OS path")
+        return True, ""
+    if backend == "axolotl":
+        if not is_linux:
+            return True, (
+                "axolotl targets Linux with a CUDA GPU; this host is "
+                f"{plat!r}")
+        return True, ""
+    return True, ""
+
+
 def plan_training(cfg, *, backend: str, base_model: str,
                   dataset_dir: Path, output_dir: Path, qlora_r: int = 16,
                   max_seq_len: int = 8192,
@@ -173,8 +245,9 @@ def plan_training(cfg, *, backend: str, base_model: str,
     backend = str(backend or "").strip().lower()
     if backend not in TRAIN_BACKENDS:
         raise ValueError(f"unsupported training backend {backend!r}")
-    if backend == "mlx" and sys.platform != "darwin":
-        raise ValueError("the mlx backend is available only on macOS")
+    ok, backend_note = backend_preflight(backend)
+    if not ok:
+        raise ValueError(backend_note)
     if qlora_r < 1 or max_seq_len < 1:
         raise ValueError("qlora_r and max_seq_len must be positive")
     dataset_dir = Path(dataset_dir).expanduser()
@@ -199,6 +272,7 @@ def plan_training(cfg, *, backend: str, base_model: str,
         max_seq_len=int(max_seq_len), estimated_vram_gb=estimated,
         available_vram_gb=available, vram_fits=fits,
         license_ok=license_ok, license_note=license_note,
+        backend_note=backend_note,
         argv=_training_argv(backend, str(base_model),
                             dataset_dir / "train.jsonl",
                             dataset_dir / "val.jsonl", output_dir,
@@ -211,6 +285,8 @@ def _training_warnings(plan: TrainPlan) -> list[str]:
     warnings: list[str] = []
     if not plan.license_ok:
         warnings.append(plan.license_note or "license gate failed")
+    if plan.backend_note:
+        warnings.append(plan.backend_note)
     if not plan.vram_fits:
         warnings.append(
             f"estimated VRAM {plan.estimated_vram_gb:.2f} GB exceeds "
@@ -604,6 +680,6 @@ def run_distillation(root: Path, cfg, *, teacher_profile: str,
 
 __all__ = [
     "TRAIN_BACKENDS", "TrainPlan", "PromotionDecision", "DistillReport",
-    "plan_training", "run_training", "evaluate_and_promote",
-    "run_distillation",
+    "plan_training", "run_training", "backend_preflight",
+    "evaluate_and_promote", "run_distillation",
 ]

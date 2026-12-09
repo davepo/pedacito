@@ -31,6 +31,16 @@ from . import fileio, safety
 from .config import ConfigError
 
 
+def _strip_bom(text: str) -> str:
+    """Drop a leading UTF-8 BOM (``\\ufeff``).
+
+    Notepad and Windows PowerShell 5.1's ``Set-Content -Encoding UTF8`` write
+    one at byte 0; ``tomllib`` rejects it at line 1, column 1. Every config
+    text entering the editor passes through here so a BOM-prefixed file is
+    read (and written back) as plain UTF-8."""
+    return text[1:] if text.startswith(fileio.BOM) else text
+
+
 # --- validation ---------------------------------------------------------------
 
 # Whole-number settings the GUI and raw editor refuse to save out of range.
@@ -54,6 +64,7 @@ def _check_range(key: str, value, label: str) -> None:
 def validate_text(text: str, label: str = "config") -> tuple[dict, dict]:
     """Parse and check a config file's text with the loader's own rules.
     Returns (settings, profiles) or raises ConfigError with a readable message."""
+    text = _strip_bom(text)
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
@@ -311,6 +322,7 @@ def set_values(text: str, changes: dict | None = None,
     Without, the settings are global: a key replaces its existing assignment
     wherever it lives outside the profiles, else lands in `[universal]`
     (created if absent)."""
+    text = _strip_bom(text)
     changes = changes or {}
     table = ("profiles" + SEP + profile) if profile else ""
     nl = "\r\n" if "\r\n" in text else "\n"
@@ -406,7 +418,7 @@ def disable_auto_tune_opt_in(path: Path | str, profile: str = "") -> str:
     """
     path = Path(path)
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
         data = tomllib.loads(text)
     except (OSError, ValueError):
         return ""
@@ -615,6 +627,7 @@ def present_config_keys(text: str) -> set[str]:
     commented assignment or a `# key = value` note anywhere counts: the user
     has already written about that key and must never get a duplicate.
     """
+    text = _strip_bom(text)
     lines = text.replace("\r\n", "\n").split("\n")
     present: set[str] = set()
     for region in _regions(lines):
@@ -677,6 +690,7 @@ def upgrade_config_text(text: str, reference_text: str =
     single existing line. Returns (new_text, added_keys); no missing option
     means the exact `text` object is returned with an empty list.
     """
+    text = _strip_bom(text)
     blocks = reference_option_blocks(reference_text)
     present = present_config_keys(text)
     missing = [b for b in blocks if b["key"] not in present]
@@ -720,7 +734,7 @@ def upgrade_config_file(path: Path, dry_run: bool = False) -> list[str]:
     p = Path(path)
     if not p.is_file() or p.stat().st_size == 0:
         return []
-    with p.open("r", encoding="utf-8", newline="") as fh:
+    with p.open("r", encoding="utf-8-sig", newline="") as fh:
         old_text = fh.read()
     new_text, added = upgrade_config_text(old_text)
     if not added or dry_run:
@@ -1159,6 +1173,7 @@ def redact_secrets(text: str, keys: tuple[str, ...] = SECRET_KEYS) -> str:
     """`text` with every secret value replaced by the REDACTED_SECRET
     sentinel. Comments, key order and every other byte survive; an already
     masked value is left alone, so the round trip is idempotent."""
+    text = _strip_bom(text)
     lines, nl, trailing_nl = _secret_lines(text)
     hits = _secret_hits(lines, keys)
     if not hits:
@@ -1193,6 +1208,8 @@ def restore_secrets(text: str, old_text: str,
     stored counterpart is refused -- the mask itself must never be written to
     disk as a real key. Text with no sentinel is returned unchanged, even
     when `old_text` is unreadable."""
+    text = _strip_bom(text)
+    old_text = _strip_bom(old_text)
     lines, nl, trailing_nl = _secret_lines(text)
     hits = [(full_path, hit) for full_path, hit in _secret_hits(lines, keys)
             if _is_masked(lines, hit)]
@@ -1646,6 +1663,28 @@ def _norm_url(url: str) -> str:
     return discovery.normalize_url(url)
 
 
+def _scan_size_bytes(entry: dict) -> int:
+    """CFG-04: the model's weight size in bytes from a scan record.
+
+    `models scan`/the GUI import hand over `size_bytes` (server metadata) or
+    the display string `size_gb` ("18.2"). Persisting it as
+    `model_size_bytes` lets a profile whose model id carries no `*B*` token
+    (Inkling-2-Mini) resolve its tier before the first calibration.
+    """
+    for key in ("size_bytes", "model_size_bytes"):
+        try:
+            value = int(entry.get(key) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            return value
+    try:
+        gb = float(str(entry.get("size_gb") or "").strip().split()[0])
+    except (TypeError, ValueError, IndexError):
+        return 0
+    return int(gb * (1024 ** 3)) if gb > 0 else 0
+
+
 def _provenance(entry: dict, when: str) -> str:
     """The leading `# added by pedacito models scan, ...` comment."""
     parts = ["added by pedacito models scan", when]
@@ -1707,11 +1746,26 @@ def upsert_profiles(text: str, found, *, now: str | None = None) -> str:
         # written. Provider compatibility keys (prompt_cache, json_mode,
         # tool_mode) are transport settings a hosted scan adds from the C0
         # provider table, and the user can still override them.
+        # C2-B12: a discovered LOCAL profile must not pin the window the
+        # server happened to report (often 131072, above the VRAM auto-fit
+        # budget) as an explicit `context_tokens`. Auto-fit sizes the local
+        # window from VRAM/weights; a stale pin would block it. Hosted windows
+        # are static catalog facts and stay as provided.
+        if entry.get("context_tokens") is not None:
+            base = str(entry.get("base_url") or "")
+            if not config_mod._endpoint_is_local(
+                    base, str(entry.get("provider") or "")):
+                values["context_tokens"] = entry["context_tokens"]
         for k in ("base_url", "model", "modality", "tier", "vram_gb",
                   "provider", "api_key_env",
                   "prompt_cache", "json_mode", "tool_mode"):
             if entry.get(k):
                 values[k] = entry[k]
+        # CFG-04: persist the scan's weight size so the profile's tier and
+        # VRAM context estimate resolve before the first calibration.
+        size_bytes = _scan_size_bytes(entry)
+        if size_bytes > 0:
+            values["model_size_bytes"] = size_bytes
         blocks.append(_profile_block(name, values, _provenance(entry, when)))
 
     if not blocks:

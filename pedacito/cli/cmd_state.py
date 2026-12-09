@@ -218,7 +218,18 @@ def _cmd_checkpoints(args) -> int:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
     limit = int(getattr(args, "limit", 0) or 0)
+    # C4-L3: match the TUI's `/checkpoints` paging. An explicit --limit keeps
+    # its N; otherwise the default is the last 10 with a --all hint.
+    show_all = bool(getattr(args, "all", False))
+    if show_all:
+        limit = 0
+    elif limit <= 0:
+        limit = 10
+    total = len(checkpoints_mod.list_checkpoints(root))
     print(checkpoints_mod.render_list(root, limit=limit))
+    if not show_all and limit and total > limit:
+        print(f"Showing the last {min(total, limit)} of {total} checkpoints. "
+              f"Pass --all to list every checkpoint.")
     return 0
 
 
@@ -434,6 +445,9 @@ def _cmd_context(args) -> int:
         print(f"context: no such project directory: {root}", file=sys.stderr)
         return 2
     cfg = _light_config(args)
+    # WP-8106: bind the project root so prompt-override provenance (project
+    # .pedacito/prompts) is resolved for the report.
+    cfg._root = str(root)
     task = str(getattr(args, "task", "") or "").strip()
     idx = _get_index(args, cfg, None, rebuild=False, summarise=False)
     brief_text = brief_mod.build_brief(idx, cfg)
@@ -448,6 +462,14 @@ def _cmd_context(args) -> int:
         if task else []
     available = skills_mod.names(root, cfg)
     profile = str(getattr(cfg, "prompt_profile", "standard") or "standard")
+    # WP-8106: surface the effective prompt pack and any user override of a
+    # prompt section, so the report shows which prompt-profile overrides are
+    # actually in play (project/user override beats the builtin pack).
+    prompt_pack = prompts_mod.pack_for(cfg)
+    prompt_overrides = {
+        name: prompts_mod.override_source(cfg, name)
+        for name in ("gather", "answer", "edit_format")
+    }
     tokens = {
         "brief": estimate_tokens(brief_text) if brief_text else 0,
         "map": estimate_tokens(map_text) if map_text else 0,
@@ -458,6 +480,8 @@ def _cmd_context(args) -> int:
     report = {
         "project": root.as_posix(),
         "prompt_profile": profile,
+        "prompt_pack": prompt_pack,
+        "prompt_overrides": prompt_overrides,
         "task": scrub(task),
         "brief": scrub(brief_text or ""),
         "map": {"tier": tier, "tokens": tokens["map"]},
@@ -474,7 +498,11 @@ def _cmd_context(args) -> int:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
     print(f"Project: {report['project']}")
-    print(f"Prompt profile: {profile}")
+    print(f"Prompt profile: {profile} (pack: {prompt_pack})")
+    active_overrides = {k: v for k, v in prompt_overrides.items() if v}
+    if active_overrides:
+        print("Prompt overrides: "
+              + ", ".join(f"{k} <- {v}" for k, v in active_overrides.items()))
     print(f"\nRepo brief (~{tokens['brief']} tokens):")
     print(report["brief"] or "  (none)")
     print(f"\nMap tier: {tier} (~{tokens['map']} tokens in every prompt)")

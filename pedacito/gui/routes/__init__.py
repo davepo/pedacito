@@ -1,0 +1,252 @@
+"""Domain route modules and the shared HTTP route decorator registry."""
+
+# ruff: noqa: F401
+
+from __future__ import annotations
+
+from types import FunctionType
+
+ROUTE_DEFS: list[tuple[str, str, object]] = []
+_ROUTE_MODULES = ()
+
+_ROUTE_ORDER = {
+    "GET": (
+        '/api/state',
+        '/api/voice/status',
+        '/api/gui/sessions',
+        '/api/engine',
+        '/api/snapshot',
+        '/api/desktop/capabilities',
+        '/api/remote/status',
+        '/api/deps',
+        '/api/update',
+        '/api/files',
+        '/api/context/suggest',
+        '/api/rules',
+        '/api/backups',
+        '/api/git/status',
+        '/api/checkpoints',
+        '/api/checkpoints/diff',
+        '/api/arena/last',
+        '/api/runner/targets',
+        '/api/file',
+        '/api/image/file',
+        '/api/preview',
+        '/api/fs',
+        '/api/review',
+        '/api/review/file',
+        '/api/artifacts',
+        '/api/plan',
+        '/api/plan/diff',
+        '/api/prompt/report',
+        '/api/settings',
+        '/api/autopsy',
+        '/api/trace/runs',
+        '/api/trace',
+        '/api/security/status',
+        '/api/mcp/tools',
+        '/api/how',
+        '/api/mcp/servers',
+        '/api/memory',
+        '/api/skills',
+        '/api/procs',
+        '/api/servers',
+        '/api/hardware',
+        '/api/i18n',
+        '/api/themes',
+        '/api/profiles',
+        '/api/providers/presets',
+        '/api/benchmarks',
+        '/api/campaign/list',
+        '/api/campaign/detail',
+    ),
+    "POST": (
+        '/api/reload',
+        '/api/voice/transcribe',
+        '/api/rate-limit/auto-resume',
+        '/api/gui/sessions/new',
+        '/api/gui/sessions/close',
+        '/api/remote/pair',
+        '/api/remote/revoke',
+        '/api/remote/permission',
+        '/api/deps/install',
+        '/api/update/check',
+        '/api/update/run',
+        '/api/update/cancel',
+        '/api/update/restart',
+        '/api/rules',
+        '/api/git/stage',
+        '/api/git/unstage',
+        '/api/git/commit',
+        '/api/git/branch',
+        '/api/checkpoints/create',
+        '/api/checkpoints/restore',
+        '/api/arena/run',
+        '/api/arena/apply',
+        '/api/runner/exec',
+        '/api/image/generate',
+        '/api/plan/toggle-mode',
+        '/api/debug-report',
+        '/api/security/scan',
+        '/api/security/ack',
+        '/api/security/gitignore',
+        '/api/how',
+        '/api/btw',
+        '/api/mcp/servers',
+        '/api/mcp/servers/delete',
+        '/api/mcp/servers/test',
+        '/api/peek',
+        '/api/project',
+        '/api/project/reset',
+        '/api/memory',
+        '/api/skills',
+        '/api/skills/draft',
+        '/api/skills/delete',
+        '/api/session/consolidate',
+        '/api/procs',
+        '/api/servers/load',
+        '/api/servers/unload',
+        '/api/servers/pin',
+        '/api/servers/auto-evict',
+        '/api/thinking',
+        '/api/effort',
+        '/api/project/check',
+        '/api/project/prune',
+        '/api/profile',
+        '/api/index',
+        '/api/check_model',
+        '/api/run',
+        '/api/ask',
+        '/api/auto',
+        '/api/new',
+        '/api/chat',
+        '/api/mode-check',
+        '/api/refactor/rename',
+        '/api/stop',
+        '/api/steer',
+        '/api/answer',
+        '/api/permission/decide',
+        '/api/review/decide',
+        '/api/review/rediff',
+        '/api/restore',
+        '/api/undo',
+        '/api/plan',
+        '/api/plan/revise',
+        '/api/plan/execute',
+        '/api/spec/refine',
+        '/api/refine',
+        '/api/clear',
+        '/api/threads/new',
+        '/api/threads/select',
+        '/api/threads/delete',
+        '/api/threads/rename',
+        '/api/term_clear',
+        '/api/shutdown',
+        '/api/settings/set',
+        '/api/settings/profile',
+        '/api/settings/raw',
+        '/api/settings/setup',
+        '/api/settings/trust',
+        '/api/profiles/rename',
+        '/api/settings/scout',
+        '/api/settings/theme',
+        '/api/settings/language',
+        '/api/themes/select',
+        '/api/themes/high-contrast',
+        '/api/themes/save',
+        '/api/themes/delete',
+        '/api/settings/autotune',
+        '/api/settings/models',
+        '/api/settings/discover',
+        '/api/settings/scan',
+        '/api/settings/reset',
+        '/api/models/scan',
+        '/api/models/import',
+        '/api/models/calibrate',
+        '/api/calibrate',
+        '/api/calibrate/all',
+        '/api/providers/add',
+        '/api/providers/probe',
+        '/api/providers/import',
+        '/api/providers/refresh',
+        '/api/benchmarks/run',
+        '/api/campaign/plan',
+        '/api/campaign/approve',
+        '/api/campaign/pause',
+        '/api/campaign/resume',
+        '/api/campaign/run',
+        '/api/campaign/steer',
+        '/api/campaign/reassign',
+        '/api/campaign/gate',
+        '/api/campaign/restore',
+        '/api/campaign/takeover',
+    ),
+}
+
+
+def get(path):
+    """Collect a GET declaration for server.py to register."""
+    def deco(fn):
+        ROUTE_DEFS.append(("GET", path, fn))
+        return fn
+    return deco
+
+
+def post(path):
+    """Collect a POST declaration for server.py to register."""
+    def deco(fn):
+        ROUTE_DEFS.append(("POST", path, fn))
+        return fn
+    return deco
+
+
+from . import sessions, jobs, files, git, preview, review, settings, projects
+from . import servers, misc, campaign
+
+_ROUTE_MODULES = (
+    sessions, jobs, files, git, preview, review, settings, projects, servers,
+    misc, campaign,
+)
+
+
+def _server_function(fn, namespace):
+    """Rebind a route/helper function to the legacy server module namespace."""
+    rebound = FunctionType(fn.__code__, namespace, fn.__name__, fn.__defaults__,
+                           fn.__closure__)
+    rebound.__kwdefaults__ = fn.__kwdefaults__
+    rebound.__annotations__ = dict(fn.__annotations__)
+    rebound.__dict__.update(fn.__dict__)
+    rebound.__doc__ = fn.__doc__
+    rebound.__module__ = namespace["__name__"]
+    rebound.__qualname__ = fn.__qualname__
+    return rebound
+
+
+def bind_routes(namespace):
+    """Re-export route symbols and preserve server.py's patchable globals."""
+    namespace = vars(namespace)
+    replacements = {}
+    for module in _ROUTE_MODULES:
+        for name, value in tuple(vars(module).items()):
+            if name.startswith("__") or name in {"get", "post"}:
+                continue
+            if isinstance(value, FunctionType) and value.__globals__ is module.__dict__:
+                rebound = _server_function(value, namespace)
+                replacements[id(value)] = rebound
+                setattr(module, name, rebound)
+                value = rebound
+            namespace[name] = value
+
+    rebound_routes = []
+    for method, path, handler in ROUTE_DEFS:
+        rebound = replacements.get(id(handler))
+        if rebound is None and isinstance(handler, FunctionType):
+            owner = next((module for module in _ROUTE_MODULES
+                          if handler.__globals__ is module.__dict__), None)
+            if owner is not None:
+                rebound = _server_function(handler, namespace)
+        rebound_routes.append((method, path, rebound or handler))
+    ROUTE_DEFS[:] = rebound_routes
+
+
+__all__ = ["ROUTE_DEFS", "get", "post", "bind_routes"]

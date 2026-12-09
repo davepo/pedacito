@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import copy
 import re
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -251,6 +252,27 @@ def sniff_image_format(data: bytes) -> tuple[str, int, int]:
     return "bin", 0, 0
 
 
+def verify_png_asset(path: Path | str) -> str | None:
+    """Validate that ``path`` is a real PNG: magic bytes plus plausible IHDR
+    dimensions. Returns an error string, or None when it is a valid PNG.
+
+    A 130-byte placeholder text file (or any non-PNG bytes, or a truncated
+    header) fails this check instead of passing an existence/content
+    verification that only looked at the path or a substring (WP-8103)."""
+    p = Path(path)
+    try:
+        data = p.read_bytes()
+    except OSError as exc:
+        return f"cannot read {p}: {exc}"
+    fmt, width, height = sniff_image_format(data)
+    if fmt != "png":
+        return (f"{p.name} is not a valid PNG: {len(data)} byte(s) that do "
+                "not start with the PNG magic signature")
+    if width <= 0 or height <= 0:
+        return f"{p.name} has invalid PNG dimensions ({width}x{height})"
+    return None
+
+
 # ------------------------------------------------------ multimodal attachments
 MAX_IMAGE_ATTACH_BYTES = 10 * 1024 * 1024
 MAX_IMAGE_ATTACHMENTS = 4
@@ -473,6 +495,125 @@ _SETUP_MSG = (
     "generate_image tool to the agent."
 )
 
+# GUI/API preset: append deterministic seamless-texture guidance so a
+# generated material tiles edge-to-edge instead of ending in a visible frame.
+SEAMLESS_TEXTURE_GUIDANCE = (
+    "seamless tileable texture, edge-to-edge, no visible borders or seams, "
+    "repeating pattern, seamlessly wrapping edges"
+)
+IMAGE_PRESETS = {
+    "seamless": SEAMLESS_TEXTURE_GUIDANCE,
+    "seamless_texture": SEAMLESS_TEXTURE_GUIDANCE,
+    "seamless_tileable_texture": SEAMLESS_TEXTURE_GUIDANCE,
+    "tileable_texture": SEAMLESS_TEXTURE_GUIDANCE,
+}
+
+# A server out-of-memory response after a resident LLM hogged the same GPU.
+_VRAM_FAILURE_TOKENS = (
+    "out of memory", "out-of-memory", "outofmemory", "oom", "cuda out",
+    "cuda error", "hip error", "vram", "failed to allocate",
+    "memory allocation", "not enough memory", "insufficient memory",
+)
+
+
+def apply_image_preset(prompt: str, preset: str = "") -> str:
+    """Return `prompt` with a named preset's guidance appended exactly once.
+
+    Unknown/empty presets leave the prompt byte-identical. The seamless preset
+    teaches the diffusion model to make a texture whose opposite edges meet,
+    which is what the GUI's 2x2 preview then checks."""
+    text = str(prompt or "")
+    key = str(preset or "").strip().lower().replace("-", "_").replace(" ", "_")
+    guidance = IMAGE_PRESETS.get(key)
+    if not guidance:
+        return text
+    lowered = text.lower()
+    if guidance.lower() in lowered or "seamless tileable" in lowered:
+        return text
+    if not text.strip():
+        return guidance
+    return text.rstrip().rstrip(",.") + ". " + guidance
+
+
+def _looks_like_vram_failure(resp) -> bool:
+    """True for an error response whose body names VRAM/OOM pressure."""
+    try:
+        status = int(getattr(resp, "status_code", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if status not in (400, 500, 502, 503, 507):
+        return False
+    try:
+        text = str(getattr(resp, "text", "") or "").lower()
+    except Exception:
+        return False
+    return any(token in text for token in _VRAM_FAILURE_TOKENS)
+
+
+def _close_quietly(resp) -> None:
+    try:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            close()
+    except Exception:
+        pass
+
+
+def _post_cancellable(endpoint: str, headers: dict, payload: dict,
+                      timeout: float, cancel_event):
+    """POST with a hard wall-clock timeout and Stop-event cancellation.
+
+    `requests` has no cross-thread abort. The request therefore runs on a
+    daemon worker while the caller watches the deadline and the session's
+    cancel event; on Stop (or timeout) the response is closed when it exists
+    and `ImageGenError` is raised immediately, so an agent's Stop never hangs
+    on a slow diffusion server."""
+    result: dict = {}
+
+    def _work():
+        try:
+            result["resp"] = requests.post(endpoint, headers=headers,
+                                           json=payload, timeout=timeout)
+        except BaseException as exc:                # noqa: BLE001 - hand off
+            result["exc"] = exc
+
+    worker = threading.Thread(target=_work, name="imagegen-post", daemon=True)
+    worker.start()
+    limit = float(timeout or 0)
+    deadline = (time.monotonic() + max(0.1, limit)) if limit > 0 else None
+    while True:
+        if cancel_event is not None:
+            try:
+                if hasattr(cancel_event, "is_set"):
+                    cancelled = bool(cancel_event.is_set())
+                elif callable(cancel_event):
+                    cancelled = bool(cancel_event())
+                else:
+                    cancelled = False
+            except Exception:
+                cancelled = False
+            if cancelled:
+                _close_quietly(result.get("resp"))
+                raise ImageGenError(
+                    "image generation cancelled (Stop pressed)")
+        if deadline is None:
+            remaining = 0.05
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _close_quietly(result.get("resp"))
+                raise ImageGenError(
+                    f"image generation timed out after {limit:.0f}s")
+        worker.join(min(0.05, max(0.0, remaining)))
+        if not worker.is_alive():
+            break
+    exc = result.get("exc")
+    if exc is not None:
+        raise ImageGenError(
+            "image endpoint request failed: "
+            f"{type(exc).__name__}: {str(exc)[:200]}")
+    return result.get("resp")
+
 
 def _slug(prompt: str) -> str:
     """A filename-safe slug of the prompt, for the default output name."""
@@ -482,13 +623,16 @@ def _slug(prompt: str) -> str:
 
 def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
                    cfg_scale=None, seed=None, negative_prompt="", profile=None,
-                   root=None, timeout=None, user_out: bool = False) -> dict:
+                   root=None, timeout=None, user_out: bool = False,
+                   cancel_event=None) -> dict:
     """Generate one image and write it into the workspace (or `output_path`).
 
     Returns `{ok, path, rel_path, format, width, height, bytes, elapsed_s,
-    model, profile, base_url, prompt}`. Raises `ImageGenError` when no image
-    profile is configured or the endpoint returns no image; a path outside
-    `root` raises `security.SecurityError`.
+    model, profile, base_url, prompt, vram_handoff, retried}`. Raises
+    `ImageGenError` when no image profile is configured, the endpoint returns
+    no image, the hard timeout expires, `cancel_event` is set, or the server
+    keeps failing after the one VRAM-handoff retry; a path outside `root`
+    raises `security.SecurityError`.
 
     ``user_out=True`` (the CLI's explicit ``--out``) trusts the user's path:
     an absolute path or a parent directory is written verbatim. The
@@ -505,24 +649,45 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
         root = getattr(cfg, "_root", None) or Path.cwd()
     resolved_root = Path(root).expanduser().resolve()
 
-    # A local image server shares the GPU with the chat server(s): evict any
-    # other resident local model first (best-effort, never fatal).
-    if getattr(pcfg, "auto_evict_servers", True):
-        try:
-            if _is_local_server(pcfg):
-                from . import servers
-                servers.evict_other_local_servers(
-                    str(getattr(pcfg, "active_profile", "") or "") or pcfg.base_url,
-                    pcfg)
-        except Exception:
-            pass
-
     model = str(getattr(pcfg, "model", "") or "").strip()
     base_url = str(getattr(pcfg, "base_url", "") or "").strip()
     if not model or not base_url:
         raise ImageGenError(
             "The image profile is missing a model id or base_url. Set both in "
             f"the [profiles.{profile_name}] table (model and base_url).")
+
+    try:
+        local_server = bool(_is_local_server(pcfg))
+    except Exception:
+        local_server = False
+    auto_evict = bool(getattr(pcfg, "auto_evict_servers", True))
+
+    # A local image server shares the GPU with the chat server(s): evict any
+    # other resident local model first (best-effort, never fatal).
+    if auto_evict and local_server:
+        try:
+            from . import servers
+            servers.evict_other_local_servers(
+                str(getattr(pcfg, "active_profile", "") or "") or base_url,
+                pcfg)
+        except Exception:
+            pass
+
+    # Lemonade can keep a text LLM resident on the very same endpoint. Its
+    # weights are still in VRAM when the diffusion recipe starts, which is the
+    # classic in-process OOM handoff failure. Evict that resident set first.
+    vram_handoff = ""
+    same_server_eviction = None
+    if auto_evict and local_server:
+        try:
+            from . import servers
+            same_server_eviction = servers.evict_resident_llms_for_image(
+                base_url, model, pcfg)
+            if same_server_eviction.get("evicted"):
+                vram_handoff = str(
+                    same_server_eviction.get("message") or "")
+        except Exception:
+            same_server_eviction = None
 
     # D14 / H7: the model-called image tool is gated by the unified policy
     # engine (network to the image endpoint, write to the output path). The
@@ -566,10 +731,34 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
     t0 = time.time()
 
     def _post(payload: dict):
-        return requests.post(endpoint, headers=headers, json=payload,
-                             timeout=timeout)
+        return _post_cancellable(endpoint, headers, payload, timeout,
+                                 cancel_event)
+
+    vram_retried = False
+
+    def _vram_retry() -> None:
+        """One eviction + retry after the server answered with an OOM."""
+        nonlocal vram_handoff, vram_retried
+        if vram_retried:
+            return
+        vram_retried = True
+        message = ""
+        if auto_evict and local_server:
+            try:
+                from . import servers
+                info = servers.evict_resident_llms_for_image(
+                    base_url, model, pcfg)
+                message = str((info or {}).get("message") or "")
+            except Exception:
+                message = ""
+        suffix = "retried once after an out-of-memory response"
+        vram_handoff = f"{message}; {suffix}" if message else (
+            f"VRAM handoff: {suffix}")
 
     resp = _post(body)
+    if _looks_like_vram_failure(resp):
+        _vram_retry()
+        resp = _post(body)
     if resp.status_code in (400, 422) and any(
             k in body for k in ("steps", "cfg_scale", "seed",
                                 "negative_prompt", "response_format")):
@@ -578,12 +767,17 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
                     if k not in ("steps", "cfg_scale", "seed",
                                  "negative_prompt", "response_format")}
         resp = _post(stripped)
+        if _looks_like_vram_failure(resp) and not vram_retried:
+            _vram_retry()
+            resp = _post(stripped)
 
     if resp.status_code != 200:
         try:
             detail = str(resp.text or "")[:300]
         except Exception:
             detail = ""
+        if vram_handoff:
+            detail = f"{detail}; {vram_handoff}"
         raise ImageGenError(
             f"image endpoint returned HTTP {resp.status_code} "
             f"for '{model}': {detail}")
@@ -671,4 +865,7 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
         "profile": profile_name or "",
         "base_url": base_url,
         "prompt": str(prompt or ""),
+        "vram_handoff": vram_handoff,
+        "retried": bool(vram_retried),
+        "same_server_eviction": same_server_eviction,
     }

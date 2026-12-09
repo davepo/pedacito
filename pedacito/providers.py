@@ -60,6 +60,7 @@ class ProviderCapabilities:
     stream_resume: bool | None = None
     probed_at: float = 0.0
     source: str = "unverified"
+    thinking_spec: dict | None = None
 
     def to_dict(self) -> dict:
         """Serializable, redacted metadata (never prompts or credentials)."""
@@ -76,6 +77,7 @@ class ProviderCapabilities:
             "stream_resume": self.stream_resume,
             "probed_at": float(self.probed_at or 0.0),
             "source": self.source,
+            "thinking_spec": self.thinking_spec,
         }
 
     @classmethod
@@ -87,7 +89,7 @@ class ProviderCapabilities:
             "native_tools", "parallel_tools", "json_schema",
             "reasoning_blocks", "vision", "cache_mode",
             "context_tokens", "output_tokens", "idempotency",
-            "stream_resume",
+            "stream_resume", "thinking_spec",
         ):
             values[name] = data.get(name)
         try:
@@ -158,6 +160,7 @@ class Provider:
     local: bool = False
     gateway_only: bool = False
     economics: ProviderEconomics = field(default_factory=ProviderEconomics)
+    thinking_spec: dict | None = None
 
     @property
     def native(self) -> bool:
@@ -722,6 +725,86 @@ def provider_by_id(provider_id: str) -> Provider | None:
     key = str(provider_id or "").strip().lower()
     key = _PROVIDER_ID_ALIASES.get(key, key)
     return _BY_ID.get(key)
+
+
+# Hosted/local runtime wire hints for thinking controls. A local runtime defers
+# the model's actual capability (mode/levels) to the family DB, live server
+# metadata or a verified model card; this table only names *how* the server
+# would carry the toggle when the model is known to support one.
+_LOCAL_THINKING_WIRE_HINT = {
+    "ollama": "ollama_think",
+    "lemonade": "server_toggle_only",
+    "lemond": "server_toggle_only",
+    "llamacpp": "server_toggle_only",
+    "lmstudio": "server_toggle_only",
+    "vllm": "chat_template_kwargs",
+    "mlx-lm": "chat_template_kwargs",
+    "sglang": "chat_template_kwargs",
+    "local": "server_toggle_only",
+}
+
+
+def provider_thinking_spec(provider_id_or_url: str = "",
+                           model: str = "") -> dict | None:
+    """The thinking spec for a hosted provider / local runtime, or ``None``.
+
+    Accepts either a provider id (``"deepseek"``) or a base URL. A
+    provider-specific hosted model resolves accurately (deepseek-chat vs
+    deepseek-reasoner; gemini-2.5/3/4; qwen4-max vs qwen3.8-flash; o3/o4/gpt-5
+    vs gpt-4o). An explicit ``thinking_spec`` on the ``Provider`` or its
+    ``ProviderCapabilities`` wins first. Local runtimes return a partial spec
+    (empty ``mode``) that carries the server's ``wire_hint`` while deferring
+    the model's capability to a higher layer.
+    """
+    pid = str(provider_id_or_url or "").strip().lower()
+    provider = provider_by_id(pid) if pid else None
+    if provider is None:
+        provider = provider_for(provider_id_or_url)
+    if provider is not None and provider.thinking_spec:
+        return dict(provider.thinking_spec)
+    if provider is not None and provider.capabilities.thinking_spec:
+        return dict(provider.capabilities.thinking_spec)
+    pid = provider.id if provider is not None else pid
+    m = str(model or "").lower()
+    hint = _LOCAL_THINKING_WIRE_HINT.get(pid)
+    if hint:
+        return {"mode": "", "levels": (), "default": "default",
+                "wire_hint": hint}
+    if pid == "gemini":
+        return {"mode": "levels",
+                "levels": ("off", "low", "medium", "high", "xhigh"),
+                "default": "medium", "wire_hint": "gemini_thinking_config"}
+    if pid == "deepseek":
+        if "deepseek-chat" in m:
+            return {"mode": "none", "levels": (), "default": "none",
+                    "wire_hint": "none"}
+        return {"mode": "toggle", "levels": ("off", "on"), "default": "on",
+                "wire_hint": "deepseek_toggle"}
+    if pid == "qwen":
+        return {"mode": "toggle", "levels": ("off", "on"), "default": "on",
+                "wire_hint": "dashscope_enable_thinking"}
+    if pid == "zai":
+        return {"mode": "toggle", "levels": ("off", "on"), "default": "on",
+                "wire_hint": "zai_thinking"}
+    if pid == "moonshot":
+        if any(tok in m for tok in ("kimi-k2-thinking", "kimi-k2", "kimi-k3")):
+            return {"mode": "toggle", "levels": ("off", "on"), "default": "on",
+                    "wire_hint": "chat_template_kwargs"}
+        return {"mode": "none", "levels": (), "default": "none",
+                "wire_hint": "none"}
+    if pid == "openai":
+        if any(tok in m for tok in ("o1", "o3", "o4", "gpt-5", "gpt-6",
+                                    "codex")):
+            return {"mode": "levels",
+                    "levels": ("off", "low", "medium", "high", "xhigh"),
+                    "default": "medium", "wire_hint": "reasoning_effort"}
+        return {"mode": "none", "levels": (), "default": "none",
+                "wire_hint": "none"}
+    if pid == "anthropic":
+        return {"mode": "levels",
+                "levels": ("off", "low", "medium", "high"),
+                "default": "medium", "wire_hint": "anthropic_thinking"}
+    return None
 
 
 def _provider_for_cfg(base_url: str, model: str, cfg) -> Provider:
@@ -1506,3 +1589,110 @@ def profile_overrides(base_url: str, model: str = "") -> dict:
     if not p.native_tool_choice:
         out["tool_mode"] = "grammar"
     return out
+
+
+# --- wire-field contract (WP-8110) -------------------------------------------
+#
+# A provider-specific request field sent to a strict OpenAI-compatible endpoint
+# (or proxy) is a guaranteed HTTP 400. This contract names the fields that are
+# safe to emit per provider, and ``strip_unsupported_wire_fields`` removes the
+# ones that must never leak. The request builders in ``llm/`` already gate
+# every field; this is the single declarative safety net the tests assert.
+
+# `cache_control` is Anthropic's prompt-cache marker. DashScope's
+# OpenAI-compatible shim also accepts it; no other hosted/local surface does.
+_CACHE_CONTROL_PROVIDER_IDS = frozenset({"anthropic", "qwen"})
+
+# Hosted providers whose OpenAI-compatible surface accepts the local
+# `chat_template_kwargs` spellings (DeepSeek/Qwen/GLM/Kimi families honour
+# `thinking` / `enable_thinking` as template kwargs on their compatible shim).
+_TEMPLATE_KWARG_PROVIDER_IDS = frozenset({"deepseek", "qwen", "moonshot", "zai"})
+
+# Reasoning/effort wire fields each provider's OpenAI-compatible surface knows.
+# "reasoning_effort" is the OpenAI/DeepSeek/Cerebras top-level key;
+# "enable_thinking" is DashScope's spelling; "thinking" is DeepSeek/Kimi's
+# object/kwarg. An entry absent from this table means "send no field".
+_REASONING_FIELD_BY_PROVIDER: dict[str, tuple[str, ...]] = {
+    "openai": ("reasoning_effort",),
+    "deepseek": ("thinking",),
+    "qwen": ("enable_thinking", "thinking_budget"),
+    "moonshot": ("thinking",),
+    "zai": ("thinking",),
+    "cerebras": ("reasoning_effort",),
+    "groq": ("reasoning_effort",),
+    "mistral": ("reasoning_effort",),
+    "openrouter": ("reasoning_effort",),
+}
+
+
+def cache_control_allowed(provider_id: str) -> bool:
+    """True when ``cache_control`` markers may be sent to `provider_id`."""
+    return str(provider_id or "").strip().lower() in _CACHE_CONTROL_PROVIDER_IDS
+
+
+def reasoning_fields_for(provider_id: str) -> tuple[str, ...]:
+    """The reasoning/effort wire fields a hosted provider's compatible surface
+    accepts, else the empty tuple (send none)."""
+    return _REASONING_FIELD_BY_PROVIDER.get(
+        str(provider_id or "").strip().lower(), ())
+
+
+def _strip_cache_control(payload: dict) -> dict:
+    """Return `payload` with ``cache_control`` markers removed.
+
+    The caller's message objects are never mutated: a message (or a content
+    part) that carries a marker is replaced with a copy, and the messages list
+    is rebuilt only when something was actually removed."""
+    out = dict(payload)
+    out.pop("cache_control", None)
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return out
+    rebuilt = False
+    new_messages: list = []
+    for message in messages:
+        if not isinstance(message, dict):
+            new_messages.append(message)
+            continue
+        stripped_message = None
+        if "cache_control" in message:
+            stripped_message = dict(message)
+            stripped_message.pop("cache_control", None)
+        content = (stripped_message or message).get("content")
+        if isinstance(content, list):
+            new_content: list = []
+            changed = False
+            for part in content:
+                if isinstance(part, dict) and "cache_control" in part:
+                    changed = True
+                    part = dict(part)
+                    part.pop("cache_control", None)
+                new_content.append(part)
+            if changed:
+                if stripped_message is None:
+                    stripped_message = dict(message)
+                stripped_message["content"] = new_content
+        if stripped_message is not None:
+            rebuilt = True
+            new_messages.append(stripped_message)
+        else:
+            new_messages.append(message)
+    if rebuilt:
+        out["messages"] = new_messages
+    return out
+
+
+def strip_unsupported_wire_fields(payload: dict, provider_id: str = "") -> dict:
+    """Return an OpenAI-compatible ``payload`` with provider-only fields removed.
+
+    ``cache_control`` markers are stripped unless the provider is Anthropic (or
+    DashScope's compatible shim). Everything else -- the thinking kwargs, the
+    reasoning-effort key -- is already gated per provider/family by the request
+    builders, and is left untouched here.
+
+    This is a defensive net so a strict endpoint or generic proxy never 400s on
+    a leaked ``cache_control`` marker (the one field that is Anthropic's alone).
+    """
+    if str(provider_id or "").strip().lower() not in _CACHE_CONTROL_PROVIDER_IDS:
+        return _strip_cache_control(payload)
+    return dict(payload)

@@ -701,7 +701,7 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
             # block that did not land means the reply was not clean, even if a
             # gather action or a repair produced the right file anyway.
             blocks_ok = all(r.ok for r in tr.results)  # vacuous when gather-only
-            ok_edit = bool(tr.applied and blocks_ok and _edit_ok(task, tmp))
+            ok_edit = bool(getattr(tr, "settled", tr.applied) and blocks_ok and _edit_ok(task, tmp))
             row["edit_ok"] = ok_edit
             row["answer_blocks"] = len(tr.results)
             row["gather_only"] = bool(ok_edit and not tr.results)
@@ -1990,3 +1990,17 @@ def _scorecard_metadata(cfg, seeds: list) -> dict:
         "taxonomy_version": TAXONOMY_VERSION,
         "metrics_version": METRICS_VERSION,
     }
+
+
+def run_routing_benchmark(**kwargs) -> dict:
+    """Run the EN/ES routing A/B benchmark (thin ``pedacito eval`` entry point).
+
+    Delegates to :func:`pedacito.routing_benchmark.run_routing_ab_benchmark`,
+    which is imported lazily so ``import pedacito.evalrun`` never loads the
+    benchmark corpus, ``model2vec`` or ``numpy``. Accepts the same keyword
+    arguments (``model_name``, ``threshold``, ``backend``, ``router``,
+    ``items``) and returns the same report dict.
+    """
+    from .routing_benchmark import run_routing_ab_benchmark
+
+    return run_routing_ab_benchmark(**kwargs)

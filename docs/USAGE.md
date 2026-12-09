@@ -73,7 +73,7 @@ Pedacito's interface is available in English and Spanish, and in community trans
 | **Hosted provider presets** | One-click setup for Claude, ChatGPT, DeepSeek, Qwen, Gemini, and OpenRouter. Keys can come from an environment variable instead of the config file | [Configure](CONFIG.md#configure) |
 | **Role routing** | Send planner, verifier, or escalation work to a different profile, per job or per project | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#hybrid-local--cloud-role-routing) |
 | **Auto-Tune wizard** | Answer four questions about your hardware and codebase, preview the budgets, then apply them | [../QUICKSTART.md](../QUICKSTART.md#part-a-the-gui) |
-| **Per-profile thinking** | Turn reasoning on or off for each model profile, from the GUI or `disable_thinking` | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#thinking-per-profile) |
+| **Per-profile thinking** | Control reasoning per profile in **Settings → Profiles**, per session tab in the GUI topbar **Think** selector, or per run with `--think` / `profile:level` / `/think` | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#thinking-per-profile) |
 | **Model benchmarks** | Eight small projects with a hidden holdout rubric, scored per profile — including `sqlite_ledger_cli`, `canvas_3d_viewer`, and a parametric SVG drawing test whose result is shown inline — so you can compare models on your own hardware | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#compare-models-with-the-diagnostic-benchmarks) |
 | **Prompt architect** | `✦ Refine Prompt` turns a one-line idea into a repo-aware spec with locked file targets and interface signatures. `↶ Undo Refine` restores your text | [../TECHNIQUES.md](../TECHNIQUES.md#17-the-promptspec-architect) |
 | **Interface contracts** | Auto locks the project's public signatures into every step, and checks cross-file imports and call arity before the tests run | [../TECHNIQUES.md](../TECHNIQUES.md#18-contract-first-interface-locking--cross-file-verification) |
@@ -126,8 +126,10 @@ dependencies, so it works offline. It runs the same engine as the commands.
 - **Changes** show proposed edits as old and new code side by side, with
   per-file accept, reject, or hand edits.
 - **Permission requested** dialogs pause a run when the model asks for web
-  access, a package install, an unapproved shell command, or a sensitive file.
-  See [Safety and trust](SECURITY.md).
+  access, a package install, an unapproved shell command, a sensitive file, an
+  external file write (diff-gated, with target path, before/after diff, and
+  preimage backup for `/undo`), or local service access (scoped CLI and exact
+  `localhost:<port>` loopback bridging). See [Safety and trust](SECURITY.md).
 - **Settings** edits your profiles, every setting, the Auto-Tune wizard, named
   MCP servers, and the raw config file, without deleting your comments.
 - **Benchmarks** runs the eight diagnostic projects (including `sqlite_ledger_cli`
@@ -180,7 +182,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito audit [PROJECT] [--offline] [--fix ID ...] [--severity LEVEL] [--max-cost USD] [--max-minutes M] [--json]` | Security review: a deterministic pre-scan (`--offline` makes zero model calls), then the multi-agent security-review DAG. `--fix` applies only the selected findings, inside an isolated git worktree. See [Security audit with pdc audit](#security-audit-with-pdc-audit) |
 | `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--scope project\|user] [--prompt TEXT \| --from-chat] [--dry-run] [--json]` | Creator Mode: write a validated skill, command, hook or codemod package, then audit and evaluate it before reload. See [Creator Mode and create-skill](#creator-mode-and-create-skill) |
 | `pedacito package eval NAME_OR_PATH [--offline \| --live] [--tasks ID ...] [--json]` | Alias of `pedacito pkg`: benchmark a package's prompt cost and trigger behaviour (see [Skill doctor and package eval](SKILLS_AND_TOOLS.md#skill-doctor-and-package-eval)) |
-| `pedacito gui [PROJECT]` | Open the browser control panel (or the native pywebview desktop shell when `pedacito[desktop]` is installed; `--browser` forces the browser, `--desktop` requests the shell) |
+| `pedacito gui [PROJECT]` | 2-tier launch: open the native PySide6 desktop shell when `pedacito[desktop]` is installed (Tier 1), or fall back to the default browser control panel (Tier 2; `--browser` forces the browser, `--desktop` requests the shell, `--no-open` prints the URL only) |
 | `pedacito setup [--offline BUNDLE_DIR] [--non-interactive] [--runtime NAME] [--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]` | Guided first-run wizard: probe hardware (labeling unknown VRAM `"unknown"`), recommend offline `tiny`/`small`/`medium` models, run consent-gated `models pull`/`serve`, write config, auto-calibrate, and run an optional smoke task. `--offline` verifies a bundle first, uses no server discovery, skips pull/serve/calibration, and pins `check_for_updates = false` plus `auto_refresh_model_catalog = false` for zero network calls |
 | `pedacito bundle create OUT_DIR [--include-wheels] [--json]` | Build an air-gapped bundle: docs, EN/ES locales, parser grammar metadata, prompt/model pack metadata and optional local wheels, with a SHA-256 `bundle-manifest.json` |
 | `pedacito bundle verify BUNDLE_DIR [--json]` | Verify a bundle's schema, path containment, symlink/junction refusal, file set and every SHA-256 digest. Exit 0 valid, 1 invalid |
@@ -214,6 +216,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito sessions [list\|search\|rename\|pin\|unpin\|archive\|unarchive\|gc\|prune-worktrees\|worktree] [TARGET] [VALUE] [--json]` | Find and manage SessionStore sessions: list (default), full-text search, rename, pin, archive, retention `gc`, and worktree merge-back. Bare `pedacito sessions` with no action still lists the live daemon/background sessions, as `pedacito agents list`. See [`sessions`](#sessions-find-pin-archive-and-clean-up) |
 | `pedacito workflow list\|validate\|run\|resume\|status [TARGET\|RUN_ID] [--root DIR] [--json]` | Resumable agent workflow DAGs from `.pedacito/workflows/` (inert TOML or stdlib YAML subset): declarative personas, goal loops, bounded parallel helpers and blackboard handoffs, with one shared cost/time budget and atomic redacted state per node. `run` also takes `--config`, `--profile`, `--max-cost USD` and `--max-minutes N`; `list --personas` adds the personas. See [Agent workflows](#agent-workflows) |
 | `pedacito workspace init [--force]\|list\|status\|index [--root DIR] [--json]` | Multi-repo/monorepo workspace: `list` discovers in-tree members (`pyproject.toml`, `package.json` workspaces, `Cargo.toml`, `go.work`) and trusted external roots from `.pedacito/workspace.toml` or `workspace_roots`; `index` builds each root's index without summaries and prints the counts; `init` writes a starter manifest (`--force` overwrites it). External roots and per-package policies are trust-gated and can only narrow the workspace policy. See [Multi-repo workspaces](#multi-repo-workspaces) |
+| `pedacito campaign plan\|approve\|run\|resume\|status\|list\|report\|self-check [GOAL\|CAMPAIGN_ID]` | Plan-first multi-work-package campaigns. `plan` builds the WP DAG (dependencies, mutex locks, tiers, test commands) and saves an unapproved journal under `.pedacito/campaigns/`; `approve` unlocks it; `run` executes through `CampaignRunner` (never reruns applied WPs on `resume`); `status`/`report` show per-WP checkpoints, spend/elapsed ledger and the handoff report. `--channels NAME` relays gate, WP-failure and completion alerts; `--allow-unsafe-self-edit` is required for an editable in-place self-hosting campaign. The full guide, with the live cockpit and manual takeover, is [CAMPAIGNS.md](CAMPAIGNS.md) |
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Local cron tasks (no OS registration). `add --id NAME --cron '0 3 * * *' --project . -t '...'`; every triggered run is worktree-isolated, D14 sandbox-gated and budget-capped (`--max-cost`, `--max-minutes`) |
 | `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--max-cost 0.50] [--max-minutes 5] [--once [--wait]] [--json]` | Debounced file-triggered tasks. The `os.scandir` snapshotter skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, sensitive files and symlinks; each run uses the same worktree + sandbox + budget guard. `--once` is an instant script/CI check (`"waited": false` in JSON); `--once --wait` polls until the first matching change or `--max-minutes`, then fires once and exits |
 | `pedacito how "..."` | Built-in help for the CLI, the GUI, and settings |
@@ -442,9 +445,13 @@ verdict. Pick a run in the Run selector (Last run is the default), filter by kin
 (LLM, Tools, Gates, Compaction, Errors), or search spans, payloads and hashes.
 
 Each span shows its timing, token counts and the KV prefix boundary, which marks
-where the cached prompt prefix ends. The payload is redacted before display. The
-view reads local logs only and makes no model call. **Debug Report** saves a
-redacted report that you copy or share yourself; nothing is sent.
+where the cached prompt prefix ends. When orchestrator or user-directed thinking
+policy ran, the Trace header also shows the **Thinking policy** card (`thinking_policy`
+and per-work-package `thinking_decisions`, including requested vs. effective level,
+`max_thinking_level` clamping, override status, and `gate:thinking_policy` spans).
+The payload is redacted before display. The view reads local logs only and makes no
+model call. **Debug Report** saves a redacted report that you copy or share yourself;
+nothing is sent.
 
 ### Creator Mode and create-skill
 
@@ -552,19 +559,33 @@ transcript. It needs at least 100 columns; `/diff off` closes it, and a plain
 `/diff` prints the diff as text. On an empty prompt, `Esc` restores your last sent
 message into the editor for correction.
 
-### Reasoning effort: `--effort`, `/effort` and `model:effort`
+### Thinking level & reasoning effort: `--think`, `profile:level`, `/think`, and GUI controls
 
-Effort is one scale across the CLI, the TUI and the GUI: `default`, `off`,
-`minimal`, `low`, `medium`, `high` or `max`. `default` sends no
-`reasoning_effort` field at all. Set it per run with `--effort LEVEL` on run
-commands, with `/effort LEVEL` in the TUI, or with the Effort selector in the GUI
-composer. You can also put a recognised effort as a trailing suffix on the model
-id, such as `my-model:high`; an unrecognised suffix stays part of the model name.
-Precedence is CLI, then inline suffix, then the `reasoning_effort` setting.
+Pedacito unifies thinking across the CLI, TUI, and GUI using the canonical scale
+`default`, `off`, `on`, `low`, `medium`, `high`, and `xhigh` (`--effort` and
+`/effort` remain compatible aliases accepting `minimal`/`max`):
 
-`max_effort_level` (default `high`) is a strict ceiling on all of these, and a
-request above it is clamped down to the ceiling. See
-[CONFIG.md](CONFIG.md#unified-policy--capability-sandbox-permission_mode-approval_policy-policy_file).
+- **GUI topbar Think selector.** A compact **Think** dropdown sits directly beside
+  the topbar **Profile** selector. It populates **only** the levels valid for the
+  active tab's model (`N/A` disabled for `none` models, `Default / Off / On` for
+  toggle models, omitting `Off` for always-on models such as `gpt-oss` / `Inkling`,
+  and full levels for multi-level models) and surfaces honest server hints (such as
+  LM Studio server-side toggles or llama-server `--reasoning on/off`) in its tooltip.
+  Changing it calls `POST /api/thinking` for **only the active tab** without mutating
+  `config.toml` or sibling tabs.
+- **GUI Settings → Profiles.** Under **Reasoning & Execution Overrides**, configure
+  each profile's `thinking_level` (filtered to that profile's model capabilities),
+  `max_thinking_level`, and `allow_orchestrator_thinking_override`.
+- **CLI & inline suffixes.** Pass `--think LEVEL` (or `--no-think` / `--effort LEVEL`),
+  or append `:level` to `--profile NAME:LEVEL` or `--model MODEL:LEVEL` (for
+  example `--profile deepseek:high` or `qwen3:32b:off`; version/quant tags such as
+  `qwen3:32b` are preserved).
+- **TUI.** Use `/think [default|off|on|low|medium|high|xhigh]` (or `/effort LEVEL`).
+- **Ceiling & orchestrator policy.** `max_thinking_level` (default `high`) caps every
+  request. When `allow_orchestrator_thinking_override = true`, user directives
+  (e.g. *"use low thinking for routine WPs and high for security review"*) and task
+  complexity policy adjust thinking within that ceiling. See
+  [CONFIG.md](CONFIG.md#unified-thinking-capability-system-thinking_level-max_thinking_level-allow_orchestrator_thinking_override).
 
 ### Model cycling: `Ctrl+P` and `Ctrl+L`
 
@@ -1301,15 +1322,43 @@ The footer updates after every model call and event: a green/amber/red
 session **Burn Rate** (token burn rate), `Speed: 44.2 tok/s (avg 41.8 tok/s)`,
 KV cache hit rate, fold count, and `Active: <profile> [<role>/<specialty>]` with `$cost`
 when priced. `pedacito tui` registers the live permission broker, so an untrusted
-MCP tool, sensitive file read or shell command asks in the prompt bar:
-`y` allows once, `a` allows that key for the session, `n` denies.
+MCP tool, sensitive file read, external file write, local service command or shell
+command asks in the prompt bar: `y` allows once, `s` (or `a`) allows for the session,
+`w` always allows an eligible external folder, and `n` denies.
+
+#### External host-app edits, `/undo` and local services
+
+When an interactive task needs to update a host-app config file outside the project
+(or talk to a local daemon like Lemonade or Ollama):
+
+- **Diff-gated external writes (`CAT_EXTERNAL_WRITE`).** The GUI, TUI and RPC
+  prompt shows the exact resolved target path and a scrubbed before/after unified
+  diff. Choose **Allow This Edit** (`allow_once`), **Allow Folder for Session**
+  (`allow_session`), **Always Allow Folder** (`allow_always` — saved per-project
+  to user state, never to `.pedacito.toml`), or **Deny & Redirect**. Both
+  `allowed_read_roots` and `allowed_write_roots` are **user-only**
+  (`USER_ONLY_FIELDS`) and are ignored from repository `.pedacito.toml` files.
+- **Host Denylist.** Sensitive credential stores (`~/.ssh`, `~/.aws`, `~/.gnupg`,
+  OS keychains, `~/.config/pedacito`), shell/PowerShell startup profiles, system
+  directories (`/etc/sudoers`, `/usr`, `C:/Windows`), and overly broad roots
+  (`/`, `~`, drive roots) are hard-blocked from `Always Allow`, session-folder
+  caching, and pre-approval.
+- **External `/undo` backups.** Every approved external write records a preimage
+  backup under `USER_STATE_DIR/external_backups/` first (failing closed if backup
+  fails). `/undo` (CLI, TUI and GUI Restore) reverts the latest external edit
+  alongside the project checkpoint.
+- **Local service bridging (`CAT_LOCAL_SERVICE`).** Commands targeting local
+  admin CLIs (`lemonade`, `ollama`, `docker`, etc.) or `localhost:<port>` prompt
+  with the exact CLI and port(s), bridging only the approved loopback ports and
+  command-referenced external-write folders inside the OS sandbox. See
+  [Safety and trust](SECURITY.md).
 
 Slash commands: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`,
 `/auto! GOAL`, `/plan [GOAL]`, `/consolidate` (`/compact`), `/profile [NAME]`,
-`/profiles`, `/model ID`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [on|off]`,
+`/profiles`, `/model ID`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [default|off|on|low|medium|high|xhigh]`,
 `/effort [default|off|minimal|low|medium|high|max]`, `/creative [on|off|auto]`, `/servers`,
 `/unload [NAME]`, `/apply [on|off]`, `/verify on|off|status`, `/skills`,
-`/skill NAME`, `/skill-doctor`, `/btw QUESTION` (`/btw` reopens, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme`, `/pin`, `/rules`,
+`/skill NAME`, `/skill-doctor`, `/btw QUESTION` (`/btw` reopens, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme` (`/theme high-contrast [on|off]`), `/pin`, `/rules`,
 `/hybrid`, `/arena`, `/diff [pane|live|off]`, `/expand [N|all]`, `/collapse [N|all]`, `/git [status|stage PATH|unstage PATH|commit
 [MSG]|branch NAME]`, `/checkpoints`, `/undo`, `/checkout ID`, `/run`,
 `/fix`, `/image PROMPT`, `/update`, `/reset`, `/sidebar`, `/scroll up|down|top|bottom|N`,
@@ -1318,7 +1367,8 @@ task and runs through the normal gather/edit/verify loop. `/creative on` forces
 the Builder persona for every task, `auto` (the default) detects design tasks,
 `off` keeps surgical edits everywhere; `/verify` controls the post-edit
 verification command (see [the three tiers](#the-three-verification-tiers-as-shipped));
-`/status` shows the current state.
+`/status` shows the current state, including the semantic router (on or off,
+backend, model, threshold, package status) and the last routing decision.
 
 ### SessionStore, branching and resume
 
@@ -1986,7 +2036,10 @@ applied globally or to one profile), **MCP Servers** (add, edit, test, enable,
 trust and delete named `[mcp_servers.<name>]` servers), and **Raw file /
 reset**. With no config at all, a first-run form (with *Find servers* for LM
 Studio/Ollama) builds one. A project config's execution settings stay ignored
-until you trust it (*Review & trust…*, the same as `pedacito trust`).
+until you trust it (*Review & trust…*, the same as `pedacito trust`). The
+**Semantic router (CPU, optional)** card at the top of **All settings** turns the
+CPU semantic router on, picks its model and sets its threshold, and shows whether
+`pedacito[router]` is installed; see [the CPU semantic router](CONFIG.md#optional-cpu-semantic-router-semantic_router_).
 
 How it stays safe: it refuses requests with a foreign `Host`/`Origin`, accepts
 only JSON `POST`s, sends a strict Content-Security-Policy, and serves a project's

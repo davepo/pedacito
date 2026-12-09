@@ -17,16 +17,14 @@ hundreds of existing tool/loop tests are untouched.
 from __future__ import annotations
 
 import fnmatch
-import os
 import posixpath
 import re
-import shlex
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import session_ctx
+from . import proc, session_ctx
 
 PERMISSION_MODES = ("plan", "ask", "accept-edits", "workspace-write", "danger")
 APPROVAL_POLICIES = ("ask", "never", "auto-safe", "auto-classified")
@@ -350,7 +348,7 @@ def _command_tokens(command: str) -> list[str]:
     if not cmd:
         return []
     try:
-        argv = shlex.split(cmd, posix=(os.name != "nt"))
+        argv = proc.split_command(cmd)
     except ValueError:
         argv = cmd.split()
     return [str(a) for a in argv if str(a) != ""]

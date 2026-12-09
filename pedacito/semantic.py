@@ -29,6 +29,7 @@ import json
 import math
 import re
 import sys
+import threading
 from pathlib import Path
 
 from .llm import LLMError
@@ -48,8 +49,25 @@ RRF_K = 60
 # Endpoints that cannot serve embeddings (e.g. Lemonade's llama.cpp backend
 # without --embeddings returns 501; a wrong embedding_model returns 400/404).
 # Remembered per process, keyed by endpoint + model, so later greps fail fast
-# instead of re-embedding everything and failing again.
+# instead of re-embedding everything and failing again. Bounded so a
+# long-running daemon/GUI that probes many endpoints never leaks entries.
 _DISABLED: dict[tuple[str, str], str] = {}
+_DISABLED_MAX = 256
+# WP-8102 (F1): every `_DISABLED` read/mutation is guarded so concurrent
+# `_ensure` calls and `reset_disabled` can never race the dict (a clear/pop
+# during another thread's `in`/`[]` raises "dictionary changed size").
+_DISABLED_LOCK = threading.Lock()
+
+
+def reset_disabled(endpoint_key: tuple[str, str] | None = None) -> None:
+    """Evict the remembered permanent-embedding-failure set -- one key, or all
+    of them on session/project close -- so a long-lived process does not hold
+    every failed endpoint+model pair in memory."""
+    with _DISABLED_LOCK:
+        if endpoint_key is None:
+            _DISABLED.clear()
+        else:
+            _DISABLED.pop(endpoint_key, None)
 
 
 def _endpoint_key(cfg, model: str) -> tuple[str, str]:
@@ -101,10 +119,14 @@ def _load_cache(root, model: str) -> dict[str, list[float]]:
 
 def _save_cache(root, model: str, vectors: dict[str, list[float]]) -> None:
     p = _cache_path(root)
+    payload = {"model": model, "vectors": vectors}
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({"model": model, "vectors": vectors}),
-                     encoding="utf-8")
+        # WP-8102: write embeddings.json atomically (temp file + os.replace)
+        # under a per-path lock, so a concurrent reader never observes torn
+        # JSON and a concurrent writer never loses an update.
+        from . import workspace
+        workspace.atomic_update_json(p, lambda _old: payload)
     except OSError as e:                       # pragma: no cover - disk full
         print(f"[semantic] could not save embedding cache: {e}", file=sys.stderr)
 
@@ -139,8 +161,10 @@ def _ensure(index, cfg, client, verbose: bool = False, units=None
     None means every indexed unit (the standalone `search()` mode)."""
     model = model_name(cfg)
     key = _endpoint_key(cfg, model)
-    if key in _DISABLED:
-        raise LLMError(_DISABLED[key])
+    with _DISABLED_LOCK:
+        disabled = _DISABLED.get(key)
+    if disabled:
+        raise LLMError(disabled)
     vectors = _load_cache(index.root, model)
     # Source is hydrated lazily: only units with no cached vector are read.
     missing = []
@@ -163,11 +187,17 @@ def _ensure(index, cfg, client, verbose: bool = False, units=None
             embedded = client.embed([_unit_text(c) for c in group])
         except LLMError as e:
             if _permanent_embedding_failure(str(e)):
-                _DISABLED[key] = (
-                    "semantic search disabled for this run: the server "
-                    f"cannot embed with {model} ({str(e)[:240]}). Start the "
-                    "server with embeddings support (llama.cpp: "
-                    "`--embeddings`) or set semantic_search = false.")
+                with _DISABLED_LOCK:
+                    if key not in _DISABLED and len(_DISABLED) >= _DISABLED_MAX:
+                        try:
+                            _DISABLED.pop(next(iter(_DISABLED)))
+                        except (StopIteration, KeyError):
+                            pass
+                    _DISABLED[key] = (
+                        "semantic search disabled for this run: the server "
+                        f"cannot embed with {model} ({str(e)[:240]}). Start the "
+                        "server with embeddings support (llama.cpp: "
+                        "`--embeddings`) or set semantic_search = false.")
             raise
         if len(embedded) != len(group):
             raise LLMError(

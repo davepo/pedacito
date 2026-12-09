@@ -176,10 +176,20 @@ _EXTRA_FIELD_HELP = {
                           "roots); trust-gated (EXEC_FIELDS).",
     "allowed_read_roots": "Read-only external folders the model may read "
                           "(files, directory listings, find and grep) without "
-                          "a per-file prompt; trust-gated (EXEC_FIELDS). "
-                          "Writes, edits, moves and deletes stay confined to "
-                          "the project root, and every read still passes the "
-                          "sensitive-file gate and symlink containment.",
+                          "a per-file prompt. A USER-ONLY setting "
+                          "(USER_ONLY_FIELDS): a project config can never set "
+                          "it (even after `pedacito trust`), and the GUI's "
+                          "Always-Allow answer persists to the user state "
+                          "store instead. Writes, edits, moves and deletes "
+                          "stay outside unless approved via `CAT_EXTERNAL_WRITE` "
+                          "or `allowed_write_roots`, and every read still "
+                          "passes the sensitive-file gate and symlink containment.",
+    "allowed_write_roots": "Folders outside the project root the model may "
+                           "write to, after diff-gated approval and the hard "
+                           "host denylist. A USER-ONLY setting: a project "
+                           "config can never set it (even when trusted), and "
+                           "the Always-Allow answer persists to the user state "
+                           "store instead of the project config.",
     "v_cache_quant": "V-cache quantization the server was loaded with (f16, "
                      "bf16, q8_0, q5_1, q5_0, q4_1, q4_0, iq4_nl, iq4_xs); "
                      "empty means 16-bit.",
@@ -403,6 +413,9 @@ enforce_json_schema = true
 #                           # (sampling keys are stripped for hosted APIs)
 disable_thinking = false
 thinking_suffix = ""
+# thinking_level = "default"
+# max_thinking_level = "high"
+# allow_orchestrator_thinking_override = true
 # Local inference acceleration (self-hosted endpoints only; hosted servers
 # never see these keys). cache_prompt keeps the KV prefix of the replayed
 # gather context warm between steps; the lookup pair switches on n-gram
@@ -411,12 +424,11 @@ thinking_suffix = ""
 enable_prompt_cache = true
 enable_prompt_lookup = false
 prompt_lookup_num_tokens = 10
-# Persistent prefix KV cache, speculative decoding and prefix-affinity routing
-# (all opt-in; see pedacito/kv_persist.py and pedacito/inference_opt.py):
+# Persistent prefix KV cache (opt-in; see pedacito/kv_persist.py):
 # kv_cache_persist = false          # save/restore llama.cpp slot KV caches
-# draft_model = ""                  # draft model id for speculative decoding
-# draft_profile = ""                # profile serving draft_model (empty = active)
-# prefix_affinity_routing = false   # prefer the warm server holding the prefix
+# (draft_model / draft_profile / prefix_affinity_routing were removed in
+#  v0.8.1: no runtime path read them; the inference_opt helpers take explicit
+#  arguments. Old files keep loading -- the keys are accepted and ignored.)
 circuit_breaker = true
 circuit_failures = 4
 circuit_cooldown = 60.0
@@ -431,6 +443,10 @@ context_tokens = 8192
 reserve_tokens = 2048
 auto_fit = true
 auto_detect_context = true
+# CFG-02: clamp an explicit context_tokens pin that the local VRAM estimate
+# cannot hold by more than 2x (in memory for this run only; the file is never
+# rewritten). false keeps the pin and prints a warning instead.
+auto_clamp_context = false
 request_max_tokens_cap = 32768
 flat_map_token_budget = 4000
 file_card_line_ranges = true
@@ -465,6 +481,10 @@ create_ignore_file = true
 # AAA). The GUI's topbar picker writes this key; cosmetic only, never reloads
 # the project.
 gui_theme = "slate"
+# gui_high_contrast: WCAG AAA high-contrast variant of the active theme (any
+# palette, GUI and TUI). The GUI's Settings and Theme Manager toggles write
+# this key and the shared themes.json flag together; cosmetic only.
+# gui_high_contrast = false
 # check_for_updates: quiet PyPI release check at startup (one anonymous GET,
 # cached 24 h; GUI banner, `pdc update`, TUI `/update`). false = fully offline.
 check_for_updates = true
@@ -679,13 +699,21 @@ interface_lock = true
 # notify_webhook_url = ""               # execution setting: user config only
 # notify_webhook_events = ["done", "failed", "permission", "budget"]
 
+# Optional CPU semantic router. Off by default. It needs the extra package:
+#   pip install 'pedacito[router]'
+# When on, a small static-embedding model helps pick the chat route and the
+# specialist tag after the built-in guards. A missing package or an unsure
+# answer (below semantic_router_threshold) falls back to the heuristic router.
+# semantic_router_enabled = false
+# semantic_router_model = "minishlab/potion-multilingual-128M"   # or potion-base-8M, blink-8M (English only)
+# semantic_router_threshold = 0.65
+
 # Local scheduler (`pedacito schedule`) and file watcher (`pedacito watch`).
 # Both RUN `pedacito ask` for you (worktree-isolated, D14 sandbox-gated and
-# budget-capped), so they are execution settings: a project config cannot set
-# them until `pedacito trust`. Configure them with the CLI (`pdc schedule add`,
-# `pdc watch`) rather than by hand.
-# schedules = []
-# watch_rules = []
+# budget-capped). Configure them with the CLI (`pdc schedule add`, `pdc watch`):
+# they persist their own stores. The `schedules` / `watch_rules` config fields
+# were removed in v0.8.1 (no runtime reader); old files keep loading -- the
+# keys are accepted and ignored.
 
 # Project scaffolding (`pedacito new`).
 max_new_files = 24

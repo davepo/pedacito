@@ -1746,7 +1746,8 @@ def test_run_loop_respects_max_minutes_between_tasks(tmp_path, monkeypatch):
     monkeypatch.setattr(loop, "run_task", fake_run_task)
     code = loop.run_loop(tmp_path, _cfg(), None, idx, plan, apply=True,
                          max_minutes=1)
-    assert code == 0
+    # TUI-01/P3-01: a run that leaves tasks unchecked is not a clean finish.
+    assert code == 1
     assert calls == ["a"]
     text = plan.read_text(encoding="utf-8")
     assert "- [x] a" in text
@@ -3027,10 +3028,13 @@ def test_run_loop_strict_flags_unclean_tasks(tmp_path, monkeypatch):
                           tests_ok=False)
     code, text, _calls = run_once(red, strict=True)
     assert code == 1
-    assert "- [x] Fix the discount" in text   # red is exit-code-only under strict
+    # WP-8104: a red gate marks the task UNVERIFIED ([?]), never done.
+    assert "- [?] Fix the discount" in text
+    assert "- [x] Fix the discount" not in text
     code, text, _calls = run_once(red, strict=False)
     assert code == 0
-    assert "- [x] Fix the discount" in text
+    assert "- [?] Fix the discount" in text
+    assert "- [x] Fix the discount" not in text
 
     clean = loop.TaskResult([ok_block], "done", True, ["a.py"], idx,
                             tests_ok=True)

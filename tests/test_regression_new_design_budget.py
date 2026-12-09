@@ -119,8 +119,8 @@ def test_build_project_without_a_deadline_builds_every_file(tmp_path,
         scaffold, "build_pass",
         lambda client, cfg, idx_, plan_, t, *a, **k: (
             [Result(True, t.path, "applied")], "ok"))
-    monkeypatch.setattr(scaffold.index_mod, "reindex_file",
-                        lambda idx_, rel, cfg: idx_)
+    monkeypatch.setattr(scaffold.index_mod, "reindex_files",
+                        lambda idx_, rels, cfg: idx_)
     summary = scaffold.build_project(None, _cfg(), idx, plan, verbose=False)
     assert summary["done"] == ["a.py", "b.py"]
     assert not summary.get("capped")

@@ -9,8 +9,13 @@ from .. import gitinfo
 from .. import i18n
 from .. import modelcard
 from .. import roles as roles_mod
-from .common import MAX_PROMPT_ROWS, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _compact_tokens, _fit, _headless_rows, _meter, _truncate_visible, _untrusted_text, sr_rows, sr_tag
+from .common import MAX_PROMPT_ROWS, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _compact_tokens, _fit, _headless_rows, _meter, _truncate_visible, _untrusted_text, sr_encode, sr_rows, sr_tag
 from .diff import style_unified_diff_line
+
+# Scripted (--headless) rows wrap at --width when one is given, else at this
+# fixed width, so a piped run prints the same lines wherever it runs.
+_HEADLESS_WIDTH = 120
+
 
 class RenderMixin:
     """Header, sidebar, transcript, telemetry and scrollbar painting."""
@@ -235,8 +240,12 @@ class RenderMixin:
         dirty = bool(state.get("dirty") or state.get("untracked")
                      or state.get("conflicts"))
         scout = str(getattr(self.cfg, "scout_profile", "") or "none")
-        routing = "ON" if getattr(self.cfg, "auto_route_specialties",
-                                  False) else "OFF"
+        # WP-8106: "ON (local only)" when delegation stays on local profiles.
+        if getattr(self.cfg, "auto_route_specialties", False):
+            routing = ("ON" if getattr(self.cfg, "auto_route_allow_hosted",
+                                       False) else "ON (local only)")
+        else:
+            routing = "OFF"
         sidebar = "on" if (self.sidebar and width >= 100) else "off"
         project = self.root.name or str(self.root)
         sep = self._style("\u2502", "muted")
@@ -284,7 +293,7 @@ class RenderMixin:
             btw_tag = "[btw \u2022]"
             btw_badge = f" {sep} {self._style(btw_tag, 'accent', bold=True)}"
         line2 = (f" {self._style(line2_auto_route + ':', 'muted')} "
-                 f"{self._style(routing, 'success' if routing == 'ON' else 'muted')} "
+                 f"{self._style(routing, 'success' if routing.startswith('ON') else 'muted')} "
                  f"{sep} {self._style(line2_scout + ':', 'muted')} "
                  f"{self._style(scout, 'text')} "
                  f"{sep} {self._style('git:', 'muted')} "
@@ -338,18 +347,20 @@ class RenderMixin:
         path = Path(raw)
         return path if path.is_absolute() else self.root / path
 
-    def plan_items(self) -> list[tuple[bool, str]]:
-        """`[(checked, text)]` from the active PLAN.md, in file order."""
+    def plan_items(self) -> list[tuple[str, str]]:
+        """`[(box, text)]` from the active PLAN.md, in file order. `box` is
+        the literal checkbox character: ' ' unchecked, 'x' done, '!' failed,
+        '?' unverified (WP-8104)."""
         path = self._plan_path()
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except OSError:
             return []
-        out: list[tuple[bool, str]] = []
+        out: list[tuple[str, str]] = []
         for line in lines:
             match = _PLAN_RE.match(line)
             if match:
-                out.append((match.group(1).lower() == "x",
+                out.append((match.group(1).lower(),
                             match.group(2).strip()))
         return out
 
@@ -365,9 +376,8 @@ class RenderMixin:
         if show_plan:
             rows.append(f"PLAN: {self._plan_path().name}")
             if items:
-                for checked, text in items:
-                    mark = "x" if checked else " "
-                    rows.append(f"[{mark}] {text}")
+                for box, text in items:
+                    rows.append(f"[{box}] {text}")
             else:
                 rows.append(i18n.t("tui.sidebar.no_plan", lang=self.lang))
         if show_activity:
@@ -971,12 +981,17 @@ class RenderMixin:
             self._emit_new_rows(width)
             self._dirty = False
             return
+        if self.headless and not self.interactive:
+            # Scripted runs print each new transcript and activity row once,
+            # plus the telemetry line when its numbers move. Repainting the
+            # whole frame after every command repeated the transcript many
+            # times over, so no frame is written here.
+            scripted_width = self._pinned_width or _HEADLESS_WIDTH
+            self._emit_new_rows(scripted_width)
+            self._emit_telemetry_delta(scripted_width)
+            self._dirty = False
+            return
         frame = self.render_frame(width, height)
-        if self.headless:
-            # A viewport only shows its tail; scripted consumers (tests, CI)
-            # still need every command output and activity line, so emit the
-            # newly appended rows as plain text before the frame.
-            self._emit_new_rows(width)
         with self._write_lock:
             if self.interactive:
                 row, col = self._cursor_screen_position(width, height)
@@ -986,6 +1001,18 @@ class RenderMixin:
             else:
                 self._write(frame + "\n")
         self._dirty = False
+
+    def _emit_telemetry_delta(self, width: int) -> None:
+        """One `telemetry:` line in scripted output, written only when the
+        context and token numbers have changed since the last write."""
+        text = " ".join(row.strip() for row in self.telemetry_lines(width)
+                        if row.strip())
+        if not text or text == self._headless_telemetry:
+            return
+        self._headless_telemetry = text
+        rows = _headless_rows("telemetry", text, width)
+        self._write("\n".join(sr_encode(row, self._output_encoding())
+                              for row in rows) + "\n")
 
     def _emit_new_rows(self, width: int) -> None:
         """Write the transcript and activity rows appended since the last call
@@ -1181,3 +1208,61 @@ class RenderMixin:
             else:
                 lines.append(self._style(cut, "muted"))
         return lines
+
+
+def _campaign_cell(value, width: int) -> str:
+    text = " ".join(str(value or "-").split()) or "-"
+    if len(text) > width:
+        text = text[:max(1, width - 1)] + "~"
+    return text.ljust(width)
+
+
+def campaign_dag_lines(detail: dict, tr, *, width: int = 100) -> list[str]:
+    """A compact, ASCII-only status table for one campaign snapshot.
+
+    ``tr`` maps an ``tui.campaign.*`` key (with keyword placeholders) to text.
+    Plain characters and no box-drawing, so it reads the same on a headless
+    console and in high-contrast mode.
+    """
+    camp = detail.get("campaign") or {}
+    bud = detail.get("budget") or {}
+    rows = detail.get("work_packages") or []
+    cid = str(camp.get("campaign_id") or "")
+    lines = [tr("head", id=cid, status=str(camp.get("status") or ""),
+                approved="yes" if camp.get("approved") else "no")]
+    goal = str(camp.get("goal") or "")
+    if goal:
+        lines.append("  " + tr("goal", goal=goal[:width]))
+    cost_cap = (f"${float(bud['max_cost']):.4f}" if bud.get("max_cost") is not None
+                else tr("unbounded"))
+    time_cap = (f"{float(bud['max_minutes']):.1f}m"
+                if bud.get("max_minutes") is not None else tr("unbounded"))
+    lines.append("  " + tr(
+        "burn", cost=f"{float(bud.get('cost_usd') or 0.0):.4f}", cost_cap=cost_cap,
+        elapsed=f"{float(bud.get('elapsed_seconds') or 0.0):.1f}", time_cap=time_cap,
+        tin=int(bud.get("tokens_in") or 0), tout=int(bud.get("tokens_out") or 0)))
+    leases = (detail.get("leases") or {}).get("active") or []
+    lease_text = ", ".join(
+        f"{lease.get('model_id') or '?'}@{lease.get('server_url') or '?'}"
+        for lease in leases) or tr("none")
+    lines.append("  " + tr("leases", leases=lease_text))
+    head = (f"  {_campaign_cell(tr('col_wp'), 12)} {_campaign_cell(tr('col_status'), 9)} "
+            f"{_campaign_cell(tr('col_tier'), 13)} {_campaign_cell(tr('col_locks'), 12)} "
+            f"{_campaign_cell(tr('col_deps'), 12)} {tr('col_lease')}")
+    lines.append(head.rstrip())
+    for row in rows:
+        lease_bits = [str(lease.get("model_id") or "?")
+                      for lease in row.get("leases") or []]
+        cells = (
+            _campaign_cell(row.get("wp_id"), 12),
+            _campaign_cell(row.get("status"), 9),
+            _campaign_cell(row.get("profile_tier"), 13),
+            _campaign_cell(", ".join(row.get("mutex_groups") or []), 12),
+            _campaign_cell(", ".join(row.get("dependencies") or []), 12),
+            ", ".join(lease_bits) or "-",
+        )
+        lines.append(("  " + " ".join(cells)).rstrip())
+    takeover = str(camp.get("takeover_wp_id") or "")
+    if takeover:
+        lines.append(tr("takeover", wp=takeover, id=cid))
+    return lines

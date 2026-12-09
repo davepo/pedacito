@@ -160,7 +160,7 @@ function serversDialog() {
       // keep the registry visible instead of blanking the dialog.
       if (!(j.servers || []).length) return;
     } else if (!j.detail) {
-      status.textContent = _memText(j.memory || {});
+      status.textContent = j.hardware_label || _memText(j.memory || {});
     }
     const rows = j.servers || [];
     if (!rows.length) {
@@ -169,7 +169,8 @@ function serversDialog() {
       return;
     }
     rows.forEach((s) => {
-      const loaded = s.loaded_models || [];
+      const loaded = (Array.isArray(s.all_models_loaded)
+        ? s.all_models_loaded : s.loaded_models) || [];
       const loading = s.loading_models || [];
       const available = (s.models || []).filter(
         (m) => loaded.indexOf(m) < 0 && loading.indexOf(m) < 0);
@@ -193,6 +194,12 @@ function serversDialog() {
           h('b', { text: serverTitle(s) }),
           h('span', { class: 'tag' + (s.online ? ' act' : ''), text: s.online ? 'online' : 'offline' }),
           h('span', { class: 'tag', text: s.kind || 'custom' }),
+          (j.remote_hardware_unknown && s.remote === true) ? h('span', {
+            class: 'tag',
+            title: PDC.t('gui.servers.hardware_unknown', null,
+              'remote server: hardware unknown'),
+            text: PDC.t('gui.servers.hardware_unknown', null,
+              'remote server: hardware unknown') }) : null,
           s.auth_required === true ? h('span', {
             class: 'tag warn',
             text: PDC.t('gui.servers.auth_required', null, 'API key required') }) : null,
@@ -455,6 +462,79 @@ function worktreesSection() {
 }
 
 
+function PopoutAgents() {
+  useEffect(() => {
+    let alive = true;
+    const poll = () => {
+      PDC.api('/api/agents').then((j) => {
+        if (!alive || !j || !j.ok) return;
+        S.ui.popoutAgents = j.agents || [];
+        emit();
+      }, () => {});
+    };
+    poll();
+    const t = setInterval(poll, 3000);
+    return () => { alive = false; clearInterval(t); };
+  }, []);
+  const rows = S.ui.popoutAgents || [];
+  const enc = (sid) => encodeURIComponent(sid);
+  const act = (sid, verb, payload, okText) => PDC.api('/api/agents/' + enc(sid) + '/' + verb, payload)
+    .then((j) => { if (j && j.ok) PDC.toast(okText); else PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true); },
+      () => PDC.toast(PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true));
+  const showDiff = (a) => PDC.api('/api/agents/' + enc(a.session_id) + '/diff').then((j) => {
+    if (!j || !j.ok) { PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true); return; }
+    const files = j.changed_files || [];
+    const parts = [
+      files.length ? h('ul', { class: 'agent-files' }, files.map((f) => h('li', { text: f }))) : null,
+      j.truncated ? h('div', { class: 'muted small-text', text: PDC.t('gui.agents.truncated', null, 'Diff shortened to the first 200 KB.') }) : null,
+      h('pre', { class: 'diffwrap mono', style: 'max-height:60vh;overflow:auto;white-space:pre;margin:0',
+        text: j.diff || PDC.t('gui.agents.no_diff', null, 'No changes against HEAD.') }),
+    ];
+    PDC.modal(PDC.t('gui.agents.diff_modal', { id: a.session_id }, 'Diff of ' + a.session_id),
+      h('div', {}, parts), [{ label: 'Close' }], { wide: true });
+  }, () => PDC.toast(PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true));
+  return html`
+    <div class="popout-head">
+      <h2>${PDC.t('gui.agents.title', null, 'Agents')}</h2>
+      <span class="muted small-text">${rows.length ? rows.length + ' session(s)' : ''}</span>
+    </div>
+    <div class="popout-body">
+      ${!rows.length ? html`<div class="tip">${PDC.t('gui.agents.empty', null, 'No live sessions. Background runs appear here while they run; start one with --background.')}</div>` : rows.map((a) => {
+        const st = a.state || 'idle';
+        const active = AGENT_ACTIVE.indexOf(st) >= 0;
+        const prog = a.progress || {};
+        const progText = prog.max_steps ? (prog.step || 0) + ' / ' + prog.max_steps : (prog.phase || '');
+        const tokens = (a.tokens && a.tokens.total) || 0;
+        const cost = Number(a.cost_usd || 0);
+        const files = a.changed_files || [];
+        const tagClass = 'tag agent-' + st + (st === 'running' ? ' act' : st === 'waiting_permission' ? ' warn' : '');
+        return html`
+          <div key=${a.session_id} class="note-box agent-card">
+            <div class="row">
+              <b class="ellip">${a.task || PDC.t('gui.agents.no_task', null, '(no task yet)')}</b>
+              <span class=${tagClass}>${PDC.t('gui.agents.status.' + st, null, st)}</span>
+              ${a.background ? html`<span class="tag">${PDC.t('gui.agents.background', null, 'background')}</span>` : null}
+              <span class="grow"></span>
+            </div>
+            <div class="muted small-text">
+              <span class="mono">${a.session_id || ''}</span>${progText ? ' \u00b7 ' + progText : ''}
+              ${' \u00b7 ' + PDC.t('gui.agents.tokens', { count: PDC.fmtInt(tokens) }, PDC.fmtInt(tokens) + ' tokens')}
+              ${' \u00b7 $' + cost.toFixed(4)}
+            </div>
+            ${a.error ? html`<div class="note-box err">${a.error}</div>` : null}
+            ${files.length ? html`<ul class="agent-files">${files.slice(0, 20).map((f) => html`<li key=${f}>${f}</li>`)}</ul>` : null}
+            <div class="agent-actions">
+              <button class="small" onClick=${() => act(a.session_id, 'attach', {}, PDC.t('gui.agents.attach_ok', { id: a.session_id }, 'Attached to ' + a.session_id + '.'))}>${PDC.t('gui.agents.attach', null, 'Attach')}</button>
+              <button class="small" disabled=${!active} onClick=${() => PDC.prompt(PDC.t('gui.agents.steer_prompt', null, 'Steer this session'), '', PDC.t('gui.agents.steer_ok', null, 'Send'), PDC.t('gui.agents.steer_ph', null, 'e.g. skip the migration and focus on tests')).then((text) => { if (text) act(a.session_id, 'steer', { message: text }, PDC.t('gui.agents.steer_sent', null, 'Note queued for the session.')); })}>${PDC.t('gui.agents.steer', null, 'Steer')}</button>
+              <button class="small danger" disabled=${!active} onClick=${() => PDC.confirm(PDC.t('gui.agents.cancel_confirm', null, "Cancel this session's run? Anything it already wrote stays on disk."), PDC.t('gui.agents.cancel', null, 'Cancel'), true).then((ok) => { if (ok) act(a.session_id, 'cancel', {}, PDC.t('gui.agents.cancelled', null, 'Cancel requested.')); })}>${PDC.t('gui.agents.cancel', null, 'Cancel')}</button>
+              <button class="small" onClick=${() => showDiff(a)}>${PDC.t('gui.agents.diff', null, 'Diff')}</button>
+            </div>
+          </div>`;
+      })}
+    </div>`;
+}
+
+
 function agentsDialog() {
   const list = h('div', { class: 'agent-list' });
   const status = h('div', { class: 'muted small-text', style: 'margin-bottom:8px' });
@@ -551,4 +631,4 @@ function agentsDialog() {
 }
 
 
-export { _gb, _gbShort, _memText, _memCompact, HardwareBadge, serversDialog, procsDialog, AGENT_ACTIVE, agentsDialog };
+export { _gb, _gbShort, _memText, _memCompact, HardwareBadge, serversDialog, procsDialog, AGENT_ACTIVE, agentsDialog, PopoutAgents };

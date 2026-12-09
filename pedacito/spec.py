@@ -236,9 +236,55 @@ def _ts_outline(src: str) -> list[str]:
     return out
 
 
+def _placeholder_source(rel: str, src: str) -> bool:
+    """True when a file is only an interface/`not implemented` stub.
+
+    Locking a contract to bodies that merely throw would freeze names the
+    build is about to replace; those files contribute no contract yet."""
+    if not src.strip():
+        return True
+    ext = ("." + rel.rsplit(".", 1)[-1].lower()) if "." in rel else ""
+    if ext in PY_EXTS:
+        try:
+            tree = ast.parse(src)
+        except (SyntaxError, ValueError):
+            return True
+        defs = [s for s in tree.body if isinstance(
+            s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+        if not defs:
+            return False
+        def _ph(stmt) -> bool:
+            if isinstance(stmt, ast.Pass):
+                return True
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value,
+                                                        ast.Constant):
+                return isinstance(stmt.value.value, str) \
+                    or stmt.value.value is Ellipsis
+            if isinstance(stmt, ast.Raise):
+                exc = getattr(stmt.exc, "func", stmt.exc)
+                return getattr(exc, "id", getattr(exc, "attr", "")) in (
+                    "NotImplementedError", "Error")
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef)):
+                return all(_ph(s) for s in stmt.body)
+            return False
+        return all(_ph(s) for s in defs)
+    low = src.lower()
+    if "not implemented" not in low:
+        return False
+    # JS/TS interface stubs: function/class bodies all throw the marker.
+    code = [ln.strip() for ln in src.splitlines()
+            if ln.strip() and not ln.strip().startswith(("//", "/\\*", "*",
+                                                         "<!--"))]
+    structural = sum(1 for ln in code if any(tok in ln for tok in (
+        "throw new Error", "function ", "class ", "constructor(", "{", "}",
+        "=>")))
+    return structural >= max(1, len(code) - 2)
+
+
 def _outline(rel: str, root: Path) -> list[str]:
     src = _read(rel, root)
-    if not src.strip():
+    if not src.strip() or _placeholder_source(rel, src):
         return []
     ext = "." + rel.rsplit(".", 1)[-1].lower() if "." in rel else ""
     if ext in PY_EXTS:
@@ -3904,6 +3950,7 @@ class _StaticResolver:
         self.skip_all = False                 # star import / exec / eval seen
         self.module: _Scope | None = None
         self.all_node: ast.Assign | None = None
+        self.module_getattr = False    # PEP 562 lazily exported attributes
         self.import_lines: dict[str, int] = {}    # module-level import alias
         self.top_fors: list[ast.For] = []
 
@@ -3919,6 +3966,9 @@ class _StaticResolver:
         mod = _Scope("module", None)
         self.module = mod
         self.all_node = self._find_all(tree.body)
+        self.module_getattr = any(
+            isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and s.name == "__getattr__" for s in tree.body)
         self.future_annotations = any(
             isinstance(s, ast.ImportFrom) and s.module == "__future__"
             and any(a.name == "annotations" for a in s.names)
@@ -3934,14 +3984,23 @@ class _StaticResolver:
         return self.errors
 
     def _uses_dynamic_scope(self, tree: ast.Module) -> bool:
-        """exec()/eval()/locals() anywhere makes name availability opaque."""
+        """exec()/eval()/locals()/globals() and dynamic namespace injection
+        (``bind_routes(sys.modules[__name__])``) make name availability
+        opaque, so undefined-name checks stay quiet for that module."""
         for node in ast.walk(tree):
             if isinstance(node, ast.Name) and node.id in ("exec", "eval",
-                                                          "locals"):
+                                                          "locals",
+                                                          "globals"):
                 return True
             if isinstance(node, ast.Attribute) and node.attr in ("exec",
                                                                  "eval"):
                 return True
+            if isinstance(node, ast.Call):
+                fn = node.func
+                name = fn.id if isinstance(fn, ast.Name) else (
+                    fn.attr if isinstance(fn, ast.Attribute) else "")
+                if name == "bind_routes":
+                    return True
         return False
 
     def _find_all(self, body: list[ast.stmt]) -> ast.Assign | None:
@@ -4265,6 +4324,8 @@ class _StaticResolver:
     def _check_all(self, mod: _Scope) -> None:
         if self.skip_all:
             return                                # star import: names unknown
+        if self.module_getattr:
+            return                                # PEP 562 lazy exports: opaque
         node = self.all_node
         if node is None or not isinstance(node.value, (ast.List, ast.Tuple)):
             return                                # built dynamically: opaque
