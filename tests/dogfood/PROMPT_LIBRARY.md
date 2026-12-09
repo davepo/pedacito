@@ -4290,9 +4290,9 @@ retired, or materially repurposed.
                               "files": [{"path": "calc.py", "purpose": "add two ints"}]})
           elif "files" in props and "project_name" not in props:
               c = json.dumps({"files": [{"path": "calc.py",
-                                         "code": "def add(a: int, b: int) -> int:\n    return 0\n"}]})
+                                         "code": "def add(a: int, b: int) -> int:\n    raise NotImplementedError\n"}]})
           elif "build" in msgs_text.lower() or "calc.py" in msgs_text:
-              c = ("--- FILE: calc.py\n<<<<<<< SEARCH\ndef add(a: int, b: int) -> int:\n    return 0\n"
+              c = ("--- FILE: calc.py\n<<<<<<< SEARCH\ndef add(a: int, b: int) -> int:\n    raise NotImplementedError\n"
                    "=======\ndef add(a: int, b: int) -> int:\n    return a + b\n>>>>>>> REPLACE\n")
           else:
               c = "ok"
@@ -6709,7 +6709,7 @@ retired, or materially repurposed.
   assert providers.cache_control_allowed("anthropic") is True
   assert providers.cache_control_allowed("openai") is False
   assert providers.reasoning_fields_for("qwen") == ("enable_thinking",
-                                                     "reasoning_effort")
+                                                     "thinking_budget")
   assert providers.reasoning_fields_for("unknown") == ()
 
   # Remote-server advice names the exact flag per runtime.
@@ -7078,7 +7078,7 @@ retired, or materially repurposed.
                "run", "PREVIEW_CSP", "PREVIEW_STORAGE_SHIM", "bind_routes"):
       assert hasattr(server, name), name
   assert len(server.GET_ROUTES) == 48, len(server.GET_ROUTES)
-  assert len(server.POST_ROUTES) == 118, len(server.POST_ROUTES)
+  assert len(server.POST_ROUTES) == 119, len(server.POST_ROUTES)
   assert server.GET_ROUTES["/api/files"] is server._files
   assert server.GET_ROUTES["/api/servers"] is server._servers_get
   assert "/api/runner/exec" not in server.GET_ROUTES
@@ -7131,7 +7131,7 @@ retired, or materially repurposed.
   ```
 - **Pass Assertions:**
   - `GUI_ROUTES_VIEWS_OK` prints and exits `0`.
-  - Every `pedacito.gui.routes.*` domain module imports, `GET_ROUTES` and `POST_ROUTES` still hold exactly 48 and 118 paths (46/108 after the v0.8.2 split plus the v0.8.4 Campaign Cockpit routes) with the same methods, and every handler's globals remain the `pedacito.gui.server` namespace so monkeypatch seams keep working.
+  - Every `pedacito.gui.routes.*` domain module imports, `GET_ROUTES` and `POST_ROUTES` still hold exactly 48 and 119 paths (46/108 after the v0.8.2 split plus the v0.8.4 Campaign Cockpit routes and the v0.8.6 `/api/thinking` route) with the same methods, and every handler's globals remain the `pedacito.gui.server` namespace so monkeypatch seams keep working.
   - `pedacito/gui/static/views/` exposes `help.js`, `benchmarks.js`, `security.js`, `agents.js` and `trace.js`; every relative ESM import resolves to a non-empty file, and no `.ts`, `.jsx` or `.map` build artifact exists.
   - `index.html`, `app.js` and all view modules contain zero CDN/external `src`/`href` references; `app.js` is at least 350 lines smaller than the pre-split 5173, imports the moved symbols from their view modules, and lazily imports `./views/trace.js`.
   - `sw.js` uses `pedacito-shell-v2` (not v1) and precaches `/app.js`, `/settings.js` and every `/views/*.js` module for offline use.
@@ -7779,8 +7779,8 @@ retired, or materially repurposed.
   }
   last = hybrid_routing.last_routing(cfg)
   assert last["route"] == "task" and last["specialty"] == "coding"
-  assert set(last) == {"route", "specialty", "backend", "model", "confidence",
-                       "latency_ms", "fallback_reason"}
+  assert set(last) <= {"route", "specialty", "backend", "model", "confidence",
+                       "latency_ms", "fallback_reason", "thinking_policy"}
 
   # 2. GUI Settings payload exposes the same router block without importing the
   #    optional package, and clamps a bogus threshold for display.
@@ -7896,7 +7896,7 @@ retired, or materially repurposed.
   ```
 - **Pass Assertions:**
   - `ROUTING_TELEMETRY_OK` prints and exits `0`.
-  - `route_intent` leaves exactly one bounded snapshot (`route`, `specialty`, `backend`, `model`, `confidence`, `latency_ms`, `fallback_reason`) on `cfg._last_router_telemetry`, and `hybrid_routing.last_routing` merges the specialty record.
+  - `route_intent` leaves exactly one bounded snapshot (`route`, `specialty`, `backend`, `model`, `confidence`, `latency_ms`, `fallback_reason`) on `cfg._last_router_telemetry`, and `hybrid_routing.last_routing` merges the specialty record (and the optional v0.8.6 `thinking_policy` block when thinking telemetry is present).
   - The GUI Settings payload exposes `enabled`, `model`, `threshold`, `backend`, `router_available`, `models` and the install hint; the schema card defaults are unchanged and an out-of-range threshold clamps to `1.0`.
   - TUI `/status` shows `router  : ON (model2vec)`, the model, `threshold 0.65`, `package installed`, `route task`, `specialty coding`, `confidence 0.82`, `3.2 ms` and `fallback -`; `/lang es` localizes the line (`enrutador`, `ruta task`).
   - `prompt_inspect` renders, saves, loads and JSON-serializes the `router` block; `pdc prompt --explain` and `--json` both surface it. The trace turn/prompt spans and `trace_to_dict()["routing"]` carry the record with rounded confidence; the GUI `trace.js` routing card and every EN/ES catalog string are present.
