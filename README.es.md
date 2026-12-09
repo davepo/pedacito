@@ -6,7 +6,7 @@
 
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.8.3-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.8.6-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -51,6 +51,7 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp).
 | [Configuración](docs/es/CONFIG.md) | Archivos de configuración, reglas, temas, perfiles, idioma, cada ajuste |
 | [Arquitectura](docs/es/ARCHITECTURE.md) | Motor, administrador del ciclo de vida de servidores, `local-moe`, enrutamiento híbrido, límites |
 | [Skills y herramientas](docs/es/SKILLS_AND_TOOLS.md) | 19 skills incluidas, skills personalizadas, servidores MCP, hooks, sobrescritura de prompts |
+| [Campañas](docs/es/CAMPAIGNS.md) | DAGs de paquetes de trabajo plan-first, aislamiento en worktree, Cockpit en vivo, alertas |
 | [Seguridad](docs/es/SECURITY.md) | Escaneo de credenciales, sandbox, checkpoints, reportes |
 | [Contribuir](docs/es/CONTRIBUTING.md) | Entorno de desarrollo, pruebas, mapa de módulos, reglas de docs y locales |
 | [QUICKSTART.es.md](QUICKSTART.es.md) | Primeras ejecuciones paso a paso con la salida esperada |
@@ -60,6 +61,21 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp).
 **Propiedad de la documentación.** `docs/` (INSTALLATION, ARCHITECTURE, USAGE, CONFIG, SKILLS_AND_TOOLS, SECURITY y CONTRIBUTING) es la referencia canónica de ajustes, comandos y garantías. Las tres guías de la raíz, [QUICKSTART.es.md](QUICKSTART.es.md), [MODEL_GUIDE.es.md](MODEL_GUIDE.es.md) y [TECHNIQUES.es.md](TECHNIQUES.es.md), siguen siendo las guías canónicas orientadas a tareas: primeras ejecuciones, combinación y ajuste de modelos, y técnicas para modelos pequeños. Este README es el índice, y [CHANGELOG.md](CHANGELOG.md) es el historial. La nueva prosa de referencia va en `docs/`, los nuevos tutoriales van en las guías de la raíz, y cada conjunto enlaza al otro en lugar de copiar texto.
 
 Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
+
+## Novedades en 0.8.6
+
+**v0.8.6** consolida **v0.8.1–v0.8.6** en un lanzamiento unificado: controles unificados de pensamiento y razonamiento entre proveedores locales y alojados, escrituras externas por diff y sandbox dinámico para servicios locales, Modo Campaña plan-first con Cockpit en vivo en la GUI, enrutamiento semántico solo en CPU y mejoras de arquitectura modular y confianza de edición:
+
+| Función | Resumen | Enlace a la documentación |
+|---|---|---|
+| **Controles unificados de pensamiento y razonamiento (v0.8.6)** | Registro de capacidades en 3 capas (tarjeta verificada → sonda en vivo → BD de familia/proveedor), adaptadores de cable entre servidores/proveedores (Lemonade, Ollama, llama.cpp, LM Studio, vLLM, MLX-LM, Gemini, DeepSeek, Qwen, Anthropic, OpenAI) con 0 errores HTTP 400, selector dinámico por pestaña en GUI con visibilidad limitada por techo, `/think` en TUI, `--think`/`--effort`/`profile:level` en CLI y política de orquestador dirigida por el usuario. | [CONFIG.md](docs/es/CONFIG.md) |
+| **Escrituras externas por diff, servicios locales y GUI en 2 niveles (v0.8.5)** | Broker de aprobación por diff `CAT_EXTERNAL_WRITE`, lista de denegación estricta del host, `allowed_write_roots` solo de usuario, copias previas para `/undo`, montajes y puertos loopback dinámicos `CAT_LOCAL_SERVICE` en el sandbox del SO y lanzamiento limpio de GUI en 2 niveles (escritorio `PySide6` o navegador predeterminado; se retiran `pywebview` y `--app`). | [SECURITY.md](docs/es/SECURITY.md#escrituras-externas-por-diff-y-lista-de-denegación-del-host) |
+| **Modo Campaña plan-first y Cockpit en vivo (v0.8.4)** | DAGs de paquetes de trabajo respaldados por índice, aislamiento con worktrees de git y checkpoints/VirtualWorkspace sin git, enrutamiento híbrido por paquete, paquetes de revisión sin bucles de herramientas, `CampaignJournal` resistente a fallos, Cockpit de Campaña en la GUI con Pausar/Tomar el control/Reanudar y alertas por `--channels`. | [CAMPAIGNS.md](docs/es/CAMPAIGNS.md) |
+| **Enrutamiento semántico solo en CPU (`pedacito[router]`, v0.8.3)** | Enrutador de embeddings estáticos `model2vec` EN/ES con carga diferida (cero VRAM de GPU), límite de seguridad asesor en 3 niveles y benchmark de enrutamiento de 260 prompts EN/ES. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md) |
+| **Arquitectura, confianza de edición y alto contraste (v0.8.1–v0.8.2)** | Descomposición modular en paquetes (`tools/`, `edits/`, `llm/transports/`, `gui/routes/`, `loop/phases/`), consolidación de `SessionStore`, WAL de revisión atómico, compuertas de verificación conscientes de creación y seguras ante parámetros flecha, traspaso de VRAM de Lemonade para generación de imágenes y conmutador universal WCAG AAA de alto contraste en los 7 locales de la interfaz. | [CONTRIBUTING.md](docs/es/CONTRIBUTING.md) |
+
+<details>
+<summary>Versiones anteriores (v0.3.0 – v0.8.0)</summary>
 
 ## Novedades en 0.8.0
 
@@ -79,9 +95,6 @@ sigue siendo Python puro 3.11+:
 | **Compositor de chat unificado (v0.8.0)** | Un solo compositor envía cada mensaje a Ask, Task, Auto o Plan, con píldoras de modo, `/chat-mode` y el cajón **? Help**. Las preguntas de solo lectura nunca editan archivos en silencio. | [USAGE.md](docs/es/USAGE.md#compositor-de-chat-unificado) |
 | **Documentación, idiomas y coherencia de versión (v0.8.0)** | Los 14 ajustes nuevos están documentados y reflejados en EN y ES. Los siete catálogos de la interfaz comparten el mismo conjunto de claves. La versión es `0.8.0`. | [CONFIG.md](docs/es/CONFIG.md#ajustes-de-v080) |
 | **Paridad de calibración, benchmark y escritorio (v0.8.0)** | Sincronización automática de calibración, scorecards estratificados de benchmark, paridad de endpoints Tailscale/LAN y pulido de la app de escritorio nativa en Windows, macOS y Linux. | [USAGE.md](docs/es/USAGE.md#funciones-de-v080) |
-
-<details>
-<summary>Versiones anteriores (v0.3.0 – v0.7.0)</summary>
 
 ## Novedades en 0.7.0
 

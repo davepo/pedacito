@@ -6,7 +6,7 @@
 
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.8.3-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.8.6-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -51,6 +51,7 @@ Start a model server first (LM Studio, Ollama, Lemonade or llama.cpp), then in t
 | [Configuration](docs/CONFIG.md) | Config files, rules, themes, profiles, language, every setting |
 | [Architecture](docs/ARCHITECTURE.md) | Engine, server lifecycle manager, `local-moe`, hybrid routing, limits |
 | [Skills and tools](docs/SKILLS_AND_TOOLS.md) | 19 bundled skills, custom skills, MCP servers, hooks, prompt overrides |
+| [Campaigns](docs/CAMPAIGNS.md) | Plan-first work-package DAGs, worktree isolation, live Cockpit, alerts |
 | [Security](docs/SECURITY.md) | Credential scanning, sandboxing, checkpoints, reporting |
 | [Contributing](docs/CONTRIBUTING.md) | Dev setup, tests, module map, docs and locale rules |
 | [QUICKSTART.md](QUICKSTART.md) | Step-by-step first runs with expected output |
@@ -63,6 +64,21 @@ Run `pdc --help` for every command, or `pdc how "your question"` for built-in he
 Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
+
+## What's new in 0.8.6
+
+**v0.8.6** consolidates **v0.8.1–v0.8.6** into a unified release: unified thinking and reasoning controls across local and hosted providers, diff-gated external writes and dynamic local-service sandboxing, Plan-First Campaign Mode with a live GUI Cockpit, CPU-only semantic routing, and modular architecture and edit-trust polish:
+
+| Feature | Summary | Docs link |
+|---|---|---|
+| **Unified Thinking & Reasoning Controls (v0.8.6)** | 3-layer capability registry (verified card → live server probe → family/provider DB), cross-server/provider wire adapters (Lemonade, Ollama, llama.cpp, LM Studio, vLLM, MLX-LM, Gemini, DeepSeek, Qwen, Anthropic, OpenAI) with 0 HTTP 400s, dynamic per-tab GUI dropdown with ceiling-clamp visibility, TUI `/think`, CLI `--think`/`--effort`/`profile:level`, and user-directed orchestrator policy. | [CONFIG.md](docs/CONFIG.md) |
+| **Diff-Gated External Writes, Local Services & 2-Tier GUI (v0.8.5)** | `CAT_EXTERNAL_WRITE` diff-gated approval broker, Hard-Blocked Host Denylist, user-only `allowed_write_roots`, external `/undo` backups, `CAT_LOCAL_SERVICE` dynamic OS sandbox bind-mounts/loopback ports, and clean 2-tier GUI launch (`PySide6` desktop or default browser; `pywebview` & `--app` retired). | [SECURITY.md](docs/SECURITY.md#diff-gated-external-writes--host-denylist) |
+| **Plan-First Campaign Mode & Live Cockpit (v0.8.4)** | Index-backed WP DAGs, git worktree & non-git checkpoint/VirtualWorkspace isolation, per-WP hybrid model routing, zero-tool-loop review packets, crash-proof `CampaignJournal`, GUI Campaign Cockpit with Pause/Take Over/Resume, and `--channels` alerts. | [CAMPAIGNS.md](docs/CAMPAIGNS.md) |
+| **CPU-Only Semantic Routing (`pedacito[router]`, v0.8.3)** | Lazy-loaded `model2vec` EN/ES static-embedding router (zero GPU VRAM) with 3-tier advisory safety boundary and 260-prompt EN/ES routing benchmark. | [ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| **Architecture, Edit Trust & High-Contrast Polish (v0.8.1–v0.8.2)** | Modular package decomposition (`tools/`, `edits/`, `llm/transports/`, `gui/routes/`, `loop/phases/`), `SessionStore` consolidation, atomic review WAL, creation-aware & arrow-param-safe verification gates, Lemonade VRAM handoff for image generation, and universal WCAG AAA High-Contrast toggle across all 7 UI locales. | [CONTRIBUTING.md](docs/CONTRIBUTING.md) |
+
+<details>
+<summary>Previous releases (v0.3.0 – v0.8.0)</summary>
 
 ## What's new in 0.8.0
 
@@ -78,9 +94,6 @@ Client Protocol for editors and agent hosts.
 | **Unified chat composer (v0.8.0)** | One composer routes each message to Ask, Task, Auto or Plan, with mode pills, `/chat-mode`, and the **? Help** drawer. Read-only questions never edit files silently. | [USAGE.md](docs/USAGE.md#unified-chat-composer) |
 | **Docs, locales & version hygiene (v0.8.0)** | All 14 new settings are documented and mirrored in EN and ES. The seven UI catalogs share one key set. The version is `0.8.0`. | [CONFIG.md](docs/CONFIG.md#v080-settings) |
 | **Calibration, benchmark & desktop parity (v0.8.0)** | Automated calibration sync, stratified benchmark scorecards, Tailscale/LAN endpoint parity, and native desktop app polish across Windows, macOS, and Linux. | [USAGE.md](docs/USAGE.md#v080-features) |
-
-<details>
-<summary>Previous releases (v0.3.0 – v0.7.0)</summary>
 
 ## What's new in 0.7.0
 
