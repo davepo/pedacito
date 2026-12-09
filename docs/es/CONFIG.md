@@ -788,6 +788,51 @@ techo estricto del nivel efectivo: el `--effort` de la CLI, un sufijo `model:eff
 en línea y los selectores de esfuerzo de la GUI y la TUI se limitan a él.
 `disable_thinking = true` gana sobre cualquier nivel de esfuerzo.
 
+### Sistema unificado de capacidad de pensamiento (`thinking_level`, `max_thinking_level`, `allow_orchestrator_thinking_override`)
+
+Pedacito v0.8.6 unifica `disable_thinking` y `reasoning_effort` bajo un sistema
+canónico de niveles de pensamiento (`default`, `off`, `on`, `low`, `medium`, `high`,
+`xhigh`; los alias heredados `minimal` → `low`, `max` → `xhigh`, `none` → `off`):
+
+- **Resolución de capacidades en 3 capas (`ThinkingSpec`).** Para cada modelo,
+  Pedacito resuelve sus capacidades en orden: (1) una tarjeta de modelo verificada
+  (`pedacito calibrate`), (2) metadatos vivos del servidor (p. ej. `/api/show` de
+  Ollama), (3) el registro local de familias y proveedores alojados, y (4) un
+  respaldo conservador `none`. Cada modelo pertenece a una de cuatro clases:
+  - `none` — modelo sin razonamiento (controles desactivados / `N/D`).
+  - `toggle` — interruptor binario (`default`, `off`, `on`).
+  - `always_on_levels` — siempre razona, nunca permite `off` (`gpt-oss`, `Inkling`:
+    `default`, `low`, `medium`, `high`).
+  - `levels` — control multinivel completo (`default`, `off`, `low`, `medium`,
+    `high`, `xhigh`).
+- **Adaptadores de red entre servidores y proveedores.** Antes de enviar una petición,
+  Pedacito traduce el nivel efectivo al formato exacto que espera cada runtime y
+  elimina los campos de proveedor no compatibles:
+  - **Runtimes locales:** Lemonade (`enable_thinking` + `chat_template_kwargs` +
+    `reasoning_effort`), Ollama nativo `/api/chat` (`think: false|true|low|medium|high`)
+    y `/v1` (`reasoning_effort`), llama.cpp (`chat_template_kwargs.enable_thinking` y
+    `reasoning_effort`, con avisos de inicio `--reasoning on/off`), LM Studio
+    (`reasoning_effort` / `enable_thinking`, o aviso honesto de cambio en servidor),
+    y vLLM / MLX-LM (`chat_template_kwargs.enable_thinking`, `reasoning_effort` o
+    sufijo suave `/think` / `/no_think`).
+  - **Proveedores alojados:** Gemini (`generationConfig.thinkingConfig.thinkingLevel`
+    o `thinkingBudget`), DeepSeek (`deepseek-chat` / `deepseek-reasoner` o
+    `thinking`), Qwen / DashScope (`enable_thinking` + `thinking_budget`), Z.ai y
+    Kimi / Moonshot (`thinking: {"type": "enabled"|"disabled"}`), OpenAI Chat
+    (`reasoning_effort`) y Responses (`reasoning.effort`), y Anthropic
+    (`thinking: {"type": "enabled"|"disabled", "budget_tokens": ...}`).
+- **Política de pensamiento dirigida por el usuario y limitación estricta.**
+  `max_thinking_level` (por defecto `high`) limita `thinking_level` en la
+  configuración, la CLI (`--think`, `profile:level`, `model:level`), la TUI
+  (`/think`), el selector de la barra superior de la GUI y las decisiones de
+  orquestación por paquete de trabajo. Cuando
+  `allow_orchestrator_thinking_override = true` (por defecto), las directivas en
+  lenguaje natural del usuario (p. ej. *"usa pensamiento bajo para tareas
+  rutinarias y alto para revisión de seguridad"*) y la política de complejidad
+  pueden ajustar el razonamiento por tarea o paquete, siempre limitadas por
+  `max_thinking_level` y `ThinkingSpec`; ponerlo en `false` fija todas las
+  ejecuciones al `thinking_level` estático.
+
 ## Perfilado avanzado del sistema y auto-ajuste
 
 `pedacito profile` muestra la instantánea de hardware, la última medición de velocidad en caché y el
@@ -1437,6 +1482,9 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `circuit_breaker` / `circuit_failures` / `circuit_cooldown` | true / 4 / 60 | Falla rápido tras fallos repetidos de transporte/servidor; los límites de tasa, los desbordamientos de contexto y los errores 4xx no lo activan. |
 | `allow_diff` | true | Acción `diff` de solo lectura. |
 | `disable_thinking` | false | Pide el modo sin razonamiento usando el interruptor de la familia del modelo; los bloques de salida se eliminan en cualquier caso. |
+| `thinking_level` | `"default"` | Control unificado de razonamiento: `default`, `off`, `on`, `low`, `medium`, `high` o `xhigh` (`minimal` → `low`, `max` → `xhigh`, `none` → `off`). Filtrado por el `ThinkingSpec` del modelo y limitado a `max_thinking_level`. |
+| `max_thinking_level` | `"high"` | Techo estricto (`off`, `on`, `low`, `medium`, `high`, `xhigh`) aplicado a `thinking_level` en config, CLI (`--think`, `profile:level`), TUI (`/think`), selector de la barra superior de la GUI y anulaciones del orquestador. |
+| `allow_orchestrator_thinking_override` | true | Permite que el orquestador/enrutador y las directivas en lenguaje natural del usuario ajusten `thinking_level` por tarea o paquete de trabajo (siempre limitado a `max_thinking_level`). |
 | `default_profile` | `""` | Perfil usado cuando no se da `--profile`. |
 | `default_persona` | `""` | Persona aplicada a `ask`/`chat` (y a los nodos de un workflow sin persona) cuando no se da `--persona`: un nombre de `.pedacito/agents/NAME.md`, del directorio de agentes del usuario o una persona incluida (`planner`, `builder`, `reviewer`, `tester`, `documenter`). Una persona solo puede reducir permisos, herramientas y presupuestos. |
 | `scout_profile` | `""` | Perfil cuyo cliente ejecuta los pasos de búsqueda de la recolección mientras el perfil activo (arquitecto) planifica y edita; vacío = sin scout. |

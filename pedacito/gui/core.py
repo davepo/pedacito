@@ -61,6 +61,138 @@ MAX_LIVE_CHARS = 200_000
 MAX_LITE_LIVE_CHARS = 32_768
 
 
+def apply_thinking_override(cfg: Any, level: str | None) -> None:
+    """Apply a per-tab canonical thinking level onto ``cfg`` in memory."""
+    if cfg is None or level is None:
+        return
+    eff = str(level).strip().lower()
+    if not eff:
+        return
+    cfg.thinking_level = eff
+    cfg.disable_thinking = (eff == "off")
+    cfg.reasoning_effort = (
+        "max" if eff == "xhigh" else ("default" if eff == "on" else eff)
+    )
+    sources = getattr(cfg, "sources", None)
+    if isinstance(sources, dict):
+        sources["thinking_level"] = "GUI Thinking selector"
+        sources["disable_thinking"] = "GUI Thinking selector"
+        sources["reasoning_effort"] = "GUI Thinking selector"
+
+
+def thinking_status_fields(cfg: Any) -> dict[str, Any]:
+    """Pure in-memory thinking capability & active-level payload for status APIs."""
+    from .. import thinking as thinking_mod
+    from ..llm import thinking_wire
+
+    if cfg is None:
+        spec = thinking_mod.ThinkingSpec(mode="none")
+        return {
+            "thinking_level": "default",
+            "thinking_effective": "default",
+            "max_thinking_level": "high",
+            "allow_orchestrator_thinking_override": True,
+            "thinking_spec": {
+                "mode": spec.mode,
+                "levels": list(spec.levels),
+                "options": list(spec.dropdown_options()),
+                "default": spec.default,
+                "supports_thinking": bool(spec.supports_thinking),
+                "supports_off": bool(spec.supports_off),
+                "wire_hint": spec.wire_hint,
+                "ui_hint": spec.ui_hint,
+                "verified": bool(spec.verified),
+                "source": spec.source,
+            },
+            "disable_thinking": False,
+            "reasoning_effort": "default",
+            "reasoning_capable": False,
+        }
+
+    raw_model = str(getattr(cfg, "model", "") or "")
+    clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
+    model_id = clean_model or raw_model
+    card = getattr(cfg, "_card", None)
+    spec = thinking_mod.resolve_thinking_spec(
+        model_id,
+        base_url=str(getattr(cfg, "base_url", "") or ""),
+        provider=str(getattr(cfg, "provider", "") or ""),
+        server_kind=str(getattr(cfg, "server_kind", "") or ""),
+        model_card=card if isinstance(card, dict) else None,
+        cfg=cfg,
+    )
+    ceiling = thinking_mod.max_thinking_ceiling(cfg) or "high"
+    requested = thinking_wire.resolve_requested_thinking_level(cfg)
+    if requested == "default":
+        effective = "default"
+    elif spec.mode == "none" or not spec.supports_thinking:
+        effective = "default" if requested == "default" else "off"
+    else:
+        effective = spec.clamp_level(requested, max_level=ceiling)
+
+    raw_tl = thinking_mod.normalize_level(getattr(cfg, "thinking_level", "default"))
+    if raw_tl in thinking_mod.CANONICAL_THINKING_LEVELS:
+        cfg_level = raw_tl
+    elif bool(getattr(cfg, "disable_thinking", False)):
+        cfg_level = "off"
+    else:
+        raw_re = thinking_mod.normalize_level(
+            getattr(cfg, "reasoning_effort", "default")
+        )
+        cfg_level = (
+            raw_re if raw_re in thinking_mod.CANONICAL_THINKING_LEVELS else "default"
+        )
+
+    hint_level = (
+        spec.levels[0]
+        if requested == "default" and spec.levels and not spec.ui_hint
+        else (effective if effective != "default" else requested)
+    )
+    wire = thinking_wire.build_thinking_wire_for_cfg(
+        cfg, level=hint_level, spec=spec
+    )
+    ui_hint = str(spec.ui_hint or wire.ui_hint or "")
+
+    raw_effort = str(getattr(cfg, "reasoning_effort", "default") or "default")
+    if raw_effort == "default" and cfg_level in ("off", "low", "medium", "high"):
+        compat_effort = cfg_level
+    elif raw_effort == "default" and cfg_level == "xhigh":
+        compat_effort = "max"
+    else:
+        compat_effort = raw_effort
+
+    compat_disable = bool(getattr(cfg, "disable_thinking", False)) or (
+        cfg_level == "off"
+    )
+    return {
+        "thinking_level": cfg_level,
+        "thinking_effective": effective,
+        "max_thinking_level": ceiling,
+        "allow_orchestrator_thinking_override": bool(
+            getattr(cfg, "allow_orchestrator_thinking_override", True)
+        ),
+        "thinking_spec": {
+            "mode": spec.mode,
+            "levels": list(spec.levels),
+            "options": list(spec.dropdown_options()),
+            "default": spec.default,
+            "supports_thinking": bool(spec.supports_thinking),
+            "supports_off": bool(spec.supports_off),
+            "wire_hint": spec.wire_hint,
+            "ui_hint": ui_hint,
+            "verified": bool(spec.verified),
+            "source": spec.source,
+        },
+        "disable_thinking": compat_disable,
+        "reasoning_effort": compat_effort,
+        "reasoning_capable": bool(
+            spec.supports_thinking
+            or config_mod.is_local_moe(cfg)
+            or compat_effort in ("low", "medium", "high")
+        ),
+    }
+
+
 def cost_state_fields(client) -> dict:
     """Pure in-memory cache-TTL and dollar telemetry for ``/api/state``.
 
@@ -787,6 +919,9 @@ class State:
         # Per-session profile/model override (WP-5403): the explicit model this
         # tab was switched to via /api/sessions/<id>/profile ("" = none).
         self.model_override: str = ""
+        # Per-session thinking-level override (WP-8603b): explicit canonical
+        # thinking_level chosen via topbar dropdown (None = use profile/config).
+        self.thinking_override: str | None = None
         # Tab bar / sidebar state (WP-5402): the tab's display title, the
         # last finished job's outcome, and when the tab last changed.
         self.title = ""
@@ -1137,7 +1272,17 @@ class State:
         next /api/state poll reflects the choice immediately."""
         with self.lock:
             self.profile_request = str(name or "").strip()
+            self.thinking_override = None
             self._global_cfg_stamp = None
+
+    def set_thinking_level(self, level: str | None) -> None:
+        """Apply a per-tab thinking-level override in memory (never writes disk)."""
+        with self.lock:
+            self.thinking_override = level
+            if self.cfg is not None:
+                apply_thinking_override(self.cfg, level)
+            if self._global_cfg is not None:
+                apply_thinking_override(self._global_cfg, level)
 
     def global_config(self, profile: str | None = None):
         """The user's global config, loaded even with no project open.
@@ -1153,6 +1298,7 @@ class State:
                 return self.cfg
             requested = (self.profile_request if profile is None
                          else str(profile or "").strip())
+            override = self.thinking_override
         try:
             st = USER_CONFIG.stat()
             stamp = (st.st_mtime_ns, st.st_size, requested)
@@ -1161,6 +1307,8 @@ class State:
         with self.lock:
             if (self._global_cfg is not None
                     and self._global_cfg_stamp == stamp):
+                if override is not None:
+                    apply_thinking_override(self._global_cfg, override)
                 return self._global_cfg
         try:
             cfg = config_mod.load(root=None, profile=requested or None,
@@ -1173,6 +1321,8 @@ class State:
                                       upgrade_user_config=False)
             except (config_mod.ConfigError, OSError):
                 cfg = config_mod.Config()
+        if override is not None:
+            apply_thinking_override(cfg, override)
         with self.lock:
             self._global_cfg = cfg
             self._global_cfg_stamp = stamp
@@ -2832,13 +2982,19 @@ class State:
                                       if root else [])]
         needs_setup = not USER_CONFIG.exists()
         engine_payload = self.engine()
-        # Resolving "auto" may read the model card from disk: outside the lock.
+        # Resolving "auto" and ThinkingSpec may read the model card from disk:
+        # outside the lock.
         try:
             resolved_mode = (config_mod.resolve_execution_mode(cfg)
                              if cfg is not None else "two_phase")
         except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
             logger.debug("Could not resolve execution mode: %s", exc)
             resolved_mode = "two_phase"
+        try:
+            thinking_fields = thinking_status_fields(cfg)
+        except _GUI_CORE_ERRORS as exc:
+            logger.debug("Could not resolve thinking status: %s", exc)
+            thinking_fields = thinking_status_fields(None)
         with self.lock:
             meta = self.index_meta
             indexed = idx is not None or meta["indexed"]
@@ -3001,10 +3157,7 @@ class State:
                     str(getattr(cfg, "llm_reply_language", "match_ui")
                         or "match_ui")
                     if cfg else "match_ui"),
-                "disable_thinking": bool(cfg.disable_thinking) if cfg else False,
-                "reasoning_effort": (str(getattr(cfg, "reasoning_effort",
-                                                 "default") or "default")
-                                     if cfg else "default"),
+                **thinking_fields,
                 "model_class": (config_mod.capability_profile(cfg)
                                 if cfg else ""),
                 "execution_mode": (str(getattr(cfg, "execution_mode",
@@ -3013,10 +3166,6 @@ class State:
                 "permission_mode": (str(getattr(cfg, "permission_mode", "ask")
                                          or "ask") if cfg else "ask"),
                 "resolved_execution_mode": resolved_mode,
-                "reasoning_capable": bool(cfg) and (
-                    config_mod.is_local_moe(cfg)
-                    or str(getattr(cfg, "reasoning_effort", "default"))
-                    in ("low", "medium", "high")),
                 "max_concurrency": (int(getattr(cfg, "max_concurrency", 0) or 0)
                                     if cfg else 0),
                 "auto_evict_servers": (bool(cfg.auto_evict_servers)
@@ -3186,6 +3335,7 @@ class SessionRegistry:
             base_root, base_cfg = base.root, base.cfg
             base_client = base.client
             base_profile_req = base.profile_request
+            base_thinking_override = base.thinking_override
         st = State(session_id=sid, load_global_threads=False)
         st.title = str(title or "").strip()
         if root is not None:
@@ -3194,6 +3344,7 @@ class SessionRegistry:
             st.root = base_root
         if base_cfg is not None:
             st.cfg = session_ctx.clone_config(base_cfg)
+            st.thinking_override = None if profile else base_thinking_override
             if profile:
                 try:
                     st.cfg.active_profile = str(profile)

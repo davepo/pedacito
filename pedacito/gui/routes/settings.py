@@ -333,6 +333,138 @@ def _mcp_server_test(q, body):
         return 400, {"ok": False, "detail": str(e)}
     return 200, {"ok": True, **result}
 
+@post("/api/thinking")
+def _thinking(q, body):
+    """Set the active session tab's thinking_level (without persisting by default).
+
+    Validates and clamps against the active session's ThinkingSpec and
+    max_thinking_level. Rejects invalid levels, non-thinking models
+    (mode == 'none'), and 'off' on always_on_levels models (gpt-oss / Inkling).
+    When ``persist`` is false/omitted (default for the topbar dropdown),
+    applies ONLY to the active session tab and never mutates config.toml.
+    """
+    from pedacito import thinking as thinking_mod
+
+    body = body if isinstance(body, dict) else {}
+    sid = str(
+        body.get("session_id")
+        or body.get("tab_id")
+        or (q.get("session_id") or [""])[0]
+        or (q.get("tab_id") or [""])[0]
+        or ""
+    ).strip()
+    if sid:
+        target = REGISTRY.get(sid, create=False)
+        if target is None:
+            return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
+    else:
+        target = STATE._resolve() if hasattr(STATE, "_resolve") else STATE
+
+    lang = target.user_language()
+    raw_level = body.get("level", body.get("thinking_level"))
+    if raw_level is None or str(raw_level).strip() == "":
+        return 400, {
+            "ok": False,
+            "detail": i18n.t(
+                "gui.thinking.err_invalid", lang=lang,
+                fallback="Thinking level must be default, off, on, low, medium, high or xhigh.",
+            ),
+        }
+    raw_str = str(raw_level).strip().lower()
+    norm = "default" if raw_str == "auto" else thinking_mod.normalize_level(raw_level)
+    if norm not in thinking_mod.CANONICAL_THINKING_LEVELS:
+        return 400, {
+            "ok": False,
+            "detail": i18n.t(
+                "gui.thinking.err_invalid", lang=lang,
+                fallback="Thinking level must be default, off, on, low, medium, high or xhigh.",
+            ),
+        }
+
+    with target.lock:
+        cfg = target.cfg
+    if cfg is None:
+        cfg = target.global_config()
+
+    raw_model = str(getattr(cfg, "model", "") or "")
+    clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
+    model_id = clean_model or raw_model
+    card = getattr(cfg, "_card", None)
+    spec = thinking_mod.resolve_thinking_spec(
+        model_id,
+        base_url=str(getattr(cfg, "base_url", "") or ""),
+        provider=str(getattr(cfg, "provider", "") or ""),
+        server_kind=str(getattr(cfg, "server_kind", "") or ""),
+        model_card=card if isinstance(card, dict) else None,
+        cfg=cfg,
+    )
+    ceiling = thinking_mod.max_thinking_ceiling(cfg) or "high"
+
+    if spec.mode == "none" or not spec.supports_thinking:
+        return 400, {
+            "ok": False,
+            "detail": i18n.t(
+                "gui.thinking.err_unsupported", lang=lang,
+                model=model_id or "(none)",
+                fallback=f"Model '{model_id or '(none)'}' does not support thinking controls (mode: none).",
+            ),
+        }
+
+    if spec.mode == "always_on_levels" and norm == "off":
+        levels_txt = ", ".join(spec.levels)
+        return 400, {
+            "ok": False,
+            "detail": i18n.t(
+                "gui.thinking.err_always_on_off", lang=lang,
+                model=model_id or "(none)",
+                levels=levels_txt,
+                fallback=f"Model '{model_id or '(none)'}' always thinks and cannot be turned off. Valid levels: {levels_txt}.",
+            ),
+        }
+
+    if norm == "default":
+        effective = "default"
+    else:
+        effective = spec.clamp_level(norm, max_level=ceiling)
+    clamped = (norm != "default" and effective != norm)
+
+    target.set_thinking_level(effective)
+    persist = bool(body.get("persist", False))
+    if persist:
+        try:
+            settings_api.apply_changes(
+                "user",
+                None,
+                {"thinking_level": effective,
+                 "disable_thinking": (effective == "off")},
+                [],
+            )
+        except ConfigError as exc:
+            return 400, {"ok": False, "detail": str(exc)}
+
+    with target.lock:
+        live_cfg = target.cfg
+    if live_cfg is None:
+        live_cfg = target.global_config()
+    fields = gui_core.thinking_status_fields(live_cfg)
+    try:
+        target.bus.publish(
+            "status",
+            thinking_level=fields["thinking_level"],
+            thinking_effective=fields["thinking_effective"],
+        )
+    except Exception:
+        pass
+    return 200, {
+        "ok": True,
+        "session_id": target.session_id,
+        "requested_level": norm,
+        "clamped": clamped,
+        "persisted": persist,
+        "ui_hint": fields["thinking_spec"]["ui_hint"],
+        **fields,
+    }
+
 @post("/api/effort")
 def _effort(q, body):
     """Set reasoning_effort for the live run and persist it as a user setting.
@@ -435,7 +567,7 @@ def _profile_switch(q, body):
                      "profiles": sorted(cfg.profiles or {}),
                      "auto_route_specialties": bool(
                          cfg.auto_route_specialties),
-                     "disable_thinking": bool(cfg.disable_thinking)}
+                     **gui_core.thinking_status_fields(cfg)}
     known = sorted(cfg.profiles) if cfg else []
     if name and known and name not in known:
         return 400, {"ok": False, "detail": f"no profile named {name!r}"}

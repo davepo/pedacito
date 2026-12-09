@@ -1494,7 +1494,45 @@ function setPostEditVerify(on) {      // topbar toggle -> user config + reload
       refreshState();
     });
 }
-function setReasoningEffort(level) {  // composer Options bar -> live + user config
+const THINKING_LEVEL_FALLBACKS = {
+  default: 'Default',
+  off: 'Off',
+  on: 'On',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'xHigh',
+};
+function thinkingLevelLabel(level) {
+  const key = String(level || '').trim().toLowerCase();
+  return PDC.t('gui.thinking.level.' + key, null, THINKING_LEVEL_FALLBACKS[key] || key);
+}
+function setThinkingLevel(level) {    // topbar Thinking dropdown -> active session tab only
+  const sid = S.activeSessionId || GUI_DEFAULT_SESSION;
+  PDC.api('/api/thinking', { level: level, session_id: sid, persist: false }).then((j) => {
+    if (!j || !j.ok) {
+      PDC.toast((j && j.detail) || PDC.t('gui.thinking.err_set', null, 'Could not change thinking level.'), true);
+      refreshState();
+      return;
+    }
+    S.status.thinking_level = j.thinking_level || level;
+    S.status.thinking_effective = j.thinking_effective || j.thinking_level || level;
+    if (j.thinking_spec) S.status.thinking_spec = j.thinking_spec;
+    S.status.disable_thinking = !!j.disable_thinking;
+    S.status.reasoning_effort = j.reasoning_effort || 'default';
+    emit();
+    const chosen = j.thinking_effective || j.thinking_level || level;
+    const lbl = thinkingLevelLabel(chosen);
+    const msg = j.clamped
+      ? PDC.t('gui.thinking.clamped_toast',
+          { level: lbl, max: thinkingLevelLabel(j.max_thinking_level || chosen) },
+          'Thinking: ' + lbl + ' (clamped to max_thinking_level: ' + thinkingLevelLabel(j.max_thinking_level || chosen) + ')')
+      : PDC.t('gui.thinking.set_toast', { level: lbl }, 'Thinking: ' + lbl + ' (this tab only)');
+    PDC.toast(j.ui_hint ? (msg + ' \u2014 ' + j.ui_hint) : msg);
+    refreshState();
+  });
+}
+function setReasoningEffort(level) {  // legacy API compatibility helper
   PDC.api('/api/effort', { level: level }).then((j) => {
     if (!j.ok) { PDC.toast(j.detail || 'could not set reasoning effort', true); return; }
     S.status.reasoning_effort = j.reasoning_effort || level;
@@ -3757,6 +3795,48 @@ function ProfileSelect(props) {           // header dropdown; uncontrolled
     </select>`;
 }
 
+function ThinkingSelect(props) {
+  const s = S.status || {};
+  const spec = s.thinking_spec || {};
+  const mode = spec.mode || 'none';
+  const options = Array.isArray(spec.options) ? spec.options : [];
+  const disabled = mode === 'none' || !options.length;
+  const rawCur = String(s.thinking_effective || s.thinking_level || 'default').toLowerCase();
+  const current = disabled ? 'none' : (options.indexOf(rawCur) >= 0 ? rawCur : 'default');
+  const maxLvl = s.max_thinking_level || 'high';
+  const uiHint = String(spec.ui_hint || '').trim();
+  const baseTitle = disabled
+    ? PDC.t('gui.thinking.na_title', null, 'Thinking controls are not available for this model (mode: none).')
+    : PDC.t('gui.thinking.title', { max: thinkingLevelLabel(maxLvl) },
+        'Session thinking level (applies to this tab without modifying your saved profile). Max ceiling: ' + thinkingLevelLabel(maxLvl) + '.');
+  const title = uiHint ? (baseTitle + '\n' + uiHint) : baseTitle;
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const tabChanged = el.dataset.session !== S.activeSessionId;
+    if (tabChanged || (el.value !== current && document.activeElement !== el)) {
+      el.value = current;
+      el.dataset.session = S.activeSessionId;
+    }
+  }, [current, options.join(','), mode, S.activeSessionId]);
+  return html`
+    <label class=${'chip thinking-control' + (disabled ? ' disabled' : '')}
+           id="topbarThinkingControl" title=${title}>
+      <span class="muted small-text">${PDC.t('gui.thinking.short', null, 'Think')}</span>
+      <select id="topbarThinkingSelect" ref=${ref}
+              aria-label=${PDC.t('gui.thinking.label', null, 'Thinking')}
+              title=${title}
+              value=${current}
+              disabled=${disabled || !!props.busy}
+              onchange=${(e) => { if (!disabled) setThinkingLevel(e.target.value); }}>
+        ${disabled
+          ? html`<option value="none">${PDC.t('gui.thinking.na', null, 'N/A')}</option>`
+          : options.map((lvl) => html`<option key=${lvl} value=${lvl}>${thinkingLevelLabel(lvl)}</option>`)}
+      </select>
+    </label>`;
+}
+
 // ------------------------------------------------- calibration & telemetry ---
 // The toolbar badge for the active profile's model card: green when fresh,
 // amber when stale, muted when absent, cloud for hosted APIs (which never
@@ -3913,6 +3993,7 @@ function TopBar() {
         <label class="tb-label" for="profile">${PDC.t('gui.profile', null, 'Profile')}</label>
         <${ProfileSelect} busy=${j} peek=${peekOn ? S.peek : null}
                           onChange=${(name) => switchProfile(name)} />
+        <${ThinkingSelect} busy=${j} />
         ${lw ? html`<span class="chip lease-wait" id="leaseWaitPill"
               title=${PDC.t('gui.lease_wait_title', null, 'This tab is queued behind another session\u2019s GPU lease.')}>
           <i class="dot busy"></i>
@@ -3933,9 +4014,6 @@ function TopBar() {
               onClick=${() => { if (s.root && !j) checkModel(); }}>
           <i class=${'dot ' + (j ? 'busy' : s.model_ok === true ? 'ok' : s.model_ok === false ? 'bad' : 'idle')}></i>
           <b>${s.needs_setup ? PDC.t('gui.no_model', null, 'no model selected') : (s.model || (s.root ? '\u2014' : PDC.t('gui.no_model', null, 'no model selected')))}</b>
-          ${s.model && !s.needs_setup ? html`<span class="tag ${s.disable_thinking ? '' : 'act'}"
-            title=${s.disable_thinking ? PDC.t('gui.thinking_off_title', null, 'thinking is disabled for this profile (disable_thinking = true)')
-                                       : PDC.t('gui.thinking_on_title', null, 'thinking is allowed (disable_thinking = false) \u2014 turn it off in Settings \u2192 Profiles')}>${s.disable_thinking ? PDC.t('gui.no_think', null, 'no-think') : PDC.t('gui.thinking', null, 'thinking')}</span>` : null}
         </span>
         <${HardwareBadge} />
         ${!S.statusLoaded ? html`<span class="chip" id="workspaceChip" aria-live="polite">

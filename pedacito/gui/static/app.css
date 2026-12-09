@@ -1195,6 +1195,14 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 .tr-card { margin: 6px 0; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
 .tr-card > summary { cursor: pointer; padding: 5px 8px; font-size: 12px; font-weight: 700; }
 .tr-card > :not(summary) { margin: 0 8px 8px; }
+.tr-thinking-policy { padding: 8px 10px; }
+.tr-thinking-policy h4 { margin: 0 0 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); }
+.tr-tp-reason { margin-top: 4px; color: var(--text); }
+.tr-tp-directive { margin-top: 2px; }
+.tr-tp-decisions { margin-top: 6px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
+.tr-tp-list { list-style: none; padding-left: 0; margin: 4px 0 0; display: flex; flex-direction: column; gap: 4px; }
+.tr-tp-wp { font-weight: 700; color: var(--accent); }
+.tr-badge.tr-tp-clamped { color: var(--warning); border-color: var(--warning); font-weight: 600; }
 .tr-autopsy { padding: 8px 10px; border-color: var(--warning); }
 .tr-autopsy h4 { margin: 0 0 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); }
 .tr-verdict { font-size: 13px; color: var(--text); }
@@ -1794,6 +1802,12 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 .calall-state { flex: none; font-size: 11.5px; }
 .calall-state.ok { color: var(--success); font-weight: 600; }
 .calall-progress { margin-top: 8px; }
+
+.thinking-control { padding: 2px 8px; gap: 5px; flex: none; }
+.thinking-control select { border: 0; background: transparent; color: inherit; font-size: 12px;
+  padding: 1px 2px; cursor: pointer; max-width: 110px; }
+.thinking-control select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.thinking-control.disabled, .thinking-control select:disabled { cursor: default; opacity: .65; }
 
 /* Live hardware badge in the status strip and the composer's effort selector. */
 #hwChip { font-variant-numeric: tabular-nums; cursor: pointer; }

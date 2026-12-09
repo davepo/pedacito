@@ -513,20 +513,26 @@ edit never arrives.
 
 ### Turn it off or on for one profile
 
-In the GUI, open **Settings → Profiles**, select the profile, and set
-`disable_thinking` under **Reasoning & Execution Overrides**. The chip in the top
-bar shows **no-think** or **thinking** for the active profile.
+In the GUI, use the **Think** dropdown beside **Profile** in the topbar to
+switch the active tab's thinking level on the fly without modifying `config.toml`,
+or open **Settings → Profiles**, select the profile, and set `thinking_level`,
+`max_thinking_level`, and `allow_orchestrator_thinking_override` (or legacy
+`disable_thinking`) under **Reasoning & Execution Overrides**. Options are
+filtered dynamically to what that model supports (`N/A` for non-thinking models,
+`Default / Off / On` for toggle models, omitting `Off` for always-on models like
+`gpt-oss` / `Inkling`, and full levels for multi-level models).
 
 In the config file:
 
 ```toml
 [profiles.worker]
 model = "qwen3-14b"
-disable_thinking = true      # no reasoning for answers, edits, repair, or verifier calls
+thinking_level = "off"       # or legacy disable_thinking = true
+max_thinking_level = "high"
 
 [profiles.think]
 model = "qwen3-14b"
-disable_thinking = false
+thinking_level = "on"
 max_tokens_answer = 8000     # raise the budget when thinking is on
 ```
 
@@ -537,17 +543,19 @@ competes with the output budget.
 
 If a model has a prompt switch instead of an API switch, set `thinking_suffix`,
 such as `/no_think` for Qwen3. Leave it empty when the server already honors
-`disable_thinking`.
+`thinking_level` / `disable_thinking`.
 
 ### Reasoning effort
 
-`reasoning_effort` is a profile setting (also `/effort` in the TUI and the
-**Effort** selector in the GUI) with four values: `default`, `low`, `medium`
-and `high`. `default` is the shipped spelling of the plan's `off`: it sends no
-`reasoning_effort` field at all. The other values are forwarded verbatim on
-local-MoE servers and reasoning-capable hosted models, never on models that do
-not expose the control. The setting never changes sampling, and
-`disable_thinking = true` wins over any effort level.
+`thinking_level` (and legacy `reasoning_effort` / `/think` / `/effort` in the TUI
+and `--think` / `--effort` / `profile:level` on the CLI) uses the canonical
+levels `default`, `off`, `on`, `low`, `medium`, `high`, and `xhigh`. `default` is
+the shipped spelling of the plan's `off`: it sends no reasoning field at all. The
+other values are translated by Pedacito's per-server and per-provider wire
+adapters (Lemonade, Ollama, llama.cpp, LM Studio, vLLM, MLX-LM, Gemini,
+DeepSeek, Qwen, Z.ai, Kimi, OpenAI, Anthropic), never on models that do not
+expose the control. The setting never changes sampling, and `max_thinking_level`
+clamps every request.
 
 ### When to turn thinking on
 
