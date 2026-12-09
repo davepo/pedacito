@@ -2,7 +2,7 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
-## v0.8.6 — 2026-12-08
+## v0.8.6 — 2026-12-09
 
 Release delivering **v0.8.6**. **v0.8.1, v0.8.2, v0.8.3, v0.8.4 and v0.8.5 were not published separately**; all five are consolidated into this release, with their highlights retained below. This entry adds a 3-layer thinking capability registry and calibration probe, cross-server and cross-provider thinking wire adapters with a mocked contract matrix, unified thinking configuration with a dynamic GUI dropdown and user-directed orchestrator policy, alongside the retained external-write/local-service/2-tier GUI, campaign, routing, desktop, decomposition, reliability and security work. Core installs remain pure Python 3.11+, and every optional backend (semantic router, desktop shell, voice, trace) stays strictly lazy-loaded.
 
@@ -22,10 +22,11 @@ Release delivering **v0.8.6**. **v0.8.1, v0.8.2, v0.8.3, v0.8.4 and v0.8.5 were 
 - **TUI `/think`, CLI `--think` & inline `profile:level`**: `/think [off|on|low|medium|high|xhigh|default]` prints supported options when called with no args; CLI adds `--think <level>` (aliased with `--effort`) and inline `profile:level` syntax without breaking Ollama `model:tag` names.
 - **User-directed orchestrator policy & trace logging**: auto-routing (`pedacito/intent_router.py`) and Campaign orchestration (`pedacito/campaign.py`) parse EN/ES natural-language thinking directives, strictly clamp per-WP thinking to the model's supported levels and `max_thinking_level`, respect `allow_orchestrator_thinking_override` and `auto_route_allow_hosted = false`, and log every decision in the Execution Trace Inspector with full EN/ES docs and 7-locale parity.
 
-### Consolidated Release Gate (WP-8604)
+### Consolidated Release Gate & 5-Cycle Dogfooding Hardening (WP-8604)
 
 - **Version**: the consolidated `0.8.6` version is consistent across `pyproject.toml`, `pedacito/__init__.py`, `pdc --version` and this changelog.
-- **Verification**: full security audit, dead-code sweep, `perf_budget.json`, prompt-bloat and lazy-import gates, doc/i18n parity, wheel packaging verification and the full pytest suite (10,658 passed) all pass.
+- **5-cycle overnight dogfooding & hardening**: validated end-to-end across 3 local-only, 1 hosted-only, and 1 hybrid local+hosted game builds (85 defects and polish items resolved across thinking controls, external-write diff/undo broker, hybrid per-WP campaign routing, GUI multi-tab/trace/spend telemetry, scaffold/loop gates, and 7-locale i18n parity).
+- **Verification**: full security audit, dead-code sweep, `perf_budget.json`, prompt-bloat and lazy-import gates, doc/i18n parity, wheel packaging verification and the full pytest suite (11,132 passed across Linux, macOS, and Windows) all pass.
 
 ### External-Write Broker, Host Denylist & External `/undo` Backups (WP-8501)
 
