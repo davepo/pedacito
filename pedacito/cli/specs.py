@@ -447,7 +447,9 @@ COMMAND_SPECS = [
     ]},
     {"name": "ask", "help": t_("cli.cmd.ask"), "description": t_("cli.cmd.ask_desc"),
      "args": [
-        grp("common"),
+        # M2: `--task-file` supplies the task, so an omitted project target
+        # must default to the current directory instead of failing argparse.
+        grp("common", paths_nargs="*"),
         arg(("-t", "--task"), default=None, help=t_("cli.opt.task")),
         arg(("--task-file",), dest="task_file", metavar="PATH", default=None,
             help="read the task text from this file instead of "
@@ -512,7 +514,7 @@ COMMAND_SPECS = [
         grp("background"),
         grp("channels"),
         grp("sandbox_mode"),
-    ]},
+    ], "defaults": {"paths": ["."]}},
     {"name": "explain", "help": t_("cli.cmd.explain"), "args": [
         grp("common"),
         arg(("-q", "--question"), dest="question_opt", metavar="TEXT",

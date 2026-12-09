@@ -849,6 +849,52 @@ Rules:
 """
 
 
+# H5: the synthesis gate accepts the CONCEPT of each required section, not one
+# exact bold heading. Hosted models legitimately render the prompt's three
+# headings as `##`/`###` Markdown, bold-only lines, or translated (Spanish)
+# headings -- discarding those valid answers threw away a complete synthesis
+# and silently fell back to the deterministic cards.
+_SYNTH_SECTION_MARKERS = (
+    ("gui", ("gui", "graphical interface", "graphical user interface",
+             "interfaz grafica", "interfaz")),
+    ("terminal", ("terminal", "cli", "command line", "consola",
+                  "linea de comandos")),
+    ("settings", ("settings", "setting", "config.toml", "config",
+                  "ajustes", "configuracion")),
+)
+_SYNTH_HEADING_RE = re.compile(
+    r"^\s{0,3}(?:#{1,6}\s+\S|\*\*[^*\n]+\*\*\s*$|__[^_\n]+__\s*$)",
+    re.MULTILINE)
+_SYNTH_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+
+
+def _synthesis_sections(answer: str) -> set[str]:
+    """Which required help sections a model answer visibly covers.
+
+    Matching is accent- and markup-insensitive: a translated heading such as
+    "En la terminal (CLI)" and a Markdown heading such as "### In the GUI"
+    both register, so a complete answer is never lost to heading style."""
+    text = unicodedata.normalize("NFKD", str(answer or "").casefold())
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = re.sub(r"[*_#>`~|\[\]()]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return {section for section, markers in _SYNTH_SECTION_MARKERS
+            if any(marker in text for marker in markers)}
+
+
+def _synthesis_follows_format(answer: str) -> bool:
+    """True when a model answer is a complete three-section help reply.
+
+    The primary check is the three required section concepts (GUI, terminal,
+    settings); a translated or re-styled reply with three or more of its own
+    Markdown headings also counts, because it is still a clear structured
+    answer grounded in the reference (H5)."""
+    if len(_synthesis_sections(answer)) == 3:
+        return True
+    prose = _SYNTH_FENCE_RE.sub(" ", str(answer or ""))
+    return len(_SYNTH_HEADING_RE.findall(prose)) >= 3
+
+
 def _normalize_model_id(name: str) -> str:
     """Strip provider prefixes such as Gemini's ``models/`` so ids compare
     equal whether or not the configured model carries the prefix."""
@@ -1002,9 +1048,7 @@ def answer_structured(question: str, cfg: Config | None = None,
     answer, error = _model_synthesis(question, matches, cfg or Config(),
                                      client=client)
     if answer:
-        low = answer.lower()
-        required = ("in the gui", "in the terminal", "relevant settings")
-        if all(mark in low for mark in required):
+        if _synthesis_follows_format(answer):
             result.update(mode="model", used_model=True, answer=answer)
         else:
             result["model_error"] = (

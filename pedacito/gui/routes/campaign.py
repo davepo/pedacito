@@ -86,7 +86,30 @@ def _campaign_pause(q, body):
     root = _campaign_root()
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
-    return _campaign_call(cockpit.pause_campaign, root, _campaign_id(q, body))
+    return _campaign_call(
+        cockpit.pause_campaign, root, _campaign_id(q, body))
+
+
+def _release_stale_campaign_job(timeout: float = 5.0) -> None:
+    """Clear a cancelled campaign job slot so a resume never permanently 409s.
+
+    A ``/api/stop`` on a campaign marks ``job.cancelled`` and raises a
+    KeyboardInterrupt; the worker normally ends a tick later, but a resume
+    racing it (or a worker stuck in a long WP) must not block forever. Wait
+    briefly for the worker, then release the slot if it is still marked active.
+    """
+    with STATE.lock:
+        job = STATE.job
+        if job is None or not job.active or job.kind != "campaign":
+            return
+        if not job.cancelled:
+            return
+        thread = job.thread
+    if thread is not None and thread.is_alive():
+        thread.join(timeout)
+    with STATE.lock:
+        if STATE.job is job and job.active and job.cancelled:
+            job.active = False
 
 
 def _spawn_campaign_job(root, journal, run_cfg, *, channels=None,
@@ -119,6 +142,9 @@ def _campaign_resume(q, body):
     allow_unsafe = bool(body.get("allow_unsafe_self_edit") or False)
     auto_run = body.get("auto_run") is not False
     if auto_run:
+        # H1: a pause/cancel just signalled the campaign worker to stop; give it
+        # a moment and release its slot instead of permanently returning 409.
+        _release_stale_campaign_job()
         with STATE.lock:
             busy = STATE.job is not None and STATE.job.active
             cfg = STATE.cfg

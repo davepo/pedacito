@@ -18,6 +18,7 @@ import re
 import threading
 import time
 import traceback
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -241,6 +242,97 @@ def _watch_stall(job: Job, target_state) -> None:
                 target_state.note = ""
 
 
+def _emit_run_start(run_key: str, root, run_cfg, job: Job) -> None:
+    """Write a per-run marker into the event log so the trace inspector can
+    report an accurate `started_at` for this turn (the file stamp is shared by
+    every turn of the long-lived GUI process). Best-effort: never disturbs the
+    run and never writes for a project-less scope."""
+    if root is None:
+        return
+    try:
+        started = float(getattr(job, "started", None) or time.time())
+        fields = {
+            "run_id": run_key,
+            "started_at": round(started, 3),
+            "model": str(getattr(run_cfg, "model", "") or "")[:160],
+            "provider": str(getattr(run_cfg, "provider", "") or "")[:160],
+        }
+        events_mod.get(root, run_cfg, session_id=run_key).emit(
+            "run_start", **fields)
+    except _GUI_JOB_ERRORS:
+        pass
+
+
+def _merge_client_usage(shared, isolated) -> None:
+    """Fold a per-job client's accumulated usage/cache telemetry back into the
+    shared session client so `/api/state` reflects real calls/tokens/cost and a
+    warm cache TTL immediately after a run (H4)."""
+    if shared is None or isolated is None or shared is isolated:
+        return
+    try:
+        s_src = getattr(isolated, "stats", None)
+        s_dst = getattr(shared, "stats", None)
+        if isinstance(s_src, dict) and isinstance(s_dst, dict):
+            with getattr(isolated, "_stats_lock", threading.RLock()):
+                src = dict(s_src)
+            with getattr(shared, "_stats_lock", threading.RLock()):
+                for key in ("prompt_tokens", "completion_tokens", "total_tokens",
+                            "reasoning_tokens", "cached_tokens",
+                            "cache_write_tokens"):
+                    try:
+                        s_dst[key] = int(s_dst.get(key, 0) or 0) + int(src.get(key, 0) or 0)
+                    except (TypeError, ValueError):
+                        pass
+                for key in ("calls",):
+                    try:
+                        s_dst[key] = int(s_dst.get(key, 0) or 0) + int(src.get(key, 0) or 0)
+                    except (TypeError, ValueError):
+                        pass
+                for key in ("seconds", "cost"):
+                    try:
+                        s_dst[key] = float(s_dst.get(key, 0.0) or 0.0) + float(src.get(key, 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        pass
+                by_src = src.get("by_site")
+                if isinstance(by_src, dict):
+                    by_dst = s_dst.setdefault("by_site", {})
+                    for site, row in by_src.items():
+                        if not isinstance(row, dict):
+                            continue
+                        target = by_dst.setdefault(site, {
+                            "calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+                            "cached_tokens": 0, "cache_write_tokens": 0,
+                            "cost": 0.0})
+                        for k in ("calls", "prompt_tokens", "completion_tokens",
+                                  "cached_tokens", "cache_write_tokens"):
+                            try:
+                                target[k] = int(target.get(k, 0) or 0) + int(row.get(k, 0) or 0)
+                            except (TypeError, ValueError):
+                                pass
+                        try:
+                            target["cost"] = float(target.get("cost", 0.0) or 0.0) + float(row.get("cost", 0.0) or 0.0)
+                        except (TypeError, ValueError):
+                            pass
+        lc = float(getattr(isolated, "last_cache_hit_at", 0.0) or 0.0)
+        if lc:
+            try:
+                cur = float(getattr(shared, "last_cache_hit_at", 0.0) or 0.0)
+                shared.last_cache_hit_at = max(cur, lc)
+            except (TypeError, ValueError):
+                pass
+        for key in ("last_prompt_tokens", "last_completion_tokens",
+                    "last_total_tokens", "last_reasoning_tokens",
+                    "last_elapsed_s", "last_tok_per_s"):
+            val = getattr(isolated, key, None)
+            if val not in (None, 0, 0.0, ""):
+                try:
+                    setattr(shared, key, val)
+                except (AttributeError, TypeError):
+                    pass
+    except Exception:  # noqa: BLE001 - usage merging must never break a run
+        pass
+
+
 def spawn(kind: str, title: str, fn, *, echo=None,
           _target_state=None) -> Job | None:
     """Run `fn(job)` on a background thread; None while another job runs.
@@ -269,9 +361,17 @@ def spawn(kind: str, title: str, fn, *, echo=None,
         idx = getattr(target_state, "idx", None)
         client = getattr(target_state, "client", None)
     run_cfg = session_ctx.clone_config(base_cfg)
+    # H3: each turn gets a distinct trace-run key so the Execution Trace
+    # Inspector shows one run per turn (model/started_at/tokens stay accurate)
+    # instead of merging every turn on the tab's session id. `run_key` tags the
+    # JSONL events via the run bus's sink; `run_ctx.session_id` stays the tab id
+    # so session isolation is preserved.
+    run_key = f"{sid}-{uuid.uuid4().hex[:8]}"
+    job.run_id = run_key
+    run_log = events_mod._get_root_log(root, run_cfg)
     run_bus = events_mod.SessionEventBus(
-        sid,
-        sink=None,
+        run_key,
+        sink=run_log,
         redact=bool(getattr(run_cfg, "redact_secrets", True)) if run_cfg is not None else True,
     )
     run_ctx = session_ctx.SessionContext(
@@ -290,6 +390,7 @@ def spawn(kind: str, title: str, fn, *, echo=None,
         ),
         mode="interactive",
     )
+    _emit_run_start(run_key, root, run_cfg, job)
 
     def worker():
         err = ""
@@ -367,6 +468,10 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             job.telemetry = _uninterruptible(events_mod.end_run)
             _uninterruptible(_notify_job, job, err, run_cfg,
                              Path(str(root or "")).name, sid)
+            # H4: fold the per-job client's usage/cache telemetry back into the
+            # session's shared client so /api/state reflects real calls, tokens,
+            # cost and a warm cache TTL the moment the run settles.
+            _uninterruptible(_merge_client_usage, STATE.client, job.client)
             _uninterruptible(STATE.end_job, job, err)
             if parked_record is not None:
                 with _PARKED_RATE_LIMITS_LOCK:
@@ -813,6 +918,16 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
     # only for a real workspace (root None is the diskless scratchpad log).
     if root is None or Path(root).is_dir():
         events_mod.attach(client, elog)
+    # H3: keep the pre-request heartbeat on the SSE bus (the pulsing indicator)
+    # but do not write a 0-token `llm_start` span into the JSONL trace -- the
+    # `call` event already carries the real tokens/cache/cost.
+    if bus is not None and hasattr(client, "on_start"):
+        def _on_start_heartbeat(info):
+            try:
+                bus.emit("llm_start", **info)
+            except Exception:
+                pass
+        client.on_start = _on_start_heartbeat
     held = False
     had = {k: cfg.__dict__.get(k, _MISSING)
            for k in ("_steer", "_interactive", "_ask_user", "_cancel_event")}

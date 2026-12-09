@@ -103,6 +103,7 @@ __all__ = [
     "format_finding",
     "install_permission_hook",
     "is_external_always_allow_blocked",
+    "is_external_write_unattended",
     "is_host_denylisted",
     "is_install_command",
     "is_overly_broad_root",
@@ -1358,6 +1359,56 @@ def permission_broker_active() -> bool:
     if sess is not None and sess.permission_broker is not None:
         return True
     return _hook is not None
+
+
+def is_external_write_unattended(cfg=None) -> bool:
+    """True when the active run has no human able to approve a ``CAT_EXTERNAL_WRITE``.
+
+    An external write must never be silently pre-approved in an unattended run:
+    the ``/goal`` loop and a Campaign work-package executor run autonomously
+    (there is no per-write human review), a daemon/subagent/headless session has
+    nobody waiting on a prompt, and ``approval_policy == "never"`` is an
+    explicit headless refusal. In any of these, ``allowed_write_roots`` (and a
+    persisted Always-Allow root) must NOT pre-approve the write -- it fails
+    closed (R-401 C1).
+
+    Any one of these marks the run unattended:
+
+    * ``cfg._unattended`` is truthy (set by ``goal_loop.run_goal_loop`` around
+      its loop);
+    * the config declares ``approval_policy == "never"``;
+    * the active session's ``mode`` is a non-interactive or read-only mode
+      (``headless``, ``daemon``, ``subagent``, ``unattended``, ``plan``,
+      ``ask``);
+    * the active session's permission broker is itself non-interactive
+      (``interactive`` is False, or its ``approval_policy == "never"``).
+
+    A plain CLI run with no bound session, the default approval policy and no
+    ``_unattended`` mark is NOT unattended: ``allowed_write_roots`` / a
+    persisted Always-Allow root remains the documented pre-approval for that
+    case (the v0.8.5 contract).
+    """
+    if cfg is not None and bool(getattr(cfg, "_unattended", False)):
+        return True
+    approval = str(getattr(cfg, "approval_policy", "ask") or "ask") \
+        .strip().lower()
+    if approval == "never":
+        return True
+    sess = session_ctx.current_session()
+    if sess is None:
+        return False
+    mode = str(getattr(sess, "mode", "") or "").strip().lower()
+    if mode in ("headless", "daemon", "subagent", "unattended",
+                "plan", "ask"):
+        return True
+    broker = getattr(sess, "permission_broker", None)
+    if broker is None:
+        return False
+    if not bool(getattr(broker, "_interactive", True)):
+        return True
+    broker_approval = str(getattr(broker, "approval_policy", "ask")
+                          or "ask").strip().lower()
+    return broker_approval == "never"
 
 
 def request_permission(category: str, action_summary: str, detail: str = "",

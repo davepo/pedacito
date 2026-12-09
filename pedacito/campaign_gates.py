@@ -737,24 +737,52 @@ _UNPARSEABLE_REASON = (
 )
 
 
+_THINK_CLOSE_RE = re.compile(r"</think(?:ing)?>", re.IGNORECASE)
+_BRACKET_THINK_CLOSE_RE = re.compile(r"\[/thinking\]", re.IGNORECASE)
+
+
 def _strip_thinking(text: str) -> str:
-    """Remove ``<think>...</think>`` (and any unclosed ``<think>...``) blocks
-    so chain-of-thought reasoning can never leak into JSON parsing or into
-    ``GateDecision.reasons`` (BUG-006)."""
+    """Remove ``<think>...</think>`` / ``[thinking]...[/thinking]`` reasoning
+    blocks (and any unclosed opening block) so chain-of-thought can never leak
+    into JSON parsing or into ``GateDecision.reasons`` (BUG-006 / R-402).
+
+    Hosted models (Gemini/DeepSeek) occasionally wrap the verdict in a
+    reasoning block with a slightly different spelling, so every variant is
+    stripped before JSON extraction or bare-text reading."""
     body = str(text or "")
-    body = re.sub(r"<think>.*?</think>", "", body, flags=re.DOTALL | re.IGNORECASE)
-    body = re.sub(r"<think>.*$", "", body, flags=re.DOTALL | re.IGNORECASE)
-    body = re.sub(r"</think>", "", body, flags=re.IGNORECASE)
+    # Closed reasoning blocks: drop the tags AND their content.
+    body = re.sub(r"<think(?:ing)?>.*?</think(?:ing)?>", "", body,
+                  flags=re.DOTALL | re.IGNORECASE)
+    body = re.sub(r"\[thinking\].*?\[/thinking\]", "", body,
+                  flags=re.DOTALL | re.IGNORECASE)
+    # An unclosed opening tag swallows everything after it (it is a reasoning
+    # dump, not a verdict).
+    body = re.sub(r"<think(?:ing)?>.*$", "", body,
+                  flags=re.DOTALL | re.IGNORECASE)
+    body = re.sub(r"\[thinking\].*$", "", body,
+                  flags=re.DOTALL | re.IGNORECASE)
+    # Stray closing tags are dropped.
+    body = _THINK_CLOSE_RE.sub("", body)
+    body = _BRACKET_THINK_CLOSE_RE.sub("", body)
     return body
 
 
-def _extract_json(text: str) -> Any:
+def _strip_fences(text: str) -> str:
+    """Remove leading/trailing Markdown code fences (```, ````, ~~~) and any
+    language tag, so a fenced JSON reply parses no matter the fence length."""
     body = str(text or "").strip()
+    lines = body.splitlines()
+    while lines and re.match(r"^\s*(```+|~~~+)\s*[A-Za-z0-9_+.-]*\s*$", lines[0]):
+        lines = lines[1:]
+    while lines and re.match(r"^\s*(```+|~~~+)\s*$", lines[-1]):
+        lines = lines[:-1]
+    return "\n".join(lines).strip()
+
+
+def _extract_json(text: str) -> Any:
+    body = _strip_fences(text)
     if not body:
         return None
-    if body.startswith("```"):
-        body = body.split("```", 2)[1] if body.count("```") >= 2 else body
-        body = body.strip()
     start = body.find("{")
     end = body.rfind("}")
     if start < 0 or end <= start:
@@ -763,6 +791,21 @@ def _extract_json(text: str) -> Any:
         return json.loads(body[start:end + 1])
     except ValueError:
         return None
+
+
+_VERDICT_KEYS = ("verdict", "decision")
+
+
+def _verdict_field(data: dict[str, Any]) -> Any:
+    """The verdict value from a parsed JSON object, accepting ``verdict`` or
+    ``decision`` keys case-insensitively so Gemini/DeepSeek replies whose
+    object uses ``{"decision": "approved"}`` (or ``{"VERDICT": ...}``) parse."""
+    if not isinstance(data, dict):
+        return None
+    for raw_key, value in data.items():
+        if str(raw_key).strip().lower() in _VERDICT_KEYS:
+            return value
+    return None
 
 
 def _recognised_verdict(value: Any) -> bool:
@@ -838,7 +881,7 @@ def parse_gate_verdict(raw: Any) -> GateDecision:
     text = _strip_thinking(text)
     data = _extract_json(text)
     if isinstance(data, dict):
-        raw_verdict = data.get("verdict")
+        raw_verdict = _verdict_field(data)
         if not _recognised_verdict(raw_verdict):
             verdict: GateVerdict = "request_changes"
             reasons = [_UNPARSEABLE_REASON]
@@ -872,12 +915,49 @@ def parse_gate_verdict(raw: Any) -> GateDecision:
     )
 
 
-def _default_llm_caller(cfg: Any) -> Callable[..., Any]:
+def _default_llm_caller(cfg: Any, profile: str = "") -> Callable[..., Any]:
     """A callable ``(messages, max_tokens, schema, tools) -> str`` over
     :class:`~pedacito.llm.LLMClient`. ``tools`` is accepted for the uniform
-    contract but deliberately ignored -- the gate is single-turn, no tools."""
+    contract but deliberately ignored -- the gate is single-turn, no tools.
+
+    When ``profile`` names a configured role profile (``roles.gate``) that
+    differs from the active profile, the client is built from that profile's
+    derived config so the gate actually runs on the configured model (R-402).
+    Real per-call token/cost usage is captured through the client's ``on_call``
+    hook and exposed on the returned callable as ``_gate_usage``."""
+    from . import roles as roles_mod
     from .llm import LLMClient
-    client = LLMClient(cfg)
+
+    client_cfg = cfg
+    profile = str(profile or "").strip()
+    active = str(getattr(cfg, "active_profile", "") or "").strip()
+    if profile and profile != active:
+        try:
+            derived = roles_mod.derive_config(cfg, profile)
+            if derived is not None:
+                client_cfg = derived
+        except Exception:
+            pass
+    client = LLMClient(client_cfg)
+    state: dict[str, Any] = {"usage": {}, "model": "", "provider": "",
+                             "hosted": False}
+
+    def _on_call(rec: Any) -> None:
+        rec = rec or {}
+        state["usage"] = {
+            "prompt_tokens": int(rec.get("prompt_tokens") or 0),
+            "completion_tokens": int(rec.get("completion_tokens") or 0),
+            "cached_tokens": int(rec.get("cached_tokens") or 0),
+            "cost": float(rec.get("cost") or 0.0),
+        }
+        state["model"] = str(rec.get("model") or "")
+        state["provider"] = str(rec.get("provider") or "")
+        state["hosted"] = bool(rec.get("hosted"))
+
+    try:
+        client.on_call = _on_call
+    except Exception:
+        pass
 
     def caller(messages: list[dict], max_tokens: int,
                schema: dict | None, tools: tuple) -> str:
@@ -888,6 +968,10 @@ def _default_llm_caller(cfg: Any) -> Callable[..., Any]:
         return client.chat(messages, max_tokens=max_tokens, json_schema=schema,
                            disable_thinking=True)
 
+    # Expose the captured usage (and the client) so the evaluator can attach
+    # the real token usage to the decision and log the call (R-402).
+    caller._gate_usage = state  # type: ignore[attr-defined]
+    caller._gate_client = client  # type: ignore[attr-defined]
     return caller
 
 
@@ -904,19 +988,21 @@ class TieredGateEvaluator:
                  profile_used: str = "",
                  packet_budget: int = DEFAULT_PROMPT_BUDGET,
                  max_tokens: int = DEFAULT_GATE_MAX_TOKENS,
-                 enforcer: "ProfilePolicyEnforcer | None" = None):
+                 enforcer: "ProfilePolicyEnforcer | None" = None,
+                 root: Path | str | None = None):
         self.cfg = cfg
         self._caller = llm_caller
         self.profile_used = profile_used
         self.packet_budget = packet_budget
         self.max_tokens = max_tokens
         self.enforcer = enforcer
+        self.root = Path(root) if root else None
         self.turns = 0
 
     @property
     def llm_caller(self) -> Callable[..., Any]:
         if self._caller is None:
-            self._caller = _default_llm_caller(self.cfg)
+            self._caller = _default_llm_caller(self.cfg, self.profile_used)
         return self._caller
 
     def _resolve_enforcer(self) -> "ProfilePolicyEnforcer | None":
@@ -927,15 +1013,42 @@ class TieredGateEvaluator:
             return self.enforcer
         return None
 
+    def _emit_gate_call(self, root: Path | str, session_id: str,
+                        profile: str, decision: GateDecision,
+                        meta: dict[str, Any]) -> None:
+        """Log the gate's model call to the session EventLog (R-402)."""
+        try:
+            from . import events as events_mod
+            log = events_mod.get(root, self.cfg)
+            payload: dict[str, Any] = {
+                "site": "gate",
+                "profile": str(profile or ""),
+                "verdict": decision.verdict,
+                "tier": decision.tier,
+                "model": str(meta.get("model") or ""),
+                "provider": str(meta.get("provider") or ""),
+                "hosted": bool(meta.get("hosted") or False),
+            }
+            for key in ("prompt_tokens", "completion_tokens",
+                        "cached_tokens", "cost"):
+                if key in decision.token_usage:
+                    payload[key] = decision.token_usage[key]
+            log.emit("call", session_id=str(session_id or ""), **payload)
+        except Exception:
+            pass
+
     def evaluate(self, packet: ReviewPacket, *, wp: Any = None,
-                 tier: GateTier | None = None) -> GateDecision:
+                 tier: GateTier | None = None,
+                 root: Path | str | None = None,
+                 session_id: str = "") -> GateDecision:
         chosen_tier = tier or packet.tier or "tier2"
 
         # Hard local-only boundary + policy check on the live gate call path.
         enforcer = self._resolve_enforcer()
+        gate_profile = self.profile_used or ""
         if enforcer is not None:
             gate_profile = enforcer.enforce_local_profile(
-                "gate", self.profile_used)
+                "gate", self.profile_used) or gate_profile
             enforcer.enforce_transition("gate:run", "", gate_profile)
 
         prompt = packet.to_prompt_text(self.packet_budget)
@@ -957,11 +1070,40 @@ class TieredGateEvaluator:
             {"role": "user", "content": user},
         ]
         self.turns += 1
-        raw = self.llm_caller(messages, int(self.max_tokens),
-                              _GATE_SCHEMA, ())
+        caller = self._caller
+        if caller is None:
+            caller = _default_llm_caller(self.cfg, gate_profile)
+            self._caller = caller
+        raw = caller(messages, int(self.max_tokens), _GATE_SCHEMA, ())
         decision = parse_gate_verdict(raw)
         decision.tier = chosen_tier
-        decision.profile_used = self.profile_used
+        decision.profile_used = gate_profile or self.profile_used
+
+        # R-402: attach the real per-call token usage captured by the default
+        # caller, then log the call to the session EventLog.
+        meta: dict[str, Any] = {"model": "", "provider": "", "hosted": False}
+        try:
+            state = getattr(caller, "_gate_usage", None)
+            if isinstance(state, dict):
+                usage = state.get("usage")
+                if isinstance(usage, dict) and any(usage.values()):
+                    decision.token_usage = dict(usage)
+                meta["model"] = str(state.get("model") or "")
+                meta["provider"] = str(state.get("provider") or "")
+                meta["hosted"] = bool(state.get("hosted") or False)
+        except Exception:
+            pass
+
+        eff_root = root or self.root
+        if not eff_root:
+            try:
+                eff_root = packet.project_root or None
+            except Exception:
+                eff_root = None
+        if eff_root:
+            self._emit_gate_call(
+                eff_root, session_id, gate_profile or self.profile_used,
+                decision, meta)
         return decision
 
 
@@ -993,7 +1135,10 @@ def make_gate_hook(evaluator: TieredGateEvaluator | None = None, *,
         packet = builder.build(
             checkpoint_id=getattr(wp, "checkpoint_id", "") or "",
             tier=chosen_tier)
-        decision = evaluator.evaluate(packet, wp=wp, tier=chosen_tier)
+        session_id = str(getattr(plan, "campaign_id", "") or "")
+        decision = evaluator.evaluate(
+            packet, wp=wp, tier=chosen_tier, root=root,
+            session_id=session_id)
         try:
             micro = getattr(wp, "micro_facts", None)
             if isinstance(micro, dict):
@@ -1379,13 +1524,32 @@ class ProfilePolicyEnforcer:
                 return str(name)
         return ""
 
+    def campaign_hosted(self) -> bool:
+        """True when the campaign's own active endpoint is a remote (hosted)
+        API -- an explicit operator choice, never an automatic route."""
+        if self.cfg is None:
+            return False
+        try:
+            from .config import is_hosted
+            return bool(is_hosted(self.cfg))
+        except Exception:
+            return False
+
     def enforce_local_profile(self, role: str, name: str = "") -> str:
-        """Return the local profile to dispatch to, or raise
-        :class:`HostedRoutingBlockedError` when only a hosted one exists."""
+        """Return the profile to dispatch to, or raise
+        :class:`HostedRoutingBlockedError` when only a hosted one exists.
+
+        R-402: a hosted *campaign* (``is_hosted(cfg)`` is True) is an explicit
+        operator choice -- the review gate (and any other role) keeps the
+        configured hosted profile rather than silently substituting a random
+        local model. Only automatic routing (``auto_route_allow_hosted`` off)
+        of a local-only campaign still falls back / refuses hosted."""
         resolved = str(name or self.resolve_role_name(role))
         if not resolved:
             return ""
         if self.profile_hosted(resolved) and not self.allow_hosted():
+            if self.campaign_hosted():
+                return resolved
             fallback = self.local_fallback(role, exclude=resolved)
             if fallback:
                 return fallback

@@ -78,6 +78,14 @@ def apply_thinking_override(cfg: Any, level: str | None) -> None:
         sources["thinking_level"] = "GUI Thinking selector"
         sources["disable_thinking"] = "GUI Thinking selector"
         sources["reasoning_effort"] = "GUI Thinking selector"
+    # H3: an explicit non-default thinking level is a user decision the
+    # routine-task auto-recommender (`resolve_orchestrator_thinking`) must not
+    # silently override. Selecting a concrete level disables the orchestrator
+    # override for this config; selecting "default" re-enables its own policy.
+    try:
+        cfg.allow_orchestrator_thinking_override = (eff == "default")
+    except (AttributeError, TypeError):
+        pass
 
 
 def thinking_status_fields(cfg: Any) -> dict[str, Any]:
@@ -599,6 +607,9 @@ class Job:
         # The run's aggregated LLM telemetry (events.end_run), filled when
         # the worker finishes: tokens, elapsed, speed, model, provider.
         self.telemetry: dict = {}
+        # Per-run trace key (H3): every turn gets its own event-log session key
+        # so the Execution Trace Inspector shows one run per turn.
+        self.run_id = ""
 
 
 class Review:
@@ -3339,10 +3350,27 @@ class SessionRegistry:
         self._states: dict[str, State] = {
             self._default_id: State(session_id=self._default_id)
         }
+        # The server-side "active tab" pointer: `POST /api/gui/sessions/new`
+        # (activate: true) switches it; /api/gui/sessions reports it.
+        self._active_id = self._default_id
 
     @property
     def default_id(self) -> str:
         return self._default_id
+
+    def active_id(self) -> str:
+        """The currently active GUI tab's session id (defaults to the default)."""
+        with self._lock:
+            return self._active_id
+
+    def activate(self, session_id: str) -> str:
+        """Point the active tab at `session_id` (a known tab) atomically."""
+        sid = str(session_id or "").strip()
+        with self._lock:
+            if sid and sid in self._states:
+                self._active_id = sid
+                return sid
+            return self._active_id
 
     def default(self) -> State:
         with self._lock:
@@ -3390,6 +3418,8 @@ class SessionRegistry:
             return None
         with self._lock:
             st = self._states.pop(sid, None)
+            if sid == self._active_id:
+                self._active_id = self._default_id
         if st is not None:
             st.deny_all_permissions("session removed")
             st.bus.close()
@@ -3406,6 +3436,7 @@ class SessionRegistry:
         root: Path | None = None,
         profile: str = "",
         title: str = "",
+        activate: bool = True,
     ) -> State:
         """Open a new GUI tab. Unless given explicitly, the project root,
         config clone and profile are inherited from the active/default tab, and
@@ -3506,6 +3537,8 @@ class SessionRegistry:
                 st.bus.close()
                 raise ValueError(f"session {sid!r} already exists")
             self._states[sid] = st
+            if activate:
+                self._active_id = sid
         return st
 
     def list_summaries(self) -> list[dict[str, Any]]:

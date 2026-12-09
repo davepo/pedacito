@@ -2333,6 +2333,7 @@ class CampaignRunner:
         run_test_commands: bool = False,
         protected_branches: tuple[str, ...] | list[str] | set[str]
         | frozenset[str] | None = None,
+        auto_branch: bool = False,
     ) -> None:
         self.plan = plan
         self.cfg = cfg
@@ -2354,6 +2355,12 @@ class CampaignRunner:
             protected_branches = ("main", "master")
         self.protected_branches = {str(b).strip() for b in protected_branches
                                    if str(b).strip()}
+        # R-402: opt-in auto-branch. When True, a git-worktree campaign that
+        # starts on a protected branch (main/master) creates and switches to a
+        # dedicated ``pedacito/campaign-<short_id>`` branch instead of failing.
+        # The low-level merge-into-protected-branch refusal stays as
+        # defense-in-depth and is what the default (auto_branch=False) exercises.
+        self.auto_branch = bool(auto_branch)
 
         self.root = Path(plan.project_root).expanduser().resolve()
         self.scope = str(self.root)
@@ -2474,6 +2481,9 @@ class CampaignRunner:
                     self.index = None
             if self.cfg is None:
                 self.cfg = self._default_cfg()
+            # R-402: auto-create a dedicated campaign branch when a worktree
+            # campaign starts on a protected branch (opt-in via auto_branch).
+            self._auto_branch_if_protected()
             # Fail fast, before any file is touched, when worktree mode would
             # merge into a protected branch (main/master).
             self._ensure_mergeable()
@@ -2485,6 +2495,34 @@ class CampaignRunner:
             return _run_git(self.root, "symbolic-ref", "--short", "HEAD")
         except CampaignError:
             return ""
+
+    def _auto_branch_if_protected(self) -> None:
+        """R-402: when ``auto_branch`` is enabled and a git-worktree campaign
+        starts on a protected branch (``main``/``master``), create and switch
+        to a dedicated ``pedacito/campaign-<short_id>`` branch so the campaign
+        can run without merging into the protected branch. ``main``/``master``
+        are left untouched; the low-level merge refusal stays as defense in
+        depth. A no-op outside worktree mode or when already off a protected
+        branch."""
+        if not self.auto_branch or not self._worktree_mode:
+            return
+        branch = self._branch or self._current_branch()
+        if not branch or branch not in self.protected_branches:
+            return
+        short_id = str(getattr(self.plan, "campaign_id", "") or "").strip()
+        # Only git-safe characters may appear in a branch name.
+        short_id = re.sub(r"[^A-Za-z0-9._-]", "", short_id)[-12:] \
+            or uuid.uuid4().hex[:12]
+        name = f"pedacito/campaign-{short_id}"
+        try:
+            _run_git(self.root, "checkout", "-b", name)
+        except CampaignError as exc:
+            # Fall back to the existing defense-in-depth refusal: raising here
+            # would leave the campaign without a clean error path.
+            raise CampaignError(
+                f"could not auto-create campaign branch {name!r} on protected "
+                f"branch {branch!r}: {exc}") from exc
+        self._branch = name
 
     def _ensure_mergeable(self) -> None:
         """Raise :class:`CampaignError` when worktree mode would auto-merge a

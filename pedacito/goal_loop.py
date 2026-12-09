@@ -418,125 +418,142 @@ def run_goal_loop(
         from . import index as index_mod
         idx = index_mod.Index.load(root)
 
-    for it in range(1, max_iterations + 1):
-        if cancel_event is not None and cancel_event.is_set():
-            stop_reason = "cancelled"
-            break
-        if max_minutes > 0 and (
-                time.monotonic() >= deadline
-                or time.perf_counter() >= perf_deadline):
-            stop_reason = "deadline"
-            break
-        try:
-            budget.check()
-        except session_ctx.RunBudgetError:
-            stop_reason = "budget_exceeded"
-            break
+    # R-401 (C1): the /goal loop is autonomous -- there is no per-write human
+    # review -- so it marks the config unattended for CAT_EXTERNAL_WRITE. The
+    # write tools read this mark and refuse every external write fail-closed,
+    # even when `allowed_write_roots` would otherwise match. Restored in
+    # `finally` so a later interactive turn in the same session is unaffected.
+    _prev_unattended = getattr(cfg, "_unattended", None)
+    try:
+        cfg._unattended = True
+    except Exception:
+        pass
+    try:
+        for it in range(1, max_iterations + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                stop_reason = "cancelled"
+                break
+            if max_minutes > 0 and (
+                    time.monotonic() >= deadline
+                    or time.perf_counter() >= perf_deadline):
+                stop_reason = "deadline"
+                break
+            try:
+                budget.check()
+            except session_ctx.RunBudgetError:
+                stop_reason = "budget_exceeded"
+                break
 
-        # Ratchet snapshot before each attempt.
-        try:
-            cp = checkpoints.create_checkpoint(root, f"goal-iteration-{it}",
-                                               mode="auto")
-            final_checkpoint_id = cp.get("id") or cp.get("checkpoint_id") or ""
-        except Exception:
-            final_checkpoint_id = ""
+            # Ratchet snapshot before each attempt.
+            try:
+                cp = checkpoints.create_checkpoint(root, f"goal-iteration-{it}",
+                                                   mode="auto")
+                final_checkpoint_id = cp.get("id") or cp.get("checkpoint_id") or ""
+            except Exception:
+                final_checkpoint_id = ""
 
-        task = spec.condition
-        if failure_digest:
-            task = (f"{spec.condition}\n\n[Prior iteration failed with: "
-                    f"{failure_digest[:600]} — fix it and re-run the gates.]")
+            task = spec.condition
+            if failure_digest:
+                task = (f"{spec.condition}\n\n[Prior iteration failed with: "
+                        f"{failure_digest[:600]} — fix it and re-run the gates.]")
 
-        agent = Agent(idx, client, cfg)
-        try:
-            tr = loop.run_task(root, cfg, client, agent, idx, task, apply=True)
-        except (KeyboardInterrupt, SystemExit):
-            stop_reason = "cancelled"
-            break
-        except Exception as exc:
-            tr = None
-            failure_digest = f"task error: {exc}"
+            agent = Agent(idx, client, cfg)
+            try:
+                tr = loop.run_task(root, cfg, client, agent, idx, task,
+                                   apply=True)
+            except (KeyboardInterrupt, SystemExit):
+                stop_reason = "cancelled"
+                break
+            except Exception as exc:
+                tr = None
+                failure_digest = f"task error: {exc}"
 
-        changed = list(getattr(tr, "changed", None) or []) if tr is not None else []
-        task_ok = _task_ok(tr)
-        green, gate_report, gate_fingerprint = _run_deterministic_gates(
-            root, cfg, idx, spec, changed)
+            changed = list(getattr(tr, "changed", None) or []) if tr is not None else []
+            task_ok = _task_ok(tr)
+            green, gate_report, gate_fingerprint = _run_deterministic_gates(
+                root, cfg, idx, spec, changed)
 
-        verifier_met: bool | None = None
-        verifier_reason = ""
-        if green and spec.use_scout_verifier:
-            from . import roles
-            verifier_client = roles.client_for(cfg, "verifier", client)
-            verifier_met, verifier_reason = _run_verifier(
-                verifier_client, spec.condition,
-                evidence=_verifier_evidence(root, changed, tr))
+            verifier_met: bool | None = None
+            verifier_reason = ""
+            if green and spec.use_scout_verifier:
+                from . import roles
+                verifier_client = roles.client_for(cfg, "verifier", client)
+                verifier_met, verifier_reason = _run_verifier(
+                    verifier_client, spec.condition,
+                    evidence=_verifier_evidence(root, changed, tr))
 
-        goal_met = _goal_met(green, task_ok, verifier_met, tr)
-        cost = _iteration_cost(tr, client)
-        total_cost += cost
-        elapsed = time.monotonic() - started
+            goal_met = _goal_met(green, task_ok, verifier_met, tr)
+            cost = _iteration_cost(tr, client)
+            total_cost += cost
+            elapsed = time.monotonic() - started
 
-        # Stall detection: consecutive identical failure fingerprints.
-        if not goal_met:
-            fingerprint = gate_fingerprint or _fingerprint(failure_digest or gate_report)
-            if fingerprint and fingerprint == last_fingerprint:
-                stall_count += 1
+            # Stall detection: consecutive identical failure fingerprints.
+            if not goal_met:
+                fingerprint = gate_fingerprint or _fingerprint(failure_digest or gate_report)
+                if fingerprint and fingerprint == last_fingerprint:
+                    stall_count += 1
+                else:
+                    stall_count = 1
+                last_fingerprint = fingerprint
             else:
-                stall_count = 1
-            last_fingerprint = fingerprint
+                stall_count = 0
+                last_fingerprint = ""
+
+            iteration = GoalIteration(
+                iteration=it, task_ok=task_ok, deterministic_green=green,
+                verifier_met=verifier_met, verifier_reason=verifier_reason,
+                changed_files=tuple(changed), cost_usd=cost, elapsed_s=elapsed,
+                failure_fingerprint=last_fingerprint if not green else "",
+                gate_report=_gate_report_text(gate_report) if not green else "",
+            )
+            iterations.append(iteration)
+            if on_iteration is not None:
+                try:
+                    on_iteration(iteration)
+                except Exception:
+                    pass
+
+            if session_store is not None and session_id:
+                try:
+                    store_id = session_id
+                    if hasattr(session_store, "get_session"):
+                        rec = session_store.get_session(session_id)
+                        if rec is not None:
+                            store_id = rec.session_id
+                    session_store.append_turn(
+                        store_id, "summary",
+                        (f"goal iteration {it}: "
+                         f"{'green' if green else 'red'} "
+                         f"(verifier {verifier_met})"),
+                        checkpoint_id=final_checkpoint_id,
+                        cost_usd=cost,
+                        metadata={"goal_iteration": it, "deterministic_green": green,
+                                  "verifier_met": verifier_met,
+                                  "changed_files": list(changed)})
+                except Exception:
+                    pass
+
+            if goal_met:
+                stop_reason = "goal_met"
+                break
+            if green and not task_ok:
+                failure_digest = "deterministic gates passed but no work landed"
+            elif not green:
+                failure_digest = gate_report
+            else:
+                failure_digest = ""
+
+            if stall_count >= stop_on_stall:
+                stop_reason = "stalled"
+                break
         else:
-            stall_count = 0
-            last_fingerprint = ""
-
-        iteration = GoalIteration(
-            iteration=it, task_ok=task_ok, deterministic_green=green,
-            verifier_met=verifier_met, verifier_reason=verifier_reason,
-            changed_files=tuple(changed), cost_usd=cost, elapsed_s=elapsed,
-            failure_fingerprint=last_fingerprint if not green else "",
-            gate_report=_gate_report_text(gate_report) if not green else "",
-        )
-        iterations.append(iteration)
-        if on_iteration is not None:
-            try:
-                on_iteration(iteration)
-            except Exception:
-                pass
-
-        if session_store is not None and session_id:
-            try:
-                store_id = session_id
-                if hasattr(session_store, "get_session"):
-                    rec = session_store.get_session(session_id)
-                    if rec is not None:
-                        store_id = rec.session_id
-                session_store.append_turn(
-                    store_id, "summary",
-                    (f"goal iteration {it}: "
-                     f"{'green' if green else 'red'} "
-                     f"(verifier {verifier_met})"),
-                    checkpoint_id=final_checkpoint_id,
-                    cost_usd=cost,
-                    metadata={"goal_iteration": it, "deterministic_green": green,
-                              "verifier_met": verifier_met,
-                              "changed_files": list(changed)})
-            except Exception:
-                pass
-
-        if goal_met:
-            stop_reason = "goal_met"
-            break
-        if green and not task_ok:
-            failure_digest = "deterministic gates passed but no work landed"
-        elif not green:
-            failure_digest = gate_report
-        else:
-            failure_digest = ""
-
-        if stall_count >= stop_on_stall:
-            stop_reason = "stalled"
-            break
-    else:
-        # The loop exhausted every iteration without meeting the goal.
-        stop_reason = "max_iterations"
+            # The loop exhausted every iteration without meeting the goal.
+            stop_reason = "max_iterations"
+    finally:
+        try:
+            cfg._unattended = _prev_unattended
+        except Exception:
+            pass
 
     total_elapsed = time.monotonic() - started
     return GoalResult(

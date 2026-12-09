@@ -1221,9 +1221,11 @@ function switchGuiSession(sid, opts) {
 
 function newGuiSession() {
   PDC.api('/api/gui/sessions/new', {}).then((j) => {
-    if (!j.ok) { PDC.toast(j.detail || 'Could not open a new tab.', true); return; }
+    if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not open a new tab.', true); return; }
+    const newSid = j.session_id || (j.session && j.session.id);
     S.guiSessions = j.sessions || S.guiSessions;
-    switchGuiSession(j.session_id);
+    if (!newSid) { PDC.toast('Could not open a new tab.', true); return; }
+    switchGuiSession(newSid);
   });
 }
 

@@ -546,51 +546,71 @@ def _external_write_run(index, cfg, file: str, content: str,
                 f"({len(text.splitlines())} line(s)) (dry run)")
         return _result(True, note, original, text, scrubbed_diff)
 
-    # 7. Authorization.
+    # 7. Authorization (R-401). `allowed_write_roots` (and a persisted
+    # Always-Allow root) never silently pre-approves a `CAT_EXTERNAL_WRITE` in
+    # an unattended run, and never bypasses a live interactive broker:
+    #   * unattended (`/goal`, Campaign, headless/daemon/subagent, or
+    #     `approval_policy == "never"`): REFUSE, even when `matched` is set.
+    #   * interactive broker active (GUI/TUI/RPC/ACP): emit the diff-gated
+    #     CAT_EXTERNAL_WRITE modal (exact target path + before/after diff).
+    #   * plain CLI (no broker, not unattended): the documented pre-approval.
+    broker_active = security.permission_broker_active()
+    if security.is_external_write_unattended(cfg):
+        _note_refusal(cfg, raw)
+        return _result(False, (
+            f"ERROR: refusing external {verb} to {raw}: this run is "
+            "unattended (`/goal`, Campaign, or headless/non-interactive), so "
+            "writing outside the project root is refused even when "
+            "`allowed_write_roots` would match. Approve the write "
+            "interactively instead."))
+
+    if broker_active:
+        # An interactive approval channel is live: always go through the
+        # diff-gated broker (never auto-approve via `matched`). A broad or
+        # denylisted parent is granted file-exact.
+        grant_dir = resolved.parent
+        if security.is_external_always_allow_blocked(grant_dir)[0]:
+            grant_dir = resolved
+        allowed, msg = security.request_permission(
+            category=security.CAT_EXTERNAL_WRITE,
+            action_summary=f"Approve external {verb} to `{raw}`",
+            detail=f"{resolved}\n\n{scrubbed_diff}",
+            risk_level="high",
+            reason="writing outside the project root requires approval",
+            key=str(grant_dir),
+            project_root=str(index.root),
+            diff_preview=scrubbed_diff,
+            target_path=str(resolved),
+            always_allow_blocked=always_blocked,
+            always_allow_block_reason=always_reason)
+        if not allowed:
+            _note_refusal(cfg, raw)
+            return _result(False, msg or security.EXTERNAL_WRITE_DENIED_MESSAGE)
+
+        message = _perform_external_write(index, cfg, resolved, text, existed,
+                                          raw, verb, append)
+        return _result(not message.startswith("ERROR:"), message,
+                       original, text, scrubbed_diff)
+
+    # No broker and not unattended: the plain-CLI pre-approval path.
     if not tainted and not host_denied and matched is not None:
         message = _perform_external_write(
             index, cfg, resolved, text, existed, raw, verb, append)
         return _result(not message.startswith("ERROR:"), message,
                        original, text, scrubbed_diff)
 
-    if not security.permission_broker_active():
-        _note_refusal(cfg, raw)
-        if host_denied:
-            return _result(False, (f"ERROR: refusing external {verb} to a "
-                                   f"protected system path ({host_reason}). "
-                                   f"{verb} outside the project root needs "
-                                   "interactive approval, and this path can "
-                                   "never be Always-Allowed."))
-        if tainted:
-            return _result(False, ("ERROR: external write blocked: " +
-                                   taint_reason + " (headless: a quarantined "
-                                   "turn needs explicit human approval)"))
-        return _result(False, security.EXTERNAL_WRITE_DENIED_MESSAGE)
-
-    # Diff-gated approval. A broad/denylisted parent is granted file-exact.
-    grant_dir = resolved.parent
-    if security.is_external_always_allow_blocked(grant_dir)[0]:
-        grant_dir = resolved
-    allowed, msg = security.request_permission(
-        category=security.CAT_EXTERNAL_WRITE,
-        action_summary=f"Approve external {verb} to `{raw}`",
-        detail=f"{resolved}\n\n{scrubbed_diff}",
-        risk_level="high",
-        reason="writing outside the project root requires approval",
-        key=str(grant_dir),
-        project_root=str(index.root),
-        diff_preview=scrubbed_diff,
-        target_path=str(resolved),
-        always_allow_blocked=always_blocked,
-        always_allow_block_reason=always_reason)
-    if not allowed:
-        _note_refusal(cfg, raw)
-        return _result(False, msg or security.EXTERNAL_WRITE_DENIED_MESSAGE)
-
-    message = _perform_external_write(index, cfg, resolved, text, existed, raw,
-                                      verb, append)
-    return _result(not message.startswith("ERROR:"), message,
-                   original, text, scrubbed_diff)
+    _note_refusal(cfg, raw)
+    if host_denied:
+        return _result(False, (f"ERROR: refusing external {verb} to a "
+                               f"protected system path ({host_reason}). "
+                               f"{verb} outside the project root needs "
+                               "interactive approval, and this path can "
+                               "never be Always-Allowed."))
+    if tainted:
+        return _result(False, ("ERROR: external write blocked: " +
+                               taint_reason + " (headless: a quarantined "
+                               "turn needs explicit human approval)"))
+    return _result(False, security.EXTERNAL_WRITE_DENIED_MESSAGE)
 
 
 def _perform_external_write(index, cfg, resolved: Path, text: str,
