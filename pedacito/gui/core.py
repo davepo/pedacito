@@ -13,6 +13,7 @@ and terminal text are also kept here, so a reloaded page rebuilds itself from
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
@@ -818,6 +819,40 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
 
 
 DEFAULT_SESSION_ID = "gui-default"
+
+
+def resolve_post_session(body=None):
+    """Resolve the GUI session a POST route addresses (H1).
+
+    The HTTP layer already binds any `?session_id=` / `X-Pedacito-Session` to
+    the ambient session context; this fills the remaining gap: a JSON body's
+    ``session_id``. The header/query wins when both are present.
+
+    Returns ``(sid, error)``: ``sid`` is the effective session id ("" = the
+    default tab), and ``error`` is None, or an ``(http_status, payload)`` the
+    route must return verbatim when the body names an unknown session -- never
+    silently falling back to the default tab.
+    """
+    sess = session_ctx.current_session()
+    header_sid = str(getattr(sess, "session_id", "") or "").strip()
+    if header_sid:
+        return header_sid, None
+    body_sid = ""
+    if isinstance(body, dict):
+        body_sid = str(body.get("session_id") or "").strip()
+    if not body_sid:
+        return "", None
+    if REGISTRY.get(body_sid, create=False) is None:
+        return "", (404, {"ok": False, "detail": f"unknown session {body_sid!r}"})
+    return body_sid, None
+
+
+def use_session_scope(sid: str):
+    """A context manager binding ``sid`` as the active GUI session (no-op for
+    the default tab / an empty sid)."""
+    if not sid:
+        return contextlib.nullcontext()
+    return session_ctx.use_session(session_ctx.SessionContext(session_id=sid))
 
 
 def _external_read_covered(run_allow, session_allow, key: str) -> bool:

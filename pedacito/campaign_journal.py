@@ -415,6 +415,7 @@ def _empty_wp_record(wp_id: str) -> dict[str, Any]:
         "started_at": None,
         "finished_at": None,
         "error": None,
+        "gate_decision": None,
     }
 
 
@@ -438,6 +439,9 @@ def _wp_data(wp: Any, existing: dict[str, Any] | None = None) -> dict[str, Any]:
             "repair_attempts": int(wp.get("repair_attempts") or 0),
             "escalated": bool(wp.get("escalated") or False),
             "error": wp.get("error") or None,
+            "gate_decision": (micro.get("gate_decision")
+                              if isinstance(micro, dict) else None)
+            or existing.get("gate_decision"),
         }
         return data
     micro = getattr(wp, "micro_facts", None) or {}
@@ -457,6 +461,9 @@ def _wp_data(wp: Any, existing: dict[str, Any] | None = None) -> dict[str, Any]:
         "repair_attempts": int(getattr(wp, "repair_attempts", 0) or 0),
         "escalated": bool(getattr(wp, "escalated", False) or False),
         "error": getattr(wp, "error", None) or None,
+        "gate_decision": (micro.get("gate_decision")
+                          if isinstance(micro, dict) else None)
+        or existing.get("gate_decision"),
     }
 
 

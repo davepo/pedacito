@@ -778,15 +778,21 @@ def resolve_edit_intent(agent, intent: dict):
                 "skip_note": skip}, None
 
     # BUG-008: a create intent still must resolve to a safe, project-contained,
-    # non-binary path -- an escaping/absolute path or a binary asset is refused
-    # here, before any hunk is prompted for or applied.
+    # non-binary path -- an escaping RELATIVE path (``../..``) or a binary
+    # asset is refused here, before any hunk is prompted for or applied. A
+    # genuine external absolute/`~` path is NOT refused: it is an external edit
+    # target that `apply_edits` routes through `_apply_external_group` ->
+    # CAT_EXTERNAL_WRITE at apply time (R-502), so only the binary-asset
+    # refusal still applies to it.
     if _create_intent(symbol):
         from .. import security as security_mod
         from ..edits import binary_asset_text_refusal as _binary_refusal
-        try:
-            security_mod.resolve_safe_path(agent.index.root, rel)
-        except security_mod.SecurityError as exc:
-            return None, Result(False, rel, f"refused: {exc}")
+        from ..edits.validate_targets import is_external_edit_target
+        if not is_external_edit_target(Path(agent.index.root).resolve(), rel):
+            try:
+                security_mod.resolve_safe_path(agent.index.root, rel)
+            except security_mod.SecurityError as exc:
+                return None, Result(False, rel, f"refused: {exc}")
         refusal = _binary_refusal(rel)
         if refusal:
             return None, Result(False, rel, refusal)

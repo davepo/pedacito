@@ -26,6 +26,7 @@ from .validate_targets import (
     binary_asset_text_refusal,
     fragment_refusal,
     generated_asset_text_skip,
+    is_external_edit_target,
     resolve_inside,
 )
 
@@ -34,18 +35,13 @@ def _external_edit_rel(root_resolved: Path, rel: str) -> bool:
     """True when `rel` is an explicit absolute/`~` path that resolves OUTSIDE
     the project root (an external edit target, WP-8521 BUG-015).
 
-    A project-relative path, and an absolute path that stays inside the root
+    A project-relative path (including a relative traversal such as
+    ``../../etc/passwd``), and an absolute path that stays inside the root
     (the model spelled a project file with its full path), are both ordinary
-    in-root edits and return False."""
-    raw = str(rel or "").strip()
-    p = Path(raw).expanduser()
-    if not p.is_absolute():
-        return False
-    try:
-        p.resolve().relative_to(root_resolved)
-        return False
-    except (OSError, ValueError):
-        return True
+    in-root edits and return False. The predicate lives in
+    ``validate_targets.is_external_edit_target`` so the incremental target
+    resolver and the atomic batch share one definition."""
+    return is_external_edit_target(root_resolved, rel)
 
 
 def _apply_external_group(root_resolved: Path, rel: str, group: list[Edit],
@@ -724,7 +720,18 @@ def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
     except OSError:
         pass
 
-    # Preflight: validate every candidate, writing nothing.
+    # An external edit target (an explicit absolute/`~` path outside the root)
+    # routes through the independent CAT_EXTERNAL_WRITE pipeline -- its own
+    # preimage backup, diff-gated approval, and atomic write -- so it can never
+    # join the in-root WAL transaction, which resolves preimages with
+    # ``security.resolve_safe_path`` and would refuse an external path as
+    # "path escapes the project root" (R-502). Split them out and apply them
+    # through the ordinary external coordinator instead.
+    external_edits = [e for e in edits
+                      if is_external_edit_target(root_resolved, e.file)]
+
+    # Preflight: validate every candidate, writing nothing (an external target
+    # dry-runs through the CAT_EXTERNAL_WRITE pipeline without prompting).
     dry = apply_edits(root, edits, backup=False, dry_run=True, cfg=cfg,
                       allowlist=allowlist, allow_whole_file=allow_whole_file)
     bad = [r for r in dry if not r.ok]
@@ -735,12 +742,17 @@ def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
                 for r in dry if r.ok]
         return bad + held
 
-    # Build the commit plan from the clean dry run. A no-op result (empty sha)
-    # changes nothing; a rename folds its sources into the target's deletion
-    # set.
+    # Build the in-root commit plan from the clean dry run, EXCLUDING external
+    # targets (they are applied through the external pipeline below). A no-op
+    # result (empty sha) changes nothing; a rename folds its sources into the
+    # target's deletion set.
     write_rels: dict[str, str] = {}
     delete_rels: set[str] = set()
+    external_dry: dict[str, Result] = {}
     for r in dry:
+        if is_external_edit_target(root_resolved, r.file):
+            external_dry[fileio.path_key(r.file)] = r
+            continue
         if not r.sha:
             continue
         if r.deleted:
@@ -851,10 +863,31 @@ def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
     journal_mod.finish_atomic(root_resolved, txn.tx_id, "committed")
     journal_mod.remove_atomic(root_resolved, txn.tx_id)
 
-    # The dry-run already computed each diff/before/after/sha; strip the
-    # dry-run marker and return it as the applied result set.
+    # Apply the external edit targets through their own CAT_EXTERNAL_WRITE
+    # pipeline (preimage backup + diff-gated approval + atomic write), then
+    # fold the real (non-dry) results back into the result set. Each external
+    # file is written independently of the in-root batch, exactly as
+    # `apply_edits` documents for the non-atomic path.
+    ext_real: dict[str, Result] = {}
+    if external_edits:
+        ext_results = apply_edits(
+            root, external_edits, backup=backup, dry_run=False,
+            backup_dir=backup_dir, cfg=cfg, allowlist=allowlist,
+            allow_whole_file=allow_whole_file)
+        for r in ext_results:
+            ext_real[fileio.path_key(r.file)] = r
+
+    # The dry-run already computed each in-root diff/before/after/sha; strip
+    # the dry-run marker and return it as the applied result set. External
+    # targets keep their real apply result (a refused/denied external edit is
+    # surfaced as a failure, never the optimistic dry-run preview).
     out: list[Result] = []
     for r in dry:
+        key = fileio.path_key(r.file)
+        if key in external_dry:
+            real = ext_real.get(key)
+            out.append(real if real is not None else r)
+            continue
         if not r.sha:
             out.append(r)
             continue

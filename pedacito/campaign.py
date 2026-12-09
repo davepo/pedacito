@@ -604,6 +604,19 @@ def has_test_files(root: Path | None, *, max_entries: int = 2000,
     return False
 
 
+def _test_path_key(path: Any) -> str:
+    """A slash-normalised, ``./``-stripped key for deduplicating test paths.
+
+    M3 / R-501: a WP's test command must never name the same test file twice.
+    Two spellings of one file (``tests/test_x.py`` vs ``./tests/test_x.py``)
+    collapse to one key so the command renders the file exactly once.
+    """
+    key = str(path or "").replace("\\", "/").strip()
+    while key.startswith("./"):
+        key = key[2:].lstrip("/")
+    return key.strip("/")
+
+
 def default_test_command(target_files, project_root=None) -> str:
     """A sensible per-language test command for a package's files.
 
@@ -649,9 +662,11 @@ def default_test_command(target_files, project_root=None) -> str:
             test_files.append(rel)
         elif stem:
             test_files.append(f"tests/test_{stem}.py")
-    # Deduplicate, preserving order.
+    # Deduplicate, preserving order and normalising ``./`` spellings so the
+    # same file is never appended twice (M3 / R-501).
     seen: set[str] = set()
-    uniq = [t for t in test_files if not (t in seen or seen.add(t))]
+    uniq = [t for t in test_files
+            if not (_test_path_key(t) in seen or seen.add(_test_path_key(t)))]
     if not uniq:
         return "python -m pytest -x -q"
     return "python -m pytest " + " ".join(uniq) + " -x -q"
@@ -1144,7 +1159,40 @@ def _spec_new_wp(order: int, raw_title: str) -> dict[str, Any]:
     if match:
         wp_id = match.group(1).strip()
         title = match.group(2).strip()
+    else:
+        lead = _strip_leading_wp_id(title)
+        if lead is not None:
+            wp_id, title = lead
     return {"wp_id": wp_id, "title": title or wp_id, "description": ""}
+
+
+# A heading that already leads with its own id but uses a bare space separator
+# (``WP-1 Fix ...``) -- the canonical ``_SPEC_WP_ID_RE`` requires a colon or
+# hyphen, so this covers the space-only spelling (L3 / R-501).
+_SPEC_WP_ID_SPACE_RE = re.compile(
+    r"^(?P<id>(?:WP|wp|Wp|TASK|Task|task|STEP|Step|step)[-_ ]?"
+    r"[A-Za-z0-9][A-Za-z0-9_.-]*)\s+(?P<rest>\S.*)$")
+
+
+def _strip_leading_wp_id(title: str) -> tuple[str, str] | None:
+    """``(wp_id, title)`` when a heading already leads with its own id followed
+    by a bare space, else ``None``.
+
+    L3 / R-501: a ``## WP-1 Fix ...`` heading would otherwise keep ``WP-1`` in
+    the title and render as ``WP-1 WP-1 Fix ...``. The id must contain a digit
+    so free prose like ``WordPress plugin`` is never mistaken for an id.
+    """
+    text = str(title or "").strip()
+    if not text:
+        return None
+    m = _SPEC_WP_ID_SPACE_RE.match(text)
+    if not m:
+        return None
+    wid = m.group("id").strip()
+    rest = m.group("rest").strip()
+    if not rest or not any(ch.isdigit() for ch in wid):
+        return None
+    return wid, rest
 
 
 def _spec_apply_key(wp: dict[str, Any], key: str, value: str) -> None:
@@ -1795,6 +1843,28 @@ def _resolve_wp_worker_cfg(cfg: Any, wp: WorkPackage) -> Any:
         return cfg
 
 
+# Routing fields that decide which endpoint/model a worker call actually hits.
+_WP_ROUTING_FIELDS = ("model", "base_url", "active_profile")
+
+
+def _wp_cfg_routes_same(base: Any, wp_cfg: Any) -> bool:
+    """True when ``wp_cfg`` routes to the same endpoint/model as ``base``.
+
+    C1 / R-501: a WP's ``profile_tier`` must only rebind the worker client when
+    it actually routes somewhere different. A tier whose derived config shares
+    the base ``model`` / ``base_url`` / ``active_profile`` reuses the shared
+    base config (and its event log / stats / callbacks) unchanged.
+    """
+    if wp_cfg is None or wp_cfg is base:
+        return True
+    for attr in _WP_ROUTING_FIELDS:
+        a = str(getattr(base, attr, "") or "").strip()
+        b = str(getattr(wp_cfg, attr, "") or "").strip()
+        if a != b:
+            return False
+    return True
+
+
 # --------------------------------------------------------------------------- #
 # per-WP thinking category classification (B5)
 # --------------------------------------------------------------------------- #
@@ -2128,13 +2198,26 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
             except Exception:
                 pass
 
-        run_cfg = cfg
+        # C1 (R-501): the actual model call must hit the WP's configured
+        # ``profile_tier``, not the base profile. Resolve the WP's worker config
+        # and, when it routes to a different model / base_url / active_profile,
+        # build the client, agent and loop config from it so the wire call
+        # reaches the tier's endpoint. The resolved config is a copy of ``cfg``
+        # (``roles.derive_config``), so its event-log root, stats and callbacks
+        # inherit cleanly; ``Agent`` re-points ``_root`` at the workspace so
+        # events still land in the right ``.pedacito/events`` log.
+        wp_cfg = _resolve_wp_worker_cfg(cfg, wp)
+        if wp_cfg is None:
+            wp_cfg = cfg
+        base_run_cfg = wp_cfg if not _wp_cfg_routes_same(cfg, wp_cfg) else cfg
+
+        run_cfg = base_run_cfg
         test_command = str(wp.test_command or "").strip()
         need_clone = bool(test_command) or bool(tdec.get("effective_level"))
-        if need_clone and cfg is not None:
+        if need_clone and base_run_cfg is not None:
             try:
                 import copy
-                run_cfg = copy.copy(cfg)
+                run_cfg = copy.copy(base_run_cfg)
                 if test_command:
                     run_cfg.verify_tests = True
                     run_cfg.test_command = test_command
@@ -2142,12 +2225,13 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
                 if eff_level:
                     run_cfg.thinking_level = eff_level
                     run_cfg.disable_thinking = (eff_level == "off")
-                    run_cfg.sources = dict(getattr(cfg, "sources", None) or {})
+                    run_cfg.sources = dict(
+                        getattr(base_run_cfg, "sources", None) or {})
                     run_cfg.sources["thinking_level"] = (
                         f"campaign:{tdec.get('source', 'orchestrator')}"
                     )
-            except Exception:  # noqa: BLE001 - fall back to the shared cfg
-                run_cfg = cfg
+            except Exception:  # noqa: BLE001 - fall back to the resolved cfg
+                run_cfg = base_run_cfg
 
         client = LLMClient(run_cfg)
         agent = Agent(idx, client, run_cfg)
@@ -2244,6 +2328,31 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
 # --------------------------------------------------------------------------- #
 # runner
 # --------------------------------------------------------------------------- #
+
+def _gate_block_reason(decision: dict[str, Any] | None) -> str:
+    """A concise reason a gate parked a work package (H2 / R-501).
+
+    Reads the gate decision dict stashed on ``wp.micro_facts['gate_decision']``
+    (``GateDecision.to_dict()``): its ``reasons``, any ``required_fixes``, and
+    finally the raw ``verdict``. An empty/absent decision returns ``""`` so the
+    caller keeps the plain ``"blocked by campaign gate"`` wording instead of an
+    opaque suffix.
+    """
+    decision = decision if isinstance(decision, dict) else {}
+    reasons = [str(r).strip() for r in (decision.get("reasons") or [])
+               if str(r).strip()]
+    fixes = [str(f).strip() for f in (decision.get("required_fixes") or [])
+             if str(f).strip()]
+    verdict = str(decision.get("verdict") or "").strip()
+    parts: list[str] = []
+    if reasons:
+        parts.append("; ".join(reasons))
+    if fixes:
+        parts.append("required fixes: " + "; ".join(fixes))
+    if not parts and verdict:
+        parts.append(f"verdict: {verdict}")
+    return "; ".join(parts)
+
 
 def _git_current_branch(root: Path) -> str:
     """The checked-out branch at `root` via ``git symbolic-ref --short HEAD``.
@@ -2725,7 +2834,9 @@ class CampaignRunner:
                 if fixes or reasons:
                     return "repair"
             wp.status = "gated"
-            wp.error = wp.error or "blocked by campaign gate"
+            reason = _gate_block_reason(decision)
+            wp.error = wp.error or (
+                "blocked by campaign gate" + (f": {reason}" if reason else ""))
             return "gated"
         return "approved"
 
@@ -2774,8 +2885,11 @@ class CampaignRunner:
             if self.repair_controller is None or \
                     wp.repair_attempts >= self.max_repair_attempts:
                 wp.status = "gated"
+                reason = _gate_block_reason(
+                    (wp.micro_facts or {}).get("gate_decision") or {})
                 wp.error = wp.error or (
-                    "blocked by campaign gate: repair attempts exhausted")
+                    "blocked by campaign gate: repair attempts exhausted"
+                    + (f" ({reason})" if reason else ""))
                 return False
             context = (self._gate_fix_text(wp) or error
                        or "gate requested repair")
