@@ -2717,6 +2717,51 @@ class State:
                 "added": added, "removed": removed, "message": fd.message,
                 "hunks": pack_hunks(hunks)}
 
+    def _is_external_review_path(self, rel: str) -> bool:
+        """True when a review diff's `rel` is an explicit absolute path that
+        resolves OUTSIDE the open project root -- an external edit the
+        CAT_EXTERNAL_WRITE pipeline must authorize (mirrors
+        `edits.commit_batch._external_edit_rel`). A relative path, and an
+        absolute path that stays inside the root, are ordinary in-root files."""
+        raw = str(rel or "").strip()
+        try:
+            p = Path(raw).expanduser()
+        except (TypeError, ValueError):
+            return False
+        if not p.is_absolute():
+            return False
+        with self.lock:
+            root = self.root
+        if root is None:
+            return True
+        try:
+            p.resolve().relative_to(Path(root).resolve())
+            return False
+        except (OSError, ValueError):
+            return True
+
+    def _write_external_review_diff(self, d) -> tuple[bool, str]:
+        """Apply one external review diff through the CAT_EXTERNAL_WRITE
+        pipeline (strict resolve, host denylist, secret scan, scrubbed before/
+        after diff, diff-gated broker approval, preimage backup, atomic write).
+        Returns ``(ok, detail)``. `d.after_text` is the full proposed content."""
+        from ..tools import write as write_mod
+        with self.lock:
+            root = self.root
+            cfg = self.cfg
+        if root is None:
+            return False, f"refusing to write outside the project root: {d.rel}"
+        if cfg is None:
+            cfg = config_mod.Config()
+        index = type("_ExtIndex", (), {"root": Path(root)})()
+        text = str(getattr(d, "after_text", "") or "")
+        info = write_mod.apply_external_edit(
+            index, cfg, str(d.rel), text, dry_run=False)
+        message = str(info.get("message") or "")
+        if not info.get("ok"):
+            return False, message or security.EXTERNAL_WRITE_DENIED_MESSAGE
+        return True, message
+
     def decide_review(self, rid: int, action: str, files: list[str] | None,
                       accepted_hunks: dict | None = None):
         """Apply or reject the staged review. Returns (ok, detail).
@@ -2804,9 +2849,42 @@ class State:
                 for d in rv.diffs:
                     if d.rel in rv.edits:
                         d.after_text = rv.edits[d.rel]
-            ok, detail = rv.writer()
-            if not ok:
-                return False, detail
+            # B3 (P0): an external (out-of-root) file staged for review must
+            # route through the CAT_EXTERNAL_WRITE pipeline (diff-gated
+            # approval + preimage backup) on Apply. The ordinary review writer
+            # (`review.write_files`) refuses absolute paths as "unsafe", so an
+            # external edit used to be silently dropped with no permission
+            # modal and no file written.
+            external = [d for d in rv.diffs
+                        if not d.removed_source
+                        and self._is_external_review_path(d.rel)]
+            if external:
+                internal = [d for d in rv.diffs if d not in external]
+                # Authorize and write external files FIRST: a denial rejects
+                # the whole sign-off before any in-root file is touched.
+                ext_notes: list[str] = []
+                for d in external:
+                    ok_ext, note_ext = self._write_external_review_diff(d)
+                    if not ok_ext:
+                        return False, note_ext
+                    if note_ext:
+                        ext_notes.append(note_ext)
+                detail = ""
+                if internal:
+                    rv.diffs[:] = internal
+                    ok, detail = rv.writer()
+                    if not ok:
+                        rv.diffs[:] = external + internal
+                        return False, detail
+                rv.diffs[:] = external + internal
+                if ext_notes:
+                    detail = " ".join(
+                        [detail] + ext_notes).strip() if detail \
+                        else " ".join(ext_notes)
+            else:
+                ok, detail = rv.writer()
+                if not ok:
+                    return False, detail
             if rv.unaccepted:
                 detail += ("; clause(s) left unaccepted: "
                            + ", ".join(rv.unaccepted))
@@ -2823,7 +2901,9 @@ class State:
                     + " left unaccepted by the partial review.",
                     kind="review_clauses_unaccepted", review_id=rv.id,
                     clauses=list(rv.unaccepted))
-            self.reindex_written(written)
+            # External files are never indexed: reindex only the in-root files.
+            self.reindex_written(
+                [r for r in written if not self._is_external_review_path(r)])
             return True, detail
 
     def reindex_written(self, rels: list[str]) -> None:
@@ -3336,21 +3416,33 @@ class SessionRegistry:
             base_client = base.client
             base_profile_req = base.profile_request
             base_thinking_override = base.thinking_override
+        profile = str(profile or "").strip()
         st = State(session_id=sid, load_global_threads=False)
         st.title = str(title or "").strip()
         if root is not None:
             st.root = Path(root)
         else:
             st.root = base_root
-        if base_cfg is not None:
+        if profile:
+            # B14: honour the requested profile. Validate it against the base
+            # tab's profile table, then load that profile's FULL config
+            # (model/base_url/...) into an isolated clone -- never merely rename
+            # `active_profile` on a clone of the current tab's config, which
+            # left the new tab still bound to the current model.
+            if base_cfg is None or profile not in (base_cfg.profiles or {}):
+                raise ValueError(f"no profile named {profile!r}")
+            try:
+                cfg = config_mod.load(
+                    root=st.root, profile=profile or None,
+                    require_hardware=False, warn_budgets=False,
+                    upgrade_user_config=False)
+            except (config_mod.ConfigError, OSError) as exc:
+                raise ValueError(f"no profile named {profile!r}") from exc
+            st.cfg = session_ctx.clone_config(cfg)
+            st.thinking_override = None
+        elif base_cfg is not None:
             st.cfg = session_ctx.clone_config(base_cfg)
-            st.thinking_override = None if profile else base_thinking_override
-            if profile:
-                try:
-                    st.cfg.active_profile = str(profile)
-                except (AttributeError, TypeError, ValueError) as exc:
-                    logger.debug("Could not set active profile: %s", exc)
-                    pass
+            st.thinking_override = base_thinking_override
         st.profile_request = str(
             profile or (base_profile_req if root is None else ""))
         if st.root is not None:

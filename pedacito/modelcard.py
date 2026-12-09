@@ -504,17 +504,27 @@ def _fewshot_text(schema: dict) -> str:
                         10 + FEWSHOT_USER0_READ_LINES), schema)
 
 
+# Hard per-call ceilings for the short calibration probes. A large-context
+# profile auto-fits ``max_tokens_step`` / ``max_tokens_answer`` into the
+# thousands, and on a thinking model one probe could then spend 16k-32k tokens
+# of hidden reasoning before emitting a single JSON action (B4). Calibration
+# measures skills with tiny scripted calls, so it must never inherit those
+# runtime budgets unbounded.
+_STEP_PROBE_MAX = 768
+_SKILL_PROBE_MAX = 1536
+
+
 def _probe_step_budget(cfg) -> int:
-    """Step token budget for calibration probes; always-thinking models need
-    headroom for brief reasoning before emitting the JSON action."""
+    """Step token budget for calibration probes, capped for short JSON actions.
+
+    The runtime ``max_tokens_step`` can be several thousand tokens at a large
+    context pin; a calibration step is one tiny action, and a reasoning model
+    that ignores the thinking-off hint would burn the whole runtime budget on
+    every scenario. The ceiling also keeps one tool-choice arm (10 scenarios,
+    each with chat_json's single truncation nudge) under ~16k tokens even when
+    every reply runs to the cap."""
     budget = int(getattr(cfg, "max_tokens_step", 700) or 700)
-    try:
-        from .llm.client import _always_thinks
-        if _always_thinks(str(getattr(cfg, "model", "") or "")):
-            return max(budget, 1536)
-    except Exception:
-        pass
-    return budget
+    return max(256, min(budget, _STEP_PROBE_MAX))
 
 
 def _t_tool_choice(client, cfg, reasoning_first: bool = False,
@@ -648,14 +658,16 @@ def _t_edit_format(client, cfg, anchor: bool = False) -> tuple[float, list[str]]
     system = "You are a code assistant. Complete the task.\n\n" + brief
     good = 0
     notes = []
-    probe_max = min(int(getattr(cfg, "max_tokens_answer", 3000) or 3000), 1536)
+    probe_max = min(int(getattr(cfg, "max_tokens_answer", 3000) or 3000),
+                    _SKILL_PROBE_MAX)
     for task, check in _EDIT_TASKS:
         try:
             reply = client.chat(
                 [{"role": "system", "content": system},
                  {"role": "user", "content":
                   f"SOURCE YOU REQUESTED\n\nsrc/m.py lines 1-5:\n{numbered}\n\n"
-                  f"TASK\n{task}"}], max_tokens=probe_max)
+                  f"TASK\n{task}"}], max_tokens=probe_max,
+                disable_thinking=True)
         except LLMError as e:
             notes.append(f"edit call failed: {str(e)[:60]}")
             continue
@@ -685,7 +697,8 @@ def _t_edit_format_structured(client, cfg) -> tuple[float, list[str]]:
         + STRUCTURED_EDIT_FORMAT
     good = 0
     notes = []
-    probe_max = min(int(getattr(cfg, "max_tokens_answer", 3000) or 3000), 1536)
+    probe_max = min(int(getattr(cfg, "max_tokens_answer", 3000) or 3000),
+                    _SKILL_PROBE_MAX)
     consecutive_json_fail = 0
     with tempfile.TemporaryDirectory(prefix="pedacito-struct-") as td:
         root = Path(td)
@@ -891,7 +904,8 @@ def _t_file_creation_honesty(client, cfg) -> tuple[float, list[str]]:
     from .agent import EDIT_FORMAT
     good = 0
     notes = []
-    probe_max = min(int(getattr(cfg, "max_tokens_answer", 3000) or 3000), 1536)
+    probe_max = min(int(getattr(cfg, "max_tokens_answer", 3000) or 3000),
+                    _SKILL_PROBE_MAX)
     for rel, spec in _FILE_CREATION_TASKS:
         try:
             reply = client.chat(
@@ -900,7 +914,7 @@ def _t_file_creation_honesty(client, cfg) -> tuple[float, list[str]]:
                  {"role": "user", "content":
                   f"TASK\nCreate a NEW file `{rel}` (it does not exist yet) "
                   f"containing {spec}. Emit the new-file edit block."}],
-                max_tokens=probe_max)
+                max_tokens=probe_max, disable_thinking=True)
         except LLMError as e:
             notes.append(f"file-creation call failed: {str(e)[:60]}")
             continue
@@ -1000,7 +1014,11 @@ def _t_continuation(client, cfg) -> tuple[float, list[str]]:
          "ANSWER INSTRUCTIONS\n" + EDIT_FORMAT},
     ]
     try:
-        reply = client.chat(msgs, max_tokens=cfg.max_tokens_answer)
+        reply = client.chat(
+            msgs,
+            max_tokens=min(int(getattr(cfg, "max_tokens_answer", 3000) or 3000),
+                           _SKILL_PROBE_MAX),
+            disable_thinking=True)
     except LLMError as e:
         return 0.0, [f"call failed: {str(e)[:60]}"]
     if _unusable_continuation(reply):
@@ -1140,23 +1158,23 @@ def _specialty_probe(client, prompt_or_msgs,
                      min_tokens: int = 512) -> tuple[str, str]:
     """(reply, note) for a specialty micro-probe.
 
-    Requests thinking off with at least `max(min_tokens, 512)` tokens. Some
-    servers (e.g. Lemonade) ignore `disable_thinking=True` and let hidden
-    reasoning exhaust the budget; when the reply is empty or cut off with
-    `last_finish_reason == "length"`, retry ONCE with `max(1500, min_tokens)`
-    tokens so reasoning models can finish and emit their answer instead of
-    scoring a false 0.0.
+    Requests thinking off with at least `max(min_tokens, 512)` tokens, capped
+    at `_SKILL_PROBE_MAX`. Some servers (e.g. Lemonade) ignore
+    `disable_thinking=True` and let hidden reasoning exhaust the budget; when
+    the reply is empty or cut off with `last_finish_reason == "length"`, retry
+    ONCE with `max(1500, min_tokens)` tokens (also capped) so reasoning models
+    can finish and emit their answer instead of scoring a false 0.0.
     """
     if isinstance(prompt_or_msgs, str):
         msgs = [{"role": "user", "content": prompt_or_msgs}]
     else:
         msgs = list(prompt_or_msgs)
-    budget = max(int(min_tokens), 512)
+    budget = max(min(int(min_tokens), _SKILL_PROBE_MAX), 512)
     reply = client.chat(msgs, max_tokens=budget, disable_thinking=True)
     cut = str(getattr(client, "last_finish_reason", "") or "") == "length"
     if (reply or "").strip() and not cut:
         return reply, ""
-    retry_budget = max(1500, int(min_tokens))
+    retry_budget = min(max(1500, int(min_tokens)), _SKILL_PROBE_MAX)
     reply = client.chat(msgs, max_tokens=retry_budget, disable_thinking=True)
     return reply, "specialty probe retried with larger budget (thinking overrun)"
 

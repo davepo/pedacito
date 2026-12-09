@@ -26,19 +26,53 @@ BINARY_ASSET_EXTS = frozenset({
 })
 
 
-def binary_asset_text_refusal(rel: str) -> str | None:
+def _asset_key(path: str) -> str:
+    """Comparison key for an asset path: forward slashes, no `./`, lowercase."""
+    p = str(path or "").strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lower()
+
+
+def binary_asset_text_refusal(rel: str, generated=None) -> str | None:
     """Why a text edit targeting `rel` must be refused, or None when it is not
     a binary asset path (BUG-014 / WP-8512).
 
     A model writing "placeholder text" into a `.png`/`.wasm`/`.pdf` corrupts a
     binary asset the task asked for; the edit path used to bypass the check
     that `tools.write` already applies. Deletions are the caller's business
-    (an explicit `DELETE_FILE` may still be policy-checked and removed)."""
+    (an explicit `DELETE_FILE` may still be policy-checked and removed).
+
+    `generated`, when given, is the set of binary paths this run already wrote
+    with `generate_image`: such a path is NOT refused, because the text block
+    is a no-op confirmation of an asset that is already correct (B8). Callers
+    that want an explicit skip Result must use
+    :func:`generated_asset_text_skip` first."""
     suffix = Path(rel or "").suffix.lower()
     if suffix not in BINARY_ASSET_EXTS:
         return None
+    if generated is not None and _asset_key(rel) in {
+            _asset_key(g) for g in generated}:
+        return None
     return (f"refusing text edit to binary asset '{rel}' ({suffix}): use "
             "generate_image for image assets instead of writing plain text.")
+
+
+def generated_asset_text_skip(rel: str, generated) -> str | None:
+    """The informational skip note for a binary asset already generated this
+    run, or None when `rel` is not such an asset (B8).
+
+    A successful `generate_image` wrote the real bytes; the answer model often
+    re-emits a text block for the same path as a confirmation. Applying it
+    would corrupt the image and failing it marked the whole task FAILED --
+    skipping it as already satisfied is the honest outcome."""
+    if binary_asset_text_refusal(rel) is None:
+        return None
+    if _asset_key(rel) not in {_asset_key(g) for g in (generated or ())}:
+        return None
+    return (f"text edit to '{rel}' skipped: generate_image already wrote this "
+            "asset in this run, so its bytes are correct and no text edit "
+            "is needed.")
 
 
 def _validate(path: Path, text: str) -> str | None:

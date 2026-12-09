@@ -3855,6 +3855,22 @@ _NO_EXISTING_FILES_RE = re.compile(
     r"(?:existing|current|other|present|pre[- ]existing)\s+files?\b",
     re.IGNORECASE)
 
+# B10 / R-206: the relative tail can also hang off an explicit deny list --
+# "do not touch src/b.js OR ANY OTHER FILE". The quantifier+adjective shape
+# above cannot see past the named paths, so match the list form separately:
+# the named files stay hard-deny targets, every OTHER existing file is still
+# forbidden, and the task's positive targets are exempt (blanket_exempt_paths).
+_NO_EXISTING_FILES_LIST_TAIL_RE = re.compile(
+    r"\b(?:do not|don'?t|never|avoid)\s+"
+    r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
+    r"overwrite|update|write to)\s+"
+    + _DENY_PATH_TOKEN +
+    r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*"
+    r"\s*(?:,|or|and)\s+"
+    r"(?:(?:any|no|the)?\s*other\s+files?\b|"
+    r"(?:anything|nothing|everything)\s+else\b)",
+    re.IGNORECASE)
+
 
 def deny_paths_from_task(task: str) -> list[str]:
     """Hard-deny file paths a task forbids modifying. Returns normalised
@@ -3875,8 +3891,13 @@ def deny_paths_from_task(task: str) -> list[str]:
 
 def _forbids_any_existing_file(task: str) -> bool:
     """True when the task forbids modifying ANY existing file (a blanket rule),
-    so only fresh creations are in scope for a follow-up (CLI-07)."""
-    return bool(_NO_EXISTING_FILES_RE.search(task or ""))
+    so only fresh creations are in scope for a follow-up (CLI-07). A relative
+    tail on a deny list ("do not touch src/b.js or any other file") counts too
+    (B10 / R-206): the named files are hard-deny targets and every other
+    existing file is forbidden, minus the task's explicit exemptions."""
+    t = task or ""
+    return bool(_NO_EXISTING_FILES_RE.search(t)
+                or _NO_EXISTING_FILES_LIST_TAIL_RE.search(t))
 
 
 # R-102 / F-03a: a blanket "no existing files" rule is often SCOPED, not absolute.
@@ -3902,24 +3923,73 @@ _POSITIVE_EDIT_SCOPE_RE = re.compile(
     r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*)",
     re.IGNORECASE)
 
+# B10 / R-206: "Do not modify any OTHER file" is a RELATIVE exclusion -- it
+# forbids every existing file EXCEPT the ones the task names as its edit
+# targets, even when those targets sit in an earlier positive sentence
+# ("Update src/sonar.js and tests/sonar.test.js ... Do not modify any other
+# file."). The exception-tail / positive-scope shapes above cannot see that,
+# so under relative wording every explicitly named path outside a hard-deny
+# or preservation clause is exempt. An ABSOLUTE ban ("do not modify any
+# existing file", "only create new files") keeps forbidding ALL existing
+# files and never gains these implicit exemptions.
+_RELATIVE_EXCLUSION_RE = re.compile(
+    r"\b(?:(?:any|no|the)\s+)?other\s+files?\b"
+    r"|\b(?:anything|nothing|everything)\s+else\b",
+    re.IGNORECASE)
+_ABSOLUTE_BAN_RE = re.compile(
+    r"\b(?:do not|don'?t|never|avoid)\s+"
+    r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
+    r"overwrite|update|write to)\s+"
+    r"(?:any|all|every|each|no|an|the)?\s*"
+    r"(?:existing|current|present|pre[- ]existing)\s+files?\b"
+    r"|\b(?:only|just|merely|solely)\s+(?:create|add|write|make|produce)\s+"
+    r"(?:new|fresh|additional)?\s*files?\b",
+    re.IGNORECASE)
+# "leave src/b.js untouched" / "keep src/b.js unchanged": preservation clauses
+# name files that must NOT be edited, so their paths never become exemptions.
+_LEAVE_UNTOUCHED_RE = re.compile(
+    r"\b(?:leave|keep)\s+"
+    r"(?P<paths>" + _DENY_PATH_TOKEN +
+    r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*)\s+"
+    r"(?:untouched|unchanged|alone|as[- ]is|intact|unmodified)\b",
+    re.IGNORECASE)
+
 
 def blanket_exempt_paths(task: str) -> list[str]:
     """Normalised project-relative paths a blanket "no existing files" rule
     explicitly leaves in scope (R-102 / F-03a): exception tails ("... other than
-    src/main.js") and positive edit scopes ("Modify only src/main.js"). Only
-    meaningful when a blanket rule is present; the caller applies the exemption
-    to the blanket branch alone, so a hard-deny path ("do not modify <path>")
-    is never overridden by it."""
+    src/main.js") and positive edit scopes ("Modify only src/main.js"). Under
+    RELATIVE exclusion wording ("any other file", "other files", "anything
+    else") every explicitly named path outside a hard-deny / preservation
+    clause is exempt too (B10 / R-206), so "Update src/a.js. Do not modify any
+    other file." allows src/a.js while still refusing every other existing
+    file. An absolute ban ("any existing file", "only create new files") never
+    gains implicit exemptions. Only meaningful when a blanket rule is present;
+    the caller applies the exemption to the blanket branch alone, so a
+    hard-deny path ("do not modify <path>") is never overridden by it."""
+    task = task or ""
     out: list[str] = []
     seen: set[str] = set()
+
+    def add(token: str) -> None:
+        rel = fileio.normalise_rel(token)
+        key = fileio.path_key(rel)
+        if rel and key not in seen:
+            seen.add(key)
+            out.append(rel)
+
     for rx in (_BLANKET_EXCEPTION_RE, _POSITIVE_EDIT_SCOPE_RE):
-        for m in rx.finditer(task or ""):
+        for m in rx.finditer(task):
             for fm in _FILE_TOKEN_RE.finditer(m.group("paths")):
-                rel = fileio.normalise_rel(fm.group(0))
-                key = fileio.path_key(rel)
-                if rel and key not in seen:
-                    seen.add(key)
-                    out.append(rel)
+                add(fm.group(0))
+    if _RELATIVE_EXCLUSION_RE.search(task) and not _ABSOLUTE_BAN_RE.search(task):
+        protected = [m.span()
+                     for rx in (_DENY_PATH_RE, _LEAVE_UNTOUCHED_RE)
+                     for m in rx.finditer(task)]
+        for fm in _FILE_TOKEN_RE.finditer(task):
+            if any(fm.start() < b and a < fm.end() for a, b in protected):
+                continue
+            add(fm.group(0))
     return out
 
 
