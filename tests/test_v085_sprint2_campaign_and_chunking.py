@@ -291,7 +291,8 @@ def test_eslint_available_vanilla_project_is_false(tmp_path, monkeypatch):
 def test_eslint_available_detects_local_binary(tmp_path, monkeypatch):
     monkeypatch.setattr(diagnostics.shutil, "which", lambda name: "")
     (tmp_path / "node_modules" / ".bin" / "eslint").parent.mkdir(parents=True)
-    (tmp_path / "node_modules" / ".bin" / "eslint").write_text("")
+    (tmp_path / "node_modules" / ".bin" / "eslint").write_text(
+        "", encoding="utf-8")
     assert diagnostics._eslint_available(tmp_path) is True
 
 

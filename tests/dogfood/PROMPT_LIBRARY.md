@@ -8353,7 +8353,7 @@ retired, or materially repurposed.
   assert plan["approved"] is False
   assert plan["order"] == ["WP-1", "WP-2"]
   assert plan["mutex_locks"] == {}
-  assert plan["is_git"] is False and plan["use_worktrees"] is True
+  assert plan["is_git"] is False and plan["use_worktrees"] is False
   assert plan["max_cost"] == 2.0 and plan["max_minutes"] == 45.0
   assert plan["journal_path"].endswith(f".pedacito/campaigns/{cid}.json")
   assert Path(plan["journal_path"]).is_file()
@@ -8430,7 +8430,7 @@ retired, or materially repurposed.
   assert plan.mutex_locks == {"mutex-1": ["WP-A", "WP-B"],
                               "gui": ["WP-G1", "WP-G2"]}
   assert topological_order(plan.work_packages) == ["WP-A", "WP-B", "WP-G1", "WP-G2"]
-  assert by_id["WP-A"].test_command == "python -m pytest tests/test_a.py -x -q"
+  assert by_id["WP-A"].test_command == ""  # BUG-005: no test files on disk
   assert by_id["WP-G1"].profile_tier == "worker_ui"
   assert plan.approved is False
 
@@ -8460,7 +8460,7 @@ retired, or materially repurposed.
   - A cyclic `--spec` exits `2` with `dependency cycle detected`; a missing spec file exits `2` with `cannot read --spec`; `campaign run` on an unapproved plan exits `2` with `is not approved` and leaves `core.py` byte-identical.
   - `approve` unlocks the run: `run` exits `0`, applies both WPs, reports `auto_merged_to_main: False`, two checkpoints and `gates_enabled: False` (no gate profile configured); `status` shows `completed`, both WPs `applied` and the caps in the ledger; `list` includes the campaign; `report` carries scrubbed `review_packets` for both WPs with one `tier1` and one `tier2` packet, all `redacted_clean`.
   - The CLI legs run the real agent executor against a loopback mock OpenAI server (`127.0.0.1:0`, isolated `config.toml`, `vram_gb = 24`, `context_tokens = 16384`): each WP reads its target and applies a deterministic edit at `$0` spend. `--json` stdout is pure (`run.json`/`report.json` parse with no progress noise or traceback; the noise is in the matching `.err` files).
-  - Python planning with an index infers `WP-B → WP-A` from imports, assigns `mutex-1` to the import-overlap pair and `gui` to the two GUI packages, picks `tests/test_a.py`, assigns `worker_ui` to the GUI package, and refuses to run until approved; unknown-dependency, duplicate-id and cyclic DAGs raise `CampaignDAGError`.
+  - Python planning with an index infers `WP-B → WP-A` from imports, assigns `mutex-1` to the import-overlap pair and `gui` to the two GUI packages, leaves `test_command` empty because no test files exist on disk (BUG-005), assigns `worker_ui` to the GUI package, and refuses to run until approved; unknown-dependency, duplicate-id and cyclic DAGs raise `CampaignDAGError`.
 - **Cleanup:**
   ```bash
   # Stop the loopback mock server and verify it exited before removing files.
@@ -9361,7 +9361,7 @@ retired, or materially repurposed.
       assert status == 200 and detail["ok"]
       campaign = detail["campaign"]
       assert campaign["status"] == "pending" and campaign["approved"] is False
-      assert campaign["is_git"] is False and campaign["use_worktrees"] is True
+      assert campaign["is_git"] is False and campaign["use_worktrees"] is False
       assert detail["budget"]["max_cost"] == 1.5
       assert detail["budget"]["max_minutes"] == 10.0
       assert detail["budget"]["exceeded"] is False
@@ -9428,7 +9428,8 @@ retired, or materially repurposed.
 
       status, resumed = req("POST", "/api/campaign/resume",
                             {"campaign_id": cid})
-      assert status == 200 and resumed["status"] == "pending"
+      assert status == 200 and resumed["status"] == "running"
+      assert resumed["started"] is True and resumed["async"] is True
       assert resumed["cleared_takeover_wp_id"] == "WP-1"
       assert resumed["budget_exceeded"] is False
 
@@ -9472,7 +9473,7 @@ retired, or materially repurposed.
 - **Pass Assertions:**
   - `CAMPAIGN_COCKPIT_GUI_OK` prints and exits `0`; the loopback server is shut down and closed in `finally`.
   - `GET /api/campaign/list` and `/api/campaign/detail` return the campaign, its goal, `is_git`/`use_worktrees`, the WP DAG row (status, checkpoint, deps, mutex groups, profile, steer note, links, leases), the budget (`max_cost`/`max_minutes`/`exceeded`) and the five native panel links (`blackboard`, `checkpoints`, `review`, `session_tree`, `trace`).
-  - One-click actions work over HTTP: `approve`, `steer` (persisted and visible in detail), `reassign` (`previous` profile returned), `gate` reject (records decision/reason, marks failed), `restore` (rolls the file back to the checkpoint and marks `pending`), `takeover` (`paused`, `takeover_wp_id`, `mode: task_diff`, `resume_banner: true`) and `resume` (clears takeover, `pending`). Invalid decision → `400`, unknown WP → `404`, missing journal → `404`, foreign `Origin` POST → `403`.
+  - One-click actions work over HTTP: `approve`, `steer` (persisted and visible in detail), `reassign` (`previous` profile returned), `gate` reject (records decision/reason, marks failed), `restore` (rolls the file back to the checkpoint and marks `pending`), `takeover` (`paused`, `takeover_wp_id`, `mode: task_diff`, `resume_banner: true`) and `resume` (clears takeover and starts the async worker: `status: running`, `started`/`async` true). Invalid decision → `400`, unknown WP → `404`, missing journal → `404`, foreign `Origin` POST → `403`.
   - `gui/static/views/campaign.js` is server-served, polls `/api/campaign/*` every 3 s, drives the takeover/resume and `openWsTab('campaign')` flow, and contains no CDN URL; `index.html`, `app.js` and `sw.js` all wire the view, and EN/ES `gui.campaign.*`/`tui.campaign.*` catalogs have identical key sets.
 - **Cleanup:** `rm -rf /tmp/pdc_df_094 /tmp/pdc_df_094_logs`
 
