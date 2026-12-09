@@ -2595,6 +2595,32 @@ def _cmd_config(args, cfg) -> int:
             cfg, int(card_choices.get("context_tokens") or 0))
         if warn:
             print("\n" + warn)
+
+        # WP-8601/F-13: surface the resolved thinking capability alongside the
+        # budgets so `config --resolved` (and `--profile NAME --resolved`) shows
+        # the effective thinking_level / max_thinking_level and the mode, levels,
+        # source and verified flag that the UI/TUI controls derive from.
+        from .. import thinking as thinking_mod
+        raw_model = str(getattr(cfg, "model", "") or "")
+        clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
+        spec = thinking_mod.resolve_thinking_spec(
+            clean_model or raw_model,
+            base_url=str(getattr(cfg, "base_url", "") or ""),
+            provider=str(getattr(cfg, "provider", "") or ""),
+            server_kind=str(getattr(cfg, "server_kind", "") or ""),
+            model_card=card if isinstance(card, dict) else None,
+            cfg=cfg,
+        )
+        print(f"\nThinking (resolved) for profile '{name}':")
+        print(f"  thinking_level             "
+              f"{str(getattr(cfg, 'thinking_level', 'default') or 'default')}")
+        print(f"  max_thinking_level         "
+              f"{str(getattr(cfg, 'max_thinking_level', 'high') or 'high')}")
+        print(f"  thinking_mode              {spec.mode}")
+        levels = ", ".join(spec.levels) if spec.levels else "(none)"
+        print(f"  supported_thinking_levels  {levels}")
+        print(f"  source                     {spec.source}")
+        print(f"  verified                   {'yes' if spec.verified else 'no'}")
         return 0
 
     root = _root(args)

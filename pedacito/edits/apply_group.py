@@ -207,16 +207,22 @@ def apply_group(rel: str, path, group: list[Edit], original: str, style,
                         "the symbol and emit the block with "
                         "LINES <start>-<end> instead"))
                 a, b = e.lines
+                total = len(original.splitlines())
+                if e.to_eof:
+                    # `LINES <start>-EOF` / `-END`: the model means through the
+                    # last line. The parser kept (start, start) because it has
+                    # no file text; extend to the real end here (F-02).
+                    b = max(total, a)
                 # WP-8103: clamp a stale/off-by-one range before
                 # refusing it. `LINES 1-(N+1)` on an N-line file (the
                 # model counted the trailing newline) is clamped to
                 # 1-N rather than failing the whole block.
-                clamped = _clamp_line_range(a, b, len(original.splitlines()))
+                clamped = _clamp_line_range(a, b, total)
                 if clamped is None:
                     return GroupOutcome(result=Result(
                         False, rel,
                         f"block {k}: line range {a}-{b} is out of bounds "
-                        f"-- this file has {len(original.splitlines())} "
+                        f"-- this file has {total} "
                         "line(s); `read` it again and emit current line "
                         "numbers"))
                 a, b = clamped

@@ -91,14 +91,18 @@ def _order(journal: CampaignJournal) -> list[str]:
 
 def _budget(journal: CampaignJournal) -> dict[str, Any]:
     led = journal.ledger
+    # F-07: a live snapshot during an in-flight WP must count the wall-clock
+    # since the campaign started, not just the persisted (pre-completion)
+    # elapsed_seconds, or the cockpit would show a stale 0.0s.
+    elapsed = journal.live_elapsed_seconds()
     cost_pct = (round(led.cost_usd / led.max_cost * 100, 1)
                 if led.max_cost else None)
     time_cap = (led.max_minutes * 60) if led.max_minutes else None
-    time_pct = (round(led.elapsed_seconds / time_cap * 100, 1)
+    time_pct = (round(elapsed / time_cap * 100, 1)
                 if time_cap else None)
     exceeded = bool(
         (led.max_cost is not None and led.cost_usd >= led.max_cost)
-        or (time_cap is not None and led.elapsed_seconds >= time_cap))
+        or (time_cap is not None and elapsed >= time_cap))
     return {
         "tokens_in": int(led.tokens_in),
         "tokens_out": int(led.tokens_out),
@@ -106,7 +110,7 @@ def _budget(journal: CampaignJournal) -> dict[str, Any]:
         "cost_usd": round(float(led.cost_usd), 6),
         "max_cost": led.max_cost,
         "cost_pct": cost_pct,
-        "elapsed_seconds": round(float(led.elapsed_seconds), 1),
+        "elapsed_seconds": round(float(elapsed), 1),
         "max_minutes": led.max_minutes,
         "elapsed_pct": time_pct,
         "exceeded": exceeded,

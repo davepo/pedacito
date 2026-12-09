@@ -117,8 +117,13 @@ def ask_btw(
         completion_tokens = int(getattr(timing, "completion_tokens", 0) or 0)
     except Exception:
         pass
+    # F-12: a reasoning model can leave its `<think>` / harmony / Gemma
+    # thought channel in the reply. A side question is shown verbatim in the
+    # TUI `[BTW]` block, so strip every known reasoning family before the
+    # answer leaves this module.
+    answer = llm_mod.strip_reasoning(str(reply or "")).strip()
     return BtwAnswer(
         ok=True, question=safety.redact(text),
-        answer=safety.redact(str(reply or "").strip()), model=model,
+        answer=safety.redact(answer), model=model,
         prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
         elapsed_s=time.monotonic() - started)

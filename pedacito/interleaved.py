@@ -138,6 +138,10 @@ _ALIASES = {
     "pytest": "run_test", "done": "finish", "complete": "finish",
     "search": "grep", "git_diff": "diff", "view": "read", "cat": "read",
     "read_file": "read", "bash": "run", "shell": "run",
+    # The step schema advertises `move`; the interleaved tool set spells it
+    # `move` too. Accept the model's other common names instead of rejecting
+    # an advertised action as an unknown tool (F-15).
+    "mv": "move", "rename": "move", "move_file": "move",
 }
 
 
@@ -282,6 +286,17 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
              "command": {**_STR, "description": "Alternative: a full test "
                          "command such as `pytest -q tests/test_x.py`."}}),
     ]
+    if apply and getattr(cfg, "allow_write", False):
+        # The step schema advertises `move`, so the interleaved tool set must
+        # offer the same action whenever writes are enabled instead of
+        # rejecting it as unknown (F-15).
+        schemas.append(_fn(
+            "move",
+            "Rename or move one file. `file` is the old path and `to` is the "
+            "new path; never overwrites an existing destination.",
+            {"file": {**_STR, "description": "Old project-relative path."},
+             "to": {**_STR, "description": "New project-relative path."}},
+            ("file", "to")))
     if getattr(cfg, "allow_shell", False) or security.permission_broker_active():
         schemas.append(_fn(
             "run",
@@ -1270,7 +1285,7 @@ class _ToolRunner:
         self.cfg = agent.cfg
         self.index = agent.index
         self.client = agent.client
-        self.valid = frozenset(tool_names(schemas))
+        self.valid = frozenset(tool_names(schemas)) | {"move"}
         self.emit = emit
         self.gates = gates
         self.tests_run = 0
@@ -1284,7 +1299,7 @@ class _ToolRunner:
 
     # ------------------------------------------------------------ routing
     def run(self, call: ToolCall) -> ToolOutcome:
-        name = call.name
+        name = canonical_name(call.name, self.valid)
         if name not in self.valid and name != "finish":
             return ToolOutcome(
                 f"ERROR: unknown tool `{name}`. Available tools: "
@@ -1572,6 +1587,65 @@ class _ToolRunner:
         snap = self.ws.snapshot()
         res = self.ws.delete(file)
         return self._after_mutation(res, snap)
+
+    def _t_move(self, args: dict) -> ToolOutcome:
+        src_name = _as_text(_arg(args, "file", "path", "from", "old")).strip()
+        dst_name = _as_text(_arg(args, "to", "target", "new", "new_path")).strip()
+        if not src_name or not dst_name:
+            return ToolOutcome(
+                "ERROR: move needs `file` (the old path) and `to` (the new "
+                "path).", ok=False)
+        blocked = self._allowlist_error(src_name)
+        if blocked:
+            return ToolOutcome(blocked, ok=False)
+        try:
+            src = self.ws.resolve(src_name, write=True)
+            dst = self.ws.resolve(dst_name, write=True)
+        except WorkspaceError as exc:
+            return ToolOutcome(f"ERROR: {exc}", ok=False)
+        if src == dst:
+            return ToolOutcome(
+                f"ERROR: move source and destination are the same: {src}.",
+                ok=False)
+        if self.ws.exists(dst):
+            return ToolOutcome(
+                f"ERROR: destination already exists: {dst}. Choose another "
+                "path or read it first.", ok=False)
+        if not self.ws.exists(src):
+            return ToolOutcome(
+                f"ERROR: {src} is not an existing file.", ok=False)
+        policy_err = self._policy_deny("write", src) \
+            or self._policy_deny("write", dst)
+        if policy_err:
+            return ToolOutcome(policy_err, ok=False)
+        self.gates.prepare_frontend(dst)
+        snap = self.ws.snapshot()
+        try:
+            text = self.ws.read(src)
+        except (WorkspaceError, OSError) as exc:
+            return ToolOutcome(f"ERROR: could not read {src}: {exc}", ok=False)
+        written = self.ws.write(dst, text)
+        if not written.ok:
+            return ToolOutcome(
+                f"ERROR: could not move {src} -> {dst}: {written.message}",
+                ok=False, file=src)
+        deleted = self.ws.delete(src)
+        if not deleted.ok:
+            self.ws.rollback(snap)
+            return ToolOutcome(
+                f"ERROR: could not move {src} -> {dst}: {deleted.message}. "
+                "The file is unchanged.", ok=False, file=src)
+        out_write = self._after_mutation(written, snap)
+        if not out_write.ok:
+            return out_write
+        out_delete = self._after_mutation(deleted, snap)
+        if not out_delete.ok:
+            return out_delete
+        verb = "APPLIED" if self.ws.apply else "STAGED"
+        return ToolOutcome(
+            f"{verb}: MOVED {src} -> {dst} "
+            f"({len(text.splitlines())} lines).", ok=True, staged=True,
+            file=dst)
 
     def _candidate(self, rel: str, search: str, replace: str) -> str | None:
         """The text an exact search/replace WOULD have produced, to show the
@@ -1893,7 +1967,7 @@ class _Loop:
         self.on_event = on_event
         self.result = InterleavedResult(workspace=ws, applied=ws.apply)
         self.schemas = build_tool_schemas(self.cfg, apply=ws.apply)
-        self.valid = frozenset(tool_names(self.schemas))
+        self.valid = frozenset(tool_names(self.schemas)) | {"move"}
         self.io = _ModelIO(agent.client, self.cfg)
         self.gates = _Gates(ws, self.cfg)
         self.runner = _ToolRunner(agent, ws, self.schemas, self.emit, self.gates)

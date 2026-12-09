@@ -131,6 +131,26 @@ def _now_iso() -> str:
             .replace("+00:00", "Z"))
 
 
+def _iso_epoch(value: Any) -> float | None:
+    """Parse an ISO-8601 UTC timestamp (as written by :func:`_now_iso`) into
+    epoch seconds, or ``None`` when it is absent or unparseable.
+
+    Never raises: a malformed timestamp simply contributes no in-flight time.
+    """
+    from datetime import datetime, timezone
+
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (ValueError, OverflowError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
 def current_git_branch(project_root: Path | str) -> str:
     """The checked-out git branch at ``project_root`` (``git symbolic-ref
     --short HEAD``), or ``""`` when it is not a git repo, the HEAD is detached,
@@ -632,6 +652,31 @@ class CampaignJournal:
 
     def add_elapsed(self, seconds: float) -> None:
         self.ledger.elapsed_seconds += max(0.0, float(seconds or 0.0))
+
+    def live_elapsed_seconds(self, now: float | None = None) -> float:
+        """Persisted elapsed plus the in-flight wall-clock of a live campaign.
+
+        F-07: ``elapsed_seconds`` is only persisted once a work package (or the
+        whole campaign) completes, so a live ``campaign status`` / cockpit
+        snapshot during an in-flight WP would otherwise read ``0.0s``. While
+        the campaign is ``running``, this adds ``now - started_at`` of the
+        earliest-started WP (finished WPs keep their ``started_at``, so a
+        serial campaign still counts the packages that already completed). It
+        is only added while the campaign is actively ``running``, so the
+        completion-time :meth:`add_elapsed` is never double-counted.
+        """
+        base = float(self.ledger.elapsed_seconds or 0.0)
+        if self.status != "running":
+            return base
+        started: float | None = None
+        for rec in self.wp_records.values():
+            epoch = _iso_epoch(rec.get("started_at"))
+            if epoch is not None and (started is None or epoch < started):
+                started = epoch
+        if started is None:
+            return base
+        now = now if now is not None else time.time()
+        return max(0.0, base + (now - started))
 
     def record_cooldown(self, retry_after_s: float, reason: str = "") -> None:
         """Record a 429/500 backoff: set ``cooldown_until`` and ``cooldown``

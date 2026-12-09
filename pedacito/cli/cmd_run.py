@@ -841,9 +841,16 @@ def _cmd_goal(args, cfg, client, idx, root: Path, *, mirror=None) -> int:
             verifier = ("verifier "
                         f"{'met' if it.verifier_met else 'not met'}"
                         if it.verifier_met is not None else "verifier skipped")
-            print(f"  [{it.iteration}] gates {gate}, {verifier}, "
-                  f"{len(it.changed_files)} file(s) changed",
-                  file=sys.stderr)
+            line = (f"  [{it.iteration}] gates {gate}, {verifier}, "
+                    f"{len(it.changed_files)} file(s) changed")
+            if not it.deterministic_green and it.gate_report:
+                # F-10: a red gate must say WHY. A declarative existence check
+                # that found the file missing reports `path: ... does not
+                # exist` instead of leaving the user with a bare "gates red".
+                reason = it.gate_report.strip().splitlines()[0].strip()
+                if reason:
+                    line += f" ({reason[:200]})"
+            print(line, file=sys.stderr)
     return 0 if result.met else 1
 
 

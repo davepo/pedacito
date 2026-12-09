@@ -15,9 +15,12 @@ The module is pure stdlib and imports nothing heavy (and nothing from the rest
 of ``pedacito``) at module level, so ``import pedacito`` stays fast and free of
 cycles.  All cross-module imports happen lazily inside the resolver.
 
-``resolve_thinking_spec`` walks the three layers highest-priority first:
+``resolve_thinking_spec`` walks the layers highest-priority first:
 
-    1. verified model card   (``thinking_verified`` + valid levels on the card)
+    1. model card            (a *verified* card wins; a card that recorded an
+                              explicit negative probe -- ``thinking_verified``
+                              false plus "no reasoning observed" -- resolves to
+                              ``none`` with ``source="card_unverified"``)
     2. live server metadata  (Ollama ``/api/show`` ``thinking``, etc.)
     3. family & provider DB  (``arch_defaults.arch_thinking_spec`` then
                               ``providers.provider_thinking_spec``)
@@ -346,6 +349,56 @@ def _spec_from_model_card(card: Any) -> ThinkingSpec | None:
     )
 
 
+# A calibrated card records one of these hint fragments when the live A/B
+# probe saw no reasoning output even with thinking enabled: an explicit,
+# authoritative *negative* result that Layer 3 name guessing must not override.
+_NEGATIVE_PROBE_HINT_MARKERS = (
+    "no reasoning observed",
+    "not thinking",
+    "no thinking",
+)
+
+
+def _is_negative_probe_card(card: Any) -> bool:
+    """True when a card records an explicit negative thinking probe result.
+
+    ``probe_thinking_control`` leaves ``thinking_verified=False`` and appends
+    "no reasoning observed during probe" to ``thinking_ui_hint`` when the live
+    A/B probe saw no reasoning output. That is a live calibration verdict, so
+    family/provider name guessing (Layer 3) must not contradict it (F-08).
+    """
+    if not isinstance(card, dict):
+        return False
+    if "thinking_verified" not in card:
+        return False
+    if bool(card.get("thinking_verified")):
+        return False
+    hint = str(card.get("thinking_ui_hint") or "").lower()
+    return any(marker in hint for marker in _NEGATIVE_PROBE_HINT_MARKERS)
+
+
+def _spec_from_unverified_card(card: Any) -> ThinkingSpec | None:
+    """Layer 1b: a calibrated *negative* probe result, resolved to ``none``.
+
+    A card that recorded ``thinking_verified=False`` with a "no reasoning
+    observed" hint is an explicit non-thinking verdict: resolve consistently to
+    ``none`` (source ``card_unverified``, carrying the probe hint) instead of
+    falling through to name-based family guessing, which could otherwise show
+    contradictory controls for sibling models that only differ by name.
+    """
+    if not _is_negative_probe_card(card):
+        return None
+    return ThinkingSpec(
+        mode="none",
+        levels=(),
+        default="none",
+        wire_hint="none",
+        source="card_unverified",
+        verified=False,
+        ui_hint=str(card.get("thinking_ui_hint") or "").strip(),
+    )
+
+
 def _spec_from_server_metadata(meta: Any) -> ThinkingSpec | None:
     """Layer 2: live server metadata (raw Ollama payload or pre-normalized)."""
     if not isinstance(meta, dict) or not meta:
@@ -419,8 +472,11 @@ def resolve_thinking_spec(model_id: str = "", *, base_url: str = "",
                           fetch_server_metadata: bool = False) -> ThinkingSpec:
     """Resolve a model's thinking capability, highest-priority layer first.
 
-    1. verified model card (``model_card``, or loaded from the saved card for
-       ``(base_url, model_id)`` / ``cfg``);
+    1. model card: a *verified* card wins outright (Layer 1); a card that
+       recorded an explicit *negative* probe (``thinking_verified=False`` plus
+       a "no reasoning observed" hint) is authoritative too and resolves to
+       ``none`` (``source="card_unverified"``) so name guessing cannot
+       contradict the live probe (F-08);
     2. live server metadata (``server_metadata``, optionally fetched when
        ``fetch_server_metadata`` and ``(base_url, model_id, server_kind)`` are
        all provided -- never on by default so callers stay offline-safe);
@@ -435,6 +491,9 @@ def resolve_thinking_spec(model_id: str = "", *, base_url: str = "",
     if card is None and cfg is not None:
         card = _load_model_card(cfg, base_url, model_id)
     spec = _spec_from_model_card(card)
+    if spec is not None:
+        return spec
+    spec = _spec_from_unverified_card(card)
     if spec is not None:
         return spec
 

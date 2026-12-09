@@ -1691,9 +1691,25 @@ def build_index(job: Job, summarise: bool = True) -> None:
                           f"{len(idx.files)} files.", kind="indexed")
 
 
+def _undo_external_writes(root) -> list[str]:
+    """Revert the most recent pending external write for `root` (best effort).
+
+    Returns the restored absolute paths (possibly empty). GUI Undo folds this
+    into the same click as a workspace restore, so a broken out-of-tree host
+    config is reverted even when the project tree itself had no snapshot.
+    """
+    try:
+        from .. import external_backups
+        ext = external_backups.undo_last_external_write(root)
+        return [str(p) for p in ext.get("external_restored", [])]
+    except Exception:
+        return []
+
+
 def restore_snapshot(name: str = "") -> tuple[bool, str]:
     """Copy a backup snapshot back over the working tree (`pedacito restore`).
-    Files created since the snapshot stay on disk."""
+    Files created since the snapshot stay on disk. A pending external write is
+    also reverted in the same click (even when no workspace snapshot exists)."""
     with STATE.lock:
         root, cfg, idx = STATE.root, STATE.cfg, STATE.idx
         if STATE.job is not None and STATE.job.active:
@@ -1704,6 +1720,14 @@ def restore_snapshot(name: str = "") -> tuple[bool, str]:
         root = STATE.scratchpad_path()
     snaps = workspace.list_backups(root)
     if not snaps:
+        # WP F-05 / R-103: no workspace snapshot, but a pending external write
+        # (an approved out-of-tree edit) must still be reverted by Undo.
+        external_restored = _undo_external_writes(root)
+        if external_restored:
+            detail = (f"Reverted {len(external_restored)} external file(s): "
+                      + ", ".join(external_restored) + ".")
+            STATE.add_message("system", detail, kind="restored")
+            return True, detail
         return False, "No snapshots exist for this workspace yet."
     snap = snaps[0]
     if name:
@@ -1719,15 +1743,10 @@ def restore_snapshot(name: str = "") -> tuple[bool, str]:
     detail = f"Restored {len(restored)} file(s) from {snap.name}."
     # WP-8501: also revert the most recent approved external file edit, so
     # GUI Undo fixes a broken host-app config in the same click.
-    try:
-        from .. import external_backups
-        ext = external_backups.undo_last_external_write(root)
-        external_restored = ext.get("external_restored", [])
-        if external_restored:
-            detail += f" Reverted {len(external_restored)} external file(s): " \
-                      + ", ".join(external_restored) + "."
-    except Exception:
-        external_restored = []
+    external_restored = _undo_external_writes(root)
+    if external_restored:
+        detail += f" Reverted {len(external_restored)} external file(s): " \
+                  + ", ".join(external_restored) + "."
     STATE.add_message("system", detail, kind="restored")
     return True, detail
 
@@ -1774,6 +1793,35 @@ def _set_pinned_refs(cfg, opts: dict) -> None:
     except (AttributeError, TypeError, ValueError) as exc:
         logger.debug("Could not pin GUI references: %s", exc)
         pass
+
+
+_EXECUTION_MODES = ("two_phase", "interleaved", "auto")
+
+
+def _apply_execution_mode(cfg, opts: dict) -> None:
+    """Apply an explicit `execution_mode` from the `/api/run` payload to this
+    run's config (WP F-05 / R-103).
+
+    `cfg` is the per-run clone built by `jobs._project` / `_global_project`
+    (`session_ctx.clone_config(STATE.cfg)`), so setting `execution_mode` here
+    never mutates a sibling tab, the shared project config, or the on-disk
+    config. A valid value (`two_phase`, `interleaved`, `auto`) is applied
+    verbatim and recorded in `sources`; an absent, empty, or invalid value is
+    ignored so the run keeps the config's existing engine choice.
+    """
+    value = opts.get("execution_mode")
+    if value is None or value == "":
+        return
+    mode = str(value).strip().lower()
+    if mode not in _EXECUTION_MODES:
+        return
+    cfg.execution_mode = mode
+    sources = getattr(cfg, "sources", None)
+    if isinstance(sources, dict):
+        try:
+            sources["execution_mode"] = "gui /api/run"
+        except (TypeError, ValueError):
+            pass
 
 
 def _apply_hybrid_opts(cfg, opts: dict) -> None:
@@ -1863,6 +1911,7 @@ def run_task(job: Job, opts: dict) -> None:
     cfg, client, root = p.cfg, p.client, p.root
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
+    _apply_execution_mode(cfg, opts)
     blocked = _escalation_blocked(cfg, root, opts, "task")
     if blocked:
         STATE.add_message("assistant", blocked, kind="error", level="warn",
@@ -2160,6 +2209,7 @@ def run_auto(job: Job, opts: dict) -> None:
         STATE.plan_path = plan_path
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
+    _apply_execution_mode(cfg, opts)
     if apply:
         blocked = _escalation_blocked(cfg, root, opts, "auto")
         if blocked:

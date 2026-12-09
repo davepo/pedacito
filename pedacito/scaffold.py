@@ -592,14 +592,19 @@ def build_plan(spec: Spec, client, cfg, root: Path, verbose: bool = True,
         return _extract_plan_json(raw)
 
     raw = _attempt()
-    files, dropped = _plan_files(raw or {}, root, limit)
+    # The spec's own deliverables are known before the planner reply is capped:
+    # reserve them so a full budget of inferred modules cannot silently drop
+    # the README.md the user explicitly asked for (F-01).
+    explicit_hint = _explicit_spec_files(spec.text) if spec is not None else []
+    files, dropped = _plan_files(raw or {}, root, limit, prefer=explicit_hint)
     # CLI-03: pass the planner's paths so a bare `main.js` mention does not add
     # a root-level duplicate beside a planned `src/main.js`.
     explicit = _explicit_spec_files(
         spec.text, (f.path for f in files)) if spec is not None else []
     # Honour an explicit file list even when the planner omitted an entry.
     # Explicit files are reserved: if the planner filled the cap with
-    # inferred modules, the last non-explicit entry makes room.
+    # inferred modules, the last non-explicit entry makes room; when every
+    # entry is explicit, the user's deliverables still win over the cap.
     planned = {f.path for f in files}
     explicit_set = set(explicit)
     for rel in explicit:
@@ -612,8 +617,6 @@ def build_plan(spec: Spec, client, cfg, root: Path, verbose: bool = True,
                     dropped += 1
                     files.pop(j)
                     break
-            else:
-                break
         files.append(PlannedFile(safe, "explicitly named in the spec"))
         planned.add(safe)
     # Cap inferred modules, not the user's explicit deliverables.
@@ -642,7 +645,8 @@ def build_plan(spec: Spec, client, cfg, root: Path, verbose: bool = True,
         except LLMError:
             raw2 = None
         if isinstance(raw2, dict):
-            files2, dropped2 = _plan_files(raw2, root, limit)
+            files2, dropped2 = _plan_files(raw2, root, limit,
+                                           prefer=explicit_hint)
             if files2:
                 raw, files, dropped = raw2, files2, dropped2
 
@@ -732,6 +736,53 @@ _CORE_STEMS = frozenset({
 def _is_source_path(rel: str) -> bool:
     from .select import CODE_EXTS
     return Path(rel).suffix.lower() in CODE_EXTS
+
+
+# JS/TS extensions that may legitimately carry `import`/`export` statements.
+_JS_CODE_EXTS = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
+                           ".mts", ".cts"})
+# Extensions whose files are never a JavaScript module. A model stub copied
+# here (`export { x } from "./x.js"`) is the F-01 failure that left an
+# `index.html` with no HTML shell at all.
+_NON_JS_CODE_EXTS = frozenset({".html", ".htm", ".xhtml", ".css", ".md",
+                               ".markdown", ".json", ".toml", ".txt", ".rst",
+                               ".yml", ".yaml", ".ini", ".cfg"})
+# Manifests get a deterministic starter in apply_skeleton; an interface stub
+# for one is never used (it used to replace the complete package.json with the
+# model's incomplete `{name, type, scripts}`).
+_DETERMINISTIC_MANIFESTS = frozenset({
+    "package.json", "tsconfig.json", "pyproject.toml", "cargo.toml", "go.mod",
+    ".gitignore",
+})
+_DENO_CONFIG_NAMES = frozenset({"deno.json", "deno.jsonc", "import_map.json"})
+_JS_MODULE_START_RE = re.compile(r"^\s*(?:import\b|export\b)")
+
+
+def _starts_with_js_module(code: str) -> bool:
+    """True when a stub's first real line is a JS `import`/`export` statement.
+    A legitimate HTML shell starts with `<!DOCTYPE`, a README with `#`, and a
+    stylesheet with a selector or comment, so this catches the wrong-language
+    interface stub without rejecting an inline `<script type="module">`."""
+    for line in (code or "").splitlines():
+        text = line.strip()
+        if not text or text.startswith(("//", "/*", "*", "<!--")):
+            continue
+        return bool(_JS_MODULE_START_RE.match(text))
+    return False
+
+
+def _interface_stub_target(rel: str) -> bool:
+    """Whether a planned file can receive a model-written interface stub.
+    Manifests, config and documentation keep deterministic starters: a stub
+    there is how `package.json` lost `version`/`description`/`private` and
+    how `README.md` could be replaced by an unusable entry."""
+    name = Path(rel).name.lower()
+    if name in _DETERMINISTIC_MANIFESTS:
+        return False
+    return Path(rel).suffix.lower() not in {
+        ".json", ".toml", ".md", ".markdown", ".txt", ".rst", ".yml",
+        ".yaml", ".ini", ".cfg",
+    }
 
 
 # Extensions a spec can plausibly name as a deliverable. A token whose suffix
@@ -875,9 +926,14 @@ def _vertical_order(files: list[PlannedFile], explicit: list[str]
     ))
 
 
-def _plan_files(raw: dict, root: Path, limit: int) -> tuple[list[PlannedFile], int]:
+def _plan_files(raw: dict, root: Path, limit: int,
+                prefer: tuple[str, ...] | list[str] = ()) -> tuple[list[PlannedFile], int]:
     """Sanitise a plan object into PlannedFiles: dedupe paths, drop entries
-    that escape the root or have no extension, cap at `limit`."""
+    that escape the root or have no extension, cap inferred entries at
+    `limit`. Paths in `prefer` (the spec's explicit deliverables) are never
+    truncated by the cap, so a user who names README.md keeps it even when the
+    planner filled the budget with source modules (F-01)."""
+    prefer_set = {fileio.normalise_rel(p) for p in prefer or ()}
     seen: set[str] = set()
     files: list[PlannedFile] = []
     dropped = 0
@@ -895,8 +951,13 @@ def _plan_files(raw: dict, root: Path, limit: int) -> tuple[list[PlannedFile], i
         seen.add(rel)
         files.append(PlannedFile(rel, str(entry.get("purpose", "")).strip()))
     if len(files) > limit:
-        dropped += len(files) - limit
-        files = files[:limit]
+        explicit = [f for f in files if f.path in prefer_set]
+        inferred = [f for f in files if f.path not in prefer_set]
+        room = max(0, limit - len(explicit))
+        kept = explicit + inferred[:room]
+        dropped += len(inferred) - len(inferred[:room])
+        keep_ids = {id(f) for f in kept}
+        files = [f for f in files if id(f) in keep_ids]
     return files, dropped
 
 
@@ -904,9 +965,20 @@ def _stub_language_error(rel: str, code: str) -> str | None:
     """Why `code` is not valid syntax for `rel`'s extension, or None.
 
     Small models often write Python stubs for planned .js files; those poison
-    every later build task, so they are caught at generation time. Extensions
-    with no available checker are trusted."""
+    every later build task, so they are caught at generation time. A JS module
+    (`import`/`export`) at the top of an HTML/CSS/Markdown/JSON file is the
+    same drift in the other direction (F-01). Extensions with no available
+    checker are trusted."""
     ext = Path(rel).suffix.lower()
+    if ext == ".json":
+        try:
+            json.loads(code)
+        except (ValueError, TypeError) as e:
+            return f"not valid JSON ({e})"
+        return None
+    if ext in _NON_JS_CODE_EXTS and _starts_with_js_module(code):
+        return (f"JavaScript module syntax in a {ext or 'text'} file -- "
+                "an interface stub never belongs there")
     if ext == ".py":
         import ast
         try:
@@ -925,14 +997,114 @@ def _stub_language_error(rel: str, code: str) -> str | None:
     return None
 
 
+def _is_js_test_path(rel: str) -> bool:
+    """True for a JS/TS test file (`tests/app.test.js`, `app.spec.ts`, ...)."""
+    from .testlinks import classify
+    return (Path(rel).suffix.lower() in _JS_CODE_EXTS
+            and classify(rel)[0])
+
+
+def _is_node_js_project(plan: Plan | None = None, root: Path | None = None
+                        ) -> bool:
+    """Whether a JS/TS project runs on Node (the scaffold's `node --test`
+    manifest) rather than Deno. A planned/in-tree `deno.json` (or a spec that
+    names Deno) keeps its Deno idioms; everything else with JS/TS files is
+    Node, which is what `starter_package_json` writes."""
+    files = [f.path for f in (getattr(plan, "files", None) or [])]
+    names = {Path(p).name.lower() for p in files}
+    if names & _DENO_CONFIG_NAMES:
+        return False
+    spec_text = getattr(getattr(plan, "spec", None), "text", "") or ""
+    if re.search(r"\bdeno\b", spec_text, re.IGNORECASE):
+        return False
+    if root is not None:
+        root = Path(root)
+        if any((root / name).is_file() for name in _DENO_CONFIG_NAMES):
+            return False
+        manifest = root / "package.json"
+        if manifest.is_file():
+            try:
+                data = json.loads(fileio.read_text(manifest, errors="replace"))
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict):
+                scripts = data.get("scripts") or {}
+                test_cmd = (str(scripts.get("test") or "")
+                            if isinstance(scripts, dict) else "")
+                return data.get("type") == "module" or "node --test" in test_cmd
+    return any(Path(p).suffix.lower() in _JS_CODE_EXTS for p in files)
+
+
+# A Deno assertion import (std/jsr/npm) is replaced by node:assert/strict.
+_DENO_IMPORT_RE = re.compile(
+    r"^[ \t]*import\s+(?:[^\n;]*?\s+from\s+)?['\"]"
+    r"(?:https?://deno\.land/|jsr:@std/|npm:@std/)[^'\"]*['\"]"
+    r"[ \t]*;?[ \t]*\n?",
+    re.MULTILINE)
+# Longest names first so `assertStrictEquals` is not half-replaced by `assert`.
+_DENO_ASSERT_CALLS = (
+    ("assertNotStrictEquals", "assert.notStrictEqual"),
+    ("assertNotDeepEquals", "assert.notDeepStrictEqual"),
+    ("assertStrictEquals", "assert.strictEqual"),
+    ("assertDeepEquals", "assert.deepStrictEqual"),
+    ("assertNotEquals", "assert.notStrictEqual"),
+    ("assertEquals", "assert.strictEqual"),
+    ("assertThrows", "assert.throws"),
+    ("assertRejects", "assert.rejects"),
+    ("assertMatch", "assert.match"),
+    ("assertNotMatch", "assert.doesNotMatch"),
+)
+
+
+def _normalise_node_test_code(rel: str, code: str, *,
+                              node: bool = True) -> str:
+    """Rewrite Deno test idioms to Node's built-in runner for a Node project.
+
+    F-01: a Node scaffold whose `package.json` says `node --test` must not ship
+    `Deno.test(...)` / `https://deno.land/std/.../asserts.ts` stubs -- they
+    either fail to load (`node:test` is never imported) or silently look for
+    a runtime the project does not have. The rewrite is conservative: it only
+    touches JS/TS test files that actually mention Deno and leaves already
+    valid `node:test` code byte-for-byte intact."""
+    if not node or Path(rel).suffix.lower() not in _JS_CODE_EXTS:
+        return code
+    if not code or not re.search(r"\bDeno\b|deno\.land|jsr:@std/",
+                                 code):
+        return code
+    body = _DENO_IMPORT_RE.sub("", code)
+    body = re.sub(r"\bDeno\.test\.ignore\s*\(", "test.skip(", body)
+    body = re.sub(r"\bDeno\.test\.only\s*\(", "test.only(", body)
+    body = re.sub(r"\bDeno\.test\s*\(", "test(", body)
+    # Deno's two-argument matchers become the equivalent assertion call.
+    body = re.sub(r"\bassertExists\s*\(([^()]*)\)",
+                  r"assert.ok(\1 != null)", body)
+    body = re.sub(r"\bassert(?:Array|String)Includes\s*\(([^,()]*),([^()]*)\)",
+                  r"assert.ok(\1.includes(\2))", body)
+    for old, new in _DENO_ASSERT_CALLS:
+        body = re.sub(rf"\b{old}\b", new, body)
+    # Bare `assert(x)` from Deno std becomes `assert.ok(x)`.
+    body = re.sub(r"\bassert(?=\s*\()", "assert.ok", body)
+    header: list[str] = []
+    if re.search(r"\btest(?:\.(?:only|skip|todo))?\s*\(", body) \
+            and "node:test" not in body:
+        header.append("import { test } from 'node:test';")
+    if re.search(r"\bassert\s*\.", body) and "node:assert" not in body:
+        header.append("import assert from 'node:assert/strict';")
+    body = body.lstrip("\n")
+    if header:
+        body = "\n".join(header) + "\n" + ("\n" if body else "") + body
+    return body
+
+
 def _validate_package_json(text: str, has_tests: bool = False) -> list[str]:
     """CLI-01: concrete manifest-shape violations for a scaffolded package.json.
 
     `pdc new` used to write ``{"test": "node --test tests/*.test.js"}`` at the
-    TOP level (outside ``scripts``), with no ``name``/``description``, and still
-    exit 0 -- a manifest `npm test` cannot actually run. Validate the shape so
-    a corrupt manifest fails the scaffold gate (non-zero exit) instead of
-    shipping a broken project. Returns concrete violation strings; [] is clean.
+    TOP level (outside ``scripts``), with no ``name``/``version``/
+    ``description``, and still exit 0 -- a manifest `npm test` cannot actually
+    run. Validate the shape so a corrupt manifest fails the scaffold gate
+    (non-zero exit) instead of shipping a broken project. Returns concrete
+    violation strings; [] is clean.
     """
     try:
         data = json.loads(text)
@@ -944,6 +1116,9 @@ def _validate_package_json(text: str, has_tests: bool = False) -> list[str]:
     name = data.get("name")
     if not isinstance(name, str) or not name.strip():
         issues.append('package.json has no non-empty "name"')
+    version = data.get("version")
+    if not isinstance(version, str) or not version.strip():
+        issues.append('package.json has no non-empty "version"')
     description = data.get("description")
     if not isinstance(description, str) or not description.strip():
         issues.append('package.json has no non-empty "description"')
@@ -1037,7 +1212,12 @@ def build_interface(plan: Plan, client, cfg, verbose: bool = True,
     build only fills bodies against known signatures. Returns {path: stub_code}.
     `design`, when given, supplies the interface/data contract the stubs must
     follow. `deadline` carries the run's time budget (BUG-010)."""
-    sources = plan.sources or plan.files
+    sources = [f for f in (plan.sources or plan.files)
+               if _interface_stub_target(f.path)]
+    if not sources:
+        return {}
+    planned_paths = {fileio.normalise_rel(f.path) for f in plan.files}
+    node_js = _is_node_js_project(plan)
     file_tree = "\n".join(f"  {f.path}  -- {f.purpose}" for f in sources)
     body = plan.spec.text[:getattr(cfg, "max_spec_chars", MAX_SPEC_CHARS) // 2]
     contract = ""
@@ -1054,13 +1234,25 @@ def build_interface(plan: Plan, client, cfg, verbose: bool = True,
     raw = client.chat_json(messages, INTERFACE_SCHEMA,
                            max_tokens=getattr(cfg, "max_tokens_build", 16000),
                            disable_thinking=True, deadline=deadline)
-    out: dict[str, str] = {}
-    for entry in raw.get("files") or []:
+
+    def _accept(entry) -> tuple[str, str]:
+        """A planned, stubbable path and its (runtime-normalised) code."""
         if not isinstance(entry, dict):
-            continue
+            return "", ""
         rel = fileio.normalise_rel(str(entry.get("path", "")))
         code = str(entry.get("code", ""))
-        if rel and code.strip():
+        if not rel or not code.strip() or rel not in planned_paths:
+            return "", ""
+        if not _interface_stub_target(rel):
+            return "", ""
+        if node_js and _is_js_test_path(rel):
+            code = _normalise_node_test_code(rel, code, node=True)
+        return rel, code
+
+    out: dict[str, str] = {}
+    for entry in raw.get("files") or []:
+        rel, code = _accept(entry)
+        if rel:
             out[rel] = code
 
     # Wrong-language stubs get one targeted retry; whatever still fails is
@@ -1091,12 +1283,8 @@ def build_interface(plan: Plan, client, cfg, verbose: bool = True,
                 max_tokens=getattr(cfg, "max_tokens_build", 16000),
                 disable_thinking=True, deadline=deadline)
             for entry in raw2.get("files") or []:
-                if not isinstance(entry, dict):
-                    continue
-                rel = fileio.normalise_rel(str(entry.get("path", "")))
-                code = str(entry.get("code", ""))
-                if rel in bad and code.strip() \
-                        and not _stub_language_error(rel, code):
+                rel, code = _accept(entry)
+                if rel in bad and not _stub_language_error(rel, code):
                     out[rel] = code
                     bad.pop(rel)
         except Exception as e:
@@ -1394,6 +1582,22 @@ def _header(rel: str, purpose: str) -> str:
         return f'"""{rel} -- {safe}"""\n'
     if ext in (".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs"):
         return f"// {rel} -- {safe}\n"
+    if ext in (".html", ".htm", ".xhtml"):
+        # A real document shell, never a JS module: F-01 shipped an index.html
+        # that held only `export { ... } from "./audio.js";`.
+        title = re.sub(r"[<>&\"']", "", safe) or Path(rel).stem
+        return ("<!DOCTYPE html>\n"
+                '<html lang="en">\n'
+                "<head>\n"
+                '  <meta charset="utf-8">\n'
+                '  <meta name="viewport" content="width=device-width, '
+                'initial-scale=1">\n'
+                f"  <title>{title}</title>\n"
+                "</head>\n"
+                "<body>\n"
+                f"  <!-- stub: {rel} -- {safe} -->\n"
+                "</body>\n"
+                "</html>\n")
     if ext == ".css":
         return f"/* {rel} -- {safe} */\n"
     if ext in (".rb", ".sh", ".yaml", ".yml", ".toml", ".ini", ".cfg"):
@@ -1575,11 +1779,12 @@ def apply_skeleton(root: Path, plan: Plan, dry_run: bool = False,
                              ".mts", ".cts")) for p in paths)
     has_rs = any(p.endswith(".rs") for p in paths)
     has_go = any(p.endswith(".go") for p in paths)
+    node_js = _is_node_js_project(plan)
     for f in plan.files:
         low = f.path.lower()
-        if f.path in stubs:
-            wanted[f.path] = stubs[f.path]
-        elif low == "pyproject.toml":
+        # Manifests are deterministic starters, never a model stub: F-01 used
+        # to replace this complete package.json with `{name, type, scripts}`.
+        if low == "pyproject.toml":
             # A planned pyproject gets a real starter file, never a bare
             # 1-line `# ...` header: a broken pyproject silently breaks
             # `pytest -q` / `pip install -e .` for a fresh scaffold.
@@ -1593,6 +1798,16 @@ def apply_skeleton(root: Path, plan: Plan, dry_run: bool = False,
             wanted[f.path] = starter_cargo_toml(name, summary)
         elif low == "go.mod":
             wanted[f.path] = starter_go_mod(name)
+        elif f.path in stubs:
+            stub = stubs[f.path]
+            if node_js and _is_js_test_path(f.path):
+                stub = _normalise_node_test_code(f.path, stub, node=True)
+            # Never write a wrong-language stub: an `export` line in .html or
+            # a Python body in .js falls back to the file's own starter.
+            if _stub_language_error(f.path, stub) is None:
+                wanted[f.path] = stub
+            else:
+                wanted[f.path] = _header(f.path, f.purpose)
         else:
             wanted[f.path] = _header(f.path, f.purpose)
 
@@ -1854,6 +2069,10 @@ def _stub_is_implemented(rel: str, purpose: str, text: str) -> bool:
         return False
     if text.strip() == _header(rel, purpose).strip():
         return False
+    # An HTML skeleton carries a real document shell plus this marker; it is
+    # still a stub, not an implementation (F-01).
+    if re.search(r"<!--\s*stub:", text, re.IGNORECASE):
+        return False
     code: list[str] = []
     in_block = False
     for raw in text.splitlines():
@@ -2024,6 +2243,14 @@ def build_pass(client, cfg, idx, plan: Plan, target: PlannedFile,
                    "semantics). Where the app has UI, drive the real "
                    "button/key handlers end to end (press -> equals -> "
                    "display state), not just isolated math helpers.")
+        if (_is_js_test_path(target.path)
+                and _is_node_js_project(plan, idx.root)):
+            ctx.append("This is a Node.js test (package.json uses "
+                       "`node --test` / `type: module`): import `test` from "
+                       "`node:test` and assertions from `node:assert/strict`. "
+                       "Never use `Deno.test` or Deno std imports, and do not "
+                       "touch browser globals (`localStorage`, `document`, "
+                       "`window`) unless the code under test supplies a shim.")
     if repair_note:
         ctx.append("")
         ctx.append(repair_note)
@@ -2074,7 +2301,13 @@ def build_pass(client, cfg, idx, plan: Plan, target: PlannedFile,
                        "model returned no edit block (a thinking model may have "
                        "spent the budget on its <think> block; try "
                        "thinking_suffix=/no_think or a non-reasoning model)")], reply
-    results = apply_edits(idx.root, parse_edits(reply), backup=cfg.backup,
+    edits = parse_edits(reply)
+    if _is_node_js_project(plan, idx.root):
+        for edit in edits:
+            if _is_js_test_path(edit.file):
+                edit.replace = _normalise_node_test_code(
+                    edit.file, edit.replace, node=True)
+    results = apply_edits(idx.root, edits, backup=cfg.backup,
                           dry_run=False, cfg=cfg, backup_dir=backup_dir,
                           allow_whole_file=True)
     return results, reply

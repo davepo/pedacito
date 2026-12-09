@@ -1381,8 +1381,17 @@ def _wp_task_text(wp: WorkPackage, ctx: WPExecutionContext) -> str:
     if repair_context:
         # WP-8522 / BUG-004: the gate/repair failure output is fed back into
         # the executor's prompt so a targeted repair actually sees what to fix.
-        parts.append("Repair instructions (fix these before anything else):\n"
-                     + repair_context)
+        # F-11: that failure output can carry review-packet prose (CHECKPOINT
+        # DIFF / AUTOPSY / schema_rejection / incomplete), which must never be
+        # mined as this WP's core requirements -- fence it inside the canonical
+        # handoff delimiter pair so verify.py's coverage miner strips it while
+        # the model still acts on it.
+        parts.append(
+            _HANDOFF_START + "\n"
+            + "### Repair Context (fix these before anything else)\n"
+            + repair_context + "\n"
+            + _HANDOFF_END
+        )
     if wp.test_command:
         parts.append(f"Verify with: {wp.test_command}")
     text = "\n\n".join(parts).strip()
