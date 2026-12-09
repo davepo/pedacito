@@ -182,6 +182,158 @@ def _headers_for(server, *, internal: bool = False) -> dict:
     return {"Authorization": f"Bearer {key}"} if key else {}
 
 
+# --- thinking-capability metadata (WP-8601) ---------------------------------
+# A bounded, best-effort query of each runtime's native thinking capability so
+# the registry can resolve a model's thinking class from the server itself.
+# Every call is time-boxed and never raises; an offline/unknown server is a
+# silent ``None``.
+
+def parse_ollama_show_thinking(payload: dict) -> dict | None:
+    """Parse an Ollama ``POST /api/show`` body into canonical thinking metadata.
+
+    Reads ``thinking`` (``{"values": [...], "default": ...}``,
+    ``{"supported": true|false}`` or a bare boolean) and the ``capabilities``
+    list. Returns a canonical ``{mode, levels, default, wire_hint}`` dict
+    (``wire_hint`` ``"ollama_think"``), or ``None`` when there is no signal.
+    Pure: never touches a socket.
+    """
+    if not isinstance(payload, dict):
+        return None
+    from . import thinking
+
+    thinking_obj = payload.get("thinking")
+    capabilities = payload.get("capabilities")
+
+    caps_present = False
+    caps_thinking = False
+    if isinstance(capabilities, list):
+        caps_present = True
+        caps_thinking = any(str(c).strip().lower() == "thinking"
+                            for c in capabilities)
+    elif isinstance(capabilities, dict):
+        caps_present = True
+        caps_thinking = bool(capabilities.get("thinking"))
+
+    if isinstance(thinking_obj, dict):
+        if thinking_obj.get("supported") is False:
+            return {"mode": "none", "levels": [], "default": "none",
+                    "wire_hint": "none"}
+        raw_levels = thinking_obj.get("values")
+        if not isinstance(raw_levels, (list, tuple)):
+            if thinking_obj.get("supported") is True:
+                raw_levels = [False, True]
+            else:
+                return None
+        mode, levels = thinking.classify_levels(raw_levels)
+        if mode == "none":
+            return None
+        default = thinking_obj.get("default")
+        dflt = thinking.normalize_level(default) if default is not None else ""
+        if mode == "toggle":
+            dflt = dflt if dflt in ("off", "on") else "on"
+        elif mode == "always_on_levels":
+            dflt = (dflt if dflt in levels
+                    else ("medium" if "medium" in levels
+                          else (levels[0] if levels else "medium")))
+        else:  # levels
+            dflt = (dflt if dflt in levels
+                    else ("medium" if "medium" in levels else "default"))
+        return {"mode": mode, "levels": list(levels), "default": dflt,
+                "wire_hint": "ollama_think"}
+
+    if isinstance(thinking_obj, bool):
+        if thinking_obj is False:
+            return {"mode": "none", "levels": [], "default": "none",
+                    "wire_hint": "none"}
+        return {"mode": "toggle", "levels": ["off", "on"], "default": "on",
+                "wire_hint": "ollama_think"}
+
+    if caps_present:
+        if caps_thinking:
+            return {"mode": "toggle", "levels": ["off", "on"], "default": "on",
+                    "wire_hint": "ollama_think"}
+        return {"mode": "none", "levels": [], "default": "none",
+                "wire_hint": "none"}
+    return None
+
+
+def _thinking_from_listing(payload) -> dict | None:
+    """Best-effort scan of a ``/v1/models`` / ``/api/v0/models`` / ``/props``
+    listing for a thinking capability field, reusing the Ollama parser."""
+    entries: list = []
+    if isinstance(payload, dict):
+        entries.append(payload)
+        for key in ("data", "models"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                entries.extend(e for e in value if isinstance(e, dict))
+    elif isinstance(payload, list):
+        entries = [e for e in payload if isinstance(e, dict)]
+    for entry in entries:
+        parsed = parse_ollama_show_thinking(
+            {"thinking": entry.get("thinking"),
+             "capabilities": entry.get("capabilities")})
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def probe_model_thinking_metadata(base_url: str, model: str, *,
+                                  server_kind: str = "",
+                                  headers: dict | None = None,
+                                  timeout: float = 3.0) -> dict | None:
+    """Best-effort live query of a server's native thinking metadata.
+
+    Ollama: ``POST {root}/api/show`` with ``{"model": model, "name": model}``.
+    Other runtimes: a quick ``/api/v0/models``, ``/v1/models`` or ``/props``
+    listing, parsing any thinking capability field without a slow blocking
+    probe. Always bounded by ``timeout`` and never raises; offline/unknown
+    yields ``None``.
+    """
+    base = str(base_url or "").strip()
+    if not base or not model:
+        return None
+    kind = (server_kind or "").strip().lower()
+    root = _root(base)
+    if not headers:
+        headers = {"Content-Type": "application/json"}
+
+    if kind == "ollama":
+        for payload in ({"model": model, "name": model}, {"name": model}):
+            try:
+                resp = requests.post(root + "/api/show", headers=headers,
+                                     json=payload, timeout=timeout)
+            except Exception:
+                return None
+            if getattr(resp, "status_code", 0) != 200:
+                continue
+            try:
+                data = resp.json()
+            except Exception:
+                return None
+            parsed = parse_ollama_show_thinking(data) \
+                if isinstance(data, dict) else None
+            if parsed is not None:
+                return parsed
+        return None
+
+    for path in ("/api/v0/models", "/v1/models", "/props"):
+        try:
+            resp = requests.get(root + path, headers=headers, timeout=timeout)
+        except Exception:
+            continue
+        if getattr(resp, "status_code", 0) != 200:
+            continue
+        try:
+            data = resp.json()
+        except Exception:
+            continue
+        parsed = _thinking_from_listing(data)
+        if parsed is not None:
+            return parsed
+    return None
+
+
 # --- hardware telemetry -------------------------------------------------------
 
 def get_hardware_memory(meminfo_path=None, drm_root=None) -> dict:

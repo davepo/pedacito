@@ -41,6 +41,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     # thought block already spends budget and a cold sampler cuts it short.
     {
         "family": "qwen2.5-coder",
+        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
+                          "wire_hint": "none"},
         "patterns": ("qwen2.5-coder", "qwen3-coder"),
         "temperature": 0.3, "temperature_answer": 0.3,
         "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
@@ -50,6 +52,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "qwen3.5",
+        "thinking_spec": {"mode": "toggle", "levels": ("off", "on"),
+                          "default": "on", "wire_hint": "chat_template_kwargs"},
         "patterns": ("qwen3.5.", "qwen3.8.", "qwen4"),
         "temperature": 0.3, "temperature_answer": 0.3,
         "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
@@ -59,6 +63,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "qwen3",
+        "thinking_spec": {"mode": "toggle", "levels": ("off", "on"),
+                          "default": "on", "wire_hint": "chat_template_kwargs"},
         "patterns": ("qwen3",),
         "temperature": 0.3, "temperature_answer": 0.3,
         "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
@@ -68,6 +74,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "deepseek-coder",
+        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
+                          "wire_hint": "none"},
         "patterns": ("deepseek-coder",),
         "temperature": 0.3, "temperature_answer": 0.3,
         "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
@@ -77,6 +85,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "deepseek",
+        "thinking_spec": {"mode": "toggle", "levels": ("off", "on"),
+                          "default": "on", "wire_hint": "chat_template_kwargs"},
         "patterns": ("deepseek-r1", "deepseek-v3", "deepseek-v4", "qwq"),
         "temperature": 0.3, "temperature_answer": 0.3,
         "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
@@ -86,6 +96,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "glm",
+        "thinking_spec": {"mode": "toggle", "levels": ("off", "on"),
+                          "default": "on", "wire_hint": "chat_template_kwargs"},
         "patterns": ("glm-4", "glm-5"),
         "temperature": 0.3, "temperature_answer": 0.3,
         "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
@@ -95,6 +107,9 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "inkling",
+        "thinking_spec": {"mode": "always_on_levels", "levels": ("low", "medium",
+                          "high"), "default": "medium",
+                          "wire_hint": "reasoning_effort"},
         "patterns": ("inkling",),
         "temperature": 0.35, "temperature_answer": 0.3,
         "thinking_temperature": 0.65, "thinking_temperature_answer": 0.6,
@@ -105,6 +120,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "gemma",
+        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
+                          "wire_hint": "none"},
         "patterns": ("gemma-3", "gemma-4"),
         "temperature": 0.6, "temperature_answer": 0.6,
         "thinking_temperature": 0.7, "thinking_temperature_answer": 0.7,
@@ -115,6 +132,9 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "gpt-oss",
+        "thinking_spec": {"mode": "always_on_levels", "levels": ("low", "medium",
+                          "high"), "default": "medium",
+                          "wire_hint": "reasoning_effort"},
         "patterns": ("gpt-oss",),
         "temperature": 0.4, "temperature_answer": 0.4,
         "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
@@ -124,6 +144,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "mistral",
+        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
+                          "wire_hint": "none"},
         "patterns": ("codestral", "devstral", "ministral", "mistral"),
         "temperature": 0.3, "temperature_answer": 0.3,
         "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
@@ -133,6 +155,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "llama",
+        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
+                          "wire_hint": "none"},
         "patterns": ("llama-3", "llama-4"),
         "temperature": 0.3, "temperature_answer": 0.3,
         "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
@@ -142,6 +166,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "nemotron",
+        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
+                          "wire_hint": "none"},
         "patterns": ("nemotron",),
         "temperature": 0.3, "temperature_answer": 0.3,
         "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
@@ -151,6 +177,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "starcoder",
+        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
+                          "wire_hint": "none"},
         "patterns": ("starcoder", "dolphincoder"),
         "temperature": 0.3, "temperature_answer": 0.3,
         "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
@@ -160,6 +188,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "granite",
+        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
+                          "wire_hint": "none"},
         "patterns": ("granite",),
         "temperature": 0.3, "temperature_answer": 0.3,
         "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
@@ -169,6 +199,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "phi-4",
+        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
+                          "wire_hint": "none"},
         "patterns": ("phi-4",),
         "temperature": 0.3, "temperature_answer": 0.4,
         "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
@@ -178,6 +210,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "lfm2.5-24b-a2b",
+        "thinking_spec": {"mode": "toggle", "levels": ("off", "on"),
+                          "default": "on", "wire_hint": "chat_template_kwargs"},
         "patterns": ("lfm2.5-24b-a2b", "lfm-2.5-24b-a2b", "lfm2.5.24b"),
         "temperature": 0.3, "temperature_answer": 0.3,
         "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
@@ -187,6 +221,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "lfm3",
+        "thinking_spec": {"mode": "toggle", "levels": ("off", "on"),
+                          "default": "on", "wire_hint": "chat_template_kwargs"},
         "patterns": ("lfm3", "lfm-3"),
         "temperature": 0.3, "temperature_answer": 0.3,
         "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
@@ -196,6 +232,8 @@ ARCH_LIBRARY: tuple[dict, ...] = (
     },
     {
         "family": "lfm",
+        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
+                          "wire_hint": "none"},
         "patterns": ("lfm2.5", "lfm2", "lfm"),
         "temperature": 0.3, "temperature_answer": 0.3,
         "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
@@ -618,6 +656,46 @@ def match_arch(model_id: str, info: dict | None = None, *,
                 if hit is not None:
                     return hit
     return None
+
+
+# Model-id overrides for family groupings whose ARCH_LIBRARY patterns span a
+# thinking generation. The coder entry matches qwen3-coder (a toggle model)
+# alongside non-thinking qwen2.5-coder; gemma-4, granite-3.2/4 and
+# lfm2.5-thinking are toggle models inside otherwise non-thinking families.
+# Checked specific-first before the family entry's own ``thinking_spec``.
+_THINKING_OVERRIDES: tuple[tuple[tuple[str, ...], dict], ...] = (
+    (("qwen3-coder",),
+     {"mode": "toggle", "levels": ("off", "on"), "default": "on",
+      "wire_hint": "chat_template_kwargs"}),
+    (("gemma-4", "gemma4"),
+     {"mode": "toggle", "levels": ("off", "on"), "default": "on",
+      "wire_hint": "chat_template_kwargs"}),
+    (("granite-3.2", "granite3.2", "granite-4", "granite4"),
+     {"mode": "toggle", "levels": ("off", "on"), "default": "on",
+      "wire_hint": "chat_template_kwargs"}),
+    (("lfm2.5-thinking", "lfm-2.5-thinking"),
+     {"mode": "toggle", "levels": ("off", "on"), "default": "on",
+      "wire_hint": "chat_template_kwargs"}),
+)
+
+
+def arch_thinking_spec(model_id: str, info: dict | None = None) -> dict | None:
+    """The thinking spec for a LOCAL model family, specific-first.
+
+    A small ordered override table fixes family groupings whose
+    ``ARCH_LIBRARY`` patterns span a thinking generation (qwen3-coder, gemma-4,
+    granite-3.2/4 and lfm2.5-thinking). Otherwise the matched family entry's own
+    ``thinking_spec`` is returned; an unknown model yields ``None``.
+    """
+    name = _norm(str(model_id or ""))
+    for patterns, spec in _THINKING_OVERRIDES:
+        if any(_norm(p) in name for p in patterns):
+            return dict(spec)
+    entry = match_arch(model_id, info=info)
+    if entry is None:
+        return None
+    spec = entry.get("thinking_spec")
+    return dict(spec) if isinstance(spec, dict) else None
 
 
 def recommended_temperatures(entry: dict, *, thinking_enabled: bool = False,

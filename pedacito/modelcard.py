@@ -1994,6 +1994,7 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
     struct_notes: list[str] = []
     cont_notes: list[str] = []
     thinking_notes: list[str] = []
+    thinking_fields: dict = {}
     t0 = time.time()
     before = dict(getattr(client, "stats", {}) or {})
     say(f"Calibrating '{cfg.model}' at {cfg.base_url} ...")
@@ -2192,6 +2193,20 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         notes += n
         say(f"  thinking A/B     on: {measured['thinking_on_ok']:.0%} usable, "
             f"off: {measured['thinking_off_ok']:.0%} usable")
+        # WP-8601: resolve & live-verify the thinking capability for the card.
+        # A mocked/offline client, or one that returns no reasoning blocks,
+        # degrades to the resolved spec with `thinking_verified=False`, so this
+        # never breaks the rest of the suite.
+        try:
+            from . import profiler
+            thinking_fields = profiler.probe_thinking_control(
+                client, cfg,
+                arch_spec=arch.get("thinking_spec") if arch is not None else None)
+            say(f"  thinking         {thinking_fields.get('thinking_mode')}"
+                + (" (verified)" if thinking_fields.get("thinking_verified")
+                   else ""))
+        except Exception:
+            thinking_fields = {}
         final_ctx = arch_ctx
         if not quick:
             # The needle runs at the architecture's recommended window; a miss
@@ -2356,6 +2371,8 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
             "model": cfg.model, "url": cfg.base_url, "measured": measured,
             "choices": choices, "notes": combined_notes[:12], "repeats": repeats,
             "seconds": round(time.time() - t0, 1)}
+    if thinking_fields:
+        card.update(thinking_fields)
     return card
 
 
