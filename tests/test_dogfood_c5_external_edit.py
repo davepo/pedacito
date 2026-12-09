@@ -95,7 +95,7 @@ def test_external_edit_block_passes_target_validation(tmp_path):
 
     # The answer phase's two-phase edit block parses to the absolute target.
     [edit] = edits_mod.parse_edits(_edit_block(target))
-    assert edit.file == str(target)
+    assert Path(edit.file) == target
     assert edit.search == '"debug": false'
     assert edit.replace == '"debug": true'
 
@@ -107,7 +107,7 @@ def test_external_edit_block_passes_target_validation(tmp_path):
         agent, {"file": str(target), "symbol": "",
                 "intended_change": "set debug to true"})
     assert failure is None, failure.message
-    assert resolved and resolved["file"] == str(target)
+    assert resolved and Path(resolved["file"]) == target
 
 
 def test_external_edit_block_routes_to_cat_external_write_with_diff(
@@ -139,7 +139,7 @@ def test_external_edit_block_routes_to_cat_external_write_with_diff(
         assert pending, "external edit did not prompt CAT_EXTERNAL_WRITE"
         req = pending[0]
         assert req["category"] == security.CAT_EXTERNAL_WRITE
-        assert req["target_path"] == str(target.resolve())
+        assert Path(req["target_path"]) == target.resolve()
         assert '"debug": false' in req["diff_preview"]
         assert '"debug": true' in req["diff_preview"]
 
@@ -183,7 +183,7 @@ def test_external_edit_block_atomic_routes_to_cat_external_write(
         assert pending, "atomic external edit did not prompt CAT_EXTERNAL_WRITE"
         req = pending[0]
         assert req["category"] == security.CAT_EXTERNAL_WRITE
-        assert req["target_path"] == str(target.resolve())
+        assert Path(req["target_path"]) == target.resolve()
         assert '"debug": false' in req["diff_preview"]
         assert '"debug": true' in req["diff_preview"]
 
