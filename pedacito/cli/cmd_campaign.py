@@ -155,6 +155,10 @@ def _campaign_status_payload(journal) -> dict:
     import time as _time
     plan = journal.plan
     cooldown = max(0.0, float(journal.ledger.cooldown_until or 0.0) - _time.time())
+    # F-07: a live `campaign status` during an in-flight WP must report the
+    # wall-clock elapsed so far, not the pre-completion persisted value (0.0s).
+    ledger = journal.ledger.to_dict()
+    ledger["elapsed_seconds"] = journal.live_elapsed_seconds()
     return {
         "campaign_id": journal.campaign_id,
         "status": journal.status,
@@ -165,7 +169,7 @@ def _campaign_status_payload(journal) -> dict:
         "use_worktrees": bool(plan.use_worktrees if plan is not None else False),
         "journal_path": str(journal.path),
         "work_packages": _campaign_wp_rows(journal),
-        "ledger": journal.ledger.to_dict(),
+        "ledger": ledger,
         "cooldown_seconds": round(cooldown, 3),
         "resume_reason": journal.ledger.resume_reason,
     }
@@ -221,6 +225,8 @@ def _campaign_print_plan(plan, journal) -> None:
         if wp.mutex_groups:
             bits.append("locks: " + ", ".join(wp.mutex_groups))
         bits.append(f"tier: {wp.profile_tier}")
+        if wp.thinking_level:
+            bits.append(f"thinking: {wp.thinking_level}")
         if wp.test_command:
             bits.append(f"test: {wp.test_command}")
         print("                 " + " | ".join(bits))
@@ -413,6 +419,12 @@ def _campaign_cmd_plan(args) -> int:
         return 2
     work_packages = spec_wps or [{"wp_id": "WP-1", "title": goal}]
 
+    # F-06: remember the planning `--profile` on the plan metadata so a later
+    # `campaign run` / `campaign resume` (without an explicit --profile) can
+    # inherit it instead of falling back to the active profile.
+    profile = str(getattr(args, "profile", "") or "").strip()
+    plan_metadata = {"profile": profile} if profile else None
+
     try:
         plan = plan_campaign(
             goal,
@@ -422,6 +434,7 @@ def _campaign_cmd_plan(args) -> int:
             use_worktrees=not bool(getattr(args, "no_worktrees", False)),
             max_cost=getattr(args, "max_cost", None),
             max_minutes=getattr(args, "max_minutes", None),
+            metadata=plan_metadata,
         )
     except (CampaignError, ValueError, TypeError) as exc:
         print(f"campaign plan: {exc}", file=sys.stderr)
@@ -499,6 +512,19 @@ def _campaign_cfg(args):
     except ConfigError as exc:
         print(f"campaign: {exc}", file=sys.stderr)
         return None, 2
+
+
+def _campaign_resolve_profile(args, journal) -> str:
+    """The worker profile for a run/resume: an explicit ``--profile`` wins;
+    otherwise fall back to the profile persisted on the plan at ``campaign
+    plan`` time (F-06)."""
+    explicit = str(getattr(args, "profile", "") or "").strip()
+    if explicit:
+        return explicit
+    plan = journal.plan
+    if plan is None:
+        return ""
+    return str((plan.metadata or {}).get("profile") or "").strip()
 
 
 def _campaign_gate_stack(root: Path, cfg):
@@ -619,6 +645,15 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
     if plan is None:
         print(f"campaign: {journal.campaign_id} has no plan", file=sys.stderr)
         return 2
+
+    # F-06: apply the planning profile (persisted at `campaign plan`) when the
+    # user did not pass an explicit --profile override on run/resume.
+    profile = _campaign_resolve_profile(args, journal)
+    if profile:
+        try:
+            args.profile = profile
+        except (AttributeError, TypeError):  # pragma: no cover - defensive
+            pass
 
     allow_unsafe = bool(getattr(args, "allow_unsafe_self_edit", False))
     safety, guard_error = _campaign_self_hosting_result(root, allow_unsafe)

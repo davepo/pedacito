@@ -212,30 +212,36 @@ def _create_intent(symbol: str) -> bool:
 
 
 def negative_file_scope(task: str):
-    """``(deny_paths, forbids_existing)`` parsed from the task prompt.
+    """``(deny_paths, forbids_existing, exempt_paths)`` parsed from the task.
 
     `deny_paths` are the explicit "do not modify <path>" hard-deny paths
     (reusing ``verify.deny_paths_from_task``). `forbids_existing` is True when
     the task forbids modifying ANY existing file ("do not modify any existing
     file", "never touch existing files", or "only create new files"), so only
-    fresh creations are in scope (BUG-007 / WP-8512)."""
-    from ..verify import deny_paths_from_task
+    fresh creations are in scope (BUG-007 / WP-8512). `exempt_paths` are the
+    files a blanket rule explicitly leaves in scope -- an exception tail
+    ("... other than src/main.js") or a positive edit scope ("Modify only
+    src/main.js") -- so a scoped edit request is not misread as a blanket ban
+    (R-102 / F-03a)."""
+    from ..verify import blanket_exempt_paths, deny_paths_from_task
     deny_paths = deny_paths_from_task(task or "")
     forbids_existing = bool(_NO_EXISTING_FILES_RE.search(task or "")
                             or _ONLY_CREATE_FILES_RE.search(task or ""))
-    return deny_paths, forbids_existing
+    exempt_paths = blanket_exempt_paths(task or "") if forbids_existing else []
+    return deny_paths, forbids_existing, exempt_paths
 
 
 def forbidden_target_refusal(agent, rel: str, deny_paths: list[str],
                              forbids_existing: bool,
-                             created_keys: set[str]) -> str | None:
+                             created_keys: set[str],
+                             exempt_paths: list[str] | tuple = ()) -> str | None:
     """The refusal message when editing `rel` is forbidden by the task's
     negative file scope, or None when it is allowed (BUG-007 / WP-8512).
 
     A file named by "do not modify <path>" (exact path or bare basename) is
     always refused; under a "do not modify any existing file" blanket rule an
-    EXISTING file is refused unless this same task created it (`created_keys`).
-    """
+    EXISTING file is refused unless this same task created it (`created_keys`)
+    or the rule explicitly exempts it (`exempt_paths`, R-102 / F-03a)."""
     rel = fileio.normalise_rel(rel or "")
     if not rel:
         return None
@@ -246,6 +252,10 @@ def forbidden_target_refusal(agent, rel: str, deny_paths: list[str],
         return f"refused: task forbids modifying this file ({rel})"
     if forbids_existing and key not in created_keys \
             and (agent.index.root / rel).is_file():
+        exempt_keys = {fileio.path_key(p) for p in exempt_paths}
+        exempt_bases = {p.rsplit("/", 1)[-1].lower() for p in exempt_paths}
+        if key in exempt_keys or rel.rsplit("/", 1)[-1].lower() in exempt_bases:
+            return None
         return f"refused: task forbids modifying existing files ({rel})"
     return None
 
@@ -1103,7 +1113,7 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
     # any hunk is prompted for or written; `created_keys` grows with each file
     # THIS task creates, so a later micro-step in the same task may still edit
     # it under a "do not modify any existing file" rule.
-    deny_paths, forbids_existing = negative_file_scope(task)
+    deny_paths, forbids_existing, exempt_paths = negative_file_scope(task)
     # `created_keys` is shared with `agent._task_created_keys` so the per-hunk
     # `apply_once` gate (which reads `cfg._task_text`, set during gather) also
     # knows which files THIS task created and does not re-refuse them.
@@ -1140,7 +1150,7 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
         # BUG-007 / WP-8512: honor negative file constraints BEFORE prompting
         # or applying anything for this target.
         refusal = forbidden_target_refusal(
-            agent, rel, deny_paths, forbids_existing, created_keys)
+            agent, rel, deny_paths, forbids_existing, created_keys, exempt_paths)
         if refusal:
             results_all.append(Result(False, rel, refusal))
             receipts.append(agent._incremental_receipt(
@@ -2982,14 +2992,14 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
     # file" / "do not modify <path>") gate the ordinary answer path too, before
     # `apply_edits`/`apply_edits_atomic` is ever called. A dry run filters the
     # same way, so a preflight sees exactly what the write would refuse.
-    deny_paths, forbids_existing = negative_file_scope(
+    deny_paths, forbids_existing, exempt_paths = negative_file_scope(
         str(getattr(agent.cfg, "_task_text", "") or ""))
     if deny_paths or forbids_existing:
         created = getattr(agent, "_task_created_keys", None) or set()
         kept_edits: list = []
         for e in edits:
             refusal = forbidden_target_refusal(
-                agent, e.file, deny_paths, forbids_existing, created)
+                agent, e.file, deny_paths, forbids_existing, created, exempt_paths)
             if refusal:
                 failed.append(Result(False, e.file, refusal))
             else:

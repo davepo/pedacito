@@ -435,7 +435,18 @@ def _js_free_references(root_node, spec_mod) -> list[tuple[str, int]]:
     nodes, never `identifier`, so they are excluded automatically. Declaration
     names, import specifiers, parameters and assignment targets are bindings
     (all present in the file's bound set), so collecting them here is harmless
-    and lets the caller filter with one set membership test."""
+    and lets the caller filter with one set membership test.
+
+    R-102 / F-04: a few positions parse as a bare `identifier` yet are NOT value
+    reads, and must never be flagged as unbound:
+    - object-literal keys (`pair` key), member-access properties (`.prop`) and
+      destructured property names (`pair_pattern` key, object/object_pattern
+      shorthand) -- they name a slot, not a binding in this module;
+    - import/export specifier names and namespace-export names -- they name an
+      export of ANOTHER module (or the alias this module publishes), never a
+      local read (`import { x as y }`, `export { x } from ...`, `export * as n`).
+    The positional guards make this robust across tree-sitter grammar versions
+    that spell a shorthand property as a plain `identifier`."""
     out: list[tuple[str, int]] = []
     for node in spec_mod._walk_ts(root_node):
         if node.type != "identifier":
@@ -443,12 +454,37 @@ def _js_free_references(root_node, spec_mod) -> list[tuple[str, int]]:
         name = spec_mod._ts_text(node)
         if not name:
             continue
-        # `typeof x` never throws a ReferenceError, so its operand is not a
-        # real read.
         parent = node.parent
-        if parent is not None and parent.type == "unary_expression":
-            op = parent.child_by_field_name("operator")
-            if op is not None and spec_mod._ts_text(op) == "typeof":
+        if parent is not None:
+            pk = parent.type
+            # `typeof x` never throws a ReferenceError, so its operand is not a
+            # real read.
+            if pk == "unary_expression":
+                op = parent.child_by_field_name("operator")
+                if op is not None and spec_mod._ts_text(op) == "typeof":
+                    continue
+            # Module-specifier names are not local value reads.
+            if pk in ("import_specifier", "export_specifier",
+                      "namespace_export"):
+                continue
+            # Member-access property: `obj.prop` -- only `obj` is a read.
+            if pk == "member_expression" \
+                    and node == parent.child_by_field_name("property"):
+                continue
+            # Object-literal key / destructured property name: `{ key: v }`,
+            # `{ key: alias }` -- the key names a slot, the value/alias is read.
+            if pk in ("pair", "pair_pattern") \
+                    and node == parent.child_by_field_name("key"):
+                continue
+            # Shorthand property / pattern child (grammar variants that spell
+            # `{ x }` / `const { x } = o` as a plain identifier): a property
+            # position, never a free read.
+            if pk in ("object", "object_pattern") \
+                    and any(node == c for c in parent.named_children):
+                continue
+            # Method / class-field name is a property, not a read.
+            if pk in ("method_definition", "public_field_definition") \
+                    and node == parent.child_by_field_name("name"):
                 continue
         out.append((name, node.start_point[0] + 1))
     return out
@@ -695,6 +731,12 @@ def check_js_undefined(results) -> list[Finding]:
                          | _js_loop_bindings(root_node, spec_mod))
                 refs = _js_free_references(root_node, spec_mod)
                 declared = _js_declared_bindings(root_node, spec_mod)
+                # R-102 / F-04: the shared bound-name walker misses destructured
+                # fields with default values (`const { x = 0 } = o`) because it
+                # does not descend into `object_assignment_pattern`. The declared
+                # set uses the fuller pattern walker, so union it into the READ
+                # bound set: a name this file really declares is never free.
+                bound |= declared
                 writes = _js_write_targets(root_node, spec_mod)
         except Exception:
             continue
@@ -2358,6 +2400,76 @@ def _asks_file_rewrite(task: str, rel: str) -> bool:
     return bool(name and name in low and _REWRITE_RE.search(low))
 
 
+# R-102 / F-03b: an EXPLICIT whole-file replacement instruction sanctions
+# dropping the old export surface even when the task never names the file
+# ("replace the whole file", "replace the entire contents"). The named-file
+# rewrite path (`_asks_file_rewrite`) stays a warn; these generic, unambiguous
+# whole-file instructions waive the dropped exports outright.
+_WHOLE_FILE_REPLACE_RE = re.compile(
+    r"\b(?:replace|rewrite|re-?write|rebuild|recreate)\s+"
+    r"(?:the\s+|its\s+|this\s+)?(?:whole|entire|full)\s+"
+    r"(?:file|contents?|module)\b|"
+    r"\breplace\s+(?:the\s+|its\s+|this\s+)?contents?\b|"
+    r"\b(?:start|build|write)\s+(?:the\s+file\s+|it\s+)?from\s+scratch\b",
+    re.IGNORECASE)
+# "Remove the old class stubs entirely" / "delete the legacy stubs": an
+# explicit instruction to drop the old stub symbols. The optional adjective
+# and the class/function qualifier are captured so the waiver can match the
+# dropped names against the declarations they actually replace.
+_REMOVE_STUBS_RE = re.compile(
+    r"\b(?:remove|delete|drop|strip|clear|purge)\b[^.\n]{0,80}?"
+    r"\b(?:old|legacy|obsolete|dead|unused|stale|existing)?\s*"
+    r"(?P<qual>class\s+|function\s+)?stubs?\b",
+    re.IGNORECASE)
+
+
+def _waived_lost_exports(task: str, before: str, lost: set[str]) -> set[str]:
+    """The dropped export names the task EXPLICITLY sanctions removing
+    (R-102 / F-03b), so `check_lost_exports` does not block a sanctioned
+    whole-file replacement:
+
+    - a generic whole-file replacement/rewrite instruction ("replace the whole
+      file", "replace the entire contents", "start from scratch") waives every
+      dropped name -- the edit replaces the file the instruction targets;
+    - "remove the old (class) stubs entirely" waives the dropped names that are
+      class (or function) declarations in the replaced text -- exactly the old
+      stubs the task asks to delete;
+    - a named removal ("remove Ship", "delete the Ship class") waives that name.
+
+    A named-file rewrite without these explicit shapes keeps its existing warn
+    behaviour (`_asks_file_rewrite`); this helper only adds waivers."""
+    if not lost:
+        return set()
+    text = task or ""
+    if _WHOLE_FILE_REPLACE_RE.search(text):
+        return set(lost)
+    waived: set[str] = set()
+    stub = _REMOVE_STUBS_RE.search(text)
+    if stub:
+        qual = (stub.group("qual") or "").lower()
+        for name in lost:
+            esc = re.escape(name)
+            is_class = re.search(r"\bclass\s+" + esc + r"\b", before or "")
+            is_func = re.search(r"\bfunction\s+" + esc + r"\b", before or "")
+            if "class" in qual:
+                if is_class:
+                    waived.add(name)
+            elif is_class or is_func:
+                waived.add(name)
+    # A named removal in the same clause: "remove Ship", "delete the Ship
+    # class", "drop `Ship`". The verb must precede the name within one clause
+    # (no sentence period between), so an unrelated "remove" elsewhere in the
+    # task cannot waive a name it never targets.
+    for name in lost:
+        if name in waived:
+            continue
+        esc = re.escape(name)
+        if re.search(r"\b(?:remove|delete|drop|strip|purge)\b[^.\n]{0,80}?"
+                     r"\b" + esc + r"\b", text, re.IGNORECASE):
+            waived.add(name)
+    return waived
+
+
 def check_lost_wiring(agent, results, task: str = "") -> list[Finding]:
     """A whole-file replacement that drops imported-and-called names still
     defined elsewhere in the project deletes working wiring (BUG-216): the
@@ -2595,6 +2707,9 @@ def check_lost_exports(agent, results, task: str = "") -> list[Finding]:
             lost |= _lost_cjs_names(index, r.file, base, cjs_dropped)
         if win_dropped:
             lost |= _lost_window_names(index, r.file, win_dropped)
+        # R-102 / F-03b: an explicit whole-file replacement or "remove the old
+        # stubs" instruction sanctions dropping these exports; do not block it.
+        lost -= _waived_lost_exports(task, r.before, lost)
         if not lost:
             continue
         out.append(Finding(
@@ -3764,15 +3879,63 @@ def _forbids_any_existing_file(task: str) -> bool:
     return bool(_NO_EXISTING_FILES_RE.search(task or ""))
 
 
+# R-102 / F-03a: a blanket "no existing files" rule is often SCOPED, not absolute.
+# Two shapes name the files that stay in scope, and must not be refused:
+#   1. an exception tail on the rule itself -- "do not modify any existing file
+#      OTHER THAN / EXCEPT / APART FROM / BESIDES / EXCLUDING src/main.js";
+#   2. a positive edit scope -- "MODIFY ONLY src/main.js" / "only edit src/x.js".
+# The blanket regex also matches the relative phrase "do not touch any OTHER
+# files" (the adjective list includes `other`), which is a preservation clause
+# meaning "other than the file I am editing", NOT a ban on every existing file.
+# The positive edit scope is what tells the two apart: when the task names the
+# file it wants edited, that file is exempt from the blanket rule.
+_BLANKET_EXCEPTION_RE = re.compile(
+    r"\b(?:other than|except(?:\s+for)?|apart from|besides|excluding|"
+    r"save(?:\s+for)?|with the exception of)\s+"
+    r"(?P<paths>" + _DENY_PATH_TOKEN +
+    r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*)",
+    re.IGNORECASE)
+_POSITIVE_EDIT_SCOPE_RE = re.compile(
+    r"\b(?:(?:modify|edit|change|update|rewrite|alter|touch|work on)\s+only|"
+    r"only\s+(?:modify|edit|change|update|rewrite|alter|touch))\s+"
+    r"(?P<paths>" + _DENY_PATH_TOKEN +
+    r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*)",
+    re.IGNORECASE)
+
+
+def blanket_exempt_paths(task: str) -> list[str]:
+    """Normalised project-relative paths a blanket "no existing files" rule
+    explicitly leaves in scope (R-102 / F-03a): exception tails ("... other than
+    src/main.js") and positive edit scopes ("Modify only src/main.js"). Only
+    meaningful when a blanket rule is present; the caller applies the exemption
+    to the blanket branch alone, so a hard-deny path ("do not modify <path>")
+    is never overridden by it."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for rx in (_BLANKET_EXCEPTION_RE, _POSITIVE_EDIT_SCOPE_RE):
+        for m in rx.finditer(task or ""):
+            for fm in _FILE_TOKEN_RE.finditer(m.group("paths")):
+                rel = fileio.normalise_rel(fm.group(0))
+                key = fileio.path_key(rel)
+                if rel and key not in seen:
+                    seen.add(key)
+                    out.append(rel)
+    return out
+
+
 def _deny_seed_filter(task: str, root=None):
     """A `denied(rel)` predicate for coverage follow-up seeding (CLI-07): True
     for a file matched by "do not modify <path>" (by exact path or bare
     basename) or, under a blanket rule, any existing file -- so that file is
-    hard-excluded from the follow-up targets."""
+    hard-excluded from the follow-up targets. A file the blanket rule explicitly
+    exempts (R-102 / F-03a) stays in scope."""
     deny_paths = deny_paths_from_task(task)
     forbid_existing = _forbids_any_existing_file(task)
     deny_keys = {fileio.path_key(p) for p in deny_paths}
     deny_bases = {p.rsplit("/", 1)[-1] for p in deny_paths}
+    exempt_keys = {fileio.path_key(p) for p in blanket_exempt_paths(task)}
+    exempt_bases = {p.rsplit("/", 1)[-1].lower()
+                    for p in blanket_exempt_paths(task)}
 
     def denied(rel: str) -> bool:
         rel = fileio.normalise_rel(rel or "")
@@ -3783,6 +3946,9 @@ def _deny_seed_filter(task: str, root=None):
         if rel.rsplit("/", 1)[-1] in deny_bases:
             return True
         if forbid_existing and root is not None and (Path(root) / rel).is_file():
+            base = rel.rsplit("/", 1)[-1].lower()
+            if fileio.path_key(rel) in exempt_keys or base in exempt_bases:
+                return False
             return True
         return False
 
@@ -3944,6 +4110,58 @@ def strip_handoff_context(text: str) -> str:
     return t
 
 
+# R-102 / F-03c / F-11: the campaign repair loop feeds gate / review-packet /
+# autopsy prose back into the executor's task ("Repair instructions (fix these
+# before anything else):" + the gate's reasons, or a full REVIEW PACKET
+# rendering). That prose is verification FAILURE output, not the user's brief:
+# its section headings (CHECKPOINT DIFF, AUTOPSY, VERIFY FINDINGS, ...) and JSON
+# telemetry ("schema_rejection", "incomplete": true) can never appear in the
+# edited source file, so mining them as coverage clauses produced impossible
+# "required literal" warnings and a repair loop that could never go green.
+# These markers start a gate-context region; everything from the earliest one
+# to the next user-task marker (or the end) is harness prose, stripped before
+# any coverage clause extraction. A standalone section heading must occupy its
+# own line so a user clause that merely mentions the words ("add a TEST OUTPUT
+# panel") is never cut.
+_GATE_SECTION_HEADINGS = (
+    "CHANGED FILES", "CHECKPOINT DIFF", "GIT DIFF", "VERIFY FINDINGS",
+    "LANG GATES", "LSP DIAGNOSTICS", "TEST OUTPUT", "AUTOPSY", "TELEMETRY",
+    "PERF BUDGET DELTA",
+)
+_GATE_CONTEXT_RES = (
+    re.compile(r"(?m)^REVIEW PACKET\b"),
+    re.compile(r"(?m)^TRACEBACK REPAIR PACKET\b"),
+    re.compile(r"(?m)^Repair instructions \(fix these before anything else\):"),
+    re.compile(r"(?m)^Gate reasons:[ \t]*$"),
+    re.compile(r"(?m)^Required fixes:[ \t]*$"),
+    re.compile(r"(?m)^(?:" + "|".join(_GATE_SECTION_HEADINGS) + r")[ \t]*$"),
+    re.compile(r"(?m)^[ \t]*[-*][ \t]+(?:" + "|".join(_GATE_SECTION_HEADINGS)
+               + r")\b"),
+)
+
+
+def strip_review_packet_context(text: str) -> str:
+    """Remove gate / review-packet / autopsy prose from a task before coverage
+    mining (R-102 / F-03c / F-11). Cuts from the earliest gate-context marker
+    (a REVIEW PACKET / TRACEBACK REPAIR PACKET rendering, the campaign repair
+    lead-in, a "Gate reasons:" / "Required fixes:" block, or a standalone gate
+    section heading / telemetry bullet) to the next NEW/CURRENT/TASK marker or
+    the end of the text. The user's own clauses above the gate context are never
+    touched, and a clean task comes back byte-identical."""
+    t = text or ""
+    cut = len(t)
+    for rx in _GATE_CONTEXT_RES:
+        m = rx.search(t)
+        if m is not None:
+            cut = min(cut, m.start())
+    if cut == len(t):
+        return t
+    rest = t[cut:]
+    marker = _TASK_MARKER_RE.search(rest)
+    end = cut + marker.start() if marker is not None else len(t)
+    return (t[:cut] + t[end:]).rstrip()
+
+
 # BUG-008: nested markdown briefs -- numbered section headers with leaf
 # bullets under them ("- 1.1 ..." or an indented "- ..."). The generic clause
 # splitter treated a section header as a clause and split a leaf's
@@ -4041,6 +4259,9 @@ def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
     # BUG-002: delimited campaign handoff blocks are stripped first, so a
     # prior-WP summary injected BELOW the task marker is never mined either.
     task = strip_handoff_context(task)
+    # R-102 / F-03c / F-11: gate / review-packet / autopsy prose is verification
+    # failure output, never a requirement of the current task.
+    task = strip_review_packet_context(task)
     text = re.split(r"\n(?:NEW TASK|CURRENT TASK|TASK)\n", task or "")[-1].strip()
     if not text:
         return []
@@ -4602,6 +4823,10 @@ def clean_task_for_coverage(task: str) -> str:
     harness marker (and the goal block's ``ORIGINAL USER GOAL`` prefix).
     """
     text = strip_handoff_context(task or "")
+    # R-102 / F-03c / F-11: gate / review-packet / autopsy prose the campaign
+    # repair loop injected is never a coverage requirement. Strip it before the
+    # meta-instruction pass collapses the blank line that anchors its lead-in.
+    text = strip_review_packet_context(text)
     marker = "\nCURRENT TASK\n"
     if marker in text:
         text = text.split(marker, 1)[1]

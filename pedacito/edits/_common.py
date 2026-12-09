@@ -33,13 +33,44 @@ BLOCK_RE = re.compile(
 # Optional anchor suffix on the FILE header: "path LINES 40-60" replaces that
 # 1-based inclusive line range with the REPLACE body (SEARCH ignored); a bare
 # "path LINES 40" is accepted as the single-line range LINES 40-40 (WP-8103);
-# "path SYMBOL name" replaces that definition (resolved to lines by the agent).
+# "path SYMBOL name" replaces that definition (resolved to lines by the agent);
+# "path LINES 40-EOF" (or "-END") replaces from line 40 through the file's
+# last line (F-02: models spell the open end this way). The parser has no file
+# text to count lines, so that end is flagged on the Edit and resolved by the
+# apply stage against the real file.
 _ANCHOR_RE = re.compile(
     r"^(?P<path>.*?)[ \t]+(?:LINES[ \t]+(?P<start>\d+)"
-    r"(?:[ \t]*-[ \t]*(?P<end>\d+))?"
+    r"(?:[ \t]*-[ \t]*(?P<end>\d+|EOF|END))?"
     r"|SYMBOL[ \t]+(?P<symbol>\S+))[ \t]*$",
     re.IGNORECASE,
 )
+
+# A FILE header whose trailing anchor did NOT parse (`path LINES foo-bar`,
+# `path LINES 1-`, `path SYMBOL`). Without this the whole header would be
+# taken as a literal path and create a stray file whose name contains "LINES"
+# (F-02 dogfooding: `src/entities.js LINES 1-EOF` was created as a new file).
+# The malformed suffix is stripped so the block still targets the real path,
+# and the caller reports the dropped anchor instead of silently keeping it.
+_BAD_ANCHOR_RE = re.compile(
+    r"^(?P<path>.+?)[ \t]+(?:LINES|SYMBOL)(?:[ \t]+(?P<rest>[^\n]*))?[ \t]*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_bad_anchor_suffix(raw: str) -> tuple[str, str]:
+    """(path, dropped suffix) for a FILE header ending in a LINES/SYMBOL
+    anchor that did not parse; (raw, "") when there is nothing to strip.
+
+    The caller uses the dropped suffix only for its diagnostic: the block
+    keeps the stripped path, so a malformed anchor can never become part of
+    a literal filename (F-02)."""
+    m = _BAD_ANCHOR_RE.match(raw)
+    if not m:
+        return raw, ""
+    path = m.group("path").strip()
+    if not path:
+        return raw, ""
+    return path, raw.strip()[len(path):].strip()
 
 # Whole-file deletion: a FILE header plus `<<<<<<< DELETE` / `>>>>>>> DELETE`
 # markers (the body between them, if any, is ignored), or a bare one-line
@@ -149,6 +180,12 @@ class Edit:
     # empty-SEARCH-on-existing-file guard (BUG-008) lets it through; a model's
     # free-form empty-SEARCH block leaves this False and is refused.
     whole_file: bool = False
+    # A `LINES <start>-EOF` / `LINES <start>-END` anchor (F-02). `lines`
+    # carries (start, start) as a readable placeholder; the apply stage
+    # extends the end to the target file's real last line (the parser has no
+    # file text to count). Keeping a real (line, line) pair here means the
+    # preflight coverage checks still see a sensible region, not a sentinel.
+    to_eof: bool = False
 
 
 @dataclass
@@ -376,15 +413,29 @@ def parse_edits(text: str, discards: list | None = None) -> list[Edit]:
         raw_file = m.group("file").strip()
         lines_anchor: tuple[int, int] | None = None
         symbol_anchor = ""
+        to_eof = False
         am = _ANCHOR_RE.match(raw_file)
         if am:
             raw_file = am.group("path").strip()
             if am.group("start"):
-                # A bare `LINES N` (no `-M`) is a single-line range N-N.
-                a, b = int(am.group("start")), int(am.group("end") or am.group("start"))
+                # A bare `LINES N` (no `-M`) is a single-line range N-N; an
+                # alphabetic end is the `-EOF` / `-END` sentinel, resolved to
+                # the real last line by the apply stage (F-02).
+                a = int(am.group("start"))
+                end = am.group("end")
+                to_eof = bool(end) and not end.isdigit()
+                b = a if to_eof else int(end or am.group("start"))
                 lines_anchor = (min(a, b), max(a, b))
             else:
                 symbol_anchor = am.group("symbol").strip()
+        else:
+            raw_file, dropped = _strip_bad_anchor_suffix(raw_file)
+            if dropped:
+                print(f"  [ignoring malformed FILE-header anchor "
+                      f"'{dropped}' for {raw_file}: anchored edits need "
+                      "`LINES <start>-<end>`, `LINES <start>-EOF` or "
+                      "`SYMBOL <name>`; using the plain path]",
+                      file=sys.stderr)
         fname = fileio.normalise_rel(raw_file)
         anchored = bool(lines_anchor or symbol_anchor)
         if search == replace and not anchored and search != "":
@@ -396,7 +447,8 @@ def parse_edits(text: str, discards: list | None = None) -> list[Edit]:
             continue
         found.append((m.start(), Edit(fname, search, replace,
                                       lines=lines_anchor,
-                                      symbol=symbol_anchor)))
+                                      symbol=symbol_anchor,
+                                      to_eof=to_eof)))
     def _in_owned(pos: int) -> bool:
         return any(a <= pos < b for a, b in owned)
 
@@ -427,12 +479,21 @@ def parse_edits(text: str, discards: list | None = None) -> list[Edit]:
         am = _ANCHOR_RE.match(raw_file)      # a stray anchor suffix: path only
         if am:
             raw_file = am.group("path").strip()
+        else:
+            # A malformed suffix must never become part of the deleted path.
+            raw_file, _dropped = _strip_bad_anchor_suffix(raw_file)
         fname = fileio.normalise_rel(raw_file)
         found.append((m.start(), Edit(fname, "", "", delete=True)))
     for m in DELETE_FILE_RE.finditer(cleaned):
         if _in_owned(m.start()):
             continue
-        fname = fileio.normalise_rel(m.group("file").strip())
+        raw_file = m.group("file").strip()
+        am = _ANCHOR_RE.match(raw_file)      # a stray anchor suffix: path only
+        if am:
+            raw_file = am.group("path").strip()
+        else:
+            raw_file, _dropped = _strip_bad_anchor_suffix(raw_file)
+        fname = fileio.normalise_rel(raw_file)
         found.append((m.start(), Edit(fname, "", "", delete=True)))
     for pos, act in parse_edit_actions(cleaned):
         if not _in_owned(pos):

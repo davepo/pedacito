@@ -1989,7 +1989,7 @@ class CommandsMixin:
             self._mouse_command(arg)
             return
         if cmd in ("status", "telemetry"):
-            self._append(self.status_report(), "system")
+            self._append(self.status_report(route_prompt=arg), "system")
             return
         if cmd == "security":
             self._security(arg)
@@ -2208,7 +2208,31 @@ class CommandsMixin:
         """Compatibility alias for callers that drive the session directly."""
         return self.handle_line(line)
 
-    def status_report(self) -> str:
+    def status_report(self, *, route_prompt: str = "") -> str:
+        # F-09: `/status <prompt>` routes that prompt through the same
+        # three-tier intent router a real turn uses (semantic when configured,
+        # heuristic otherwise) and records its telemetry, so the table below
+        # shows the route/specialty/confidence/backend/CPU-ms for the prompt
+        # instead of "no routing decision yet".
+        prompt = " ".join(str(route_prompt or "").split())
+        decision = None
+        if prompt:
+            try:
+                from .. import intent_router
+                decision = intent_router.route_intent(
+                    prompt, self.root, self.cfg, pinned_mode="auto-route",
+                    previous_route=self._last_route)
+            except Exception:
+                decision = None
+            try:
+                from .. import hybrid_routing
+                _advice, specialty_telemetry = (
+                    hybrid_routing.semantic_specialty_route(prompt, self.cfg))
+                self.cfg.__dict__["_semantic_specialty_telemetry"] = (
+                    specialty_telemetry if isinstance(specialty_telemetry, dict)
+                    else {})
+            except Exception:
+                pass
         t = self.telemetry()
         bar, _color, state = _meter(t["context_utilization_pct"], 16)
         lang = self.lang
@@ -2292,7 +2316,7 @@ class CommandsMixin:
         lines.append(
             f"  {tr('specialties')}: "
             + (", ".join(specs) if specs else tr("none")))
-        lines.extend(self._router_status_lines(tr))
+        lines.extend(self._router_status_lines(tr, decision=decision))
         stats = t.get("stats") if isinstance(t.get("stats"), dict) else {}
         by_site = stats.get("by_site") if isinstance(stats, dict) else {}
         lines.append(f"  {tr('by_site')}")
@@ -2308,9 +2332,14 @@ class CommandsMixin:
             lines.append(f"    {tr('no_calls')}")
         return "\n".join(lines)
 
-    def _router_status_lines(self, tr) -> list[str]:
+    def _router_status_lines(self, tr, *, decision=None) -> list[str]:
         """The optional CPU semantic router: enabled state, backend, model,
-        threshold, package availability, and the last routing decision."""
+        threshold, package availability, and the last routing decision.
+
+        `decision` is the preview from `/status <prompt>`; when supplied its
+        real confidence is shown even on a heuristic fallback (whose router
+        confidence is 0.00), and the backend is appended to the last-route
+        line so every routing field is visible."""
         cfg = self.cfg
         enabled = bool(getattr(cfg, "semantic_router_enabled", False))
         try:
@@ -2344,14 +2373,23 @@ class CommandsMixin:
             last = {}
         if last:
             latency = last.get("latency_ms")
-            lines.append(
+            confidence = last.get("confidence")
+            if decision is not None and not float(confidence or 0.0):
+                # A heuristic fallback records router_confidence 0.00; the
+                # decision's own confidence is the useful number to show.
+                confidence = decision.confidence
+            line = (
                 f"  {tr('last_route'):<8}: "
                 + tr("last_route_value",
                      route=last.get("route") or "-",
                      specialty=last.get("specialty") or "-",
-                     confidence=f"{float(last.get('confidence') or 0.0):.2f}",
+                     confidence=f"{float(confidence or 0.0):.2f}",
                      latency="-" if latency is None else f"{float(latency):.1f}",
                      fallback=last.get("fallback_reason") or "-"))
+            backend = str(last.get("backend") or "")
+            if backend:
+                line += f" | backend {backend}"
+            lines.append(line)
         else:
             lines.append(f"  {tr('last_route'):<8}: {tr('last_route_none')}")
         return lines

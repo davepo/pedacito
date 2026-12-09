@@ -119,9 +119,13 @@ def _goal_met(green: bool, task_ok: bool, verifier_met: bool | None, tr) -> bool
 # ---------------------------------------------------------------------------
 # Exact-path verification (WP-8103)
 # ---------------------------------------------------------------------------
-# A token that names a real file: leading path chars plus a known extension.
+# A token that names a real file: an optional absolute-path slash, leading
+# path chars, and a known extension. Absolute paths (`/tmp/x.txt`) are common
+# in `file <path> exists` goals and must be checked verbatim, not treated as
+# "no path named" (F-10).
 _GOAL_PATH_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_./\\-])([A-Za-z0-9_][A-Za-z0-9_./\\-]*\.\w{1,8})(?!\w)")
+    r"(?<![A-Za-z0-9_./\\-])"
+    r"([A-Za-z0-9_/][A-Za-z0-9_./\\-]*\.\w{1,8})(?!\w)")
 
 # Harness/plan files that must never satisfy (or fail) a path condition: a
 # `grep` hit in PLAN.md is the task's own prose, not the product.
