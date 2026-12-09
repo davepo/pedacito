@@ -1310,6 +1310,87 @@ def _freeform_phase_title(text: str) -> str:
     return _cap_title(first)
 
 
+# Freeform deliverable splitting (C4-M6). A spec-less goal that clearly lists
+# several deliverables -- semicolon-separated clauses, or one prose sentence
+# naming distinct file targets -- becomes one package per deliverable (each
+# carrying the file targets it names so ``infer_file_dependencies`` can wire a
+# real DAG) instead of collapsing into a single monolithic package. A single
+# simple clause is left alone so existing single-WP behaviour is unchanged.
+
+_FREEFORM_FILE_TOKEN_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./\-]*")
+
+_FREEFORM_ACTION_VERBS = frozenset({
+    "add", "apply", "build", "create", "define", "disable", "document",
+    "draw", "enable", "expose", "extract", "fix", "handle", "implement",
+    "include", "introduce", "migrate", "port", "refactor", "remove",
+    "rename", "render", "replace", "rewrite", "set", "support", "test",
+    "update", "upgrade", "wire", "write",
+})
+
+_FREEFORM_LEAD_CONJ_RE = re.compile(
+    r"^(?:and|then|also|finally|plus|next)\b\s*", re.IGNORECASE)
+
+
+def _freeform_file_targets(text: str) -> list[str]:
+    """File paths a freeform clause names (deduplicated, order-preserving).
+
+    Only tokens that look like a path or a known bare target (``README.md``,
+    ``package.json``, ``src/hud.js`` ...) count, so ordinary prose words are
+    ignored. Trailing sentence punctuation is stripped.
+    """
+    out: list[str] = []
+    for token in _FREEFORM_FILE_TOKEN_RE.findall(str(text or "")):
+        token = token.rstrip(".,;:!?()")
+        low = token.lower()
+        if low in _KNOWN_BARE_TARGETS or _FILE_TARGET_EXT_RE.search(low):
+            norm = _norm_rel(token)
+            if norm and norm not in out:
+                out.append(norm)
+    return out
+
+
+def _freeform_looks_like_deliverable(clause: str) -> bool:
+    """True when a clause reads as an independent deliverable: it names a file
+    target, or leads with a common action verb (after stripping a conjunction)."""
+    c = _FREEFORM_LEAD_CONJ_RE.sub("", str(clause or "").strip()).strip()
+    if not c:
+        return False
+    if _freeform_file_targets(c):
+        return True
+    first = c.split(None, 1)[0].lower()
+    return first in _FREEFORM_ACTION_VERBS
+
+
+def _freeform_semicolon_clauses(text: str) -> list[str] | None:
+    """Split a goal into semicolon-separated deliverable clauses, or ``None``
+    when it is not clearly a multi-deliverable list (fewer than two
+    deliverable-like clauses)."""
+    parts = [p.strip() for p in re.split(r"[;\uFF1B]", str(text or ""))
+             if p.strip()]
+    if len(parts) < 2:
+        return None
+    if sum(1 for p in parts if _freeform_looks_like_deliverable(p)) < 2:
+        return None
+    return parts
+
+
+def _freeform_sentence_clauses(text: str) -> list[str] | None:
+    """Split a single prose sentence that names at least two distinct file
+    targets into deliverable clauses (split on ``, and`` / `` then`` / bare
+    `` and`` / `` also`` ...), or ``None`` when it does not clearly list
+    distinct file-scoped deliverables."""
+    if len(_freeform_file_targets(text)) < 2:
+        return None
+    parts = [p.strip() for p in re.split(
+        r",\s*(?:and\s+|then\s+|also\s+)?|\s+(?:and|then|also)\s+",
+        str(text or "")) if p.strip()]
+    if len(parts) < 2:
+        return None
+    if sum(1 for p in parts if _freeform_looks_like_deliverable(p)) < 2:
+        return None
+    return parts
+
+
 def _decompose_freeform_goal(goal: str) -> list[dict[str, Any]]:
     """Turn a freeform multi-step goal (no ``--spec``, no explicit
     ``work_packages``) into structured ``WorkPackage`` dicts.
@@ -1367,6 +1448,23 @@ def _decompose_freeform_goal(goal: str) -> list[dict[str, Any]]:
     flush()
 
     if not phases:
+        # C4-M6: a spec-less goal that clearly lists several deliverables
+        # (semicolon-separated clauses, or one sentence naming distinct file
+        # targets) becomes one package per deliverable, each carrying the file
+        # targets it names so dependency inference can wire a real DAG.
+        clauses = (_freeform_semicolon_clauses(text)
+                   or _freeform_sentence_clauses(text))
+        if clauses:
+            out = []
+            for i, clause in enumerate(clauses, 1):
+                title = _cap_title(clause)
+                out.append({
+                    "wp_id": f"WP-{i}",
+                    "title": title,
+                    "description": clause,
+                    "target_files": _freeform_file_targets(clause),
+                })
+            return out
         # A single prose paragraph: one package, first-sentence title, full
         # goal as the description.
         title = _freeform_phase_title(text) or _cap_title(text)
@@ -3402,6 +3500,16 @@ class CampaignRunner:
                         worktree.remove_session_worktree(handle, force=True,
                                                          delete_branch=False)
                     except Exception:
+                        pass
+                    # C5-L1: after a clean merge into the campaign branch and a
+                    # removed worktree, drop the temporary WP branch with a SAFE
+                    # ``git branch -d``. It only deletes a branch that is fully
+                    # merged, so an absent or still-unmerged branch is left
+                    # alone and never fails the WP; the checkpoint/ratchet
+                    # snapshots are untouched, preserving rollback.
+                    try:
+                        _run_git(self.root, "branch", "-d", handle.branch)
+                    except CampaignError:
                         pass
                     wp.worktree_path = None
             else:

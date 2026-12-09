@@ -1646,5 +1646,8 @@
   "gui.trace.thinking_decisions": "Decisiones de razonamiento por paquete de trabajo",
   "settings.thinking_level_hint": "Nivel de razonamiento predeterminado para este perfil (filtrado según la capacidad del modelo).",
   "settings.max_thinking_level_hint": "Techo estricto aplicado a las peticiones de razonamiento en config, CLI, GUI y anulaciones del orquestador.",
-  "settings.allow_orchestrator_override_hint": "Permite al orquestador o enrutador ajustar el razonamiento por tarea o directiva del usuario dentro de max_thinking_level."
+  "settings.allow_orchestrator_override_hint": "Permite al orquestador o enrutador ajustar el razonamiento por tarea o directiva del usuario dentro de max_thinking_level.",
+  "gui.thinking.clamped_option": "{level} (→ {max})",
+  "gui.thinking.clamped_option_title": "Limitado a max_thinking_level: {max}",
+  "gui.campaign.st_done": "Hecho"
 }

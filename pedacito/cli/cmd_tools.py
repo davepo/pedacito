@@ -2614,9 +2614,14 @@ def _cmd_config(args, cfg) -> int:
         print(f"\nThinking (resolved) for profile '{name}':")
         print(f"  thinking_level             "
               f"{str(getattr(cfg, 'thinking_level', 'default') or 'default')}")
-        print(f"  max_thinking_level         "
-              f"{str(getattr(cfg, 'max_thinking_level', 'high') or 'high')}")
-        print(f"  thinking_mode              {spec.mode}")
+        # C5-M2: a model with no thinking mode has no max level to show; the
+        # config default ("high") read as if the model supported it.
+        thinking_mode = str(spec.mode or "")
+        max_level = ("N/A (non-thinking)" if thinking_mode == "none"
+                     else str(getattr(cfg, 'max_thinking_level', 'high')
+                              or 'high'))
+        print(f"  max_thinking_level         {max_level}")
+        print(f"  thinking_mode              {thinking_mode}")
         levels = ", ".join(spec.levels) if spec.levels else "(none)"
         print(f"  supported_thinking_levels  {levels}")
         print(f"  source                     {spec.source}")
@@ -2691,6 +2696,10 @@ def _cmd_config(args, cfg) -> int:
         for warning in security_warnings:
             print(f"[security] {warning}", file=sys.stderr)
 
+    # C4-L1: --check probes only the resolved endpoint (the explicit
+    # --profile when one was given). It never walks cfg.profiles' other local
+    # servers, so `--profile <hosted>` cannot wake a local daemon just to test
+    # an unrelated profile.
     print(f"\nConnecting to {cfg.base_url} ...")
     client = LLMClient(cfg)
     try:

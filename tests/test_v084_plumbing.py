@@ -210,8 +210,12 @@ def test_explicit_context_pin_above_vram_is_flagged(capsys):
     assert 0 < fits < cfg.context_tokens
 
     warns = config_mod.budget_warnings(cfg)
-    assert any("pinned to 153,709" in w and "VRAM" in w for w in warns)
-    assert any("pdc calibrate --profile inkling" in w for w in warns)
+    spill = next(w for w in warns if "pinned to 153,709" in w and "VRAM" in w)
+    # C5-M1: `pdc calibrate` cannot lower an explicit pin (it never rewrites
+    # config.toml), so the fix must point at the file that holds the value.
+    assert "config.toml" in spill
+    assert "context_tokens" in spill
+    assert "calibrate" not in spill.lower()
 
     # --resolved runs auto_fit(verbose=False): the mismatch still surfaces.
     config_mod.auto_fit(cfg, verbose=False)
@@ -347,19 +351,33 @@ def test_inherited_universal_context_pin_is_not_called_explicit():
     assert "stale" not in msg
 
 
-def test_explicit_profile_context_pin_keeps_the_stale_wording():
+def _explicit_profile_pin(ctx: int):
     cfg = _cfg(model="Inkling-2-Mini", active_profile="inkling")
     cfg.profiles = {"inkling": {"model": "Inkling-2-Mini",
                                 "base_url": LOCAL}}
-    cfg.context_tokens = 8192
+    cfg.context_tokens = ctx
     cfg.sources["context_tokens"] = (
         "profile 'inkling' (via --profile; explicit)")
     cfg._card = {"choices": {"context_tokens": 12_528}}
+    return cfg
 
-    warns = config_mod.budget_warnings(cfg)
+
+def test_explicit_profile_context_pin_keeps_the_stale_wording():
+    # C2-B13: `<= 4096` is the old server-probed import shape -> "stale".
+    warns = config_mod.budget_warnings(_explicit_profile_pin(4096))
+    msg = next(w for w in warns if "calibrated model-card window" in w)
+    assert "explicit context_tokens (4096)" in msg
+    assert "the pin is stale" in msg
+
+
+def test_explicit_profile_context_pin_calls_a_larger_cap_deliberate():
+    # C2-B13: a larger explicit pin below the card window is a deliberate
+    # memory/speed cap, described neutrally instead of as a stale pin.
+    warns = config_mod.budget_warnings(_explicit_profile_pin(8192))
     msg = next(w for w in warns if "calibrated model-card window" in w)
     assert "explicit context_tokens (8192)" in msg
-    assert "the pin is stale" in msg
+    assert "deliberate smaller cap" in msg
+    assert "stale" not in msg
 
 
 # --------------------------------------------------------------------------- #

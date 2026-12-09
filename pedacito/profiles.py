@@ -41,6 +41,40 @@ def _int_or_zero(value) -> int:
         return 0
 
 
+def _card_warnings(card: dict | None) -> list[str]:
+    """C1-F16: the high-signal calibration warnings saved on a model card.
+
+    Cards persist calibration findings in ``notes`` with a ``WARNING:``
+    prefix (e.g. a server context window too small for a thinking model);
+    an explicit ``warnings`` list is also honoured so future card shapes do
+    not need a profile change. Returns compact, de-duplicated text.
+    """
+    if not isinstance(card, dict):
+        return []
+    out: list[str] = []
+    raw = card.get("warnings")
+    if isinstance(raw, str):
+        raw = [raw]
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            text = str(item or "").strip()
+            if text and text not in out:
+                out.append(text)
+    for note in card.get("notes") or ():
+        text = str(note or "").strip()
+        if text.upper().startswith("WARNING:") and text not in out:
+            out.append(text)
+    return out
+
+
+def _compact_warning(text: str, limit: int = 160) -> str:
+    """One-line profile-table warning: drop the prefix, clip the tail."""
+    text = " ".join(str(text or "").split())
+    if text.upper().startswith("WARNING:"):
+        text = text[len("WARNING:"):].strip()
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "\u2026"
+
+
 def _gb_to_bytes(value) -> int:
     """Bytes for a GB/GiB figure written by a scan/profile ("18.2", "18.2 GB")."""
     try:
@@ -171,6 +205,10 @@ def list_profiles(cfg) -> list[dict]:
             rec["age_days"] = None
             rec["status"] = "uncalibrated"
         rec.update(modelcard.card_meta(card if isinstance(card, dict) else None))
+        # C1-F16: surface calibration warnings (a too-small server context,
+        # a pinned window mismatch...) beside the row instead of hiding them
+        # in `pedacito config`'s card block.
+        rec["warnings"] = _card_warnings(card if isinstance(card, dict) else None)
         if rec["status"] == "ok" and rec.get("calibrated_stale"):
             rec["status"] = "stale"
         # Open-ended band + MoE total/active separation (tiers.py).
@@ -373,6 +411,7 @@ def render(profiles: list[dict], recommend_rows=None) -> str:
         "name", "model", "tier", "specialties", "harness_fit", "eval",
         "tok_s", "context", "status"))
     rows = []
+    warning_rows: list[tuple[str, list[str]]] = []
     for p in profiles:
         if p.get("is_image"):
             # CFG-03: an image profile's card score is not a harness fit.
@@ -388,6 +427,11 @@ def render(profiles: list[dict], recommend_rows=None) -> str:
         status = p["status"]
         if status == "ok":
             status = f"ok ({p['age_days']:.0f}d)"
+        warnings = list(p.get("warnings") or ())
+        if warnings:
+            # C1-F16: a compact flag in the row plus the detail lines below.
+            status += " !"
+            warning_rows.append((p["name"], warnings))
         name = ("* " if p["active"] else "  ") + p["name"]
         tags = ", ".join(p.get("specialties") or ()) or "-"
         rows.append((name, p["model"] or "-", p["tier"] or "-", tags, fit, ev,
@@ -400,6 +444,11 @@ def render(profiles: list[dict], recommend_rows=None) -> str:
     lines = ["  ".join(h.ljust(width[i]) for i, h in enumerate(header)), sep]
     lines += ["  ".join(c.ljust(width[i]) for i, c in enumerate(r))
               for r in rows]
+    if warning_rows:
+        lines.append("")
+        for pname, warnings in warning_rows:
+            for warning in warnings:
+                lines.append(f"  ! {pname}: {_compact_warning(warning)}")
     if recommend_rows:
         lines.append("")
         lines.append(i18n.t("profiles.recommend_title"))

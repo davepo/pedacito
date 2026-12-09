@@ -218,7 +218,18 @@ def _cmd_checkpoints(args) -> int:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
     limit = int(getattr(args, "limit", 0) or 0)
+    # C4-L3: match the TUI's `/checkpoints` paging. An explicit --limit keeps
+    # its N; otherwise the default is the last 10 with a --all hint.
+    show_all = bool(getattr(args, "all", False))
+    if show_all:
+        limit = 0
+    elif limit <= 0:
+        limit = 10
+    total = len(checkpoints_mod.list_checkpoints(root))
     print(checkpoints_mod.render_list(root, limit=limit))
+    if not show_all and limit and total > limit:
+        print(f"Showing the last {min(total, limit)} of {total} checkpoints. "
+              f"Pass --all to list every checkpoint.")
     return 0
 
 

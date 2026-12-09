@@ -3805,7 +3805,8 @@ function ThinkingSelect(props) {
   const disabled = mode === 'none' || !options.length;
   const rawCur = String(s.thinking_effective || s.thinking_level || 'default').toLowerCase();
   const current = disabled ? 'none' : (options.indexOf(rawCur) >= 0 ? rawCur : 'default');
-  const maxLvl = s.max_thinking_level || 'high';
+  const maxLvl = String(s.max_thinking_level || 'high').toLowerCase();
+  const THINKING_RANK = { off: 0, on: 1, low: 1, medium: 2, high: 3, xhigh: 4 };
   const uiHint = String(spec.ui_hint || '').trim();
   const baseTitle = disabled
     ? PDC.t('gui.thinking.na_title', null, 'Thinking controls are not available for this model (mode: none).')
@@ -3834,7 +3835,22 @@ function ThinkingSelect(props) {
               onchange=${(e) => { if (!disabled) setThinkingLevel(e.target.value); }}>
         ${disabled
           ? html`<option value="none">${PDC.t('gui.thinking.na', null, 'N/A')}</option>`
-          : options.map((lvl) => html`<option key=${lvl} value=${lvl}>${thinkingLevelLabel(lvl)}</option>`)}
+          : options.map((lvl) => {
+              const clamped = THINKING_RANK[lvl] !== undefined
+                && THINKING_RANK[maxLvl] !== undefined
+                && THINKING_RANK[lvl] > THINKING_RANK[maxLvl];
+              const optLabel = clamped
+                ? PDC.t('gui.thinking.clamped_option',
+                    { level: thinkingLevelLabel(lvl), max: thinkingLevelLabel(maxLvl) },
+                    thinkingLevelLabel(lvl) + ' (\u2192 ' + thinkingLevelLabel(maxLvl) + ')')
+                : thinkingLevelLabel(lvl);
+              const optTitle = clamped
+                ? PDC.t('gui.thinking.clamped_option_title',
+                    { level: thinkingLevelLabel(lvl), max: thinkingLevelLabel(maxLvl) },
+                    'Clamped to max_thinking_level: ' + thinkingLevelLabel(maxLvl))
+                : undefined;
+              return html`<option key=${lvl} value=${lvl} title=${optTitle}>${optLabel}</option>`;
+            })}
       </select>
     </label>`;
 }

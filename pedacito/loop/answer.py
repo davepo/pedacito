@@ -20,9 +20,13 @@ from .. import prompts as prompts_mod
 from .. import todo as todo_mod
 from ..config import atomic_edits_enabled, is_hosted
 from ..edits import (
+    BLOCK_RE,
     Result,
+    _ANCHOR_RE,
+    _replace_already_present,
     apply_edits,
     apply_edits_atomic,
+    locate,
     malformed_blocks,
     parse_edits,
 )
@@ -990,6 +994,43 @@ def incremental_receipt(rel: str, symbol: str, ok: bool,
     tail = f" -- {reason}" if reason else ""
     return f"[FAILED {name}{tail}]"
 
+def coverage_scope_keys(agent) -> set | None:
+    """C4-M5: the file keys an OPTIONAL coverage follow-up may target.
+
+    Only files the task explicitly named or the primary batch already
+    touched/created are in scope. A clause that resolves to a foreign file
+    (auto-grep found its term in unrelated code -- a docs task quoting
+    `src/ui.js`) is dropped, not chased into an out-of-scope edit.
+
+    Returns None when there is no signal at all (no task text and nothing
+    touched), which disables the gate so a bare agent (some callers and tests
+    construct one without a task) keeps the old behaviour."""
+    touched = {fileio.path_key(r)
+               for r in (getattr(agent, "_coverage_edit_targets", None) or ())
+               if r}
+    text = (getattr(agent, "_coverage_task", "")
+            or getattr(agent, "task_targets", None)
+            or getattr(agent, "_targets_text", "")
+            or str(getattr(getattr(agent, "cfg", None), "_task_text", "") or ""))
+    named: set = set()
+    if text:
+        try:
+            tokens = agent._task_file_targets(text)
+        except Exception:
+            tokens = set()
+        files = list(getattr(getattr(agent, "index", None), "files", None) or ())
+        for f in files:
+            fk = fileio.path_key(f)
+            for tok in tokens:
+                if fk == tok or fk.endswith("/" + tok):
+                    named.add(fk)
+                    break
+        # A task may name a file the batch will create (not yet indexed);
+        # keep the bare token as a key so that creation stays in scope.
+        named |= {fileio.path_key(t) for t in tokens}
+    scope = touched | named
+    return scope or None
+
 def coverage_intents(agent, reqs) -> list[dict]:
     """Deterministic follow-up intents for unaddressed edit clauses: no
     planner call. Each requirement's located anchors, its most specific
@@ -1008,6 +1049,11 @@ def coverage_intents(agent, reqs) -> list[dict]:
         allowlist = None
     allowed_keys = ({fileio.path_key(p) for p in allowlist}
                     if allowlist is not None else None)
+    # C4-M5: an optional coverage follow-up may only target a file the task
+    # named or the primary batch touched/created. A clause that resolves to a
+    # foreign file (a docs task quoting src/ui.js) is dropped here, before any
+    # hunk is prompted for.
+    in_scope = coverage_scope_keys(agent)
 
     def add(rel: str, symbol: str, change: str, clause: str) -> None:
         # A code clause must not be "fixed" by editing a prose document.
@@ -1021,6 +1067,10 @@ def coverage_intents(agent, reqs) -> list[dict]:
         if _is_prose_doc(rel) and not _clause_names_file(rel, clause):
             return
         if not rel:
+            return
+        # C4-M5: an out-of-scope file (not named by the task, not touched by
+        # the batch) must not be edited by a coverage follow-up.
+        if in_scope is not None and fileio.path_key(rel) not in in_scope:
             return
         # Out-of-scope: a file outside the task write allowlist must not be
         # edited by a coverage follow-up (a new file is still allowed: the
@@ -1106,6 +1156,54 @@ def coverage_intents(agent, reqs) -> list[dict]:
                 if len(intents) > before:
                     break
     return intents
+
+def noop_edit_signature(reply: str, root=None) -> str:
+    """C5-H6: a stable signature for a reply whose edit blocks are ALL no-ops.
+
+    A no-op block changes nothing: its SEARCH equals its REPLACE (parse_edits
+    drops those), or -- when `root` is given -- its SEARCH already matches a
+    region whose text equals its REPLACE (the edit is already applied). A
+    reply with any real edit block, or no blocks at all, returns "" so only a
+    fully-no-op reply can stall. Two consecutive attempts that share the same
+    non-empty signature are a stalled edit, not a re-anchor failure.
+    """
+    text = (reply or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
+        return ""
+    sigs: list[str] = []
+    any_real = False
+    for m in BLOCK_RE.finditer(text):
+        search = m.group("search").removesuffix("\n")
+        replace = m.group("replace").removesuffix("\n")
+        raw_file = m.group("file").strip()
+        fname = fileio.normalise_rel(raw_file)
+        anchored = bool(_ANCHOR_RE.match(raw_file))
+        if search == replace and search.strip():
+            sigs.append(f"{fileio.path_key(fname)}:{search.strip()!r}")
+            continue
+        if anchored or not search.strip():
+            # An anchored or whole-file block is a real edit shape, not this
+            # stall; the loop's other gates judge it.
+            any_real = True
+            continue
+        if root is None:
+            any_real = True
+            continue
+        path = Path(root) / fname
+        try:
+            current = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            any_real = True
+            continue
+        span = locate(current, search, None)
+        if span is not None and _replace_already_present(current, replace,
+                                                         span.start):
+            sigs.append(f"{fileio.path_key(fname)}:{search.strip()!r}")
+            continue
+        any_real = True
+    if any_real or not sigs:
+        return ""
+    return "|".join(sigs)
 
 def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                        backup_dir=None, verbose: bool = False,
@@ -1255,6 +1353,7 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
         last_results: list = []
         last_findings: list = []
         last_reason = ""               # why the last draft was rejected
+        last_noop_sig = ""             # C5-H6: signature of the last no-op reply
         accepted = None
         shell_done = False             # BUG-207: satisfied by a shell edit
         for attempt in range(attempts):
@@ -1357,6 +1456,21 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                        errors=len(errors),
                        failed=sum(1 for r in hunk_results
                                   if not getattr(r, "ok", False)))
+            # C5-H6: a repeated identical no-op (SEARCH == REPLACE, or a block
+            # whose file already holds its replacement) is a stall, not a
+            # re-anchor miss. Re-asking the same null edit again only burns a
+            # turn, so treat it as a failed attempt instead.
+            noop_sig = noop_edit_signature(reply, agent.index.root)
+            if noop_sig and noop_sig == last_noop_sig:
+                last_results = [Result(
+                    False, rel,
+                    "stalled: the model re-emitted the same no-op edit block "
+                    "(its SEARCH equals its REPLACE, or the file already "
+                    "holds the replacement); treating it as a failed edit "
+                    "instead of re-asking again")]
+                last_findings = []
+                break
+            last_noop_sig = noop_sig
             if attempt + 1 >= attempts:
                 break
             problems = verify_mod.render(errors) or "\n".join(
@@ -1582,6 +1696,7 @@ def coverage_pass(agent, task: str, gathered: str, results: list,
             except Exception:
                 pass
             return results, reply, verify_mod.dedupe_findings(findings)
+        agent._coverage_task = clean_task
         followup = agent._coverage_intents(seeds)
         # The receipt fires even when no clause resolves to a target: a
         # silent skip is indistinguishable from "nothing was owed"

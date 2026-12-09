@@ -1646,5 +1646,8 @@
   "gui.trace.thinking_decisions": "Denkentscheidungen pro Arbeitspaket",
   "settings.thinking_level_hint": "Standard-Denkstufe für dieses Profil (nach Modellfähigkeit gefiltert).",
   "settings.max_thinking_level_hint": "Strikte Obergrenze für Denkanfragen in Config, CLI, GUI und Orchestrator.",
-  "settings.allow_orchestrator_override_hint": "Dem Orchestrator erlauben, die Denkstufe pro Aufgabe oder Nutzeranweisung innerhalb von max_thinking_level anzupassen."
+  "settings.allow_orchestrator_override_hint": "Dem Orchestrator erlauben, die Denkstufe pro Aufgabe oder Nutzeranweisung innerhalb von max_thinking_level anzupassen.",
+  "gui.thinking.clamped_option": "{level} (→ {max})",
+  "gui.thinking.clamped_option_title": "Begrenzt auf max_thinking_level: {max}",
+  "gui.campaign.st_done": "Erledigt"
 }

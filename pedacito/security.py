@@ -100,6 +100,7 @@ __all__ = [
     "collect_external_write_roots",
     "detect_local_service_target",
     "ensure_gitignore_entries",
+    "external_write_always_allow_refusal",
     "format_finding",
     "install_permission_hook",
     "is_external_always_allow_blocked",
@@ -2038,27 +2039,52 @@ def load_trusted_external_write_roots(project_root: Path) -> tuple[Path, ...]:
     return tuple(out)
 
 
+def external_write_always_allow_refusal(project_root: Path,
+                                        external_root: Path) -> str:
+    """``""`` when `external_root` may be persisted as an Always-Allow external
+    write root for `project_root`, else a human-readable reason it was (or
+    would be) refused.
+
+    Mirrors :func:`save_trusted_external_write_root` exactly, so a caller can
+    report WHY an "Always Allow" click on a hard-blocked host path did not
+    stick instead of failing silently (C5-M8). The reason strings come from
+    `is_external_always_allow_blocked` / `is_host_denylisted`
+    (``"credential / keychain / critical system directory"``,
+    ``"shell startup / critical system file"``, ``"overly broad root"``, ...).
+    """
+    if not normalize_project_root(project_root):
+        return "no project root"
+    text = str(external_root or "").strip().strip("`\"'")
+    if not text:
+        return "empty path"
+    ext = Path(text).expanduser()
+    if not ext.is_absolute():
+        return "path is not absolute"
+    try:
+        resolved = ext.resolve()
+    except OSError as exc:
+        return f"path could not be resolved: {exc}"
+    if not resolved.is_absolute():
+        return "path is not absolute"
+    blocked, reason = is_external_always_allow_blocked(resolved)
+    if blocked:
+        return reason or "blocked path"
+    return ""
+
+
 def save_trusted_external_write_root(project_root: Path,
                                      external_root: Path) -> None:
     """Persist `external_root` as an Always-Allow external write root for
     `project_root`, written atomically to the user state store (never to a
     project `.pedacito.toml`). Overly broad roots and hard-blocked
     host-denylisted paths are permanently refused and not saved."""
+    if external_write_always_allow_refusal(project_root, external_root):
+        return
     key = normalize_project_root(project_root)
-    if not key:
-        return
-    text = str(external_root or "").strip().strip("`\"'")
-    if not text:
-        return
-    ext = Path(text).expanduser()
-    if not ext.is_absolute():
-        return
     try:
-        resolved = ext.resolve()
+        resolved = Path(str(external_root or "").strip().strip("`\"'")
+                        ).expanduser().resolve()
     except OSError:
-        return
-    if not resolved.is_absolute() \
-            or is_external_always_allow_blocked(resolved)[0]:
         return
     path = _external_write_roots_store()
     data: dict = {}
