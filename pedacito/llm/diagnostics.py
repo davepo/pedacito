@@ -15,6 +15,19 @@ from urllib.parse import urlparse
 
 from .routing import _is_local_moe, _is_local_server, _server_root, requests
 
+# WP-8602a: the isolated cross-server / cross-provider thinking wire adapters.
+# Re-exported here so `pedacito.llm.client` (and the `pedacito.llm` facade)
+# surface the adapter API without importing the module twice.
+from .thinking_wire import (  # noqa: F401
+    ThinkingWirePayload,
+    build_thinking_wire,
+    build_thinking_wire_for_cfg,
+    hosted_provider_strip_fields,
+    resolve_requested_thinking_level,
+    strip_unsupported_thinking_fields,
+    thinking_level_is_set,
+)
+
 # Rate-limit retries (429/hosted 503) before giving up; separate from the
 # local model-load wait.
 _MAX_RATE_LIMIT_RETRIES = 5
@@ -677,7 +690,8 @@ def unload_model(client) -> str:
 
 def one_shot_completion(client, messages: list[dict], max_tokens: int,
                         *, stream: bool = False,
-                        disable_thinking: bool | None = None) -> str:
+                        disable_thinking: bool | None = None,
+                        thinking_level: str | None = None) -> str:
     """One completion request with no retry, trim or continuation logic.
 
     The public entry point for tooling that needs a single request (the speed
@@ -688,9 +702,11 @@ def one_shot_completion(client, messages: list[dict], max_tokens: int,
     run = getattr(client, "complete_once", None)
     if callable(run):
         return run(messages, max_tokens=max_tokens, stream=stream,
-                   disable_thinking=disable_thinking)
+                   disable_thinking=disable_thinking,
+                   thinking_level=thinking_level)
     return client._chat_once(messages, max_tokens=max_tokens, stream=stream,
-                             disable_thinking=disable_thinking)
+                             disable_thinking=disable_thinking,
+                             thinking_level=thinking_level)
 
 
 

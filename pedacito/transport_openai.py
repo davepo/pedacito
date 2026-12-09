@@ -39,6 +39,12 @@ def _pos(value) -> int:
     return n if n > 0 else 0
 
 
+def _thinking_level_set(value) -> bool:
+    """True when ``value`` names a concrete canonical thinking level."""
+    from .llm.thinking_wire import thinking_level_is_set
+    return thinking_level_is_set(value)
+
+
 def is_openai_responses(cfg) -> bool:
     """True when this config opts into the OpenAI ``/v1/responses`` API."""
     provider = str(getattr(cfg, "provider", "") or "").strip().lower()
@@ -290,6 +296,7 @@ def build_request(
     encrypted_reasoning_items: list[dict] | None = None,
     json_schema: dict | None = None,
     effective_effort: str | None = None,
+    thinking_level: str | None = None,
     model: str | None = None,
 ) -> dict:
     """Build a valid ``/v1/responses`` request body."""
@@ -316,14 +323,28 @@ def build_request(
         from .llm.client import resolve_effective_effort
         effective_effort = resolve_effective_effort(cfg)
     want_off = want_off or effective_effort == "off"
-    effort = str(effective_effort or "default").strip().lower()
-    if effort == "max":
-        effort = "high"
     reasoning_active = False
-    if not want_off and effort in ("minimal", "low", "medium", "high"):
-        body["reasoning"] = {"effort": effort}
-        body["include"] = ["reasoning.encrypted_content"]
-        reasoning_active = True
+    # WP-8602a: a canonical thinking_level drives the Responses ``reasoning``
+    # block via the wire adapter; otherwise the legacy effort mapping.
+    if thinking_level is not None or _thinking_level_set(
+            getattr(cfg, "thinking_level", "default")):
+        from .llm.thinking_wire import build_thinking_wire_for_cfg
+        wire = build_thinking_wire_for_cfg(
+            cfg, level=thinking_level, disable_thinking=disable_thinking,
+            endpoint_kind="openai_responses")
+        reasoning = wire.top_level.get("reasoning")
+        if reasoning:
+            body["reasoning"] = reasoning
+            body["include"] = ["reasoning.encrypted_content"]
+            reasoning_active = True
+    else:
+        effort = str(effective_effort or "default").strip().lower()
+        if effort == "max":
+            effort = "high"
+        if not want_off and effort in ("minimal", "low", "medium", "high"):
+            body["reasoning"] = {"effort": effort}
+            body["include"] = ["reasoning.encrypted_content"]
+            reasoning_active = True
 
     if temperature is not None and not reasoning_active:
         body["temperature"] = temperature
