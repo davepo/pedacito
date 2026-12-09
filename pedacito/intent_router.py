@@ -61,7 +61,11 @@ _IMPERATIVE_EDIT_RE = re.compile(
     # Spanish imperative edit verbs.
     r"arregla|corrige|agrega|a[ñn]ade|crea|implementa|actualiza|edita|"
     r"cambia|escribe|elimina|borra|renombra|mueve|refactoriza|construye|"
-    r"aplica|modifica|reemplaza|integra|migra|instala)\b",
+    r"aplica|modifica|reemplaza|integra|migra|instala|"
+    # BUG-001: UI/CSS polish verbs ("Mejora el estilo CSS...", "Ajusta el
+    # diseño de la interfaz", "Rediseña el layout") are plain edit commands.
+    r"mejora|mejorar|ajusta|ajustar|estiliza|estilizar|redise[ñn]a|"
+    r"redise[ñn]ar|optimiza|optimizar|a[ñn]adir|actualizar|pule|pulir)\b",
     re.IGNORECASE,
 )
 _IMPERATIVE_RUN_RE = re.compile(
@@ -97,9 +101,13 @@ _EDIT_CMD_RE = re.compile(
     r"set\s+up|clean\s+up|style|"
     # Spanish edit verbs.
     r"arregla|corrige|agrega|agregar|a[ñn]ade|a[ñn]adir|crea|crear|"
-    r"implementa|actualiza|edita|cambia|escribe|escribir|elimina|borra|"
-    r"renombra|mueve|refactoriza|construye|aplica|modifica|reemplaza|"
-    r"integra|migra|instala|genera|generar)(?![\w-])",
+    r"implementa|actualiza|actualizar|edita|cambia|escribe|escribir|elimina|"
+    r"borra|renombra|mueve|refactoriza|construye|aplica|modifica|reemplaza|"
+    r"integra|migra|instala|genera|generar|"
+    # BUG-001: Spanish polish/optimise verbs were missing from the mutation
+    # vocabulary, so "Mejora el estilo CSS..." fell through to read-only ask.
+    r"mejora|mejorar|ajusta|ajustar|estiliza|estilizar|redise[ñn]a|"
+    r"redise[ñn]ar|optimiza|optimizar|pule|pulir)(?![\w-])",
     re.IGNORECASE,
 )
 # Shell/execution asks mutate runtime state even without an edit verb.
@@ -166,6 +174,27 @@ _CREATE_TARGET_RE = re.compile(
 _NEGATED_CREATE_PREFIX_RE = re.compile(
     r"(?:\b(?:do\s+not|don't|dont|never|not)\s+(?:to\s+)?|"
     r"\bwithout\s+(?:to\s+)?|\bno\s+)$",
+    re.IGNORECASE,
+)
+# BUG-011: a prompt that OPENS with an explicit edit/create command naming
+# concrete files ("Create src/assets.js and update src/renderer.js ...") is an
+# unambiguous instruction. When it names two or more concrete paths the user
+# has already spelled out exactly what to touch, so an ask -> task
+# mode-escalation prompt is noise. A single-target edit ("Edit app.py") still
+# respects the escalation guard, and any question/hypothetical wording keeps
+# the exemption off.
+_LEADING_EDIT_DIRECTIVE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:create|update|edit|modify|fix|add|refactor|write|"
+    r"delete|crea|crear|actualiza|actualizar|edita|modifica|arregla|"
+    r"agrega|a[ñn]ade|a[ñn]adir|refactoriza|escribe|borra|elimina)\b",
+    re.IGNORECASE,
+)
+_CONCRETE_FILE_RE = re.compile(
+    r"(?<![\w./-])(?:[\w.@+-]+/)*[\w.@+-]+\.(?:py|pyi|js|mjs|cjs|ts|tsx|"
+    r"jsx|json|md|markdown|txt|css|scss|sass|less|html|htm|vue|svelte|"
+    r"yaml|yml|toml|sh|bash|zsh|go|rs|java|kt|kts|rb|php|c|h|cpp|hpp|cc|"
+    r"cs|swift|sql|ini|cfg|conf|env|lock|xml|svg|png|jpg|jpeg|gif|webp|"
+    r"woff2?|ttf|otf)(?![\w-])",
     re.IGNORECASE,
 )
 # Explicit multi-step / architecture phrasing.
@@ -252,6 +281,7 @@ def _decision(
     router_confidence: float = 1.0,
     router_latency_ms: float = 0.0,
     router_fallback_reason: str = "",
+    prompt: str = "",
 ) -> IntentRouteDecision:
     route = resolved_route if resolved_route in RESOLVED_ROUTES else "ask"
     return IntentRouteDecision(
@@ -265,6 +295,7 @@ def _decision(
         escalation_required=(
             str(previous_route or "").strip().lower() == "ask"
             and route in _MUTATING_ROUTES
+            and not _explicit_multi_file_edit(prompt)
         ),
         reason=reason,
         router_backend=router_backend,
@@ -337,6 +368,24 @@ def _question_only(low: str) -> bool:
     if _COULD_WE_RE.search(low) and not _could_we_with_imperative(low):
         return True
     return False
+
+
+def _explicit_multi_file_edit(prompt: str) -> bool:
+    """True for a non-question prompt that opens with an explicit edit command
+    naming at least two concrete files (BUG-011).
+
+    ``"Create src/assets.js and update src/renderer.js ..."`` is a direct,
+    fully-specified multi-file command: the user already chose exactly what to
+    touch, so the ask -> task mode escalation is unnecessary. Questions,
+    hypotheticals, prose without a leading directive and single-target edits
+    ("Edit app.py") all keep the normal escalation guard."""
+    low = " ".join(str(prompt or "").split()).lower()
+    if not low or _question_only(low):
+        return False
+    if not _LEADING_EDIT_DIRECTIVE_RE.match(low):
+        return False
+    paths = {match.group(0).lower() for match in _CONCRETE_FILE_RE.finditer(low)}
+    return len(paths) >= 2
 
 
 def _mentions_files(prompt: str) -> list[str]:
@@ -515,6 +564,7 @@ def _resolve_intent(
             reason=f"explicit /{command} command",
             previous_route=previous_route,
             router_backend="deterministic",
+            prompt=text,
         )
 
     # 1. Read-only hypothetical/interrogative guard: never mutate or write
@@ -534,6 +584,7 @@ def _resolve_intent(
             reason=reason,
             previous_route=previous_route,
             router_backend="deterministic",
+            prompt=text,
         )
 
     # 2. Explicit planning asks (non-interrogative) win over edit/auto heuristics.
@@ -547,6 +598,7 @@ def _resolve_intent(
             reason="explicit planning request",
             previous_route=previous_route,
             router_backend="deterministic",
+            prompt=text,
         )
 
     # 3. Explicitly read-only wording ("do not change anything, just ...").
@@ -564,6 +616,7 @@ def _resolve_intent(
             reason="explicitly read-only request",
             previous_route=previous_route,
             router_backend="deterministic",
+            prompt=text,
         )
 
     files = _mentions_files(text)
@@ -601,6 +654,7 @@ def _resolve_intent(
             router_confidence=confidence,
             router_latency_ms=telemetry["router_latency_ms"],
             router_fallback_reason="",
+            prompt=text,
         )
 
     # Heuristic fallback (Tier 3): no confident semantic verdict (disabled,
@@ -621,6 +675,7 @@ def _resolve_intent(
             router_confidence=telemetry["router_confidence"],
             router_latency_ms=telemetry["router_latency_ms"],
             router_fallback_reason=telemetry["router_fallback_reason"],
+            prompt=text,
         )
 
     if not has_mutation:

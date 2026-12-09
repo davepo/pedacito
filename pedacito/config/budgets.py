@@ -460,6 +460,31 @@ def _is_explicit_limit(source: str) -> bool:
     return not source.startswith(("auto-fit", "auto-detected"))
 
 
+def _is_moe_config(cfg: Config) -> bool:
+    """True when ``cfg`` describes a local sparse Mixture-of-Experts model.
+
+    MoE weights can exceed VRAM and still run fast with partial CPU/RAM
+    offload, so auto-fit keeps the configured window instead of treating the
+    missing VRAM headroom as fatal. Detection mirrors the rest of the codebase:
+    the explicit ``local-moe`` tier, :mod:`pedacito.tiers` parameter parsing
+    (``a3b``/``moe``/arch metadata), then the endpoint/provider classifier.
+    """
+    if str(getattr(cfg, "active_tier", "") or "").strip().lower() == "local-moe":
+        return True
+    try:
+        from .. import tiers as tiers_mod
+
+        _total, _active, is_moe = tiers_mod.model_param_counts(cfg)
+        if is_moe:
+            return True
+    except Exception:
+        pass
+    try:
+        return bool(_endpoints.is_local_moe(cfg))
+    except Exception:
+        return False
+
+
 def auto_fit(cfg: Config, verbose: bool = True, *,
              _probe: bool = True, _quiet: bool = False) -> list[str]:
     """Fit every token budget to the server's real context window.
@@ -645,21 +670,37 @@ def auto_fit(cfg: Config, verbose: bool = True, *,
                     det = int(detected) if detected else 0
                 except (TypeError, ValueError):
                     det = 0
+                moe_model = _is_moe_config(cfg)
                 if 0 < det < ctx:
-                    notes.append(
-                        f"memory: model is {size_gb:.1f} GB and {mem} leaves "
-                        f"no room after the 0.5 GB system reserve; clamping "
-                        f"the fallback window {ctx:,} -> {det:,} (server-"
-                        f"reported) so the budgets stay honest{kv_hint}")
+                    if moe_model:
+                        notes.append(
+                            f"memory: {size_gb:.1f} GB MoE exceeds {mem} "
+                            f"(partial RAM offload); clamping the fallback "
+                            f"window {ctx:,} -> {det:,} (server-reported) so "
+                            f"the budgets stay honest{kv_hint}")
+                    else:
+                        notes.append(
+                            f"memory: model is {size_gb:.1f} GB and {mem} "
+                            f"leaves no room after the 0.5 GB system "
+                            f"reserve; clamping the fallback window "
+                            f"{ctx:,} -> {det:,} (server-reported) so the "
+                            f"budgets stay honest{kv_hint}")
                     ctx = det
                     cfg.context_tokens = ctx
                     cfg.sources["context_tokens"] = (
                         "auto-fit (no VRAM headroom; server window)")
                 else:
-                    notes.append(
-                        f"memory: model is {size_gb:.1f} GB and {mem} leaves no "
-                        f"room after the 0.5 GB system reserve; keeping the "
-                        f"configured/fallback window ({ctx:,} tokens){kv_hint}")
+                    if moe_model:
+                        notes.append(
+                            f"memory: {size_gb:.1f} GB MoE exceeds {mem} "
+                            f"(partial RAM offload); keeping the configured/"
+                            f"fallback window ({ctx:,} tokens){kv_hint}")
+                    else:
+                        notes.append(
+                            f"memory: model is {size_gb:.1f} GB and {mem} "
+                            f"leaves no room after the 0.5 GB system "
+                            f"reserve; keeping the configured/fallback window "
+                            f"({ctx:,} tokens){kv_hint}")
             else:
                 notes.append(
                     f"memory: model {size_gb:.1f} GB on {mem} leaves about "

@@ -4083,14 +4083,37 @@ class CommandsMixin:
                 self._append(f"  safety snapshot: {result['safety_id']}",
                              "system")
             return
+        # BUG-019: a git-HEAD move or a workspace clobber refused the workspace
+        # undo. Show the reason and hint clearly instead of silently falling
+        # through to a legacy restore that would skip the external backup too.
+        if result.get("clobber"):
+            self._append(f"undo: {result.get('detail') or 'refused'}", "error")
+            hint = result.get("hint")
+            if hint:
+                self._append(f"  {hint}", "system")
+            for rel in result.get("external_restored") or ():
+                self._append(f"  reverted external {rel}", "system")
+            if result.get("external_note"):
+                self._append(f"  {result['external_note']}", "system")
+            return
         # Projects that predate the checkpoint tree still have backup
-        # snapshots; keep the original one-step undo working there.
+        # snapshots; keep the original one-step undo working there. A pending
+        # external backup is reverted in the same step (BUG-019).
         try:
             snapshots = workspace.list_backups(self.root)
         except OSError as exc:
             self._append(f"could not list backups: {exc}", "error")
             return
         if not snapshots:
+            # No workspace snapshots either: still revert any pending external
+            # backup before giving up.
+            ext = checkpoints_mod._undo_pending_external_backup(self.root)
+            if ext.get("ok"):
+                for rel in ext.get("external_restored") or ():
+                    self._append(f"  reverted external {rel}", "system")
+                self._append("undo: reverted external file(s); no workspace "
+                             "backups to restore.", "system")
+                return
             self._append("No checkpoints or backups to restore.", "system")
             return
         snapshot = snapshots[0]
@@ -4103,6 +4126,12 @@ class CommandsMixin:
                      f"{snapshot.name}", "system")
         for rel in files:
             self._append(f"  restored {rel}", "system")
+        # BUG-019: a legacy (checkpoint-less) restore still reverts a pending
+        # external backup in the same step.
+        ext = checkpoints_mod._undo_pending_external_backup(self.root)
+        if ext.get("ok"):
+            for rel in ext.get("external_restored") or ():
+                self._append(f"  reverted external {rel}", "system")
 
     # -- SessionStore branching (/tree, /fork, /clone, /rewind) ----------------
     def _tree(self, arg: str = "") -> None:

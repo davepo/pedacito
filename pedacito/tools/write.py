@@ -425,10 +425,12 @@ def _external_write_diff(before: str, after: str, label: str) -> str:
 
 
 def _external_write(index, cfg, file: str, content: str,
-                    append: bool = False, verb: str = "write") -> str:
+                    append: bool = False, verb: str = "write",
+                    dry_run: bool = False) -> str:
     """Authorize and perform a write to a path OUTSIDE the project root.
 
-    The strict flow (WP-8501): resolve via `resolve_external_write_path`
+    Thin string wrapper over `_external_write_run` (returns the observation
+    text). The strict flow (WP-8501): resolve via `resolve_external_write_path`
     (realpath + junction checks on target AND parent), refuse hard-blocked
     host-denylisted paths outright in non-interactive/unattended/tainted
     contexts, scan the proposed content with the union secret scrubber, compute
@@ -436,21 +438,46 @@ def _external_write(index, cfg, file: str, content: str,
     diff-gated broker approval), then capture a preimage backup and write
     atomically. External files are never added to the index.
     """
+    return _external_write_run(index, cfg, file, content, append=append,
+                               verb=verb, dry_run=dry_run)["message"]
+
+
+def _external_write_run(index, cfg, file: str, content: str,
+                        append: bool = False, verb: str = "write",
+                        dry_run: bool = False) -> dict:
+    """The full CAT_EXTERNAL_WRITE pipeline, returning a Result-shaped dict.
+
+    Returns ``{ok, message, diff, before, after, sha}`` so the `write` tool
+    (via `_external_write`) and the edit path (via `apply_external_edit`)
+    share one implementation. ``dry_run=True`` performs every validation
+    (resolve, host denylist, secret scan, scrubbed diff, taint) but NEVER
+    prompts the broker and NEVER writes -- the "would write" message carries
+    the computed diff for a preflight/preview (BUG-015).
+    """
     from .. import taint as taint_mod
+
+    def _result(ok: bool, message: str, before: str = "", after: str = "",
+                diff: str = "") -> dict:
+        sha = hashlib.sha256(before.encode("utf-8")).hexdigest() \
+            if before else ""
+        return {"ok": ok, "message": message, "diff": diff,
+                "before": before, "after": after, "sha": sha}
 
     raw = str(file or "").strip().strip("`\"'")
     if not raw:
-        return f"ERROR: {verb} needs a `file` path."
+        return _result(False, f"ERROR: {verb} needs a `file` path.")
     if not isinstance(content, str):
-        return (f"ERROR: {verb} needs `content` to be a string of file text, "
-                f"not {type(content).__name__}.")
+        return _result(False, (f"ERROR: {verb} needs `content` to be a string "
+                               f"of file text, not "
+                               f"{type(content).__name__}."))
     content = str(content)
     if not content.strip():
         if append:
-            return ("ERROR: append needs non-empty `content` (the next lines "
-                    "to add to the end of the file).")
-        return ("ERROR: write needs non-empty `content` (the complete new file "
-                "text).")
+            return _result(False, ("ERROR: append needs non-empty `content` "
+                                   "(the next lines to add to the end of the "
+                                   "file)."))
+        return _result(False, ("ERROR: write needs non-empty `content` (the "
+                               "complete new file text)."))
 
     # 1. Resolve strictly (realpath + junction checks on target and parents).
     approved = _collect_approved_external_write_roots(index, cfg)
@@ -459,10 +486,10 @@ def _external_write(index, cfg, file: str, content: str,
             index.root, raw, approved_roots=approved)
     except security.SecurityError as exc:
         _note_refusal(cfg, raw)
-        return f"ERROR: {exc}"
+        return _result(False, f"ERROR: {exc}")
 
     if resolved.is_dir():
-        return f"ERROR: {raw} is a directory, not a file."
+        return _result(False, f"ERROR: {raw} is a directory, not a file.")
 
     # Host denylist + always-allow block.
     host_denied, host_reason = security.is_host_denylisted(resolved)
@@ -478,7 +505,7 @@ def _external_write(index, cfg, file: str, content: str,
             existed = True
             original = fileio.read_text(resolved)
     except (OSError, UnicodeDecodeError) as exc:
-        return f"ERROR: could not read {raw} before writing: {exc}"
+        return _result(False, f"ERROR: could not read {raw} before writing: {exc}")
 
     new_text = content.replace("\r\n", "\n").replace("\r", "\n")
     if append and existed:
@@ -495,9 +522,11 @@ def _external_write(index, cfg, file: str, content: str,
     scrubbed = security.scrub(new_text)
     if scrubbed != new_text:
         _note_refusal(cfg, raw)
-        return (f"ERROR: refusing external {verb} to {raw}: the content "
-                "contains a detected secret. Redact it before writing; secrets "
-                "are never written outside the project or shown in a diff.")
+        return _result(False, (f"ERROR: refusing external {verb} to {raw}: "
+                               "the content contains a detected secret. "
+                               "Redact it before writing; secrets are never "
+                               "written outside the project or shown in a "
+                               "diff."))
 
     # 4. Before/after unified diff (already scrubbed: no secret can leak).
     scrubbed_diff = _external_write_diff(original, text, raw)
@@ -511,23 +540,32 @@ def _external_write(index, cfg, file: str, content: str,
     except Exception:
         tainted = False
 
-    # 6. Authorization.
+    # 6. Dry run: every validation above ran; nothing is prompted or written.
+    if dry_run:
+        note = (f"would write external file {raw} "
+                f"({len(text.splitlines())} line(s)) (dry run)")
+        return _result(True, note, original, text, scrubbed_diff)
+
+    # 7. Authorization.
     if not tainted and not host_denied and matched is not None:
-        return _perform_external_write(
+        message = _perform_external_write(
             index, cfg, resolved, text, existed, raw, verb, append)
+        return _result(not message.startswith("ERROR:"), message,
+                       original, text, scrubbed_diff)
 
     if not security.permission_broker_active():
         _note_refusal(cfg, raw)
         if host_denied:
-            return (f"ERROR: refusing external {verb} to a protected system "
-                    f"path ({host_reason}). {verb} outside the project root "
-                    "needs interactive approval, and this path can never be "
-                    "Always-Allowed.")
+            return _result(False, (f"ERROR: refusing external {verb} to a "
+                                   f"protected system path ({host_reason}). "
+                                   f"{verb} outside the project root needs "
+                                   "interactive approval, and this path can "
+                                   "never be Always-Allowed."))
         if tainted:
-            return ("ERROR: external write blocked: " + taint_reason +
-                    " (headless: a quarantined turn needs explicit human "
-                    "approval)")
-        return security.EXTERNAL_WRITE_DENIED_MESSAGE
+            return _result(False, ("ERROR: external write blocked: " +
+                                   taint_reason + " (headless: a quarantined "
+                                   "turn needs explicit human approval)"))
+        return _result(False, security.EXTERNAL_WRITE_DENIED_MESSAGE)
 
     # Diff-gated approval. A broad/denylisted parent is granted file-exact.
     grant_dir = resolved.parent
@@ -547,10 +585,12 @@ def _external_write(index, cfg, file: str, content: str,
         always_allow_block_reason=always_reason)
     if not allowed:
         _note_refusal(cfg, raw)
-        return msg or security.EXTERNAL_WRITE_DENIED_MESSAGE
+        return _result(False, msg or security.EXTERNAL_WRITE_DENIED_MESSAGE)
 
-    return _perform_external_write(index, cfg, resolved, text, existed, raw,
-                                   verb, append)
+    message = _perform_external_write(index, cfg, resolved, text, existed, raw,
+                                      verb, append)
+    return _result(not message.startswith("ERROR:"), message,
+                   original, text, scrubbed_diff)
 
 
 def _perform_external_write(index, cfg, resolved: Path, text: str,
@@ -602,6 +642,23 @@ def _perform_external_write(index, cfg, resolved: Path, text: str,
     return (f"WROTE external file {raw} ({n} lines). "
             "[This external write was approved and applied directly; "
             "undo with `pedacito undo` if it was wrong.]")
+
+
+def apply_external_edit(index, cfg, file: str, text: str, *,
+                        dry_run: bool = False) -> dict:
+    """Route a whole-file external edit through the CAT_EXTERNAL_WRITE pipeline.
+
+    `text` is the complete proposed new content (a search/replace or a
+    whole-file replacement already applied against the external file's current
+    content by the caller). The pipeline re-reads the preimage, scans for
+    secrets, computes a scrubbed diff, prompts the diff-gated broker (never in
+    `dry_run`), records the preimage backup and writes atomically -- the exact
+    same authorization + backup + atomic-write path as
+    `tools.write._external_write` (WP-8521 BUG-015). Returns the same
+    Result-shaped dict as `_external_write_run`.
+    """
+    return _external_write_run(index, cfg, file, text, append=False,
+                               verb="write", dry_run=dry_run)
 
 
 def tool_write(index, cfg, file: str, content: str,

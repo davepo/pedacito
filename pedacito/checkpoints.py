@@ -1267,6 +1267,47 @@ def _undo_git_head_warning(root, head_entry: dict) -> str:
             "Undo would restore files over a newer commit.")
 
 
+def _undo_pending_external_backup(root) -> dict:
+    """Revert the most recent un-restored external backup for `root`, if any.
+
+    Returns the `external_backups` result dict (``{"ok": ..., "external_restored":
+    [...], ...}``), or ``{"ok": False, "external_restored": []}`` when there is
+    nothing to restore or the revert failed. Shared by the CLI, GUI and TUI undo
+    paths so a broken host-app config is reverted in the same step everywhere
+    (WP-8501 / WP-8521 BUG-019)."""
+    try:
+        from . import external_backups
+        pending = [
+            b for b in external_backups.list_external_backups(root)
+            if not b.get("restored")
+        ]
+        if pending:
+            return external_backups.undo_last_external_write(root)
+    except Exception:
+        pass
+    return {"ok": False, "external_restored": []}
+
+
+def _external_only_undo(ext: dict, note: str = "") -> dict:
+    """The undo result for a step that reverted only an external file (no
+    workspace checkpoint restore)."""
+    result = {
+        "ok": True,
+        "undone_to": "",
+        "from": "",
+        "from_label": "external backup",
+        "restored": [],
+        "deleted": [],
+        "identical": [],
+        "files": 0,
+        "safety_id": "",
+        "external_restored": ext.get("external_restored", []),
+    }
+    if note:
+        result["external_note"] = note
+    return result
+
+
 def undo_last_run(root, force: bool = False) -> dict:
     """Restore the state immediately before the active checkpoint's run.
 
@@ -1280,40 +1321,32 @@ def undo_last_run(root, force: bool = False) -> dict:
     after the run moves ``HEAD`` and undo is refused unless ``force`` is set,
     so the in-tree files a commit describes cannot be silently rolled back
     over that newer history (DF-005).
+
+    A pending external backup (an approved write outside the repo, WP-8501) is
+    always reverted in the same step -- even when a moved git HEAD or clobber
+    blocks the workspace undo, because reverting an external file never
+    clobbers git history or in-repo work (WP-8521 BUG-019).
     """
     data = _load_index(root)
     if not data["checkpoints"]:
         # WP-8501: even a workspace with no checkpoints may still have an
         # approved external file edit to revert (a broken host-app config).
-        try:
-            from . import external_backups
-            pending = [
-                b for b in external_backups.list_external_backups(root)
-                if not b.get("restored")
-            ]
-            ext = (external_backups.undo_last_external_write(root)
-                   if pending else {"ok": False, "external_restored": []})
-        except Exception:
-            ext = {"ok": False, "external_restored": []}
+        ext = _undo_pending_external_backup(root)
         if ext.get("ok"):
-            return {
-                "ok": True,
-                "undone_to": "",
-                "from": "",
-                "from_label": "external backup",
-                "restored": [],
-                "deleted": [],
-                "identical": [],
-                "files": 0,
-                "safety_id": "",
-                "external_restored": ext.get("external_restored", []),
-            }
+            return _external_only_undo(ext)
         return {"ok": False, "detail": "No checkpoints have been recorded yet."}
     head = _find_entry(data, data.get("head_id") or "")
     if head is None:
         head = data["checkpoints"][-1]
     git_warning = _undo_git_head_warning(root, dict(head))
     if git_warning and not force:
+        # BUG-019: revert a pending external backup even when a moved git HEAD
+        # blocks the workspace undo -- the external file sits outside the repo,
+        # so restoring its preimage never clobbers git history.
+        ext = _undo_pending_external_backup(root)
+        if ext.get("ok"):
+            return _external_only_undo(
+                ext, note=f"workspace undo skipped: {git_warning}")
         return {
             "ok": False,
             "detail": git_warning,
@@ -1324,6 +1357,12 @@ def undo_last_run(root, force: bool = False) -> dict:
         }
     warning = _undo_clobber_warning(root, dict(head))
     if warning and not force:
+        # BUG-019: same as the git-HEAD case -- the external file is outside
+        # the repo, so reverting it never clobbers in-repo workspace changes.
+        ext = _undo_pending_external_backup(root)
+        if ext.get("ok"):
+            return _external_only_undo(
+                ext, note=f"workspace undo skipped: {warning}")
         return {
             "ok": False,
             "detail": warning,
@@ -1338,18 +1377,10 @@ def undo_last_run(root, force: bool = False) -> dict:
     result["from_label"] = str(head.get("label") or "")
     # WP-8501: revert the most recent approved external file edit in the same
     # step, so a broken host-app config is fixed by the one `/undo`.
-    try:
-        from . import external_backups
-        if any(not b.get("restored")
-               for b in external_backups.list_external_backups(root)):
-            ext = external_backups.undo_last_external_write(root)
-            result["external_restored"] = ext.get("external_restored", [])
-            if ext.get("detail") and not ext.get("ok"):
-                result["external_note"] = ext.get("detail")
-        else:
-            result["external_restored"] = []
-    except Exception:
-        result["external_restored"] = []
+    ext = _undo_pending_external_backup(root)
+    result["external_restored"] = ext.get("external_restored", [])
+    if ext.get("detail") and not ext.get("ok"):
+        result["external_note"] = ext.get("detail")
     return result
 
 

@@ -521,5 +521,6 @@ def test_campaign_plan_infers_js_dependencies_via_index(
     by_id = {wp["wp_id"]: wp for wp in planned["work_packages"]}
     assert by_id["WP-2"]["dependencies"] == ["WP-1"]
     assert by_id["WP-3"]["dependencies"] == ["WP-2"]
-    # JS project: each package defaults to a JS test command, not pytest.
-    assert by_id["WP-1"]["test_command"] in ("npm test", "node --test")
+    # JS project, but no test files on disk: the auto-default test command is
+    # empty (WP-8522 / BUG-005), never a pytest guess.
+    assert by_id["WP-1"]["test_command"] == ""

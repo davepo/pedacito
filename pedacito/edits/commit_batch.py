@@ -29,6 +29,102 @@ from .validate_targets import (
 )
 
 
+def _external_edit_rel(root_resolved: Path, rel: str) -> bool:
+    """True when `rel` is an explicit absolute/`~` path that resolves OUTSIDE
+    the project root (an external edit target, WP-8521 BUG-015).
+
+    A project-relative path, and an absolute path that stays inside the root
+    (the model spelled a project file with its full path), are both ordinary
+    in-root edits and return False."""
+    raw = str(rel or "").strip()
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        return False
+    try:
+        p.resolve().relative_to(root_resolved)
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def _apply_external_group(root_resolved: Path, rel: str, group: list[Edit],
+                          cfg, task_text: str, *, backup: bool,
+                          backup_dir: Path | None,
+                          dry_run: bool) -> Result:
+    """Apply one external file's edit blocks through the CAT_EXTERNAL_WRITE
+    pipeline (WP-8521 BUG-015).
+
+    Computes the proposed new content by applying the blocks in order against
+    the existing external file (or building a creation), then routes it through
+    `tools.write.apply_external_edit` -- the exact external-write authorization
+    (strict resolve, host denylist, secret scan, scrubbed diff, taint gate,
+    diff-gated broker) + preimage backup + atomic write. The absolute path is
+    never coerced into the project and never bypasses external security.
+    """
+    # Refuse a binary asset extension: a text edit can never produce one.
+    refusal = binary_asset_text_refusal(rel)
+    if refusal:
+        return Result(False, rel, refusal)
+
+    # Resolve strictly up front, so a symlink/junction escape is refused before
+    # any content is read or written.
+    try:
+        resolved, _matched = security.resolve_external_write_path(
+            root_resolved, rel, approved_roots=())
+    except security.SecurityError as exc:
+        return Result(False, rel, f"refused: {exc}")
+
+    if resolved.is_dir():
+        return Result(False, rel, "this path is a directory, not a file")
+
+    # Read the existing external file (a missing target is a creation).
+    original = ""
+    existed = False
+    style = None
+    if resolved.is_file() and not resolved.is_symlink() \
+            and not security.is_junction_or_reparse(resolved):
+        existed = True
+        try:
+            original, style = fileio.read(resolved, errors="replace")
+        except OSError as exc:
+            return Result(False, rel, f"could not read file: {exc}")
+
+    if existed:
+        outcome = apply_group(rel, resolved, group, original, style, cfg,
+                              task_text)
+        if outcome.result is not None:
+            return outcome.result
+        final = outcome.final
+    else:
+        creating = [e for e in group
+                    if not e.search.strip() and not _is_anchored(e)]
+        if len(creating) != len(group):
+            return Result(False, rel,
+                          "no edit matched: this external file does not exist "
+                          "yet; to create it, emit exactly one empty-SEARCH "
+                          "block for it")
+        final = _creation_text(group)
+
+    if final is None:
+        return Result(False, rel, "could not compute the external file content")
+
+    # Route the computed content through the exact external-write pipeline.
+    from ..tools.write import apply_external_edit
+    index = type("_ExtIndex", (), {"root": root_resolved})()
+    info = apply_external_edit(index, cfg, rel, final, dry_run=dry_run)
+    message = str(info.get("message") or "")
+    if not info.get("ok") and message == security.EXTERNAL_WRITE_DENIED_MESSAGE:
+        # Keep the historical "outside project root" phrasing this path used to
+        # emit (callers assert it), while still surfacing the canonical denial.
+        message = "refusing to edit outside project root: " + message
+    diff = security.scrub(_unified_diff(original, final,
+                                        f"a/{rel}", f"b/{rel}"))
+    sha = hashlib.sha256(original.encode("utf-8")).hexdigest() \
+        if original else ""
+    return Result(bool(info.get("ok")), rel, message, diff, original, final,
+                  sha)
+
+
 def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                 dry_run: bool = False, backup_dir: Path | None = None,
                 cfg=None, allowlist: set[str] | None = None,
@@ -144,6 +240,20 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
         if refusal:
             results.append(Result(False, rel, refusal))
             del groups[rel]
+
+    # ---- external absolute paths (WP-8521 BUG-015) -------------------------
+    # An edit whose explicit `file` path is an absolute/`~` path OUTSIDE the
+    # root is an external edit: route it through the CAT_EXTERNAL_WRITE
+    # pipeline instead of coercing it into a project path or refusing it as a
+    # bare "outside project root". Each external group is applied (and backed
+    # up / written) independently of the in-root batch.
+    for rel in list(groups):
+        if not _external_edit_rel(root_resolved, rel):
+            continue
+        results.append(_apply_external_group(
+            root_resolved, rel, groups[rel], cfg, task_text,
+            backup=backup, backup_dir=backup_dir, dry_run=dry_run))
+        del groups[rel]
 
     # ---- rename detection --------------------------------------------------
     renames, by_file, orphan_placeholders = classify_renames(

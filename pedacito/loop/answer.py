@@ -1386,8 +1386,16 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                  if len(failed_files) > 6 else "")
         undo = (f" restore the pre-edit backup at {backup_dir}"
                 if backup_dir else " undo the applied targets by hand")
+        # WP-8522 / BUG-005: a failed block whose file also landed a block in
+        # this batch is *reconciled* (the file's final state is whole) -- it
+        # must not read as a partial failure to the autopsy.
+        ok_files = {fileio.normalise_rel(r.file) for r in results_all
+                    if getattr(r, "ok", False) and r.file}
+        reconciled = sum(1 for r in mixed
+                         if r.file and fileio.normalise_rel(r.file) in ok_files)
         agent._emit("incremental_partial", applied=len(results_all)
-                   - len(mixed), failed=len(mixed), files=names)
+                    - len(mixed), failed=len(mixed), files=names,
+                    reconciled=reconciled)
         if verbose:
             print(f"\n[INCREMENTAL BATCH PARTIALLY APPLIED: "
                   f"{len(results_all) - len(mixed)} of "
@@ -1511,6 +1519,56 @@ def incremental_edit(agent, task: str, gathered: str, backup_dir=None,
     return agent.apply_edit_intents(task, gathered, intents,
                                    backup_dir=backup_dir, verbose=verbose)
 
+def _strip_files_from_reply(reply: str, files) -> str:
+    """Remove every edit block (search/replace, symbol splice, DELETE) whose
+    file matches one of `files`, returning the remaining reply text.
+
+    Used to hard-reject a 0-assertion test stub BEFORE ``apply_edits`` is ever
+    called (WP-8522 / BUG-009): the model's retry still emitted the identical
+    empty stub, so the harness strips it instead of writing it to disk.
+    """
+    if not reply or not files:
+        return reply
+    from ..edits._common import (
+        BLOCK_RE, SYMBOL_BLOCK_RE, DELETE_BLOCK_RE, DELETE_FILE_RE,
+        _ANCHOR_RE,
+    )
+    refused = {fileio.normalise_rel(str(f)) for f in files if str(f)}
+    if not refused:
+        return reply
+    text = reply.replace("\r\n", "\n").replace("\r", "\n")
+
+    def _norm(raw: str) -> str:
+        raw = (raw or "").strip()
+        am = _ANCHOR_RE.match(raw)
+        if am:
+            raw = am.group("path").strip()
+        return fileio.normalise_rel(raw)
+
+    spans: list[tuple[int, int]] = []
+    for regex, group in ((BLOCK_RE, "file"), (SYMBOL_BLOCK_RE, "file"),
+                         (DELETE_BLOCK_RE, "file"), (DELETE_FILE_RE, "file")):
+        for m in regex.finditer(text):
+            if _norm(m.group(group)) in refused:
+                spans.append((m.start(), m.end()))
+    if not spans:
+        return reply
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    out: list[str] = []
+    prev = 0
+    for start, end in merged:
+        out.append(text[prev:start])
+        prev = end
+    out.append(text[prev:])
+    return "".join(out)
+
+
 def preflight(agent, task: str, reply: str, gathered: str = "",
               verbose: bool = True):
     """Check an edit reply BEFORE anything is written: dry-apply every
@@ -1548,6 +1606,28 @@ def preflight(agent, task: str, reply: str, gathered: str = "",
         if not fixed:
             break
         reply = fixed
+    # WP-8522 / BUG-009: a test file that STILL has zero real assertions after
+    # the (at most one) repair must be hard-rejected before it reaches
+    # apply_edits -- never write a 0-assertion stub to disk, and record the
+    # refusal so the task can never report `[verify: passed]` on a stub that
+    # verifies nothing. The empty_tests error findings stay in `findings` as
+    # the refusal record.
+    empty_errors = [f for f in findings
+                    if getattr(f, "kind", "") == "empty_tests"
+                    and f.severity == "error"]
+    if empty_errors:
+        refused = sorted({getattr(f, "file", "") for f in empty_errors
+                          if getattr(f, "file", "")})
+        stripped = _strip_files_from_reply(reply, refused)
+        if stripped != reply:
+            reply = stripped
+            results = agent._apply_once(reply, dry_run=True)
+            agent._refused_empty_tests = list(refused)
+            if verbose:
+                print(f"\n[preflight: refusing {len(refused)} empty test "
+                      f"file(s) ({', '.join(refused)}): zero real assertions "
+                      "after retry; the stub will NOT be written]",
+                      file=sys.stderr)
     tracker = getattr(agent, "requirements", None)
     if tracker is not None and getattr(tracker, "task", "") == task:
         tracker.observe_edit(results)
@@ -2208,6 +2288,9 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
         max(1, int(getattr(agent.cfg, "max_tokens_answer", 40000))) * 4
     cont_rounds = 0
     empty_rounds = 0
+    chunk_mode = False
+    chunk_rounds = 0
+    chunk_cap = 6       # WP-8522 / BUG-007: bound the single-chunk continuation
     last_cut_key: tuple = ()
     cont_cap = max(0, int(getattr(agent.cfg, "max_continuation_rounds", 0)
                           or 0))
@@ -2222,7 +2305,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             cont_source = ("[earlier gathered source trimmed]\n"
                            + cont_source[-limit:])
         cont_source = f"SOURCE YOU REQUESTED\n\n{cont_source}\n\n"
-    while reply_was_cut(agent.client) \
+    while (reply_was_cut(agent.client) or chunk_mode) \
             and cont_budget > 0 \
             and not agent._task_budget_exceeded("continuation"):
         cont_rounds += 1
@@ -2241,7 +2324,29 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                       "point; asking for it again]", file=sys.stderr)
                 reply = trimmed
         cont_budget -= len(reply)
-        if done_files:
+        if chunk_mode and not reply_was_cut(agent.client):
+            # WP-8522 / BUG-007: the previous single-small-chunk reply landed
+            # cleanly (finish == stop). Ask for the NEXT chunk so the rest of
+            # the file is not silently dropped after the first chunk.
+            chunk_rounds += 1
+            if chunk_rounds > chunk_cap:
+                print(f"\n[chunk continuation reached its {chunk_cap}"
+                      "-chunk cap; stopping]", file=sys.stderr)
+                break
+            print(f"\n[continuing with the next chunk ({chunk_rounds}/"
+                  f"{chunk_cap}); {len(done_files)} file(s) in progress]",
+                  file=sys.stderr)
+            prompt = (
+                f"TASK\n{task}\n\n{cont_source}"
+                "FILES IN PROGRESS (you delivered the first chunk of these):\n"
+                + "\n".join(f"- {f}" for f in sorted(done_files)) +
+                "\n\nEmit the NEXT chunk of the remaining edits for the "
+                "files above: a few small search/replace blocks covering "
+                "the next portion. Never re-emit a chunk you already sent, "
+                "and never emit a whole large file in one block. If "
+                "everything is now covered, reply with a single line: "
+                "NOTHING MORE.")
+        elif done_files:
             empty_rounds = 0
             print(f"\n[reply hit the output limit mid-way; continuing with "
                   f"{len(done_files)} file(s) done so far]", file=sys.stderr)
@@ -2258,6 +2363,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
         elif empty_rounds:
             # The generic re-ask was also cut off: escalate once to a
             # single-small-chunk demand.
+            chunk_mode = True
             print("\n[reply was cut off before any complete block again; "
                   "asking for a single small chunk]", file=sys.stderr)
             prompt = (
@@ -2303,7 +2409,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                 print("[re-ask was truncated too; trying once more]",
                       file=sys.stderr)
                 continue
-            # No blocks at all: keep the parseable original and stop.
+            # No blocks at all (NOTHING MORE / DONE / prose): stop.
             break
         empty_rounds = 0
         reply = (reply.rstrip() + "\n\n" + more) if reply.strip() else more
