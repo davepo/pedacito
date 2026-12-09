@@ -28,6 +28,7 @@ import contextvars
 import atexit
 import json
 import os
+import sys
 import threading
 import time
 from collections import deque
@@ -49,7 +50,7 @@ TEST_CATEGORY_KIND = "test_category"
 
 def _clean_value(v: Any, *, redact: bool, cap: int) -> Any:
     if isinstance(v, str):
-        return safety.redact(v)[:cap] if redact else v[:cap]
+        return safety.scrub(v)[:cap] if redact else v[:cap]
     if isinstance(v, dict):
         return {str(k): _clean_value(x, redact=redact, cap=cap) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
@@ -212,6 +213,11 @@ class EventLog:
         self._counts: dict[str, int] = {}
         self._otel_exporter = None
         self._otel_lock = threading.Lock()
+        # WP-8102: a transient write error (Windows sharing violation) retries
+        # with bounded backoff and warns once instead of setting `enabled =
+        # False`, which used to permanently silence logging for the session.
+        self._warned = False
+        self._warn_lock = threading.Lock()
         # `--jsonl`: also write every event, one per line, to this stream
         # (the real stdout, while human text is redirected to stderr).
         self.tee = None
@@ -260,21 +266,51 @@ class EventLog:
             for k, v in fields.items():
                 rec[k] = self._clean(v, 60000 if _full else 600)
             line = json.dumps(rec, ensure_ascii=False, default=str) + "\n"
-            with self._lock:
-                self._counts[kind] = self._counts.get(kind, 0) + 1
-                if self.tee is not None:
-                    try:
-                        self.tee.write(line)
-                        self.tee.flush()
-                    except (OSError, ValueError):
-                        self.tee = None
-                path = self._open()
-                if path is None:
-                    return
+        except Exception as exc:
+            self._warn_once(f"[events] could not serialise {kind}: {exc}")
+            return
+        with self._lock:
+            self._counts[kind] = self._counts.get(kind, 0) + 1
+            if self.tee is not None:
+                try:
+                    self.tee.write(line)
+                    self.tee.flush()
+                except (OSError, ValueError):
+                    self.tee = None
+            path = self._open()
+            if path is None:
+                return
+        self._write_line(path, line)
+
+    def _warn_once(self, message: str) -> None:
+        """One stderr warning per log, regardless of how many threads/errors
+        race to report it."""
+        with self._warn_lock:
+            if self._warned:
+                return
+            self._warned = True
+        print(message, file=sys.stderr)
+
+    def _write_line(self, path: Path, line: str) -> None:
+        """Append one line with a bounded retry/backoff. A transient Windows
+        sharing violation must not permanently silence the log, so a failed
+        append is retried a few times and, on final failure, only a single
+        stderr warning is printed (the log stays enabled for the next write)."""
+        delay = _WRITE_RETRY_BASE
+        for attempt in range(_WRITE_RETRIES):
+            try:
                 with path.open("a", encoding="utf-8") as fh:
                     fh.write(line)
-        except Exception:
-            self.enabled = False
+                return
+            except OSError as exc:
+                self._warn_once(
+                    f"[events] could not write {path}: {exc} (will retry)")
+                if attempt < _WRITE_RETRIES - 1:
+                    time.sleep(delay)
+                    delay = min(delay * 2, _WRITE_BACKOFF_MAX)
+        self._warn_once(
+            f"[events] giving up writing {path} after {_WRITE_RETRIES} "
+            "attempts; logging stays enabled")
 
     def emit(
         self,
@@ -363,6 +399,11 @@ class _SessionEventAdapter:
 _NULL = EventLog(".", enabled=False)
 _registry: dict[str, EventLog] = {}
 _registry_lock = threading.Lock()
+# WP-8102: bounded global registry + retry budget for the JSONL writer.
+_REGISTRY_MAX = 256
+_WRITE_RETRIES = 3
+_WRITE_RETRY_BASE = 0.05
+_WRITE_BACKOFF_MAX = 0.4
 
 
 def _configure_otel(log: EventLog, cfg: Any) -> None:
@@ -431,8 +472,26 @@ def _get_root_log(root, cfg=None) -> EventLog:
                 bool(getattr(cfg, "redact_secrets", True)),
                 int(getattr(cfg, "keep_events", 20) or 0),
             )
+            # Bound the process-global registry so a long-lived daemon/GUI
+            # that opens many projects never leaks one EventLog per project.
+            if len(_registry) >= _REGISTRY_MAX:
+                try:
+                    _registry.pop(next(iter(_registry)))
+                except (StopIteration, KeyError):
+                    pass
             _registry[key] = log
     return log
+
+
+def close(root) -> None:
+    """Release the shared EventLog for `root` (session/project close) so a
+    long-running process does not hold every project's log (and its open
+    counters) in memory. Idempotent."""
+    if root is None:
+        return
+    key = str(Path(root).resolve())
+    with _registry_lock:
+        _registry.pop(key, None)
 
 
 def get(root, cfg=None, *, session_id: str | None = None) -> EventLog | _SessionEventAdapter:
@@ -503,6 +562,8 @@ class RunTelemetry:
         self.seconds = 0.0
         self.model = ""
         self.provider = ""
+        self.thinking_level = ""
+        self.hosted_calls = 0
 
     def note(self, rec: dict) -> None:
         with self._lock:
@@ -512,10 +573,14 @@ class RunTelemetry:
             self.total_tokens += int(rec.get("total_tokens") or 0)
             self.reasoning_tokens += int(rec.get("reasoning_tokens") or 0)
             self.seconds += float(rec.get("seconds") or 0.0)
+            if rec.get("hosted"):
+                self.hosted_calls += 1
             if rec.get("model"):
                 self.model = str(rec["model"])
             if rec.get("provider"):
                 self.provider = str(rec["provider"])
+            if rec.get("thinking_level"):
+                self.thinking_level = str(rec["thinking_level"])
 
     def summary(self) -> dict:
         with self._lock:
@@ -529,7 +594,9 @@ class RunTelemetry:
                     "elapsed_s": round(self.seconds, 3),
                     "tok_per_sec": round(tok_s, 1),
                     "model": self.model,
-                    "provider": self.provider}
+                    "provider": self.provider,
+                    "thinking_level": self.thinking_level,
+                    "hosted_calls": self.hosted_calls}
 
 
 _CURRENT_RUN: contextvars.ContextVar[RunTelemetry | None] = (
@@ -619,6 +686,9 @@ def run_line(summary: dict) -> str:
     pt = int(summary.get("prompt_tokens") or 0)
     ct = int(summary.get("completion_tokens") or 0)
     bits = [f"{int(summary['calls'])} calls", f"{pt:,} in / {ct:,} out"]
+    # WP-8106: always report hosted_calls (0 for a local-only run) so a run
+    # summary makes the local/hosted split explicit.
+    bits.append(f"hosted_calls={int(summary.get('hosted_calls') or 0)}")
     total = int(summary.get("total_tokens") or 0)
     reasoning = int(summary.get("reasoning_tokens") or 0)
     if total or reasoning:
@@ -639,15 +709,50 @@ def run_line(summary: dict) -> str:
     return "[run: " + ", ".join(bits) + "]"
 
 
+def _is_current_day(path: Path, today: str) -> bool:
+    """True when an event file belongs to today's session/audit trail.
+
+    Event files are named ``YYYYMMDD-HHMMSS-<pid>.jsonl``. Names are the
+    primary signal (a file written just before midnight keeps its date
+    stamp); mtime covers a file whose clock stamp differs from local time.
+    """
+    if path.name.startswith(today):
+        return True
+    # A dated name is authoritative: an old audit file copied/restored today
+    # must not become immortal just because its mtime moved.
+    if len(path.name) >= 9 and path.name[:8].isdigit() \
+            and path.name[8] == "-":
+        return False
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime).strftime(
+            "%Y%m%d") == today
+    except OSError:
+        return True
+
+
 def prune(root, keep: int, current: Path | None = None) -> int:
-    """Delete all but the newest `keep` event files; returns how many."""
+    """Delete all but the newest `keep` event files; returns how many.
+
+    The current file and every file from today are exempt: a long session
+    can open a new EventLog (a resumed/parallel job) and must never rotate
+    away its own still-growing audit trail.
+    """
     d = Path(root) / ".pedacito" / EVENT_DIR
     if keep <= 0 or not d.is_dir():
         return 0
-    files = sorted((p for p in d.glob("*.jsonl") if p != current),
-                   key=lambda p: p.name, reverse=True)
+    today = datetime.now().strftime("%Y%m%d")
+    protected_count = 1 if current is not None else 0
+    files = []
+    for p in d.glob("*.jsonl"):
+        if p == current:
+            continue
+        if _is_current_day(p, today):
+            protected_count += 1
+            continue
+        files.append(p)
+    files.sort(key=lambda p: p.name, reverse=True)
     removed = 0
-    for p in files[max(0, keep - (1 if current else 0)):]:
+    for p in files[max(0, keep - protected_count):]:
         try:
             p.unlink()
             removed += 1

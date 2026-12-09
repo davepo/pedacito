@@ -610,6 +610,12 @@ class Config:
     # API, Lemonade /v1/models, Ollama /api/show). Overrides context_tokens
     # unless you set it explicitly. false = trust your file verbatim.
     auto_detect_context: bool = True
+    # CFG-02: an explicit context_tokens pin the local VRAM estimate cannot
+    # hold by more than 2x is almost always a stale pin copied from another
+    # machine. false keeps the pin and warns; true clamps the EFFECTIVE window
+    # to the estimate for this process only -- config.toml is never rewritten,
+    # so the pin still wins next run if the hardware really changed.
+    auto_clamp_context: bool = False
     # max_tokens sent on generation calls; auto_fit clamps it to the window.
     # 0 omits max_tokens from requests entirely.
     request_max_tokens_cap: int = 32768
@@ -733,6 +739,21 @@ class Config:
     reasoning_effort: str = "default"
     # Strict ceiling applied to CLI, inline model and UI effort requests.
     max_effort_level: str = "high"
+    # Unified thinking level for models that support reasoning control:
+    # "default" (let the model/server decide), "off", "on" (for binary
+    # toggles), "low", "medium", "high", or "xhigh". Supersedes
+    # disable_thinking and reasoning_effort while preserving backwards
+    # compatibility. Clamped by max_thinking_level and the model's ThinkingSpec.
+    thinking_level: str = "default"
+    # Strict ceiling applied to thinking_level requests across config, CLI
+    # (--think / --effort / profile:level), TUI (/think / /effort), GUI, and
+    # orchestrator overrides. Valid levels: off, on, low, medium, high, xhigh.
+    max_thinking_level: str = "high"
+    # Allow auto-routing and the campaign orchestrator to dynamically adjust
+    # thinking_level per step or work package (respecting max_thinking_level
+    # and each model's ThinkingSpec). Set false to keep the configured static
+    # thinking_level everywhere.
+    allow_orchestrator_thinking_override: bool = True
 
     # --- Editing --------------------------------------------------------------
     # Snapshot originals into .pedacito/backups/<timestamp>/ before writing;
@@ -792,6 +813,14 @@ class Config:
     # it is never written to the project config.
     allowed_read_roots: tuple[str, ...] = ()
 
+    # Folders the model may WRITE to outside the project root (a TOML
+    # list[str] of directories), gated by diff-gated approval and the hard
+    # host denylist. This is a USER-ONLY setting: it can never be set from a
+    # project `.pedacito.toml`, even one trusted via `pedacito trust` -- the
+    # "Always Allow Folder" answer persists to the user state store
+    # (`external_write_roots.json`) instead, never to the project config.
+    allowed_write_roots: tuple[str, ...] = ()
+
     # Profile applied when --profile is not given (or PEDACITO_PROFILE). May be
     # set at the top level of the file, which `--setup` does; must exist in
     # [profiles.*].
@@ -850,6 +879,22 @@ class Config:
     # --auto-route run cannot silently start spending money. Set true to opt
     # into routing across every configured profile, local or hosted.
     auto_route_allow_hosted: bool = False
+    # Optional CPU semantic router (install `pedacito[router]`). Off by default.
+    # When on, unified-chat routing and specialty delegation consult a tiny
+    # static-embedding model after the deterministic Tier-1 guards (pins,
+    # questions, explicit plans, read-only wording). A missing package, a load
+    # failure, or a low-confidence answer falls back to the heuristic router,
+    # so routing never breaks. Routing runs on the CPU and never calls a server.
+    semantic_router_enabled: bool = False
+    # The model2vec weights the router loads. The default is bilingual (English
+    # and Spanish). "minishlab/potion-base-8M" and "minishlab/blink-8M" are
+    # smaller, English-only models for very low-RAM CPUs. Aliases such as
+    # "potion-base-8M" are accepted.
+    semantic_router_model: str = "minishlab/potion-multilingual-128M"
+    # Minimum confidence, from 0.0 to 1.0, for a semantic verdict to win over the
+    # heuristic. Out-of-range values are clamped. Lower values route more prompts
+    # semantically and make more mistakes.
+    semantic_router_threshold: float = 0.65
     # Preset tier ("tiny", "small", "medium", "large", "hosted") for a run
     # with no profile selected; profiles carry their own `tier` key.
     tier: str = ""
@@ -889,18 +934,10 @@ class Config:
     # local-only; a server without the slot API is silently skipped. Off by
     # default, so default behavior and cold-import latency are unchanged.
     kv_cache_persist: bool = False
-    # Draft model for speculative decoding (--model-draft on llama.cpp,
-    # --draft-model on MLX-LM, --speculative-model on vLLM). Empty = off. The
-    # draft is only used when it fits VRAM beside the target (see
-    # pedacito/inference_opt.check_speculative_fit).
-    draft_model: str = ""
-    # Profile (or server label) whose endpoint serves `draft_model`; empty =
-    # the active endpoint.
-    draft_profile: str = ""
-    # Prefix-affinity routing (opt-in): prefer the warm local server already
-    # holding the best-matching prompt prefix (inference_opt
-    # select_prefix_affinity_server). Off by default.
-    prefix_affinity_routing: bool = False
+    # WP-8106: `draft_model`, `draft_profile` and `prefix_affinity_routing`
+    # were removed -- no runtime path ever read them (the inference_opt
+    # helpers take explicit arguments). Old files keep loading: the loader
+    # accepts and ignores the retired keys (RETIRED_FIELDS).
     # Circuit breaker for repeated transport/server failures. After
     # `circuit_failures` consecutive failures (timeouts, dropped streams, 5xx;
     # not rate limits, context overflows, or 4xx requests) calls fail fast for
@@ -1168,19 +1205,11 @@ class Config:
     notify_webhook_events: list[str] = field(
         default_factory=lambda: ["done", "failed", "permission", "budget"])
 
-    # --- Local scheduler and file watcher (WP-4202C) -------------------------
-    # `pdc schedule` local cron tasks. Each entry is a table with id/cron/
-    # project/task/mode/max_cost_usd/max_minutes/enabled. Runs `pedacito ask`
-    # on your behalf (worktree-isolated, D14 sandbox-gated and budget-capped),
-    # so this is an execution setting: a project's own `.pedacito.toml` cannot
-    # set it until `pedacito trust`.
-    schedules: list[dict] = field(default_factory=list)
-    # `pdc watch` debounced file-triggered tasks. Each entry is a table with
-    # id/project/patterns/ignore/task/debounce_ms/max_cost_usd/max_minutes.
-    # Runs `pedacito ask` when matched files change, under the same worktree
-    # isolation, D14 sandbox gate and budget cap, so this is an execution
-    # setting: a project's own `.pedacito.toml` cannot set it until trust.
-    watch_rules: list[dict] = field(default_factory=list)
+    # WP-8106: the `schedules` and `watch_rules` config fields were removed.
+    # The scheduler and watcher persist their own stores (`schedules.json`,
+    # CLI-built watch rules) and never read these fields; configure them with
+    # `pdc schedule add` / `pdc watch`. Old files keep loading: the loader
+    # accepts and ignores the retired keys (RETIRED_FIELDS).
 
     # --- Verification and tests ----------------------------------------------
     # Check an edit reply before/while applying it: "off", "deterministic"
@@ -1320,6 +1349,10 @@ class Config:
     # Colorscheme of `pedacito gui`. Purely cosmetic: applying it never
     # reloads the project. Unknown names fall back to the built-in default.
     gui_theme: str = "slate"
+    # Universal high contrast: the WCAG AAA transform (themes.to_high_contrast)
+    # over the active palette, for every theme. The GUI reads it from the user
+    # config on each state poll; the TUI reads the same toggle from themes.json.
+    gui_high_contrast: bool = False
     # Interface language: en, es, fr, de, pt-br, ja or zh. Menus, messages and
     # the GUI/TUI chrome are localised from pedacito/locales/<code>.json; the
     # CLI flag, PEDACITO_LANG (alias PEDACITO_LANGUAGE) and this key all feed
@@ -1470,7 +1503,7 @@ _TUPLE_FIELDS = ("extra_extensions", "shell_allowlist",
                  "sandbox_writable", "specialties",
                  "web_search_allow_domains", "web_search_deny_domains",
                  "package_registries", "workspace_roots",
-                 "allowed_read_roots")
+                 "allowed_read_roots", "allowed_write_roots")
 
 
 # Settings that are a bool or a number, or None when the model card (or the
@@ -1493,6 +1526,13 @@ _FIELDS = {f.name: f for f in fields(Config)
                              "model_size_bytes", "_hosted_server",
                              "safe_mode")}
 
+# CFG-04: keys a `[profiles.NAME]` body may carry besides the Config fields.
+# `model_size_bytes` is bookkeeping auto_fit fills from the server; a scan or
+# import persists it so a model id with no `*B*` token still resolves a
+# size-based tier before the first calibration. It stays out of the top-level
+# settings so `pdc config` never advertises it as a user knob.
+PROFILE_EXTRA_FIELDS = {"model_size_bytes": int}
+
 
 # Runtime-only fields accepted in a file for forward compatibility but never
 # applied from it. `safe_mode` belongs here so neither `.pedacito.toml` nor a
@@ -1501,6 +1541,15 @@ _FIELDS = {f.name: f for f in fields(Config)
 _RUNTIME_ONLY_FIELDS = ("safe_mode",)
 # Public spelling of the runtime-only list (WP-5001A schema module).
 RUNTIME_ONLY_FIELDS = _RUNTIME_ONLY_FIELDS
+
+# WP-8106: settings removed because no runtime path ever read them. The
+# loader accepts and ignores them so an existing config file keeps loading;
+# they are not Config fields and never reach a runtime reader.
+#   schedules / watch_rules  -> `pdc schedule` / `pdc watch` own their stores
+#   draft_model / draft_profile / prefix_affinity_routing -> the
+#       inference_opt helpers take explicit arguments, never these fields
+RETIRED_FIELDS = ("schedules", "watch_rules", "draft_model", "draft_profile",
+                  "prefix_affinity_routing")
 
 
 _ALIASES = {
@@ -1574,6 +1623,8 @@ _ENUM_FIELDS = {
     "reasoning_effort": ("default", "off", "minimal", "low", "medium",
                          "high", "max"),
     "max_effort_level": ("off", "minimal", "low", "medium", "high", "max"),
+    "thinking_level": ("default", "off", "on", "low", "medium", "high", "xhigh"),
+    "max_thinking_level": ("off", "on", "low", "medium", "high", "xhigh"),
     "edit_mode": ("legacy", "structured"),
     "execution_mode": ("two_phase", "interleaved", "auto"),
     "update_channel": ("stable", "any"),
@@ -1796,10 +1847,17 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                 "otel_include_prompts",
                 "permission_relay_channels", "permission_relay_timeout_s",
                 "workspace_roots", "workspace_manifest",
-                "allowed_read_roots",
-               "schedules", "watch_rules",
+                "allowed_read_roots", "allowed_write_roots",
                "remote_allow", "remote_token_ttl_s", "remote_read_only",
                "whisper_cpp_bin")
+
+
+# Settings that widen the read/write boundary around the project. These may be
+# set ONLY from the user config (or `--config`): a repository's own
+# `.pedacito.toml` can never grant reads or writes of out-of-tree directories,
+# even after `pedacito trust`. The loader strips them from any project config
+# layer unconditionally (see `loader._drop_user_only`).
+USER_ONLY_FIELDS = ("allowed_read_roots", "allowed_write_roots")
 
 
 # Events the notifiers understand (pedacito/notify.py): run finished, run
@@ -1893,6 +1951,10 @@ PRESETS: dict[str, dict] = {
         "flat_map_token_budget": 8000,
         "max_gathered_chars": 60000,
         "max_read_lines": 300,
+        # Big local rigs can compose a real file in one turn; a 120-line cap
+        # forced unnecessary chunk loops. Oversized payloads are still split
+        # deterministically by dispatch().
+        "max_write_lines": 400,
         "max_spec_chars": 120000,
         "max_new_files": 40,
         "repair_rounds": 2,

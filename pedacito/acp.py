@@ -1249,7 +1249,7 @@ class AcpServer:
             self._respond(req_id, result)
 
     def _handle_line(self, line: str) -> None:
-        line = line.strip()
+        line = _normalize_line(line)
         if not line:
             return
         if len(line) > rpc.MAX_LINE:
@@ -1326,6 +1326,17 @@ def main(server: rpc.RpcServer, **kwargs) -> int:
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
+def _normalize_line(line: str) -> str:
+    """Normalize one ACP input line for CRLF/LF parity.
+
+    A Windows editor bridge may write ``\\r\\n`` while a POSIX bridge writes
+    ``\\n`` (and a classic-Mac client ``\\r``). Strip the line terminator and
+    surrounding whitespace so both frame identically on stdin; the JSON payload
+    inside is unaffected because JSON ignores outer whitespace.
+    """
+    return str(line or "").rstrip("\r\n").strip()
+
+
 def _uri_to_path(raw: Any) -> str:
     """A `file://` URI or a plain path as a path string."""
     text = str(raw or "").strip()

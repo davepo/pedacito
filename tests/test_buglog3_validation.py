@@ -114,6 +114,12 @@ class _PyBuild:
                 self.built.append(rel)
                 if rel.endswith(".md"):
                     return _edit(rel, "", "# Demo\n\nA demo project.\n")
+                name = Path(rel).name
+                if rel.endswith(".py") and name.startswith("test_"):
+                    # TUI-02: a planned test file must carry a real assertion,
+                    # or the zero-assertion scaffold gate (correctly) fails.
+                    return _edit(rel, "",
+                                 "def test_ok():\n    assert 1 + 1 == 2\n")
                 return _edit(rel, "", "def a():\n    return 1\n")
         return ""
 
@@ -140,7 +146,10 @@ def _run_new(tmp_path, client, monkeypatch, *, verify_cmd="", detect="npm test",
 
 def test_new_runs_the_detected_suite_and_a_red_verdict_reaches_exit(
         tmp_path, monkeypatch, capsys):
-    code, seen = _run_new(tmp_path, _PyBuild(), monkeypatch,
+    # WP-8104: the detected suite runs once a real test file is on disk.
+    client = _PyBuild(files=[{"path": "a.py", "purpose": "core"},
+                             {"path": "tests/test_a.py", "purpose": "tests"}])
+    code, seen = _run_new(tmp_path, client, monkeypatch,
                           verdict=(False, "3 failing tests / 6 assertions"))
     err = capsys.readouterr().err
     assert seen["verify"]["explicit_cmd"] == "npm test"
@@ -149,7 +158,9 @@ def test_new_runs_the_detected_suite_and_a_red_verdict_reaches_exit(
 
 
 def test_new_green_suite_exits_zero(tmp_path, monkeypatch, capsys):
-    code, seen = _run_new(tmp_path, _PyBuild(), monkeypatch,
+    client = _PyBuild(files=[{"path": "a.py", "purpose": "core"},
+                             {"path": "tests/test_a.py", "purpose": "tests"}])
+    code, seen = _run_new(tmp_path, client, monkeypatch,
                           verdict=(True, ""))
     err = capsys.readouterr().err
     assert code == 0, (code, err)
@@ -647,8 +658,9 @@ def test_strict_unclean_finish_is_not_all_tasks_complete(tmp_path,
 
 def test_strict_red_verdict_is_not_all_tasks_complete(tmp_path, monkeypatch,
                                                        capsys):
-    """A task that landed edits but left its tests red ticks done and, under
-    --strict, the finish line refuses to say "All tasks complete."."""
+    """A task that landed edits but left its tests red is marked UNVERIFIED
+    ([?], WP-8104) and, under --strict, the finish line refuses to say
+    "All tasks complete."."""
     _w(tmp_path, "a.py", "GOOD = 1\n")
     plan_path = tmp_path / "PLAN.md"
     loop.write_plan(plan_path, "goal", ["task A"])
@@ -669,8 +681,9 @@ def test_strict_red_verdict_is_not_all_tasks_complete(tmp_path, monkeypatch,
     assert code == 1
     assert "All tasks complete." not in err
     assert "NOT clean under --strict" in err
-    assert "1 task(s) done, 0 failed" in err
-    assert "--strict: task(s) ticked done" in err
+    # WP-8104: the red task is unverified, not done.
+    assert "0 task(s) done, 1 unverified (gate RED), 0 failed" in err
+    assert "--strict: task(s) left failed blocks" in err
 
 
 # ------------------------------------- BUG-314: repair prompts as requirements --

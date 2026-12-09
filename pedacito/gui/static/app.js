@@ -11,7 +11,11 @@ import { html, render, useState, useEffect, useRef, useMemo, useCallback } from 
 import { ALLOWED_IMAGE_MIMES, AssistantMsg, Composer, FoldMsg, Hello, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_ATTACH_BYTES, MessageList, MessageView, OptField, QuestionCard, ReviewCard, SystemMsg, UserMsg, attachFiles, clearContextSuggest, contextMention, ctxSuggestTimer, handlePromptPaste, inputEl, insertPinned, makeImageThumb, openRulesDialog, refinePrompt, removePinned, requestContextSuggest, stick, toggleCreative, undoRefine } from './views/chat.js';
 import { ActivityPane, CalibrationBadge, InterleavedFeed, LlmHeartbeat, PlanPane, TelemetryBar, actParts, applyPlanPayload, calChoicesTip, ilvBrief, loadPlan, loadPromptReport, planEdit, savePlan, tuneTip } from './views/plan.js';
 import { ReviewPane, branchFromCheckpoint, codeLine, cpTime, decide, editBox, fetchCheckpoints, fileHunks, hselOf, loadCheckpoints, loadDiffFile, loadReview, markedCells, openArena, openCheckpointsDialog, openGitDialog, restoreCheckpoint, setDiffMode, toggleEdit, toggleFileSel, toggleHunk, uniLine } from './views/review.js';
-import { AGENT_ACTIVE, HardwareBadge, _gb, _gbShort, _memCompact, _memText, agentsDialog, procsDialog, serversDialog } from './views/agents.js';
+import { AGENT_ACTIVE, HardwareBadge, PopoutAgents, _gb, _gbShort, _memCompact, _memText, agentsDialog, procsDialog, serversDialog } from './views/agents.js';
+import { HelpDrawer, HowPane } from './views/help.js';
+import { openBenchmarks } from './views/benchmarks.js';
+import { SecurityBanner } from './views/security.js';
+import { decidePermission, syncPermissionModal } from './views/permission.js';
 
 // ------------------------------------------------------------------ helpers ---
 const $ = (id) => document.getElementById(id);
@@ -218,7 +222,8 @@ PDC.modal = (title, body, buttons, opts) => {
     foot.appendChild(h('button', {
       class: b.primary ? 'primary' : (b.danger ? 'danger' : ''), text: shownLabel,
       title: shownTitle || null,
-      onclick: () => { const keep = b.onclick && b.onclick(close); if (keep !== false && !b.stay) close(); }
+      disabled: !!b.disabled,
+      onclick: () => { if (b.disabled) return; const keep = b.onclick && b.onclick(close); if (keep !== false && !b.stay) close(); }
     }));
   });
   const titleId = 'modalTitle-' + (++modalSeq);
@@ -305,73 +310,8 @@ PDC.browse = (opts) => {
 };
 
 // ------------------------------------------------ live permission broker ---
-// A gated action (web fetch, pip install, unapproved shell/test command,
-// sensitive file read) parks its worker thread server-side and surfaces here
-// as `status.pending_permission`. The modal is the only way forward: one of
-// the four buttons POSTs /api/permission/decide and the server releases the
-// waiting thread (Allow Once / Allow for This Run / Always Allow /
-// Deny & Redirect).
-const PERM_LABELS = {
-  web: 'Web Access', package_install: 'Package Install',
-  shell: 'Shell Command', sensitive_file: 'Sensitive File Read',
-  external_read: 'External Folder Read',
-};
-let permModal = null, permShownId = '';
-
-PDC.decidePermission = (id, decision) => {
-  if (permModal) { const m = permModal; permModal = null; permShownId = ''; m.close(); }
-  // A remote/PWA session approves/denies through the remote permission endpoint
-  // (read-only mode still permits it); the local GUI uses the loopback route.
-  const path = PDC.remote ? '/api/remote/permission' : '/api/permission/decide';
-  PDC.api(path, { id: id, decision: decision }).then(() => refreshState());
-};
-
-function syncPermissionModal(s) {
-  const pp = s.pending_permission || null;
-  if (pp && pp.id !== permShownId) {          // a new request: open the modal
-    permShownId = pp.id;
-    showPermissionModal(pp);
-  } else if (!pp && permShownId) {            // answered/timed out: close it
-    permShownId = '';
-    if (permModal) { const m = permModal; permModal = null; m.close(); }
-  }
-}
-
-function showPermissionModal(pp) {
-  const label = (pp.category === 'external_read'
-    ? PDC.t('gui.perm.external_read', null, PERM_LABELS.external_read)
-    : (PERM_LABELS[pp.category] || pp.category));
-  const body = h('div', { class: 'perm' },
-    h('div', { class: 'perm-badge pb-' + pp.category, text: label }),
-    h('p', { class: 'perm-sum', text: pp.action_summary || 'The model requests this action.' }),
-    pp.reason ? h('p', { class: 'perm-why' }, h('b', { text: 'Why: ' }), pp.reason) : null,
-    h('pre', { class: 'perm-detail', text: pp.detail || '(no target shown)' }),
-    (pp.category === 'external_read'
-      ? h('p', { class: 'perm-risk', text: PDC.t('gui.perm.external_read_hint', null,
-        'Read-only: the model can read and list this folder, but all writes, edits and moves stay inside the project.') })
-      : h('p', { class: 'perm-risk', text: 'Risk: ' + (pp.risk_level || 'medium') +
-        ' \u00B7 the run is paused until you decide. Deny & Redirect tells the ' +
-        'model to proceed with local project files only.' })));
-  const btn = (label, decision, extra) => Object.assign(
-    { label: label, stay: true,
-      onclick: () => { PDC.decidePermission(pp.id, decision); return false; } },
-    extra || {});
-  const buttons = [
-    btn(PDC.picardText('Allow Once'), 'allow_once', { primary: true, title: PDC.picardTitle('Allow Once') }),
-    btn('Allow for This Run', 'allow_run', {}),
-    btn('Always Allow', 'allow_always', {}),
-  ];
-  // Scoped persistence: "Allow '<pattern>' in this project" writes a
-  // shell_allowlist_by_project rule, so this command family never asks
-  // again here (installs/shells never get a suggestion).
-  if (pp.suggested_pattern && pp.project_root) {
-    buttons.push(btn(PDC.t('gui.perm.allow_project', { pattern: pp.suggested_pattern },
-      "Allow '" + pp.suggested_pattern + "' in this project"), 'allow_project', {}));
-  }
-  buttons.push(btn('Deny & Redirect', 'deny', { danger: true }));
-  permModal = PDC.modal('Permission requested', body, buttons,
-    { narrow: true, locked: true, onClose: () => { permModal = null; permShownId = ''; } });
-}
+// Implementation lives in views/permission.js; wire the PDC handler here.
+PDC.decidePermission = decidePermission;
 
 // ------------------------------------------------------- markdown to vnodes ---
 function inlineNodes(text) {
@@ -530,6 +470,7 @@ function persistSessionDrafts() {
 
 const S = {
   status: {},
+  statusLoaded: false,                    // false until the first /api/state lands
   activeSessionId: GUI_DEFAULT_SESSION,   // the tab this page shows
   guiSessions: [],                        // open tabs: /api/state gui_sessions rows
   sessionDrafts: readSessionDrafts(),     // session id -> unsent composer text
@@ -874,6 +815,7 @@ function adoptNewProject(root) {
 function applyStatus(s) {
   const prev = S.status;
   S.status = s;
+  S.statusLoaded = true;
   if (PDC.syncSettingsFromState) PDC.syncSettingsFromState(s);
   if (Array.isArray(s.gui_sessions)) S.guiSessions = s.gui_sessions;
   if (prev && prev.root !== s.root && S.pinned.length) S.pinned = [];
@@ -941,7 +883,8 @@ function applyStatus(s) {
     if (S.ws.tab === 'preview' && s.root) loadPreview(true);
     if (S.ws.tab === 'runner' && s.root) { loadRunnerTargets(true); S.ws.runRev++; emit(); }
   }
-  if (S.ui.pendingProfile !== null && s.profile === S.ui.pendingProfile) S.ui.pendingProfile = null;
+  if (S.ui.pendingProfile !== null && (s.profile === S.ui.pendingProfile
+      || (S.ui.pendingProfile === '' && s.profile === s.default_profile))) S.ui.pendingProfile = null;
   // Colorscheme: config.toml (gui_theme) is the source of truth. On the
   // first poll the server wins only over an untouched browser (a browser-
   // local pick that could not be persisted \u2014 no user config file \u2014 must
@@ -956,6 +899,11 @@ function applyStatus(s) {
     const follow = lastServerTheme === null ? local === 'slate' : true;
     if (follow) applyTheme(s.gui_theme, false);
     lastServerTheme = s.gui_theme;
+    if (s.gui_high_contrast === true) loadActiveTheme();   // applyTheme cleared the overlay
+  }
+  if (s.gui_high_contrast !== lastServerHighContrast) {
+    lastServerHighContrast = s.gui_high_contrast;
+    loadActiveTheme();
   }
   if (s.needs_setup && !sessionStorage.getItem('pedacito_setup_shown')) {
     sessionStorage.setItem('pedacito_setup_shown', '1');
@@ -1250,6 +1198,9 @@ function switchGuiSession(sid, opts) {
   if (es) { es.close(); es = null; }
   sessionEpoch++;
   S.activeSessionId = next;
+  S.ui.pendingProfile = null;
+  S.peek = null;
+  peeked = '';
   S.msgs = []; S.msgTick++;
   S.rateLimit = null;
   S.pendingScroll = { sid: next, top: S.sessionScroll[next] || 0 };
@@ -1270,9 +1221,11 @@ function switchGuiSession(sid, opts) {
 
 function newGuiSession() {
   PDC.api('/api/gui/sessions/new', {}).then((j) => {
-    if (!j.ok) { PDC.toast(j.detail || 'Could not open a new tab.', true); return; }
+    if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not open a new tab.', true); return; }
+    const newSid = j.session_id || (j.session && j.session.id);
     S.guiSessions = j.sessions || S.guiSessions;
-    switchGuiSession(j.session_id);
+    if (!newSid) { PDC.toast('Could not open a new tab.', true); return; }
+    switchGuiSession(newSid);
   });
 }
 
@@ -1450,24 +1403,30 @@ function peek(path) {                     // list profiles of a folder not yet
   }, 450);
 }
 async function switchProfile(name) {
+  const epoch = sessionEpoch;
+  const sid = S.activeSessionId || GUI_DEFAULT_SESSION;
   S.ui.pendingProfile = name;
   S.ui.switchingProfile = true;
   emit();
   try {
     const j = await PDC.api('/api/profile', { profile: name });
+    if (epoch !== sessionEpoch || sid !== (S.activeSessionId || GUI_DEFAULT_SESSION)) return;
     if (!j.ok) {
       S.ui.pendingProfile = null;
       PDC.toast(j.detail || 'could not switch profile', true);
-    } else PDC.toast('Profile: ' + (name || 'default'));
+    } else {
+      S.ui.pendingProfile = null;
+      PDC.toast('Profile: ' + (name || 'default'));
+    }
   } catch (e) {
-    S.ui.pendingProfile = null;
+    if (epoch === sessionEpoch) S.ui.pendingProfile = null;
     PDC.toast('Could not switch profile.', true);
   } finally {
     // /api/profile is synchronous and never claims the job slot. Make that
     // visible here too: no loading state may survive a profile switch.
     setBusy(false);
     S.ui.switchingProfile = false;
-    await refreshState();
+    if (epoch === sessionEpoch) await refreshState();
     emit();
   }
 }
@@ -1537,7 +1496,45 @@ function setPostEditVerify(on) {      // topbar toggle -> user config + reload
       refreshState();
     });
 }
-function setReasoningEffort(level) {  // composer Options bar -> live + user config
+const THINKING_LEVEL_FALLBACKS = {
+  default: 'Default',
+  off: 'Off',
+  on: 'On',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'xHigh',
+};
+function thinkingLevelLabel(level) {
+  const key = String(level || '').trim().toLowerCase();
+  return PDC.t('gui.thinking.level.' + key, null, THINKING_LEVEL_FALLBACKS[key] || key);
+}
+function setThinkingLevel(level) {    // topbar Thinking dropdown -> active session tab only
+  const sid = S.activeSessionId || GUI_DEFAULT_SESSION;
+  PDC.api('/api/thinking', { level: level, session_id: sid, persist: false }).then((j) => {
+    if (!j || !j.ok) {
+      PDC.toast((j && j.detail) || PDC.t('gui.thinking.err_set', null, 'Could not change thinking level.'), true);
+      refreshState();
+      return;
+    }
+    S.status.thinking_level = j.thinking_level || level;
+    S.status.thinking_effective = j.thinking_effective || j.thinking_level || level;
+    if (j.thinking_spec) S.status.thinking_spec = j.thinking_spec;
+    S.status.disable_thinking = !!j.disable_thinking;
+    S.status.reasoning_effort = j.reasoning_effort || 'default';
+    emit();
+    const chosen = j.thinking_effective || j.thinking_level || level;
+    const lbl = thinkingLevelLabel(chosen);
+    const msg = j.clamped
+      ? PDC.t('gui.thinking.clamped_toast',
+          { level: lbl, max: thinkingLevelLabel(j.max_thinking_level || chosen) },
+          'Thinking: ' + lbl + ' (clamped to max_thinking_level: ' + thinkingLevelLabel(j.max_thinking_level || chosen) + ')')
+      : PDC.t('gui.thinking.set_toast', { level: lbl }, 'Thinking: ' + lbl + ' (this tab only)');
+    PDC.toast(j.ui_hint ? (msg + ' \u2014 ' + j.ui_hint) : msg);
+    refreshState();
+  });
+}
+function setReasoningEffort(level) {  // legacy API compatibility helper
   PDC.api('/api/effort', { level: level }).then((j) => {
     if (!j.ok) { PDC.toast(j.detail || 'could not set reasoning effort', true); return; }
     S.status.reasoning_effort = j.reasoning_effort || level;
@@ -2142,6 +2139,12 @@ function fixRunnerCrash() {
 // ---- time-travel checkpoints ----
 
 
+PDC.openWsTab = (t) => setWsTab(t);
+PDC.enterTaskMode = () => {
+  S.mode = 'task';
+  try { localStorage.setItem('pedacito_mode', 'task'); } catch (e) {}
+  emit();
+};
 function setWsTab(t) {
   if (S.ws.tab === t && !S.ui.wsCollapsed) {      // the tab already showing:
     if (t === 'files') loadFiles(true);           // click again = rescan
@@ -2269,204 +2272,6 @@ function calibrateAllProfiles() {
   settingsPromise.then(() => { if (PDC.calibrateAll) PDC.calibrateAll(); });
 }
 
-// ---------------------------------------------------------------- benchmarks ---
-// Model Benchmark Runner: pick a configured profile and one of the six
-// built-in diagnostic projects. The server runs generation + both verification
-// passes as a background job; this dialog polls /api/benchmarks and then shows
-// the scorecard, the report, and a one-click switch into the generated folder.
-function openBenchmarks() {
-  const st = { catalog: [], profiles: [], profileModels: {}, recent: [],
-               bench: '', profile: '', base: '', jobId: 0, timer: 0,
-               running: false, last: null };
-  const benchSel = h('select', { id: 'benchSelect' });
-  const profSel = h('select', { id: 'benchProfile' });
-  const baseIn = h('input', { type: 'text', class: 'mono grow', spellcheck: false,
-    placeholder: 'optional output parent (defaults to a benchmarks/ folder)' });
-  const desc = h('div', { class: 'bench-desc' });
-  const statusLine = h('div', { class: 'bench-status' });
-  const resultBox = h('div', { class: 'bench-result' });
-  const recentBox = h('div', { class: 'bench-recent' });
-  const runBtn = h('button', { class: 'primary', text: 'Run Benchmark' });
-  const browseBtn = h('button', { text: 'Browse\u2026', onclick: () => {
-    PDC.browse({ title: 'Choose an output parent folder', start: baseIn.value || st.base || '',
-      pickLabel: 'Use this folder', onPick: (p) => { baseIn.value = p; } });
-  } });
-
-  const currentBench = () => st.catalog.find((b) => b.id === benchSel.value) || st.catalog[0];
-  const refreshDesc = () => {
-    const b = currentBench();
-    clear(desc);
-    if (!b) return;
-    desc.appendChild(h('div', { class: 'bench-title' }, h('b', { text: b.title }),
-      h('span', { class: 'tag', text: b.category })));
-    desc.appendChild(h('div', { class: 'muted small-text', text: b.description }));
-    desc.appendChild(h('div', { class: 'bench-tests', text: 'Exposes: ' + b.what_it_tests }));
-    desc.appendChild(h('div', { class: 'muted small-text',
-      text: b.checks + ' hidden rubric checks \u00b7 deliverables: ' + (b.deliverables || []).join(', ') }));
-  };
-  const fmt = (n) => PDC.fmtInt(n);
-  const scorecard = (run) => {
-    clear(resultBox);
-    if (!run) return;
-    const rub = run.rubric || { passed: 0, total: 0 };
-    const mt = run.model_tests || { passed: 0, total: 0, ran: false, ok: false };
-    const ok = rub.passed === rub.total && mt.ok;
-    const warn = !ok && (rub.passed > 0 || mt.passed > 0);
-    const box = h('div', { class: 'bench-score ' + (ok ? 'ok' : warn ? 'warn' : 'bad') });
-    box.appendChild(h('div', { class: 'bench-score-head' },
-      h('span', { class: 'bench-big', text: rub.passed + '/' + rub.total }),
-      h('span', { class: 'muted', text: ' holdout rubric checks passed' }),
-      h('span', { class: 'tag ' + (ok ? 'ok' : warn ? 'act' : ''), text: ok ? 'PASS' : warn ? 'PARTIAL' : 'FAIL' })));
-    const grid = h('div', { class: 'bench-grid' });
-    const metric = (label, value) => {
-      grid.appendChild(h('div', { class: 'bench-metric' },
-        h('span', { class: 'muted small-text', text: label }),
-        h('b', { text: value })));
-    };
-    metric('Model tests', mt.ran ? (mt.passed + '/' + mt.total + (mt.ok ? ' passed' : ' failed')) : 'none generated');
-    metric('Duration', Number(run.duration || 0).toFixed(1) + 's');
-    metric('Tokens', fmt((run.stats || {}).total_tokens || 0));
-    metric('Calls', fmt((run.stats || {}).calls || 0));
-    metric('Repairs', fmt(run.repair_rounds || 0));
-    metric('Profile', run.profile || 'default');
-    box.appendChild(grid);
-    if (run.svg_preview) {
-      box.appendChild(h('figure', { class: 'bench-svg' },
-        h('img', { src: run.svg_preview, alt: 'SVG drawing produced by the model' }),
-        h('figcaption', { class: 'muted small-text', text: 'Rendered from the generated SVG (sandboxed image, scripts disabled).' })));
-    }
-    const shortcomings = run.shortcomings || [];
-    if (shortcomings.length) {
-      const list = h('ul', { class: 'bench-short' });
-      shortcomings.slice(0, 10).forEach((s) => list.appendChild(h('li', { text: s })));
-      box.appendChild(h('div', { class: 'bench-label', text: 'Shortcomings detected' }));
-      box.appendChild(list);
-    } else {
-      box.appendChild(h('div', { class: 'tip', text: 'No shortcomings: every model test and holdout check passed.' }));
-    }
-    const actions = h('div', { class: 'row gap bench-actions' },
-      h('button', { class: 'primary', text: 'Open Generated Project', onclick: () => {
-        m.close();
-        openProject(run.project_dir, run.profile || '');
-      } }),
-      h('button', { text: 'Copy project path', onclick: () => copyText(run.project_dir) }));
-    box.appendChild(actions);
-    box.appendChild(h('div', { class: 'muted small-text mono bench-path', text: run.project_dir || '' }));
-    if (run.report) {
-      const details = h('details', { class: 'bench-report' },
-        h('summary', { text: 'BENCHMARK_REPORT.md' }),
-        h('div', { class: 'md' }));
-      render(html`<div class="md">${md(run.report)}</div>`, details.lastChild);
-      box.appendChild(details);
-    }
-    resultBox.appendChild(box);
-  };
-  const showRecent = (runs) => {
-    clear(recentBox);
-    if (!runs || !runs.length) return;
-    recentBox.appendChild(h('div', { class: 'bench-label', text: 'Recent runs' }));
-    runs.slice(0, 8).forEach((r) => {
-      const row = h('div', { class: 'bench-recent-row' },
-        h('span', { class: 'tag', text: (r.rubric || {}).passed + '/' + (r.rubric || {}).total }),
-        h('span', { class: 'bench-recent-title', text: (r.title || r.benchmark_id || '') + ' \u00b7 ' + (r.profile || 'default') }),
-        h('span', { class: 'muted small-text', text: (r.started_at || '').replace('T', ' ').slice(0, 19) }));
-      row.addEventListener('click', () => { st.last = r; scorecard(r); });
-      recentBox.appendChild(row);
-    });
-  };
-  const finish = (run) => {
-    st.running = false;
-    st.jobId = 0;
-    runBtn.disabled = false;
-    runBtn.textContent = 'Run Benchmark';
-    st.last = run;
-    statusLine.textContent = 'Finished.';
-    scorecard(run);
-    PDC.api('/api/benchmarks').then((j) => { if (j.ok) showRecent(j.recent || []); });
-  };
-  const poll = () => {
-    clearTimeout(st.timer);
-    PDC.api('/api/benchmarks').then((j) => {
-      if (!j.ok) { statusLine.textContent = j.detail || 'Could not read benchmark status.'; return; }
-      if (j.last_run && st.jobId && j.last_run.job_id === st.jobId) { finish(j.last_run); return; }
-      if (!st.jobId) return;
-      if (!j.job || j.job.id !== st.jobId) {
-        st.running = false;
-        runBtn.disabled = false;
-        runBtn.textContent = 'Run Benchmark';
-        statusLine.textContent = 'The benchmark job ended without a report; see Activity/Chat for the error.';
-        return;
-      }
-      statusLine.textContent = 'Running\u2026 generation and verification can take a few minutes. Watch Activity/Chat for live progress.';
-      st.timer = setTimeout(poll, 1500);
-    }).catch(() => { st.timer = setTimeout(poll, 2500); });
-  };
-  const run = () => {
-    const b = currentBench();
-    if (!b) { PDC.toast('No benchmark selected.', true); return; }
-    if (st.running) return;
-    st.running = true;
-    st.last = null;
-    runBtn.disabled = true;
-    runBtn.textContent = 'Running\u2026';
-    clear(resultBox);
-    statusLine.textContent = 'Starting\u2026';
-    PDC.api('/api/benchmarks/run', {
-      profile: profSel.value, benchmark_id: b.id, base_dir: baseIn.value.trim(),
-    }).then((j) => {
-      if (!j.ok) {
-        st.running = false; runBtn.disabled = false; runBtn.textContent = 'Run Benchmark';
-        statusLine.textContent = j.detail || 'Could not start the benchmark.';
-        PDC.toast(j.detail || 'benchmark did not start', true);
-        return;
-      }
-      st.jobId = j.job;
-      statusLine.textContent = 'Running\u2026 watch Activity/Chat for live progress.';
-      poll();
-    }).catch((e) => {
-      st.running = false; runBtn.disabled = false; runBtn.textContent = 'Run Benchmark';
-      statusLine.textContent = 'Could not start the benchmark: ' + e;
-    });
-  };
-  benchSel.addEventListener('change', () => { refreshDesc(); emit(); });
-  runBtn.addEventListener('click', run);
-
-  const body = h('div', { class: 'bench-wrap' },
-    h('div', { class: 'bench-intro' },
-      h('h4', { text: 'Test a profile against a diagnostic mini-project' }),
-      h('div', { class: 'muted small-text', text: 'Pedacito generates the project with the selected profile, runs the model\u2019s own tests, then runs a hidden deterministic rubric. The generated folder is kept on disk.' })),
-    h('div', { class: 'bench-form' },
-      h('label', { class: 'bench-field' }, h('span', { text: 'Profile / model' }), profSel),
-      h('label', { class: 'bench-field' }, h('span', { text: 'Benchmark task' }), benchSel)),
-    desc,
-    h('label', { class: 'bench-field' }, h('span', { text: 'Output parent directory' }),
-      h('div', { class: 'row gap' }, baseIn, browseBtn)),
-    h('div', { class: 'row gap bench-runrow' }, runBtn, statusLine),
-    resultBox, recentBox);
-  const m = PDC.modal('Model Benchmark Runner', body, [{ label: 'Close' }], { wide: true });
-  PDC.api('/api/benchmarks').then((j) => {
-    if (!j.ok) { statusLine.textContent = j.detail || 'Could not load benchmarks.'; return; }
-    st.catalog = j.benchmarks || [];
-    st.profiles = j.profiles || [];
-    st.profileModels = S.status.profile_models || {};
-    st.base = j.default_base_dir || '';
-    baseIn.value = st.base;
-    clear(benchSel);
-    st.catalog.forEach((b) => benchSel.appendChild(h('option', { value: b.id, text: b.title })));
-    clear(profSel);
-    const active = S.status.profile || '';
-    const names = st.profiles;
-    profSel.appendChild(h('option', { value: '', text: '(default' + (S.status.default_profile ? ': ' + S.status.default_profile : '') + ')' }));
-    names.forEach((p) => profSel.appendChild(h('option', { value: p,
-      text: p + (st.profileModels[p] ? ' \u00b7 ' + st.profileModels[p] : '') })));
-    if (active && names.includes(active)) profSel.value = active;
-    if (!st.catalog.length) { statusLine.textContent = 'No benchmarks are available.'; return; }
-    benchSel.value = st.catalog[0].id;
-    refreshDesc();
-    showRecent(j.recent || []);
-    if (j.last_run) scorecard(j.last_run);
-  }).catch(() => { statusLine.textContent = 'Could not load the benchmark catalog.'; });
-}
 PDC.openBenchmarks = openBenchmarks;
 
 // ------------------------------------------------------------------- arena ---
@@ -2503,6 +2308,7 @@ function isCssScheme(name) { return CSS_SCHEMES.indexOf(name) >= 0; }
 // cosmetic, so the project is never reloaded for it. If the write fails (no
 // user config file yet, server gone), the choice stays browser-local.
 let lastServerTheme = null;
+let lastServerHighContrast = null;
 function applyTheme(t, userPick) {
   if (!t) return;
   // A CSS-native scheme is taking over: drop any engine inline tokens and
@@ -2607,6 +2413,27 @@ function clearThemeTokens() {
 // Theme Manager pick/save/delete, which always switches to the engine palette.
 function applyThemePayload(payload, explicitEngine) {
   if (!payload || !payload.themes) return;
+  paintThemePayload(payload, explicitEngine);
+  applyHighContrast(payload);
+}
+
+// The universal high-contrast mode (WCAG AAA). The server computes the
+// transformed ten tokens for the active palette; they are laid over whatever
+// paint the palette chose, so CSS-native schemes get the same treatment.
+// Off means the attribute and the overlay are both removed.
+function applyHighContrast(payload) {
+  const root = document.documentElement;
+  if (!payload.high_contrast) {
+    root.removeAttribute('data-high-contrast');
+    return;
+  }
+  root.setAttribute('data-high-contrast', 'true');
+  const painted = root.dataset.themeName || '';
+  const tokens = (payload.high_contrast_tokens || {})[painted];
+  if (tokens) applyThemeTokens(tokens, painted);
+}
+
+function paintThemePayload(payload, explicitEngine) {
   const active = payload.active_theme;
   const tokens = payload.themes[active];
   if (!tokens) return;
@@ -2633,15 +2460,20 @@ function applyThemePayload(payload, explicitEngine) {
   // so let their app.css blocks paint the full palette instead of the
   // flattened token derivation; only custom palettes use inline tokens.
   if (isCssScheme(active)) {
+    // A CSS-native selection paints the saved gui_theme, the same scheme the
+    // Theme Manager labels Active, unless an explicit engine pick says otherwise.
+    const css = (!explicitEngine && isCssScheme(payload.gui_theme)) ? payload.gui_theme : active;
     clearThemeTokens();
-    if (active === 'slate') document.documentElement.removeAttribute('data-theme');
-    else document.documentElement.setAttribute('data-theme', active);
+    if (css === 'slate') document.documentElement.removeAttribute('data-theme');
+    else document.documentElement.setAttribute('data-theme', css);
+    document.documentElement.dataset.themeName = css;
+    try { localStorage.setItem('pedacito_theme', css); } catch (err) {}
   } else {
     applyThemeTokens(tokens, active);
     document.documentElement.removeAttribute('data-theme');
+    document.documentElement.dataset.themeName = active;
+    try { localStorage.setItem('pedacito_theme', active); } catch (err) {}
   }
-  document.documentElement.dataset.themeName = active;
-  try { localStorage.setItem('pedacito_theme', active); } catch (err) {}
 }
 
 function loadActiveTheme() {
@@ -2650,6 +2482,19 @@ function loadActiveTheme() {
     return j;
   }).catch(() => null);
 }
+
+// Turn the universal high-contrast mode on or off (config + shared themes.json
+// flag, via the server), repaint, and resync the state poll.
+function setHighContrast(on) {
+  return PDC.api('/api/themes/high-contrast', { on: !!on }).then((j) => {
+    if (j && j.ok) {
+      applyThemePayload(j);
+      if (PDC.refreshState) PDC.refreshState();
+    }
+    return j;
+  }).catch(() => null);
+}
+PDC.setHighContrast = setHighContrast;
 
 function expandThemeHex(value) {
   let text = String(value || '').trim();
@@ -2689,8 +2534,10 @@ function showThemeManager(initial) {
           : (isCssScheme(initial.active_theme) ? 'css' : 'engine'))),
     cssActive: '',
   };
+  // gui_theme (the server's saved scheme) labels the CSS-native Active pill.
   st.cssActive = st.mode === 'css'
-    ? (marker0 || attr0 || initial.active_theme || 'slate') : '';
+    ? (isCssScheme(initial.gui_theme) ? initial.gui_theme
+      : (marker0 || attr0 || initial.active_theme || 'slate')) : '';
   const grid = h('div', { class: 'theme-grid', id: 'themeGrid' });
   const editor = h('div', { class: 'theme-editor' });
   const status = h('div', { class: 'theme-status', id: 'themeStatus' });
@@ -2759,6 +2606,14 @@ function showThemeManager(initial) {
     st.cssActive = name;
     renderGrid();
     say('Active: ' + ((CSS_SCHEME_META[name] || {}).label || name), 'ok');
+    // applyTheme() wiped the inline high-contrast tokens. When WCAG AAA mode
+    // is on (data-high-contrast="true", matching the checked checkbox), fetch
+    // the shared theme payload and re-apply the transformed tokens for the
+    // just-painted scheme, so re-clicking (or switching) a theme name never
+    // silently turns high contrast off.
+    if (document.documentElement.getAttribute('data-high-contrast') === 'true') {
+      loadActiveTheme();
+    }
   }
 
   function selectTheme(name) {
@@ -2774,7 +2629,13 @@ function showThemeManager(initial) {
       nameInp.value = st.builtin.has(selected) ? '' : selected;
       syncInputs(st.draft);
       applyThemePayload(j, true);
-      st.mode = 'engine';
+      if (isCssScheme(st.active)) {
+        lastServerTheme = j.gui_theme || st.active;
+        st.mode = 'css';
+        st.cssActive = st.active;
+      } else {
+        st.mode = 'engine';
+      }
       renderGrid();
       delBtn.disabled = st.builtin.has(selected);
       say('Active: ' + selected + (st.project ? ' (project override)' : ''), 'ok');
@@ -2898,11 +2759,31 @@ function showThemeManager(initial) {
       }
     } });
 
+  const hcChk = h('input', { type: 'checkbox', id: 'themeHighContrast',
+    checked: !!initial.high_contrast });
+  hcChk.addEventListener('change', () => {
+    const on = !!hcChk.checked;
+    say(on ? 'Turning on high contrast\u2026' : 'Turning off high contrast\u2026');
+    setHighContrast(on).then((j) => {
+      if (!j || !j.ok) {
+        hcChk.checked = !on;
+        say((j && j.detail) || 'Could not change high contrast.', 'err');
+        return;
+      }
+      st.themes = j.themes || st.themes;
+      applyThemePayload(j, st.mode === 'engine');
+      say('High contrast ' + (on ? 'on' : 'off') + ' \u2014 WCAG AAA for every theme.', 'ok');
+    });
+  });
+  const hcRow = h('label', { class: 'chk theme-hc', title: 'WCAG AAA contrast for any theme (GUI and TUI)' },
+    hcChk, ' ', PDC.t('gui.theme.high_contrast', null, 'High contrast (WCAG AAA)'));
+
   const content = h('div', {},
     h('div', { class: 'theme-hint',
       text: 'GUI schemes paint their full crafted palette and save as gui_theme. '
         + 'Presets and custom palettes are shared with the terminal TUI. '
         + 'Edit any of the ten colors for a live preview.' }),
+    hcRow,
     grid,
     h('div', { class: 'theme-hint', text: 'Active palette \u2014 ten shared tokens' }),
     editor,
@@ -2917,8 +2798,9 @@ function showThemeManager(initial) {
   renderGrid();
   if (!st.builtin.has(selected)) nameInp.value = selected;
   delBtn.disabled = st.builtin.has(selected);
-  if (st.project) say('Active: ' + st.active + ' (project override)', 'ok');
-  else say('Active: ' + st.active, 'ok');
+  const activeName = st.mode === 'css' && st.cssActive ? st.cssActive : st.active;
+  if (st.project) say('Active: ' + activeName + ' (project override)', 'ok');
+  else say('Active: ' + activeName, 'ok');
 }
 PDC.openThemes = openThemeManager;
 
@@ -3017,6 +2899,23 @@ function imageGenDialog() {
     type: 'text',
     placeholder: PDC.t('gui.image.negative_ph', null, 'Optional negative prompt (what to avoid)'),
   });
+  const seamlessGuidance = PDC.t(
+    'gui.image.seamless_guidance', null,
+    'seamless tileable texture, edge-to-edge, no visible borders or seams, repeating pattern, seamlessly wrapping edges');
+  const presetSel = h('select', { id: 'imgGenPreset' });
+  [
+    ['', PDC.t('gui.image.preset_none', null, 'None')],
+    ['seamless', PDC.t('gui.image.preset_seamless', null, 'Seamless tileable texture')],
+  ].forEach(([value, text]) => presetSel.appendChild(h('option', { value, text })));
+  presetSel.addEventListener('change', () => {
+    if (presetSel.value !== 'seamless') return;
+    if (!tileChk.checked) { tileChk.checked = true; paintPreview(); }
+    const current = (promptEl.value || '').trim();
+    if (current.toLowerCase().indexOf('seamless tileable') >= 0
+        || current.toLowerCase().indexOf(seamlessGuidance.toLowerCase()) >= 0) return;
+    promptEl.value = (current ? current.replace(/[.,\s]+$/, '') + '. ' : '')
+      + seamlessGuidance;
+  });
   const profSel = h('select', { id: 'imgGenProfile' });
   if (imgProfiles.length) {
     imgProfiles.forEach((n) => {
@@ -3046,6 +2945,23 @@ function imageGenDialog() {
     spellcheck: false,
     placeholder: PDC.t('gui.image.out_ph', null, 'Optional save path (e.g. assets/hero.png)'),
   });
+  const tileChk = h('input', { id: 'imgGenTilePreview', type: 'checkbox' });
+  const tileGrid = h('div', { class: 'img-gen-tile-grid', id: 'imgGenTileGrid', hidden: true });
+  const tileImgs = [];
+  for (let i = 0; i < 4; i += 1) {
+    const tile = h('img', {
+      alt: PDC.t('gui.image.tile_preview_alt', null, '2x2 tiled texture preview'),
+    });
+    tileImgs.push(tile);
+    tileGrid.appendChild(tile);
+  }
+  const tileToggle = h('label', {
+    class: 'img-gen-toggle',
+    title: PDC.t('gui.image.tile_preview_title', null,
+      'Repeat the image 2x2 to check whether opposite edges meet without a seam'),
+  }, tileChk, h('span', {
+    text: PDC.t('gui.image.tile_preview', null, '2x2 tile preview'),
+  }));
 
   const statusEl = h('div', { class: 'img-gen-status muted small-text' });
   const previewWrap = h('div', { class: 'img-gen-preview', hidden: true });
@@ -3053,6 +2969,14 @@ function imageGenDialog() {
   const metaRow = h('div', { class: 'img-gen-meta' });
   const metaText = h('span', { class: 'mono small-text grow' });
   let lastRelPath = '';
+  let lastImageSrc = '';
+  const paintPreview = () => {
+    const tiled = !!tileChk.checked && !!lastImageSrc;
+    previewImg.hidden = tiled;
+    tileGrid.hidden = !tiled;
+    if (tiled) tileImgs.forEach((im) => { im.src = lastImageSrc; });
+  };
+  tileChk.addEventListener('change', paintPreview);
   const copyBtn = h('button', {
     type: 'button',
     class: 'small',
@@ -3072,6 +2996,7 @@ function imageGenDialog() {
   metaRow.appendChild(metaText);
   metaRow.appendChild(copyBtn);
   previewWrap.appendChild(previewImg);
+  previewWrap.appendChild(tileGrid);
   previewWrap.appendChild(metaRow);
 
   const field = (label, el) => h('label', { class: 'img-gen-field' },
@@ -3084,10 +3009,12 @@ function imageGenDialog() {
     h('div', { class: 'img-gen-grid' },
       field(PDC.t('gui.image.profile_label', null, 'Image profile'), profSel),
       field(PDC.t('gui.image.size_label', null, 'Size'), sizeSel),
+      field(PDC.t('gui.image.preset_label', null, 'Preset'), presetSel),
       field(PDC.t('gui.image.steps_label', null, 'Steps (optional)'), stepsEl),
       field(PDC.t('gui.image.seed_label', null, 'Seed (optional)'), seedEl),
     ),
     field(PDC.t('gui.image.out_label', null, 'Save path (optional)'), outEl),
+    tileToggle,
     statusEl,
     previewWrap,
   );
@@ -3114,6 +3041,7 @@ function imageGenDialog() {
     if (!isNaN(seedVal)) payload.seed = seedVal;
     const outVal = (outEl.value || '').trim();
     if (outVal) payload.output_path = outVal;
+    if (presetSel.value) payload.preset = presetSel.value;
 
     busy = true;
     statusEl.textContent = PDC.t('gui.image.generating', null, 'Generating image\u2026');
@@ -3134,9 +3062,14 @@ function imageGenDialog() {
       const lat = j.elapsed_s != null ? (Number(j.elapsed_s).toFixed(2) + 's') : '';
       const bits = [lastRelPath, dims, lat, j.model || ''].filter(Boolean);
       metaText.textContent = bits.join(' \u00B7 ');
-      previewImg.src = j.url + (j.url.indexOf('?') >= 0 ? '&' : '?') + '_t=' + Date.now();
+      const bust = (j.url.indexOf('?') >= 0 ? '&' : '?') + '_t=' + Date.now();
+      lastImageSrc = j.url + bust;
+      previewImg.src = lastImageSrc;
+      paintPreview();
       previewWrap.hidden = false;
-      statusEl.textContent = PDC.t('gui.image.done', { path: lastRelPath }, 'Saved to ' + lastRelPath);
+      let doneText = PDC.t('gui.image.done', { path: lastRelPath }, 'Saved to ' + lastRelPath);
+      if (j.vram_handoff) doneText += ' \u00B7 ' + j.vram_handoff;
+      statusEl.textContent = doneText;
       statusEl.className = 'img-gen-status ok small-text';
       refreshState();
     }).catch(() => {
@@ -3844,8 +3777,13 @@ function ProfileSelect(props) {           // header dropdown; uncontrolled
   const ref = useRef(null);
   useEffect(() => {                       // sync only when it truly differs,
     const el = ref.current;                // and never while it is open/focused
-    if (el && el.value !== active && document.activeElement !== el) el.value = active;
-  }, [active, profiles.join(',')]);
+    if (!el) return;
+    const tabChanged = el.dataset.session !== S.activeSessionId;
+    if (tabChanged || (el.value !== active && document.activeElement !== el)) {
+      el.value = active;
+      el.dataset.session = S.activeSessionId;
+    }
+  }, [active, profiles.join(','), S.activeSessionId]);
   return html`
     <select id="profile" ref=${ref} title="active model profile -- switch it any time"
             disabled=${!!props.busy && !!s.root}
@@ -3857,6 +3795,64 @@ function ProfileSelect(props) {           // header dropdown; uncontrolled
                             title=${o.title}>${o.label}</option>`;
       })}
     </select>`;
+}
+
+function ThinkingSelect(props) {
+  const s = S.status || {};
+  const spec = s.thinking_spec || {};
+  const mode = spec.mode || 'none';
+  const options = Array.isArray(spec.options) ? spec.options : [];
+  const disabled = mode === 'none' || !options.length;
+  const rawCur = String(s.thinking_effective || s.thinking_level || 'default').toLowerCase();
+  const current = disabled ? 'none' : (options.indexOf(rawCur) >= 0 ? rawCur : 'default');
+  const maxLvl = String(s.max_thinking_level || 'high').toLowerCase();
+  const THINKING_RANK = { off: 0, on: 1, low: 1, medium: 2, high: 3, xhigh: 4 };
+  const uiHint = String(spec.ui_hint || '').trim();
+  const baseTitle = disabled
+    ? PDC.t('gui.thinking.na_title', null, 'Thinking controls are not available for this model (mode: none).')
+    : PDC.t('gui.thinking.title', { max: thinkingLevelLabel(maxLvl) },
+        'Session thinking level (applies to this tab without modifying your saved profile). Max ceiling: ' + thinkingLevelLabel(maxLvl) + '.');
+  const title = uiHint ? (baseTitle + '\n' + uiHint) : baseTitle;
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const tabChanged = el.dataset.session !== S.activeSessionId;
+    if (tabChanged || (el.value !== current && document.activeElement !== el)) {
+      el.value = current;
+      el.dataset.session = S.activeSessionId;
+    }
+  }, [current, options.join(','), mode, S.activeSessionId]);
+  return html`
+    <label class=${'chip thinking-control' + (disabled ? ' disabled' : '')}
+           id="topbarThinkingControl" title=${title}>
+      <span class="muted small-text">${PDC.t('gui.thinking.short', null, 'Think')}</span>
+      <select id="topbarThinkingSelect" ref=${ref}
+              aria-label=${PDC.t('gui.thinking.label', null, 'Thinking')}
+              title=${title}
+              value=${current}
+              disabled=${disabled || !!props.busy}
+              onchange=${(e) => { if (!disabled) setThinkingLevel(e.target.value); }}>
+        ${disabled
+          ? html`<option value="none">${PDC.t('gui.thinking.na', null, 'N/A')}</option>`
+          : options.map((lvl) => {
+              const clamped = THINKING_RANK[lvl] !== undefined
+                && THINKING_RANK[maxLvl] !== undefined
+                && THINKING_RANK[lvl] > THINKING_RANK[maxLvl];
+              const optLabel = clamped
+                ? PDC.t('gui.thinking.clamped_option',
+                    { level: thinkingLevelLabel(lvl), max: thinkingLevelLabel(maxLvl) },
+                    thinkingLevelLabel(lvl) + ' (\u2192 ' + thinkingLevelLabel(maxLvl) + ')')
+                : thinkingLevelLabel(lvl);
+              const optTitle = clamped
+                ? PDC.t('gui.thinking.clamped_option_title',
+                    { level: thinkingLevelLabel(lvl), max: thinkingLevelLabel(maxLvl) },
+                    'Clamped to max_thinking_level: ' + thinkingLevelLabel(maxLvl))
+                : undefined;
+              return html`<option key=${lvl} value=${lvl} title=${optTitle}>${optLabel}</option>`;
+            })}
+      </select>
+    </label>`;
 }
 
 // ------------------------------------------------- calibration & telemetry ---
@@ -4015,6 +4011,7 @@ function TopBar() {
         <label class="tb-label" for="profile">${PDC.t('gui.profile', null, 'Profile')}</label>
         <${ProfileSelect} busy=${j} peek=${peekOn ? S.peek : null}
                           onChange=${(name) => switchProfile(name)} />
+        <${ThinkingSelect} busy=${j} />
         ${lw ? html`<span class="chip lease-wait" id="leaseWaitPill"
               title=${PDC.t('gui.lease_wait_title', null, 'This tab is queued behind another session\u2019s GPU lease.')}>
           <i class="dot busy"></i>
@@ -4035,12 +4032,11 @@ function TopBar() {
               onClick=${() => { if (s.root && !j) checkModel(); }}>
           <i class=${'dot ' + (j ? 'busy' : s.model_ok === true ? 'ok' : s.model_ok === false ? 'bad' : 'idle')}></i>
           <b>${s.needs_setup ? PDC.t('gui.no_model', null, 'no model selected') : (s.model || (s.root ? '\u2014' : PDC.t('gui.no_model', null, 'no model selected')))}</b>
-          ${s.model && !s.needs_setup ? html`<span class="tag ${s.disable_thinking ? '' : 'act'}"
-            title=${s.disable_thinking ? PDC.t('gui.thinking_off_title', null, 'thinking is disabled for this profile (disable_thinking = true)')
-                                       : PDC.t('gui.thinking_on_title', null, 'thinking is allowed (disable_thinking = false) \u2014 turn it off in Settings \u2192 Profiles')}>${s.disable_thinking ? PDC.t('gui.no_think', null, 'no-think') : PDC.t('gui.thinking', null, 'thinking')}</span>` : null}
         </span>
         <${HardwareBadge} />
-        ${!s.root ? html`<span class="chip" id="workspaceChip"
+        ${!S.statusLoaded ? html`<span class="chip" id="workspaceChip" aria-live="polite">
+          <b>${PDC.t('gui.opening_workspace', null, 'Opening workspace\u2026')}</b>
+        </span>` : !s.root ? html`<span class="chip" id="workspaceChip"
               title=${PDC.t('gui.scratchpad_title', null, 'Questions run on the selected profile in a scratchpad until you open or create a project')}>
           <b>${PDC.t('gui.scratchpad_label', null, s.workspace_label || 'Workspace: Scratchpad (no project open)')}</b>
         </span>` : null}
@@ -4130,152 +4126,6 @@ function Menu(props) {
 function MenuItem(props) {
   return html`<button class="menuitem" disabled=${!!props.disabled} title=${props.title || ''}
                        onClick=${() => { if (!props.disabled) props.action(); }}>${props.label}</button>`;
-}
-
-// ---------------------------------------------------------------- how tab ----
-function PathBadges(props) {
-  const parts = String(props.text || '').split(/\s*→\s*/);
-  return html`<span class="how-path">${parts.map((p, i) =>
-    html`<span key=${i} class="how-step">${p}</span>`)}</span>`;
-}
-
-function CopyBlock(props) {
-  return html`<div class=${'how-cmd' + (props.lang ? ' ' + props.lang : '')}>
-    <pre><code>${props.text}</code></pre>
-    <button class="ghost small" title="copy to the clipboard"
-            onClick=${() => copyText(props.text)}>Copy</button>
-  </div>`;
-}
-
-function HowFlags(props) {
-  const flags = props.flags || [];
-  const common = props.common || [];
-  if (!flags.length && !common.length) return null;
-  return html`<details class="how-flags">
-    <summary>Flags (${flags.length}${common.length ? ' + ' + common.length + ' common' : ''})</summary>
-    <ul>
-      ${flags.map((f, i) => html`<li key=${'f' + i}><code>${f.flag}</code>: ${f.help}</li>`)}
-      ${common.length ? html`<li class="muted"><b>Common project flags</b></li>` : null}
-      ${common.map((f, i) => html`<li key=${'c' + i}><code>${f.flag}</code>: ${f.help}</li>`)}
-    </ul>
-  </details>`;
-}
-
-function HowAnswer(props) {
-  const r = props.r || {};
-  const M = r.matches || {};
-  const gui = M.gui || [], cli = M.cli || [], settings = M.settings || [];
-  return html`<div class="how-answer">
-    <div class="how-meta">
-      <span class=${'tag ' + (r.used_model ? 'act' : '')}>${r.used_model ? 'model synthesis' : 'deterministic reference'}</span>
-      ${r.model_error ? html`<span class="muted small-text">model skipped: ${r.model_error}</span>` : null}
-    </div>
-    ${r.used_model && r.answer ? html`<div class="how-model md">${md(r.answer)}</div>` : null}
-    ${gui.length ? html`<section class="how-sec">
-      <h4>In the GUI</h4>
-      ${gui.map((item, i) => html`<div key=${'g' + i} class="how-card">
-        <div class="how-card-title">${item.title}</div>
-        <div class="how-desc">${item.summary}</div>
-        ${(item.steps || []).map((s, n) => html`<div key=${n} class="how-step-row">
-          <${PathBadges} text=${s} /></div>`)}
-      </div>`)}
-    </section>` : null}
-    ${cli.length ? html`<section class="how-sec">
-      <h4>In the Terminal (CLI)</h4>
-      ${cli.map((item, i) => html`<div key=${'c' + i} class="how-card">
-        <div class="how-card-title"><code>pedacito ${item.name}</code></div>
-        <div class="how-desc">${item.summary}</div>
-        <div class="muted small-text"><code>${item.usage}</code></div>
-        ${(item.examples || []).map((ex, n) => html`<${CopyBlock} key=${n} text=${ex} lang="sh" />`)}
-        <${HowFlags} flags=${item.flags} common=${item.common ? (r.common_flags || []) : []} />
-      </div>`)}
-    </section>` : null}
-    ${settings.length ? html`<section class="how-sec">
-      <h4>Relevant Settings (<code>config.toml</code>)</h4>
-      ${settings.map((item, i) => html`<div key=${'s' + i} class="how-card">
-        <div class="how-card-title"><code>${item.key}</code>
-          <span class="tag">${item.default_text}</span></div>
-        <div class="how-desc">${item.help}</div>
-        <div class="how-step-row"><${PathBadges} text=${item.gui} /></div>
-        <div class="row how-actions">
-          <button class="small" onClick=${() => openSetting(item.key)}>Open in Settings</button>
-          ${item.profile_gui ? html`<span class="muted small-text">${item.profile_gui}</span>` : null}
-        </div>
-        <${CopyBlock} text=${item.toml} lang="toml" />
-      </div>`)}
-    </section>` : null}
-    ${!gui.length && !cli.length && !settings.length ? html`
-      <div class="tip">No reference item matched that question. Try one of the
-      topic chips above, or ask about a command, a GUI panel, or a setting
-      name.</div>` : null}
-  </div>`;
-}
-
-function HowPane() {
-  const hw = S.how;
-  return html`<div id="howPane">
-    <div class="how-hero">
-      <div class="how-lede">Ask how to do anything in the CLI, where a feature
-        lives in the GUI, or what a setting does. This drawer never touches your
-        coding thread, and the reference answer works without a model.</div>
-      <div class="how-chips">
-        ${HOW_TOPICS.map((t, i) => html`<button key=${i} class="how-chip"
-          onClick=${() => askHow(t[1])}>${t[0]}</button>`)}
-      </div>
-      <label class="chk how-model"><input type="checkbox" checked=${hw.useModel}
-        onchange=${(e) => { S.how.useModel = e.target.checked; emit(); }} />
-        Use model synthesis when a model server is reachable (falls back to the
-        built-in reference automatically)</label>
-    </div>
-    ${hw.query ? html`<div class="how-question"><span class="tag">question</span>
-      <b>${hw.query}</b></div>` : null}
-    ${hw.loading ? html`<div class="tip">Searching the CLI, GUI navigation and
-      settings reference…</div>` : null}
-    ${hw.error ? html`<div class="note-box err">${hw.error}</div>` : null}
-    ${hw.answer && !hw.loading ? html`<${HowAnswer} r=${hw.answer} />` : null}
-  </div>`;
-}
-
-// The ? Help drawer: an ephemeral side panel above the composer. Esc closes
-// it and focus returns to the ? Help button. It owns its own question input,
-// so the composer draft is never read or written here.
-function HelpDrawer() {
-  const inRef = useRef(null);
-  useEffect(() => {
-    const onKey = (e) => {
-      if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); helpClose(); }
-    };
-    document.addEventListener('keydown', onKey);
-    if (inRef.current) inRef.current.focus();
-    return () => {
-      document.removeEventListener('keydown', onKey);
-      const active = document.activeElement;
-      if (!active || active === document.body || (active.closest && active.closest('#helpDrawer'))) {
-        const btn = $('helpBtn');
-        if (btn) btn.focus();
-      }
-    };
-  }, []);
-  const label = PDC.t('gui.help.close', null, 'Close help (Esc)');
-  return html`<section id="helpDrawer" class="help-drawer" role="dialog" aria-modal="false"
-      aria-labelledby="helpTitle">
-    <div class="help-head">
-      <b id="helpTitle">? ${PDC.t('gui.help.title', null, 'Help')}</b>
-      <span class="muted small-text grow">${PDC.t('gui.help.subtitle', null, 'Answers stay out of this chat thread.')}</span>
-      <button class="ghost small" onClick=${clearHow}>${PDC.t('gui.clear', null, 'Clear')}</button>
-      <button class="small" title=${label} aria-label=${label} onClick=${helpClose}>\u00d7</button>
-    </div>
-    <div class="help-ask">
-      <input ref=${inRef} id="helpInput" type="text" spellcheck="false" autocomplete="off"
-             aria-label=${PDC.t('gui.help.input_label', null, 'Ask about pedacito')}
-             placeholder=${PDC.t('gui.help.placeholder', null, 'e.g. how do I disable thinking?')}
-             defaultValue=${S.how.draft || ''}
-             oninput=${(e) => { S.how.draft = e.target.value; }}
-             onkeydown=${(e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); askHow(S.how.draft); } }} />
-      <button class="small primary" onClick=${() => askHow(S.how.draft)}>${PDC.t('gui.help.ask', null, 'Ask')}</button>
-    </div>
-    <div class="help-body"><${HowPane} /></div>
-  </section>`;
 }
 
 // ------------------------------------------------------------------- chat ----
@@ -4389,6 +4239,7 @@ function WorkspacePane() {
     .concat(S.ws.pages.length ? [['preview', '\uD83C\uDF10 ' + PDC.t('gui.panel.preview', null, 'Preview')]] : [])
     .concat([['prompt', '\uD83E\uDDEA ' + PDC.t('gui.panel.prompt', null, 'Prompt')],
              ['trace', '\u2315 ' + PDC.t('gui.panel.trace', null, 'Trace')],
+              ['campaign', '\u2691 ' + PDC.t('gui.panel.campaign', null, 'Campaign')],
              ['backups', PDC.t('gui.panel.backups', null, 'Backups')],
              ['logs', PDC.t('gui.panel.logs', null, 'Logs')]]);
   let tab = S.ws.tab;
@@ -4425,11 +4276,15 @@ function WorkspacePane() {
                     onClick=${() => setWsTab(k)}>${lbl}</button>`)}
         </div>
         <span class="muted small-text grow ws-sub">
-          ${tab === 'files' ? (s.root ? PDC.fmtInt(S.ws.indexed.length) + ' of ' + PDC.fmtInt(all.length) + ' files indexed' : 'no project open')
+          ${tab === 'files' ? (!S.statusLoaded ? PDC.t('gui.opening_workspace', null, 'Opening workspace\u2026')
+            : !s.root ? 'no project open'
+            : S.ws.loading ? PDC.t('gui.indexing_files', { n: PDC.fmtInt(all.length) }, 'indexing {n} files\u2026')
+            : PDC.fmtInt(S.ws.indexed.length) + ' of ' + PDC.fmtInt(all.length) + ' files indexed')
           : tab === 'backups' ? 'undo a Task/Edit or Auto write'
           : tab === 'runner' ? 'preview + one-click commands'
           : tab === 'prompt' ? PDC.t('gui.prompt.subtitle', null, 'read-only \\u00b7 hashes and counts, no prompt text')
           : tab === 'trace' ? PDC.t('gui.trace.subtitle', null, 'live \u00b7 spans, timings, prompts, KV cache')
+          : tab === 'campaign' ? PDC.t('gui.campaign.subtitle', null, 'live \u00b7 DAG, leases, spend, operator actions')
           : tab === 'preview' ? 'read-only \\u00B7 reloads when a run finishes'
           : 'live output'}
         </span>
@@ -4448,7 +4303,8 @@ function WorkspacePane() {
           <button class="small" disabled=${S.ws.loading || !s.root} title="rescan the project folder"
                   onClick=${() => loadFiles(true)}>\u27F3</button>
         </div>
-        ${!s.root ? html`<div class="tip">Open a project to browse its files.</div>`
+        ${!S.statusLoaded ? html`<div class="tip">${PDC.t('gui.opening_workspace', null, 'Opening workspace\u2026')}</div>`
+        : !s.root ? html`<div class="tip">Open a project to browse its files.</div>`
         : S.ws.loading && !all.length ? html`<div class="tip">Scanning the workspace\u2026</div>`
         : !shown.length ? html`<div class="tip">${all.length ? 'No file matches the filter.' : 'No files found.'}</div>`
         : html`<div class="ws-list">${shown.map(fileRow)}</div>`}
@@ -4532,6 +4388,9 @@ function WorkspacePane() {
       </div>
       <div class="ws-body" id="wsTrace" hidden=${tab !== 'trace'}>
         ${tab === 'trace' ? html`<${TraceTab} />` : null}
+      </div>
+      <div class="ws-body" id="wsCampaign" hidden=${tab !== 'campaign'}>
+        ${tab === 'campaign' ? html`<${CampaignTab} />` : null}
       </div>
       <div class="ws-body" id="wsPrompt" hidden=${tab !== 'prompt'}>
         <div class="ws-tools">
@@ -4631,65 +4490,6 @@ function diffMode() {
   return S.ui.diffOpen ? 'expanded' : 'collapsed';
 }
 
-// ---- Non-blocking Security Notice banner -----------------------------------
-// Shown above the workspace whenever /api/state reports unacknowledged
-// secrets or unignored sensitive files. It never blocks the composer: every
-// action is an explicit HTTP call, and Dismiss hides it for this page session.
-function SecurityBanner() {
-  const sec = S.status.security || {};
-  const findings = sec.findings || [];
-  const files = sec.unignored_sensitive_files || [];
-  if ((!findings.length && !files.length) || S.ui.securityDismissed) return null;
-  const ack = (fingerprint) => {
-    PDC.api('/api/security/ack', { fingerprints: [fingerprint] })
-      .then(refreshState, () => PDC.toast('Could not acknowledge that finding.', true));
-  };
-  const ackAll = () => {
-    PDC.api('/api/security/ack', { all: true })
-      .then(refreshState, () => PDC.toast('Could not acknowledge findings.', true));
-  };
-  const gitignore = () => {
-    PDC.api('/api/security/gitignore', {})
-      .then((j) => { PDC.toast('Added ' + ((j.added || []).join(', ') || '.env') + ' to .gitignore.'); refreshState(); },
-        () => PDC.toast('Could not update .gitignore.', true));
-  };
-  return html`
-    <div id="securityNotice" role="status" aria-live="polite">
-      <div class="security-head">
-        <span>\u26A0 ${PDC.t('gui.security.title', null, 'Security Notice')}</span>
-        <span class="grow">${PDC.t('gui.security.desc', null, 'Potential credentials are present in this workspace. Nothing was sent or changed without your choice.')}</span>
-        <button class="ghost small" title=${PDC.t('gui.security.dismiss_title', null, 'dismiss this notice for now')}
-                onClick=${() => { S.ui.securityDismissed = true; emit(); }}>${PDC.t('gui.dismiss', null, 'Dismiss')}</button>
-      </div>
-      ${findings.length ? html`
-        <ul class="security-list">
-          ${findings.map((f) => html`
-            <li key=${f.fingerprint} class="security-row">
-              <code>${f.file}:${f.line}</code>
-              <span class="mask">[${f.kind}] ${f.masked_preview}</span>
-              <button class="small" title=${PDC.t('gui.security.ack_title', null, 'ignore this exact key from now on')}
-                      onClick=${() => ack(f.fingerprint)}>${PDC.t('gui.security.ack', null, 'Acknowledge (Ignore)')}</button>
-            </li>`)}
-        </ul>
-        ${findings.length > 1 ? html`
-          <div class="security-actions">
-            <button class="small" onClick=${ackAll}>${PDC.t('gui.security.ack_all', { count: findings.length }, 'Acknowledge all (' + findings.length + ')')}</button>
-          </div>` : null}` : null}
-      ${files.length ? html`
-        <ul class="security-list">
-          ${files.map((f) => html`
-            <li key=${'file:' + f.file} class="security-row">
-              <code>${f.file}</code>
-              <span class="mask">${f.kind === 'unignored_env' ? PDC.t('gui.security.unignored_env', null, 'environment secrets file is not ignored by .gitignore') : PDC.t('gui.security.unignored_cred', null, 'credential file is not ignored by .gitignore')}</span>
-            </li>`)}
-        </ul>` : null}
-      ${(sec.unignored_env || []).length ? html`
-        <div class="security-actions">
-          <button class="small primary" onClick=${gitignore}>${PDC.t('gui.security.add_gitignore', null, 'Add .env to .gitignore')}</button>
-        </div>` : null}
-    </div>`;
-}
-
 // ---- Non-blocking Update notice (pedacito.update) ---------------------------
 // A slim, dismissible banner when the startup check found a newer release on
 // PyPI. Update streams the detected upgrade command into a small output
@@ -4774,78 +4574,6 @@ function UpdateBanner() {
     </div>`;
 }
 
-function PopoutAgents() {
-  useEffect(() => {
-    let alive = true;
-    const poll = () => {
-      PDC.api('/api/agents').then((j) => {
-        if (!alive || !j || !j.ok) return;
-        S.ui.popoutAgents = j.agents || [];
-        emit();
-      }, () => {});
-    };
-    poll();
-    const t = setInterval(poll, 3000);
-    return () => { alive = false; clearInterval(t); };
-  }, []);
-  const rows = S.ui.popoutAgents || [];
-  const enc = (sid) => encodeURIComponent(sid);
-  const act = (sid, verb, payload, okText) => PDC.api('/api/agents/' + enc(sid) + '/' + verb, payload)
-    .then((j) => { if (j && j.ok) PDC.toast(okText); else PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true); },
-      () => PDC.toast(PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true));
-  const showDiff = (a) => PDC.api('/api/agents/' + enc(a.session_id) + '/diff').then((j) => {
-    if (!j || !j.ok) { PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true); return; }
-    const files = j.changed_files || [];
-    const parts = [
-      files.length ? h('ul', { class: 'agent-files' }, files.map((f) => h('li', { text: f }))) : null,
-      j.truncated ? h('div', { class: 'muted small-text', text: PDC.t('gui.agents.truncated', null, 'Diff shortened to the first 200 KB.') }) : null,
-      h('pre', { class: 'diffwrap mono', style: 'max-height:60vh;overflow:auto;white-space:pre;margin:0',
-        text: j.diff || PDC.t('gui.agents.no_diff', null, 'No changes against HEAD.') }),
-    ];
-    PDC.modal(PDC.t('gui.agents.diff_modal', { id: a.session_id }, 'Diff of ' + a.session_id),
-      h('div', {}, parts), [{ label: 'Close' }], { wide: true });
-  }, () => PDC.toast(PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true));
-  return html`
-    <div class="popout-head">
-      <h2>${PDC.t('gui.agents.title', null, 'Agents')}</h2>
-      <span class="muted small-text">${rows.length ? rows.length + ' session(s)' : ''}</span>
-    </div>
-    <div class="popout-body">
-      ${!rows.length ? html`<div class="tip">${PDC.t('gui.agents.empty', null, 'No live sessions. Background runs appear here while they run; start one with --background.')}</div>` : rows.map((a) => {
-        const st = a.state || 'idle';
-        const active = AGENT_ACTIVE.indexOf(st) >= 0;
-        const prog = a.progress || {};
-        const progText = prog.max_steps ? (prog.step || 0) + ' / ' + prog.max_steps : (prog.phase || '');
-        const tokens = (a.tokens && a.tokens.total) || 0;
-        const cost = Number(a.cost_usd || 0);
-        const files = a.changed_files || [];
-        const tagClass = 'tag agent-' + st + (st === 'running' ? ' act' : st === 'waiting_permission' ? ' warn' : '');
-        return html`
-          <div key=${a.session_id} class="note-box agent-card">
-            <div class="row">
-              <b class="ellip">${a.task || PDC.t('gui.agents.no_task', null, '(no task yet)')}</b>
-              <span class=${tagClass}>${PDC.t('gui.agents.status.' + st, null, st)}</span>
-              ${a.background ? html`<span class="tag">${PDC.t('gui.agents.background', null, 'background')}</span>` : null}
-              <span class="grow"></span>
-            </div>
-            <div class="muted small-text">
-              <span class="mono">${a.session_id || ''}</span>${progText ? ' \u00b7 ' + progText : ''}
-              ${' \u00b7 ' + PDC.t('gui.agents.tokens', { count: PDC.fmtInt(tokens) }, PDC.fmtInt(tokens) + ' tokens')}
-              ${' \u00b7 $' + cost.toFixed(4)}
-            </div>
-            ${a.error ? html`<div class="note-box err">${a.error}</div>` : null}
-            ${files.length ? html`<ul class="agent-files">${files.slice(0, 20).map((f) => html`<li key=${f}>${f}</li>`)}</ul>` : null}
-            <div class="agent-actions">
-              <button class="small" onClick=${() => act(a.session_id, 'attach', {}, PDC.t('gui.agents.attach_ok', { id: a.session_id }, 'Attached to ' + a.session_id + '.'))}>${PDC.t('gui.agents.attach', null, 'Attach')}</button>
-              <button class="small" disabled=${!active} onClick=${() => PDC.prompt(PDC.t('gui.agents.steer_prompt', null, 'Steer this session'), '', PDC.t('gui.agents.steer_ok', null, 'Send'), PDC.t('gui.agents.steer_ph', null, 'e.g. skip the migration and focus on tests')).then((text) => { if (text) act(a.session_id, 'steer', { message: text }, PDC.t('gui.agents.steer_sent', null, 'Note queued for the session.')); })}>${PDC.t('gui.agents.steer', null, 'Steer')}</button>
-              <button class="small danger" disabled=${!active} onClick=${() => PDC.confirm(PDC.t('gui.agents.cancel_confirm', null, "Cancel this session's run? Anything it already wrote stays on disk."), PDC.t('gui.agents.cancel', null, 'Cancel'), true).then((ok) => { if (ok) act(a.session_id, 'cancel', {}, PDC.t('gui.agents.cancelled', null, 'Cancel requested.')); })}>${PDC.t('gui.agents.cancel', null, 'Cancel')}</button>
-              <button class="small" onClick=${() => showDiff(a)}>${PDC.t('gui.agents.diff', null, 'Diff')}</button>
-            </div>
-          </div>`;
-      })}
-    </div>`;
-}
-
 // Execution Trace Inspector (views/trace.js): fetched on first open only, so
 // the boot bundle and the /api/state poll never pay for it.
 let traceViewLoad = null;
@@ -4863,6 +4591,34 @@ function TraceTab() {
   const View = PDC.TraceView;
   return View ? html`<${View} />`
     : html`<div class="tip">${PDC.t('gui.trace.loading_view', null, 'Loading the Trace inspector\u2026')}</div>`;
+}
+// Live Campaign Cockpit (views/campaign.js): a vanilla-DOM view mounted into
+// this tab. The cockpit polls its own /api/campaign routes while it is open.
+let campaignViewLoad = null;
+function loadCampaignView() {
+  if (!campaignViewLoad) {
+    campaignViewLoad = import('./views/campaign.js').catch(() => {
+      campaignViewLoad = null;
+      PDC.toast(PDC.t('gui.campaign.load_failed', null, 'Could not load the Campaign cockpit.'), true);
+    });
+  }
+  return campaignViewLoad;
+}
+function CampaignTab() {
+  const mountRef = useRef(null);
+  useEffect(() => {
+    let view = null;
+    let alive = true;
+    loadCampaignView().then(() => {
+      if (alive && mountRef.current && PDC.CampaignCockpit) view = PDC.CampaignCockpit(mountRef.current);
+    });
+    return () => {
+      alive = false;
+      if (view) view.destroy();
+      if (mountRef.current) PDC.clear(mountRef.current);
+    };
+  }, []);
+  return html`<div class="campaign-mount" ref=${mountRef}></div>`;
 }
 function TracePopout() {
   return html`
@@ -4919,6 +4675,20 @@ function App() {
             <button class="ghost small" id="clearChat" title=${S.mode === 'how' ? PDC.t('gui.how.clear_title', null, 'Clear the How / Help answer') : PDC.t('gui.thread.clear_title', null, 'clear the conversation')}
                     onClick=${() => (S.mode === 'how' ? clearHow() : PDC.api('/api/clear', {}))}>${PDC.t('gui.clear', null, 'Clear')}</button>
           </div>
+          ${s.review && s.review.pending ? html`
+            <div class="card review-staged-banner" id="reviewStagedBanner" role="region" aria-label=${PDC.t('gui.diff.review_staged', null, 'Review staged')}>
+              <div class="row" style="align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <div>
+                  <b>${PDC.t('gui.diff.review_staged', null, 'Review staged')}</b>
+                  ${(s.review.files || []).length ? html`<span class="muted small-text"> \u00B7 ${s.review.files.filter((f) => !f.source).length} ${PDC.t('gui.files_unit', null, 'file(s)')}</span>` : null}
+                </div>
+                <div class="row" style="gap:6px;">
+                  <button class="small primary" id="reviewBannerApplyBtn" onClick=${() => decide('apply')}>${PDC.t('gui.diff.accept', null, 'Apply')}</button>
+                  <button class="small danger" id="reviewBannerRejectBtn" onClick=${() => decide('reject')}>${PDC.t('gui.diff.reject', null, 'Reject')}</button>
+                  <button class="small ghost" id="reviewBannerOpenBtn" onClick=${() => { S.ui.diffOpen = true; setView('diff'); emit(); }}>${PDC.t('gui.diff.open_review', null, 'Open review')}</button>
+                </div>
+              </div>
+            </div>` : null}
           <${MessageList} />
           ${S.howDrawer.open ? html`<${HelpDrawer} />` : null}
           <${Composer} />
@@ -4984,7 +4754,8 @@ loadI18n();
 loadActiveTheme();
 loadSnapshot();
 setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
-// pywebview (debug=False) disables the native reload shortcuts: F5 and
+// The native desktop shell (debug=False) disables the native reload shortcuts:
+// F5 and
 // Ctrl/Cmd+R reload the UI in place; the desktop window and running jobs stay.
 document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
@@ -5043,4 +4814,4 @@ document.addEventListener('keydown', (e) => {
 })();
 
 
-export { $, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, btwClose, btwToggle, buildIndex, callSettings, clear, composerHeightNow, consolidateSession, diffMode, dismissUpdateReminder, dragComposer, emit, h, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadRunnerTargets, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft };
+export { $, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, askHow, btwClose, btwToggle, buildIndex, callSettings, clearHow, clear, composerHeightNow, consolidateSession, copyText, diffMode, dismissUpdateReminder, dragComposer, emit, h, helpClose, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadRunnerTargets, md, openProject, openSetting, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft };

@@ -414,6 +414,495 @@ def check_static_js(results) -> list[Finding]:
     return out
 
 
+# ------------------------------------- JS undefined free identifiers (GUI-02/
+# GUI-04). A generated JS module referencing a bare name with no binding in the
+# file -- `dist.append(...)`, `images.forEach(...)` -- parses clean and throws
+# `ReferenceError: <name> is not defined` the first time the line runs. This is
+# a conservative single-file check: only ES modules are examined, `typeof x`
+# operands are ignored, property names never count (they are not `identifier`
+# nodes), and only tree-sitter scope analysis is trusted (no parser -> no
+# finding). Host globals are honoured through the same list the frontend gate
+# uses.
+_JS_UNDEF_EXTS = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts",
+                  ".cts")
+_JS_UNDEF_EXTRA_GLOBALS = frozenset({"__dirname", "__filename"})
+
+
+def _js_free_references(root_node, spec_mod) -> list[tuple[str, int]]:
+    """(name, line) for every identifier READ as a value in a JS/TS tree.
+
+    Property names are `property_identifier`/`shorthand_property_identifier`
+    nodes, never `identifier`, so they are excluded automatically. Declaration
+    names, import specifiers, parameters and assignment targets are bindings
+    (all present in the file's bound set), so collecting them here is harmless
+    and lets the caller filter with one set membership test.
+
+    R-102 / F-04: a few positions parse as a bare `identifier` yet are NOT value
+    reads, and must never be flagged as unbound:
+    - object-literal keys (`pair` key), member-access properties (`.prop`) and
+      destructured property names (`pair_pattern` key, object/object_pattern
+      shorthand) -- they name a slot, not a binding in this module;
+    - import/export specifier names and namespace-export names -- they name an
+      export of ANOTHER module (or the alias this module publishes), never a
+      local read (`import { x as y }`, `export { x } from ...`, `export * as n`).
+    The positional guards make this robust across tree-sitter grammar versions
+    that spell a shorthand property as a plain `identifier`."""
+    out: list[tuple[str, int]] = []
+    for node in spec_mod._walk_ts(root_node):
+        if node.type != "identifier":
+            continue
+        name = spec_mod._ts_text(node)
+        if not name:
+            continue
+        parent = node.parent
+        if parent is not None:
+            pk = parent.type
+            # `typeof x` never throws a ReferenceError, so its operand is not a
+            # real read.
+            if pk == "unary_expression":
+                op = parent.child_by_field_name("operator")
+                if op is not None and spec_mod._ts_text(op) == "typeof":
+                    continue
+            # Module-specifier names are not local value reads.
+            if pk in ("import_specifier", "export_specifier",
+                      "namespace_export"):
+                continue
+            # Member-access property: `obj.prop` -- only `obj` is a read.
+            if pk == "member_expression" \
+                    and node == parent.child_by_field_name("property"):
+                continue
+            # Object-literal key / destructured property name: `{ key: v }`,
+            # `{ key: alias }` -- the key names a slot, the value/alias is read.
+            if pk in ("pair", "pair_pattern") \
+                    and node == parent.child_by_field_name("key"):
+                continue
+            # Shorthand property / pattern child (grammar variants that spell
+            # `{ x }` / `const { x } = o` as a plain identifier): a property
+            # position, never a free read.
+            if pk in ("object", "object_pattern") \
+                    and any(node == c for c in parent.named_children):
+                continue
+            # Method / class-field name is a property, not a read.
+            if pk in ("method_definition", "public_field_definition") \
+                    and node == parent.child_by_field_name("name"):
+                continue
+        out.append((name, node.start_point[0] + 1))
+    return out
+
+
+def _js_arrow_param_bindings(root_node, spec_mod) -> set[str]:
+    """Binding names `_js_bound_names` can miss: a single unparenthesised
+    arrow parameter (`i => ...`) sits directly on ``arrow_function``, not
+    inside a ``formal_parameters`` node."""
+    out: set[str] = set()
+    for node in spec_mod._walk_ts(root_node):
+        if node.type != "arrow_function":
+            continue
+        for child in node.named_children:
+            if child.type == "identifier":
+                out.add(spec_mod._ts_text(child))
+    return out
+
+
+def _js_pattern_bindings(node, spec_mod) -> set[str]:
+    """Every identifier a JS/TS binding-pattern node binds, recursively.
+
+    Mirrors and extends ``spec._js_pattern_names`` for the binding shapes
+    ``check_js_undefined`` must honour: a plain identifier, an object/array
+    destructuring, a rest parameter, a default-value ``assignment_pattern``,
+    a ``shorthand_property_identifier_pattern``, a ``pair_pattern``, and --
+    crucially -- a ``lexical_declaration``/``variable_declaration`` a
+    for-in/of `left` may wrap in some tree-sitter-javascript versions. Only
+    identifier nodes count, so a name that merely appears inside a string
+    literal or as a property is never bound."""
+    if node is None:
+        return set()
+    k = node.type
+    if k in ("identifier", "shorthand_property_identifier_pattern"):
+        return {spec_mod._ts_text(node)}
+    if k == "rest_pattern":
+        return _js_pattern_bindings(
+            node.named_children[0] if node.named_children else None, spec_mod)
+    if k in ("assignment_pattern", "required_parameter", "optional_parameter",
+             "object_assignment_pattern", "array_assignment_pattern"):
+        target = node.child_by_field_name("pattern") \
+            or node.child_by_field_name("left") \
+            or (node.named_children[0] if node.named_children else None)
+        return _js_pattern_bindings(target, spec_mod)
+    if k == "pair_pattern":
+        return _js_pattern_bindings(node.child_by_field_name("value"), spec_mod)
+    if k in ("object_pattern", "array_pattern"):
+        out: set[str] = set()
+        for child in node.named_children:
+            if child.type == "property_identifier":
+                continue
+            out |= _js_pattern_bindings(child, spec_mod)
+        return out
+    if k in ("lexical_declaration", "variable_declaration"):
+        out = set()
+        for child in node.named_children:
+            if child.type == "variable_declarator":
+                out |= _js_pattern_bindings(
+                    child.child_by_field_name("name"), spec_mod)
+        return out
+    if k == "variable_declarator":
+        return _js_pattern_bindings(
+            node.child_by_field_name("name"), spec_mod)
+    return set()
+
+
+def _js_loop_bindings(root_node, spec_mod) -> set[str]:
+    """Binding names `_js_bound_names` misses or under-covers (TUI-08 /
+    P3-11):
+
+    - the `left` of a ``for_in_statement`` (which tree-sitter-javascript uses
+      for BOTH `for..in` and `for..of`): in the current grammar a `const`/`let`
+      loop binding parses as a bare ``identifier`` (or a destructuring pattern)
+      directly on the ``for_in_statement`` node -- not a ``variable_declarator``
+      -- so the general bound-name walk never sees it and the loop variable is
+      flagged as a free identifier;
+    - destructured parameters with default values and computed keys, whose
+      ``object_assignment_pattern`` / ``array_assignment_pattern`` nodes the
+      shared pattern walker does not descend into, so a parameter like
+      `{type = 'sine'}` leaked its name as a free identifier.
+
+    It is unioned into the bound set, so anything it repeats is idempotent."""
+    out: set[str] = set()
+    for node in spec_mod._walk_ts(root_node):
+        if node.type == "for_in_statement":
+            out |= _js_pattern_bindings(
+                node.child_by_field_name("left"), spec_mod)
+        elif node.type in ("formal_parameters", "catch_clause"):
+            for param in node.named_children:
+                out |= _js_pattern_bindings(param, spec_mod)
+    return out
+
+
+def _js_is_strict_module(text: str, suffix: str) -> bool:
+    """BUG-008: a file is strict when it is an ES module (`.mjs`, or any
+    `import`/`export`) OR opens with a file-level `"use strict"` directive.
+    A function-local `"use strict"` does not make the whole file strict, so
+    only the directive prologue (the first statement, after leading comments
+    and whitespace) counts."""
+    if suffix == ".mjs" or re.search(r"(?m)^\s*(?:import|export)\b", text or ""):
+        return True
+    head = re.sub(r"\A(?:\s|//[^\n]*\n|/\*.*?\*/)*", "", text or "",
+                  flags=re.DOTALL)
+    return bool(re.match(r"[\"']use strict[\"']", head))
+
+
+def _js_declared_bindings(root_node, spec_mod) -> set[str]:
+    """Names the file REALLY declares: imports, `let`/`const`/`var`, function
+    and class declarations, parameters, catch bindings, declared `for..in/of`
+    loop variables, named function/class expression inner names, and
+    `window`/`globalThis` property writes (which create a resolvable global).
+
+    Unlike `spec._js_bound_names`, a bare assignment target (`x = 1`) is NOT a
+    declaration: in strict mode it is an unbound WRITE that throws
+    `ReferenceError`, so counting it as bound would hide the very bug the
+    write check exists to catch (BUG-008)."""
+    out: set[str] = set()
+    for node in spec_mod._walk_ts(root_node):
+        k = node.type
+        if k == "import_statement":
+            clause = next((c for c in node.named_children
+                           if c.type == "import_clause"), None)
+            for child in (clause.children if clause is not None else []):
+                if child.type == "identifier":
+                    out.add(spec_mod._ts_text(child))
+                elif child.type == "named_imports":
+                    for spec in child.named_children:
+                        if spec.type != "import_specifier":
+                            continue
+                        alias = spec_mod._ts_text(
+                            spec.child_by_field_name("alias"))
+                        out.add(alias or spec_mod._ts_text(
+                            spec.child_by_field_name("name")))
+                elif child.type == "namespace_import":
+                    ident = next((x for x in child.named_children
+                                  if x.type == "identifier"), None)
+                    out.add(spec_mod._ts_text(ident))
+        elif k in ("formal_parameters", "catch_clause"):
+            for param in node.named_children:
+                out |= _js_pattern_bindings(param, spec_mod)
+        elif k == "variable_declarator":
+            out |= _js_pattern_bindings(
+                node.child_by_field_name("name"), spec_mod)
+        elif k in spec_mod._JS_DECL_NODES:
+            out.add(spec_mod._ts_text(node.child_by_field_name("name")))
+        elif k in ("function_expression", "generator_function", "function",
+                   "class_expression", "class"):
+            # A named function/class expression binds its own name inside its
+            # body (`const f = function g() { g = 1; }`); assigning to it is a
+            # TypeError, never an unbound ReferenceError.
+            nm = node.child_by_field_name("name")
+            if nm is not None:
+                out.add(spec_mod._ts_text(nm))
+        elif k == "for_in_statement":
+            if node.child_by_field_name("kind") is not None:
+                out |= _js_pattern_bindings(
+                    node.child_by_field_name("left"), spec_mod)
+        elif k in ("member_expression", "subscript_expression"):
+            obj = spec_mod._ts_text(node.child_by_field_name("object"))
+            if obj in ("window", "globalThis", "self", "global"):
+                field = "property" if k == "member_expression" else "index"
+                prop = node.child_by_field_name(field)
+                if prop is not None and prop.type == "property_identifier":
+                    out.add(spec_mod._ts_text(prop))
+                elif (prop is not None and prop.type == "string"
+                      and prop.text):
+                    raw = prop.text.decode("utf-8", "replace").strip("'\"")
+                    if re.fullmatch(r"[A-Za-z_$][\w$]*", raw):
+                        out.add(raw)
+    out |= _js_arrow_param_bindings(root_node, spec_mod)
+    out.discard("")
+    return out
+
+
+def _js_write_targets(root_node, spec_mod) -> list[tuple[str, int]]:
+    """(name, line) for every BARE-identifier write target: `x = ...`,
+    `x += ...`, `x++` / `++x`, and a declaration-less `for (x in/of ...)`.
+
+    Destructuring targets (`[a, b] = ...`, `({a} = ...)`), property writes
+    (`obj.x = ...`) and object keys are never bare `identifier` left/argument
+    nodes, so they are excluded by construction; a default parameter or
+    destructuring default (`function f(x = 1)`, `[a = 1] = arr`) is an
+    `assignment_pattern`, not an `assignment_expression`, and binds its name."""
+    out: list[tuple[str, int]] = []
+    for node in spec_mod._walk_ts(root_node):
+        k = node.type
+        if k in ("assignment_expression", "augmented_assignment_expression"):
+            left = node.child_by_field_name("left")
+            if left is not None and left.type == "identifier":
+                out.append((spec_mod._ts_text(left), node.start_point[0] + 1))
+        elif k == "update_expression":
+            arg = node.child_by_field_name("argument")
+            if arg is not None and arg.type == "identifier":
+                out.append((spec_mod._ts_text(arg), node.start_point[0] + 1))
+        elif k == "for_in_statement":
+            if node.child_by_field_name("kind") is None:
+                left = node.child_by_field_name("left")
+                if left is not None and left.type == "identifier":
+                    out.append((spec_mod._ts_text(left),
+                                node.start_point[0] + 1))
+    return out
+
+
+def check_js_undefined(results) -> list[Finding]:
+    """Flag a JS/ESM edit whose buffer references a bare identifier with no
+    binding in the module and no host-global meaning (GUI-02 / GUI-04), and
+    (BUG-008) a bare-identifier WRITE target (`x =`, `x +=`, `x++`, `++x`, a
+    declaration-less `for (x in/of ...)`) that is never declared.
+
+    Zero-false-positive by construction: a classic script (no `import`/
+    `export`, not `.mjs`, no file-level `"use strict"`) is skipped because a
+    sibling `<script>` may define the name in the page's global scope; a name
+    bound anywhere in the file, a browser/Node global, or a `typeof` operand
+    is never reported. The write check honours real declarations only -- a
+    bare assignment target is not a binding in strict mode -- and exempts
+    names already written unbound in a strict pre-edit baseline. Destructuring
+    targets, property writes and object keys are never bare identifiers."""
+    out: list[Finding] = []
+    for r in results or ():
+        if not getattr(r, "ok", False) or not getattr(r, "file", ""):
+            continue
+        suffix = _file_suffix(r.file)
+        if suffix not in _JS_UNDEF_EXTS:
+            continue
+        after = getattr(r, "after", None)
+        if after is None:
+            continue
+        is_module = suffix == ".mjs" or bool(
+            re.search(r"(?m)^\s*(?:import|export)\b", after))
+        is_strict = _js_is_strict_module(after, suffix)
+        if not is_strict:
+            continue
+        try:
+            from . import spec as spec_mod
+        except Exception:
+            continue
+        try:
+            with spec_mod._ts_guard():
+                root_node = spec_mod._ts_parse(after, suffix)
+                if root_node is None:
+                    continue
+                bound = (spec_mod._js_bound_names(root_node)
+                         | _js_arrow_param_bindings(root_node, spec_mod)
+                         | _js_loop_bindings(root_node, spec_mod))
+                refs = _js_free_references(root_node, spec_mod)
+                declared = _js_declared_bindings(root_node, spec_mod)
+                # R-102 / F-04: the shared bound-name walker misses destructured
+                # fields with default values (`const { x = 0 } = o`) because it
+                # does not descend into `object_assignment_pattern`. The declared
+                # set uses the fuller pattern walker, so union it into the READ
+                # bound set: a name this file really declares is never free.
+                bound |= declared
+                writes = _js_write_targets(root_node, spec_mod)
+        except Exception:
+            continue
+        # READ check (unchanged): only ES modules; a free identifier with no
+        # binding and no host-global meaning throws on first read.
+        flagged: list[tuple[str, int]] = []
+        if is_module:
+            told: set[str] = set()
+            for name, line in refs:
+                if name in bound or name in told:
+                    continue
+                if spec_mod._js_is_host_name(name) or name in _JS_UNDEF_EXTRA_GLOBALS:
+                    continue
+                told.add(name)
+                flagged.append((name, line))
+        if flagged:
+            first_line = min(ln for _n, ln in flagged)
+            out.append(Finding(
+                "static", "error", r.file,
+                "this edit references identifier(s) with no binding in this "
+                "module and no browser/Node global meaning, so the line throws "
+                "`ReferenceError: <name> is not defined` at runtime (no linter "
+                "or test process was run). Declare, import or remove each name:\n"
+                + "\n".join(f"- `{n}` (used near line {ln})"
+                            for n, ln in flagged[:15]),
+                line=first_line))
+        # WRITE check (BUG-008): a bare-identifier assignment target with no
+        # real declaration throws `ReferenceError: <name> is not defined` in
+        # strict mode / an ES module -- a `let`/`const`/`var`, parameter,
+        # import or function/class binding must declare it first. A name
+        # already written unbound in the pre-edit baseline is pre-existing,
+        # not introduced by this edit, so it is exempt (only when the baseline
+        # was itself strict; a sloppy baseline's globals do not carry over).
+        exempt: set[str] = set()
+        before = getattr(r, "before", None)
+        if before and _js_is_strict_module(before, suffix):
+            try:
+                with spec_mod._ts_guard():
+                    before_root = spec_mod._ts_parse(before, suffix)
+                    if before_root is not None:
+                        before_declared = _js_declared_bindings(
+                            before_root, spec_mod)
+                        for name, _ln in _js_write_targets(
+                                before_root, spec_mod):
+                            if name not in before_declared and \
+                                    not spec_mod._js_is_host_name(name) and \
+                                    name not in _JS_UNDEF_EXTRA_GLOBALS:
+                                exempt.add(name)
+            except Exception:
+                exempt = set()
+        wflagged: list[tuple[str, int]] = []
+        wtold: set[str] = set()
+        for name, line in writes:
+            if name in declared or name in exempt or name in wtold:
+                continue
+            if spec_mod._js_is_host_name(name) or name in _JS_UNDEF_EXTRA_GLOBALS:
+                continue
+            wtold.add(name)
+            wflagged.append((name, line))
+        if wflagged:
+            first_line = min(ln for _n, ln in wflagged)
+            out.append(Finding(
+                "static", "error", r.file,
+                "this edit assigns to identifier(s) that are never declared "
+                "in this module (no `let`/`const`/`var`, parameter, import or "
+                "function/class binding), so in strict mode the line throws "
+                "`ReferenceError: <name> is not defined` at runtime (no linter "
+                "or test process was run). Declare each name before assigning "
+                "to it:\n"
+                + "\n".join(f"- `{n}` (assigned near line {ln})"
+                            for n, ln in wflagged[:15]),
+                line=first_line))
+    return out
+
+
+# ------------------------------- JS temporal-dead-zone self-shadow (P3-02)
+# `const TOWERS = TOWERS;` (or `let x = x + 1;`) declares a binding and reads
+# it inside its own initializer, which is a temporal-dead-zone ReferenceError
+# the moment the line runs. This is a conservative AST check: only a bare
+# `identifier` read of the declared name inside its own initializer -- one
+# evaluated immediately (never inside a nested function/class body) and not a
+# property-access base -- is flagged. Property names are `property_identifier`
+# nodes and shorthand `{ x }` is a `shorthand_property_identifier`, so both
+# are excluded automatically.
+_JS_TDZ_SKIP_NODES = frozenset({
+    "arrow_function", "function_expression", "function_declaration",
+    "generator_function", "generator_function_declaration",
+    "method_definition", "class", "class_declaration",
+    "abstract_class_declaration",
+})
+
+
+def _js_tdz_self_shadows(root_node, spec_mod) -> list[tuple[str, int]]:
+    """(name, line) for each const/let self-shadow in a JS/TS tree."""
+    out: list[tuple[str, int]] = []
+    for node in spec_mod._walk_ts(root_node):
+        if node.type != "variable_declarator":
+            continue
+        name_node = node.child_by_field_name("name")
+        if name_node is None or name_node.type != "identifier":
+            continue
+        name = spec_mod._ts_text(name_node)
+        if not name:
+            continue
+        value = node.child_by_field_name("value")
+        if value is None:
+            continue
+        # Walk the initializer WITHOUT descending into nested function/class
+        # bodies: `const f = () => f()` is a valid recursive arrow (the body
+        # runs after the binding is initialised), not a TDZ read.
+        stack = [value]
+        while stack:
+            sub = stack.pop()
+            if sub.type == "identifier" and spec_mod._ts_text(sub) == name:
+                parent = sub.parent
+                # `const obj = obj.x` / `const obj = obj[0]`: the name is the
+                # base of a property access, not a direct free read.
+                if parent is not None and parent.type in (
+                        "member_expression", "subscript_expression"):
+                    if parent.child_by_field_name("object") == sub:
+                        continue
+                out.append((name, node.start_point[0] + 1))
+                break
+            if sub.type in _JS_TDZ_SKIP_NODES:
+                continue
+            stack.extend(reversed(sub.named_children))
+    return out
+
+
+def check_js_tdz(results) -> list[Finding]:
+    """P3-02: flag a const/let self-shadow that throws a temporal-dead-zone
+    ReferenceError the moment the declaration is evaluated."""
+    out: list[Finding] = []
+    for r in results or ():
+        if not getattr(r, "ok", False) or not getattr(r, "file", ""):
+            continue
+        suffix = _file_suffix(r.file)
+        if suffix not in _JS_UNDEF_EXTS:
+            continue
+        after = getattr(r, "after", None)
+        if after is None:
+            continue
+        try:
+            from . import spec as spec_mod
+        except Exception:
+            continue
+        try:
+            with spec_mod._ts_guard():
+                root_node = spec_mod._ts_parse(after, suffix)
+                if root_node is None:
+                    continue
+                hits = _js_tdz_self_shadows(root_node, spec_mod)
+        except Exception:
+            continue
+        for name, line in hits:
+            out.append(Finding(
+                "tdz_self", "error", r.file,
+                f"`const {name} = {name};` (or a `let` twin) reads its own "
+                f"binding inside its initializer, which throws "
+                f"`ReferenceError: Cannot access '{name}' before "
+                f"initialization` at runtime (no linter or test process was "
+                f"run). Rename one side of the declaration.",
+                line=line))
+    return out
+
+
 # ------------------------------------------- empty JS test files (item 10)
 # `node --test` exits 0 on a file that defines no test cases: a "test" file
 # of helpers, constants or commented-out cases reads as a green suite while
@@ -466,6 +955,788 @@ def check_empty_js_tests(results) -> list[Finding]:
             "tests and exits 0, so it verifies nothing. Add real test "
             "cases for the behavior it names."))
     return out
+
+
+# --------------------------------------- WP-8104: test assertion-count gate
+# `node --test` and pytest both report a comment-only / empty test stub as
+# passing (0 tests, exit 0). A test-named file with ZERO real assertions
+# verifies nothing, so the deterministic gate rejects it before any runner
+# is paid. Counting is mechanical: Python `assert` statements and assert*/
+# fail/pytest.raises calls; JS assert(...)/expect(...)/t.equal(...)/.should.
+
+
+def _is_py_test_file(rel: str) -> bool:
+    """A Python file named like a test (`test_*.py` / `*_test.py`)."""
+    low = str(rel or "").replace("\\", "/").lower()
+    if not low.endswith(".py"):
+        return False
+    stem = low.rsplit("/", 1)[-1][:-3]
+    return stem.startswith("test_") or stem.endswith("_test")
+
+
+_PY_ASSERT_FALLBACK_RE = re.compile(r"(?m)^\s*assert\b")
+_PY_ASSERT_ATTR_RE = re.compile(r"\.\s*(?:assert\w*|fail)\s*\(")
+_PY_PYTEST_CALL_RE = re.compile(
+    r"\bpytest\s*\.\s*(?:raises|warns|fail|deprecated_call)\s*\(")
+
+
+def _py_assertion_count(text: str) -> int:
+    """Real assertions in Python test source: `assert` statements plus
+    unittest/mock `self.assert*`/`fail` calls and `pytest.raises`-style
+    context managers. Comments and docstrings never count. Unparseable
+    text falls back to the same shapes by regex (the syntax gate owns the
+    parse error itself)."""
+    body = text if isinstance(text, str) else ""
+    try:
+        tree = ast.parse(body)
+    except (SyntaxError, ValueError, TypeError):
+        return (len(_PY_ASSERT_FALLBACK_RE.findall(body))
+                + len(_PY_ASSERT_ATTR_RE.findall(body))
+                + len(_PY_PYTEST_CALL_RE.findall(body)))
+    n = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            n += 1
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Attribute):
+                if fn.attr.startswith("assert") or fn.attr == "fail":
+                    n += 1
+                elif (isinstance(fn.value, ast.Name)
+                        and fn.value.id == "pytest"
+                        and fn.attr in ("raises", "warns", "fail",
+                                        "deprecated_call")):
+                    n += 1
+    return n
+
+
+_JS_ASSERT_CALL_RE = re.compile(
+    r"(?<![\w$])(?:assert|expect)\s*(?:\.\s*[\w$]+\s*)?\(")
+_JS_ASSERT_METHOD_RE = re.compile(
+    r"\.\s*(?:ok|is|not|equal|notEqual|deepEqual|notDeepEqual|strictEqual"
+    r"|notStrictEqual|deepStrictEqual|notDeepStrictEqual|throws|doesNotThrow"
+    r"|rejects|doesNotReject|match|doesNotMatch|fail)\s*\(")
+_JS_SHOULD_RE = re.compile(r"\.\s*should\s*[.(]")
+
+
+def _js_assertion_count(text: str) -> int:
+    """Real assertions in JS/TS test source (node:test, jest/vitest, chai,
+    mocha): `assert(...)`/`assert.x(...)`, `expect(...)`, the node:test
+    `t.equal(...)` family and chai `.should`. Comments are stripped first."""
+    body = re.sub(r"/\*.*?\*/", " ", str(text or ""), flags=re.S)
+    body = re.sub(r"//[^\n]*", " ", body)
+    return (len(_JS_ASSERT_CALL_RE.findall(body))
+            + len(_JS_ASSERT_METHOD_RE.findall(body))
+            + len(_JS_SHOULD_RE.findall(body)))
+
+
+def check_test_assertions(results, gather_edits=()) -> list[Finding]:
+    """WP-8104: reject an edited test file whose new content carries zero
+    real assertions -- the comment-only / empty stub `node --test` or pytest
+    would report as passing. An error, not a warning: a test that asserts
+    nothing is not a test. Files whose content did not change are skipped.
+
+    `gather_edits` adds Result-shaped evidence for test files a gather-phase
+    `write`/`append` (or any recorded workspace/shell mutation) created or
+    modified: those land before the answer phase and produce no answer-phase
+    Result, so a comment-only stub written during lookup used to bypass this
+    gate entirely and `node --test` reported 1 pass / 0 assertions while the
+    task exited green (CLI-10)."""
+    out: list[Finding] = []
+    for r in list(results or ()) + list(gather_edits or ()):
+        if not getattr(r, "ok", False) or not getattr(r, "file", ""):
+            continue
+        after = getattr(r, "after", None)
+        before = getattr(r, "before", None)
+        if after is None or before == after:
+            continue
+        if _is_py_test_file(r.file):
+            count = _py_assertion_count(after)
+            runner = "pytest"
+        elif _is_js_test_file(r.file):
+            count = _js_assertion_count(after)
+            runner = "node --test"
+        else:
+            continue
+        if count:
+            continue
+        out.append(Finding(
+            "empty_tests", "error", r.file,
+            "this test file contains zero real assertions (comment-only or "
+            "empty stub): the runner would report it as passing while it "
+            f"verifies nothing. Add concrete assertions ({runner} counts "
+            "`assert`/`self.assert*`/`pytest.raises` in Python and "
+            "`assert(...)`/`expect(...)`/`t.equal(...)` in JS/TS)."))
+    return out
+
+
+# ------------------------- WP-8104: creation-order-aware frontend gate
+# The frontend contract gate evaluates the FINAL applied state, but a plan
+# creates files in order: `main.js` may import `./engine.js` that a later
+# task (or the same scaffold) has not written yet. Such an import is PENDING,
+# not a hard contract error. Likewise a "does not parse" violation is only
+# this edit's breakage when the verified pre-edit buffer parsed cleanly (or
+# the file is newly created) -- never the false "it did not parse before
+# this edit either" reading.
+
+_FE_LOC_RE = re.compile(
+    r"(?:FrontendContractError|ContractError) in ([^:\n]+):(\d+):")
+_FE_MISSING_IMPORT_RE = re.compile(
+    r"(?:imports|re-exports) '([^']+)', but no such file exists")
+_FE_MISSING_ASSET_RE = re.compile(
+    r"references missing (?:script|stylesheet) asset '([^']+)'")
+_FE_MISSING_PYMODULE_RE = re.compile(
+    r"imports '([.\w]+)' from package '([\w.]+)', "
+    r"but that module does not exist")
+_JS_RESOLVE_EXTS = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts",
+                    ".cts")
+
+
+def frontend_error_location(error: str) -> tuple[str, int]:
+    """(file, 1-based line) a contract error names, or ("", 0)."""
+    m = _FE_LOC_RE.search(str(error or ""))
+    return (m.group(1).replace("\\", "/"), int(m.group(2))) if m else ("", 0)
+
+
+def format_frontend_violations(errors, limit: int = 5) -> list[str]:
+    """Concrete `file:line: message` lines for CLI/GUI output -- never the
+    opaque 'N violation(s)' count alone."""
+    out: list[str] = []
+    for e in list(errors or ())[:max(0, int(limit))]:
+        text = str(e)
+        rel, line = frontend_error_location(text)
+        msg = _FE_LOC_RE.sub("", text, count=1).strip()
+        out.append(f"{rel}:{line}: {msg[:160]}" if rel else text[:160])
+    return out
+
+
+def pre_edit_parse_baseline(results, rels=None) -> dict[str, bool]:
+    """rel -> whether the VERIFIED pre-edit buffer parses cleanly. Uses the
+    same validator family the frontend gate uses (node --check / tree-sitter
+    for JS, ast.parse for Python). A creation (empty `before`) parses trivially:
+    there was no file to be broken. Only ok results with a recorded `before`
+    are entered; an absent entry means 'unknown' and never excuses an error.
+    `rels`, when given, restricts the scan to those files (the parse check
+    can spawn `node --check`, so only the files a parse error names pay)."""
+    want = ({_norm_rel(r) for r in rels} if rels is not None else None)
+    out: dict[str, bool] = {}
+    for r in results or ():
+        if not getattr(r, "ok", False) or not getattr(r, "file", ""):
+            continue
+        before = getattr(r, "before", None)
+        if before is None:
+            continue
+        rel = str(r.file).replace("\\", "/")
+        if want is not None and _norm_rel(rel) not in want:
+            continue
+        if before == "":
+            out[rel] = True      # a creation: nothing existed to be broken
+            continue
+        try:
+            if _file_suffix(rel) in _JS_TEST_EXTS:
+                from . import spec as spec_mod
+                problem = spec_mod._fe_js_syntax_problem(rel, before)
+                out[rel] = problem is None
+            else:
+                bad, _, _ = _syntax_problem(rel, before)
+                out[rel] = not bad
+        except Exception:
+            bad, _, _ = _syntax_problem(rel, before)
+            out[rel] = not bad
+    return out
+
+
+def _norm_rel(p: str) -> str:
+    p = str(p or "").replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
+
+
+def _pending_target(root, error: str, pending: set[str]) -> str:
+    """The queued sibling a missing-import/asset error points at, or ''.
+    `pending` holds normalized root-relative paths queued in the same
+    plan/scaffold (creations that have not landed yet)."""
+    text = str(error or "")
+    rel, _line = frontend_error_location(text)
+    if not rel:
+        return ""
+    import posixpath
+
+    def hit(cand: str) -> str:
+        cand = _norm_rel(posixpath.normpath(cand))
+        return cand if cand.casefold() in pending else ""
+
+    m = _FE_MISSING_IMPORT_RE.search(text)
+    if m:
+        spec = m.group(1)
+        if not spec.startswith("."):
+            return ""
+        base = posixpath.dirname(rel)
+        cand = posixpath.normpath(posixpath.join(base, spec))
+        stems = [cand]
+        if cand.lower().endswith(_JS_RESOLVE_EXTS):
+            stems.append(cand.rsplit(".", 1)[0])
+        for stem in stems:
+            for target in [stem] + [stem + e for e in _JS_RESOLVE_EXTS] + [
+                    stem + "/index" + e for e in _JS_RESOLVE_EXTS]:
+                got = hit(target)
+                if got:
+                    return got
+        return ""
+    m = _FE_MISSING_ASSET_RE.search(text)
+    if m:
+        ref = m.group(1).split("?")[0].split("#")[0]
+        if not ref or ref.startswith(("http://", "https://", "//")):
+            return ""
+        for cand in (posixpath.join(posixpath.dirname(rel), ref),
+                     ref.lstrip("/")):
+            got = hit(cand)
+            if got:
+                return got
+        return ""
+    m = _FE_MISSING_PYMODULE_RE.search(text)
+    if m:
+        dotted, pkg = m.group(1), m.group(2)
+        module = (pkg + dotted).strip(".")
+        path = module.replace(".", "/")
+        for target in (path + ".py", path + "/__init__.py"):
+            got = hit(target)
+            if got:
+                return got
+    return ""
+
+
+# BUG-009: the JS contract gate's arity range counts every plain parameter as
+# required, so a call omitting an OPTIONAL trailing parameter (one guarded in
+# the body, e.g. `if (Array.isArray(enemyProjectiles)) ...`) was rejected and
+# rolled back working files. The gate seam here re-proves the real
+# (min_arity, max_arity) from the definition before blocking such an error.
+_JS_ARITY_ERROR_RE = re.compile(
+    r"calls ([A-Za-z_$][\w$]*)\(\.\.\.\) with (\d+) argument\(s\) "
+    r"imported from ([^,\n]+), where the function is defined as ")
+_JS_FUNC_DEF_RE = re.compile(
+    r"\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(")
+_JS_IDENT_BOUNDARY = r"(?![\w$])"
+
+
+def _js_skip_literal(text: str, i: int) -> int:
+    """Index past the string/template literal or comment starting at ``i``
+    (or ``i`` itself when none starts there). Keeps brace/paren scanners from
+    counting punctuation inside literals."""
+    n = len(text)
+    ch = text[i]
+    if ch in "'\"`":
+        quote = ch
+        i += 1
+        while i < n:
+            if text[i] == "\\":
+                i += 2
+                continue
+            if text[i] == quote:
+                return i + 1
+            i += 1
+        return n
+    if ch == "/" and i + 1 < n:
+        if text[i + 1] == "/":
+            j = text.find("\n", i)
+            return n if j == -1 else j + 1
+        if text[i + 1] == "*":
+            j = text.find("*/", i + 2)
+            return n if j == -1 else j + 2
+    return i
+
+
+def _js_matching(text: str, start: int, open_ch: str, close_ch: str) -> int:
+    """Index just past the bracket matching ``text[start]`` (literal-aware),
+    or -1 when unbalanced."""
+    depth = 0
+    i, n = start, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "'\"`" or (ch == "/" and i + 1 < n
+                            and text[i + 1] in "/*"):
+            i = _js_skip_literal(text, i)
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return -1
+
+
+def _js_split_params(params: str) -> list[str]:
+    """Top-level comma split of a parameter list (nesting/literal aware)."""
+    out: list[str] = []
+    depth = 0
+    cur: list[str] = []
+    i, n = 0, len(params)
+    while i < n:
+        ch = params[i]
+        if ch in "'\"`" or (ch == "/" and i + 1 < n
+                            and params[i + 1] in "/*"):
+            j = _js_skip_literal(params, i)
+            cur.append(params[i:j])
+            i = j
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if "".join(cur).strip():
+        out.append("".join(cur))
+    return [p.strip() for p in out if p.strip()]
+
+
+def _js_mask_literals_comments(text: str) -> str:
+    """Blank out string/template literals and comments (length-preserving) so
+    guard detection never reads ``if (b)`` inside a comment or string."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "'\"`" or (ch == "/" and i + 1 < n and text[i + 1] in "/*"):
+            j = _js_skip_literal(text, i)
+            out.append(" " * (j - i))
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _js_param_optional_in_body(body: str, name: str) -> bool:
+    """True when the function body guards ``name`` as optional: ``if (p)``,
+    ``if (!p)``, ``if (p !== undefined)`` / ``== null`` (either order),
+    ``typeof p``, ``Array.isArray(p)``, ``p &&`` / ``p ||`` / ``p ??`` or
+    ``p?.`` (BUG-009)."""
+    if not body or not name:
+        return False
+    body = _js_mask_literals_comments(body)
+    n = re.escape(name)
+    pat = (
+        rf"(?<![\w$])if\s*\(\s*!?\s*{n}{_JS_IDENT_BOUNDARY}"
+        rf"|(?<![\w$])typeof\s+{n}{_JS_IDENT_BOUNDARY}"
+        rf"|Array\.isArray\(\s*{n}\s*\)"
+        rf"|(?<![\w$]){n}\s*(?:&&|\|\||\?\?)"
+        rf"|(?<![\w$]){n}\?\."
+        rf"|(?<![\w$]){n}\s*(?:===|!==|==|!=)\s*(?:undefined|null)\b"
+        rf"|(?:undefined|null)\s*(?:===|!==|==|!=)\s*{n}{_JS_IDENT_BOUNDARY}"
+    )
+    return re.search(pat, body) is not None
+
+
+def _js_function_arity_range(source: str, name: str) -> tuple[int, int | None] | None:
+    """``(min_arity, max_arity)`` proven from a JS function definition, or None
+    when the shape cannot be proven (BUG-009). ``max_arity`` is None for a
+    ``...rest`` tail (any number of arguments). A trailing parameter lowers
+    ``min_arity`` when it has a ``= default``, is ``...rest``, is TS-optional
+    (``p?``), or is guarded as optional in the body; a NON-trailing or
+    unguarded required parameter still counts. Only a contiguous trailing
+    run of optional parameters lowers the minimum -- a guarded middle
+    parameter cannot be skipped by a shorter call."""
+    if not source or not name:
+        return None
+    esc = re.escape(name)
+    params_start = -1
+    arrow = False
+    m = None
+    for fm in _JS_FUNC_DEF_RE.finditer(source):
+        if fm.group(1) == name:
+            m = fm
+            params_start = fm.end() - 1      # the '(' itself
+            break
+    if m is None:
+        am = re.search(
+            rf"\b(?:const|let|var)\s+{esc}\s*=\s*(?:async\s*)?\(", source)
+        if am:
+            arrow = True
+            params_start = am.end() - 1
+    if params_start < 0:
+        return None
+    params_end = _js_matching(source, params_start, "(", ")")
+    if params_end < 0:
+        return None
+    params = _js_split_params(source[params_start + 1:params_end - 1])
+    # The block body (guard evidence). Expression-body arrows carry no block;
+    # defaults/rest still prove optionality without one.
+    body = ""
+    k = params_end
+    n = len(source)
+    while k < n and source[k] in " \t\r\n":
+        k += 1
+    if arrow:
+        if source[k:k + 2] == "=>":
+            k += 2
+            while k < n and source[k] in " \t\r\n":
+                k += 1
+    if k < n and source[k] == "{":
+        end = _js_matching(source, k, "{", "}")
+        if end > 0:
+            body = source[k + 1:end - 1]
+    flags: list[bool] = []
+    has_rest = False
+    for p in params:
+        rest = p.startswith("...")
+        if rest:
+            has_rest = True
+            p = p[3:].strip()
+        # A top-level `= default` (not ==, =>, <=, >=, !=) marks optional.
+        defaulted = False
+        depth = 0
+        i, pn = 0, len(p)
+        name_end = pn
+        while i < pn:
+            ch = p[i]
+            if ch in "'\"`" or (ch == "/" and i + 1 < pn
+                                and p[i + 1] in "/*"):
+                i = _js_skip_literal(p, i)
+                continue
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif depth == 0 and ch == "=" and p[i:i + 2] not in ("==", "=>") \
+                    and (i == 0 or p[i - 1] not in "=!<>"):
+                defaulted = True
+                name_end = i
+                break
+            elif depth == 0 and ch == ":" and not rest:
+                name_end = i                 # TS type annotation
+                break
+            i += 1
+        head = p[:name_end].strip()
+        ts_optional = head.endswith("?")
+        if ts_optional:
+            head = head[:-1].strip()
+        if head.startswith("{") or head.startswith("["):
+            # Destructured parameter: no simple name to guard-check; only a
+            # default (or rest) proves it optional.
+            flags.append(defaulted or rest)
+            continue
+        if not re.fullmatch(r"[A-Za-z_$][\w$]*", head):
+            return None                      # unknown shape: never guess
+        optional = (defaulted or rest or ts_optional
+                    or _js_param_optional_in_body(body, head))
+        flags.append(optional)
+    total = len(params)
+    minimum = total
+    while minimum > 0 and flags[minimum - 1]:
+        minimum -= 1
+    return (minimum, None if has_rest else total)
+
+
+def _optional_arity_false_positive(root, error: str, results=None) -> bool:
+    """True when a JS arity ContractError is provably a false positive: the
+    call's argument count fits the definition's REAL (min, max) range once
+    optional trailing parameters are honoured (BUG-009). Reads the target's
+    applied buffer (or disk); never raises and never guesses -- an unprovable
+    shape keeps the original error blocking."""
+    try:
+        m = _JS_ARITY_ERROR_RE.search(str(error or ""))
+        if not m:
+            return False
+        name, argc, target = m.group(1), int(m.group(2)), m.group(3).strip()
+        rel = _norm_rel(target)
+        if not rel or ".." in rel.split("/"):
+            return False
+        source = None
+        for r in results or ():
+            if getattr(r, "ok", False) and _norm_rel(getattr(r, "file", "")) == rel:
+                source = getattr(r, "after", None)
+                break
+        if source is None:
+            path = Path(root) / rel
+            if not path.is_file() or path.stat().st_size > 2_000_000:
+                return False
+            source = fileio.read_text(path)
+        rng = _js_function_arity_range(str(source or ""), name)
+        if rng is None:
+            return False
+        minimum, maximum = rng
+        return minimum <= argc and (maximum is None or argc <= maximum)
+    except Exception:
+        return False
+
+
+# B1: the contract gate evaluates the FINAL applied state, but a plan creates
+# files in order. Two shapes are pending contracts, not breaches by this edit
+# set, and must never roll back freshly created files:
+#   A. an UNTOUCHED importer still names an export of a file this reply just
+#      created -- the stale importer is a later task's work;
+#   B. a newly created page references a local script/stylesheet asset that
+#      has not landed yet (it may be queued in a later task even when
+#      `pending_files` does not name it).
+_FE_EXPORT_TARGET_RE = re.compile(
+    r"(?:imports|re-exports)(?: the default export)?(?: '[^']*')? from "
+    r"([^,\n]+), but ")
+
+
+def _created_and_edited_files(results) -> tuple[set[str], set[str]]:
+    """(created, edited) case-folded normalized rels from applied results. A
+    creation is an ok result whose verified `before` was empty and whose
+    `after` carries content; every ok result with a file counts as edited.
+    An absent `before` is unknown, never a creation."""
+    created: set[str] = set()
+    edited: set[str] = set()
+    for r in results or ():
+        if not getattr(r, "ok", False) or not getattr(r, "file", ""):
+            continue
+        rel = _norm_rel(str(r.file))
+        if not rel:
+            continue
+        edited.add(rel.casefold())
+        if getattr(r, "before", None) == "" \
+                and str(getattr(r, "after", "") or ""):
+            created.add(rel.casefold())
+    return created, edited
+
+
+def _creation_contract_note(text: str, created: set[str],
+                            edited: set[str]) -> str:
+    """The pending-contract suffix for a B1 shape, or '' when the error is a
+    real breach by this edit set (or unrelated to a creation). An import
+    mismatch whose importer WAS edited here stays blocking: this reply owns
+    both sides of that contract. A stale importer whose target was NOT newly
+    created stays blocking too -- nothing about this edit set excuses it."""
+    rel, _line = frontend_error_location(text)
+    if not rel:
+        return ""
+    rel_key = _norm_rel(rel).casefold()
+    m = _FE_EXPORT_TARGET_RE.search(text)
+    if m:
+        target = _norm_rel(m.group(1).strip())
+        if target and rel_key not in edited \
+                and target.casefold() in created:
+            return (f" [pending contract: '{rel}' was not edited in this "
+                    f"reply; '{target}' was just created, so the stale "
+                    "import is a later task's work, not a breach by this "
+                    "edit set]")
+        return ""
+    m = _FE_MISSING_ASSET_RE.search(text)
+    if m and rel_key in created:
+        ref = m.group(1)
+        return (f" [pending contract: '{rel}' is newly created; the "
+                f"referenced asset '{ref}' has not landed yet and may be "
+                "created by a later task in this plan]")
+    return ""
+
+
+# B10: spec's JS bound-name walk misses a bare single-identifier arrow
+# parameter (`btn => ...`), so `buttons.forEach(btn => btn.click())` was
+# reported as `calls btn() but nothing in the project defines it` and the
+# whole edit set rolled back. Re-prove the binding from the flagged file's
+# applied buffer before blocking such an error.
+_JS_UNDEF_CALL_RE = re.compile(
+    r"calls ([A-Za-z_$][\w$]*)\(\) but nothing in the project defines it")
+_JS_ARROW_GROUP_RE = re.compile(r"\(([^()]*)\)\s*=>")
+
+
+def _arrow_param_false_positive(root, error: str, results=None) -> bool:
+    """True when the name a 'calls X() but nothing defines it' error flags is
+    really bound as an arrow-function parameter in the flagged file (`btn =>`,
+    `async btn =>`, `(btn, idx) =>`, a destructured or defaulted param). Reads
+    the applied buffer (or disk); tree-sitter first, a literal-blanked regex
+    proof when the grammar is absent. Never raises and never guesses: an
+    unprovable shape keeps the original error blocking."""
+    try:
+        m = _JS_UNDEF_CALL_RE.search(str(error or ""))
+        if not m:
+            return False
+        name = m.group(1)
+        rel = _norm_rel(frontend_error_location(str(error))[0])
+        if not rel or ".." in rel.split("/"):
+            return False
+        suffix = _file_suffix(rel)
+        if suffix not in _JS_TEST_EXTS:
+            return False
+        source = None
+        for r in results or ():
+            if getattr(r, "ok", False) \
+                    and _norm_rel(getattr(r, "file", "")) == rel:
+                source = getattr(r, "after", None)
+                break
+        if source is None:
+            path = Path(root) / rel
+            if not path.is_file() or path.stat().st_size > 2_000_000:
+                return False
+            source = fileio.read_text(path)
+        source = str(source or "")
+        if not source.strip():
+            return False
+        try:
+            from . import spec as spec_mod
+            with spec_mod._ts_guard():
+                root_node = spec_mod._ts_parse(source, suffix)
+                if root_node is not None:
+                    bound = (_js_arrow_param_bindings(root_node, spec_mod)
+                             | _js_loop_bindings(root_node, spec_mod))
+                    return name in bound
+        except Exception:
+            pass
+        # Regex fallback: blank literals/comments so a string can never prove
+        # a binding, then look for the name in an arrow parameter position.
+        from . import webcheck
+        code = webcheck._js_code(source)
+        if re.search(r"(?<![\w$.])(?:async\s+)?" + re.escape(name)
+                     + r"\s*=>", code):
+            return True
+        for g in _JS_ARROW_GROUP_RE.finditer(code):
+            for param in g.group(1).split(","):
+                head = param.strip()
+                if head.startswith("..."):
+                    head = head[3:].strip()
+                head = re.split(r"[=:]", head, maxsplit=1)[0].strip()
+                if head == name:
+                    return True
+        return False
+    except Exception:
+        return False
+
+
+def creation_aware_frontend_errors(root, errors, results=None,
+                                   pending_files=()) -> tuple[list[str],
+                                                              list[str]]:
+    """(blocking, pending_notes) for frontend contract errors against the
+    final applied state (WP-8104).
+
+    - A 'does not parse' error whose VERIFIED pre-edit buffer also fails the
+      same parse is pre-existing breakage, not this edit's: it moves to the
+      notes. A file that parsed cleanly before (or is newly created) keeps
+      the error as blocking -- the gate never claims 'it did not parse
+      before this edit either' without verifying that claim.
+    - A missing import/asset whose target is queued in the same plan or
+      scaffold (`pending_files`) is pending, not a hard contract error.
+    - An arity error whose call actually fits the definition's REAL range
+      once optional trailing parameters (``= default``, ``...rest`` or a
+      body guard like ``if (Array.isArray(p))``) are honoured is a false
+      positive, not a contract breach (BUG-009). Too MANY arguments or an
+      omitted REQUIRED parameter stay blocking.
+    - B1: an export mismatch whose importer was NOT edited here but whose
+      target this reply just created is a pending contract (the stale
+      importer is a later task's work); a missing local asset referenced by
+      a newly created page is pending too. Neither rolls back the creation.
+    - B10: a 'calls X() but nothing in the project defines it' error whose
+      X is provably an arrow-function parameter in the flagged file is a
+      false positive (spec's bound-name walk misses bare arrow params).
+    - Everything else stays blocking, unchanged.
+    Never raises: a gate helper must not sink the task it cannot check."""
+    blocking: list[str] = []
+    notes: list[str] = []
+    try:
+        parse_rels = {frontend_error_location(str(e))[0]
+                      for e in (errors or ()) if "does not parse" in str(e)}
+        parse_rels.discard("")
+        baseline = pre_edit_parse_baseline(results, rels=parse_rels)
+        pending = {_norm_rel(f).casefold() for f in (pending_files or ())
+                   if str(f or "").strip()}
+        created, edited = _created_and_edited_files(results)
+        for e in errors or ():
+            text = str(e)
+            rel, _line = frontend_error_location(text)
+            if "does not parse" in text and rel and rel in baseline \
+                    and not baseline[rel]:
+                notes.append(text + " [pre-existing: the verified pre-edit "
+                             "buffer does not parse either]")
+                continue
+            if pending:
+                target = _pending_target(root, text, pending)
+                if target:
+                    notes.append(text + f" [pending: '{target}' is queued "
+                                 "in this plan/scaffold]")
+                    continue
+            if "argument(s)" in text and _optional_arity_false_positive(
+                    root, text, results):
+                notes.append(text + " [optional trailing parameters: the "
+                             "call fits the function's real arity range]")
+                continue
+            if created:
+                suffix = _creation_contract_note(text, created, edited)
+                if suffix:
+                    notes.append(text + suffix)
+                    continue
+            if "nothing in the project defines it" in text \
+                    and _arrow_param_false_positive(root, text, results):
+                notes.append(text + " [arrow parameter: the called name is "
+                             "bound as a callback parameter in this file]")
+                continue
+            blocking.append(text)
+    except Exception:
+        return list(errors or ()), []
+    return blocking, notes
+
+
+_PLAN_FILE_TOKEN_RE = re.compile(
+    r"[\w.@/\\-]+\.(?:py|js|mjs|cjs|jsx|ts|tsx|mts|cts|html|htm|css|json)\b")
+
+
+def queued_plan_files(texts) -> list[str]:
+    """Path-like tokens mentioned in plan task lines / a scaffold goal: the
+    files the same plan still queues. Used as `pending_files` so an import
+    of a sibling a later task creates is pending, not a contract error."""
+    out: list[str] = []
+    for t in texts or ():
+        for m in _PLAN_FILE_TOKEN_RE.finditer(str(t or "")):
+            p = _norm_rel(m.group(0))
+            if p and p not in out:
+                out.append(p)
+    return out[:200]
+
+
+def save_failed_candidates(root, results, label: str = "gate",
+                           reason: str = "") -> Path | None:
+    """WP-8104: preserve failed candidate edits OUTSIDE the ratchet before a
+    rollback, under `.pedacito/failed_candidates/<stamp>-<label>/<rel>`, so
+    the rejected content stays inspectable without polluting the workspace.
+    Writes each ok result's final `after` buffer plus a manifest.json.
+    Bounded (40 files, 2 MB each) and never raises; returns the directory
+    written, or None when there was nothing to save."""
+    try:
+        items = [r for r in (results or ())
+                 if getattr(r, "ok", False) and getattr(r, "file", "")
+                 and getattr(r, "after", None) is not None]
+        if not items:
+            return None
+        import time
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(label or "gate"))[:40]
+        base = Path(root) / ".pedacito" / "failed_candidates" / f"{stamp}-{safe}"
+        n = 1
+        while base.exists() and n < 100:
+            base = base.with_name(f"{stamp}-{safe}-{n}")
+            n += 1
+        saved: list[str] = []
+        for r in items[:40]:
+            rel = _norm_rel(r.file)
+            if not rel or ".." in rel.split("/"):
+                continue
+            text = str(r.after)
+            if len(text) > 2_000_000:
+                text = text[:2_000_000] + "\n... (truncated)\n"
+            dest = base / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(text, encoding="utf-8")
+            saved.append(rel)
+        if not saved:
+            return None
+        (base / "manifest.json").write_text(json.dumps({
+            "label": str(label or "gate"),
+            "reason": str(reason or "")[:500],
+            "saved_at_utc": stamp,
+            "files": saved,
+        }, indent=2), encoding="utf-8")
+        return base
+    except Exception:
+        return None
 
 
 # --------------------------------------- desktop GUI / game hazards
@@ -1282,6 +2553,76 @@ def _asks_file_rewrite(task: str, rel: str) -> bool:
     return bool(name and name in low and _REWRITE_RE.search(low))
 
 
+# R-102 / F-03b: an EXPLICIT whole-file replacement instruction sanctions
+# dropping the old export surface even when the task never names the file
+# ("replace the whole file", "replace the entire contents"). The named-file
+# rewrite path (`_asks_file_rewrite`) stays a warn; these generic, unambiguous
+# whole-file instructions waive the dropped exports outright.
+_WHOLE_FILE_REPLACE_RE = re.compile(
+    r"\b(?:replace|rewrite|re-?write|rebuild|recreate)\s+"
+    r"(?:the\s+|its\s+|this\s+)?(?:whole|entire|full)\s+"
+    r"(?:file|contents?|module)\b|"
+    r"\breplace\s+(?:the\s+|its\s+|this\s+)?contents?\b|"
+    r"\b(?:start|build|write)\s+(?:the\s+file\s+|it\s+)?from\s+scratch\b",
+    re.IGNORECASE)
+# "Remove the old class stubs entirely" / "delete the legacy stubs": an
+# explicit instruction to drop the old stub symbols. The optional adjective
+# and the class/function qualifier are captured so the waiver can match the
+# dropped names against the declarations they actually replace.
+_REMOVE_STUBS_RE = re.compile(
+    r"\b(?:remove|delete|drop|strip|clear|purge)\b[^.\n]{0,80}?"
+    r"\b(?:old|legacy|obsolete|dead|unused|stale|existing)?\s*"
+    r"(?P<qual>class\s+|function\s+)?stubs?\b",
+    re.IGNORECASE)
+
+
+def _waived_lost_exports(task: str, before: str, lost: set[str]) -> set[str]:
+    """The dropped export names the task EXPLICITLY sanctions removing
+    (R-102 / F-03b), so `check_lost_exports` does not block a sanctioned
+    whole-file replacement:
+
+    - a generic whole-file replacement/rewrite instruction ("replace the whole
+      file", "replace the entire contents", "start from scratch") waives every
+      dropped name -- the edit replaces the file the instruction targets;
+    - "remove the old (class) stubs entirely" waives the dropped names that are
+      class (or function) declarations in the replaced text -- exactly the old
+      stubs the task asks to delete;
+    - a named removal ("remove Ship", "delete the Ship class") waives that name.
+
+    A named-file rewrite without these explicit shapes keeps its existing warn
+    behaviour (`_asks_file_rewrite`); this helper only adds waivers."""
+    if not lost:
+        return set()
+    text = task or ""
+    if _WHOLE_FILE_REPLACE_RE.search(text):
+        return set(lost)
+    waived: set[str] = set()
+    stub = _REMOVE_STUBS_RE.search(text)
+    if stub:
+        qual = (stub.group("qual") or "").lower()
+        for name in lost:
+            esc = re.escape(name)
+            is_class = re.search(r"\bclass\s+" + esc + r"\b", before or "")
+            is_func = re.search(r"\bfunction\s+" + esc + r"\b", before or "")
+            if "class" in qual:
+                if is_class:
+                    waived.add(name)
+            elif is_class or is_func:
+                waived.add(name)
+    # A named removal in the same clause: "remove Ship", "delete the Ship
+    # class", "drop `Ship`". The verb must precede the name within one clause
+    # (no sentence period between), so an unrelated "remove" elsewhere in the
+    # task cannot waive a name it never targets.
+    for name in lost:
+        if name in waived:
+            continue
+        esc = re.escape(name)
+        if re.search(r"\b(?:remove|delete|drop|strip|purge)\b[^.\n]{0,80}?"
+                     r"\b" + esc + r"\b", text, re.IGNORECASE):
+            waived.add(name)
+    return waived
+
+
 def check_lost_wiring(agent, results, task: str = "") -> list[Finding]:
     """A whole-file replacement that drops imported-and-called names still
     defined elsewhere in the project deletes working wiring (BUG-216): the
@@ -1519,6 +2860,9 @@ def check_lost_exports(agent, results, task: str = "") -> list[Finding]:
             lost |= _lost_cjs_names(index, r.file, base, cjs_dropped)
         if win_dropped:
             lost |= _lost_window_names(index, r.file, win_dropped)
+        # R-102 / F-03b: an explicit whole-file replacement or "remove the old
+        # stubs" instruction sanctions dropping these exports; do not block it.
+        lost -= _waived_lost_exports(task, r.before, lost)
         if not lost:
             continue
         out.append(Finding(
@@ -1530,6 +2874,257 @@ def check_lost_exports(agent, results, task: str = "") -> list[Finding]:
             + ": still imported by other project files, which fail to link "
               "at load (`does not provide an export named ...`). Keep these "
               "exports unless the task asks to remove them"))
+    return out
+
+
+# --- duplicate CSS/JS lint (WP-8103) -----------------------------------------
+# A lightweight deterministic pre-gate: duplicate CSS selectors, JS `export`
+# identifiers, `switch` `case` labels and object-literal keys in an edited
+# .css/.js/.mjs/.ts file. The regex is deliberately conservative -- it only
+# flags exact, top-level repeats, never nested or computed keys.
+_CSS_SELECTOR_RE = re.compile(r"(?m)^([^/{}\n][^{}\n]*?)\s*\{")
+_JS_EXPORT_NAME_RE = re.compile(
+    r"\bexport\s+(?:const|let|var|function|class|async\s+function)\s+"
+    r"([A-Za-z_$][\w$]*)")
+_JS_CASE_RE = re.compile(r"\bcase\s+([^:\n]+?)\s*:")
+
+_JS_FAMILY = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts")
+
+
+def _dup_counts(items: list[str]) -> list[str]:
+    """Items that occur more than once, in first-duplicate order."""
+    dups: list[str] = []
+    seen: set[str] = set()
+    for it in items:
+        if it in seen and it not in dups:
+            dups.append(it)
+        seen.add(it)
+    return dups
+
+
+def _duplicate_object_keys(text: str, suffix: str = ".js") -> list[str]:
+    """Object-literal keys that repeat within the SAME `{...}` object literal.
+
+    Scoped per-`object` AST node (CLI-06 / TUI-07): each ``object`` node's
+    direct ``pair`` / ``shorthand_property_identifier`` children are checked
+    in isolation, so keys never merge across sibling objects or separate
+    functions, and a `Score: ` string literal is never read as a key (string
+    fragments are not key nodes). The regex predecessor kept one ledger for
+    the whole file and matched inside strings, flooding clean files with
+    false-positive duplicate-key errors.
+
+    Falls back to [] when tree-sitter is unavailable -- a heuristic warning
+    must never invent a finding it cannot prove."""
+    dups: list[str] = []
+    try:
+        from . import spec as spec_mod
+    except Exception:
+        return dups
+    try:
+        with spec_mod._ts_guard():
+            root_node = spec_mod._ts_parse(text, suffix)
+            if root_node is None:
+                return dups
+            for obj in spec_mod._walk_ts(root_node):
+                if obj.type != "object":
+                    continue
+                keys: list[str] = []
+                for child in obj.named_children:
+                    key = ""
+                    if child.type == "pair":
+                        knode = child.child_by_field_name("key")
+                        if knode is not None and knode.type == "property_identifier":
+                            key = spec_mod._ts_text(knode)
+                        elif knode is not None and knode.type == "string":
+                            key = spec_mod._ts_text(knode).strip("'\"`")
+                    elif child.type == "shorthand_property_identifier":
+                        key = spec_mod._ts_text(child)
+                    if not key:
+                        continue
+                    if key in keys and key not in dups:
+                        dups.append(key)
+                    else:
+                        keys.append(key)
+    except Exception:
+        return []
+    return dups
+
+
+def _duplicate_switch_cases_brace_fallback(text: str) -> list[str]:
+    """Brace-depth switch-stack scanner used when tree-sitter is unavailable.
+
+    Tracks each ``switch (...) {`` body as its own scope on a stack; a
+    ``case`` label only counts toward the innermost switch whose body is at
+    the current brace depth, so separate (or nested) switches never collide.
+    Strings and comments are skipped so braces/keywords inside them cannot
+    shift the depth. Conservative: an unprovable shape is simply not flagged."""
+    dups: list[str] = []
+    scopes: list[tuple[int, list[str]]] = []   # (switch body depth, labels)
+    depth = 0
+    pending_switch = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "'\"`":                     # skip a string literal
+            quote = ch
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            j = text.find("\n", i)
+            i = n if j == -1 else j + 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            j = text.find("*/", i + 2)
+            i = n if j == -1 else j + 2
+            continue
+        if ch == "{":
+            depth += 1
+            if pending_switch:
+                scopes.append((depth, []))
+                pending_switch = False
+            i += 1
+            continue
+        if ch == "}":
+            if scopes and scopes[-1][0] == depth:
+                for label in _dup_counts(scopes[-1][1]):
+                    if label not in dups:
+                        dups.append(label)
+                scopes.pop()
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if ch.isalpha() or ch in "_$":
+            j = i
+            while j < n and (text[j].isalnum() or text[j] in "_$"):
+                j += 1
+            word = text[i:j]
+            if word == "switch":
+                k = j
+                while k < n and text[k] in " \t\r\n":
+                    k += 1
+                if k < n and text[k] == "(":
+                    paren = 1
+                    k += 1
+                    while k < n and paren:
+                        if text[k] == "(":
+                            paren += 1
+                        elif text[k] == ")":
+                            paren -= 1
+                        k += 1
+                    while k < n and text[k] in " \t\r\n":
+                        k += 1
+                    if k < n and text[k] == "{":
+                        pending_switch = True
+                        i = k                # the body '{' opens next loop
+                        continue
+            elif word == "case" and scopes and depth == scopes[-1][0]:
+                m = _JS_CASE_RE.match(text, i)
+                if m:
+                    label = m.group(1).strip()
+                    if label:
+                        scopes[-1][1].append(label)
+                    i = m.end()
+                    continue
+            i = j
+            continue
+        i += 1
+    return dups
+
+
+def _duplicate_switch_cases(text: str, suffix: str = ".js") -> list[str]:
+    """Case labels repeated within the SAME ``switch`` block (BUG-011).
+
+    Two separate ``switch`` statements in one file may legitimately share
+    labels (``applyPickup`` and ``drawPickup`` both handle ``case "shield"``);
+    the old file-wide ledger flagged that as a duplicate. Scoping is per
+    ``switch_statement`` AST node when tree-sitter is available, with a
+    brace-depth switch-stack fallback otherwise. Labels are returned RAW
+    (quotes kept) so ``case "1"`` never collides with ``case 1``; the caller
+    strips quotes for display."""
+    try:
+        from . import spec as spec_mod
+    except Exception:
+        spec_mod = None
+    if spec_mod is not None:
+        try:
+            with spec_mod._ts_guard():
+                root_node = spec_mod._ts_parse(text, suffix)
+                if root_node is not None:
+                    dups: list[str] = []
+                    for node in spec_mod._walk_ts(root_node):
+                        if node.type != "switch_statement":
+                            continue
+                        body = node.child_by_field_name("body")
+                        if body is None:
+                            continue
+                        labels: list[str] = []
+                        for case in body.named_children:
+                            if case.type != "switch_case":
+                                continue
+                            val = case.child_by_field_name("value")
+                            if val is None:
+                                continue
+                            label = spec_mod._ts_text(val).strip()
+                            if label:
+                                labels.append(label)
+                        for label in _dup_counts(labels):
+                            if label not in dups:
+                                dups.append(label)
+                    return dups
+        except Exception:
+            pass
+    return _duplicate_switch_cases_brace_fallback(text)
+
+
+def check_duplicate_css_js(results, root=None) -> list[Finding]:
+    """Duplicate CSS selectors / JS `export` names / `case` labels / object
+    keys in the edited text of `.css`/`.js`/`.mjs`/`.ts` files. A duplicate
+    selector or export silently overrides the first declaration; a duplicate
+    `case` label or object key is a bug. Returns warnings, never errors (the
+    model gets one chance to de-duplicate before the frontend gate)."""
+    out: list[Finding] = []
+    for r in results or []:
+        if not getattr(r, "ok", False):
+            continue
+        rel = str(getattr(r, "file", "") or "")
+        ext = rel.lower().rpartition(".")[2]
+        text = getattr(r, "after", "") or ""
+        if not text:
+            continue
+        if ext == "css":
+            sels = [m.group(1).strip() for m in _CSS_SELECTOR_RE.finditer(text)]
+            for sel in _dup_counts(sels):
+                out.append(Finding(
+                    "duplicate", "warn", rel,
+                    f"duplicate CSS selector '{sel}' in {rel}: the later rule "
+                    "silently overrides the first"))
+        elif f".{ext}" in _JS_FAMILY:
+            for name in _dup_counts(_JS_EXPORT_NAME_RE.findall(text)):
+                out.append(Finding(
+                    "duplicate", "warn", rel,
+                    f"duplicate JS export '{name}' in {rel}: a later `export "
+                    "{name}` shadows the first and breaks importers"))
+            # BUG-011: scoped per switch block -- separate switches sharing
+            # labels never collide; quotes are stripped for display only.
+            for label in _duplicate_switch_cases(text, suffix=f".{ext}"):
+                shown = label.strip("'\"`")
+                out.append(Finding(
+                    "duplicate", "warn", rel,
+                    f"duplicate switch case '{shown}' in {rel}: only the first "
+                    "branch is ever reached"))
+            for key in _duplicate_object_keys(text, suffix=f".{ext}"):
+                out.append(Finding(
+                    "duplicate", "warn", rel,
+                    f"duplicate object key '{key}' in {rel}: the earlier value "
+                    "is overwritten"))
     return out
 
 
@@ -2344,6 +3939,313 @@ def _is_constraint_clause(clause: str) -> bool:
     return False
 
 
+# Imperative meta-instructions a model brief or harness prepends are
+# instructions TO the model, not user requirements. They must never become
+# coverage clauses (WP-8103): "use the write action" / "keep all other lines
+# identical" / "ASCII only" used to surface as phantom edit requirements and
+# seed follow-up edits that did nothing but churn the diff.
+_META_INSTRUCTION_RE = re.compile(
+    r"\b(?:"
+    r"use the (?:write|append|move|delete|rename|edit) action"
+    r"|keep all other lines identical"
+    r"|keep (?:everything|all) else (?:unchanged|the same|as-?is)"
+    r"|ascii[ -]?only"
+    r"|plain[ -]?text[ -]?only"
+    r"|no (?:unicode|emoji|emojis|smart[ -]?quotes|non[ -]?ascii)"
+    r"|search/replace"
+    r"|search\s+section|replace\s+section|empty[- ]?search"
+    r"|lines?\s+\d+\s*[-–—]\s*\d+"
+    r"|edit\s+block|emit\s+(?:an?\s+)?edit"
+    r"|anchored\s+search"
+    # B2: how-to-answer / formatting instructions are instructions TO the
+    # model, never required code content. "Write the entire file in one
+    # reply", "around 300 lines", "keep under N lines", "with brief section
+    # comments" used to be mined as content clauses (and seed phantom edits).
+    r"|write the (?:entire|whole|full|complete) file"
+    r"|(?:reply|respond|answer|output|emit) (?:with )?(?:only )?(?:the )?(?:entire|whole|full|complete) file"
+    r"|in (?:one|a single) (?:reply|response|message)"
+    r"|(?:around|about|roughly|approximately)\s*\d+\s*lines?"
+    r"|(?:keep\s+(?:it\s+)?|stay\s+)?(?:under|below|fewer than|less than|at most|no more than)\s*\d+\s*lines?"
+    r"|\d+\s*lines? or (?:fewer|less)"
+    r"|(?:with\s+)?brief (?:section )?comments"
+    # "add comments explaining the algorithm" is CONTENT; only the bare
+    # formatting guidance ("add brief comments", "add section comments") is meta.
+    r"|(?:add|include|use)\s+(?:brief\s+(?:section\s+)?|section\s+)comments"
+    # B2: consume the WHOLE prohibition including its object, so stripping it
+    # leaves no verbless "any other file" fragment to merge into the previous
+    # clause. These lead the shorter `do not modify` / `never modify` forms
+    # below so the full phrase is removed, not just the verb.
+    r"|do\s+not\s+(?:modify|change|touch|edit)\s+(?:any\s+other\s+files?|any\s+existing\s+files?|anything\s+else|everything\s+else|any\s+other\s+file)"
+    r"|never\s+(?:modify|change|touch|edit)\s+(?:any\s+other\s+files?|any\s+existing\s+files?|anything\s+else|everything\s+else)"
+    r"|do\s+not\s+(?:modify|change|touch|edit)"
+    r"|never\s+(?:modify|change|touch|edit)"
+    r")\b", re.IGNORECASE)
+
+
+def strip_meta_instructions(text: str) -> str:
+    """Remove imperative meta-instructions from a task/clause before coverage
+    mining. Returns the text with the instruction phrases gone and any
+    leftover connective punctuation collapsed. A real sentence-final period
+    is PRESERVED, so a task whose clauses carry no meta-instruction comes
+    back byte-identical (the requirement tracker's task identity must not
+    drift from the raw task)."""
+    src = text or ""
+    t = _META_INSTRUCTION_RE.sub("", src)
+    removed = t != src
+    t = re.sub(r"\s{2,}", " ", t)
+    t = re.sub(r"\s*([,;])\s*(?:[,;]\s*)+", r"\1 ", t)
+    t = re.sub(r"\s+([,.;:!?])", r"\1", t)
+    t = re.sub(r"\s*\(\s*\)", " ", t)
+    # A trailing ",." / ";." left by removing a trailing meta-phrase
+    # collapses to just the connector; a real sentence period (not preceded
+    # by a comma/semicolon) is left untouched.
+    t = re.sub(r"([,;])\s*\.\s*$", r"\1", t)
+    if removed:
+        # B2: a removed phrase can orphan its surrounding punctuation
+        # ("Snake. , , . ." / ". Add a score counter."). Collapse the orphan
+        # runs and strip leading/trailing connectors. Guarded by `removed` so
+        # a task with no meta-instruction stays byte-identical.
+        t = re.sub(r"[,;]\s*(?=\.)", "", t)     # ",." / ";." -> "."
+        t = re.sub(r"\.{2,}", ".", t)           # ".." / "..." -> "."
+        t = re.sub(r"^[\s.,;:]+", "", t)        # leading orphan connectors
+        t = re.sub(r"[\s,;]+$", "", t)          # trailing orphan connectors
+    return t.strip(" \t,;")
+
+
+def _is_meta_instruction_clause(clause: str) -> bool:
+    """True when a clause carries ONLY how-to-answer / formatting guidance
+    (B2): once the meta phrases are removed, no content word remains. A
+    prohibition is never meta here -- it stays tracked as a constraint
+    (BUG-306) -- and a clause with real content beside its meta phrases
+    ("Implement the board, around 300 lines") is not pure meta either."""
+    p = str(clause or "").strip()
+    if not p or _is_constraint_clause(p):
+        return False
+    rest = strip_meta_instructions(p)
+    return not re.search(r"[A-Za-z]", rest)
+
+
+# "do not modify game.js" / "never touch styles.css" / "don't change x.md"
+# name files the task forbids changing. These are HARD DENY rules, not
+# allowlist entries: a write to any of them is refused outright (WP-8103).
+# A single deny-path token: a leading alnum/underscore, path chars, an
+# extension. The list form below repeats it across `,` / `and` / `or` so
+# "do not modify src/game.js or package.json" denies BOTH files (CLI-07).
+_DENY_PATH_TOKEN = r"[A-Za-z0-9_][A-Za-z0-9_./\\-]*\.\w{1,8}"
+_DENY_PATH_RE = re.compile(
+    r"\b(?:do not|don'?t|never|avoid)\s+"
+    r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
+    r"overwrite|update|write to)\s+"
+    r"(?P<paths>" + _DENY_PATH_TOKEN +
+    r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*)",
+    re.IGNORECASE)
+
+# "do not modify any existing file" / "never touch an existing file": a
+# stronger blanket rule. Under it, ONLY new files may be written, so every
+# existing file is out of scope for a coverage follow-up, not just the named
+# ones (CLI-07).
+_NO_EXISTING_FILES_RE = re.compile(
+    r"\b(?:do not|don'?t|never|avoid)\s+"
+    r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
+    r"overwrite|update|write to)\s+"
+    r"(?:any|all|every|each|no)\s+"
+    r"(?:existing|current|other|present|pre[- ]existing)\s+files?\b",
+    re.IGNORECASE)
+
+# B10 / R-206: the relative tail can also hang off an explicit deny list --
+# "do not touch src/b.js OR ANY OTHER FILE". The quantifier+adjective shape
+# above cannot see past the named paths, so match the list form separately:
+# the named files stay hard-deny targets, every OTHER existing file is still
+# forbidden, and the task's positive targets are exempt (blanket_exempt_paths).
+_NO_EXISTING_FILES_LIST_TAIL_RE = re.compile(
+    r"\b(?:do not|don'?t|never|avoid)\s+"
+    r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
+    r"overwrite|update|write to)\s+"
+    + _DENY_PATH_TOKEN +
+    r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*"
+    r"\s*(?:,|or|and)\s+"
+    r"(?:(?:any|no|the)?\s*other\s+files?\b|"
+    r"(?:anything|nothing|everything)\s+else\b)",
+    re.IGNORECASE)
+
+
+def deny_paths_from_task(task: str) -> list[str]:
+    """Hard-deny file paths a task forbids modifying. Returns normalised
+    project-relative paths, in first-mention order, deduplicated. A comma/
+    `and`/`or` list ("do not modify src/game.js or package.json") denies every
+    listed file, not just the first (CLI-07)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _DENY_PATH_RE.finditer(task or ""):
+        for fm in _FILE_TOKEN_RE.finditer(m.group("paths")):
+            rel = fileio.normalise_rel(fm.group(0))
+            key = fileio.path_key(rel)
+            if rel and key not in seen:
+                seen.add(key)
+                out.append(rel)
+    return out
+
+
+def _forbids_any_existing_file(task: str) -> bool:
+    """True when the task forbids modifying ANY existing file (a blanket rule),
+    so only fresh creations are in scope for a follow-up (CLI-07). A relative
+    tail on a deny list ("do not touch src/b.js or any other file") counts too
+    (B10 / R-206): the named files are hard-deny targets and every other
+    existing file is forbidden, minus the task's explicit exemptions."""
+    t = task or ""
+    return bool(_NO_EXISTING_FILES_RE.search(t)
+                or _NO_EXISTING_FILES_LIST_TAIL_RE.search(t))
+
+
+# R-102 / F-03a: a blanket "no existing files" rule is often SCOPED, not absolute.
+# Two shapes name the files that stay in scope, and must not be refused:
+#   1. an exception tail on the rule itself -- "do not modify any existing file
+#      OTHER THAN / EXCEPT / APART FROM / BESIDES / EXCLUDING src/main.js";
+#   2. a positive edit scope -- "MODIFY ONLY src/main.js" / "only edit src/x.js".
+# The blanket regex also matches the relative phrase "do not touch any OTHER
+# files" (the adjective list includes `other`), which is a preservation clause
+# meaning "other than the file I am editing", NOT a ban on every existing file.
+# The positive edit scope is what tells the two apart: when the task names the
+# file it wants edited, that file is exempt from the blanket rule.
+_BLANKET_EXCEPTION_RE = re.compile(
+    r"\b(?:other than|except(?:\s+for)?|apart from|besides|excluding|"
+    r"save(?:\s+for)?|with the exception of)\s+"
+    r"(?P<paths>" + _DENY_PATH_TOKEN +
+    r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*)",
+    re.IGNORECASE)
+_POSITIVE_EDIT_SCOPE_RE = re.compile(
+    r"\b(?:(?:modify|edit|change|update|rewrite|alter|touch|work on)\s+only|"
+    r"only\s+(?:modify|edit|change|update|rewrite|alter|touch))\s+"
+    r"(?P<paths>" + _DENY_PATH_TOKEN +
+    r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*)",
+    re.IGNORECASE)
+
+# B10 / R-206: "Do not modify any OTHER file" is a RELATIVE exclusion -- it
+# forbids every existing file EXCEPT the ones the task names as its edit
+# targets, even when those targets sit in an earlier positive sentence
+# ("Update src/sonar.js and tests/sonar.test.js ... Do not modify any other
+# file."). The exception-tail / positive-scope shapes above cannot see that,
+# so under relative wording every explicitly named path outside a hard-deny
+# or preservation clause is exempt. An ABSOLUTE ban ("do not modify any
+# existing file", "only create new files") keeps forbidding ALL existing
+# files and never gains these implicit exemptions.
+_RELATIVE_EXCLUSION_RE = re.compile(
+    r"\b(?:(?:any|no|the)\s+)?other\s+files?\b"
+    r"|\b(?:anything|nothing|everything)\s+else\b",
+    re.IGNORECASE)
+_ABSOLUTE_BAN_RE = re.compile(
+    r"\b(?:do not|don'?t|never|avoid)\s+"
+    r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
+    r"overwrite|update|write to)\s+"
+    r"(?:any|all|every|each|no|an|the)?\s*"
+    r"(?:existing|current|present|pre[- ]existing)\s+files?\b"
+    r"|\b(?:only|just|merely|solely)\s+(?:create|add|write|make|produce)\s+"
+    r"(?:new|fresh|additional)?\s*files?\b",
+    re.IGNORECASE)
+# "leave src/b.js untouched" / "keep src/b.js unchanged": preservation clauses
+# name files that must NOT be edited, so their paths never become exemptions.
+_LEAVE_UNTOUCHED_RE = re.compile(
+    r"\b(?:leave|keep)\s+"
+    r"(?P<paths>" + _DENY_PATH_TOKEN +
+    r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*)\s+"
+    r"(?:untouched|unchanged|alone|as[- ]is|intact|unmodified)\b",
+    re.IGNORECASE)
+
+
+def blanket_exempt_paths(task: str) -> list[str]:
+    """Normalised project-relative paths a blanket "no existing files" rule
+    explicitly leaves in scope (R-102 / F-03a): exception tails ("... other than
+    src/main.js") and positive edit scopes ("Modify only src/main.js"). Under
+    RELATIVE exclusion wording ("any other file", "other files", "anything
+    else") every explicitly named path outside a hard-deny / preservation
+    clause is exempt too (B10 / R-206), so "Update src/a.js. Do not modify any
+    other file." allows src/a.js while still refusing every other existing
+    file. An absolute ban ("any existing file", "only create new files") never
+    gains implicit exemptions. Only meaningful when a blanket rule is present;
+    the caller applies the exemption to the blanket branch alone, so a
+    hard-deny path ("do not modify <path>") is never overridden by it."""
+    task = task or ""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(token: str) -> None:
+        rel = fileio.normalise_rel(token)
+        key = fileio.path_key(rel)
+        if rel and key not in seen:
+            seen.add(key)
+            out.append(rel)
+
+    for rx in (_BLANKET_EXCEPTION_RE, _POSITIVE_EDIT_SCOPE_RE):
+        for m in rx.finditer(task):
+            for fm in _FILE_TOKEN_RE.finditer(m.group("paths")):
+                add(fm.group(0))
+    if _RELATIVE_EXCLUSION_RE.search(task) and not _ABSOLUTE_BAN_RE.search(task):
+        protected = [m.span()
+                     for rx in (_DENY_PATH_RE, _LEAVE_UNTOUCHED_RE)
+                     for m in rx.finditer(task)]
+        for fm in _FILE_TOKEN_RE.finditer(task):
+            if any(fm.start() < b and a < fm.end() for a, b in protected):
+                continue
+            add(fm.group(0))
+    return out
+
+
+def _deny_seed_filter(task: str, root=None):
+    """A `denied(rel)` predicate for coverage follow-up seeding (CLI-07): True
+    for a file matched by "do not modify <path>" (by exact path or bare
+    basename) or, under a blanket rule, any existing file -- so that file is
+    hard-excluded from the follow-up targets. A file the blanket rule explicitly
+    exempts (R-102 / F-03a) stays in scope."""
+    deny_paths = deny_paths_from_task(task)
+    forbid_existing = _forbids_any_existing_file(task)
+    deny_keys = {fileio.path_key(p) for p in deny_paths}
+    deny_bases = {p.rsplit("/", 1)[-1] for p in deny_paths}
+    exempt_keys = {fileio.path_key(p) for p in blanket_exempt_paths(task)}
+    exempt_bases = {p.rsplit("/", 1)[-1].lower()
+                    for p in blanket_exempt_paths(task)}
+
+    def denied(rel: str) -> bool:
+        rel = fileio.normalise_rel(rel or "")
+        if not rel:
+            return False
+        if fileio.path_key(rel) in deny_keys:
+            return True
+        if rel.rsplit("/", 1)[-1] in deny_bases:
+            return True
+        if forbid_existing and root is not None and (Path(root) / rel).is_file():
+            base = rel.rsplit("/", 1)[-1].lower()
+            if fileio.path_key(rel) in exempt_keys or base in exempt_bases:
+                return False
+            return True
+        return False
+
+    return denied
+
+
+def exclude_denied_seeds(seeds, task: str, root=None) -> list:
+    """CLI-07: strip every file reference in coverage seeds that points at a
+    hard-deny path ("do not modify <path>") or, under a "do not modify any
+    existing file" blanket rule, at any existing file. The requirement objects
+    are deep copies (see `_unaddressed`), so mutating their anchor/span/term/
+    hit lists never touches the run's authoritative tracker, and a follow-up
+    target the task forbade editing is never handed to the model."""
+    if not seeds:
+        return list(seeds)
+    deny_paths = deny_paths_from_task(task)
+    if not deny_paths and not _forbids_any_existing_file(task):
+        return list(seeds)
+    denied = _deny_seed_filter(task, root=root)
+    out: list = []
+    for req in seeds:
+        req.anchors = [s for s in req.anchors if not denied(s[0])]
+        req.read_spans = [s for s in req.read_spans if not denied(s[0])]
+        req.edit_spans = [s for s in req.edit_spans if not denied(s[0])]
+        req.literal_hits = [h for h in req.literal_hits if not denied(h[0])]
+        req.terms = [t for t in req.terms if not denied(t)]
+        out.append(req)
+    return out
+
+
 def _clip_clause(p: str, limit: int = 140) -> str:
     """A requirement line a step can actually read: clipped on a word
     boundary, never mid-token.
@@ -2366,57 +4268,440 @@ def _clip_clause(p: str, limit: int = 140) -> str:
     return clipped + " ..."
 
 
+# Inline-code fragments a task quotes are NOT copy that must appear verbatim
+# in the edited file (CLI-05): a backticked file path (`src/input.js`), an
+# ellipsis snippet (`window.addEventListener("keydown",...)`,
+# `Math.atan2(..., ...)`), or a slash-abbreviated property expression
+# (`event.clientX/clientY`) is code, not a required/forbidden literal
+# substring. Treating it as one produced false coverage warnings and an extra
+# follow-up pass.
+_ELLIPSIS_CODE_RE = re.compile(r"[(),;{}\[\]]|=>")
+_SLASH_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*")
+
+# Prompt edit-format meta-instructions a harness or model brief quotes are
+# instructions TO the model, not copy that must appear in the file (CLI-14):
+# "SEARCH/REPLACE", "LINES N-M", "emit edit block", "do not modify", and the
+# edit-block fence markers. Treated like a code fragment so they never become
+# coverage literals and fire a false "missing copy" warning after `[ok] applied`.
+_EDIT_FORMAT_META_RE = re.compile(
+    r"(?i)(?:search/replace|search\s+section|replace\s+section|"
+    r"empty[- ]?search|lines?\s+\d+\s*[-–—]\s*\d+|edit\s+block|"
+    r"emit\s+(?:an?\s+)?edit|anchored\s+search|"
+    r"do\s+not\s+(?:modify|change|touch|edit)\b|"
+    r"never\s+(?:modify|change|touch|edit)\b|<<<<<<<|=======|>>>>>>>)")
+
+
+def _literal_is_code_fragment(lit: str) -> bool:
+    """True when a quoted literal is inline CODE (or an edit-format meta-
+    instruction) rather than copy to check verbatim. Never used for prose
+    copy: an ellipsis only marks a snippet when code punctuation is present,
+    and a slash only abbreviates a property pair when at least one side is
+    dotted or camelCase (so "and/or" stays)."""
+    lit = (lit or "").strip()
+    if not lit:
+        return True
+    if _EDIT_FORMAT_META_RE.search(lit):
+        return True
+    if ("..." in lit or "\u2026" in lit) and _ELLIPSIS_CODE_RE.search(lit):
+        return True
+    if _FILE_TOKEN_RE.search(lit):
+        return True
+    if "/" in lit:
+        left, _, right = lit.partition("/")
+        left, right = left.strip(), right.strip()
+        if (_SLASH_IDENT_RE.fullmatch(left)
+                and _SLASH_IDENT_RE.fullmatch(right)
+                and any("." in p or re.search(r"[A-Z]", p)
+                        for p in (left, right))):
+            return True
+    return False
+
+
+_CREATE_VERB_RE = re.compile(
+    r"\b(?:create|write|scaffold|generate|add new|make new)\b", re.IGNORECASE)
+
+
+def create_targets(task: str) -> list[str]:
+    """File paths a task explicitly asks to CREATE, not merely edit (TUI-03).
+
+    A plain ``"Create src/levels.js ..."`` brief must frame the new file as a
+    creation (empty SEARCH / ``write`` tool); treating it as a SEARCH/REPLACE
+    against a path that does not exist yet fails with "no edit matched". The
+    helper mines a create-verb within a short window before a file token, so
+    the loop can inject empty-SEARCH guidance and a targeted repair nudge.
+    """
+    out: list[str] = []
+    text = task or ""
+    for m in _FILE_TOKEN_RE.finditer(text):
+        rel = fileio.normalise_rel(m.group(0))
+        if not rel:
+            continue
+        before = text[max(0, m.start() - 48):m.start()]
+        if _CREATE_VERB_RE.search(before):
+            out.append(rel)
+    return list(dict.fromkeys(out))
+
+
+# BUG-002: WP-8511 wraps injected prior-WP handoff summaries in delimited
+# blocks (and a `### Prior Work Package Context` heading). They are HISTORY,
+# not requirements of the current task: mining them produced phantom coverage
+# clauses ("WP-1 created src/old.js ...") and pointless [coverage follow-up]
+# rounds. Strip them BEFORE any coverage clause extraction.
+_HANDOFF_BLOCK_RE = re.compile(
+    r"<!--\s*pedacito:handoff:start\s*-->.*?<!--\s*pedacito:handoff:end\s*-->",
+    re.DOTALL | re.IGNORECASE)
+_PRIOR_WP_HEADING_RE = re.compile(
+    r"(?m)^(#{1,6})[ \t]+Prior Work Package Context[ \t]*$")
+_TASK_MARKER_RE = re.compile(r"\n(?:NEW TASK|CURRENT TASK|TASK)\n")
+
+
+def strip_handoff_context(text: str) -> str:
+    """Remove campaign handoff history from a task before coverage mining
+    (BUG-002): every delimited ``<!-- pedacito:handoff:start --> ...
+    <!-- pedacito:handoff:end -->`` block, plus any bare
+    ``### Prior Work Package Context`` heading section (cut up to the next
+    heading of the same or higher level, the next NEW/CURRENT TASK marker, or
+    the end of the text). The user's own clauses are never touched."""
+    t = _HANDOFF_BLOCK_RE.sub("", text or "")
+    while True:
+        m = _PRIOR_WP_HEADING_RE.search(t)
+        if not m:
+            break
+        level = len(m.group(1))
+        rest = t[m.end():]
+        nxt = re.search(r"(?m)^#{1,%d}[ \t]+\S" % level, rest)
+        marker = _TASK_MARKER_RE.search(rest)
+        cuts = [x.start() for x in (nxt, marker) if x is not None]
+        end = m.end() + min(cuts) if cuts else len(t)
+        t = t[:m.start()] + t[end:]
+    return t
+
+
+# R-102 / F-03c / F-11: the campaign repair loop feeds gate / review-packet /
+# autopsy prose back into the executor's task ("Repair instructions (fix these
+# before anything else):" + the gate's reasons, or a full REVIEW PACKET
+# rendering). That prose is verification FAILURE output, not the user's brief:
+# its section headings (CHECKPOINT DIFF, AUTOPSY, VERIFY FINDINGS, ...) and JSON
+# telemetry ("schema_rejection", "incomplete": true) can never appear in the
+# edited source file, so mining them as coverage clauses produced impossible
+# "required literal" warnings and a repair loop that could never go green.
+# These markers start a gate-context region; everything from the earliest one
+# to the next user-task marker (or the end) is harness prose, stripped before
+# any coverage clause extraction. A standalone section heading must occupy its
+# own line so a user clause that merely mentions the words ("add a TEST OUTPUT
+# panel") is never cut.
+_GATE_SECTION_HEADINGS = (
+    "CHANGED FILES", "CHECKPOINT DIFF", "GIT DIFF", "VERIFY FINDINGS",
+    "LANG GATES", "LSP DIAGNOSTICS", "TEST OUTPUT", "AUTOPSY", "TELEMETRY",
+    "PERF BUDGET DELTA",
+)
+_GATE_CONTEXT_RES = (
+    re.compile(r"(?m)^REVIEW PACKET\b"),
+    re.compile(r"(?m)^TRACEBACK REPAIR PACKET\b"),
+    re.compile(r"(?m)^Repair instructions \(fix these before anything else\):"),
+    re.compile(r"(?m)^Gate reasons:[ \t]*$"),
+    re.compile(r"(?m)^Required fixes:[ \t]*$"),
+    re.compile(r"(?m)^(?:" + "|".join(_GATE_SECTION_HEADINGS) + r")[ \t]*$"),
+    re.compile(r"(?m)^[ \t]*[-*][ \t]+(?:" + "|".join(_GATE_SECTION_HEADINGS)
+               + r")\b"),
+)
+
+
+# R-406: a rejected review gate stashes its decision on the WP's micro-facts
+# and the campaign renders it into the task as a "- gate_decision: {...}"
+# bullet (str(dict) repr or JSON, sometimes pretty-printed across lines); the
+# fail-closed reason ("Review gate returned unparseable verdict; ...") and
+# bare "profile_used:" / "token_usage:" telemetry lines can ride along too.
+# That telemetry sits MID-task, between user clauses: the section markers
+# above never match it, and a region cut from it would swallow the user's
+# trailing clauses. So it is removed line-by-line instead -- a gate_decision /
+# profile_used / token_usage line takes its whole balanced {...} payload with
+# it, a "Review gate returned ..." reason line goes whole. Keys are anchored
+# to the start of their line (after an optional bullet / quote) so user prose
+# that merely mentions the words stays byte-identical.
+_GATE_TELEMETRY_LINE_RE = re.compile(
+    r"(?m)^[ \t]*(?:[-*][ \t]+)?[\"']?"
+    r"(?:gate_decision|profile_used|token_usage)[\"']?[ \t]*:")
+_REVIEW_GATE_PROSE_RE = re.compile(
+    r"(?m)^[ \t]*(?:[-*][ \t]+)?Review gate returned\b[^\n]*")
+# The campaign's "Micro-facts:" header is scaffolding for the telemetry
+# bullets. Once stripping empties the section the orphaned header must go
+# too: it is a verb-less soft clause, so the fragment merger would glue it
+# onto the user's last clause and the colon filter would then eat that whole
+# clause. Only matched after a telemetry removal (never on a clean task).
+_ORPHAN_MICRO_FACTS_RE = re.compile(
+    r"(?m)^Micro-facts:[ \t]*(?:\n(?:[ \t]*\n)*(?![ \t]*[-*][ \t])|\Z)")
+
+
+def _gate_payload_end(text: str, start: int) -> int:
+    """The index just past the balanced ``{...}`` payload at ``text[start]``.
+
+    Quote-aware (JSON double quotes / repr single quotes, backslash escapes)
+    so a brace inside a string value never closes the block early. A payload
+    truncated by the packet budget (no closing brace) is consumed up to the
+    next NEW/CURRENT/TASK marker or the end of the text -- never into the
+    user's next task."""
+    depth = 0
+    quote = ""
+    esc = False
+    i = start
+    while i < len(text):
+        c = text[i]
+        if quote:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == quote:
+                quote = ""
+        elif c in "\"'":
+            quote = c
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        elif c == "\n" and _TASK_MARKER_RE.match(text, i):
+            return i
+        i += 1
+    return len(text)
+
+
+def _gate_line_end(text: str, pos: int) -> int:
+    """The end of the line at ``pos`` including its newline -- except a
+    newline that opens a NEW/CURRENT/TASK marker, which stays intact."""
+    nl = text.find("\n", pos)
+    if nl == -1:
+        return len(text)
+    if _TASK_MARKER_RE.match(text, nl):
+        return nl
+    return nl + 1
+
+
+def _strip_gate_telemetry(text: str) -> str:
+    """R-406: remove gate-decision / telemetry lines (with their balanced
+    JSON payloads) and bare "Review gate returned ..." reason prose, line by
+    line. Text carrying no gate telemetry comes back byte-identical."""
+    t = text or ""
+    removed = False
+    while True:
+        m = _GATE_TELEMETRY_LINE_RE.search(t)
+        if m is None:
+            break
+        removed = True
+        after = t[m.end():]
+        payload = after.lstrip(" \t")
+        if payload.startswith("{"):
+            off = m.end() + (len(after) - len(payload))
+            end = _gate_line_end(t, _gate_payload_end(t, off))
+        else:
+            end = _gate_line_end(t, m.end())
+        t = t[:m.start()] + t[end:]
+    while True:
+        m = _REVIEW_GATE_PROSE_RE.search(t)
+        if m is None:
+            break
+        removed = True
+        t = t[:m.start()] + t[_gate_line_end(t, m.end()):]
+    if removed:
+        # An emptied "Micro-facts:" header is scaffolding for the telemetry
+        # we just removed -- drop it before it can eat the user's last clause.
+        t = _ORPHAN_MICRO_FACTS_RE.sub("", t)
+        # A removed line can orphan a blank run; collapse it and trim the
+        # seam, guarded so a clean task never drifts.
+        t = re.sub(r"\n{3,}", "\n\n", t).rstrip()
+    return t
+
+
+def strip_review_packet_context(text: str) -> str:
+    """Remove gate / review-packet / autopsy prose from a task before coverage
+    mining (R-102 / F-03c / F-11). Cuts from the earliest gate-context marker
+    (a REVIEW PACKET / TRACEBACK REPAIR PACKET rendering, the campaign repair
+    lead-in, a "Gate reasons:" / "Required fixes:" block, or a standalone gate
+    section heading / telemetry bullet) to the next NEW/CURRENT/TASK marker or
+    the end of the text. R-406: gate_decision JSON blocks and "Review gate
+    returned ..." / profile_used / token_usage telemetry lines are removed
+    line-by-line first -- they sit mid-task, so the surrounding user clauses
+    survive. The user's own clauses above the gate context are never touched,
+    and a clean task comes back byte-identical."""
+    t = _strip_gate_telemetry(text or "")
+    cut = len(t)
+    for rx in _GATE_CONTEXT_RES:
+        m = rx.search(t)
+        if m is not None:
+            cut = min(cut, m.start())
+    if cut == len(t):
+        return t
+    rest = t[cut:]
+    marker = _TASK_MARKER_RE.search(rest)
+    end = cut + marker.start() if marker is not None else len(t)
+    return (t[:cut] + t[end:]).rstrip()
+
+
+# BUG-008: nested markdown briefs -- numbered section headers with leaf
+# bullets under them ("- 1.1 ..." or an indented "- ..."). The generic clause
+# splitter treated a section header as a clause and split a leaf's
+# continuation sentences into extra clauses, so the colon filter, the
+# planner's umbrella drop and the cap slice silently discarded real leaves.
+_NESTED_NUM_RE = re.compile(r"^[ \t]*\d+[.)][ \t]+(.*)$")
+_NESTED_BULLET_RE = re.compile(r"^[ \t]*[-*][ \t]+(.*)$")
+_NESTED_CHECKBOX_RE = re.compile(
+    r"^(\d+\.\d+[.)]?[ \t]+)?\[([ xX])\][ \t]*(.*)$")
+
+
+def _nested_markdown_task(text: str) -> bool:
+    """True for a brief that combines numbered section headers with
+    hierarchical leaf bullets: a decimal-numbered sub-bullet ("- 1.1 ...")
+    or an indented bullet under a numbered item. A flat numbered list or a
+    flat bullet list is NOT nested -- those keep the generic mining."""
+    if not re.search(r"(?m)^[ \t]*\d+[.)][ \t]+\S", text):
+        return False
+    return bool(re.search(r"(?m)^[ \t]*[-*][ \t]+\d+\.\d+", text)
+                or re.search(r"(?m)^[ \t]+[-*][ \t]+\S", text))
+
+
+def _nested_markdown_clauses(text: str) -> list[str]:
+    """The leaf requirements of a nested-markdown brief, each kept WHOLE.
+
+    Every leaf bullet becomes one clause: its continuation sentences merge
+    back in, never split into extra clauses. Section headers are structure,
+    not requirements -- except the FIRST one, which rides along as the
+    leading umbrella so the planner's introduction-drop eats the header
+    instead of a verb-less first leaf (BUG-008). A numbered item with no
+    bullets under it is itself a leaf. Completed checklist leaves are
+    history, exactly as in the generic path."""
+    sections: list[dict] = []
+    preamble: list[str] = []
+    cur: dict | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        mnum = _NESTED_NUM_RE.match(raw)
+        mbul = _NESTED_BULLET_RE.match(raw)
+        if mnum:
+            cur = {"header": line, "leaves": []}
+            sections.append(cur)
+        elif mbul:
+            if cur is None:
+                cur = {"header": "", "leaves": []}
+                sections.append(cur)
+            cur["leaves"].append(mbul.group(1).strip())
+        elif cur is not None and cur["leaves"]:
+            cur["leaves"][-1] += " " + line
+        elif cur is not None:
+            cur["header"] += " " + line
+        else:
+            preamble.append(line)
+
+    def _unbox(leaf: str) -> str | None:
+        box = _NESTED_CHECKBOX_RE.match(leaf)
+        if box:
+            if box.group(2) in "xX":
+                return None             # completed history, not a requirement
+            return (box.group(1) or "") + box.group(3)
+        return leaf
+
+    leaves: list[str] = []
+    for sec in sections:
+        if sec["leaves"]:
+            for leaf in sec["leaves"]:
+                leaf = _unbox(leaf)
+                if leaf:
+                    leaves.append(leaf)
+        elif sec["header"]:
+            # A numbered item with no sub-bullets is a requirement itself.
+            leaf = _unbox(re.sub(r"^\d+[.)][ \t]+", "", sec["header"]))
+            if leaf:
+                leaves.append(leaf)
+    umbrella = " ".join(preamble)
+    if not umbrella:
+        umbrella = next((s["header"] for s in sections
+                         if s["header"] and s["leaves"]), "")
+    if umbrella:
+        # A colon marks it as the list introduction the planner drops; the
+        # concrete leaves keep their slots.
+        if not umbrella.rstrip().endswith(":"):
+            umbrella += ":"
+        leaves.insert(0, umbrella)
+    return leaves
+
+
 def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
     # Only the CURRENT task is mined. An injected handoff/checkpoint carries
     # earlier session notes above a `NEW TASK` / `CURRENT TASK` / `TASK`
     # marker; mining the whole blob turned stale, already-finished work into
     # mandatory requirements of a standalone Ask run (D3).
+    # BUG-002: delimited campaign handoff blocks are stripped first, so a
+    # prior-WP summary injected BELOW the task marker is never mined either.
+    task = strip_handoff_context(task)
+    # R-102 / F-03c / F-11: gate / review-packet / autopsy prose is verification
+    # failure output, never a requirement of the current task.
+    task = strip_review_packet_context(task)
     text = re.split(r"\n(?:NEW TASK|CURRENT TASK|TASK)\n", task or "")[-1].strip()
     if not text:
         return []
-    parts = [(p.strip(" \t\n.,;"), hard)
-             for p, hard in _split_clauses(text) if p.strip(" \t\n.,;")]
-    # A fragment with no verb of its own is a continuation of the clause
-    # before it ("... with sharps allowed"), not a requirement of its own:
-    # merge it back instead of letting it become a nonsense plan step. A
-    # hard clause (an explicit bullet/numbered item) is never merged: the
-    # author listed it as a separate requirement even if its verb ("document")
-    # is not one we recognise.
-    merged: list[str] = []
-    for p, hard in parts:
-        p = re.sub(r"^(?:[-*]|\d+[.)])\s+", "", p)   # drop the bullet marker
-        # A COMPLETED checklist item ("[x] ..." from a stale PLAN.md or
-        # handoff) is history, not a requirement of the current task: it
-        # must never seed plan steps, coverage seeds or follow-ups (D3).
-        if re.match(r"^\[[xX]\]", p):
-            continue
-        p = re.sub(r"^\[ \]\s*", "", p)              # unchecked box: keep text
-        if not p:
-            continue
-        if merged and not hard and not (
-                _REQ_EDIT_RE.search(p) or _REQ_REPORT_RE.search(p)):
-            merged[-1] = merged[-1] + " " + p
-        else:
-            merged.append(p)
-    # A clause that ends in ":" is a list introduction ("Required final public
-    # API and behavior:"), not a requirement of its own: it became R1 and ate a
-    # slot the concrete clauses needed (BUG-203/205). Drop it when concrete
-    # clauses follow; the full goal still rides along as the task background.
-    if len(merged) > 1:
-        merged = [p for p in merged if not p.rstrip().endswith(":")]
-        # The same introduction without its colon ("In this repository,
-        # please implement the following", "You need to update the app so
-        # that") is still a preamble, not R1 (consolidated sweep, item 2).
-        merged = _strip_lead_preamble(merged)
+    # BUG-008: a nested-markdown brief (numbered sections + leaf bullets)
+    # mines its leaves structurally -- each leaf stays whole, and the first
+    # section header rides along as the umbrella the planner drops.
+    nested = _nested_markdown_task(text)
+    if nested:
+        merged = _nested_markdown_clauses(text)
+    else:
+        parts = [(p.strip(" \t\n.,;"), hard)
+                 for p, hard in _split_clauses(text) if p.strip(" \t\n.,;")]
+        # A fragment with no verb of its own is a continuation of the clause
+        # before it ("... with sharps allowed"), not a requirement of its own:
+        # merge it back instead of letting it become a nonsense plan step. A
+        # hard clause (an explicit bullet/numbered item) is never merged: the
+        # author listed it as a separate requirement even if its verb ("document")
+        # is not one we recognise.
+        merged = []
+        for p, hard in parts:
+            p = re.sub(r"^(?:[-*]|\d+[.)])\s+", "", p)   # drop the bullet marker
+            # A COMPLETED checklist item ("[x] ..." from a stale PLAN.md or
+            # handoff) is history, not a requirement of the current task: it
+            # must never seed plan steps, coverage seeds or follow-ups (D3).
+            if re.match(r"^\[[xX]\]", p):
+                continue
+            p = re.sub(r"^\[ \]\s*", "", p)              # unchecked box: keep text
+            if not p:
+                continue
+            if merged and not hard and not (
+                    _REQ_EDIT_RE.search(p) or _REQ_REPORT_RE.search(p)):
+                merged[-1] = merged[-1] + " " + p
+            else:
+                merged.append(p)
+        # A clause that ends in ":" is a list introduction ("Required final public
+        # API and behavior:"), not a requirement of its own: it became R1 and ate a
+        # slot the concrete clauses needed (BUG-203/205). Drop it when concrete
+        # clauses follow; the full goal still rides along as the task background.
+        if len(merged) > 1:
+            merged = [p for p in merged if not p.rstrip().endswith(":")]
+            # The same introduction without its colon ("In this repository,
+            # please implement the following", "You need to update the app so
+            # that") is still a preamble, not R1 (consolidated sweep, item 2).
+            merged = _strip_lead_preamble(merged)
+    # B2: a clause that is ONLY how-to-answer / formatting guidance ("Write
+    # the entire file in one reply", "around 300 lines", "with brief section
+    # comments") is an instruction TO the model, never required code content:
+    # drop it so it cannot become a phantom coverage clause, plan step or
+    # follow-up seed. Prohibitions stay (they are tracked as constraints,
+    # BUG-306) and a clause with real content beside its meta phrases keeps
+    # its full text. Filtering AFTER mining preserves the clause structure
+    # (indentation, prohibition tails, the >=2-clause coverage gate).
+    merged = [p for p in merged if not _is_meta_instruction_clause(p)]
     task_kind = "edit" if _REQ_EDIT_RE.search(text) else (
         "report" if _REQ_REPORT_RE.search(text) else "edit")
     reqs: list[Requirement] = []
     for p in merged:
-        if len(p) < 8:
+        if len(p) < 8 and not nested:
             continue
         words = [w for w in _WORD_RE.findall(p) if w.lower() not in _VERBS]
         words += re.findall(r"\b\d+\b", p)
-        literals = _quoted_literals(p)
+        literals = [lit for lit in _quoted_literals(p)
+                    if not _literal_is_code_fragment(lit)]
         # Quoted copy leads the terms: it is the exact thing the user asked to
         # see (or stop seeing) on the page.
         words = literals + words
@@ -2461,6 +4746,34 @@ def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
     # to see and the run exited 0 after addressing only the head. Sixteen slots
     # hold a realistic multi-file brief (R6+ survived hunts #8-#12's twelve);
     # the cap still bounds a runaway split.
+    # BUG-008: the cap used to SLICE the overflow away silently -- the tail
+    # bullets of a long nested brief simply ceased to exist. Group the
+    # overflow into ONE final requirement instead, so every clause still
+    # rides along (the planner's limit+1 ledger and its own slice can then
+    # never drop a grouped tail). Constraints stay separate: they bind the
+    # model but are not steps, and must not be merged into an edit step.
+    if limit >= 3 and len(reqs) >= limit:
+        keep = reqs[:limit - 2]
+        overflow = reqs[limit - 2:]
+        edits = [r for r in overflow if r.kind != "constraint"]
+        constraints = [r for r in overflow if r.kind == "constraint"]
+        if edits:
+            text = "; ".join(r.text for r in edits)
+            terms = list(dict.fromkeys(
+                t for r in edits for t in r.terms))[:16]
+            literals = list(dict.fromkeys(
+                lit for r in edits for lit in r.literals))
+            kind = ("edit" if any(r.kind == "edit" for r in edits)
+                    else edits[0].kind)
+            keep.append(Requirement(
+                text, terms, kind, req_id=f"R{len(keep) + 1}",
+                literals=literals,
+                literal_remove=any(r.literal_remove for r in edits),
+                replace_from=next(
+                    (r.replace_from for r in edits if r.replace_from), []),
+                replace_to=next(
+                    (r.replace_to for r in edits if r.replace_to), [])))
+        reqs = keep + constraints
     return reqs[:limit]
 
 
@@ -2895,7 +5208,11 @@ def clean_task_for_coverage(task: str) -> str:
     be mined for coverage requirements; strip everything from the first
     harness marker (and the goal block's ``ORIGINAL USER GOAL`` prefix).
     """
-    text = task or ""
+    text = strip_handoff_context(task or "")
+    # R-102 / F-03c / F-11: gate / review-packet / autopsy prose the campaign
+    # repair loop injected is never a coverage requirement. Strip it before the
+    # meta-instruction pass collapses the blank line that anchors its lead-in.
+    text = strip_review_packet_context(text)
     marker = "\nCURRENT TASK\n"
     if marker in text:
         text = text.split(marker, 1)[1]
@@ -2907,6 +5224,7 @@ def clean_task_for_coverage(task: str) -> str:
     if cut != len(text):
         text = text[:cut]
     text = _CONTRACT_BLOCK_RE.sub("", text)
+    text = strip_meta_instructions(text)
     return text.strip()
 
 
@@ -3154,9 +5472,9 @@ def coverage_seeds(task: str, reply: str, edits,
     `check_coverage`. `root` (BUG-002) suppresses seeds for clauses whose
     literals / tests are already satisfied on disk."""
     evidence = list(edits or ()) + list(gather_edits or ())
-    return [req for req in _unaddressed(task, reply, evidence, tracker,
-                                        root=root)
-            if req.is_edit]
+    seeds = [req for req in _unaddressed(task, reply, evidence, tracker,
+                                          root=root) if req.is_edit]
+    return exclude_denied_seeds(seeds, task, root=root)
 
 
 def unmet_requirements(root, task: str, edits,
@@ -3181,15 +5499,20 @@ def unmet_requirements(root, task: str, edits,
     root = Path(root)
     touched = [fileio.normalise_rel(getattr(e, "file", "") or "")
                for e in edits if getattr(e, "ok", True)]
+    # CLI-07: a removal whose copy still sits in a "do not modify" file (or,
+    # under a blanket rule, any existing file) must not seed a follow-up that
+    # targets it. Drop those candidates before re-checking the disk.
+    denied = _deny_seed_filter(task, root=root)
     out: list[Requirement] = []
     for req in tracker.items:
         gone_lits = [l for l in req.literals if req.literal_must_go(l)]
         if not gone_lits:
             continue
-        cands = list(dict.fromkeys(touched))
+        cands = [rel for rel in dict.fromkeys(touched) if not denied(rel)]
         for m in _FILE_TOKEN_RE.finditer(req.text):
             rel = fileio.normalise_rel(m.group(0))
-            if rel and (root / rel).is_file() and rel not in cands:
+            if rel and not denied(rel) and (root / rel).is_file() \
+                    and rel not in cands:
                 cands.append(rel)
         hits: list[tuple] = []
         missing: list[str] = []
@@ -3301,11 +5624,14 @@ def check_fuzzy(results) -> list[Finding]:
 # so the prompt-prefix cache survives the round (TECHNIQUES.md #2). A plain
 # `file:line` citation is not a request: the path needs an extension and a
 # `:` or space before the line numbers.
+# BUG-012b: models also emit `NEED path L120-168` / `NEED path:L120-L168`
+# (an `L` line-number prefix on either or both ends); accept every spelling.
 _NEED_RE = re.compile(
     r"(?im)^[ \t]*(?:[-*]|\d+[.)])?[ \t]*NEED[ \t]+[`'\"]?[ \t]*"
     r"((?:[A-Za-z]:)?[\w./\\-]+\.[A-Za-z][A-Za-z0-9]{0,7})"
-    r"(?:[ \t]*:[ \t]*|[ \t]+)"
-    r"(\d+)(?:[ \t]*(?:-|\u2013|[ \t]to)[ \t]*(\d+))?[ \t]*[`'\"]?[ \t]*$")
+    r"[`'\"]?(?:[ \t]*:[ \t]*|[ \t]+)"
+    r"[Ll]?(\d+)(?:[ \t]*(?:-|\u2013|[ \t]to)[ \t]*[Ll]?(\d+))?"
+    r"[ \t]*[`'\"]?[ \t]*$")
 
 
 def find_needs(reply: str) -> list[tuple[str, int, int]]:
@@ -3412,6 +5738,8 @@ def check(agent, task: str, reply: str, results, gathered: str = ""
         if getattr(cfg, "static_gate", True):
             findings += check_static(results, root=root, cfg=cfg)
             findings += check_static_js(results)
+            findings += check_js_undefined(results)
+            findings += check_js_tdz(results)
             findings += check_gui_hazards(results, root=root, task=task)
         findings += check_placeholders(task, edits)
         findings += check_unread(agent, edits, results)
@@ -3419,6 +5747,7 @@ def check(agent, task: str, reply: str, results, gathered: str = ""
         findings += check_moved_imports(agent, results)
         findings += check_lost_wiring(agent, results, task)
         findings += check_lost_exports(agent, results, task)
+        findings += check_duplicate_css_js(results, root=root)
         findings += check_oversized_rewrite(agent, results, task)
         findings += check_citations(agent, reply)
         findings += check_doc_grounding(agent, results)
@@ -3434,6 +5763,19 @@ def check(agent, task: str, reply: str, results, gathered: str = ""
             findings += check_coverage(clean_task, reply, edits, tracker=tracker)
         findings += check_fuzzy(results)
         findings += check_empty_js_tests(results)
+        # CLI-10: the assertion-count gate must also see test files a
+        # gather-phase write/append (or any recorded workspace/shell mutation)
+        # created or modified -- those produce no answer-phase Result, so a
+        # comment-only stub written during lookup used to slip through and
+        # `node --test` reported 0 assertions while the task exited green.
+        gather_edits: list = []
+        if root is not None:
+            try:
+                gather_edits = gather_edit_evidence(
+                    root, getattr(cfg, "_task_mutations", None) or ())
+            except Exception:
+                gather_edits = []
+        findings += check_test_assertions(results, gather_edits=gather_edits)
     except Exception as e:                  # a checker bug must not block a task
         findings.append(Finding("model", "warn", "",
                                 f"verification skipped ({type(e).__name__})"))
@@ -3556,9 +5898,10 @@ def validate_structured_reply(root, intents: list[StructuredIntent],
 
     Runs the strict mechanical guard (:func:`edits.materialize_structured_edits`:
     intent matching, containment, sensitive/protected/policy, symbol/search
-    resolution, no-op/overlap/scope, and the syntax gate) and then the existing
-    verifier gate (undefined-name static check) over the dry-applied buffers.
-    Nothing is written; each returned string is one refusal.
+    resolution, no-op/overlap/scope, and the syntax gate), the existing
+    verifier gate (undefined-name static check) and the test assertion gate
+    (B4: a zero-assertion test stub is refused here too) over the dry-applied
+    buffers. Nothing is written; each returned string is one refusal.
     """
     mat = materialize_structured_edits(root, intents, edits,
                                        allowed_files=allowed_files,
@@ -3567,4 +5910,17 @@ def validate_structured_reply(root, intents: list[StructuredIntent],
     if errors:
         return errors
     errors.extend(_structured_static_errors(mat, cfg))
+    # B4: the structured preflight used to run only the mechanical guard and
+    # the Python undefined-name check, so a comment-only / zero-assertion
+    # test file created through structured edits bypassed the assertion gate
+    # entirely: `node --test` reported 0 tests / exit 0 and the task went
+    # green on a stub that verifies nothing. Run the SAME gate the text-reply
+    # path runs, over the dry-applied buffers plus gather-phase mutations.
+    try:
+        gather = gather_edit_evidence(
+            root, getattr(cfg, "_task_mutations", None) or ())
+    except Exception:
+        gather = []
+    for f in check_test_assertions(mat.results, gather_edits=gather):
+        errors.append(f"{f.file}: {f.message}")
     return errors

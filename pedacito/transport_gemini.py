@@ -67,6 +67,12 @@ def _clean_model_name(model: str) -> str:
     return raw
 
 
+def _thinking_level_set(value) -> bool:
+    """True when ``value`` names a concrete canonical thinking level."""
+    from .llm.thinking_wire import thinking_level_is_set
+    return thinking_level_is_set(value)
+
+
 def is_gemini_native(cfg) -> bool:
     """True when this config should use the native Gemini ``/v1beta`` API.
 
@@ -382,6 +388,7 @@ def build_request(
     response_schema: dict | None = None,
     cached_content: str | None = None,
     effective_effort: str | None = None,
+    thinking_level: str | None = None,
 ) -> dict:
     """Build a valid native Gemini ``generateContent`` request body."""
     want_off = (disable_thinking if disable_thinking is not None
@@ -394,15 +401,31 @@ def build_request(
     if temperature is not None:
         gen_config["temperature"] = temperature
 
-    effort = str(effective_effort or getattr(
-        cfg, "reasoning_effort", "default") or "default").strip().lower()
-    if want_off:
-        gen_config["thinkingConfig"] = {"thinkingBudget": 0}
-    elif effort in _EFFORT_BUDGET:
-        gen_config["thinkingConfig"] = {
-            "thinkingBudget": _EFFORT_BUDGET[effort],
-            "includeThoughts": True,
-        }
+    # WP-8602a: a canonical thinking_level (per-call or the unified config
+    # field) drives `thinkingConfig` through the wire adapter; otherwise the
+    # legacy effort/disable_thinking mapping below is preserved.
+    wire_tc = None
+    if thinking_level is not None or _thinking_level_set(
+            getattr(cfg, "thinking_level", "default")):
+        from .llm.thinking_wire import build_thinking_wire_for_cfg
+        wire = build_thinking_wire_for_cfg(
+            cfg, level=thinking_level, disable_thinking=disable_thinking,
+            endpoint_kind="gemini_native")
+        wire_tc = (wire.top_level.get("generationConfig") or {}).get(
+            "thinkingConfig")
+
+    if wire_tc is not None:
+        gen_config["thinkingConfig"] = wire_tc
+    else:
+        effort = str(effective_effort or getattr(
+            cfg, "reasoning_effort", "default") or "default").strip().lower()
+        if want_off:
+            gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+        elif effort in _EFFORT_BUDGET:
+            gen_config["thinkingConfig"] = {
+                "thinkingBudget": _EFFORT_BUDGET[effort],
+                "includeThoughts": True,
+            }
 
     gemini_tools, tool_config = translate_tools(tools, tool_choice)
     if not gemini_tools:

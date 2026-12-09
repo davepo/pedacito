@@ -20,11 +20,25 @@
   // Profile overrides that the editor surfaces up front, in their own boxed
   // group: how the model thinks, plans, and lands edits (see modelcard.choose
   // \u2014 these are exactly the keys a calibration writes into a profile).
-  var REASONING = ['disable_thinking', 'thinking_suffix', 'step_reasoning_first',
+  var REASONING = ['thinking_level', 'max_thinking_level',
+    'allow_orchestrator_thinking_override', 'disable_thinking',
+    'thinking_suffix', 'step_reasoning_first',
     'incremental_edit_loop', 'edit_plan_brief', 'dynamic_tool_pruning',
     'prompt_pack', 'answer_mode', 'edit_style', 'tool_mode', 'best_of',
     'fuzzy_match', 'temperature', 'temperature_answer',
     'max_output_tokens', 'context_tokens'];
+  var THINKING_FALLBACKS = {
+    default: 'Default', off: 'Off', on: 'On',
+    low: 'Low', medium: 'Medium', high: 'High', xhigh: 'xHigh'
+  };
+  function thinkingLabel(c) {
+    var k = String(c || '').trim().toLowerCase();
+    return t('gui.thinking.level.' + k, null, THINKING_FALLBACKS[k] || c);
+  }
+  function profileThinkingSpec() {
+    if (!X || X.tab !== 'profiles' || !X.profile) return null;
+    return ((X.data && X.data.thinking_specs) || {})[X.profile] || null;
+  }
   var X = null;      // {data, which, tab, profile, target, pending, modal, body}
   // Model discovery lives outside X: its state survives switching tabs, and a
   // scan is read-only, so re-rendering must not throw the results away.
@@ -238,9 +252,40 @@
       }
       return out;
     }
+    if (item.name === 'thinking_level' && inheritLabel) {
+      var tspec = profileThinkingSpec();
+      if (tspec && (tspec.mode === 'none' || !(tspec.options || []).length)) {
+        var naTitle = t('gui.thinking.na_title', null, 'Thinking controls are not available for this model (mode: none).');
+        el = h('select', { disabled: true, title: naTitle, 'aria-label': 'thinking_level' },
+          [h('option', { value: '__na__', text: t('gui.thinking.na', null, 'N/A') + ' (non-thinking)' })]);
+        return el;
+      }
+      var allowed = (tspec && Array.isArray(tspec.options) && tspec.options.length)
+        ? tspec.options.slice() : (item.choices || []).slice();
+      var topts = [['__inherit__', inheritLabel]].concat(
+        allowed.map(function (c) { return [c, thinkingLabel(c)]; }));
+      el = h('select', { title: (tspec && tspec.ui_hint) ? tspec.ui_hint : null },
+        topts.map(function (o) { return h('option', { value: o[0], text: o[1] }); }));
+      var tunset = value === undefined || value === null;
+      if (tunset) {
+        el.value = '__inherit__';
+      } else if (allowed.indexOf(value) >= 0) {
+        el.value = value;
+      } else {
+        el.value = '__inherit__';
+      }
+      el.addEventListener('change', function () {
+        onchange(el.value === '__inherit__' ? null : el.value);
+      });
+      return el;
+    }
     if (t === 'bool' || item.choices) {
       var opts = t === 'bool' ? [['true', 'on'], ['false', 'off']]
-        : item.choices.map(function (c) { return [c, c === '' ? '(none)' : c]; });
+        : item.choices.map(function (c) {
+            var lbl = (item.name === 'thinking_level' || item.name === 'max_thinking_level')
+              ? thinkingLabel(c) : (c === '' ? '(none)' : c);
+            return [c, lbl];
+          });
       if (inheritLabel) opts = [['__inherit__', inheritLabel]].concat(opts);
       el = h('select', {}, opts.map(function (o) { return h('option', { value: o[0], text: o[1] }); }));
       var unset = value === undefined || value === null;
@@ -392,11 +437,23 @@
         save({ file: 'user', profile: null, changes: { picard_mode: on }, removes: [] }, '/api/settings/set',
           on ? t('settings.picard_on', null, 'Captain Picard Mode: Make it so.') : t('settings.picard_off', null, 'Captain Picard Mode: OFF'));
       } });
+    var hcVal = !!((d.resolved && d.resolved.gui_high_contrast && d.resolved.gui_high_contrast.value) || (PDC.S && PDC.S.status && PDC.S.status.gui_high_contrast));
+    var hcChk = h('input', { type: 'checkbox', checked: hcVal,
+      onchange: function (e) {
+        var on = !!e.target.checked;
+        if (!PDC.setHighContrast) return;
+        PDC.setHighContrast(on).then(function (j) {
+          if (!j || !j.ok) { hcChk.checked = !on; if (PDC.toast) PDC.toast(t('settings.high_contrast_failed', null, 'Could not change high contrast.'), true); return; }
+          if (PDC.toast) PDC.toast(on ? t('settings.high_contrast_on', null, 'High contrast on: WCAG AAA for every theme.') : t('settings.high_contrast_off', null, 'High contrast off.'));
+        });
+      } });
     body.appendChild(h('div', { class: 'row small-text', style: 'margin:0 0 10px;gap:8px;flex-wrap:wrap' },
       h('span', { class: 'muted', text: t('settings.language', null, 'Interface language') + ':' }), langSel,
       h('span', { class: 'muted', text: t('settings.llm_reply_language', null, 'Model reply language') + ':' }), replySel,
       h('label', { class: 'chk', title: t('settings.picard_mode_hint', null, "Cosmetic Captain Picard Mode: relabels GUI/TUI submit, OK, Save, Apply, Run, and Commit buttons to 'Make it so.'") },
         picardChk, ' ', t('settings.picard_mode', null, 'Captain Picard Mode')),
+      h('label', { class: 'chk', title: t('settings.high_contrast_hint', null, 'WCAG AAA contrast for any theme: text 7:1, borders 3:1, crisp focus rings. Also applies in the TUI.') },
+        hcChk, ' ', t('settings.high_contrast', null, 'High contrast (WCAG AAA)')),
       h('span', { class: 'muted', style: 'margin-left:auto', text: t('settings.quick_links', null, 'Quick links:') }),
       h('button', { class: 'ghost small', text: t('gui.menu.skills', null, 'Skills library & creator\u2026'),
         title: t('gui.menu.skills_title', null, 'browse built-in, user and project skills; write or auto-draft custom ones'),
@@ -1613,11 +1670,31 @@
   function profileControl(form, key, body) {
     var item = schemaItem(key); if (!item) return;
     var cur = key === 'api_key' ? undefined : body[key];
-    var el = control(item, cur, function (v) { setPending(key, v); }, placeholderFor(item), inheritLabel(item));
+    var el = control(item, cur, function (v) {
+      setPending(key, v);
+      if (key === 'thinking_level') {
+        var nextDisable;
+        if (v === 'off' && body.disable_thinking === false) nextDisable = true;
+        else if (v && v !== 'default' && v !== 'off' && body.disable_thinking === true) nextDisable = false;
+        if (nextDisable !== undefined) {
+          setPending('disable_thinking', nextDisable);
+          var dtEl = form.querySelector('[data-setting-key="disable_thinking"]');
+          if (dtEl) dtEl.value = String(nextDisable);
+        }
+      }
+    }, placeholderFor(item), inheritLabel(item));
+    if (el && el.setAttribute) el.setAttribute('data-setting-key', key);
     if (key === 'model') el.setAttribute('list', 'modelOptions');
     form.appendChild(h('label', { text: key, title: item.help }));
     form.appendChild(key === 'model' ? h('div', { class: 'row' }, h('div', { class: 'grow' }, el), h('datalist', { id: 'modelOptions' }, X.models.map(function (m) { return h('option', { value: m }); }))) : el);
-    if (item.help) form.appendChild(h('div', { class: 'help', text: item.help.length > 170 ? item.help.slice(0, 167) + '\u2026' : item.help }));
+    var helpText = item.help || '';
+    if (key === 'thinking_level') {
+      var tspec = profileThinkingSpec();
+      if (tspec && tspec.ui_hint) {
+        helpText = helpText ? (helpText + ' \u2014 ' + tspec.ui_hint) : tspec.ui_hint;
+      }
+    }
+    if (helpText) form.appendChild(h('div', { class: 'help', text: helpText.length > 200 ? helpText.slice(0, 197) + '\u2026' : helpText }));
   }
   function profileForm(body) {
     var name = X.profile;
@@ -2225,6 +2302,47 @@
   }
 
   // ----- all settings ----------------------------------------------------------------
+  // Optional CPU semantic router (pedacito[router]): an enable switch, the
+  // model picker, the confidence threshold, and whether the package is
+  // installed. Each change goes through the same validated /api/settings/set
+  // path as every other user setting.
+  function routerCard(d) {
+    var sr = (d && d.semantic_router) || {};
+    var saveRouter = function (changes) {
+      save({ file: 'user', profile: null, changes: changes, removes: [] }, '/api/settings/set',
+        t('settings.router.saved', null, 'Semantic router settings saved.'));
+    };
+    var chk = h('input', { type: 'checkbox', checked: !!sr.enabled,
+      onchange: function (e) { saveRouter({ semantic_router_enabled: !!e.target.checked }); } });
+    var models = (sr.models || []).slice();
+    if (sr.model && models.indexOf(sr.model) < 0) models.unshift(sr.model);
+    var sel = h('select', { class: 'small', title: t('settings.router.model_hint', null, 'Model2vec weights used by the router.'),
+      onchange: function (e) { saveRouter({ semantic_router_model: e.target.value }); } },
+      models.map(function (m) { return h('option', { value: m, text: m }); }));
+    sel.value = sr.model || '';
+    var thr = h('input', { type: 'number', min: '0', max: '1', step: '0.05', class: 'small', style: 'width:5em',
+      value: String(sr.threshold != null ? sr.threshold : 0.65),
+      title: t('settings.router.threshold_hint', null, 'Minimum confidence (0.0 to 1.0) for a semantic verdict to win.'),
+      onchange: function (e) {
+        var v = Number(e.target.value);
+        if (!isFinite(v)) { e.target.value = String(sr.threshold != null ? sr.threshold : 0.65); return; }
+        saveRouter({ semantic_router_threshold: Math.min(1, Math.max(0, v)) });
+      } });
+    var pkg = sr.router_available
+      ? h('span', { class: 'badge', text: t('settings.router.installed', null, 'package installed') })
+      : h('span', { class: 'badge', text: t('settings.router.missing', null, 'package not installed') + ' \u2014 ' + (sr.install_hint || "pip install 'pedacito[router]'") });
+    return h('section', { class: 'note-box', style: 'margin:0 0 10px' },
+      h('div', { class: 'row small-text', style: 'gap:8px;flex-wrap:wrap;align-items:center' },
+        h('b', { text: t('settings.router.title', null, 'Semantic router (CPU, optional)') }),
+        pkg),
+      h('div', { class: 'muted small-text', style: 'margin:4px 0 8px',
+        text: t('settings.router.help', null, 'Off by default. When on, a small CPU embedding model helps choose the chat route and specialist tag after the built-in guards. Missing or unsure answers fall back to the heuristic; nothing is sent to a model server.') }),
+      h('div', { class: 'row small-text', style: 'gap:10px;flex-wrap:wrap;align-items:center' },
+        h('label', { class: 'chk' }, chk, ' ', t('settings.router.enabled', null, 'Use the semantic router')),
+        h('span', { class: 'muted', text: t('settings.router.model', null, 'Model') + ':' }), sel,
+        h('span', { class: 'muted', text: t('settings.router.threshold', null, 'Threshold') + ':' }), thr));
+  }
+
   function allTab() {
     var f = file();
     var targets = [['', 'Global (every profile)']].concat(Object.keys(f.profiles || {}).sort().map(function (n) { return [n, 'Profile: ' + n]; }));
@@ -2275,7 +2393,7 @@
       X.focusSearch = false;
       setTimeout(function () { search.focus(); search.select(); }, 30);
     }
-    return h('div', {}, h('div', { class: 'row', style: 'margin-bottom:8px' }, h('span', { class: 'muted', text: 'Apply to:' }), targetSel, search, saveBtn),
+    return h('div', {}, routerCard(X.data), h('div', { class: 'row', style: 'margin-bottom:8px' }, h('span', { class: 'muted', text: 'Apply to:' }), targetSel, search, saveBtn),
       h('div', { class: 'muted small-text', style: 'margin-bottom:6px', text: X.target
         ? 'A blank box means "not set here" \u2014 the profile inherits the universal value the control names (the badge on the right says where each value comes from). Clearing a box removes the override from the file.'
         : 'Universal settings always show the value that applies (the file\u0027s own value, else the effective one, else the built-in default \u2014 the badge on the right says which). Clearing a box removes the key from the file and restores the default.' }), holder);

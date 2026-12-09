@@ -32,6 +32,20 @@ SWITCHER_MAX_ROWS = 60
 # How often an open live /diff pane re-reads the working tree while idle.
 DIFF_PANE_REFRESH_S = 2.0
 
+
+class _TuiSignalExit(SystemExit):
+    """TUI-06: a headless session was stopped by SIGTERM/SIGINT.
+
+    Raised from the signal handler so `run()`'s `finally` runs `close()`
+    (which releases `<root>/.pedacito/run.lock`) instead of the process
+    dying mid-`readline` and leaving the lock naming a dead pid.
+    """
+
+    def __init__(self, signum: int):
+        self.signum = int(signum or 0)
+        super().__init__(128 + self.signum)
+
+
 def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
             initial_images: list[dict] | None = None,
             headless: bool = False, stdin=None, stdout=None,
@@ -107,6 +121,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self.stdout = stdout if stdout is not None else sys.stdout
         self.initial_task = str(initial_task or "")
         self.width = int(width) if width else None
+        self._pinned_width = self.width
         self.height = int(height) if height else None
         self.screen_reader = (screen_reader_requested(self.cfg)
                               if screen_reader is None else bool(screen_reader))
@@ -208,6 +223,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._last_telemetry_key: tuple = ()
         self._headless_sent = 0
         self._headless_activity_sent = 0
+        self._headless_telemetry = ""
+        # Slash commands piped on stdin while a task waits on a prompt: run
+        # in order once the task finishes (see input._read_headless_answer).
+        self._headless_pending: list[str] = []
         # Security notices already printed in this session (fingerprints and
         # unignored-file keys), so a run does not repeat the same warning.
         self._security_notified: set[str] = set()
@@ -215,6 +234,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._watch_thread: threading.Thread | None = None
         self._git_cache: tuple[float, dict] = (0.0, {})
         self._session_allows: set[str] = set()
+        self._external_write_allows: set[str] = set()
+        self._local_service_allows: set[str] = set()
+        self._local_service_ports: set[int] = set()
         # Ctrl+K fuzzy session switcher: each session's unsent prompt, cursor
         # and transcript scroll, keyed by session id, plus the overlay state.
         self._active_session_id = TUI_DEFAULT_SESSION_ID
@@ -625,8 +647,41 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 self._redraw()
 
     # --- permissions -------------------------------------------------------
+    def active_local_service_ports(self) -> tuple[int, ...]:
+        """Deduplicated, sorted loopback ports granted to `CAT_LOCAL_SERVICE`
+        commands this session."""
+        return tuple(sorted(
+            p for p in self._local_service_ports
+            if isinstance(p, int) and not isinstance(p, bool)
+            and 1 <= p <= 65535
+        ))
+
+    def active_external_write_roots(self) -> tuple[Path, ...]:
+        """Session-granted external write folders (non-broad, non-denylisted)
+        for dynamic sandbox bind-mounts."""
+        out: dict[str, Path] = {}
+        for k in list(self._external_write_allows):
+            text = str(k or "").strip()
+            if not text:
+                continue
+            try:
+                p = Path(text)
+                if not p.is_absolute():
+                    continue
+                if security.is_external_always_allow_blocked(p)[0]:
+                    continue
+                resolved = p.resolve()
+                out[resolved.as_posix()] = resolved
+            except (OSError, ValueError):
+                continue
+        return tuple(sorted(out.values(), key=lambda p: p.as_posix()))
+
     def install_permission_handler(self) -> None:
         security.set_permission_handler(self._permission_hook)
+        security.set_active_grant_providers(
+            external_write_roots=self.active_external_write_roots,
+            local_service_ports=self.active_local_service_ports,
+        )
 
     def _permission_hook(self, info: dict) -> tuple[bool, str]:
         category = str(info.get("category") or security.CAT_SHELL)
@@ -634,22 +689,107 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         detail = (str(info.get("detail") or "")
                   or str(info.get("action_summary") or "")).strip()
         key = str(info.get("key") or category)
-        if key in self._session_allows or f"{category}:*" in self._session_allows:
+        target_path = str(info.get("target_path") or "")
+        diff_preview = str(info.get("diff_preview") or "")
+        always_allow_blocked = bool(info.get("always_allow_blocked"))
+        always_allow_block_reason = str(
+            info.get("always_allow_block_reason") or "")
+        service_cli = str(info.get("service_cli") or "")
+        _raw_ports = info.get("service_ports")
+        if isinstance(_raw_ports, int):
+            _raw_ports = (_raw_ports,)
+        service_ports = tuple(
+            int(p) for p in (_raw_ports or ())
+            if isinstance(p, int) and not isinstance(p, bool)
+            and 1 <= int(p) <= 65535
+        )
+        if category == security.CAT_EXTERNAL_WRITE:
+            tainted = False
+            try:
+                from .. import taint
+                tainted, _ = taint.quarantine_gate(
+                    "external_write", target_path or key)
+            except Exception:
+                tainted = False
+            if not tainted and not always_allow_blocked:
+                check_target = target_path or key
+                if any(security._external_write_grant_matches(check_target, gk)
+                       for gk in self._external_write_allows):
+                    return True, f"Allowed for this session ({label})."
+        elif category == security.CAT_LOCAL_SERVICE:
+            tainted = False
+            try:
+                from .. import taint
+                tainted, _ = taint.quarantine_gate("local_service", key)
+            except Exception:
+                tainted = False
+            if not tainted and key in self._local_service_allows:
+                self._local_service_ports.update(service_ports)
+                return True, f"Allowed for this session ({label})."
+        elif key in self._session_allows or f"{category}:*" in self._session_allows:
             return True, f"Allowed for this session ({label})."
+
         pattern = str(info.get("suggested_pattern") or "")
         if not pattern and category in (security.CAT_SHELL,
                                         security.CAT_TEST_EXECUTION):
             pattern = security.suggest_shell_pattern(detail)
         root = str(info.get("project_root") or "") or str(self.root)
-        opts = "y = once / a = session / n = deny"
-        if pattern:
-            opts += " / " + i18n.t("tui.perm.allow_project", lang=self.lang,
-                                   pattern=pattern)
         allow_cue = (i18n.t("picard.confirm", lang=self.lang)
                      if bool(getattr(self.cfg, "picard_mode", False))
                      else "Allow?")
-        banner = (f"[Permission Required: {category} ({label}) "
-                  f"\u2014 {detail[:160]}] {allow_cue} ({opts}):")
+        ext_blocked = False
+        if category == security.CAT_EXTERNAL_WRITE:
+            ext_blocked = always_allow_blocked
+            if not ext_blocked:
+                for cand in (key, target_path):
+                    if not cand:
+                        continue
+                    try:
+                        if Path(cand).is_absolute() and \
+                                security.is_external_always_allow_blocked(
+                                    Path(cand))[0]:
+                            ext_blocked = True
+                            break
+                    except (OSError, ValueError):
+                        ext_blocked = True
+                        break
+            target_shown = target_path or key or detail
+            self._append(f"Target: {target_shown}", "activity")
+            if diff_preview:
+                diff_lines = diff_preview.splitlines()
+                max_diff_lines = 24
+                if len(diff_lines) > max_diff_lines:
+                    shown_diff = "\n".join(diff_lines[:max_diff_lines]) + (
+                        f"\n... ({len(diff_lines) - max_diff_lines} more lines)")
+                else:
+                    shown_diff = "\n".join(diff_lines)
+                self._append(shown_diff, "diff")
+            if ext_blocked:
+                why_blk = always_allow_block_reason or "protected host path"
+                self._append(f"Always Allow blocked: {why_blk}", "warn")
+                opts = "[y] Allow This Edit / [n] Deny"
+            else:
+                opts = ("[y] Allow This Edit / [s] Allow Folder for Session / "
+                        "[w] Always Allow Folder / [n] Deny")
+            banner = (f"[Permission Required: {category} ({label}) "
+                      f"\u2014 {target_shown[:160]}] {allow_cue} ({opts}):")
+        elif category == security.CAT_LOCAL_SERVICE:
+            ports_text = (", ".join(f"localhost:{p}" for p in service_ports)
+                          if service_ports else "(none)")
+            cli_text = service_cli or "(port-only)"
+            self._append(
+                f"Local Service CLI: {cli_text} | Loopback ports: {ports_text}",
+                "activity")
+            opts = "[y] Allow Once / [s] Allow for Session / [n] Deny"
+            banner = (f"[Permission Required: {category} ({label}) "
+                      f"\u2014 {detail[:160]}] {allow_cue} ({opts}):")
+        else:
+            opts = "y = once / a = session / n = deny"
+            if pattern:
+                opts += " / " + i18n.t("tui.perm.allow_project", lang=self.lang,
+                                       pattern=pattern)
+            banner = (f"[Permission Required: {category} ({label}) "
+                      f"\u2014 {detail[:160]}] {allow_cue} ({opts}):")
         self._set_banner(banner)
         self._append(banner, "activity")
         self._redraw(force=True)
@@ -663,6 +803,60 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._set_banner("")
         text = (answer or "").strip().lower()
         first = text.split()[0] if text else "n"
+
+        if category == security.CAT_EXTERNAL_WRITE:
+            if first in ("y", "yes", "once"):
+                self._append("permission: allowed once", "receipt")
+                self._dirty = True
+                return True, f"Allowed once ({label})."
+            if first in ("s", "session", "a", "all"):
+                if ext_blocked:
+                    self._append(
+                        "permission: folder session grant refused (blocked path)",
+                        "warn")
+                    self._dirty = True
+                    return False, security.DENIED_MESSAGE
+                self._external_write_allows.add(key)
+                self._append("permission: allowed folder for this session",
+                             "receipt")
+                self._dirty = True
+                return True, f"Allowed for this session ({label})."
+            if first in ("w", "always"):
+                if ext_blocked:
+                    self._append(
+                        "permission: Always Allow refused (blocked host path)",
+                        "warn")
+                    self._dirty = True
+                    return False, security.DENIED_MESSAGE
+                self._external_write_allows.add(key)
+                try:
+                    security.save_trusted_external_write_root(root, Path(key))
+                except (OSError, ValueError):
+                    pass
+                self._append("permission: always allowed external folder",
+                             "receipt")
+                self._dirty = True
+                return True, f"Always allowed folder ({label})."
+            self._append("permission: denied", "receipt")
+            self._dirty = True
+            return False, security.DENIED_MESSAGE
+
+        if category == security.CAT_LOCAL_SERVICE:
+            if first in ("y", "yes", "once"):
+                self._local_service_ports.update(service_ports)
+                self._append("permission: allowed once", "receipt")
+                self._dirty = True
+                return True, f"Allowed once ({label})."
+            if first in ("s", "session", "a", "all"):
+                self._local_service_allows.add(key)
+                self._local_service_ports.update(service_ports)
+                self._append("permission: allowed for this session", "receipt")
+                self._dirty = True
+                return True, f"Allowed for this session ({label})."
+            self._append("permission: denied", "receipt")
+            self._dirty = True
+            return False, security.DENIED_MESSAGE
+
         if first in ("y", "yes", "once"):
             self._append("permission: allowed once", "receipt")
             self._dirty = True
@@ -968,16 +1162,32 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._dirty = True
 
     # --- terminal ----------------------------------------------------------
-    def _signal_handler(self, _signum, _frame):
-        # The run loop / task joiner catches KeyboardInterrupt and the
-        # try/finally restores the terminal; restoring here would leave the
-        # session alive with cbreak/alternate-screen already torn down.
-        raise KeyboardInterrupt
+    def _signal_handler(self, signum, _frame):
+        if self.interactive:
+            # The run loop / task joiner catches KeyboardInterrupt and the
+            # try/finally restores the terminal; restoring here would leave the
+            # session alive with cbreak/alternate-screen already torn down.
+            raise KeyboardInterrupt
+        # TUI-06: a headless session (a scripted/CI `pdc tui`, often a child
+        # process) must exit through run()'s finally so close() releases the
+        # project run.lock. Raising here lands in that try/finally; the
+        # handler never does teardown itself (it may hold no locks).
+        self._quit = True
+        try:
+            cancel = getattr(self.client, "cancel", None)
+            if callable(cancel):
+                cancel()
+        except Exception:
+            pass
+        raise _TuiSignalExit(signum)
 
-    def _prepare_terminal(self) -> None:
-        if not self.interactive:
-            return
-        enable_vt_mode(self.stdout)
+    def _install_signal_handlers(self) -> None:
+        """Route SIGINT/SIGTERM through `_signal_handler` (TUI-06).
+
+        Interactive sessions install them with the terminal setup; headless
+        sessions install them at run() start, since they have no alternate
+        screen to restore but still own the process's run lock.
+        """
         for sig in (getattr(signal, "SIGINT", None),
                     getattr(signal, "SIGTERM", None)):
             if sig is None:
@@ -987,6 +1197,27 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 signal.signal(sig, self._signal_handler)
             except (ValueError, OSError, RuntimeError):
                 pass
+
+    def _release_project_lock(self) -> None:
+        """Drop this process's `<root>/.pedacito/run.lock` claim (TUI-06).
+
+        `pdc tui` takes the project lock in the CLI dispatcher before the
+        session starts. A SIGTERM'd headless session used to skip that
+        release, leaving the next run to exit 2 on a lock naming a dead pid.
+        `release_lock` is thread-scoped, so close() (which runs on the same
+        main thread as the dispatcher's acquire) releases exactly that claim;
+        a session that never acquired it is a no-op.
+        """
+        try:
+            workspace.release_lock(self.root)
+        except Exception:
+            pass
+
+    def _prepare_terminal(self) -> None:
+        if not self.interactive:
+            return
+        enable_vt_mode(self.stdout)
+        self._install_signal_handlers()
         self._enter_raw_mode()
         self._terminal_ready = True
         self._write(_ALT_SCREEN_ON)
@@ -1007,24 +1238,47 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 pass
         self._old_signals.clear()
 
+    def _restore_permission_handler(self) -> None:
+        """Put back the process-global broker this session replaced.
+
+        The broker lives outside the session (a module global), so every exit
+        path -- interactive, headless `run()`, or an explicit `close()` -- must
+        undo the install. Never clobber a broker another session installed
+        after this one.
+        """
+        current = getattr(security, "permission_handler", None)
+        try:
+            installed = current() if callable(current) else None
+        except Exception:
+            installed = None
+        if installed is None or installed == self._permission_hook:
+            security.set_permission_handler(self._prev_permission_hook)
+
+    def __enter__(self) -> "TuiSession":
+        return self
+
+    def __exit__(self, *_exc_info) -> None:
+        self.close()
+
     def close(self) -> None:
         """Idempotent teardown: watcher, listeners, broker, terminal."""
         with self._write_lock:
+            already_closed = self._closed
             self._closed = True
+        if already_closed:
+            return
+        # Restore the process-global broker first: it must never leak even if
+        # a later terminal/listener teardown step raises.
+        self._restore_permission_handler()
+        # TUI-06: every exit path -- SIGTERM'd headless run included -- hands
+        # the project's run.lock back before the process goes away.
+        self._release_project_lock()
         self._stop_watcher()
         try:
             if self._listener in self.elog.listeners:
                 self.elog.listeners.remove(self._listener)
         except Exception:
             pass
-        current = getattr(security, "permission_handler", None)
-        try:
-            installed = current() if callable(current) else None
-        except Exception:
-            installed = None
-        # Never clobber a broker another session installed after this one.
-        if installed is None or installed == self._permission_hook:
-            security.set_permission_handler(self._prev_permission_hook)
         self._set_banner("")
         self._restore_terminal()
         self._restore_raw_mode()
@@ -1257,13 +1511,21 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
 
     def _run_headless(self) -> int:
         while not self._quit:
-            line = self._readline()
+            if self._headless_pending:
+                line = self._headless_pending.pop(0)
+            else:
+                line = self._readline()
             if line is None:
                 break
             if not line.strip():
                 continue
             self.handle_line(line)
             self._redraw(force=True)
+        for line in self._headless_pending:
+            self._append(f"not run (session ended before it could start): "
+                         f"{line}", "error")
+        self._headless_pending.clear()
+        self._redraw(force=True)
         return 0
 
     def run(self, initial_task: str = "") -> int:
@@ -1271,6 +1533,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._running = True
         try:
             self._prepare_terminal()
+            if not self.interactive:
+                # TUI-06: headless sessions skip the terminal setup (and its
+                # handler install) but still need SIGTERM/SIGINT to unwind
+                # through this finally so close() releases the run lock.
+                self._install_signal_handlers()
             self._redraw(force=True)
             task = initial_task or self.initial_task
             if task:
@@ -1279,6 +1546,15 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             if self.interactive:
                 return self._run_interactive()
             return self._run_headless()
+        except _TuiSignalExit as exc:
+            if self.headless:
+                try:
+                    self._append(f"terminated by signal {exc.signum}; "
+                                 "released the project run lock", "error")
+                    self._redraw(force=True)
+                except Exception:
+                    pass
+            raise
         except KeyboardInterrupt:
             if self.headless:
                 self._append("interrupted", "error")

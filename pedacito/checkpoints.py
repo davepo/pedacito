@@ -33,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -90,6 +91,67 @@ MAX_LABEL = 200
 MODES = ("task", "auto", "new", "manual", "restore")
 
 _LOCK = threading.RLock()
+_ckpt_lock_tls = threading.local()
+
+
+@contextmanager
+def _ckpt_index_lock(root):
+    """WP-8102 (F2): a dedicated cross-process advisory file lock guarding the
+    checkpoint ``index.json`` read-modify-write.
+
+    The project ``run.lock`` is held *exclusively* for the whole of an active
+    GUI job, so contending on it made `POST /api/checkpoints/create` raise
+    ``ProjectBusy`` mid-job. This lock lives on its own file inside
+    ``.pedacito/checkpoints/`` (``flock`` on POSIX, ``msvcrt.locking`` on
+    Windows) and only serialises checkpoint-metadata writers. Combined with
+    ``_LOCK`` (the in-process RLock), two processes -- and two threads -- can
+    never both read the old ``next_seq`` and mint the same checkpoint id, while
+    an unrelated live run proceeds unaffected.
+
+    Reentrant per thread: ``restore_checkpoint`` nests ``create_checkpoint``
+    and ``_set_head`` on the same root, and a second ``msvcrt.locking`` on the
+    already-held region would raise ``EDEADLK``; a thread-local counter makes
+    the nested acquisitions no-ops.
+    """
+    key = str(Path(root).resolve())
+    if getattr(_ckpt_lock_tls, "key", None) == key \
+            and getattr(_ckpt_lock_tls, "count", 0) > 0:
+        _ckpt_lock_tls.count += 1
+        try:
+            yield
+        finally:
+            _ckpt_lock_tls.count -= 1
+        return
+    d = checkpoint_root(root)
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / "index.lock"
+    fh = path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\0")
+                fh.flush()
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        _ckpt_lock_tls.key = key
+        _ckpt_lock_tls.count = 1
+        try:
+            yield
+        finally:
+            _ckpt_lock_tls.count = 0
+            _ckpt_lock_tls.key = None
+            if os.name == "nt":
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        fh.close()
 
 
 class CheckpointError(ValueError):
@@ -203,7 +265,7 @@ def head_id(root) -> str:
 
 
 def _set_head(root, checkpoint_id: str) -> None:
-    with _LOCK:
+    with _LOCK, _ckpt_index_lock(root):
         data = _load_index(root)
         data["head_id"] = checkpoint_id
         _save_index(root, data)
@@ -651,7 +713,7 @@ def create_checkpoint(root, label: str, mode: str = "task",
             f"Unknown checkpoint mode {mode!r}; choose from {', '.join(MODES)}.")
     label = _clean_label(label)
 
-    with _LOCK:
+    with _LOCK, _ckpt_index_lock(root):
         data = _load_index(root)
         parent = str(parent_id) if parent_id else None
         if parent is not None and _find_entry(data, parent) is None:
@@ -1050,7 +1112,7 @@ def restore_checkpoint(root, checkpoint_id: str, files=None) -> dict:
     # checkpoint create/restore cannot interleave a snapshot write with this
     # restore's read-modify-write of the index. `_LOCK` is reentrant, so the
     # nested `create_checkpoint`/`_set_head` acquisitions are safe.
-    with _LOCK:
+    with _LOCK, _ckpt_index_lock(root):
         data, entry = _checkpoint_entry(root, checkpoint_id)
         cp_id = str(entry["id"])
         snap = _snapshot_map(snapshot_dir(root, cp_id))
@@ -1205,6 +1267,47 @@ def _undo_git_head_warning(root, head_entry: dict) -> str:
             "Undo would restore files over a newer commit.")
 
 
+def _undo_pending_external_backup(root) -> dict:
+    """Revert the most recent un-restored external backup for `root`, if any.
+
+    Returns the `external_backups` result dict (``{"ok": ..., "external_restored":
+    [...], ...}``), or ``{"ok": False, "external_restored": []}`` when there is
+    nothing to restore or the revert failed. Shared by the CLI, GUI and TUI undo
+    paths so a broken host-app config is reverted in the same step everywhere
+    (WP-8501 / WP-8521 BUG-019)."""
+    try:
+        from . import external_backups
+        pending = [
+            b for b in external_backups.list_external_backups(root)
+            if not b.get("restored")
+        ]
+        if pending:
+            return external_backups.undo_last_external_write(root)
+    except Exception:
+        pass
+    return {"ok": False, "external_restored": []}
+
+
+def _external_only_undo(ext: dict, note: str = "") -> dict:
+    """The undo result for a step that reverted only an external file (no
+    workspace checkpoint restore)."""
+    result = {
+        "ok": True,
+        "undone_to": "",
+        "from": "",
+        "from_label": "external backup",
+        "restored": [],
+        "deleted": [],
+        "identical": [],
+        "files": 0,
+        "safety_id": "",
+        "external_restored": ext.get("external_restored", []),
+    }
+    if note:
+        result["external_note"] = note
+    return result
+
+
 def undo_last_run(root, force: bool = False) -> dict:
     """Restore the state immediately before the active checkpoint's run.
 
@@ -1218,15 +1321,32 @@ def undo_last_run(root, force: bool = False) -> dict:
     after the run moves ``HEAD`` and undo is refused unless ``force`` is set,
     so the in-tree files a commit describes cannot be silently rolled back
     over that newer history (DF-005).
+
+    A pending external backup (an approved write outside the repo, WP-8501) is
+    always reverted in the same step -- even when a moved git HEAD or clobber
+    blocks the workspace undo, because reverting an external file never
+    clobbers git history or in-repo work (WP-8521 BUG-019).
     """
     data = _load_index(root)
     if not data["checkpoints"]:
+        # WP-8501: even a workspace with no checkpoints may still have an
+        # approved external file edit to revert (a broken host-app config).
+        ext = _undo_pending_external_backup(root)
+        if ext.get("ok"):
+            return _external_only_undo(ext)
         return {"ok": False, "detail": "No checkpoints have been recorded yet."}
     head = _find_entry(data, data.get("head_id") or "")
     if head is None:
         head = data["checkpoints"][-1]
     git_warning = _undo_git_head_warning(root, dict(head))
     if git_warning and not force:
+        # BUG-019: revert a pending external backup even when a moved git HEAD
+        # blocks the workspace undo -- the external file sits outside the repo,
+        # so restoring its preimage never clobbers git history.
+        ext = _undo_pending_external_backup(root)
+        if ext.get("ok"):
+            return _external_only_undo(
+                ext, note=f"workspace undo skipped: {git_warning}")
         return {
             "ok": False,
             "detail": git_warning,
@@ -1237,6 +1357,12 @@ def undo_last_run(root, force: bool = False) -> dict:
         }
     warning = _undo_clobber_warning(root, dict(head))
     if warning and not force:
+        # BUG-019: same as the git-HEAD case -- the external file is outside
+        # the repo, so reverting it never clobbers in-repo workspace changes.
+        ext = _undo_pending_external_backup(root)
+        if ext.get("ok"):
+            return _external_only_undo(
+                ext, note=f"workspace undo skipped: {warning}")
         return {
             "ok": False,
             "detail": warning,
@@ -1249,6 +1375,12 @@ def undo_last_run(root, force: bool = False) -> dict:
     result["undone_to"] = target
     result["from"] = str(head.get("id") or "")
     result["from_label"] = str(head.get("label") or "")
+    # WP-8501: revert the most recent approved external file edit in the same
+    # step, so a broken host-app config is fixed by the one `/undo`.
+    ext = _undo_pending_external_backup(root)
+    result["external_restored"] = ext.get("external_restored", [])
+    if ext.get("detail") and not ext.get("ok"):
+        result["external_note"] = ext.get("detail")
     return result
 
 

@@ -219,8 +219,14 @@ def test_plan_titles_match_the_ledger_cap_and_drop_the_intro():
 # run rewrote; its failures cannot be assumed pre-existing.
 # --------------------------------------------------------------------------
 
-def test_rewritten_test_file_baseline_is_not_pre_existing(monkeypatch):
-    idx = types.SimpleNamespace(root=Path("/tmp"))
+def test_rewritten_test_file_baseline_is_not_pre_existing(tmp_path,
+                                                          monkeypatch):
+    # WP-8104: run_impacted skips a runner with no test files on disk; the
+    # baseline contract below presupposes the rewritten test file exists.
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "a.test.js").write_text(
+        "test('a', () => {});\n", encoding="utf-8")
+    idx = types.SimpleNamespace(root=tmp_path)
     monkeypatch.setattr(testsel, "detect_test_command", lambda *a: "npm test")
     monkeypatch.setattr(testsel, "impacted_tests",
                         lambda *a: [("tests/a.test.js", "imports")])
@@ -357,6 +363,9 @@ def test_default_plan_still_writes_starter_files(tmp_path):
 # --------------------------------------------------------------------------
 
 def test_task_naming_tests_and_domcheck_enables_both(tmp_path):
+    # WP-8104: enablement presupposes a real test file on disk.
+    (tmp_path / "test_a.py").write_text(
+        "def test_a():\n    assert True\n", encoding="utf-8")
     cfg = _cfg(verify_tests=False, verify_dom=False)
     loop._infer_task_checks(tmp_path, cfg, "Fix the bug. Run npm test and "
                                            "domcheck.")
@@ -365,6 +374,8 @@ def test_task_naming_tests_and_domcheck_enables_both(tmp_path):
 
 
 def test_task_naming_only_pytest_enables_tests(tmp_path):
+    (tmp_path / "test_a.py").write_text(
+        "def test_a():\n    assert True\n", encoding="utf-8")
     cfg = _cfg(verify_tests=False, verify_dom=False)
     loop._infer_task_checks(tmp_path, cfg, "Repair the parser; run pytest.")
     assert cfg.verify_tests is True

@@ -154,7 +154,12 @@ def test_plan_counts_bytes_without_following_links(tmp_path):
 
     plan = checkpoint_gc.plan_checkpoint_gc(root, 0)
     # Only the real snapshot bytes count; the symlink's 100_000 bytes do not.
-    assert plan["total_bytes"] == len(b"x = 1\n")
+    # WP-8106: the snapshot's integrity manifest is counted too (it lives
+    # beside the snapshot tree), so the total is the file plus its manifest.
+    manifest = checkpoints.snapshot_manifest_path(root, cp["id"])
+    expected = len(b"x = 1\n") + (
+        manifest.stat().st_size if manifest.is_file() else 0)
+    assert plan["total_bytes"] == expected
 
 
 def test_plan_protects_head_and_ancestors(tmp_path):

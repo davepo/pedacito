@@ -121,11 +121,7 @@ class LSPTimeout(LSPError):
 
 
 def _split(command: str) -> list[str]:
-    import shlex
-    if os.name != "nt":
-        return shlex.split(command)
-    return [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in "\"'"
-            else p for p in shlex.split(command, posix=False)]
+    return proc.split_command(command)
 
 
 def command_for(root, rel: str, cfg=None, *, environment=None) -> list[str]:

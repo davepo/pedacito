@@ -1,0 +1,865 @@
+{
+  "packages_enabled": [
+    "packages",
+    "package manager",
+    "package loading"
+  ],
+  "allow_package_hooks": [
+    "package hooks",
+    "trusted hooks"
+  ],
+  "allow_package_codemods": [
+    "package codemods",
+    "trusted codemods"
+  ],
+  "use_project_instructions": [
+    "project instructions",
+    "agents.md",
+    "claude.md",
+    "gemini.md",
+    "nested instructions"
+  ],
+  "max_instruction_chars": [
+    "instruction size",
+    "instruction budget",
+    "truncate instructions"
+  ],
+  "disable_thinking": [
+    "thinking",
+    "reasoning",
+    "turn off thinking",
+    "disable reasoning",
+    "no think",
+    "no_think"
+  ],
+  "thinking_level": [
+    "thinking",
+    "think",
+    "thinking level",
+    "/think",
+    "--think",
+    "reasoning",
+    "xhigh",
+    "always on"
+  ],
+  "max_thinking_level": [
+    "max thinking",
+    "thinking ceiling",
+    "thinking cap",
+    "max_thinking_level",
+    "xhigh"
+  ],
+  "allow_orchestrator_thinking_override": [
+    "orchestrator thinking",
+    "thinking override",
+    "thinking policy",
+    "thinking directive",
+    "allow_orchestrator_thinking_override"
+  ],
+  "thinking_suffix": [
+    "/no_think",
+    "thinking suffix",
+    "qwen3"
+  ],
+  "api_key": [
+    "api key",
+    "token",
+    "secret",
+    "authentication",
+    "hosted"
+  ],
+  "api_key_env": [
+    "api key env",
+    "environment variable",
+    "secret",
+    "hosted"
+  ],
+  "base_url": [
+    "server",
+    "url",
+    "endpoint",
+    "lm studio",
+    "ollama",
+    "llama.cpp",
+    "hosted"
+  ],
+  "model": [
+    "model",
+    "models",
+    "model id",
+    "profile"
+  ],
+  "vram_gb": [
+    "vram",
+    "gpu",
+    "memory",
+    "hardware",
+    "context window"
+  ],
+  "default_profile": [
+    "default model",
+    "default profile",
+    "startup model"
+  ],
+  "default_persona": [
+    "persona",
+    "agent persona",
+    "default persona",
+    "planner",
+    "builder",
+    "reviewer",
+    "tester",
+    "documenter"
+  ],
+  "gui_theme": [
+    "theme",
+    "colour scheme",
+    "color scheme",
+    "dark mode",
+    "light mode"
+  ],
+  "check_for_updates": [
+    "update",
+    "upgrade",
+    "new version",
+    "new release",
+    "check for updates",
+    "update check",
+    "phone home",
+    "offline",
+    "opt out",
+    "update banner"
+  ],
+  "show_update_reminder": [
+    "update reminder",
+    "active development",
+    "reminder",
+    "exit reminder",
+    "update tip"
+  ],
+  "picard_mode": [
+    "picard",
+    "make it so",
+    "hágalo así",
+    "captain picard",
+    "star trek",
+    "button labels"
+  ],
+  "review": [
+    "review page",
+    "diff review",
+    "approve changes"
+  ],
+  "backup": [
+    "backup",
+    "snapshot",
+    "undo",
+    "restore"
+  ],
+  "allow_shell": [
+    "run commands",
+    "shell",
+    "tool permission",
+    "allow run"
+  ],
+  "allow_write": [
+    "write files",
+    "gather write",
+    "allow write"
+  ],
+  "allow_browser": [
+    "browser",
+    "playwright",
+    "web page",
+    "screenshots"
+  ],
+  "allow_screenshots": [
+    "screenshot",
+    "screen capture",
+    "vision"
+  ],
+  "auto_verify": [
+    "verify command",
+    "run tests after task",
+    "auto verify",
+    "post-edit verify"
+  ],
+  "incremental_edit_loop": [
+    "small model edits",
+    "incremental edit",
+    "symbol edits"
+  ],
+  "edit_plan_brief": [
+    "edit plan",
+    "brief before edits"
+  ],
+  "step_reasoning_first": [
+    "reasoning first",
+    "reason before action"
+  ],
+  "execution_mode": [
+    "execution mode",
+    "interleaved",
+    "two phase",
+    "agentic loop",
+    "agent loop",
+    "task engine"
+  ],
+  "prompt_profile": [
+    "lean prompt",
+    "lean profile",
+    "small prompt",
+    "prompt profile",
+    "minimal prompt",
+    "four tools"
+  ],
+  "idle_compact_seconds": [
+    "idle compaction",
+    "idle compact",
+    "compact when idle",
+    "auto compact",
+    "idle timeout"
+  ],
+  "max_read_tokens": [
+    "read budget",
+    "token budget",
+    "small context"
+  ],
+  "max_gathered_chars": [
+    "gather budget",
+    "context budget",
+    "small window"
+  ],
+  "max_total_model_calls": [
+    "call cap",
+    "model call budget"
+  ],
+  "post_edit_check": [
+    "syntax check",
+    "lint after edit",
+    "check edit"
+  ],
+  "autofix_enabled": [
+    "autofix",
+    "auto fix",
+    "lint fix",
+    "auto repair",
+    "fix formatting",
+    "format before repair"
+  ],
+  "static_gate": [
+    "undefined name",
+    "missing import",
+    "ruff",
+    "static analysis",
+    "fast check",
+    "syntax gate",
+    "typo check"
+  ],
+  "static_gate_timeout": [
+    "ruff timeout",
+    "static analysis timeout"
+  ],
+  "auto_green_ratchet": [
+    "rollback",
+    "roll back",
+    "green checkpoint",
+    "undo failed step",
+    "snapshot",
+    "last good state",
+    "auto safety"
+  ],
+  "auto_checkpoint_max_file_bytes": [
+    "checkpoint size",
+    "snapshot limit",
+    "big files"
+  ],
+  "auto_checkpoint_max_files": [
+    "checkpoint file count",
+    "snapshot limit"
+  ],
+  "auto_keep_checkpoints": [
+    "checkpoint retention",
+    "keep snapshots",
+    "disk space"
+  ],
+  "checkpoint_quota_mb": [
+    "checkpoint quota",
+    "checkpoint disk quota",
+    "snapshot quota",
+    "gc",
+    "garbage collection",
+    "disk space",
+    "retention",
+    "free disk"
+  ],
+  "repair_rounds": [
+    "edit repair",
+    "retry matching",
+    "fix edits"
+  ],
+  "best_of": [
+    "best of n",
+    "sample answers",
+    "candidates"
+  ],
+  "verify_tests": [
+    "run tests",
+    "test after edit",
+    "pytest"
+  ],
+  "shadow_tests": [
+    "shadow tests",
+    "isolated tests",
+    "sandboxed tests",
+    "test isolation",
+    "isolated copy"
+  ],
+  "test_command": [
+    "test command",
+    "pytest",
+    "npm test"
+  ],
+  "auto_plan_file": [
+    "plan file",
+    "PLAN.md",
+    "checklist file"
+  ],
+  "include_references": [
+    "reference files",
+    "markdown",
+    "csv",
+    "json",
+    "non-python"
+  ],
+  "extra_extensions": [
+    "extra extensions",
+    "custom file types"
+  ],
+  "log_events": [
+    "events",
+    "telemetry",
+    "jsonl"
+  ],
+  "otel_enabled": [
+    "otel",
+    "opentelemetry",
+    "otlp",
+    "remote telemetry",
+    "distributed tracing"
+  ],
+  "otel_endpoint": [
+    "otel endpoint",
+    "otlp collector",
+    "traces endpoint"
+  ],
+  "otel_headers_env": [
+    "otel headers",
+    "otlp token",
+    "collector auth"
+  ],
+  "otel_include_prompts": [
+    "otel prompts",
+    "export prompt text",
+    "prompt telemetry"
+  ],
+  "log_sessions": [
+    "session logs",
+    "transcript",
+    "sessions"
+  ],
+  "keep_backups": [
+    "retention",
+    "old backups",
+    "prune backups"
+  ],
+  "keep_sessions": [
+    "retention",
+    "old sessions",
+    "prune sessions"
+  ],
+  "prompt_cache": [
+    "prompt cache",
+    "caching",
+    "cache control"
+  ],
+  "anthropic_native": [
+    "anthropic",
+    "claude",
+    "messages api",
+    "native transport",
+    "cache_control"
+  ],
+  "gemini_native": [
+    "gemini",
+    "google",
+    "generateContent",
+    "native transport",
+    "x-goog-api-key"
+  ],
+  "openai_responses": [
+    "openai",
+    "responses api",
+    "o3",
+    "o4",
+    "gpt-5",
+    "reasoning",
+    "previous_response_id"
+  ],
+  "auto_refresh_model_catalog": [
+    "model catalog",
+    "models.dev",
+    "pricing",
+    "context window",
+    "provider refresh"
+  ],
+  "api_key_keyring": [
+    "keyring",
+    "keychain",
+    "credential",
+    "secret",
+    "api key",
+    "password"
+  ],
+  "shell_allowlist_by_project": [
+    "allow in this project",
+    "project allow",
+    "shell rule",
+    "always allow shell",
+    "per project shell",
+    "skip prompt"
+  ],
+  "creative_temperature_delta": [
+    "creative temperature",
+    "design sway",
+    "creativity",
+    "warmer",
+    "design mode"
+  ],
+  "auto_evict_servers": [
+    "evict",
+    "unload other servers",
+    "lemonade",
+    "strata",
+    "memory",
+    "vram",
+    "coexist"
+  ],
+  "enable_prompt_cache": [
+    "cache_prompt",
+    "kv cache",
+    "local server cache",
+    "llama.cpp cache",
+    "faster local"
+  ],
+  "enable_prompt_lookup": [
+    "prompt lookup",
+    "n-gram",
+    "speculative decoding",
+    "speculation",
+    "draft tokens"
+  ],
+  "prompt_lookup_num_tokens": [
+    "lookup tokens",
+    "draft tokens",
+    "speculation size"
+  ],
+  "enable_mcp": [
+    "mcp",
+    "model context protocol",
+    "mcp_call",
+    "external tools",
+    "mcp servers"
+  ],
+  "taint_mode": [
+    "taint",
+    "quarantine",
+    "untrusted content",
+    "injection",
+    "web search taint",
+    "strict taint"
+  ],
+  "web_search_provider": [
+    "web search provider",
+    "searxng",
+    "brave",
+    "tavily",
+    "exa",
+    "google search",
+    "deepseek",
+    "duckduckgo",
+    "search engine"
+  ],
+  "searxng_url": [
+    "searxng",
+    "self hosted search",
+    "search endpoint"
+  ],
+  "web_search_api_key_env": [
+    "search api key",
+    "web search key",
+    "brave key",
+    "tavily key"
+  ],
+  "web_search_allow_domains": [
+    "search allow domains",
+    "search allowlist"
+  ],
+  "web_search_deny_domains": [
+    "search deny domains",
+    "search blocklist"
+  ],
+  "temperature": [
+    "temperature",
+    "sampling",
+    "creativity"
+  ],
+  "max_output_tokens": [
+    "output limit",
+    "reply cap",
+    "hosted limit"
+  ],
+  "context_tokens": [
+    "context window",
+    "window size",
+    "context length"
+  ],
+  "use_model_card": [
+    "model card",
+    "calibrate",
+    "tuned defaults"
+  ],
+  "sandbox": [
+    "sandbox",
+    "bubblewrap",
+    "safety",
+    "isolated commands"
+  ],
+  "permission_mode": [
+    "permission mode",
+    "policy",
+    "approval mode",
+    "capability",
+    "read only mode",
+    "plan mode",
+    "accept edits",
+    "workspace write",
+    "danger",
+    "permission",
+    "permissions",
+    "politica"
+  ],
+  "approval_policy": [
+    "approval policy",
+    "approval",
+    "auto-safe",
+    "auto safe",
+    "auto-classified",
+    "auto classified",
+    "dual layer",
+    "classifier",
+    "injection probe",
+    "never ask",
+    "unattended",
+    "headless",
+    "approve"
+  ],
+  "sandbox_mode": [
+    "sandbox mode",
+    "sandbox strength",
+    "read-only sandbox",
+    "workspace-write",
+    "danger-full-access",
+    "landlock",
+    "bwrap",
+    "seatbelt",
+    "sandbox off",
+    "filesystem sandbox"
+  ],
+  "mcp_codemode": [
+    "codemode",
+    "code mode",
+    "mcp_code",
+    "python mcp",
+    "script mcp tools",
+    "mcp script",
+    "ast sandbox"
+  ],
+  "mcp_codemode_max_calls": [
+    "codemode calls",
+    "codemode call cap",
+    "mcp call cap",
+    "tool call limit"
+  ],
+  "mcp_codemode_timeout": [
+    "codemode timeout",
+    "codemode seconds",
+    "script timeout"
+  ],
+  "reasoning_effort": [
+    "effort",
+    "reasoning level",
+    "thinking effort",
+    "/effort",
+    "--effort",
+    "reasoning budget"
+  ],
+  "max_effort_level": [
+    "effort cap",
+    "effort ceiling",
+    "max effort",
+    "effort limit",
+    "--effort",
+    "model:effort"
+  ],
+  "goal_max_iterations": [
+    "goal loop",
+    "goal iterations",
+    "max iterations",
+    "continuous goal",
+    "loop cap"
+  ],
+  "goal_max_minutes": [
+    "goal minutes",
+    "goal deadline",
+    "max minutes",
+    "continuous goal",
+    "loop time cap"
+  ],
+  "auto_classifier_model": [
+    "auto classifier",
+    "classifier model",
+    "safety classifier",
+    "auto-classified model",
+    "layer 2",
+    "verifier model"
+  ],
+  "policy_file": [
+    "policy file",
+    "policy.toml",
+    "capability policy",
+    "permission policy",
+    "trust",
+    "politica"
+  ],
+  "subagent_max_parallel": [
+    "parallel subagents",
+    "subagent parallel",
+    "subagent concurrency"
+  ],
+  "daemon_port": [
+    "daemon port",
+    "background daemon port"
+  ],
+  "daemon_auto_start": [
+    "daemon",
+    "auto start daemon",
+    "background daemon"
+  ],
+  "max_parallel_sessions": [
+    "background sessions",
+    "parallel sessions",
+    "concurrent sessions",
+    "background cap",
+    "max parallel"
+  ],
+  "auto_install_deps": [
+    "pip install",
+    "missing module",
+    "dependency"
+  ],
+  "enable_run_test_in_gather": [
+    "run tests in gather",
+    "pytest during investigation",
+    "live traceback",
+    "run_test"
+  ],
+  "frontend_contracts": [
+    "dom check",
+    "asset check",
+    "script src",
+    "getElementById",
+    "frontend gate",
+    "html js ids"
+  ],
+  "enforce_json_schema": [
+    "json schema",
+    "grammar",
+    "structured output",
+    "json grammar",
+    "response_format"
+  ],
+  "scout_profile": [
+    "scout",
+    "two gpus",
+    "fast lookup model",
+    "architect"
+  ],
+  "specialties": [
+    "specialty",
+    "specialist",
+    "tags",
+    "coding model",
+    "what is this model good at",
+    "model tags"
+  ],
+  "auto_route_specialties": [
+    "auto route",
+    "auto-route",
+    "auto delegate",
+    "auto-delegate",
+    "delegation",
+    "delegate tasks",
+    "specialist routing",
+    "route tasks",
+    "model per task",
+    "vram handoff",
+    "model swap"
+  ],
+  "micro_facts": [
+    "lessons",
+    "gotchas",
+    "anti patterns",
+    "repo facts",
+    "remember commands",
+    "micro facts"
+  ],
+  "max_micro_fact_tokens": [
+    "lesson budget",
+    "micro fact budget"
+  ],
+  "edit_style": [
+    "symbol edit",
+    "anchor edit",
+    "splice",
+    "search replace"
+  ],
+  "edit_mode": [
+    "structured edit",
+    "structured output",
+    "json edit reply",
+    "edit mode",
+    "legacy edit"
+  ],
+  "creative_mode": [
+    "creative",
+    "creative mode",
+    "design mode",
+    "builder",
+    "ui polish",
+    "designer persona",
+    "website builder"
+  ],
+  "creative_auto": [
+    "creative auto",
+    "detect design tasks",
+    "auto creative",
+    "design detection"
+  ],
+  "send_temperature_to_hosted": [
+    "hosted temperature",
+    "send temperature",
+    "provider sampling",
+    "api temperature",
+    "temperature opt-in"
+  ],
+  "hosted_temperature": [
+    "hosted temperature",
+    "pinned temperature",
+    "claude temperature",
+    "provider temperature"
+  ],
+  "default_projects_dir": [
+    "projects folder",
+    "projects directory",
+    "where new projects go",
+    "default projects dir",
+    "new project location",
+    "workspace folder"
+  ],
+  "remote_allow": [
+    "remote workspace",
+    "remote bind",
+    "allow remote",
+    "remote access",
+    "network bind"
+  ],
+  "remote_token_ttl_s": [
+    "remote token lifetime",
+    "pairing token ttl",
+    "remote session timeout",
+    "token expiry"
+  ],
+  "remote_read_only": [
+    "remote read only",
+    "remote review",
+    "read only remote",
+    "remote write",
+    "remote_write"
+  ],
+  "kv_cache_persist": [
+    "persistent kv cache",
+    "kv cache",
+    "save kv cache",
+    "warm start",
+    "slot cache",
+    "prefix cache"
+  ],
+  "draft_model": [
+    "speculative decoding",
+    "draft model",
+    "spec decode",
+    "prompt lookup",
+    "model draft"
+  ],
+  "draft_profile": [
+    "draft profile",
+    "speculative profile",
+    "draft model server"
+  ],
+  "prefix_affinity_routing": [
+    "prefix affinity",
+    "prefix routing",
+    "warm server",
+    "affinity routing"
+  ],
+  "allowed_read_roots": [
+    "external read",
+    "external folder",
+    "read outside",
+    "outside the project",
+    "external file read",
+    "allowed read roots",
+    "read another folder",
+    "user-only"
+  ],
+  "allowed_write_roots": [
+    "external write",
+    "external file write",
+    "write outside",
+    "outside the project",
+    "allowed write roots",
+    "host config",
+    "user-only"
+  ],
+  "semantic_router_enabled": [
+    "semantic router",
+    "cpu router",
+    "embedding router",
+    "model2vec",
+    "route with embeddings",
+    "enable semantic routing"
+  ],
+  "semantic_router_model": [
+    "router model",
+    "model2vec model",
+    "potion model",
+    "semantic router model"
+  ],
+  "semantic_router_threshold": [
+    "router threshold",
+    "router confidence",
+    "semantic threshold",
+    "routing confidence"
+  ]
+}

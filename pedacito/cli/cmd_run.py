@@ -281,12 +281,56 @@ def _strict_replay_error(args, client) -> str:
 def _ask_verify_command(args, cfg) -> str:
     """Apply `--verify-cmd` to the live config for THIS run only and return
     the effective command. The override carries a `sources` entry like any
-    other flag; no config file is ever written."""
+    other flag; no config file is ever written. Also installs the SIGINT/
+    SIGTERM handler that keeps a killed `pdc ask` from stranding its project
+    lock (TUI-11)."""
     cmd = getattr(args, "verify_cmd", None)
     if cmd is not None:
         cfg.auto_verify = str(cmd)
         cfg.sources["auto_verify"] = "--verify-cmd"
+    try:
+        _install_ask_signal_handlers(_root(args))
+    except Exception:
+        pass
     return str(getattr(cfg, "auto_verify", "") or "").strip()
+
+
+# TUI-11: the project roots a `pdc ask` run holds the run.lock for. A killed
+# background ask (SIGTERM, whose default handler skips main()'s finally) must
+# release them before the process dies; the handler also raises
+# KeyboardInterrupt so SIGINT/SIGTERM unwind through the same clean path.
+_ASK_LOCK_ROOTS: list = []
+
+
+def _ask_signal_handler(signum, _frame):
+    for root in list(_ASK_LOCK_ROOTS):
+        try:
+            workspace.release_lock(root)
+        except Exception:
+            pass
+    raise KeyboardInterrupt
+
+
+def _install_ask_signal_handlers(root) -> None:
+    """Route SIGINT/SIGTERM through `_ask_signal_handler` for a `pdc ask` run.
+
+    `pdc tui` already does this (WP-8415); a killed `pdc ask` used to leave
+    `.pedacito/run.lock` behind naming a dead pid, so the next run exited 2."""
+    import signal as _signal
+
+    try:
+        if root not in _ASK_LOCK_ROOTS:
+            _ASK_LOCK_ROOTS.append(root)
+    except Exception:
+        pass
+    for sig in (getattr(_signal, "SIGINT", None),
+                getattr(_signal, "SIGTERM", None)):
+        if sig is None:
+            continue
+        try:
+            _signal.signal(sig, _ask_signal_handler)
+        except (ValueError, OSError, RuntimeError):
+            pass
 
 
 def _ask_workspace_snapshot(root):
@@ -418,11 +462,20 @@ def _ask_verify_outcome(root, cfg, command: str, tr, *,
     except Exception as e:                   # a bad command is a failed check
         print(f"  [verify: could not run ({type(e).__name__}: {e})]",
               file=sys.stderr)
+        try:
+            tr._verify_red = True            # CLI-05: a failed check exits non-zero
+        except Exception:
+            pass
         return False, True
     print(f"[verify: {'passed' if ok else 'FAILED'}]", file=sys.stderr)
     if not ok and out:
         tail = "\n".join(f"    {ln}" for ln in out.splitlines()[-8:])
         print(tail, file=sys.stderr)
+    if not ok:
+        try:
+            tr._verify_red = True            # CLI-05: a RED check is a failure
+        except Exception:
+            pass
     return bool(ok), True
 
 
@@ -441,6 +494,10 @@ def _tests_status(tr, verify_passed=None, verify_ran: bool = False) -> str:
         return "passed" if verify_passed is True else "failed"
     if tr is None:
         return "not_run"
+    # WP-8104: an infrastructure stop (missing binary, timeout, runner setup
+    # error) produced no test verdict: not_run, never a failed test.
+    if getattr(tr, "tests_infra", ""):
+        return "not_run"
     ok = getattr(tr, "tests_ok", None)
     if ok is None:
         return "not_run"
@@ -456,14 +513,33 @@ def _strict_task_error(args, tr) -> str:
     passes or is disabled: a failed edit block (a partial application) or
     impacted tests still red after the repair rounds. A purely pre-existing
     red suite (R2, BUG-220) is not this task's failure -- same exemption the
-    loop's own strict gate uses."""
-    if not getattr(args, "strict", False) or tr is None:
+    loop's own strict gate uses.
+
+    CLI-05/CLI-14: a PARTIAL batch (some blocks applied, some failed) or a RED
+    ``--verify-cmd`` is also a process failure by default -- the run exits 1
+    unless ``--allow-red`` is passed. This is gated on the ``allow_red``
+    attribute existing (argparse always sets it), so a bare ``SimpleNamespace``
+    in a unit test keeps the historical --strict-only behaviour."""
+    if tr is None:
         return ""
-    bad = [r for r in getattr(tr, "results", []) if not r.ok]
-    if bad:
+    strict = bool(getattr(args, "strict", False))
+    allow_red = bool(getattr(args, "allow_red", False))
+    results = list(getattr(tr, "results", []) or [])
+    bad = [r for r in results if not r.ok]
+    ok = [r for r in results if r.ok]
+    # CLI-05: a partial application is never a clean finish.
+    if bad and ok and hasattr(args, "allow_red") and not allow_red:
+        detail = "; ".join(f"{r.file}: {r.message}" for r in bad)
+        return (f"{len(bad)} of {len(results)} edit block(s) failed: "
+                f"{detail[:300]}")
+    # CLI-14: a RED --verify-cmd is a failed check, not a clean run.
+    if getattr(tr, "_verify_red", False) and hasattr(args, "allow_red") \
+            and not allow_red:
+        return "verification failed: the --verify-cmd check was RED"
+    if strict and bad:
         detail = "; ".join(f"{r.file}: {r.message}" for r in bad)
         return f"strict: {len(bad)} edit block(s) failed: {detail[:300]}"
-    if (getattr(tr, "tests_ok", None) is False
+    if (strict and getattr(tr, "tests_ok", None) is False
             and not getattr(tr, "tests_preexisting_only", False)):
         return "strict: impacted tests still fail after the repair rounds"
     return ""
@@ -556,7 +632,7 @@ def _cmd_auto(args, cfg, client, idx, root: Path, *,
             # Persist the FULL spec, not just the title: a later `auto` resume
             # without -t/--spec reads the goal back from the plan file
             # (read_plan_goal) so workers still see every constraint.
-            loop.write_plan(plan_path, spec.text, titles)
+            loop.write_plan(plan_path, spec.text, titles, generated=True)
             # The checklist exists NOW: tell the GUI so its Plan panel fills
             # before the first task's lookup starts.
             loop.emit_plan_updated(plan_path, root=root, cfg=cfg,
@@ -765,9 +841,16 @@ def _cmd_goal(args, cfg, client, idx, root: Path, *, mirror=None) -> int:
             verifier = ("verifier "
                         f"{'met' if it.verifier_met else 'not met'}"
                         if it.verifier_met is not None else "verifier skipped")
-            print(f"  [{it.iteration}] gates {gate}, {verifier}, "
-                  f"{len(it.changed_files)} file(s) changed",
-                  file=sys.stderr)
+            line = (f"  [{it.iteration}] gates {gate}, {verifier}, "
+                    f"{len(it.changed_files)} file(s) changed")
+            if not it.deterministic_green and it.gate_report:
+                # F-10: a red gate must say WHY. A declarative existence check
+                # that found the file missing reports `path: ... does not
+                # exist` instead of leaving the user with a bare "gates red".
+                reason = it.gate_report.strip().splitlines()[0].strip()
+                if reason:
+                    line += f" ({reason[:200]})"
+            print(line, file=sys.stderr)
     return 0 if result.met else 1
 
 
@@ -1102,6 +1185,6 @@ def _prepare_recipe_run(args):
 
 
 
-__all__ = ['_switch_profile', '_chat_command', 'prompts_pack', 'prompts_fingerprint', '_confirm_plan', '_auto_mode_nudge', '_wants_review', '_strict_replay_error', '_ask_verify_command', '_ask_workspace_snapshot', '_ask_result_changes', '_ask_diff_since', '_schema_rejection_note', '_ask_task_ok', '_safe_mode_policy_refusal', '_ask_verify_outcome', '_tests_status', '_strict_task_error', '_refine_task_text', '_cmd_auto', '_cmd_goal', '_looks_like_plan_arg', '_plan_cli_targets', '_load_plan_index', '_init_plan', '_cmd_plan', '_cmd_explain', '_recipe_payload', '_recipe_variables', '_cmd_recipe', '_prepare_recipe_run']
+__all__ = ['_switch_profile', '_chat_command', 'prompts_pack', 'prompts_fingerprint', '_confirm_plan', '_auto_mode_nudge', '_wants_review', '_strict_replay_error', '_ask_verify_command', '_ask_workspace_snapshot', '_ask_result_changes', '_ask_diff_since', '_schema_rejection_note', '_ask_task_ok', '_safe_mode_policy_refusal', '_ask_verify_outcome', '_tests_status', '_strict_task_error', '_refine_task_text', '_cmd_auto', '_cmd_goal', '_looks_like_plan_arg', '_plan_cli_targets', '_load_plan_index', '_init_plan', '_cmd_plan', '_cmd_explain', '_recipe_payload', '_recipe_variables', '_cmd_recipe', '_prepare_recipe_run', '_ask_signal_handler', '_install_ask_signal_handlers']
 
 _common.forward_handlers(globals(), __all__)

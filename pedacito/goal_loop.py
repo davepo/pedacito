@@ -16,19 +16,23 @@ OS-sandbox gate is enforced before the first iteration.
 from __future__ import annotations
 
 import hashlib
+import re
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from . import fileio
 from . import session_ctx
 
 __all__ = [
     "GoalSpec",
     "GoalIteration",
     "GoalResult",
+    "extract_goal_paths",
     "run_goal_loop",
+    "verify_goal_paths",
 ]
 
 
@@ -101,13 +105,110 @@ def _gate_report_text(report: str, limit: int = 1200) -> str:
 
 def _goal_met(green: bool, task_ok: bool, verifier_met: bool | None, tr) -> bool:
     """The goal holds when every deterministic gate is green and nothing
-    objected: an already-satisfied condition needs no edits to land."""
+    objected: an already-satisfied condition needs no edits to land. A task
+    that left edit clauses unaccepted is never a met goal (WP-8103): the work
+    is provably incomplete even when the gates are green."""
     if not green:
+        return False
+    if tr is not None and getattr(tr, "unaccepted", None):
         return False
     if task_ok or verifier_met is True:
         return True
     return (verifier_met is not False and tr is not None
             and getattr(tr, "ok", None) is not False)
+
+
+# ---------------------------------------------------------------------------
+# Exact-path verification (WP-8103)
+# ---------------------------------------------------------------------------
+# A token that names a real file. Absolute paths are common in
+# `file <path> exists` goals and must be checked verbatim, not treated as
+# "no path named" (F-10). Both POSIX (`/tmp/x.txt`) and Windows drive paths
+# (`C:\Users\me\x.txt`, `C:/Users/me/x.txt`) are absolute; a bare relative
+# token (`src/x.js`, `src\x.js`) is resolved under the project root.
+#
+# The lookbehind keeps the token from starting mid-word, mid-path, or at the
+# tail of a URL (`https://host/x.txt`), and the trailing guard stops a token
+# from being truncated inside a longer path.
+_GOAL_PATH_TOKEN_RE = re.compile(
+    r"(?<![\w./\\:-])"
+    r"(?:[A-Za-z]:[\\/]|/|\./|\.\\)?"
+    r"[\w.\-]+(?:[\\/][\w.\-]+)*"
+    r"\.\w{1,8}"
+    r"(?![\w/\\])")
+
+# `C:\...` / `C:/...`: absolute on Windows, never joined under the root even
+# when the extractor runs on POSIX (the check then honestly fails closed).
+_WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+# Harness/plan files that must never satisfy (or fail) a path condition: a
+# `grep` hit in PLAN.md is the task's own prose, not the product.
+_GOAL_HARNESS_BASENAMES = {"plan.md", "todo.md"}
+
+
+def _is_goal_harness_path(rel: str) -> bool:
+    key = fileio.path_key(rel)
+    return key.startswith(".pedacito/") or key in _GOAL_HARNESS_BASENAMES
+
+
+def extract_goal_paths(condition: str) -> list[str]:
+    """Every file-path token named in a `/goal` condition, verbatim.
+
+    Supports POSIX absolute paths (`/tmp/foo/bar.txt`), Windows drive paths
+    with either separator (`C:\\Users\\foo\\bar.txt`, `C:/Users/foo/bar.txt`)
+    and project-relative paths (`src/foo.js`, `src\\foo.js`). URLs are not
+    paths and are never returned."""
+    return [m.group(0) for m in _GOAL_PATH_TOKEN_RE.finditer(condition or "")]
+
+
+def _is_absolute_goal_path(token: str) -> bool:
+    return token.startswith("/") or bool(_WIN_DRIVE_PATH_RE.match(token))
+
+
+def _goal_target(root, token: str) -> Path:
+    """Resolve a matched token. Absolute tokens are used verbatim (a drive
+    path is never joined under the project root); relative ones are joined
+    under ``root``."""
+    if _is_absolute_goal_path(token):
+        return Path(token)
+    return Path(root) / fileio.normalise_rel(token)
+
+
+def verify_goal_paths(root, condition: str) -> tuple[bool, str]:
+    """Deterministic exact-path verification for file-existence/content goals.
+
+    A `/goal` condition that names a file path is checked against THAT exact
+    path with a ``stat``/``read`` -- never by a broad ``grep`` that could
+    match PLAN.md or an unrelated file. A named path that is missing, or that
+    cannot be read, fails the check (honest, fail-closed). PLAN.md, todo.md
+    and ``.pedacito/`` files are harness state and are never treated as the
+    target of a path condition.
+
+    Returns ``(met, reason)``; ``met`` is True when every named path exists
+    and is readable, or when the condition names no path."""
+    reasons: list[str] = []
+    seen: set[str] = set()
+    for token in extract_goal_paths(condition):
+        rel = fileio.normalise_rel(token)
+        key = fileio.path_key(rel)
+        if not rel or key in seen:
+            continue
+        seen.add(key)
+        if _is_goal_harness_path(rel):
+            continue
+        # Report absolute tokens in the form the condition named them (a
+        # Windows path keeps its drive and backslashes); relative ones in
+        # their normalised project form.
+        shown = token if _is_absolute_goal_path(token) else rel
+        p = _goal_target(root, token)
+        if not p.is_file():
+            reasons.append(f"{shown}: does not exist")
+            continue
+        try:
+            p.read_bytes()
+        except OSError as exc:
+            reasons.append(f"{shown}: could not be read ({exc})")
+    return (not reasons, "; ".join(reasons))
 
 
 def _iteration_cost(tr, client) -> float:
@@ -156,6 +257,11 @@ def _run_deterministic_gates(root, cfg, idx, spec: GoalSpec,
             if desc and desc != "no test command detected":
                 reasons.append(f"tests: {desc[:800]}")
             reasons.append(f"tests:\n{out[:800]}")
+
+    # WP-8103: exact-path verification for file-existence/content goals.
+    path_ok, path_reason = verify_goal_paths(root, spec.condition)
+    if not path_ok:
+        reasons.append(f"path: {path_reason}")
 
     green = not reasons
     digest = _fingerprint("\n".join(reasons))
@@ -312,125 +418,142 @@ def run_goal_loop(
         from . import index as index_mod
         idx = index_mod.Index.load(root)
 
-    for it in range(1, max_iterations + 1):
-        if cancel_event is not None and cancel_event.is_set():
-            stop_reason = "cancelled"
-            break
-        if max_minutes > 0 and (
-                time.monotonic() >= deadline
-                or time.perf_counter() >= perf_deadline):
-            stop_reason = "deadline"
-            break
-        try:
-            budget.check()
-        except session_ctx.RunBudgetError:
-            stop_reason = "budget_exceeded"
-            break
+    # R-401 (C1): the /goal loop is autonomous -- there is no per-write human
+    # review -- so it marks the config unattended for CAT_EXTERNAL_WRITE. The
+    # write tools read this mark and refuse every external write fail-closed,
+    # even when `allowed_write_roots` would otherwise match. Restored in
+    # `finally` so a later interactive turn in the same session is unaffected.
+    _prev_unattended = getattr(cfg, "_unattended", None)
+    try:
+        cfg._unattended = True
+    except Exception:
+        pass
+    try:
+        for it in range(1, max_iterations + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                stop_reason = "cancelled"
+                break
+            if max_minutes > 0 and (
+                    time.monotonic() >= deadline
+                    or time.perf_counter() >= perf_deadline):
+                stop_reason = "deadline"
+                break
+            try:
+                budget.check()
+            except session_ctx.RunBudgetError:
+                stop_reason = "budget_exceeded"
+                break
 
-        # Ratchet snapshot before each attempt.
-        try:
-            cp = checkpoints.create_checkpoint(root, f"goal-iteration-{it}",
-                                               mode="auto")
-            final_checkpoint_id = cp.get("id") or cp.get("checkpoint_id") or ""
-        except Exception:
-            final_checkpoint_id = ""
+            # Ratchet snapshot before each attempt.
+            try:
+                cp = checkpoints.create_checkpoint(root, f"goal-iteration-{it}",
+                                                   mode="auto")
+                final_checkpoint_id = cp.get("id") or cp.get("checkpoint_id") or ""
+            except Exception:
+                final_checkpoint_id = ""
 
-        task = spec.condition
-        if failure_digest:
-            task = (f"{spec.condition}\n\n[Prior iteration failed with: "
-                    f"{failure_digest[:600]} — fix it and re-run the gates.]")
+            task = spec.condition
+            if failure_digest:
+                task = (f"{spec.condition}\n\n[Prior iteration failed with: "
+                        f"{failure_digest[:600]} — fix it and re-run the gates.]")
 
-        agent = Agent(idx, client, cfg)
-        try:
-            tr = loop.run_task(root, cfg, client, agent, idx, task, apply=True)
-        except (KeyboardInterrupt, SystemExit):
-            stop_reason = "cancelled"
-            break
-        except Exception as exc:
-            tr = None
-            failure_digest = f"task error: {exc}"
+            agent = Agent(idx, client, cfg)
+            try:
+                tr = loop.run_task(root, cfg, client, agent, idx, task,
+                                   apply=True)
+            except (KeyboardInterrupt, SystemExit):
+                stop_reason = "cancelled"
+                break
+            except Exception as exc:
+                tr = None
+                failure_digest = f"task error: {exc}"
 
-        changed = list(getattr(tr, "changed", None) or []) if tr is not None else []
-        task_ok = _task_ok(tr)
-        green, gate_report, gate_fingerprint = _run_deterministic_gates(
-            root, cfg, idx, spec, changed)
+            changed = list(getattr(tr, "changed", None) or []) if tr is not None else []
+            task_ok = _task_ok(tr)
+            green, gate_report, gate_fingerprint = _run_deterministic_gates(
+                root, cfg, idx, spec, changed)
 
-        verifier_met: bool | None = None
-        verifier_reason = ""
-        if green and spec.use_scout_verifier:
-            from . import roles
-            verifier_client = roles.client_for(cfg, "verifier", client)
-            verifier_met, verifier_reason = _run_verifier(
-                verifier_client, spec.condition,
-                evidence=_verifier_evidence(root, changed, tr))
+            verifier_met: bool | None = None
+            verifier_reason = ""
+            if green and spec.use_scout_verifier:
+                from . import roles
+                verifier_client = roles.client_for(cfg, "verifier", client)
+                verifier_met, verifier_reason = _run_verifier(
+                    verifier_client, spec.condition,
+                    evidence=_verifier_evidence(root, changed, tr))
 
-        goal_met = _goal_met(green, task_ok, verifier_met, tr)
-        cost = _iteration_cost(tr, client)
-        total_cost += cost
-        elapsed = time.monotonic() - started
+            goal_met = _goal_met(green, task_ok, verifier_met, tr)
+            cost = _iteration_cost(tr, client)
+            total_cost += cost
+            elapsed = time.monotonic() - started
 
-        # Stall detection: consecutive identical failure fingerprints.
-        if not goal_met:
-            fingerprint = gate_fingerprint or _fingerprint(failure_digest or gate_report)
-            if fingerprint and fingerprint == last_fingerprint:
-                stall_count += 1
+            # Stall detection: consecutive identical failure fingerprints.
+            if not goal_met:
+                fingerprint = gate_fingerprint or _fingerprint(failure_digest or gate_report)
+                if fingerprint and fingerprint == last_fingerprint:
+                    stall_count += 1
+                else:
+                    stall_count = 1
+                last_fingerprint = fingerprint
             else:
-                stall_count = 1
-            last_fingerprint = fingerprint
+                stall_count = 0
+                last_fingerprint = ""
+
+            iteration = GoalIteration(
+                iteration=it, task_ok=task_ok, deterministic_green=green,
+                verifier_met=verifier_met, verifier_reason=verifier_reason,
+                changed_files=tuple(changed), cost_usd=cost, elapsed_s=elapsed,
+                failure_fingerprint=last_fingerprint if not green else "",
+                gate_report=_gate_report_text(gate_report) if not green else "",
+            )
+            iterations.append(iteration)
+            if on_iteration is not None:
+                try:
+                    on_iteration(iteration)
+                except Exception:
+                    pass
+
+            if session_store is not None and session_id:
+                try:
+                    store_id = session_id
+                    if hasattr(session_store, "get_session"):
+                        rec = session_store.get_session(session_id)
+                        if rec is not None:
+                            store_id = rec.session_id
+                    session_store.append_turn(
+                        store_id, "summary",
+                        (f"goal iteration {it}: "
+                         f"{'green' if green else 'red'} "
+                         f"(verifier {verifier_met})"),
+                        checkpoint_id=final_checkpoint_id,
+                        cost_usd=cost,
+                        metadata={"goal_iteration": it, "deterministic_green": green,
+                                  "verifier_met": verifier_met,
+                                  "changed_files": list(changed)})
+                except Exception:
+                    pass
+
+            if goal_met:
+                stop_reason = "goal_met"
+                break
+            if green and not task_ok:
+                failure_digest = "deterministic gates passed but no work landed"
+            elif not green:
+                failure_digest = gate_report
+            else:
+                failure_digest = ""
+
+            if stall_count >= stop_on_stall:
+                stop_reason = "stalled"
+                break
         else:
-            stall_count = 0
-            last_fingerprint = ""
-
-        iteration = GoalIteration(
-            iteration=it, task_ok=task_ok, deterministic_green=green,
-            verifier_met=verifier_met, verifier_reason=verifier_reason,
-            changed_files=tuple(changed), cost_usd=cost, elapsed_s=elapsed,
-            failure_fingerprint=last_fingerprint if not green else "",
-            gate_report=_gate_report_text(gate_report) if not green else "",
-        )
-        iterations.append(iteration)
-        if on_iteration is not None:
-            try:
-                on_iteration(iteration)
-            except Exception:
-                pass
-
-        if session_store is not None and session_id:
-            try:
-                store_id = session_id
-                if hasattr(session_store, "get_session"):
-                    rec = session_store.get_session(session_id)
-                    if rec is not None:
-                        store_id = rec.session_id
-                session_store.append_turn(
-                    store_id, "summary",
-                    (f"goal iteration {it}: "
-                     f"{'green' if green else 'red'} "
-                     f"(verifier {verifier_met})"),
-                    checkpoint_id=final_checkpoint_id,
-                    cost_usd=cost,
-                    metadata={"goal_iteration": it, "deterministic_green": green,
-                              "verifier_met": verifier_met,
-                              "changed_files": list(changed)})
-            except Exception:
-                pass
-
-        if goal_met:
-            stop_reason = "goal_met"
-            break
-        if green and not task_ok:
-            failure_digest = "deterministic gates passed but no work landed"
-        elif not green:
-            failure_digest = gate_report
-        else:
-            failure_digest = ""
-
-        if stall_count >= stop_on_stall:
-            stop_reason = "stalled"
-            break
-    else:
-        # The loop exhausted every iteration without meeting the goal.
-        stop_reason = "max_iterations"
+            # The loop exhausted every iteration without meeting the goal.
+            stop_reason = "max_iterations"
+    finally:
+        try:
+            cfg._unattended = _prev_unattended
+        except Exception:
+            pass
 
     total_elapsed = time.monotonic() - started
     return GoalResult(

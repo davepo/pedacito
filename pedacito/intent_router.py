@@ -22,7 +22,7 @@ escalation guard itself lives in :meth:`pedacito.policy.PolicyEngine.evaluate_es
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 UNIFIED_MODES = ("auto-route", "ask", "task", "auto", "plan")
@@ -44,7 +44,11 @@ _HYPOTHETICAL_RE = re.compile(
     r"(?<!\w)(?:what\s+if|what\s+would\s+happen\s+if|would\s+it|"
     r"would\s+changing|would\s+adding|would\s+removing|"
     r"how\s+does|how\s+do|how\s+would|why\s+does|why\s+do|why\s+is|"
-    r"explain|describe|tell\s+me\s+about|walk\s+me\s+through)(?![\w-])",
+    r"explain|describe|tell\s+me\s+about|walk\s+me\s+through|"
+    # Spanish hypothetical / interrogative guards (EN/ES routing parity).
+    r"qu[eé]\s+pasar[ií]a\s+si|c[oó]mo\s+funciona|por\s+qu[eé]|"
+    r"expl[ií]ca(?:me)?|cu[eé]ntame\s+sobre|"
+    r"mu[eé]strame\s+c[oó]mo)(?![\w-])",
     re.IGNORECASE,
 )
 # "could we" is weaker: an explicit imperative edit after it ("could we add a
@@ -53,20 +57,38 @@ _COULD_WE_RE = re.compile(r"(?<!\w)could\s+we(?![\w-])", re.IGNORECASE)
 _IMPERATIVE_EDIT_RE = re.compile(
     r"^\s*(?:please\s+)?(?:add|create|implement|fix|update|edit|change|"
     r"write|remove|delete|rename|move|refactor|build|apply|patch|modify|"
-    r"replace|wire|integrate|migrate|install)\b",
+    r"replace|wire|integrate|migrate|install|"
+    # Spanish imperative edit verbs.
+    r"arregla|corrige|agrega|a[ñn]ade|crea|implementa|actualiza|edita|"
+    r"cambia|escribe|elimina|borra|renombra|mueve|refactoriza|construye|"
+    r"aplica|modifica|reemplaza|integra|migra|instala|"
+    # BUG-001: UI/CSS polish verbs ("Mejora el estilo CSS...", "Ajusta el
+    # diseño de la interfaz", "Rediseña el layout") are plain edit commands.
+    r"mejora|mejorar|ajusta|ajustar|estiliza|estilizar|redise[ñn]a|"
+    r"redise[ñn]ar|optimiza|optimizar|a[ñn]adir|actualizar|pule|pulir)\b",
     re.IGNORECASE,
 )
 _IMPERATIVE_RUN_RE = re.compile(
-    r"^\s*(?:please\s+)?(?:run|execute|start|launch)\b",
+    r"^\s*(?:please\s+)?(?:run|execute|start|launch|"
+    # Spanish imperative run verbs.
+    r"ejecuta|corre|inicia|lanza)\b",
     re.IGNORECASE,
 )
+
+# Explicit leading slash commands. These are Tier 1 (0 ms) and never consult
+# the semantic router: the user already named the route.
+_SLASH_COMMAND_RE = re.compile(
+    r"^\s*/(ask|task|auto|plan|how)\b", re.IGNORECASE)
 
 # Explicit planning asks. Kept narrow so "explain the plan" stays a question.
 _PLAN_RE = re.compile(
     r"(?<!\w)(?:multi[-\s]?step\s+plan|(?:make|create|write|draft|produce|"
     r"generate|build)\s+(?:a|an|the)?\s*(?:detailed\s+|short\s+)?plan|"
     r"plan\s+(?:the|a|an|out|for|how)\b|break\s+.{0,40}?\binto\s+"
-    r"(?:small\s+)?(?:steps|tasks)\b)(?![\w-])",
+    r"(?:small\s+)?(?:steps|tasks)\b|"
+    # Spanish planning asks.
+    r"haz(?:me)?\s+un\s+plan|cr[eé]a\s+un\s+plan|planifica|"
+    r"dise[ñn]a\s+un\s+plan)(?![\w-])",
     re.IGNORECASE,
 )
 
@@ -76,18 +98,103 @@ _EDIT_CMD_RE = re.compile(
     r"delete|rename|move|refactor|build|apply|patch|modify|replace|wire|"
     r"integrate|migrate|install|scaffold|restyle|tweak|convert|organize|"
     r"improve|enhance|optimize|adjust|enable|disable|support|handle|"
-    r"set\s+up|clean\s+up|style)(?![\w-])",
+    r"set\s+up|clean\s+up|style|"
+    # Spanish edit verbs.
+    r"arregla|corrige|agrega|agregar|a[ñn]ade|a[ñn]adir|crea|crear|"
+    r"implementa|actualiza|actualizar|edita|cambia|escribe|escribir|elimina|"
+    r"borra|renombra|mueve|refactoriza|construye|aplica|modifica|reemplaza|"
+    r"integra|migra|instala|genera|generar|"
+    # BUG-001: Spanish polish/optimise verbs were missing from the mutation
+    # vocabulary, so "Mejora el estilo CSS..." fell through to read-only ask.
+    r"mejora|mejorar|ajusta|ajustar|estiliza|estilizar|redise[ñn]a|"
+    r"redise[ñn]ar|optimiza|optimizar|pule|pulir)(?![\w-])",
     re.IGNORECASE,
 )
 # Shell/execution asks mutate runtime state even without an edit verb.
 _RUN_CMD_RE = re.compile(
     r"(?<!\w)(?:run|execute|start|launch|pytest|npm\s+test|make\s+test|"
-    r"run\s+the\s+tests?)(?![\w-])",
+    r"run\s+the\s+tests?|"
+    # Spanish run verbs.
+    r"ejecuta|corre|inicia|lanza)(?![\w-])",
     re.IGNORECASE,
 )
 _NEGATED_RE = re.compile(
-    r"(?<!\w)(?:do\s+not|don't|dont|never|without)\s+(?:change|edit|modify|"
-    r"touch|write|delete|remove|run)(?![\w-])",
+    r"(?<!\w)(?:(?:do\s+not|don't|dont|never|without)\s+(?:change|edit|"
+    r"modify|touch|write|delete|remove|run)|"
+    # Spanish read-only / negation guards.
+    r"no\s+(?:cambies|modifiques|edites|toques|escribas|borres|elimines|"
+    r"ejecutes|corras)|sin\s+(?:modificar|editar|cambiar|tocar)|"
+    r"s[oó]lo\s+explica)(?![\w-])",
+    re.IGNORECASE,
+)
+# A negation scoped to a named target -- EXISTING files ("do not modify any
+# existing file") or one named artifact ("don't edit the parser") -- is not a
+# blanket read-only request: the same prompt may still ask to create a new
+# file. Only a full read-only request (no create target at all) is `ask`.
+_NEGATED_EXISTING_RE = re.compile(
+    r"(?<!\w)(?:(?:do\s+not|don't|dont|never|without)\s+(?:change|edit|"
+    r"modify|touch|write|delete|remove|overwrite)\s+"
+    r"(?:"
+    r"(?:any\s+|the\s+|those\s+|these\s+)?"
+    r"(?:existing|other|current|old|pre-existing)\b"
+    r"|(?:the|this|that|my|our|your)\s+[\w./-]+"
+    r")"
+    # Spanish: "no modifiques los archivos existentes" and
+    # "no modifiques ningún archivo existente".
+    r"|no\s+(?:cambies|modifiques|edites|toques|escribas|borres|elimines)\s+"
+    r"(?:(?:los\s+|las\s+|ning[uú]n(?:o|a|os|as)?\s+|cualquier\s+)?"
+    r"(?:archivos?\s+|ficheros?\s+)?(?:existentes?|actuales?)\b"
+    r"|(?:el|la|los|las)\s+[\w./-]+)"
+    r")(?![\w-])",
+    re.IGNORECASE,
+)
+_CREATE_VERB_RE = re.compile(
+    r"(?<!\w)(?:create|write|add|make|generate|scaffold|draft|produce|"
+    # Spanish create verbs.
+    r"crea|crear|escribe|escribir|a[ñn]ade|a[ñn]adir|agrega|agregar|"
+    r"genera|generar)(?![\w-])",
+    re.IGNORECASE,
+)
+# A concrete creation target: a file path/extension or an explicit "new file".
+_CREATE_TARGET_RE = re.compile(
+    r"(?<!\w)(?:new\s+(?:file|module|test|tests|script|component|page|"
+    r"package|directory|folder)s?|"
+    # Spanish concrete creation targets ("un archivo nuevo", "un nuevo fichero").
+    r"(?:(?:un|una)\s+)?nuev[oa]s?\s+(?:archivo|fichero|m[oó]dulo|"
+    r"prueba|test|script|componente|p[aá]gina|paquete|directorio|carpeta)s?|"
+    r"(?:(?:un|una)\s+)?(?:archivo|fichero|m[oó]dulo|prueba|test|script|"
+    r"componente|p[aá]gina|paquete|directorio|carpeta)s?\s+nuev[oa]s?|"
+    r"(?:[\w.@+-]+/)+[\w.@+-]+|"
+    r"[\w.@+-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|json|md|markdown|txt|css|"
+    r"scss|html|htm|yaml|yml|toml|sh|bash|go|rs|java|kt|rb|php|c|h|cpp|"
+    r"hpp|cs|swift|sql|ini|cfg|env|lock))(?![\w-])",
+    re.IGNORECASE,
+)
+# "do not create ...", "no crees ...": a create verb the negation owns.
+_NEGATED_CREATE_PREFIX_RE = re.compile(
+    r"(?:\b(?:do\s+not|don't|dont|never|not)\s+(?:to\s+)?|"
+    r"\bwithout\s+(?:to\s+)?|\bno\s+)$",
+    re.IGNORECASE,
+)
+# BUG-011: a prompt that OPENS with an explicit edit/create command naming
+# concrete files ("Create src/assets.js and update src/renderer.js ...") is an
+# unambiguous instruction. When it names two or more concrete paths the user
+# has already spelled out exactly what to touch, so an ask -> task
+# mode-escalation prompt is noise. A single-target edit ("Edit app.py") still
+# respects the escalation guard, and any question/hypothetical wording keeps
+# the exemption off.
+_LEADING_EDIT_DIRECTIVE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:create|update|edit|modify|fix|add|refactor|write|"
+    r"delete|crea|crear|actualiza|actualizar|edita|modifica|arregla|"
+    r"agrega|a[ñn]ade|a[ñn]adir|refactoriza|escribe|borra|elimina)\b",
+    re.IGNORECASE,
+)
+_CONCRETE_FILE_RE = re.compile(
+    r"(?<![\w./-])(?:[\w.@+-]+/)*[\w.@+-]+\.(?:py|pyi|js|mjs|cjs|ts|tsx|"
+    r"jsx|json|md|markdown|txt|css|scss|sass|less|html|htm|vue|svelte|"
+    r"yaml|yml|toml|sh|bash|zsh|go|rs|java|kt|kts|rb|php|c|h|cpp|hpp|cc|"
+    r"cs|swift|sql|ini|cfg|conf|env|lock|xml|svg|png|jpg|jpeg|gif|webp|"
+    r"woff2?|ttf|otf)(?![\w-])",
     re.IGNORECASE,
 )
 # Explicit multi-step / architecture phrasing.
@@ -119,6 +226,23 @@ class IntentRouteDecision:
     routing_strictness: str
     escalation_required: bool
     reason: str
+    # --- routing telemetry (WP-8302) --------------------------------------
+    # Backwards-compatible optional fields; every caller that omits them keeps
+    # the heuristic defaults, so all existing callers/tests stay unchanged.
+    # `router_backend` is "deterministic" (Tier 1 hard rule), a semantic backend
+    # id such as "model2vec" (Tier 2), or "heuristic" (Tier 3 fallback).
+    router_backend: str = "heuristic"
+    router_model: str = ""
+    router_confidence: float = 1.0
+    router_latency_ms: float = 0.0
+    router_fallback_reason: str = ""
+    # --- dynamic thinking policy (WP-8603a) --------------------------------
+    thinking_level: str = ""
+    thinking_requested_level: str = ""
+    thinking_clamped: bool = False
+    thinking_reason: str = ""
+    thinking_directive: str = ""
+    thinking_allow_override: bool = True
 
     @property
     def route_badge(self) -> str:
@@ -126,7 +250,7 @@ class IntentRouteDecision:
         return self.badge_label
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "pinned_mode": self.pinned_mode,
             "resolved_route": self.resolved_route,
             "badge_label": self.badge_label,
@@ -137,7 +261,22 @@ class IntentRouteDecision:
             "routing_strictness": self.routing_strictness,
             "escalation_required": self.escalation_required,
             "reason": self.reason,
+            "router_backend": self.router_backend,
+            "router_model": self.router_model,
+            "router_confidence": self.router_confidence,
+            "router_latency_ms": self.router_latency_ms,
+            "router_fallback_reason": self.router_fallback_reason,
         }
+        if self.thinking_level or self.thinking_reason:
+            out["thinking_policy"] = {
+                "requested_level": self.thinking_requested_level,
+                "effective_level": self.thinking_level,
+                "clamped": bool(self.thinking_clamped),
+                "reason": self.thinking_reason,
+                "directive": self.thinking_directive,
+                "allow_override": bool(self.thinking_allow_override),
+            }
+        return out
 
 
 def normalize_mode(mode: str) -> str:
@@ -154,6 +293,12 @@ def _decision(
     strictness: str,
     reason: str,
     previous_route: str,
+    router_backend: str = "heuristic",
+    router_model: str = "",
+    router_confidence: float = 1.0,
+    router_latency_ms: float = 0.0,
+    router_fallback_reason: str = "",
+    prompt: str = "",
 ) -> IntentRouteDecision:
     route = resolved_route if resolved_route in RESOLVED_ROUTES else "ask"
     return IntentRouteDecision(
@@ -167,8 +312,14 @@ def _decision(
         escalation_required=(
             str(previous_route or "").strip().lower() == "ask"
             and route in _MUTATING_ROUTES
+            and not _explicit_multi_file_edit(prompt)
         ),
         reason=reason,
+        router_backend=router_backend,
+        router_model=router_model,
+        router_confidence=router_confidence,
+        router_latency_ms=router_latency_ms,
+        router_fallback_reason=router_fallback_reason,
     )
 
 
@@ -194,6 +345,32 @@ def _could_we_with_imperative(low: str) -> bool:
     return bool(_IMPERATIVE_EDIT_RE.match(tail))
 
 
+def _unnegated_create_target(low: str) -> bool:
+    """True when the prompt asks to create/write something concrete.
+
+    A create verb the negation itself owns ("do not create any new file") does
+    not count; at least one un-negated verb must be followed by a file
+    path/extension or an explicit "new file" phrase."""
+    if not _CREATE_TARGET_RE.search(low):
+        return False
+    for match in _CREATE_VERB_RE.finditer(low):
+        prefix = low[max(0, match.start() - 24):match.start()]
+        if _NEGATED_CREATE_PREFIX_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
+def _scoped_create_intent(low: str) -> bool:
+    """A negation scoped to existing files plus an explicit create target.
+
+    ``"Do not modify any existing file; create src/foo.js"`` is a create
+    request, not a read-only question: the guard only protects what already
+    exists. Pure read-only prompts keep no create target and stay ``ask``."""
+    return bool(_NEGATED_EXISTING_RE.search(low)
+                and _unnegated_create_target(low))
+
+
 def _question_only(low: str) -> bool:
     if _HYPOTHETICAL_RE.search(low):
         return True
@@ -208,6 +385,24 @@ def _question_only(low: str) -> bool:
     if _COULD_WE_RE.search(low) and not _could_we_with_imperative(low):
         return True
     return False
+
+
+def _explicit_multi_file_edit(prompt: str) -> bool:
+    """True for a non-question prompt that opens with an explicit edit command
+    naming at least two concrete files (BUG-011).
+
+    ``"Create src/assets.js and update src/renderer.js ..."`` is a direct,
+    fully-specified multi-file command: the user already chose exactly what to
+    touch, so the ask -> task mode escalation is unnecessary. Questions,
+    hypotheticals, prose without a leading directive and single-target edits
+    ("Edit app.py") all keep the normal escalation guard."""
+    low = " ".join(str(prompt or "").split()).lower()
+    if not low or _question_only(low):
+        return False
+    if not _LEADING_EDIT_DIRECTIVE_RE.match(low):
+        return False
+    paths = {match.group(0).lower() for match in _CONCRETE_FILE_RE.finditer(low)}
+    return len(paths) >= 2
 
 
 def _mentions_files(prompt: str) -> list[str]:
@@ -234,6 +429,40 @@ def _complex_scaffold(prompt: str) -> bool:
         return False
 
 
+def _apply_semantic_route(semantic_route: str, *, has_mutation: bool,
+                          strictness: str, text: str, low: str) -> tuple[str, bool]:
+    """Map a confident semantic chat route onto a safe resolved route.
+
+    Returns ``(resolved_route, adjusted)``. ``adjusted`` is True when a safety
+    gate changed the semantic verdict. The gates mirror the heuristic's own
+    floors so the advisory router can only ever narrow toward read-only, never
+    silently widen autonomy:
+
+    * ``how`` is a read-only side channel (handled by the existing ``/how``
+      overlay), not a resolved route -- map it to ``ask``.
+    * The ``<=14b`` deterministic band never promotes an ambiguous prompt to
+      ``auto`` without explicit multi-file/architecture intent.
+    * A confident ``task``/``auto`` is NOT demoted to ``ask`` merely because the
+      English mutation regexes missed a phrasing (e.g. a Spanish imperative):
+      the Tier-1 guards have already caught questions, hypotheticals and
+      explicitly read-only prompts, so the semantic verdict is trusted here.
+    """
+    route = semantic_route
+    adjusted = False
+    if route == "how":
+        route, adjusted = "ask", True
+    if route == "auto" and strictness == "deterministic":
+        strong_multi = _complex_scaffold(text) or bool(_MULTI_STEP_RE.search(low))
+        architecture = strong_multi or (
+            bool(_EDIT_CMD_RE.search(low))
+            and len(set(_ARCHITECTURE_RE.findall(low))) >= 2)
+        if not (strong_multi or architecture):
+            route, adjusted = ("task" if has_mutation else "ask"), True
+    if route not in RESOLVED_ROUTES:
+        route, adjusted = "ask", True
+    return route, adjusted
+
+
 def route_intent(
     prompt: str,
     root: Path | None,
@@ -241,6 +470,73 @@ def route_intent(
     *,
     pinned_mode: str = "auto-route",
     previous_route: str = "",
+    semantic_router_enabled: bool | None = None,
+    semantic_router_model: str | None = None,
+    semantic_router_threshold: float | None = None,
+) -> IntentRouteDecision:
+    """Resolve one unified-chat prompt and record its routing telemetry.
+
+    The decision is computed by :func:`_resolve_intent`; the bounded router
+    snapshot is then kept on ``cfg._last_router_telemetry`` so the status line,
+    the prompt report and the execution trace can show what routed the turn.
+    """
+    decision = _resolve_intent(
+        prompt, root, cfg, pinned_mode=pinned_mode,
+        previous_route=previous_route,
+        semantic_router_enabled=semantic_router_enabled,
+        semantic_router_model=semantic_router_model,
+        semantic_router_threshold=semantic_router_threshold)
+    try:
+        from . import thinking as thinking_mod
+        raw_model = str(getattr(cfg, "model", "") or "")
+        clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
+        spec = thinking_mod.resolve_thinking_spec(
+            clean_model or raw_model,
+            base_url=str(getattr(cfg, "base_url", "") or ""),
+            provider=str(getattr(cfg, "provider", "") or ""),
+            server_kind=str(getattr(cfg, "server_kind", "") or ""),
+            cfg=cfg,
+        )
+        complexity = (
+            "complex" if decision.resolved_route in ("auto", "plan")
+            else ("routine" if decision.resolved_route == "ask" else "")
+        )
+        tdec = thinking_mod.resolve_orchestrator_thinking(
+            cfg, prompt, spec=spec, route=decision.resolved_route,
+            complexity=complexity,
+        )
+        decision = replace(
+            decision,
+            thinking_level=tdec.effective_level,
+            thinking_requested_level=tdec.requested_level,
+            thinking_clamped=tdec.clamped,
+            thinking_reason=tdec.reason,
+            thinking_directive=tdec.directive,
+            thinking_allow_override=tdec.allow_override,
+        )
+        if cfg is not None:
+            cfg._last_thinking_telemetry = tdec.to_dict()
+    except Exception:
+        pass
+    try:
+        from . import hybrid_routing
+        cfg._last_router_telemetry = hybrid_routing.routing_snapshot(
+            decision.to_dict(), route=decision.resolved_route)
+    except Exception:
+        pass
+    return decision
+
+
+def _resolve_intent(
+    prompt: str,
+    root: Path | None,
+    cfg,
+    *,
+    pinned_mode: str = "auto-route",
+    previous_route: str = "",
+    semantic_router_enabled: bool | None = None,
+    semantic_router_model: str | None = None,
+    semantic_router_threshold: float | None = None,
 ) -> IntentRouteDecision:
     """Resolve one unified-chat prompt into an :class:`IntentRouteDecision`.
 
@@ -249,6 +545,26 @@ def route_intent(
     and :func:`pedacito.loop.planner.evaluate_mode_suitability`, then applies
     the band's routing strictness. Hypothetical/interrogative prompts always
     resolve to read-only ``ask``.
+
+    The routing follows a three-tier hierarchy (WP-8302):
+
+    * **Tier 1 (0 ms)** -- deterministic rules (explicit pins, empty prompts,
+      hypothetical/interrogative read-only guards, explicit planning asks, and
+      explicitly read-only wording) always win and never consult the semantic
+      router.
+    * **Tier 2 (~2 ms)** -- when ``semantic_router_enabled`` is true (explicit
+      keyword arg, or ``cfg.semantic_router_enabled``), the optional CPU
+      semantic router is consulted lazily and its confident verdict selects the
+      route. The ``<=14b`` deterministic band never silently promotes an
+      ambiguous prompt to ``auto`` without explicit multi-file/architecture
+      intent, and the advisory mutation floor keeps read-only prompts read-only.
+    * **Tier 3** -- when the router is disabled, not installed, errors, or falls
+      below ``semantic_router_threshold`` (default 0.65), the existing heuristic
+      classifier decides (safe read-only ``ask`` on ambiguous intents).
+
+    The semantic router is strictly advisory: it never bypasses
+    ``permission_mode`` / :meth:`PolicyEngine.evaluate_escalation` (the
+    ``escalation_required`` flag and the callers' guardrails are untouched).
     """
     pinned = normalize_mode(pinned_mode)
     profile = _band_profile(cfg)
@@ -265,6 +581,7 @@ def route_intent(
             strictness=strictness,
             reason=f"explicit {pinned} mode",
             previous_route=previous_route,
+            router_backend="deterministic",
         )
 
     text = " ".join(str(prompt or "").split())
@@ -277,8 +594,27 @@ def route_intent(
             strictness=strictness,
             reason="empty prompt",
             previous_route=previous_route,
+            router_backend="deterministic",
         )
     low = text.lower()
+
+    # 0. Explicit leading slash commands (Tier 1, 0 ms). The user already named
+    # the route, so never consult the semantic router. ``/how`` is a read-only
+    # side channel, not a resolved route: it maps to ``ask``.
+    slash = _SLASH_COMMAND_RE.match(text)
+    if slash:
+        command = slash.group(1).lower()
+        return _decision(
+            pinned_mode=pinned,
+            resolved_route="ask" if command == "how" else command,
+            confidence=1.0,
+            band=band,
+            strictness=strictness,
+            reason=f"explicit /{command} command",
+            previous_route=previous_route,
+            router_backend="deterministic",
+            prompt=text,
+        )
 
     # 1. Read-only hypothetical/interrogative guard: never mutate or write
     # PLAN.md on a question.
@@ -296,6 +632,8 @@ def route_intent(
             strictness=strictness,
             reason=reason,
             previous_route=previous_route,
+            router_backend="deterministic",
+            prompt=text,
         )
 
     # 2. Explicit planning asks (non-interrogative) win over edit/auto heuristics.
@@ -308,10 +646,16 @@ def route_intent(
             strictness=strictness,
             reason="explicit planning request",
             previous_route=previous_route,
+            router_backend="deterministic",
+            prompt=text,
         )
 
     # 3. Explicitly read-only wording ("do not change anything, just ...").
-    if _NEGATED_RE.search(low):
+    # A negation scoped to existing files ("do not modify any existing file;
+    # create src/foo.js") must not swallow the explicit create intent: fall
+    # through to the edit heuristics when the prompt names a creation target.
+    # A pure read-only prompt has no create target and still resolves to ask.
+    if _NEGATED_RE.search(low) and not _scoped_create_intent(low):
         return _decision(
             pinned_mode=pinned,
             resolved_route="ask",
@@ -320,21 +664,74 @@ def route_intent(
             strictness=strictness,
             reason="explicitly read-only request",
             previous_route=previous_route,
+            router_backend="deterministic",
+            prompt=text,
         )
 
     files = _mentions_files(text)
     has_edit = bool(_EDIT_CMD_RE.search(low))
     has_run = bool(_RUN_CMD_RE.search(low))
     has_mutation = has_edit or has_run or bool(files)
-    if not has_mutation:
+
+    # Optional CPU semantic router (advisory, Tier 2). Consulted only after the
+    # Tier-1 deterministic guards above, so pins/questions/plan/negated requests
+    # never touch it. The verdict is gated by the same safety floors the
+    # heuristic applies, then the existing band strictness below.
+    from . import hybrid_routing
+
+    semantic_route, telemetry = hybrid_routing.semantic_chat_route(
+        text, cfg, enabled=semantic_router_enabled,
+        model=semantic_router_model, threshold=semantic_router_threshold)
+    if semantic_route is not None:
+        resolved, adjusted = _apply_semantic_route(
+            semantic_route, has_mutation=has_mutation, strictness=strictness,
+            text=text, low=low)
+        confidence = float(telemetry["router_confidence"] or 0.0)
+        reason = f"semantic router route '{semantic_route}'"
+        if adjusted:
+            reason += f" adjusted to '{resolved}'"
         return _decision(
             pinned_mode=pinned,
-            resolved_route="ask",
-            confidence=0.8,
+            resolved_route=resolved,
+            confidence=max(confidence, 0.65),
             band=band,
             strictness=strictness,
-            reason="no file/shell mutation intent detected",
+            reason=reason,
             previous_route=previous_route,
+            router_backend=telemetry["router_backend"],
+            router_model=telemetry["router_model"],
+            router_confidence=confidence,
+            router_latency_ms=telemetry["router_latency_ms"],
+            router_fallback_reason="",
+            prompt=text,
+        )
+
+    # Heuristic fallback (Tier 3): no confident semantic verdict (disabled,
+    # missing, error, or below threshold). Keep the exact pre-WP-8302 behaviour,
+    # while carrying the fallback telemetry onto every decision.
+    def _fallback_decision(*, resolved_route: str, confidence: float,
+                           reason: str) -> IntentRouteDecision:
+        return _decision(
+            pinned_mode=pinned,
+            resolved_route=resolved_route,
+            confidence=confidence,
+            band=band,
+            strictness=strictness,
+            reason=reason,
+            previous_route=previous_route,
+            router_backend=telemetry["router_backend"],
+            router_model=telemetry["router_model"],
+            router_confidence=telemetry["router_confidence"],
+            router_latency_ms=telemetry["router_latency_ms"],
+            router_fallback_reason=telemetry["router_fallback_reason"],
+            prompt=text,
+        )
+
+    if not has_mutation:
+        return _fallback_decision(
+            resolved_route="ask",
+            confidence=0.8,
+            reason="no file/shell mutation intent detected",
         )
 
     # 4. Deterministic Task-vs-Auto suitability (zero LLM calls).
@@ -346,78 +743,50 @@ def route_intent(
 
     if strictness == "deterministic":
         if strong_multi:
-            return _decision(
-                pinned_mode=pinned,
+            return _fallback_decision(
                 resolved_route="auto",
                 confidence=0.85,
-                band=band,
-                strictness=strictness,
                 reason="explicit multi-step/architecture request",
-                previous_route=previous_route,
             )
-        return _decision(
-            pinned_mode=pinned,
+        return _fallback_decision(
             resolved_route="task",
             confidence=0.88 if has_edit else 0.72,
-            band=band,
-            strictness=strictness,
             reason=("clear single-pass edit" if has_edit
                     else "single-step execution request"),
-            previous_route=previous_route,
         )
 
     if strictness == "hybrid":
         if architecture and not single_pass:
-            return _decision(
-                pinned_mode=pinned,
+            return _fallback_decision(
                 resolved_route="auto",
                 confidence=0.82,
-                band=band,
-                strictness=strictness,
                 reason="multi-step/architecture prompt with clear edit intent",
-                previous_route=previous_route,
             )
-        return _decision(
-            pinned_mode=pinned,
+        return _fallback_decision(
             resolved_route="task",
             confidence=0.8 if has_edit else 0.7,
-            band=band,
-            strictness=strictness,
             reason=("localized single-pass edit" if single_pass
                     else "single-step execution request"),
-            previous_route=previous_route,
         )
 
     # 5. Autonomous bands (40b+ / hosted): full routing while preserving the
     # planner's single-pass and read-only guards.
     if single_pass and not architecture:
-        return _decision(
-            pinned_mode=pinned,
+        return _fallback_decision(
             resolved_route="task",
             confidence=0.82,
-            band=band,
-            strictness=strictness,
             reason="planner identifies a localized single-pass edit",
-            previous_route=previous_route,
         )
     if architecture:
-        return _decision(
-            pinned_mode=pinned,
+        return _fallback_decision(
             resolved_route="auto",
             confidence=0.85,
-            band=band,
-            strictness=strictness,
             reason="autonomous multi-step/architecture routing",
-            previous_route=previous_route,
         )
-    return _decision(
-        pinned_mode=pinned,
+    return _fallback_decision(
         resolved_route="task",
         confidence=0.7,
-        band=band,
-        strictness=strictness,
         reason="single-step mutation request",
-        previous_route=previous_route,
     )
 
 

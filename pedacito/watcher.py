@@ -22,8 +22,11 @@ sandbox gate, a ``RunBudget`` cap, ``safety.redact``, the project lock and
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import os
+import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +41,9 @@ __all__ = [
     "changes_between",
     "watch_once",
     "run_watcher",
+    "classify_watch_error",
+    "watch_error_message",
+    "watch_warnings",
 ]
 
 IGNORED_DIRS = frozenset({".git", ".pedacito", "node_modules", ".venv"})
@@ -69,6 +75,92 @@ def _matches_any(name: str, globs: tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatch(name, g) for g in globs)
 
 
+# ---------------------------------------------------------------------------
+# Watch-error classification (honest degradation for inotify/fd exhaustion,
+# Windows sharing violations and cross-device scan failures).
+# ---------------------------------------------------------------------------
+
+_WATCH_WARNINGS: set[str] = set()
+_WATCH_WARNINGS_LOCK = threading.Lock()
+
+
+def classify_watch_error(exc: BaseException) -> str:
+    """Map a directory-scan ``OSError`` to an honest category.
+
+    ``"inotify-limit"`` covers Linux ``ENOSPC``/``EMFILE``/``ENFILE`` (what
+    ``inotify_add_watch`` and fd exhaustion surface as); ``"sharing-violation"``
+    covers Windows ``ERROR_SHARING_VIOLATION`` / ``WinError 32``;
+    ``"cross-device"`` covers ``EXDEV``; ``"permission"`` covers
+    ``EACCES``/``EPERM``; ``"missing"`` covers ``ENOENT``. Anything else is
+    ``"unknown"`` -- never silently swallowed as a normal scan.
+    """
+    if not isinstance(exc, OSError):
+        return "unknown"
+    winerror = getattr(exc, "winerror", None)
+    if winerror == 32:
+        return "sharing-violation"
+    err = getattr(exc, "errno", None)
+    if err in (errno.ENOSPC, errno.EMFILE, errno.ENFILE):
+        return "inotify-limit"
+    if err == errno.EXDEV:
+        return "cross-device"
+    if err in (errno.EACCES, errno.EPERM):
+        return "permission"
+    if err == errno.ENOENT:
+        return "missing"
+    return "unknown"
+
+
+def watch_error_message(category: str) -> str:
+    """The one-line, actionable warning for a watch-error category."""
+    if category == "inotify-limit":
+        return ("file-watch limit exhausted (inotify/fd exhaustion): raise "
+                "fs.inotify.max_user_watches / the fd ulimit, or narrow the "
+                "watched tree")
+    if category == "sharing-violation":
+        return ("a watched file was locked by another process "
+                "(ERROR_SHARING_VIOLATION); the scan will retry on the next "
+                "poll")
+    if category == "cross-device":
+        return "a watched path crossed a filesystem boundary (EXDEV); it was skipped"
+    if category == "permission":
+        return "a watched directory could not be read (permission denied); it was skipped"
+    if category == "missing":
+        return "a watched directory vanished mid-scan; it was skipped"
+    return f"a file-watch scan failed ({category}); the next poll retries it"
+
+
+def _record_watch_error(exc: BaseException) -> None:
+    """Record one watch error and emit a single honest warning per category.
+
+    A debounced watcher polls constantly; without deduplication an exhausted
+    inotify limit would spam the terminal. Each category is printed once.
+    """
+    category = classify_watch_error(exc)
+    if not category:
+        return
+    with _WATCH_WARNINGS_LOCK:
+        if category in _WATCH_WARNINGS:
+            return
+        _WATCH_WARNINGS.add(category)
+    try:
+        print(f"[watch] {watch_error_message(category)}", file=sys.stderr)
+    except (OSError, ValueError):
+        pass
+
+
+def watch_warnings() -> tuple[str, ...]:
+    """The watch-error categories seen so far (deterministic, for tests)."""
+    with _WATCH_WARNINGS_LOCK:
+        return tuple(sorted(_WATCH_WARNINGS))
+
+
+def reset_watch_warnings() -> None:
+    """Clear the recorded watch warnings (tests)."""
+    with _WATCH_WARNINGS_LOCK:
+        _WATCH_WARNINGS.clear()
+
+
 def snapshot(root, *, patterns: tuple[str, ...] = ("*",),
              ignore: tuple[str, ...] = ()) -> dict[str, tuple[int, int]]:
     """``{rel_posix_path: (mtime_ns, size)}`` for files matching ``patterns``.
@@ -85,16 +177,21 @@ def snapshot(root, *, patterns: tuple[str, ...] = ("*",),
         directory = stack.pop()
         try:
             entries = list(os.scandir(directory))
-        except OSError:
+        except OSError as exc:
+            _record_watch_error(exc)
             continue
         for entry in entries:
             name = entry.name
             # Never follow symlinks/junctions: a link pointing outside the
             # project root must not pull the scan elsewhere.
-            if entry.is_symlink():
+            if entry.is_symlink() or security.is_junction_or_reparse(entry.path):
                 continue
             try:
                 if entry.is_dir(follow_symlinks=False):
+                    # Resolved root-containment: refuse a directory that
+                    # resolves outside the project before recursing into it.
+                    if not security.safe_tree_path(root, entry.path):
+                        continue
                     if name in IGNORED_DIRS or _matches_any(name, ignore):
                         continue
                     stack.append(Path(entry.path))

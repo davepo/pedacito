@@ -25,13 +25,19 @@ from . import proc as proc_mod
 
 __all__ = [
     "DEFAULT_REMOTE_PORT",
+    "POSIX_ONLY_SSH_FLAGS",
     "parse_target",
     "build_ssh_argv",
+    "is_portable_ssh_argv",
     "connect",
     "ConnectError",
 ]
 
 DEFAULT_REMOTE_PORT = 8756
+
+# OpenSSH flags that only exist on POSIX builds; Windows OpenSSH rejects them
+# (or mis-parses them). They are never emitted by `build_ssh_argv`.
+POSIX_ONLY_SSH_FLAGS = ("ControlMaster", "ControlPath", "ControlPersist")
 
 _USER_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -97,10 +103,34 @@ def parse_target(spec: str) -> dict | None:
 
 def build_ssh_argv(user: str, host: str, local_port: int, remote_port: int,
                    *, ssh: str = "ssh") -> list[str]:
-    """The exact argv list (``shell=False``) that opens the tunnel."""
-    return [ssh, "-N", "-L",
+    """The exact argv list (``shell=False``) that opens the tunnel.
+
+    Deliberately omits every POSIX-only OpenSSH control flag
+    (``ControlMaster``/``ControlPath``/``ControlPersist``) so the same argv is
+    portable to Windows OpenSSH, which does not support connection
+    multiplexing.
+    """
+    argv = [ssh, "-N", "-L",
             f"127.0.0.1:{int(local_port)}:127.0.0.1:{int(remote_port)}",
             f"{user}@{host}"]
+    return argv
+
+
+def is_portable_ssh_argv(argv) -> bool:
+    """True when `argv` carries no POSIX-only OpenSSH control flag.
+
+    Windows OpenSSH rejects ``ControlMaster``/``ControlPath``/``ControlPersist``,
+    so a portable tunnel argv must never contain them -- as a bare flag, an
+    ``-oControlMaster=...`` value, or an ``-o``/``ControlMaster=...`` pair.
+    """
+    tokens = [str(t) for t in (argv or [])]
+    for tok in tokens:
+        for flag in POSIX_ONLY_SSH_FLAGS:
+            if tok == flag or tok.startswith(flag + "="):
+                return False
+            if tok.startswith("-o") and flag in tok:
+                return False
+    return True
 
 
 def connect(spec: str, *, port: int | None = None,

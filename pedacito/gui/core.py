@@ -13,10 +13,13 @@ and terminal text are also kept here, so a reloaded page rebuilds itself from
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
+import logging
 import queue
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -37,6 +40,12 @@ from .. import update as update_mod
 from ..config import USER_CONFIG
 from ..events import cache_hit_ratio
 
+logger = logging.getLogger(__name__)
+_GUI_CORE_ERRORS = (
+    OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+    ImportError, sqlite3.Error,
+)
+
 RECENT_FILE = USER_CONFIG.parent / "gui_recent.json"
 MAX_RECENT = 8
 # (mtime_ns, size) -> recent list, so the /api/state poll never re-reads the
@@ -53,6 +62,146 @@ MAX_LIVE_CHARS = 200_000
 MAX_LITE_LIVE_CHARS = 32_768
 
 
+def apply_thinking_override(cfg: Any, level: str | None) -> None:
+    """Apply a per-tab canonical thinking level onto ``cfg`` in memory."""
+    if cfg is None or level is None:
+        return
+    eff = str(level).strip().lower()
+    if not eff:
+        return
+    cfg.thinking_level = eff
+    cfg.disable_thinking = (eff == "off")
+    cfg.reasoning_effort = (
+        "max" if eff == "xhigh" else ("default" if eff == "on" else eff)
+    )
+    sources = getattr(cfg, "sources", None)
+    if isinstance(sources, dict):
+        sources["thinking_level"] = "GUI Thinking selector"
+        sources["disable_thinking"] = "GUI Thinking selector"
+        sources["reasoning_effort"] = "GUI Thinking selector"
+    # H3: an explicit non-default thinking level is a user decision the
+    # routine-task auto-recommender (`resolve_orchestrator_thinking`) must not
+    # silently override. Selecting a concrete level disables the orchestrator
+    # override for this config; selecting "default" re-enables its own policy.
+    try:
+        cfg.allow_orchestrator_thinking_override = (eff == "default")
+    except (AttributeError, TypeError):
+        pass
+
+
+def thinking_status_fields(cfg: Any) -> dict[str, Any]:
+    """Pure in-memory thinking capability & active-level payload for status APIs."""
+    from .. import thinking as thinking_mod
+    from ..llm import thinking_wire
+
+    if cfg is None:
+        spec = thinking_mod.ThinkingSpec(mode="none")
+        return {
+            "thinking_level": "default",
+            "thinking_effective": "default",
+            "max_thinking_level": "high",
+            "allow_orchestrator_thinking_override": True,
+            "thinking_spec": {
+                "mode": spec.mode,
+                "levels": list(spec.levels),
+                "options": list(spec.dropdown_options()),
+                "default": spec.default,
+                "supports_thinking": bool(spec.supports_thinking),
+                "supports_off": bool(spec.supports_off),
+                "wire_hint": spec.wire_hint,
+                "ui_hint": spec.ui_hint,
+                "verified": bool(spec.verified),
+                "source": spec.source,
+            },
+            "disable_thinking": False,
+            "reasoning_effort": "default",
+            "reasoning_capable": False,
+        }
+
+    raw_model = str(getattr(cfg, "model", "") or "")
+    clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
+    model_id = clean_model or raw_model
+    card = getattr(cfg, "_card", None)
+    spec = thinking_mod.resolve_thinking_spec(
+        model_id,
+        base_url=str(getattr(cfg, "base_url", "") or ""),
+        provider=str(getattr(cfg, "provider", "") or ""),
+        server_kind=str(getattr(cfg, "server_kind", "") or ""),
+        model_card=card if isinstance(card, dict) else None,
+        cfg=cfg,
+    )
+    ceiling = thinking_mod.max_thinking_ceiling(cfg) or "high"
+    requested = thinking_wire.resolve_requested_thinking_level(cfg)
+    if requested == "default":
+        effective = "default"
+    elif spec.mode == "none" or not spec.supports_thinking:
+        effective = "default" if requested == "default" else "off"
+    else:
+        effective = spec.clamp_level(requested, max_level=ceiling)
+
+    raw_tl = thinking_mod.normalize_level(getattr(cfg, "thinking_level", "default"))
+    if raw_tl in thinking_mod.CANONICAL_THINKING_LEVELS:
+        cfg_level = raw_tl
+    elif bool(getattr(cfg, "disable_thinking", False)):
+        cfg_level = "off"
+    else:
+        raw_re = thinking_mod.normalize_level(
+            getattr(cfg, "reasoning_effort", "default")
+        )
+        cfg_level = (
+            raw_re if raw_re in thinking_mod.CANONICAL_THINKING_LEVELS else "default"
+        )
+
+    hint_level = (
+        spec.levels[0]
+        if requested == "default" and spec.levels and not spec.ui_hint
+        else (effective if effective != "default" else requested)
+    )
+    wire = thinking_wire.build_thinking_wire_for_cfg(
+        cfg, level=hint_level, spec=spec
+    )
+    ui_hint = str(spec.ui_hint or wire.ui_hint or "")
+
+    raw_effort = str(getattr(cfg, "reasoning_effort", "default") or "default")
+    if raw_effort == "default" and cfg_level in ("off", "low", "medium", "high"):
+        compat_effort = cfg_level
+    elif raw_effort == "default" and cfg_level == "xhigh":
+        compat_effort = "max"
+    else:
+        compat_effort = raw_effort
+
+    compat_disable = bool(getattr(cfg, "disable_thinking", False)) or (
+        cfg_level == "off"
+    )
+    return {
+        "thinking_level": cfg_level,
+        "thinking_effective": effective,
+        "max_thinking_level": ceiling,
+        "allow_orchestrator_thinking_override": bool(
+            getattr(cfg, "allow_orchestrator_thinking_override", True)
+        ),
+        "thinking_spec": {
+            "mode": spec.mode,
+            "levels": list(spec.levels),
+            "options": list(spec.dropdown_options()),
+            "default": spec.default,
+            "supports_thinking": bool(spec.supports_thinking),
+            "supports_off": bool(spec.supports_off),
+            "wire_hint": spec.wire_hint,
+            "ui_hint": ui_hint,
+            "verified": bool(spec.verified),
+            "source": spec.source,
+        },
+        "disable_thinking": compat_disable,
+        "reasoning_effort": compat_effort,
+        "reasoning_capable": bool(
+            spec.supports_thinking
+            or config_mod.is_local_moe(cfg)
+            or compat_effort in ("low", "medium", "high")
+        ),
+    }
+
+
 def cost_state_fields(client) -> dict:
     """Pure in-memory cache-TTL and dollar telemetry for ``/api/state``.
 
@@ -64,7 +213,8 @@ def cost_state_fields(client) -> dict:
                 "subagent_cost_usd": 0.0}
     try:
         tel = client.telemetry()
-    except Exception:
+    except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+        logger.debug("Could not read client telemetry: %s", exc)
         tel = {}
     ttl = tel.get("cache_ttl")
     return {
@@ -103,7 +253,8 @@ def _redact_queue_text(text) -> str:
     """
     try:
         return security.redact_secrets_in_text(safety.redact(str(text or "")))
-    except Exception:
+    except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
+        logger.debug("Could not redact GUI text: %s", exc)
         return str(text or "")
 
 
@@ -302,7 +453,8 @@ class Tee:
         if isinstance(s, str) and s:
             try:
                 self._sink(s)
-            except Exception:
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                logger.debug("GUI event sink failed: %s", exc)
                 pass
         return n
 
@@ -343,7 +495,8 @@ def detect_index_meta(root) -> dict:
     try:
         with index_store.IndexStore(root) as store:
             stats = store.stats()
-    except Exception:
+    except _GUI_CORE_ERRORS as exc:
+        logger.debug("Could not read index-store stats for %s: %s", root, exc)
         return meta
     if not (stats.file_count or stats.chunk_count):
         return meta
@@ -448,12 +601,16 @@ class Job:
         self.live_tok_per_sec = 0.0
         self.stream_phase = ""
         self.live_updated = 0.0
+        self.stall_reset_at = 0.0
         # A completed `new` job reports the project it created, so the page
         # can adopt the workspace without a manual refresh (see end_job).
         self.project_root = ""
         # The run's aggregated LLM telemetry (events.end_run), filled when
         # the worker finishes: tokens, elapsed, speed, model, provider.
         self.telemetry: dict = {}
+        # Per-run trace key (H3): every turn gets its own event-log session key
+        # so the Execution Trace Inspector shows one run per turn.
+        self.run_id = ""
 
 
 class Review:
@@ -614,7 +771,8 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
         if not tier:
             try:
                 tier = str(config_mod._guess_tier(name, body) or "")
-            except Exception:
+            except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+                logger.debug("Could not guess model tier for %s: %s", name, exc)
                 tier = ""
         specialties = body.get("specialties") or ()
         if not specialties:
@@ -663,6 +821,40 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
 DEFAULT_SESSION_ID = "gui-default"
 
 
+def resolve_post_session(body=None):
+    """Resolve the GUI session a POST route addresses (H1).
+
+    The HTTP layer already binds any `?session_id=` / `X-Pedacito-Session` to
+    the ambient session context; this fills the remaining gap: a JSON body's
+    ``session_id``. The header/query wins when both are present.
+
+    Returns ``(sid, error)``: ``sid`` is the effective session id ("" = the
+    default tab), and ``error`` is None, or an ``(http_status, payload)`` the
+    route must return verbatim when the body names an unknown session -- never
+    silently falling back to the default tab.
+    """
+    sess = session_ctx.current_session()
+    header_sid = str(getattr(sess, "session_id", "") or "").strip()
+    if header_sid:
+        return header_sid, None
+    body_sid = ""
+    if isinstance(body, dict):
+        body_sid = str(body.get("session_id") or "").strip()
+    if not body_sid:
+        return "", None
+    if REGISTRY.get(body_sid, create=False) is None:
+        return "", (404, {"ok": False, "detail": f"unknown session {body_sid!r}"})
+    return body_sid, None
+
+
+def use_session_scope(sid: str):
+    """A context manager binding ``sid`` as the active GUI session (no-op for
+    the default tab / an empty sid)."""
+    if not sid:
+        return contextlib.nullcontext()
+    return session_ctx.use_session(session_ctx.SessionContext(session_id=sid))
+
+
 def _external_read_covered(run_allow, session_allow, key: str) -> bool:
     """True when `key` (a resolved external directory path) is already covered
     by an `allow_run`/`allow_session` grant for `CAT_EXTERNAL_READ`: it equals
@@ -678,6 +870,78 @@ def _external_read_covered(run_allow, session_allow, key: str) -> bool:
             if security._external_read_grant_matches(key, k):
                 return True
     return False
+
+
+def _external_write_covered(run_allow, session_allow, key: str) -> bool:
+    """True when `key` (a resolved external file path or folder) is covered by
+    an `allow_run`/`allow_session` grant for `CAT_EXTERNAL_WRITE`. Overly broad
+    or host-denylisted granted roots never prefix-match."""
+    if not key:
+        return False
+    for grp in (run_allow, session_allow):
+        for cat, k in grp:
+            if cat != security.CAT_EXTERNAL_WRITE:
+                continue
+            if security._external_write_grant_matches(key, k):
+                return True
+    return False
+
+
+def _taint_quarantined(capability: str, detail: str = "") -> bool:
+    """True when the active session turn is taint-quarantined for `capability`."""
+    try:
+        from .. import taint
+        quarantined, _reason = taint.quarantine_gate(capability, detail or "")
+        return bool(quarantined)
+    except Exception:
+        return False
+
+
+def _is_external_write_blocked(key: str, target_path: str = "",
+                               flagged: bool = False) -> bool:
+    """True when an external write target or folder must not be cached or
+    persisted as an Always-Allow / session-folder grant."""
+    if flagged:
+        return True
+    for candidate in (key, target_path):
+        text = str(candidate or "").strip()
+        if not text:
+            continue
+        try:
+            if security.is_external_always_allow_blocked(Path(text))[0]:
+                return True
+        except (OSError, ValueError):
+            return True
+    return False
+
+
+def _external_write_always_allow_refusal(req: dict) -> str:
+    """The reason an "Always Allow" on a `CAT_EXTERNAL_WRITE` request cannot be
+    persisted, or "" when it can (C5-M8).
+
+    Reuses `security.external_write_always_allow_refusal` against the exact
+    target path and the grant key, so the GUI reports the same refusal that
+    `save_trusted_external_write_root` enforces -- and the user sees explicit
+    feedback instead of a silent no-op."""
+    if str(req.get("category") or "") != security.CAT_EXTERNAL_WRITE:
+        return ""
+    project_root = str(req.get("project_root") or "")
+    for candidate in (req.get("target_path"), req.get("key")):
+        text = str(candidate or "").strip()
+        if not text:
+            continue
+        try:
+            p = Path(text)
+        except (TypeError, ValueError):
+            continue
+        if not p.is_absolute():
+            continue
+        reason = security.external_write_always_allow_refusal(project_root, p)
+        if reason:
+            return reason
+    if not security.normalize_project_root(project_root):
+        return "no project root"
+    return ""
 
 
 class State:
@@ -730,6 +994,9 @@ class State:
         # Per-session profile/model override (WP-5403): the explicit model this
         # tab was switched to via /api/sessions/<id>/profile ("" = none).
         self.model_override: str = ""
+        # Per-session thinking-level override (WP-8603b): explicit canonical
+        # thinking_level chosen via topbar dropdown (None = use profile/config).
+        self.thinking_override: str | None = None
         # Tab bar / sidebar state (WP-5402): the tab's display title, the
         # last finished job's outcome, and when the tab last changed.
         self.title = ""
@@ -796,6 +1063,8 @@ class State:
         # "Always Allow" for categories without a config knob (sensitive
         # file paths): remembered for the life of this GUI process.
         self.session_allow: set[tuple[str, str]] = set()
+        # Loopback ports approved for `CAT_LOCAL_SERVICE` commands this session.
+        self.local_service_ports: set[int] = set()
 
         self.steer_queue: queue.Queue[str] = queue.Queue()
         self._qid = 0
@@ -878,9 +1147,10 @@ class State:
             if same_root:
                 return
             # A project switch must not leak session/run grants -- especially
-            # external-read directory grants -- into the newly opened folder.
+            # external-read/write directory grants -- into the newly opened folder.
             self.session_allow.clear()
             self.run_allow.clear()
+            self.local_service_ports.clear()
             self.threads = {r["id"]: r for r in records}
             if records:
                 self._attach_thread(records[0])
@@ -921,14 +1191,17 @@ class State:
                 return dict(cached[1])
         prefs: dict[str, str] = {}
         try:
-            data = tomllib.loads(USER_CONFIG.read_text(encoding="utf-8"))
+            data = tomllib.loads(USER_CONFIG.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             data = {}
         if isinstance(data, dict):
-            for key in ("gui_theme", "language"):
+            for key in ("gui_theme", "language", "gui_high_contrast"):
                 for container in (data.get("universal"), data):
                     if isinstance(container, dict):
                         val = container.get(key)
+                        if isinstance(val, bool) and key == "gui_high_contrast":
+                            prefs[key] = "true" if val else "false"
+                            break
                         if isinstance(val, str) and val.strip():
                             prefs[key] = val.strip().lower()
                             break
@@ -943,7 +1216,8 @@ class State:
             active = str(
                 themes_mod.get_active_theme_name(self.root) or ""
             ).strip().lower()
-        except Exception:
+        except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
+            logger.debug("Could not load GUI theme preference: %s", exc)
             return ""
         if active in config_mod._ENUM_FIELDS["gui_theme"]:
             return active
@@ -1009,6 +1283,21 @@ class State:
             return raw
         return self._themes_json_css_scheme() or "slate"
 
+    def user_high_contrast(self) -> bool:
+        """The saved `gui_high_contrast`, read like `user_theme()`: the loaded
+        config when there is one, else USER_CONFIG through the same
+        (mtime, size) cache, so a polling /api/state never re-parses disk."""
+        with self.lock:
+            cfg = self.cfg
+        if cfg is not None:
+            return bool(getattr(cfg, "gui_high_contrast", False))
+        try:
+            st = USER_CONFIG.stat()
+        except OSError:
+            return False
+        return self._raw_user_prefs((st.st_mtime_ns, st.st_size)).get(
+            "gui_high_contrast", "") == "true"
+
     def user_language(self) -> str:
         """The saved `language`, even with no project open or when full
         config loading hits an unrelated ConfigError.
@@ -1058,7 +1347,17 @@ class State:
         next /api/state poll reflects the choice immediately."""
         with self.lock:
             self.profile_request = str(name or "").strip()
+            self.thinking_override = None
             self._global_cfg_stamp = None
+
+    def set_thinking_level(self, level: str | None) -> None:
+        """Apply a per-tab thinking-level override in memory (never writes disk)."""
+        with self.lock:
+            self.thinking_override = level
+            if self.cfg is not None:
+                apply_thinking_override(self.cfg, level)
+            if self._global_cfg is not None:
+                apply_thinking_override(self._global_cfg, level)
 
     def global_config(self, profile: str | None = None):
         """The user's global config, loaded even with no project open.
@@ -1074,6 +1373,7 @@ class State:
                 return self.cfg
             requested = (self.profile_request if profile is None
                          else str(profile or "").strip())
+            override = self.thinking_override
         try:
             st = USER_CONFIG.stat()
             stamp = (st.st_mtime_ns, st.st_size, requested)
@@ -1082,6 +1382,8 @@ class State:
         with self.lock:
             if (self._global_cfg is not None
                     and self._global_cfg_stamp == stamp):
+                if override is not None:
+                    apply_thinking_override(self._global_cfg, override)
                 return self._global_cfg
         try:
             cfg = config_mod.load(root=None, profile=requested or None,
@@ -1094,6 +1396,8 @@ class State:
                                       upgrade_user_config=False)
             except (config_mod.ConfigError, OSError):
                 cfg = config_mod.Config()
+        if override is not None:
+            apply_thinking_override(cfg, override)
         with self.lock:
             self._global_cfg = cfg
             self._global_cfg_stamp = stamp
@@ -1119,7 +1423,8 @@ class State:
         try:
             from .. import testsel
             cmd = str(testsel.detect_test_command(root, cfg) or "")
-        except Exception:
+        except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
+            logger.debug("Could not detect test command: %s", exc)
             cmd = ""
         with self.lock:
             self._detect_test = (key[0], key[1], cmd, now)
@@ -1522,7 +1827,8 @@ class State:
             try:
                 agent.idle_compact_if_due()
                 agent.mark_activity()
-            except Exception:
+            except (AttributeError, TypeError, RuntimeError) as exc:
+                logger.debug("Could not mark agent activity: %s", exc)
                 pass
         self.bus.publish("job", job=job.id, state="start", kind=kind,
                          title=title)
@@ -2011,8 +2317,42 @@ class State:
                 session_id=self.session_id,
                 project=Path(root).name if root else "")
             notify_mod.dispatch_async(self.cfg, note, gui_sink=self.notify_gui)
-        except Exception:
+        except _GUI_CORE_ERRORS as exc:
+            logger.debug("Could not dispatch completed-job notification: %s", exc)
             pass
+
+    def _record_local_service_ports(self, ports) -> None:
+        with self.lock:
+            for port in (ports or ()):
+                if (isinstance(port, int) and not isinstance(port, bool)
+                        and 1 <= port <= 65535):
+                    self.local_service_ports.add(port)
+
+    def active_local_service_ports(self) -> tuple[int, ...]:
+        with self.lock:
+            return tuple(sorted(self.local_service_ports))
+
+    def active_external_write_roots(self) -> tuple[Path, ...]:
+        out: dict[str, Path] = {}
+        with self.lock:
+            grants = list(self.run_allow) + list(self.session_allow)
+        for cat, k in grants:
+            if cat != security.CAT_EXTERNAL_WRITE:
+                continue
+            text = str(k or "").strip()
+            if not text:
+                continue
+            try:
+                p = Path(text)
+                if not p.is_absolute():
+                    continue
+                if security.is_external_always_allow_blocked(p)[0]:
+                    continue
+                resolved = p.resolve()
+                out[resolved.as_posix()] = resolved
+            except (OSError, ValueError):
+                continue
+        return tuple(sorted(out.values(), key=lambda p: p.as_posix()))
 
     def request_permission(self, info: dict) -> tuple[bool, str]:
         """The broker hook (installed into `pedacito.security`). Blocks the
@@ -2024,13 +2364,44 @@ class State:
         category = str(info.get("category") or "")
         key = str(info.get("key") or info.get("detail") or "")
         setting_key = str(info.get("setting_key") or "")
+        diff_preview = str(info.get("diff_preview") or "")[:4000]
+        target_path = str(info.get("target_path") or "")
+        always_allow_blocked = bool(info.get("always_allow_blocked"))
+        always_allow_block_reason = str(
+            info.get("always_allow_block_reason") or "")
+        service_cli = str(info.get("service_cli") or "")
+        _raw_ports = info.get("service_ports")
+        if isinstance(_raw_ports, int):
+            _raw_ports = (_raw_ports,)
+        service_ports = tuple(
+            int(p) for p in (_raw_ports or ())
+            if isinstance(p, int) and not isinstance(p, bool)
+            and 1 <= int(p) <= 65535
+        )
         with self.lock:
-            if (category, key) in self.run_allow \
-                    or (category, key) in self.session_allow:
-                return True, ""
-            if category == security.CAT_EXTERNAL_READ and _external_read_covered(
-                    self.run_allow, self.session_allow, key):
-                return True, ""
+            if category == security.CAT_EXTERNAL_WRITE:
+                check_target = target_path or key
+                if not _taint_quarantined("external_write", check_target):
+                    if (not always_allow_blocked
+                            and ((category, key) in self.run_allow
+                                 or (category, key) in self.session_allow
+                                 or _external_write_covered(
+                                     self.run_allow, self.session_allow,
+                                     check_target))):
+                        return True, ""
+            elif category == security.CAT_LOCAL_SERVICE:
+                if ((category, key) in self.run_allow
+                        or (category, key) in self.session_allow):
+                    if not _taint_quarantined("local_service", key):
+                        self._record_local_service_ports(service_ports)
+                        return True, ""
+            else:
+                if (category, key) in self.run_allow \
+                        or (category, key) in self.session_allow:
+                    return True, ""
+                if category == security.CAT_EXTERNAL_READ and _external_read_covered(
+                        self.run_allow, self.session_allow, key):
+                    return True, ""
             self._perm_seq += 1
             pid = f"perm-{self._perm_seq}"
             req = {"id": pid, "session_id": self.session_id, "category": category,
@@ -2041,7 +2412,13 @@ class State:
                    "setting_key": setting_key,
                    "suggested_pattern": str(info.get("suggested_pattern") or ""),
                    "project_root": str(info.get("project_root") or ""),
-                   "key": key, "created_at": time.time()}
+                   "key": key, "created_at": time.time(),
+                   "diff_preview": diff_preview,
+                   "target_path": target_path,
+                   "always_allow_blocked": always_allow_blocked,
+                   "always_allow_block_reason": always_allow_block_reason,
+                   "service_ports": list(service_ports),
+                   "service_cli": service_cli}
             slot = {"event": threading.Event(), "decision": "", "req": req}
             slot_key = (self.session_id, pid)
             self._perm_slots[slot_key] = slot
@@ -2052,34 +2429,79 @@ class State:
         self.bus.publish("status")
         deadline = time.time() + PERMISSION_TIMEOUT
         # Short waits keep the thread interruptible by Stop (same rhythm as
-        # `ask_user`); a cancelled job is a clean denial, not a crash.
+        # `ask_user`); a cancelled job is a clean denial, not a crash. Only an
+        # ACTIVE job's cancellation interrupts this wait: a review applied
+        # after its job already ended (job.active is False) must still wait for
+        # the browser modal instead of being auto-denied by the leftover
+        # `cancelled` flag (B11).
         while not slot["event"].wait(0.5):
-            if time.time() > deadline or (job is not None and job.cancelled):
+            if time.time() > deadline \
+                    or (job is not None and job.active and job.cancelled):
                 break
         decision = slot["decision"]
         with self.lock:
             self._perm_slots.pop(slot_key, None)
             self._refresh_pending_locked()
+            if self.job is not None and self.job.active:
+                self.job.stall_reset_at = time.time()
         if decision == "allow_once":
+            if category == security.CAT_LOCAL_SERVICE:
+                self._record_local_service_ports(service_ports)
             self.bus.publish("status")
             return True, ""
-        if decision == "allow_run":
-            with self.lock:
-                self.run_allow.add((category, key))
+        if decision in ("allow_run", "allow_session"):
+            if category == security.CAT_EXTERNAL_WRITE:
+                if not _is_external_write_blocked(
+                        key, target_path, always_allow_blocked):
+                    with self.lock:
+                        if decision == "allow_session":
+                            self.session_allow.add((category, key))
+                        else:
+                            self.run_allow.add((category, key))
+            elif category == security.CAT_LOCAL_SERVICE:
+                with self.lock:
+                    if decision == "allow_session":
+                        self.session_allow.add((category, key))
+                    else:
+                        self.run_allow.add((category, key))
+                self._record_local_service_ports(service_ports)
+            else:
+                with self.lock:
+                    if decision == "allow_session":
+                        self.session_allow.add((category, key))
+                    else:
+                        self.run_allow.add((category, key))
             self.bus.publish("status")
             return True, ""
         if decision == "allow_always":
-            self._always_allow(category, key, setting_key)
-            if category == security.CAT_EXTERNAL_READ:
-                # Persist the resolved external directory root as an
-                # Always-Allow for this project (overly broad roots are
-                # refused by save_trusted_external_root). The live session
-                # grant is recorded either way, so this run proceeds.
-                try:
-                    security.save_trusted_external_root(
-                        str(req.get("project_root") or ""), Path(key))
-                except (OSError, ValueError):
-                    pass
+            if category == security.CAT_EXTERNAL_WRITE:
+                if not _is_external_write_blocked(
+                        key, target_path, always_allow_blocked):
+                    with self.lock:
+                        self.session_allow.add((category, key))
+                    try:
+                        security.save_trusted_external_write_root(
+                            str(req.get("project_root") or ""), Path(key))
+                    except (OSError, ValueError):
+                        pass
+            elif category == security.CAT_LOCAL_SERVICE:
+                # Never persist CAT_LOCAL_SERVICE into broad shell rules;
+                # scope to exact session key and record approved ports.
+                with self.lock:
+                    self.session_allow.add((category, key))
+                self._record_local_service_ports(service_ports)
+            else:
+                self._always_allow(category, key, setting_key)
+                if category == security.CAT_EXTERNAL_READ:
+                    # Persist the resolved external directory root as an
+                    # Always-Allow for this project (overly broad roots are
+                    # refused by save_trusted_external_root). The live session
+                    # grant is recorded either way, so this run proceeds.
+                    try:
+                        security.save_trusted_external_root(
+                            str(req.get("project_root") or ""), Path(key))
+                    except (OSError, ValueError):
+                        pass
             self.bus.publish("status")
             return True, ""
         if decision == "allow_project":
@@ -2103,6 +2525,15 @@ class State:
         `setting_key` (the web tools set `enable_web`); otherwise the knob
         comes from the category table. Categories without a knob (a specific
         sensitive file) are remembered for the GUI session."""
+        if category == security.CAT_EXTERNAL_WRITE:
+            if not _is_external_write_blocked(key):
+                with self.lock:
+                    self.session_allow.add((category, key))
+            return
+        if category == security.CAT_LOCAL_SERVICE:
+            with self.lock:
+                self.session_allow.add((category, key))
+            return
         setting = setting_key or {security.CAT_WEB: "allow_fetch",
                                   security.CAT_SHELL: "allow_shell",
                                   security.CAT_PACKAGE_INSTALL:
@@ -2135,7 +2566,8 @@ class State:
             try:                                    # best effort: in-memory wins
                 from . import settings_api
                 settings_api.apply_changes("user", None, changes, [])
-            except Exception:
+            except _GUI_CORE_ERRORS as exc:
+                logger.debug("Could not persist GUI settings: %s", exc)
                 pass
         with self.lock:
             self.session_allow.add((category, key))
@@ -2172,7 +2604,8 @@ class State:
                                     str(req.get("key") or "")))
         try:                                    # best effort: in-memory wins
             config_mod.add_project_shell_pattern(root, pattern)
-        except Exception:
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            logger.debug("Could not save project shell pattern: %s", exc)
             pass
 
     def decide_permission(
@@ -2186,6 +2619,7 @@ class State:
             slot = self._perm_slots.get(slot_key)
             if slot is None:
                 return False, "This permission request is no longer pending."
+            req = dict(slot.get("req") or {})
             slot["decision"] = decision
             self._perm_slots.pop(slot_key, None)
             self._refresh_pending_locked()
@@ -2197,7 +2631,29 @@ class State:
             decision=decision,
         )
         self.bus.publish("status")
-        return True, ""
+        # C5-M8: an "Always Allow" on a hard-blocked host path cannot be
+        # persisted. Report the refusal reason back to the browser and log a
+        # notice, so the user gets explicit feedback instead of a silent no-op
+        # (the single edit is still approved for this run).
+        refusal_reason = ""
+        if decision == "allow_always" \
+                and req.get("category") == security.CAT_EXTERNAL_WRITE:
+            refusal_reason = _external_write_always_allow_refusal(req)
+            if refusal_reason:
+                logger.warning(
+                    "Always Allow refused for external write target %r: %s",
+                    req.get("target_path") or req.get("key"), refusal_reason)
+                try:
+                    self.add_message(
+                        "system",
+                        "Always Allow could not be saved for this external "
+                        f"write ({refusal_reason}); this single edit is still "
+                        "approved.",
+                        kind="permission_warning")
+                except _GUI_CORE_ERRORS as exc:
+                    logger.debug(
+                        "Could not post Always-Allow refusal notice: %s", exc)
+        return True, refusal_reason
 
     def deny_all_permissions(self, reason: str = "") -> int:
         """Answer every open request with a denial (server shutdown, job
@@ -2269,6 +2725,11 @@ class State:
         # preview or the write step.
         rv_args["diffs"] = review_mod.filter_sensitive_diffs(
             rv_args.get("diffs") or [])
+        # WP-8103: collapse canonical-path duplicates (./a.py vs a.py) with
+        # their hunks merged in order, so the page shows one entry per file
+        # and the sign-off writes the union of every hunk exactly once.
+        rv_args["diffs"], dup_errors = review_mod.dedupe_review_diffs(
+            rv_args["diffs"])
         with self.lock:
             self._rid += 1
             rv = Review(self._rid, **rv_args)
@@ -2359,6 +2820,51 @@ class State:
                 "added": added, "removed": removed, "message": fd.message,
                 "hunks": pack_hunks(hunks)}
 
+    def _is_external_review_path(self, rel: str) -> bool:
+        """True when a review diff's `rel` is an explicit absolute path that
+        resolves OUTSIDE the open project root -- an external edit the
+        CAT_EXTERNAL_WRITE pipeline must authorize (mirrors
+        `edits.commit_batch._external_edit_rel`). A relative path, and an
+        absolute path that stays inside the root, are ordinary in-root files."""
+        raw = str(rel or "").strip()
+        try:
+            p = Path(raw).expanduser()
+        except (TypeError, ValueError):
+            return False
+        if not p.is_absolute():
+            return False
+        with self.lock:
+            root = self.root
+        if root is None:
+            return True
+        try:
+            p.resolve().relative_to(Path(root).resolve())
+            return False
+        except (OSError, ValueError):
+            return True
+
+    def _write_external_review_diff(self, d) -> tuple[bool, str]:
+        """Apply one external review diff through the CAT_EXTERNAL_WRITE
+        pipeline (strict resolve, host denylist, secret scan, scrubbed before/
+        after diff, diff-gated broker approval, preimage backup, atomic write).
+        Returns ``(ok, detail)``. `d.after_text` is the full proposed content."""
+        from ..tools import write as write_mod
+        with self.lock:
+            root = self.root
+            cfg = self.cfg
+        if root is None:
+            return False, f"refusing to write outside the project root: {d.rel}"
+        if cfg is None:
+            cfg = config_mod.Config()
+        index = type("_ExtIndex", (), {"root": Path(root)})()
+        text = str(getattr(d, "after_text", "") or "")
+        info = write_mod.apply_external_edit(
+            index, cfg, str(d.rel), text, dry_run=False)
+        message = str(info.get("message") or "")
+        if not info.get("ok"):
+            return False, message or security.EXTERNAL_WRITE_DENIED_MESSAGE
+        return True, message
+
     def decide_review(self, rid: int, action: str, files: list[str] | None,
                       accepted_hunks: dict | None = None):
         """Apply or reject the staged review. Returns (ok, detail).
@@ -2446,9 +2952,42 @@ class State:
                 for d in rv.diffs:
                     if d.rel in rv.edits:
                         d.after_text = rv.edits[d.rel]
-            ok, detail = rv.writer()
-            if not ok:
-                return False, detail
+            # B3 (P0): an external (out-of-root) file staged for review must
+            # route through the CAT_EXTERNAL_WRITE pipeline (diff-gated
+            # approval + preimage backup) on Apply. The ordinary review writer
+            # (`review.write_files`) refuses absolute paths as "unsafe", so an
+            # external edit used to be silently dropped with no permission
+            # modal and no file written.
+            external = [d for d in rv.diffs
+                        if not d.removed_source
+                        and self._is_external_review_path(d.rel)]
+            if external:
+                internal = [d for d in rv.diffs if d not in external]
+                # Authorize and write external files FIRST: a denial rejects
+                # the whole sign-off before any in-root file is touched.
+                ext_notes: list[str] = []
+                for d in external:
+                    ok_ext, note_ext = self._write_external_review_diff(d)
+                    if not ok_ext:
+                        return False, note_ext
+                    if note_ext:
+                        ext_notes.append(note_ext)
+                detail = ""
+                if internal:
+                    rv.diffs[:] = internal
+                    ok, detail = rv.writer()
+                    if not ok:
+                        rv.diffs[:] = external + internal
+                        return False, detail
+                rv.diffs[:] = external + internal
+                if ext_notes:
+                    detail = " ".join(
+                        [detail] + ext_notes).strip() if detail \
+                        else " ".join(ext_notes)
+            else:
+                ok, detail = rv.writer()
+                if not ok:
+                    return False, detail
             if rv.unaccepted:
                 detail += ("; clause(s) left unaccepted: "
                            + ", ".join(rv.unaccepted))
@@ -2465,7 +3004,9 @@ class State:
                     + " left unaccepted by the partial review.",
                     kind="review_clauses_unaccepted", review_id=rv.id,
                     clauses=list(rv.unaccepted))
-            self.reindex_written(written)
+            # External files are never indexed: reindex only the in-root files.
+            self.reindex_written(
+                [r for r in written if not self._is_external_review_path(r)])
             return True, detail
 
     def reindex_written(self, rels: list[str]) -> None:
@@ -2485,7 +3026,8 @@ class State:
         for rel in rels:
             try:
                 index_mod.reindex_file(idx, rel, cfg)
-            except Exception:
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.debug("Could not reindex moved file %s: %s", rel, exc)
                 pass        # a moved/deleted file re-indexes on the next run
         with self.lock:
             self.index_gen += 1
@@ -2501,6 +3043,8 @@ class State:
                 detail = f"Discard failed: {e}"
         with self.lock:
             rv.outcome, rv.detail = outcome, detail
+            if self.job is not None and self.job.active:
+                self.job.stall_reset_at = time.time()
             extra: dict = {"outcome": outcome, "detail": detail}
             if outcome == "applied":
                 total_h = 0
@@ -2569,6 +3113,7 @@ class State:
         live job buffers to their newest `MAX_LITE_LIVE_CHARS` tail."""
         theme = self.user_theme()       # disk read/cache outside the lock
         lang = self.user_language()     # disk read/cache outside the lock
+        high_contrast = self.user_high_contrast()
         # Live GPU-lease wait state: read OUTSIDE `self.lock` (it takes the
         # lease manager's own condition lock), then ship a JSON-safe copy.
         lease_info = self.lease_wait_state()
@@ -2588,7 +3133,8 @@ class State:
         try:
             security_payload = security.security_status(
                 root, cfg, use_cache=True)
-        except Exception:
+        except _GUI_CORE_ERRORS as exc:
+            logger.debug("Could not evaluate fallback security status: %s", exc)
             security_payload = security.security_status(None, cfg)
         # Runner detection walks test files, so it runs here, outside the
         # state lock; the value only feeds the topbar tooltip/assist.
@@ -2605,7 +3151,8 @@ class State:
                     if active not in cal:
                         cal[active] = modelcard.profile_calibration(cfg)
                     return cal
-                except Exception:
+                except _GUI_CORE_ERRORS as exc:
+                    logger.debug("Could not load model calibration: %s", exc)
                     return {}
             calibration = (dict(_cached_status_extra(
                 ("calibration",) + extras_key, _build_calibration))
@@ -2618,12 +3165,19 @@ class State:
                                       if root else [])]
         needs_setup = not USER_CONFIG.exists()
         engine_payload = self.engine()
-        # Resolving "auto" may read the model card from disk: outside the lock.
+        # Resolving "auto" and ThinkingSpec may read the model card from disk:
+        # outside the lock.
         try:
             resolved_mode = (config_mod.resolve_execution_mode(cfg)
                              if cfg is not None else "two_phase")
-        except Exception:
+        except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+            logger.debug("Could not resolve execution mode: %s", exc)
             resolved_mode = "two_phase"
+        try:
+            thinking_fields = thinking_status_fields(cfg)
+        except _GUI_CORE_ERRORS as exc:
+            logger.debug("Could not resolve thinking status: %s", exc)
+            thinking_fields = thinking_status_fields(None)
         with self.lock:
             meta = self.index_meta
             indexed = idx is not None or meta["indexed"]
@@ -2643,7 +3197,8 @@ class State:
             if client is not None and hasattr(client, "telemetry"):
                 try:
                     telemetry = client.telemetry()
-                except Exception:
+                except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+                    logger.debug("Could not read client telemetry: %s", exc)
                     telemetry = {}
                 spec_name = str((self.specialist or {}).get("profile") or "")
                 spec = None
@@ -2659,7 +3214,8 @@ class State:
                                   "context_utilization_pct",
                                   "active_model_role"):
                             telemetry[k] = st[k]
-                    except Exception:
+                    except (AttributeError, TypeError, ValueError) as exc:
+                        logger.debug("Could not merge telemetry status: %s", exc)
                         pass
             cost_fields = cost_state_fields(client)
             profile_models = {}
@@ -2778,15 +3334,13 @@ class State:
                                 "max_concurrency")},
                 "json_mode": cfg.json_mode if cfg else "",
                 "gui_theme": theme,
+                "gui_high_contrast": high_contrast,
                 "language": lang,
                 "llm_reply_language": (
                     str(getattr(cfg, "llm_reply_language", "match_ui")
                         or "match_ui")
                     if cfg else "match_ui"),
-                "disable_thinking": bool(cfg.disable_thinking) if cfg else False,
-                "reasoning_effort": (str(getattr(cfg, "reasoning_effort",
-                                                 "default") or "default")
-                                     if cfg else "default"),
+                **thinking_fields,
                 "model_class": (config_mod.capability_profile(cfg)
                                 if cfg else ""),
                 "execution_mode": (str(getattr(cfg, "execution_mode",
@@ -2795,10 +3349,6 @@ class State:
                 "permission_mode": (str(getattr(cfg, "permission_mode", "ask")
                                          or "ask") if cfg else "ask"),
                 "resolved_execution_mode": resolved_mode,
-                "reasoning_capable": bool(cfg) and (
-                    config_mod.is_local_moe(cfg)
-                    or str(getattr(cfg, "reasoning_effort", "default"))
-                    in ("low", "medium", "high")),
                 "max_concurrency": (int(getattr(cfg, "max_concurrency", 0) or 0)
                                     if cfg else 0),
                 "auto_evict_servers": (bool(cfg.auto_evict_servers)
@@ -2887,10 +3437,27 @@ class SessionRegistry:
         self._states: dict[str, State] = {
             self._default_id: State(session_id=self._default_id)
         }
+        # The server-side "active tab" pointer: `POST /api/gui/sessions/new`
+        # (activate: true) switches it; /api/gui/sessions reports it.
+        self._active_id = self._default_id
 
     @property
     def default_id(self) -> str:
         return self._default_id
+
+    def active_id(self) -> str:
+        """The currently active GUI tab's session id (defaults to the default)."""
+        with self._lock:
+            return self._active_id
+
+    def activate(self, session_id: str) -> str:
+        """Point the active tab at `session_id` (a known tab) atomically."""
+        sid = str(session_id or "").strip()
+        with self._lock:
+            if sid and sid in self._states:
+                self._active_id = sid
+                return sid
+            return self._active_id
 
     def default(self) -> State:
         with self._lock:
@@ -2938,6 +3505,8 @@ class SessionRegistry:
             return None
         with self._lock:
             st = self._states.pop(sid, None)
+            if sid == self._active_id:
+                self._active_id = self._default_id
         if st is not None:
             st.deny_all_permissions("session removed")
             st.bus.close()
@@ -2954,39 +3523,109 @@ class SessionRegistry:
         root: Path | None = None,
         profile: str = "",
         title: str = "",
+        activate: bool = True,
     ) -> State:
         """Open a new GUI tab. Unless given explicitly, the project root,
-        config clone, index and client are copied from the default tab so
-        the new tab is ready for the open project at once."""
+        config clone and profile are inherited from the active/default tab, and
+        any existing on-disk index is loaded into an isolated ``Index`` (never
+        shared across tabs)."""
         sid = str(session_id or "").strip() or f"gui-{uuid.uuid4().hex[:12]}"
         with self._lock:
             if sid in self._states:
                 raise ValueError(f"session {sid!r} already exists")
-        base = self.default()
+        base = self.resolve()
         with base.lock:
             base_root, base_cfg = base.root, base.cfg
-            base_idx, base_client = base.idx, base.client
+            base_client = base.client
+            base_profile_req = base.profile_request
+            base_thinking_override = base.thinking_override
+        profile = str(profile or "").strip()
         st = State(session_id=sid, load_global_threads=False)
         st.title = str(title or "").strip()
         if root is not None:
             st.root = Path(root)
         else:
             st.root = base_root
-            st.idx = base_idx
-            st.client = base_client
-        if base_cfg is not None:
+        if profile:
+            # B14: honour the requested profile. Validate it against the base
+            # tab's profile table, then load that profile's FULL config
+            # (model/base_url/...) into an isolated clone -- never merely rename
+            # `active_profile` on a clone of the current tab's config, which
+            # left the new tab still bound to the current model.
+            if base_cfg is None or profile not in (base_cfg.profiles or {}):
+                raise ValueError(f"no profile named {profile!r}")
+            try:
+                cfg = config_mod.load(
+                    root=st.root, profile=profile or None,
+                    require_hardware=False, warn_budgets=False,
+                    upgrade_user_config=False)
+            except (config_mod.ConfigError, OSError) as exc:
+                raise ValueError(f"no profile named {profile!r}") from exc
+            st.cfg = session_ctx.clone_config(cfg)
+            st.thinking_override = None
+        elif base_cfg is not None:
             st.cfg = session_ctx.clone_config(base_cfg)
-            if profile:
-                try:
-                    st.cfg.active_profile = str(profile)
-                except Exception:
-                    pass
-        st.profile_request = str(profile or "")
+            st.thinking_override = base_thinking_override
+        st.profile_request = str(
+            profile or (base_profile_req if root is None else ""))
+        if st.root is not None:
+            st.index_meta = detect_index_meta(st.root)
+            st.args = args_for(str(st.root), st.profile_request or None)
+            loaded_idx = None
+            try:
+                from .. import index as index_mod
+                loaded_idx = index_mod.Index.load(st.root)
+            except _GUI_CORE_ERRORS as exc:
+                logger.debug("Could not auto-load index for session %s: %s",
+                             sid, exc)
+            if loaded_idx is not None:
+                st.idx = loaded_idx
+                st.apply_index(loaded_idx)
+                if st.cfg is None:
+                    try:
+                        st.cfg = config_mod.load(
+                            root=st.root,
+                            profile=st.profile_request or None,
+                            require_hardware=False,
+                            warn_budgets=False,
+                            upgrade_user_config=False,
+                        )
+                    except (config_mod.ConfigError, OSError) as exc:
+                        logger.debug("Could not load config for session %s: %s",
+                                     sid, exc)
+            if st.cfg is not None and (
+                st.idx is not None or (root is None and base_client is not None)
+            ):
+                if base_client is not None and root is None:
+                    try:
+                        st.client = type(base_client)(st.cfg)
+                    except (TypeError, RuntimeError, AttributeError):
+                        st.client = copy.copy(base_client)
+                        try:
+                            st.client.cfg = st.cfg
+                        except (AttributeError, TypeError):
+                            pass
+                else:
+                    try:
+                        from ..llm import LLMClient
+                        st.client = LLMClient(st.cfg)
+                    except _GUI_CORE_ERRORS as exc:
+                        logger.debug("Could not build client for session %s: %s",
+                                     sid, exc)
+                if st.idx is not None and st.client is not None:
+                    try:
+                        from ..agent import Agent
+                        st.agent = Agent(st.idx, st.client, st.cfg)
+                    except _GUI_CORE_ERRORS as exc:
+                        logger.debug("Could not build agent for session %s: %s",
+                                     sid, exc)
         with self._lock:
             if sid in self._states:
                 st.bus.close()
                 raise ValueError(f"session {sid!r} already exists")
             self._states[sid] = st
+            if activate:
+                self._active_id = sid
         return st
 
     def list_summaries(self) -> list[dict[str, Any]]:
@@ -2997,7 +3636,7 @@ class SessionRegistry:
             states = list(self._states.values())
         rows: list[dict[str, Any]] = []
         for st in states:
-            cfg = st.cfg
+            cfg = st.cfg if st.cfg is not None else st._global_cfg
             thread = st.threads.get(st.thread_id) or {}
             pending = st.pending_permission is not None
             lease_info = st.lease_wait_state()
@@ -3081,7 +3720,8 @@ def install_runner() -> None:
                 partial_ok=rv.partial_ok,
                 clause_texts=clause_texts, ttl_s=timeout)
             rv.queue_review = staged
-        except Exception:
+        except _GUI_CORE_ERRORS as exc:
+            logger.debug("Could not queue legacy GUI review: %s", exc)
             pass                    # the legacy review path still works
         job = STATE.job
         deadline = time.time() + float(timeout or 1800)
@@ -3120,6 +3760,14 @@ def _gui_permission_hook(info: dict) -> tuple[bool, str]:
     return STATE.request_permission(info)
 
 
+_gui_permission_hook.active_external_write_roots = (
+    lambda: STATE.active_external_write_roots()
+)
+_gui_permission_hook.active_local_service_ports = (
+    lambda: STATE.active_local_service_ports()
+)
+
+
 def install_permission_broker() -> None:
     """Route gated tool calls (web fetch, package install, unapproved shell
     command, sensitive file read) into the page: the worker thread parks in
@@ -3128,6 +3776,10 @@ def install_permission_broker() -> None:
     hook, so headless runs keep their historical "disabled in config"
     errors instead of waiting on a human who is not there."""
     security.install_permission_hook(_gui_permission_hook)
+    security.set_active_grant_providers(
+        external_write_roots=lambda: STATE.active_external_write_roots(),
+        local_service_ports=lambda: STATE.active_local_service_ports(),
+    )
 
 
 def uninstall_permission_broker() -> None:

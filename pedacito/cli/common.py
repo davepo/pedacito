@@ -143,7 +143,7 @@ def _fallback_profile_for_tui(root: Path, explicit: str | None) -> str:
         if not path or not path.is_file():
             continue
         try:
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
+            data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
         raw = data.get("profiles") if isinstance(data, dict) else None

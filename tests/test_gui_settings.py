@@ -9,7 +9,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from pedacito import config
+from pedacito import config, config_editor, themes
 from pedacito.config import Config, ConfigError
 from pedacito.gui import core
 from pedacito.gui import settings as S
@@ -21,6 +21,15 @@ from test_models_scan import _lmstudio, _serve
 @pytest.fixture
 def gui(_shared_gui):  # noqa: F811  (re-export the fixture imported above)
     return _shared_gui
+
+
+def test_test_fixture_redirects_user_config_and_theme_paths():
+    """Import-time aliases stay inside conftest's per-test isolation dir."""
+    assert settings_api.USER_CONFIG == config.USER_CONFIG
+    assert config_editor.config_mod.USER_CONFIG == config.USER_CONFIG
+    assert themes.themes_path() == config.USER_CONFIG.parent / "themes.json"
+    assert "isolation" in str(config.USER_CONFIG.parent)
+
 
 BASE = '''\
 # my config
@@ -452,7 +461,7 @@ def test_reasoning_override_group_keys_exist_in_schema():
     assert by["disable_thinking"]["type"] == "bool"
     assert by["step_reasoning_first"]["type"] == "bool"   # None = card decides
     assert by["prompt_pack"]["choices"] == ["", "tiny", "small", "full"]
-    assert by["tool_mode"]["choices"] == ["grammar", "native"]
+    assert by["tool_mode"]["choices"] == ["grammar", "native", "plain"]
     assert by["edit_style"]["choices"] == ["quote", "anchor"]
 
 

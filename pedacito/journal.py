@@ -108,9 +108,9 @@ def _redact(value: Any) -> Any:
     ever persisted -- including arbitrary dictionary keys."""
     from . import safety
     if isinstance(value, str):
-        return safety.redact(value)
+        return safety.scrub(value)
     if isinstance(value, dict):
-        return {safety.redact(str(k)): _redact(v) for k, v in value.items()}
+        return {safety.scrub(str(k)): _redact(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_redact(v) for v in value]
     return value

@@ -34,6 +34,7 @@ from . import fileio
 from . import prompt_inspect
 from . import safety, security
 from . import autopsy as autopsy_mod
+from . import hybrid_routing
 
 TRACE_SCHEMA_VERSION = 1
 
@@ -85,6 +86,8 @@ class ExecutionTrace:
     prompt_sections: tuple[dict[str, Any], ...]
     schema_actions: tuple[str, ...]
     spans: tuple[TraceSpan, ...]
+    # Semantic-routing telemetry of the run ({} when no router ran).
+    routing: dict[str, Any] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -163,6 +166,8 @@ _SPAN_KINDS: dict[str, tuple[str, str]] = {
     "budget_stop": ("gate", "gate:budget"),
     "timeout": ("gate", "gate:timeout"),
     "task_budget": ("gate", "gate:budget"),
+    "thinking_policy": ("gate", "gate:thinking_policy"),
+    "campaign_wp_thinking": ("gate", "gate:thinking_policy"),
 }
 
 # Fields that never belong in a span payload (they are surfaced elsewhere).
@@ -215,6 +220,11 @@ def _span_name(kind: str, ev: dict) -> str:
         action = str(ev.get("action") or ev.get("tool") or "step")
         return f"tool:{_redact(action)[:40]}"
     if kind == "gate":
+        ev_kind = str(ev.get("kind") or "")
+        if ev_kind in ("thinking_policy", "campaign_wp_thinking"):
+            wp_id = str(ev.get("wp_id") or "")
+            return (f"gate:thinking_policy:{_redact(wp_id)[:24]}"
+                    if wp_id else "gate:thinking_policy")
         gate = str(ev.get("gate") or "")
         if gate:
             return f"gate:{_redact(gate)[:40]}"
@@ -261,11 +271,24 @@ def _span_summary(ev: dict, kind: str) -> str:
         target = str(ev.get("file") or "")
         return _bounded(f"{action} {target}".strip() or str(ev.get("kind") or "step"))
     if kind == "gate":
+        ev_kind = str(ev.get("kind") or "")
+        if ev_kind in ("thinking_policy", "campaign_wp_thinking"):
+            wp_id = str(ev.get("wp_id") or "")
+            req = str(ev.get("requested_level") or "default")
+            eff = str(ev.get("effective_level") or req)
+            clamped = " (clamped)" if ev.get("clamped") else ""
+            reason = str(ev.get("reason") or "")
+            prefix = f"{wp_id}: " if wp_id else ""
+            tail = f" \u2014 {reason}" if reason else ""
+            return _bounded(f"{prefix}{req} -> {eff}{clamped}{tail}")
         if ev.get("category"):
             return _bounded(ev["category"])
         return _bounded(str(ev.get("gate") or ev.get("kind") or "gate"))
     if kind == "prompt":
-        return _bounded(f"{_as_int(ev.get('section_count'))} sections")
+        text = f"{_as_int(ev.get('section_count'))} sections"
+        if ev.get("router_backend"):
+            text += f" \u00b7 router {ev['router_backend']}"
+        return _bounded(text)
     if kind == "compaction":
         return _bounded(str(ev.get("field") or ev.get("kind") or "compaction"))
     return ""
@@ -283,6 +306,17 @@ def _span_payload(ev: dict) -> dict[str, Any]:
             out[safe_key] = val
         else:
             out[safe_key] = _redact(str(val))[:MAX_PAYLOAD_STR]
+    # H3: surface the structured thinking-policy and semantic-routing telemetry
+    # on the span itself, so the Execution Trace Inspector shows them per-span
+    # (`cost`/`thinking_level` already flow through as scalar fields above).
+    tp = _event_thinking_policy(ev)
+    if tp:
+        out["thinking_policy"] = tp
+    routed = _event_routing(ev)
+    if routed:
+        block = {k: v for k, v in routed.items() if k != "thinking_policy"}
+        if block:
+            out["routing"] = block
     return out
 
 
@@ -363,6 +397,77 @@ def _prompt_meta(report):
     }
 
 
+def _event_thinking_policy(ev: dict) -> dict:
+    """Extract a bounded, redacted thinking-policy record from an event, or {}."""
+    ev_kind = str(ev.get("kind") or "")
+    tp = ev.get("thinking_policy")
+    if isinstance(tp, dict) and tp:
+        raw = tp
+    elif ev_kind in ("thinking_policy", "campaign_wp_thinking"):
+        raw = ev
+    else:
+        return {}
+    out: dict[str, Any] = {
+        "requested_level": _redact(str(raw.get("requested_level") or ""))[:24],
+        "effective_level": _redact(str(raw.get("effective_level") or ""))[:24],
+        "clamped": bool(raw.get("clamped")),
+        "reason": _redact(str(raw.get("reason") or ""))[:200],
+        "source": _redact(str(raw.get("source") or ""))[:60],
+        "directive": _redact(str(raw.get("directive") or ""))[:200],
+        "allow_override": bool(raw.get("allow_override", True)),
+    }
+    if raw.get("wp_id"):
+        out["wp_id"] = _redact(str(raw.get("wp_id")))[:40]
+    if raw.get("max_thinking_level"):
+        out["max_thinking_level"] = _redact(str(raw.get("max_thinking_level")))[:24]
+    return out
+
+
+def _event_routing(ev: dict) -> dict:
+    """Routing telemetry carried as flat `router_*` scalars on a timeline event
+    (a `prompt_report` event, or any event that routed a turn); {} otherwise."""
+    tp = _event_thinking_policy(ev)
+    if not (ev.get("router_backend") or ev.get("router_route")):
+        return {"thinking_policy": tp} if tp else {}
+    telemetry = {
+        "router_backend": ev.get("router_backend"),
+        "router_model": ev.get("router_model"),
+        "router_confidence": ev.get("router_confidence"),
+        "router_latency_ms": ev.get("router_latency_ms"),
+        "router_fallback_reason": ev.get("router_fallback_reason"),
+        "specialty": ev.get("router_specialty"),
+    }
+    if tp:
+        telemetry["thinking_policy"] = tp
+    return prompt_inspect.router_meta(hybrid_routing.routing_snapshot(
+        telemetry, route=str(ev.get("router_route") or "")))
+
+
+def _routing_meta(events, report) -> dict:
+    """The run's routing record: the latest routing-carrying event wins over
+    the saved prompt report's block. Bounded and redacted; {} when no router
+    ran."""
+    found: dict = {}
+    wp_decisions: list[dict] = []
+    if report is not None and report.router:
+        found = prompt_inspect.router_meta(report.router)
+    for ev in events:
+        block = _event_routing(ev)
+        if block:
+            if set(block) == {"thinking_policy"}:
+                tp = block["thinking_policy"]
+                if tp.get("wp_id"):
+                    wp_decisions.append(tp)
+                found["thinking_policy"] = tp
+            else:
+                if "thinking_policy" in found and "thinking_policy" not in block:
+                    block["thinking_policy"] = found["thinking_policy"]
+                found = block
+    if wp_decisions:
+        found["thinking_decisions"] = wp_decisions[-20:]
+    return found
+
+
 def _autopsy_span(result, run_key: str, root_id: str, index: int,
                   total_ms: float) -> TraceSpan:
     category = str(result.category or "unknown")
@@ -382,7 +487,8 @@ def _autopsy_span(result, run_key: str, root_id: str, index: int,
     )
 
 
-def _build_spans(events, result, run_key: str, meta: dict | None) -> list[TraceSpan]:
+def _build_spans(events, result, run_key: str, meta: dict | None,
+                 routing: dict | None = None) -> list[TraceSpan]:
     ordered = sorted(events, key=lambda e: (_as_float(e.get("t")),
                                             _as_int(e.get("seq"))))
     base_t = _as_float(ordered[0].get("t"))
@@ -401,7 +507,8 @@ def _build_spans(events, result, run_key: str, meta: dict | None) -> list[TraceS
         duration_ms=total_ms,
         status="error" if result.category != "unknown" else "ok",
         summary=_bounded(result.category),
-        payload={"event_count": len(ordered)},
+        payload={"event_count": len(ordered),
+                 **({"routing": routing} if routing else {})},
     )
 
     # Children in monotonic order, so each span's duration is the gap to the
@@ -495,6 +602,7 @@ def build_execution_trace(root: Path, *, session_id: str = "",
 
     meta = _prompt_meta(report)
     prefix_hash = meta["prefix_hash"] if meta else ""
+    routing = _routing_meta(events, report)
 
     # Every string field of the trace is redacted/bounded, including the
     # session/run-id fallbacks (which can carry a caller-supplied value when no
@@ -517,9 +625,10 @@ def build_execution_trace(root: Path, *, session_id: str = "",
             prompt_sections=meta["sections"] if meta else (),
             schema_actions=meta["schema_actions"] if meta else (),
             spans=(),
+            routing=routing,
         )
 
-    spans = _filter_spans(_build_spans(events, result, run_key, meta),
+    spans = _filter_spans(_build_spans(events, result, run_key, meta, routing),
                           search, kind_filter)
     model, provider = _model_provider(events, report)
     return ExecutionTrace(
@@ -537,6 +646,7 @@ def build_execution_trace(root: Path, *, session_id: str = "",
         prompt_sections=meta["sections"] if meta else (),
         schema_actions=meta["schema_actions"] if meta else (),
         spans=tuple(spans),
+        routing=routing,
     )
 
 
@@ -653,5 +763,6 @@ def trace_to_dict(trace: ExecutionTrace) -> dict[str, Any]:
         "autopsy_next_steps": list(trace.autopsy_next_steps),
         "prompt_sections": list(trace.prompt_sections),
         "schema_actions": list(trace.schema_actions),
+        "routing": dict(trace.routing),
         "spans": [_span_to_dict(s) for s in trace.spans],
     }

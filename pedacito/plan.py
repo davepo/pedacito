@@ -90,17 +90,16 @@ def requirement_titles(task: str, limit: int = 16) -> list[str]:
     rides along as background context for every step.
 
     A task that targets a SINGLE file is never split into sentence fragments
-    (BUG-009): its sentences ("Use tmp_path...", "Keep the file under 80
-    lines...") are instructions for that one edit, not separate plan steps.
-    An explicitly BULLETED single-file brief still splits: those markers are
-    the author saying "these are separate requirements" (raise LIMIT ... /
-    keep check() working). Only a genuinely multi-file or multi-deliverable
-    brief fragments into one step per requirement.
+    or one step per bullet (BUG-009, CLI-13): its sentences and bullets
+    ("Use tmp_path...", "Keep the file under 80 lines...") are instructions
+    for that one edit, not separate plan steps. Only an explicit
+    multi-milestone scope ("phase 1 / phase 2", "across three files") or a
+    genuinely multi-file brief fragments into one step per requirement.
 
     The cap matches the requirement ledger's (BUG-203/205/212): a six-step
     ceiling truncated a five-file repair to its head clauses and marked the
     dropped tail done. Sixteen slots hold a realistic multi-file brief."""
-    if len(_distinct_file_mentions(task)) == 1 and not _is_bulleted(task):
+    if _is_one_focused_task(task):
         return []
     # One extra slot: the umbrella clause must not eat a concrete step's
     # place under the cap (the src/main.js step lost to it in BUG-312).
@@ -117,18 +116,46 @@ def requirement_titles(task: str, limit: int = 16) -> list[str]:
             reqs = reqs[1:]
     if len(reqs) < 2:
         return []
-    # A compact, unbulleted sentence can contain several connective verbs
-    # ("improve X, add Y, fix Z, and update tests") which the requirement
-    # ledger mistakes for independent tasks. Keep this short single-sentence
-    # shape together; explicit bullets and longer briefs still split.
+    # ONE unbulleted sentence is one requirement sentence, even when it
+    # contains commas ("improve X, add Y, fix Z, and update tests"). The
+    # requirement ledger sees those connective verbs as separate tasks, but
+    # splitting there fragments one coherent change. Explicit bullets,
+    # numbered lists, newlines and multiple sentences still split.
     compact = " ".join((task or "").split())
+    bulleted = _is_bulleted(task)
     sentence_breaks = re.findall(r"[.!?](?:\s|$)", compact)
-    if (len(reqs) >= 4 and len(compact) <= 220
-            and "\n" not in (task or "")
-            and not re.match(r"^\s*(?:[-*]|\d+[.)])\s+", task or "")
+    if (not bulleted and "\n" not in (task or "").rstrip("\n")
             and len(sentence_breaks) <= 1):
         return []
     return [text for text, _terms in reqs][:limit]
+
+
+_MULTI_MILESTONE_RE = re.compile(
+    r"(?<!\w)(?:multi[-\s]?step|multi[-\s]?phase|multi[-\s]?milestone|"
+    r"milestones?|phases?|stages?|sprints?|roadmap)(?![\w-])"
+    r"|(?<!\w)(?:across|in|into|over|spanning)\s+"
+    r"(?:three|four|five|six|seven|eight|nine|ten|[3-9]|\d{2,})\s+"
+    r"(?:files|modules)(?![\w-])",
+    re.IGNORECASE)
+
+
+def _multi_milestone(task: str) -> bool:
+    """CLI-13: does the brief itself ask for several milestones/stages?
+
+    Only this explicit scope -- or naming several files -- earns a multi-task
+    split of a single-file/focused brief. A bullet or numbered checklist is
+    NOT one: it is how people write ONE task spec, and turning its bullets
+    into N sequential auto-plan tasks silently multiplied a `pdc ask
+    --task-file` run.
+    """
+    return bool(_MULTI_MILESTONE_RE.search(str(task or "")))
+
+
+def _is_one_focused_task(task: str) -> bool:
+    """CLI-13: the brief targets exactly one file and no explicit multi-
+    milestone scope, so it runs as one cohesive task by default."""
+    return (len(_distinct_file_mentions(task)) == 1
+            and not _multi_milestone(task))
 
 
 def _is_refined_spec(task: str) -> bool:
@@ -152,6 +179,12 @@ def should_plan(task: str, idx, cfg) -> bool:
     model does not count as an opt-out -- it measured skill on small probes,
     not window capacity on a five-file task)."""
     if _is_refined_spec(task):
+        return False
+    if _is_one_focused_task(task):
+        # CLI-13: a single-file brief with a bullet/numbered checklist is ONE
+        # task spec, not a multi-milestone goal. Auto-planning it produced one
+        # sequential task per bullet (`pdc ask --task-file` turned a 12-bullet
+        # spec into 12 tasks). `--plan` still forces the planned path.
         return False
     n = int(getattr(cfg, "plan_threshold", 0) or 0)
     try:
@@ -179,10 +212,11 @@ def make_plan(task: str, idx, client, cfg, root: Path
     titles = requirement_titles(task)
     if titles:
         return titles, "requirements"
-    if len(_distinct_file_mentions(task)) == 1 and not _is_bulleted(task):
-        # A single-file task never needs the planner to break it up (BUG-009):
-        # its sentences are one edit, and the planner would fragment them into
-        # sentence steps that re-read and re-write the same file.
+    if len(_distinct_file_mentions(task)) == 1:
+        # A single-file task never needs the planner to break it up (BUG-009,
+        # CLI-13): its sentences and checklist bullets are one edit, and the
+        # planner would fragment them into steps that re-read and re-write the
+        # same file.
         return [task.strip()], "requirements"
     compact = " ".join((task or "").split())
     if (len(compact) <= 220 and not re.search(r"[\n.!?]\s+\S", compact)
@@ -242,7 +276,7 @@ def run_planned(root: Path, cfg, client, idx, task: str, *, apply: bool,
     titles, how = make_plan(task, idx, client, cfg, root)
     stamp = workspace.stamp()
     plan_path = Path(root) / ".pedacito" / "plans" / f"{stamp}.md"
-    loop.write_plan(plan_path, task, titles)
+    loop.write_plan(plan_path, task, titles, generated=(how == "planner"))
     loop.emit_plan_updated(plan_path, root=root, cfg=cfg, reason="created")
     if on_plan is not None:
         try:
@@ -607,6 +641,20 @@ def _distinct_file_mentions(task: str) -> list[str]:
     return seen
 
 
+def _prose_glued_slash(title: str, start: int) -> bool:
+    """True when a `/token` is the tail of slash-separated prose, not a path.
+
+    `ctx.save()/restore()` and `foo()/bar()` match `_FILE_TOKEN_RE` from the
+    slash, so the tail looked like an absolute path and `check_plan` stopped
+    with "path escapes the project root" (CLI-08). A slash glued to an
+    identifier character or a closing bracket without whitespace is prose.
+    """
+    if start <= 0:
+        return False
+    prev = title[start - 1]
+    return prev.isalnum() or prev in "_)]}"
+
+
 def _mentions_in(root: Path, title: str
                  ) -> tuple[list[_Mention], list[PlanIssue]]:
     """Every contained file mention in one task title."""
@@ -618,6 +666,10 @@ def _mentions_in(root: Path, title: str
     title = _strip_urls(title)
     for match in _FILE_TOKEN_RE.finditer(title):
         raw, start, end = _trim_mention(title, match)
+        if _prose_glued_slash(title, start):
+            continue
+        if raw.replace("\\", "/") in ("/", "//"):
+            continue
         if not _looks_like_file_token(raw):
             continue
         clean = raw.replace("\\", "/")

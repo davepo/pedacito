@@ -485,8 +485,13 @@ class ReviewQueue:
               on_discard=None, partial_ok: bool = True,
               clause_texts: dict[str, str] | None = None,
               ttl_s: float | None = None) -> StagedReview:
-        """Queue a review for this session; sensitive diffs are dropped."""
+        """Queue a review for this session; sensitive diffs are dropped and
+        canonical-path duplicates are collapsed (WP-8103)."""
         filtered = list(filter_sensitive_diffs(diffs))
+        filtered, dup_errors = dedupe_review_diffs(filtered)
+        if dup_errors:
+            _log.warning("review staged with duplicate paths: %s",
+                         "; ".join(dup_errors))
         now = time.time()
         ttl = self.default_ttl_s if ttl_s is None else max(0.0, float(ttl_s))
         with self._lock:
@@ -792,7 +797,11 @@ def diffs_from_results(results, root=None, clauses=None,
     clauses = clauses or {}
     out: list[FileDiff] = []
     for r in results:
-        if not r.ok or not r.sha:
+        # B3: an external CREATE carries an empty sha (its preimage is the
+        # empty string) but a non-empty `after`; only drop results that failed
+        # or have no reviewed content at all. The old `not r.sha` test silently
+        # discarded a review-mode external create before it reached the page.
+        if not r.ok or (not r.sha and not r.after):
             continue
         if security.is_sensitive_path(r.file) or any(
                 security.is_sensitive_path(old) for old in r.renames_from):
@@ -1239,8 +1248,8 @@ def _rows_html(fd: FileDiff, fid: int, interactive: bool = False) -> str:
         b_no = "" if row.b_no is None else row.b_no
         # Displayed text is redacted; the FileDiff's before_text/after_text
         # stay intact so partial hunk selection still writes real code.
-        a_plain = safety.redact(row.a)
-        b_plain = safety.redact(row.b)
+        a_plain = safety.scrub(row.a)
+        b_plain = safety.scrub(row.b)
         a_spans = row.a_spans if a_plain == row.a else []
         b_spans = row.b_spans if b_plain == row.b else []
         a_txt = _mark(a_plain, a_spans) if row.kind == "replace" else (
@@ -1270,7 +1279,7 @@ def build_page(diffs: list[FileDiff], task: str, model: str, profile: str,
     files_html = []
     for i, fd in enumerate(diffs):
         badges = "".join(
-            f'<span class="clause" title="{html.escape(safety.redact(clause_texts.get(c, c)))}">'
+            f'<span class="clause" title="{html.escape(safety.scrub(clause_texts.get(c, c)))}">'
             f'{html.escape(c)}</span>' for c in fd.clauses)
         file_box = ""
         if interactive and not fd.removed_source:
@@ -1337,13 +1346,13 @@ def build_page(diffs: list[FileDiff], task: str, model: str, profile: str,
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🍰</text></svg>">
-<title>Review &mdash; {html.escape(safety.redact(task[:60]))}</title>
+<title>Review &mdash; {html.escape(safety.scrub(task[:60]))}</title>
 <style>{CSS}</style>
 </head>
 <body>
 <header>
   <h1>Proposed changes <span class="sub">awaiting sign-off</span></h1>
-  <p class="task">{html.escape(safety.redact(task))}</p>
+  <p class="task">{html.escape(safety.scrub(task))}</p>
   <div class="meta">
     <span class="lbl">{total_files} {noun} &middot; +{total_add} &minus;{total_rem} lines</span>
     {f'<span class="who">{html.escape(profile)}</span>' if profile else ""}
@@ -1700,6 +1709,55 @@ class _Handler(BaseHTTPRequestHandler):
                        "application/json")
 
 
+def dedupe_review_diffs(diffs: list[FileDiff]) -> tuple[list[FileDiff], list[str]]:
+    """Deduplicate staged review diffs by canonical path (WP-8103).
+
+    Two diffs whose ``rel`` normalises to the same canonical key (``./a.py``
+    vs ``a.py``, or a case-only spelling on a case-insensitive filesystem)
+    collapse into the FIRST diff, with their hunks merged in order so a
+    partial sign-off still writes the union of the accepted hunks. A literal
+    duplicate (the exact same ``rel`` string staged twice) is a genuine error
+    and is reported rather than silently merged. Returns ``(deduped, errors)``;
+    the caller refuses the batch when ``errors`` is non-empty. The dedup runs
+    IN PLACE on the passed list, so object identity is preserved and an
+    in-place partial-accept mutation (``diffs[:] = [...]``) still reaches the
+    caller's writer closure."""
+    errors: list[str] = []
+    seen_exact: set[str] = set()
+    by_key: dict[str, int] = {}
+    out: list[FileDiff] = []
+    for fd in diffs:
+        rel = str(getattr(fd, "rel", "") or "")
+        exact = rel.replace("\\", "/")
+        if exact in seen_exact:
+            errors.append(
+                f"duplicate review entry for {rel!r}: the same file is staged "
+                "twice; merge its hunks into one entry and re-run the review")
+            continue
+        seen_exact.add(exact)
+        key = fileio.path_key(rel)
+        if key in by_key:
+            target = out[by_key[key]]
+            # Canonical collision (not a literal duplicate): merge hunks in
+            # order, renumbering so the merged diff stays sign-off-able.
+            extra = list(getattr(fd, "hunks", None) or [])
+            base = list(getattr(target, "hunks", None) or [])
+            if base and extra:
+                for h in extra:
+                    h.index = base[-1].index + 1
+                target.hunks = base + extra
+            target.clauses = tuple(dict.fromkeys(
+                (*getattr(target, "clauses", ()),
+                 *getattr(fd, "clauses", ()))))
+            target.added += int(getattr(fd, "added", 0) or 0)
+            target.removed += int(getattr(fd, "removed", 0) or 0)
+            continue
+        by_key[key] = len(out)
+        out.append(fd)
+    diffs[:] = out
+    return diffs, errors
+
+
 def write_files(root: Path, diffs: list[FileDiff], backup_dir: Path | None):
     """Write the reviewed text for every FileDiff to disk. Returns (ok, message).
 
@@ -1708,7 +1766,13 @@ def write_files(root: Path, diffs: list[FileDiff], backup_dir: Path | None):
     absence is expected. A creation whose path now exists with different bytes
     is refused too. Pass two writes, backing originals up to `backup_dir`
     (never overwriting an existing backup), then completes renames by removing
-    their sources."""
+    their sources. The mutation pass is wrapped in a durable preimage WAL
+    (``journal.begin_atomic``), so a mid-batch write/delete failure rolls the
+    whole batch back to its pre-review state instead of leaving a partial
+    sign-off on disk."""
+    diffs, dup_errors = dedupe_review_diffs(diffs)
+    if dup_errors:
+        return False, "Not written: " + "; ".join(dup_errors)
     EMPTY_SHA = _sha("")
 
     def _digest(p: Path) -> str:
@@ -1796,94 +1860,184 @@ def write_files(root: Path, diffs: list[FileDiff], backup_dir: Path | None):
 
     default_style = fileio.TextStyle()
     existed_at_check = {idx: safe_targets[idx].exists() for idx in range(len(diffs))}
+
+    # ---- durable preimage WAL (WP-8103) -----------------------------------
+    # Snapshot every existing file this sign-off will touch and record the
+    # files it will create, so a mid-batch write/delete failure rolls the
+    # whole sign-off back cleanly instead of leaving a partial write on disk.
+    preimages: dict[str, bytes] = {}
+    created: list[str] = []
+    try:
+        for idx, fd in enumerate(diffs):
+            if fd.removed_source:
+                continue
+            p = safe_targets[idx]
+            if fd.deleted:
+                if p.is_file():
+                    preimages[fd.rel] = p.read_bytes()
+                continue
+            if existed_at_check[idx]:
+                preimages[fd.rel] = p.read_bytes()
+            else:
+                created.append(fd.rel)
+        for fd in diffs:
+            for old in fd.renames_from:
+                old_rel = (old or "").strip()
+                if not old_rel or Path(old_rel).is_absolute() \
+                        or old_rel in preimages:
+                    continue
+                try:
+                    op = security.resolve_safe_path(root, old_rel)
+                except (security.SecurityError, OSError, ValueError):
+                    continue
+                if op.is_file():
+                    preimages[old_rel] = op.read_bytes()
+    except OSError as exc:
+        return False, (f"Not written: could not snapshot the pre-sign-off "
+                       f"state ({exc}); nothing was written")
+
+    from . import journal as journal_mod
+    try:
+        journal_mod.recover_atomic(root)
+    except OSError:
+        pass
+    try:
+        txn = journal_mod.begin_atomic(root, preimages, created)
+    except OSError as exc:
+        return False, (f"Not written: could not snapshot the pre-sign-off "
+                       f"state ({exc}); nothing was written")
+
+    def _rollback() -> int:
+        restored = 0
+        for rel, data in preimages.items():
+            try:
+                dest = security.resolve_safe_path(root, rel)
+                fileio.write_bytes(dest, data)
+                restored += 1
+            except (OSError, security.SecurityError):
+                pass
+        for rel in created:
+            try:
+                dest = security.resolve_safe_path(root, rel)
+                if dest.is_file() or dest.is_symlink():
+                    dest.unlink()
+            except (OSError, security.SecurityError):
+                pass
+        return restored
+
     written = []
     deleted: list[str] = []
-    for idx, fd in enumerate(diffs):
-        if fd.removed_source:
-            continue
-        try:
-            p = security.resolve_safe_path(root, fd.rel)
-        except (security.SecurityError, OSError, ValueError) as exc:
-            return False, f"Not written: unsafe path {fd.rel!r}: {exc}"
-        if fd.deleted:
-            # Sign-off on a deletion: back the exact bytes up, then unlink.
-            if p.is_file() and p.resolve().is_relative_to(root.resolve()):
-                if backup_dir is not None:
-                    fileio.backup_copy(p, backup_dir / fd.rel)
-                p.unlink()
-                deleted.append(fd.rel)
-            continue
-        try:
-            if p.exists():
-                original, style = fileio.read(p, errors="replace")
-            elif existed_at_check[idx]:
-                raise FileNotFoundError
-            else:
-                original, style = "", default_style     # new file
-        except FileNotFoundError:
-            return False, (f"Partially written: {fd.rel} vanished between "
-                           "preview check and write; files already written "
-                           "in this batch: " + (", ".join(written) or "none") +
-                           ". Re-run the task to rebuild the review.")
-        if backup_dir is not None and original:
-            # D10 defense-in-depth: never write sensitive bytes into a backup,
-            # even on the RESOLVED path.
+
+    class _SignoffError(Exception):
+        """A refusal raised mid-batch, so the atomic rollback still runs."""
+
+    try:
+        for idx, fd in enumerate(diffs):
+            if fd.removed_source:
+                continue
             try:
-                backup_rel = p.relative_to(root_resolved).as_posix()
-            except ValueError:
-                backup_rel = fd.rel
-            if security.is_sensitive_path(fd.rel) \
-                    or security.is_sensitive_path(backup_rel):
-                return (False, "Not written: refused to write sensitive file: "
-                        f"{fd.rel}")
-            dest = backup_dir / fd.rel
-            if not dest.exists() and not dest.is_symlink():
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                fileio.write(dest, original, style)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        fileio.write(p, fd.after_text, style)
-        written.append(fd.rel)
-
-    removed = []
-    rename_notes = []
-
-    def _remove_rename_source(old: str, expect_sha: str) -> None:
-        if not old or Path(old).is_absolute():
-            return
-        try:
-            op = security.resolve_safe_path(root, old)
-        except (security.SecurityError, OSError, ValueError):
-            return
-        if not op.is_file():
-            return
-        try:
-            cur = _digest(op)
-        except OSError:
-            return
-        if expect_sha and cur != expect_sha:
-            rename_notes.append(f"{old} changed since preview; left in place")
-            return
-        if backup_dir is not None:
-            dest = backup_dir / old
-            if not dest.exists():
-                dest.parent.mkdir(parents=True, exist_ok=True)
+                p = security.resolve_safe_path(root, fd.rel)
+            except (security.SecurityError, OSError, ValueError) as exc:
+                raise _SignoffError(f"Not written: unsafe path {fd.rel!r}: {exc}")
+            if fd.deleted:
+                # Sign-off on a deletion: back the exact bytes up, then unlink.
+                if p.is_file() and p.resolve().is_relative_to(root.resolve()):
+                    if backup_dir is not None:
+                        fileio.backup_copy(p, backup_dir / fd.rel)
+                    p.unlink()
+                    deleted.append(fd.rel)
+                continue
+            try:
+                if p.exists():
+                    original, style = fileio.read(p, errors="replace")
+                elif existed_at_check[idx]:
+                    raise FileNotFoundError
+                else:
+                    original, style = "", default_style     # new file
+            except FileNotFoundError:
+                raise _SignoffError(
+                    f"Partially written: {fd.rel} vanished between preview "
+                    "check and write; files already written in this batch: "
+                    + (", ".join(written) or "none")
+                    + ". Re-run the task to rebuild the review.")
+            if backup_dir is not None and original:
+                # D10 defense-in-depth: never write sensitive bytes into a
+                # backup, even on the RESOLVED path.
                 try:
-                    otext, ostyle = fileio.read(op, errors="replace")
-                    fileio.write(dest, otext, ostyle)
-                except OSError:
-                    pass
-        try:
-            op.unlink()
-            removed.append(old)
-        except OSError:
-            rename_notes.append(f"{old} could not be removed")
+                    backup_rel = p.relative_to(root_resolved).as_posix()
+                except ValueError:
+                    backup_rel = fd.rel
+                if security.is_sensitive_path(fd.rel) \
+                        or security.is_sensitive_path(backup_rel):
+                    raise _SignoffError(
+                        "Not written: refused to write sensitive file: "
+                        f"{fd.rel}")
+                dest = backup_dir / fd.rel
+                if not dest.exists() and not dest.is_symlink():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    fileio.write(dest, original, style)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            fileio.write(p, fd.after_text, style)
+            written.append(fd.rel)
 
-    for fd in diffs:
-        for old in fd.renames_from:
-            # The matching removal row pins the source's pre-rename bytes.
-            pin = next((d.sha for d in diffs
-                        if d.rel == old and d.removed_source), "")
-            _remove_rename_source(old.strip(), pin)
+        removed = []
+        rename_notes = []
+
+        def _remove_rename_source(old: str, expect_sha: str) -> None:
+            if not old or Path(old).is_absolute():
+                return
+            try:
+                op = security.resolve_safe_path(root, old)
+            except (security.SecurityError, OSError, ValueError):
+                return
+            if not op.is_file():
+                return
+            try:
+                cur = _digest(op)
+            except OSError:
+                return
+            if expect_sha and cur != expect_sha:
+                rename_notes.append(f"{old} changed since preview; left in place")
+                return
+            if backup_dir is not None:
+                dest = backup_dir / old
+                if not dest.exists():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        otext, ostyle = fileio.read(op, errors="replace")
+                        fileio.write(dest, otext, ostyle)
+                    except OSError:
+                        pass
+            try:
+                op.unlink()
+                removed.append(old)
+            except OSError:
+                rename_notes.append(f"{old} could not be removed")
+
+        for fd in diffs:
+            for old in fd.renames_from:
+                # The matching removal row pins the source's pre-rename bytes.
+                pin = next((d.sha for d in diffs
+                            if d.rel == old and d.removed_source), "")
+                _remove_rename_source(old.strip(), pin)
+    except (OSError, _SignoffError) as exc:
+        restored = _rollback()
+        try:
+            journal_mod.finish_atomic(root, txn.tx_id, "rolled_back")
+            journal_mod.remove_atomic(root, txn.tx_id)
+        except OSError:
+            pass
+        detail = str(exc)
+        if restored:
+            detail += (f"; rolled back {restored} file mutation(s) to the "
+                       "pre-review state")
+        return False, detail
+
+    try:
+        journal_mod.finish_atomic(root, txn.tx_id, "committed")
+        journal_mod.remove_atomic(root, txn.tx_id)
+    except OSError:
+        pass
 
     msg = (f"{len(written)} file(s) written: " + ", ".join(written)
            if written else "0 file(s) written")

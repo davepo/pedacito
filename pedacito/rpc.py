@@ -105,7 +105,8 @@ _TASK_METHODS = ("ask", "explain")
 # The decision vocabulary, identical to the GUI's modal except `always_allow`
 # accepted as an alias of `allow_always` (both spellings feel natural to
 # clients that read our `permission_request` events).
-_DECISIONS = ("allow_once", "allow_run", "allow_always", "always_allow", "deny")
+_DECISIONS = ("allow_once", "allow_run", "allow_session",
+              "allow_always", "always_allow", "deny")
 
 
 def _external_read_covered(allowed, key: str) -> bool:
@@ -119,6 +120,20 @@ def _external_read_covered(allowed, key: str) -> bool:
         if cat != security.CAT_EXTERNAL_READ:
             continue
         if security._external_read_grant_matches(key, k):
+            return True
+    return False
+
+
+def _external_write_covered(allowed, key: str) -> bool:
+    """True when `key` (a resolved external write target or folder) is covered
+    by a session grant for `CAT_EXTERNAL_WRITE`. Overly broad or host-denylisted
+    granted roots never prefix-match."""
+    if not key:
+        return False
+    for cat, k in allowed:
+        if cat != security.CAT_EXTERNAL_WRITE:
+            continue
+        if security._external_write_grant_matches(key, k):
             return True
     return False
 
@@ -413,8 +428,35 @@ class RpcServer:
         self._perm: dict[str, dict] = {}
         self._perm_seq = 0
         self._allowed: set = set()          # (category, key) -> session-allowed
+        self._local_service_ports: set[int] = set()
         # glue callback: (category, key, setting_key) -> flip live cfg knobs
         self._always_apply = always_apply
+
+    def active_local_service_ports(self) -> tuple[int, ...]:
+        with self._mu:
+            return tuple(sorted(self._local_service_ports))
+
+    def active_external_write_roots(self) -> tuple[Path, ...]:
+        out: dict[str, Path] = {}
+        with self._mu:
+            allowed = list(self._allowed)
+        for cat, k in allowed:
+            if cat != security.CAT_EXTERNAL_WRITE:
+                continue
+            text = str(k or "").strip()
+            if not text:
+                continue
+            try:
+                p = Path(text)
+                if not p.is_absolute():
+                    continue
+                if security.is_external_always_allow_blocked(p)[0]:
+                    continue
+                resolved = p.resolve()
+                out[resolved.as_posix()] = resolved
+            except (OSError, ValueError):
+                continue
+        return tuple(sorted(out.values(), key=lambda p: p.as_posix()))
 
     # ------------------------------------------------------------------ #
     # event tagging
@@ -760,6 +802,38 @@ class RpcServer:
     # ------------------------------------------------------------------ #
     # permission broker (called from the worker thread via the tee)
     # ------------------------------------------------------------------ #
+    def _record_local_service_ports(self, ports) -> None:
+        with self._mu:
+            for port in (ports or ()):
+                if (isinstance(port, int) and not isinstance(port, bool)
+                        and 1 <= port <= 65535):
+                    self._local_service_ports.add(port)
+
+    @staticmethod
+    def _taint_quarantined(capability: str, detail: str = "") -> bool:
+        try:
+            from . import taint
+            quarantined, _ = taint.quarantine_gate(capability, detail or "")
+            return bool(quarantined)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_external_write_blocked(key: str, target_path: str = "",
+                                   flagged: bool = False) -> bool:
+        if flagged:
+            return True
+        for cand in (key, target_path):
+            text = str(cand or "").strip()
+            if not text:
+                continue
+            try:
+                if security.is_external_always_allow_blocked(Path(text))[0]:
+                    return True
+            except (OSError, ValueError):
+                return True
+        return False
+
     def _permission_request(self, info: dict) -> tuple[bool, str]:
         """The `security.install_permission_hook` broker: publish one
         ``permission_request`` event, park, and answer the gated call.
@@ -774,12 +848,40 @@ class RpcServer:
         key = str(info.get("key") or info.get("detail") or "")
         setting_key = str(info.get("setting_key") or "")
         project_root = str(info.get("project_root") or "")
+        diff_preview = str(info.get("diff_preview") or "")[:4000]
+        target_path = str(info.get("target_path") or "")
+        always_allow_blocked = bool(info.get("always_allow_blocked"))
+        always_allow_block_reason = str(
+            info.get("always_allow_block_reason") or "")
+        service_cli = str(info.get("service_cli") or "")
+        _raw_ports = info.get("service_ports")
+        if isinstance(_raw_ports, int):
+            _raw_ports = (_raw_ports,)
+        service_ports = tuple(
+            int(p) for p in (_raw_ports or ())
+            if isinstance(p, int) and not isinstance(p, bool)
+            and 1 <= int(p) <= 65535
+        )
         with self._mu:
-            if (category, key) in self._allowed:
-                return True, ""
-            if category == security.CAT_EXTERNAL_READ and _external_read_covered(
-                    self._allowed, key):
-                return True, ""
+            if category == security.CAT_EXTERNAL_WRITE:
+                check_target = target_path or key
+                if not self._taint_quarantined("external_write", check_target):
+                    if (not always_allow_blocked
+                            and ((category, key) in self._allowed
+                                 or _external_write_covered(
+                                     self._allowed, check_target))):
+                        return True, ""
+            elif category == security.CAT_LOCAL_SERVICE:
+                if (category, key) in self._allowed:
+                    if not self._taint_quarantined("local_service", key):
+                        self._record_local_service_ports(service_ports)
+                        return True, ""
+            else:
+                if (category, key) in self._allowed:
+                    return True, ""
+                if category == security.CAT_EXTERNAL_READ and _external_read_covered(
+                        self._allowed, key):
+                    return True, ""
             self._perm_seq += 1
             rid = f"perm-{self._perm_seq}"
             ev = threading.Event()
@@ -795,6 +897,12 @@ class RpcServer:
             "risk_level": str(info.get("risk_level") or "medium"),
             "reason": str(info.get("reason") or ""),
             "setting_key": setting_key,
+            "diff_preview": diff_preview,
+            "target_path": target_path,
+            "always_allow_blocked": always_allow_blocked,
+            "always_allow_block_reason": always_allow_block_reason,
+            "service_ports": list(service_ports),
+            "service_cli": service_cli,
             "timeout_seconds": self._perm_timeout,
         })
         deadline = time.monotonic() + self._perm_timeout
@@ -807,16 +915,39 @@ class RpcServer:
             slot = self._perm.pop(rid, None)
         decision = (slot or {}).get("decision") or ""
         if decision == "allow_once":
+            if category == security.CAT_LOCAL_SERVICE:
+                self._record_local_service_ports(service_ports)
             return True, ""
-        if decision in ("allow_run", "allow_always", "always_allow"):
+        if decision in ("allow_run", "allow_session",
+                        "allow_always", "always_allow"):
+            if category == security.CAT_EXTERNAL_WRITE:
+                blocked = self._is_external_write_blocked(
+                    key, target_path, always_allow_blocked)
+                if not blocked:
+                    with self._mu:
+                        self._allowed.add((category, key))
+                    if decision in ("allow_always", "always_allow"):
+                        try:
+                            security.save_trusted_external_write_root(
+                                project_root, Path(key))
+                        except (OSError, ValueError):
+                            pass
+                return True, ""
+            if category == security.CAT_LOCAL_SERVICE:
+                with self._mu:
+                    self._allowed.add((category, key))
+                self._record_local_service_ports(service_ports)
+                return True, ""
             with self._mu:
                 self._allowed.add((category, key))
-            if decision != "allow_run" and self._always_apply is not None:
+            if decision not in ("allow_run", "allow_session") \
+                    and self._always_apply is not None:
                 try:
                     self._always_apply(category, key, setting_key)
                 except Exception:
                     pass  # in-memory grant already recorded still stands
-            if category == security.CAT_EXTERNAL_READ and decision != "allow_run":
+            if category == security.CAT_EXTERNAL_READ \
+                    and decision not in ("allow_run", "allow_session"):
                 # Persist the resolved external directory root as an
                 # Always-Allow for this project (overly broad roots are
                 # refused by save_trusted_external_root).
@@ -853,6 +984,10 @@ class RpcServer:
         prev_hook = security.permission_handler()
         my_hook = self._permission_request
         security.install_permission_hook(my_hook)
+        security.set_active_grant_providers(
+            external_write_roots=self.active_external_write_roots,
+            local_service_ports=self.active_local_service_ports,
+        )
         self._set_active(None)
         self._ready.set()
         try:

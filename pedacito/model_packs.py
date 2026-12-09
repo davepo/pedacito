@@ -252,7 +252,7 @@ def _apply_pack(pack: ModelPack) -> None:
 
     path = config.USER_CONFIG
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         from .config.templates import TEMPLATE
         text = TEMPLATE

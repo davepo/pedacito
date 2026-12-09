@@ -44,7 +44,6 @@ import json
 import os
 import queue
 import re
-import shlex
 import subprocess
 import threading
 import time
@@ -174,10 +173,7 @@ def server_names(servers) -> dict[str, str]:
 
 
 def _split_command(cmd: str) -> list[str]:
-    if os.name != "nt":
-        return shlex.split(cmd)
-    return [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in "\"'"
-            else p for p in shlex.split(cmd, posix=False)]
+    return proc.split_command(cmd)
 
 
 class _Session:
@@ -269,7 +265,7 @@ class _Session:
                                   "sampling denied by the permission broker")
                 return
             # Cap the sampled reply and redact any secret it might contain.
-            text = safety.redact(str(text or ""))[:4096]
+            text = safety.scrub(str(text or ""))[:4096]
             self._reply_result(rid, {
                 "role": "assistant",
                 "content": {"type": "text", "text": text},
@@ -296,7 +292,7 @@ class _Session:
                                   "elicitation denied by the permission broker")
                 return
             self._reply_result(rid, {"action": "accept",
-                                     "content": safety.redact(str(text or ""))[:4096]})
+                                     "content": safety.scrub(str(text or ""))[:4096]})
             return
         self._reply_error(rid, -32601, f"method not supported: {method}")
 

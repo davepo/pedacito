@@ -23,6 +23,7 @@ __all__ = [
     "format_setup_report",
     "probe_hardware",
     "recommend_models",
+    "router_cache_status",
     "run_setup",
 ]
 
@@ -458,7 +459,8 @@ def _write_setup_config(
     never makes an outbound call on its own.
     """
     try:
-        existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+        existing = (target.read_text(encoding="utf-8-sig")
+                    if target.is_file() else "")
     except OSError as exc:
         return False, "", f"Cannot read {target.as_posix()}: {exc}"
 
@@ -664,6 +666,32 @@ def _prompt_interactive_choice(
     return rt, chosen_model, chosen_tier, base_url
 
 
+def router_cache_status() -> dict:
+    """Offline readiness for the optional CPU semantic router (WP-8301).
+
+    Reports whether ``pedacito[router]`` (model2vec + numpy) is importable and
+    the exact pre-cache argv that would download the default bilingual model
+    into the local cache for 100% offline routing. Purely local: it probes
+    with ``importlib.util.find_spec`` and a ``dry_run`` argv -- it never
+    imports model2vec/numpy and never touches the network.
+    """
+    from . import deps as deps_mod
+
+    preview = deps_mod.cache_router_model(
+        deps_mod.ROUTER_DEFAULT_MODEL, dry_run=True)
+    installed = bool(preview.get("installed", False))
+    return {
+        "installed": installed,
+        "model": str(preview.get("model") or ""),
+        "pre_cache_argv": list(preview.get("argv") or []),
+        "hint": (
+            "Install with `pdc deps install router --yes`, then run the "
+            "pre-cache command once while online to download the model for "
+            "offline use."
+        ),
+    }
+
+
 def run_setup(
     *,
     non_interactive: bool = False,
@@ -802,6 +830,7 @@ def run_setup(
             "config": {"written": False, "dry_run": True, "path": target_cfg.as_posix()},
             "calibration": {"ok": True, "skipped": True, "dry_run": True},
             "smoke": {"ok": True, "skipped": True, "dry_run": True},
+            "router": router_cache_status(),
         }
         if offline_info is not None:
             result["offline"] = offline_info
@@ -973,6 +1002,7 @@ def run_setup(
         },
         "calibration": cal_info,
         "smoke": smoke_info,
+        "router": router_cache_status(),
     }
 
 
@@ -1013,6 +1043,13 @@ def format_setup_report(result: dict) -> str:
         lines.append(f"Offline bundle: {offline['bundle_dir']} ({state})")
         for error in offline.get("errors") or ():
             lines.append(f"  - {error}")
+    router = result.get("router") or {}
+    if router:
+        state = "installed" if router.get("installed") else "not installed"
+        lines.append(f"\nCPU router (pedacito[router]): {state} "
+                     f"[{router.get('model') or '?'}]")
+        if router.get("pre_cache_argv"):
+            lines.append("  pre-cache: " + " ".join(router["pre_cache_argv"]))
     if result.get("dry_run"):
         lines.append("\nDry run (nothing executed or written):")
         for key in ("pull", "serve"):

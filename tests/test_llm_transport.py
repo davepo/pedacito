@@ -1232,3 +1232,117 @@ def test_full_json_schema_object_plain_downgrade_ladder(monkeypatch):
         assert client.stats["calls"] == 1
     finally:
         llm_mod._JSON_CAPS.clear()
+
+
+# ----------------------------------------------------------- WP-8407 CLI-01/06
+# Nested big-field detection (INTERFACE_SCHEMA's files[].code), the retry
+# echo guard, and the hidden-reasoning streaming ceiling.
+
+def _reasoning_delta(text):
+    return "data: " + json.dumps({"choices": [{
+        "delta": {"reasoning_content": text}, "finish_reason": None}]})
+
+
+def test_schema_has_big_fields_sees_nested_code_and_anyof_items():
+    from pedacito.llm.transports.openai_compat import _OpenAICompatMixin
+    from pedacito.scaffold import INTERFACE_SCHEMA
+    from pedacito.tools.schema import STEP_SCHEMA
+
+    f = _OpenAICompatMixin._schema_has_big_fields
+    # The regression: INTERFACE_SCHEMA nests a big string at
+    # properties.files.items.properties.code (maxLength 12000).
+    assert f(INTERFACE_SCHEMA) is True
+    # A step schema (content maxLength 8000) stays "small".
+    assert f(STEP_SCHEMA) is False
+    # Nested anyOf / items / $defs are all traversed.
+    assert f({"type": "object", "properties": {"x": {"anyOf": [
+        {"type": "string", "maxLength": 100},
+        {"type": "array", "items": {"type": "object", "properties": {
+            "code": {"type": "string", "maxLength": 20000}}}}]}}}) is True
+    assert f({"type": "object", "properties": {
+        "files": {"type": "array", "items": {"type": "object", "properties": {
+            "code": {"type": "string", "maxLength": 12000}}}}}}) is True
+    assert f({"type": "object", "$defs": {
+        "big": {"type": "string", "maxLength": 9999}},
+        "properties": {"a": {"type": "string"}}}) is True
+    # A plain small schema is not big.
+    assert f({"type": "object", "properties": {
+        "a": {"type": "string", "maxLength": 100}}}) is False
+    # A self-referential schema does not recurse forever.
+    cyc = {"type": "object", "properties": {}}
+    cyc["properties"]["self"] = cyc
+    assert f(cyc) is False
+
+
+def test_retry_echo_guard_drops_an_oversized_truncated_draft():
+    client = LLMClient(_cfg(context_tokens=8000))
+    msgs = [{"role": "user", "content": "task"}]
+    # ~24k chars -> ~6.7k tokens: far more than 40% of the ~8k window.
+    assert client._retry_echo_safe(msgs, "x" * 24000) is False
+    assert client._retry_echo_safe(msgs, "y" * 200) is True
+    # No configured window keeps the old (echo) behaviour.
+    open_client = LLMClient(_cfg(context_tokens=0))
+    assert open_client._retry_echo_safe(msgs, "x" * 24000) is True
+
+
+def test_truncated_json_retry_never_echoes_a_24k_draft(monkeypatch):
+    from pedacito.tools import schema_for
+    posts = []
+
+    def fake(url, **kw):
+        posts.append(kw["json"])
+        return Resp(200, {"choices": [{"message": {"content": "x" * 24000},
+                                        "finish_reason": "length"}],
+                          "usage": {}})
+
+    _patch_post(monkeypatch, fake)
+    client = LLMClient(_cfg(context_tokens=8000))
+    with pytest.raises(LLMError):
+        client.chat_json([{"role": "user", "content": "go"}],
+                         schema_for(client.cfg), 200)
+    assert len(posts) >= 2
+    # The oversized truncated draft is never re-sent as an assistant turn.
+    for p in posts:
+        for m in p["messages"]:
+            if m["role"] == "assistant":
+                assert len(m["content"]) < 4000
+
+
+def test_reasoning_cap_aborts_a_runaway_and_retries_cleanly(monkeypatch):
+    calls = []
+
+    def fake(url, **kw):
+        calls.append(kw["json"])
+        if len(calls) == 1:
+            # Reasoning-only runaway: 50 reasoning deltas, no visible content.
+            lines = [_reasoning_delta("t" * 20) for _ in range(50)]
+            return Resp(200, lines=lines + ["data: [DONE]"])
+        return Resp(200, lines=[_chunk("ok"), _chunk(finish="stop"),
+                                "data: [DONE]"])
+
+    _patch_post(monkeypatch, fake)
+    client = LLMClient(_cfg(model="Qwen3.8-27B-GGUF",
+                            max_reasoning_tokens=10))
+    out = client.chat([{"role": "user", "content": "x"}], 200, stream=True)
+    assert out == "ok"
+    assert len(calls) == 2
+    # The clean retry disabled thinking on a local Qwen3 model.
+    body = calls[1]
+    assert body.get("think") is False
+    assert body.get("chat_template_kwargs", {}).get("enable_thinking") is False
+    assert client._disable_thinking_after_empty is True
+
+
+def test_reasoning_cap_derives_from_the_visible_budget():
+    from pedacito.llm.transports.openai_compat import _OpenAICompatMixin
+    mixin = _OpenAICompatMixin()
+    mixin.cfg = _cfg(max_reasoning_tokens=0)
+    mixin.chars_per_token = 0.0
+    # explicit wins
+    mixin.cfg.max_reasoning_tokens = 123
+    assert mixin._reasoning_cap_chars(1000)[1] == 123
+    # derived: at least the visible budget, floored at 512
+    mixin.cfg.max_reasoning_tokens = 0
+    assert mixin._reasoning_cap_chars(2000)[1] == 2000
+    assert mixin._reasoning_cap_chars(64)[1] == 512
+

@@ -141,6 +141,80 @@ def _package_scripts(root: Path) -> dict:
         return {}
 
 
+_ESLINT_CONFIG_FILES = (
+    ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json",
+    ".eslintrc.yaml", ".eslintrc.yml", "eslint.config.js",
+    "eslint.config.mjs", "eslint.config.cjs",
+)
+
+
+def _eslint_config_present(root: Path) -> bool:
+    return any(_has(root, name) for name in _ESLINT_CONFIG_FILES)
+
+
+_MISSING_TOOL_MARKERS = re.compile(
+    r"(?:enoent|not found|command not found|cannot find module|"
+    r"cannot find package|is not recognized as an internal or external "
+    r"command|npx canceled due to missing packages)", re.I)
+_LINT_TOOL_NAMES = ("eslint", "biome", "oxlint", "tslint", "stylelint",
+                    "jshint", "standard", "prettier")
+_LINT_TOOL_NAME_RE = re.compile(
+    r"\b(?:" + "|".join(_LINT_TOOL_NAMES) + r")\b", re.I)
+_GENERIC_LINT_TOOL = "the configured lint tool"
+
+
+def _missing_lint_tool(out: str) -> str:
+    """The lint binary a failed run could not start, or ''.
+
+    B9: a model added `"lint": "eslint ."` to package.json without installing
+    eslint, and the resulting `sh: 1: eslint: not found` failed every work
+    package. A missing toolchain is unavailable/skipped, exactly like tsc,
+    cargo and go -- not a lint finding about the code."""
+    text = str(out or "")
+    low = text.lower()
+    if not _MISSING_TOOL_MARKERS.search(text):
+        return ""
+    match = _LINT_TOOL_NAME_RE.search(text)
+    if match:
+        return match.group(0).lower()
+    if "npx canceled due to missing packages" in low:
+        return _GENERIC_LINT_TOOL
+    if "enoent" in low or "command not found" in low \
+            or "not found" in low:
+        return _GENERIC_LINT_TOOL
+    return ""
+
+
+def _eslint_available(root: Path, environment=None) -> bool:
+    """True when ESLint is actually usable for this project (WP-8522 /
+    BUG-006): installed locally under ``node_modules/.bin``, declared in
+    ``package.json`` (``dependencies``/``devDependencies``), or an explicit
+    eslint config plus a global ``eslint`` binary.
+
+    A zero-dependency vanilla JS repo has none of these, so ``npx
+    --no-install eslint`` would only fail with ``npx canceled due to missing
+    packages`` -- the check must be skipped cleanly, never run and failed.
+    """
+    bin_dir = root / "node_modules" / ".bin"
+    for name in ("eslint", "eslint.cmd", "eslint.exe"):
+        try:
+            if (bin_dir / name).exists():
+                return True
+        except OSError:
+            continue
+    try:
+        data = json.loads((root / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    deps = {**(data.get("dependencies") or {}),
+            **(data.get("devDependencies") or {})}
+    if "eslint" in deps:
+        return True
+    if _eslint_config_present(root) and _which_in("eslint", environment):
+        return True
+    return False
+
+
 def _ruff_check_argv(targets, *, quiet: bool = False) -> list[str]:
     """The project-configured ``ruff check`` argv shared by `detect` (the
     `pedacito diagnose` gate) and `_quick_python` (the post-edit lint).
@@ -198,7 +272,8 @@ def detect(root, files: list[str] | None = None, *,
                 and _which_in("npx", environment):
             checks.append(Check("tsc", ["npx", "--no-install", "tsc",
                                         "--noEmit"]))
-        elif _js_files(files) and _which_in("npx", environment):
+        elif _js_files(files) and _which_in("npx", environment) \
+                and _eslint_available(root, environment):
             checks.append(Check("eslint", ["npx", "--no-install", "eslint",
                                            *_js_files(files)]))
 
@@ -244,6 +319,15 @@ def run(root, cfg=None, files: list[str] | None = None, *,
             max_output=cap, env=child_env,
             bin_dirs=environment.bin_dirs)
         bad = stopped in ("timeout", "error") or (rc not in (0, None))
+        if bad and check.label == "npm lint":
+            missing_tool = _missing_lint_tool(out)
+            if missing_tool:
+                # B9: the script exists but its binary does not. Report it as
+                # unavailable (like a missing tsc/cargo/go), not a failure of
+                # every work package.
+                chunks.append(f"CHECK {check.label}: UNAVAILABLE "
+                              f"({missing_tool} not installed) ({secs:.1f}s)")
+                continue
         if bad:
             ok = False
         status = "PASS" if not bad else (
@@ -327,9 +411,16 @@ def _run_lang_checks(root, cfg, files, *, environment=None,
         if res.status == "passed":
             status = "PASS"
         elif res.status == "unavailable":
-            status = ("UNAVAILABLE (not installed)"
-                      if "not found" in (res.raw_summary or "")
-                      else "UNAVAILABLE")
+            missing = _missing_lint_tool(res.raw_summary)
+            # B9's generic "the configured lint tool" wording describes a
+            # package.json lint script and must not leak into tsc/cargo/go,
+            # whose own "not found" summary already says "not installed".
+            if missing and missing in _LINT_TOOL_NAMES:
+                status = f"UNAVAILABLE ({missing} not installed)"
+            elif "not found" in (res.raw_summary or ""):
+                status = "UNAVAILABLE (not installed)"
+            else:
+                status = "UNAVAILABLE"
         elif res.status == "timeout":
             status = "TIMEOUT"
             ok = False

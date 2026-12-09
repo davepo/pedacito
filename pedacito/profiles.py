@@ -34,10 +34,110 @@ def _spread(measured: dict) -> float | None:
     return max(sds) if sds else None
 
 
+def _int_or_zero(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _card_warnings(card: dict | None) -> list[str]:
+    """C1-F16: the high-signal calibration warnings saved on a model card.
+
+    Cards persist calibration findings in ``notes`` with a ``WARNING:``
+    prefix (e.g. a server context window too small for a thinking model);
+    an explicit ``warnings`` list is also honoured so future card shapes do
+    not need a profile change. Returns compact, de-duplicated text.
+    """
+    if not isinstance(card, dict):
+        return []
+    out: list[str] = []
+    raw = card.get("warnings")
+    if isinstance(raw, str):
+        raw = [raw]
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            text = str(item or "").strip()
+            if text and text not in out:
+                out.append(text)
+    for note in card.get("notes") or ():
+        text = str(note or "").strip()
+        if text.upper().startswith("WARNING:") and text not in out:
+            out.append(text)
+    return out
+
+
+def _compact_warning(text: str, limit: int = 160) -> str:
+    """One-line profile-table warning: drop the prefix, clip the tail."""
+    text = " ".join(str(text or "").split())
+    if text.upper().startswith("WARNING:"):
+        text = text[len("WARNING:"):].strip()
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "\u2026"
+
+
+def _gb_to_bytes(value) -> int:
+    """Bytes for a GB/GiB figure written by a scan/profile ("18.2", "18.2 GB")."""
+    try:
+        text = str(value or "").strip().split()[0]
+        gb = float(text)
+    except (TypeError, ValueError, IndexError):
+        return 0
+    return int(gb * (1024 ** 3)) if gb > 0 else 0
+
+
+def _profile_size_bytes(body: dict, card: dict | None = None) -> int:
+    """The model's weight size: calibrated card first, then the profile.
+
+    A calibrated card records ``measured.size_bytes`` (and older/imported
+    cards may carry it at the top level); an imported or scanned profile can
+    carry ``model_size_bytes`` / ``size_bytes`` itself, or the ``size_gb``
+    figure `models scan` writes. CFG-01/CFG-04: without this the tier lookup
+    only sees the profile body and a model id with no ``*B*`` token
+    (``Inkling-2-Mini``) resolves to no tier at all.
+    """
+    if isinstance(card, dict):
+        measured = card.get("measured") or {}
+        info = card.get("info") or {}
+        for value in (measured.get("size_bytes"), card.get("size_bytes"),
+                      info.get("size_bytes")):
+            size = _int_or_zero(value)
+            if size > 0:
+                return size
+    for key in ("model_size_bytes", "size_bytes"):
+        size = _int_or_zero(body.get(key))
+        if size > 0:
+            return size
+    for key in ("model_size_gb", "size_gb", "size_gib"):
+        size = _gb_to_bytes(body.get(key))
+        if size > 0:
+            return size
+    return 0
+
+
+def _tier_body(body: dict, size_bytes: int) -> dict:
+    """The profile body plus a card-derived size for `_guess_tier`."""
+    if size_bytes <= 0:
+        return body
+    if _int_or_zero(body.get("model_size_bytes")) > 0 \
+            or _int_or_zero(body.get("size_bytes")) > 0:
+        return body
+    # `_guess_tier` reads model_size_bytes/size_bytes only; a body that kept
+    # only the scan's `size_gb` gets the byte count added for the lookup.
+    sized = dict(body)
+    sized["size_bytes"] = size_bytes
+    return sized
+
+
 def list_profiles(cfg) -> list[dict]:
     """One record per profile, in config order: identity plus the card-derived
     score. The card is matched on (base_url, model), exactly as `calibrate`
-    keys it."""
+    keys it.
+
+    CFG-03: an image-generator profile has no text harness score or text tier.
+    It is tagged ``is_image``, its tier reads ``image`` and its ``fit`` stays
+    ``None`` so it never enters the text-LLM ranking as a bogus 10.00.
+    """
+    from . import imagegen
     from . import roles
     from .config import _guess_tier, hardware_context_tokens
     from .evalrun import eval_reports as _eval_reports
@@ -48,30 +148,46 @@ def list_profiles(cfg) -> list[dict]:
     for name, body in cfg.profiles.items():
         model = body.get("model") or cfg.model
         base_url = body.get("base_url") or cfg.base_url
+        key = f"{(base_url or '').rstrip('/')}|{model}"
+        rep = reports.get(key) if model else None
+        card = cards.get(key) if model else None
+        size_bytes = _profile_size_bytes(body, card)
+        try:
+            is_image = bool(imagegen.profile_is_image_model(cfg, name))
+        except Exception:
+            is_image = False
+        # CFG-01: prefer the tier `calibrate` inferred from the file size
+        # (persisted on the card), else let `_guess_tier` use that same size.
+        card_tier = ""
+        if isinstance(card, dict):
+            card_tier = str((card.get("measured") or {}).get(
+                "inferred_tier") or "")
         rec = {
             "name": name,
             "model": model,
             "server": base_url,
-            "tier": body.get("tier") or _guess_tier(name, body) or "",
+            "tier": ("image" if is_image else
+                     (body.get("tier") or card_tier
+                      or _guess_tier(name, _tier_body(body, size_bytes)) or "")),
             "active": name == cfg.active_profile,
             "specialties": roles.specialties_for(cfg, name),
             # Badge metadata: endpoint-based hosted-ness (routing's rule,
             # not the name-heuristic tier) plus the raw card's calibration
             # stamp, so an expired card still reads as stale, not absent.
             "is_hosted": roles.profile_is_hosted(cfg, name),
+            "is_image": is_image,
         }
-        key = f"{(base_url or '').rstrip('/')}|{model}"
-        rep = reports.get(key) if model else None
         rec["eval"] = (rep.get("summary") or {}).get("pass_rate") \
             if isinstance(rep, dict) else None
-        card = cards.get(key) if model else None
         if isinstance(card, dict):
             measured = card.get("measured") or {}
-            rec["fit"] = measured.get("overall")
-            rec["spread"] = _spread(measured)
-            rec["tok_per_s"] = measured.get("tok_per_s")
+            # CFG-03: an image card's "overall" is an image-quality score, not
+            # a text harness fit; it must not surface as 10.00 in the ranking.
+            rec["fit"] = None if is_image else measured.get("overall")
+            rec["spread"] = None if is_image else _spread(measured)
+            rec["tok_per_s"] = None if is_image else measured.get("tok_per_s")
             rec["repeats"] = card.get("repeats", 1)
-            rec["size_bytes"] = measured.get("size_bytes")
+            rec["size_bytes"] = size_bytes or None
             age = (time.time() - float(card.get("ts", 0))) / 86400
             rec["age_days"] = age
             if card.get("version") != modelcard.CARD_VERSION:
@@ -85,10 +201,14 @@ def list_profiles(cfg) -> list[dict]:
             rec["spread"] = None
             rec["tok_per_s"] = None
             rec["repeats"] = None
-            rec["size_bytes"] = None
+            rec["size_bytes"] = size_bytes or None
             rec["age_days"] = None
             rec["status"] = "uncalibrated"
         rec.update(modelcard.card_meta(card if isinstance(card, dict) else None))
+        # C1-F16: surface calibration warnings (a too-small server context,
+        # a pinned window mismatch...) beside the row instead of hiding them
+        # in `pedacito config`'s card block.
+        rec["warnings"] = _card_warnings(card if isinstance(card, dict) else None)
         if rec["status"] == "ok" and rec.get("calibrated_stale"):
             rec["status"] = "stale"
         # Open-ended band + MoE total/active separation (tiers.py).
@@ -117,8 +237,18 @@ def list_profiles(cfg) -> list[dict]:
         vram = body.get("vram_gb", getattr(cfg, "vram_gb", 0))
         local = rec["tier"] != "hosted"
         if rec["size_bytes"] and vram and local:
+            # WP-8106: pass the K/V cache hints into the estimate so the
+            # profile listing matches auto_fit and profiler.py (a quantized
+            # cache fits more context than the f16 default assumes).
+            kq = body.get("k_cache_quant",
+                          getattr(cfg, "k_cache_quant", "")) or ""
+            vq = body.get("v_cache_quant",
+                          getattr(cfg, "v_cache_quant", "")) or ""
+            kvbt = body.get("kv_cache_bytes_per_token",
+                            getattr(cfg, "kv_cache_bytes_per_token", 0)) or 0
             rec["context_fits"] = hardware_context_tokens(
-                int(vram), int(rec["size_bytes"]))
+                int(vram), int(rec["size_bytes"]),
+                str(kq), str(vq), int(kvbt))
         elif local:
             # VRAM is 0 / unset: fall back to the profile's declared context
             # (or the card's measured/choice window) so a local/LAN profile
@@ -149,7 +279,12 @@ def _is_local(rec: dict) -> bool:
 
 def _score(rec: dict):
     """The ranking score: the eval pass rate when a report exists, else the
-    card's overall harness-fit. Eval evidence is the strongest signal."""
+    card's overall harness-fit. Eval evidence is the strongest signal.
+
+    CFG-03: an image-generator profile has no text harness fit, so it never
+    enters the text-LLM ranking (its card score is on another scale)."""
+    if rec.get("is_image"):
+        return None
     if rec.get("eval") is not None:
         return rec["eval"]
     return rec.get("fit")
@@ -276,10 +411,15 @@ def render(profiles: list[dict], recommend_rows=None) -> str:
         "name", "model", "tier", "specialties", "harness_fit", "eval",
         "tok_s", "context", "status"))
     rows = []
+    warning_rows: list[tuple[str, list[str]]] = []
     for p in profiles:
-        fit = f"{p['fit']:.2f}" if p.get("fit") is not None else "-"
-        if p.get("spread"):
-            fit += f" +-{p['spread']:.2f}"
+        if p.get("is_image"):
+            # CFG-03: an image profile's card score is not a harness fit.
+            fit = "n/a"
+        else:
+            fit = f"{p['fit']:.2f}" if p.get("fit") is not None else "-"
+            if p.get("spread"):
+                fit += f" +-{p['spread']:.2f}"
         ev = f"{p['eval']:.0%}" if p.get("eval") is not None else "-"
         tok = f"{p['tok_per_s']:.0f}" if p.get("tok_per_s") is not None else "-"
         ctx = (f"{p['context_fits'] / 1000:.0f}k"
@@ -287,6 +427,11 @@ def render(profiles: list[dict], recommend_rows=None) -> str:
         status = p["status"]
         if status == "ok":
             status = f"ok ({p['age_days']:.0f}d)"
+        warnings = list(p.get("warnings") or ())
+        if warnings:
+            # C1-F16: a compact flag in the row plus the detail lines below.
+            status += " !"
+            warning_rows.append((p["name"], warnings))
         name = ("* " if p["active"] else "  ") + p["name"]
         tags = ", ".join(p.get("specialties") or ()) or "-"
         rows.append((name, p["model"] or "-", p["tier"] or "-", tags, fit, ev,
@@ -299,6 +444,11 @@ def render(profiles: list[dict], recommend_rows=None) -> str:
     lines = ["  ".join(h.ljust(width[i]) for i, h in enumerate(header)), sep]
     lines += ["  ".join(c.ljust(width[i]) for i, c in enumerate(r))
               for r in rows]
+    if warning_rows:
+        lines.append("")
+        for pname, warnings in warning_rows:
+            for warning in warnings:
+                lines.append(f"  ! {pname}: {_compact_warning(warning)}")
     if recommend_rows:
         lines.append("")
         lines.append(i18n.t("profiles.recommend_title"))

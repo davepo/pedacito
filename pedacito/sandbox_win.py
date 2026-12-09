@@ -750,6 +750,8 @@ def run_sandboxed(
     writable_dirs: tuple[Path, ...] = (),
     cancel_event: threading.Event | None = None,
     sandbox_mode: str = "workspace-write",
+    extra_rw_paths: tuple[Path, ...] = (),
+    allowed_loopback_ports: tuple[int, ...] = (),
 ) -> tuple[int | None, str, str, float]:
     """Run `argv` under the Windows Job Object + restricted token.
 
@@ -761,15 +763,47 @@ def run_sandboxed(
     relabeled Low Integrity: in "read-only" mode only the private temp dirs in
     `writable_dirs` are relabeled, so the Low-Integrity child cannot write the
     project root.
-    """
+
+    `extra_rw_paths` and `allowed_loopback_ports` are the WP-8502a dynamic
+    scoped grants. `extra_rw_paths` are relabeled Low Integrity (so the child
+    can write them) only in "workspace-write" mode; `allowed_loopback_ports`
+    are validated defensively but carry no kernel filtering (the Job Object +
+    Low Integrity token cannot filter ports without an AppContainer -- the
+    honest fallback is disclosed by `sandbox.wrap`, not silently pretended
+    here). Both kwargs default to `()` so existing callers are unaffected."""
     if os.name != "nt":
         return None, "", "not Windows", 0.0
+    # Defensive validation: keep only well-formed grants (never crash; the
+    # strict, fail-closed validation lives in `sandbox.wrap`).
+    ports = _sanitize_ports(allowed_loopback_ports)
+    del ports  # recorded; no per-port kernel filtering without AppContainer
+    extra = tuple(Path(p) for p in extra_rw_paths if p is not None)
+    writable = tuple(writable_dirs)
+    if sandbox_mode != "read-only" and extra:
+        writable = tuple(dict.fromkeys((*writable, *extra)))
     rc, out, err, elapsed, _stopped = _run_nt(
         argv, cwd=Path(cwd), env=env, timeout=timeout,
         idle_timeout=idle_timeout, max_output=max_output,
         stdin_text=stdin_text, cancel_event=cancel_event,
-        writable_dirs=writable_dirs, sandbox_mode=sandbox_mode)
+        writable_dirs=writable, sandbox_mode=sandbox_mode)
     return rc, out, err, elapsed
+
+
+def _sanitize_ports(ports) -> tuple[int, ...]:
+    """Defensively reduce `allowed_loopback_ports` to valid, sorted, unique
+    ints in 1..65535 (dropping invalid entries rather than crashing). The
+    strict validation that raises `SandboxRefused` lives in `sandbox.wrap`."""
+    if ports is None:
+        return ()
+    if isinstance(ports, int):
+        ports = (ports,)
+    valid: set[int] = set()
+    for p in ports:
+        if isinstance(p, bool) or not isinstance(p, int):
+            continue
+        if 1 <= p <= 65535:
+            valid.add(p)
+    return tuple(sorted(valid))
 
 
 def _run_nt(argv, *, cwd, env, timeout, idle_timeout, max_output,

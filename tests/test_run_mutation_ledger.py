@@ -111,7 +111,11 @@ def test_shell_only_task_counts_as_landed_work(tmp_path):
                    verify_dom=False, use_memory=False, backup=False)
     tr = loop.run_task(tmp_path, agent.cfg, client, agent, agent.index,
                        "fix f.py by running the script")
-    assert tr.applied is True
+    # WP-8103: `applied` is strictly "at least one edit Result.ok"; a task
+    # whose work all landed through a shell `run` is `settled` (landed), with
+    # `changed` listing the rewritten files -- not `applied`.
+    assert tr.settled is True
+    assert tr.applied is False
     assert tr.changed == ["f.py"]
     assert (tmp_path / "f.py").read_text(encoding="utf-8") == "x = 2\n"
     # one answer call only: no zero-edit recovery re-ask was spent

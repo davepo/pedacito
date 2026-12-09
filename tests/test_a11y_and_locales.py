@@ -316,7 +316,8 @@ def test_a11y_command_toggles_linear_output_mid_session(tmp_path):
     on_at = text.index("[STATUS] Screen-reader mode on:")
     off_at = text.index("Screen-reader mode off:")
     assert "TRANSCRIPT" not in text[on_at:off_at]
-    assert "TRANSCRIPT" in text[off_at:]
+    assert "TRANSCRIPT" not in text             # headless never repaints a frame
+    assert "[STATUS]" not in text[off_at:]      # linear tags stop after /a11y off
 
 
 def test_a11y_status_and_usage_errors(tmp_path):

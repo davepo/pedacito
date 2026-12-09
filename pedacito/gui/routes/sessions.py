@@ -1,0 +1,608 @@
+"""Sessions routes and their domain helpers."""
+
+# ruff: noqa: F401, F403, F405
+
+from __future__ import annotations
+
+from . import get, post
+from ._context import *  # noqa: F403
+
+def _daemon_sessions() -> list:
+    """Live daemon sessions, or [] when no daemon is running. Never raises and
+    never blocks for long (2 s timeout): the GUI poll must stay responsive."""
+    try:
+        from .. import daemon as daemon_mod
+        code, body = daemon_mod.daemon_request("GET", "/v1/sessions",
+                                               timeout=2.0)
+        if code != 200:
+            return []
+        return list(body.get("sessions") or [])
+    except Exception:
+        return []
+
+def _agent_call(method: str, path: str, body=None):
+    """Call the loopback daemon; (None, None) when no daemon is running."""
+    from .. import daemon as daemon_mod
+    code, res = daemon_mod.daemon_request(method, path, body, timeout=3.0)
+    if code == 0:
+        return None, {"ok": False, "detail": "daemon not running"}
+    return code, res
+
+_AGENT_SID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
+
+_AGENT_DIFF_CAP = 200_000
+
+def _agent_sid_ok(sid: str) -> bool:
+    """A session id is spliced into a daemon URL, so only plain id characters
+    pass; `..` and separators never reach the loopback request."""
+    return bool(_AGENT_SID_RE.match(sid or "")) and ".." not in sid
+
+def _agent_text(value, limit: int) -> str:
+    """Session text (task, errors, file names) as the page may show it."""
+    text = security.redact_secrets_in_text(safety.redact(str(value or "")))
+    return text[:limit]
+
+def _agent_row(row: dict) -> dict:
+    out = dict(row)
+    if "task" in row:
+        out["task"] = _agent_text(row.get("task"), 400)
+    if "error" in row:
+        out["error"] = _agent_text(row.get("error"), 1000)
+    if "changed_files" in row:
+        out["changed_files"] = [_agent_text(f, 300)
+                                for f in (row.get("changed_files") or [])][:500]
+    return out
+
+def _agents_list(q, body=None):
+    rows = [_agent_row(r) for r in _daemon_sessions() if isinstance(r, dict)]
+    return 200, {"ok": True, "agents": rows}
+
+def _agent_attach(sid, body=None):
+    code, res = _agent_call(
+        "POST", "/v1/sessions", {"session_id": sid, "client_id": "gui"})
+    if code is None:
+        return 503, res
+    if code not in (200, 201):
+        return code, {"ok": False,
+                      "detail": res.get("error") or f"status {code}"}
+    return 200, {"ok": True, "agent": _agent_row(res)}
+
+def _agent_steer(sid, body=None):
+    message = str((body or {}).get("message")
+                  or (body or {}).get("text") or "").strip()
+    if not message:
+        return 400, {"ok": False, "detail": "message is required"}
+    code, res = _agent_call("POST", f"/v1/sessions/{sid}/steer",
+                            {"message": message})
+    if code is None:
+        return 503, res
+    if code != 200:
+        return code, {"ok": False,
+                      "detail": res.get("error") or f"status {code}"}
+    return 200, {"ok": True, "steered": True, **res}
+
+def _agent_cancel(sid, body=None):
+    code, res = _agent_call("POST", f"/v1/sessions/{sid}/cancel", {})
+    if code is None:
+        return 503, res
+    if code != 200:
+        return code, {"ok": False,
+                      "detail": res.get("error") or f"status {code}"}
+    return 200, {"ok": True, "cancelled": True, **res}
+
+def _agent_diff(sid, body=None):
+    code, res = _agent_call("GET", f"/v1/sessions/{sid}/diff")
+    if code is None:
+        return 503, res
+    if code != 200:
+        return code, {"ok": False,
+                      "detail": res.get("error") or f"status {code}"}
+    diff = security.redact_secrets_in_text(safety.redact(str(res.get("diff") or "")))
+    return 200, {"ok": True, "session_id": sid,
+                 "changed_files": [_agent_text(f, 300)
+                                   for f in (res.get("changed_files") or [])][:500],
+                 "diff": diff[:_AGENT_DIFF_CAP],
+                 "truncated": len(diff) > _AGENT_DIFF_CAP}
+
+def _agents_route(method: str, path: str, query, body):
+    """Dispatch `/api/agents` (list) and `/api/agents/<id>/<action>` routes."""
+    parts = [p for p in path.split("/") if p]
+    if method == "GET":
+        if len(parts) == 2:
+            return _agents_list(query, body)
+        if len(parts) == 4 and parts[3] == "diff":
+            if not _agent_sid_ok(parts[2]):
+                return 400, {"ok": False, "detail": "bad session id"}
+            return _agent_diff(parts[2])
+        return 404, {"ok": False, "detail": "not found"}
+    if len(parts) != 4:
+        return 404, {"ok": False, "detail": "not found"}
+    sid, action = parts[2], parts[3]
+    if not _agent_sid_ok(sid):
+        return 400, {"ok": False, "detail": "bad session id"}
+    if action == "attach":
+        return _agent_attach(sid, body)
+    if action == "steer":
+        return _agent_steer(sid, body)
+    if action == "cancel":
+        return _agent_cancel(sid, body)
+    return 404, {"ok": False, "detail": f"unknown agent action {action!r}"}
+
+def _sessions_tree(q, body=None):
+    """`GET /api/sessions`: the SessionStore session tree (or list)."""
+    from .. import session_store
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            sid = str((q.get("id") or q.get("session") or [""])[0] or "")
+            sessions = store.list_sessions(limit=100)
+            tree = ""
+            target = ""
+            if sid:
+                rec = store.get_session(sid)
+                if rec is not None:
+                    target = rec.session_id
+                    tree = store.render_tree(target, ascii_only=True)
+            elif sessions:
+                latest = sessions[0]
+                target = latest.session_id
+                tree = store.render_tree(target, ascii_only=True)
+            return 200, {
+                "ok": True,
+                "root": "" if root is None else str(root),
+                "session_id": target,
+                "tree": tree,
+                "sessions": [_session_summary_dict(s) for s in sessions],
+                "count": len(sessions),
+            }
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+def _session_summary_dict(s) -> dict:
+    """One SessionStore session as the GUI picker renders it (additive)."""
+    return {
+        "session_id": s.session_id,
+        "title": s.title,
+        "mode": s.mode,
+        "active_branch": s.active_branch,
+        "head_turn_id": s.head_turn_id,
+        "updated_at": s.updated_at,
+        "pinned": bool(s.pinned),
+        "archived": bool(s.archived),
+        "git_branch": s.git_branch,
+        "pr_url": s.pr_url,
+    }
+
+def _sessions_handoff(sid: str, body: dict):
+    """`POST /api/sessions/<id>/handoff`: build the Ask/Scratchpad handoff."""
+    from .. import session_store
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    target_mode = str(body.get("target_mode") or "task").strip().lower()
+    if target_mode not in ("task", "auto"):
+        return 400, {"ok": False,
+                     "detail": "target_mode must be 'task' or 'auto'."}
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            rec = store.get_session(sid)
+            if rec is None:
+                return 404, {"ok": False, "detail": f"no such session {sid!r}"}
+            payload = store.handoff_payload(rec.session_id,
+                                            target_mode=target_mode)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+    payload["ok"] = True
+    return 200, payload
+
+def _q1(query, key: str, default: str = "") -> str:
+    """First value of a `parse_qs` list parameter ('' when absent)."""
+    vals = (query or {}).get(key) or []
+    return str(vals[0]) if vals else default
+
+def _sessions_search(query, body=None):
+    """`GET /api/sessions/search`: FTS5 search over turn content + titles."""
+    from .. import session_store
+    q = _q1(query, "q").strip()
+    if not q:
+        return 400, {"ok": False, "detail": "A ?q= search query is required."}
+    scope = _q1(query, "scope", "repo").strip() or "repo"
+    branch = _q1(query, "branch").strip()
+    pr = _q1(query, "pr").strip()
+    archived = _q1(query, "archived", "0").lower() in ("1", "true", "yes")
+    root = _project_root()
+    try:
+        roots = session_store.discover_stores(root, scope=scope)
+        hits: list[dict] = []
+        seen: set[tuple] = set()
+        for r in roots:
+            with session_store.SessionStore(r) as store:
+                for h in store.search(q, limit=100, include_archived=archived,
+                                      git_branch=branch, pr_url=pr):
+                    key = (h.session_id, h.turn_id, h.role)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    hits.append({
+                        "session_id": h.session_id,
+                        "title": h.title,
+                        "mode": h.mode,
+                        "project_root": h.project_root,
+                        "git_branch": h.git_branch,
+                        "pr_url": h.pr_url,
+                        "pinned": h.pinned,
+                        "archived": h.archived,
+                        "updated_at": h.updated_at,
+                        "turn_id": h.turn_id,
+                        "role": h.role,
+                        "snippet": h.snippet,
+                        "rank": h.rank,
+                    })
+        return 200, {"ok": True, "query": q, "hits": hits}
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+def _sessions_rename(sid: str, body: dict):
+    """`POST /api/sessions/<id>/rename`: `{"title": "..."}`."""
+    from .. import session_store
+    title = str((body or {}).get("title") or "").strip()
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    if not title:
+        return 400, {"ok": False, "detail": "A title is required."}
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            rec = store.rename_session(sid, title)
+            if rec is None:
+                return 404, {"ok": False, "detail": f"no such session {sid!r}"}
+        return 200, {"ok": True, "session": _session_summary_dict(rec)}
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+def _sessions_pin(sid: str, body: dict):
+    """`POST /api/sessions/<id>/pin`: `{"pinned": true|false}`."""
+    from .. import session_store
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    pinned = bool((body or {}).get("pinned", False))
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            rec = store.set_pinned(sid, pinned)
+            if rec is None:
+                return 404, {"ok": False, "detail": f"no such session {sid!r}"}
+        return 200, {"ok": True, "session": _session_summary_dict(rec)}
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+def _sessions_archive(sid: str, body: dict):
+    """`POST /api/sessions/<id>/archive`: `{"archived": true|false}`."""
+    from .. import session_store
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    archived = bool((body or {}).get("archived", False))
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            rec = store.set_archived(sid, archived)
+            if rec is None:
+                return 404, {"ok": False, "detail": f"no such session {sid!r}"}
+        return 200, {"ok": True, "session": _session_summary_dict(rec)}
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+def _sessions_profile(sid: str, body: dict):
+    """`POST /api/sessions/<id>/profile`: per-session 1-click profile/model
+    override, isolated to that tab (never sibling tabs or USER_CONFIG)."""
+    target = REGISTRY.get(sid, create=False)
+    if target is None:
+        return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
+    profile = str((body or {}).get("profile") or "").strip()
+    model = str((body or {}).get("model") or "").strip()
+    try:
+        result = jobs.switch_session_profile(target, profile, model=model)
+    except ConfigError as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    return 200, result
+
+def _sessions_queue_get(sid: str):
+    """`GET /api/sessions/<id>/queue`: the tab's queued prompts (redacted)."""
+    target = REGISTRY.get(sid, create=False)
+    if target is None:
+        return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
+    return 200, {"ok": True, "session_id": sid,
+                 "queue": target.list_prompt_queue()}
+
+def _sessions_queue_post(sid: str, body: dict):
+    """`POST /api/sessions/<id>/queue`: enqueue (default) / edit / cancel / clear."""
+    target = REGISTRY.get(sid, create=False)
+    if target is None:
+        return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
+    action = str((body or {}).get("action") or "enqueue").strip().lower() \
+        or "enqueue"
+    if action == "enqueue":
+        text = str((body or {}).get("text") or "").strip()
+        if not text:
+            return 400, {"ok": False, "detail": "A non-empty text is required."}
+        mode = str((body or {}).get("mode") or "task").strip().lower() or "task"
+        pinned = (body or {}).get("pinned") or []
+        try:
+            item = target.enqueue_prompt(text, mode=mode, pinned=pinned)
+        except QueueFullError as exc:
+            return 429, {"ok": False, "detail": str(exc)}
+        except ValueError as exc:
+            return 400, {"ok": False, "detail": str(exc)}
+        return 200, {"ok": True, "session_id": sid, "item": item,
+                     "queue": target.list_prompt_queue()}
+    if action == "edit":
+        item_id = str((body or {}).get("item_id")
+                      or (body or {}).get("id") or "").strip()
+        text = str((body or {}).get("text") or "").strip()
+        if not item_id:
+            return 400, {"ok": False, "detail": "An item_id is required."}
+        if not text:
+            return 400, {"ok": False, "detail": "A non-empty text is required."}
+        item = target.edit_queued_prompt(item_id, text)
+        if item is None:
+            return 404, {"ok": False,
+                         "detail": f"no such queued prompt {item_id!r}"}
+        return 200, {"ok": True, "session_id": sid, "item": item,
+                     "queue": target.list_prompt_queue()}
+    if action == "cancel":
+        item_id = str((body or {}).get("item_id")
+                      or (body or {}).get("id") or "").strip()
+        if not item_id:
+            return 400, {"ok": False, "detail": "An item_id is required."}
+        if not target.cancel_queued_prompt(item_id):
+            return 404, {"ok": False,
+                         "detail": f"no such queued prompt {item_id!r}"}
+        return 200, {"ok": True, "session_id": sid,
+                     "queue": target.list_prompt_queue()}
+    if action == "clear":
+        n = target.clear_prompt_queue()
+        return 200, {"ok": True, "session_id": sid, "cleared": n,
+                     "queue": target.list_prompt_queue()}
+    return 400, {"ok": False, "detail": f"unknown queue action {action!r}"}
+
+def _sessions_import_summary(sid: str, body: dict):
+    """`POST /api/sessions/<id>/import-summary`: the bounded, redacted summary
+    a `@session:<id>` pin injects. Looks in the project store, then the global
+    store; never returns raw turns."""
+    from .. import session_store
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    limit = (body or {}).get("max_chars", session_store.SUMMARY_DEFAULT_CHARS)
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            res = store.distill_summary(sid, max_chars=limit)
+        if not res.get("ok"):
+            with session_store.SessionStore(None) as store:
+                res = store.distill_summary(sid, max_chars=limit)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+    if not res.get("ok"):
+        return 404, {"ok": False, "detail": f"no such session {sid!r}"}
+    return 200, {
+        "ok": True,
+        "session_id": res["session_id"],
+        "title": res["title"],
+        "mode": res["mode"],
+        "git_branch": res["git_branch"],
+        "summary": res["summary"],
+        "char_count": res["char_count"],
+        "truncated": res["truncated"],
+    }
+
+def _sessions_route(method: str, path: str, query, body):
+    """Dispatch `/api/sessions` (tree) and `/api/sessions/<id>/{...}`."""
+    parts = [p for p in path.split("/") if p]
+    if method == "GET":
+        if len(parts) == 2 or (len(parts) == 3 and parts[2] == "tree"):
+            return _sessions_tree(query, body)
+        if len(parts) == 3 and parts[2] == "search":
+            return _sessions_search(query, body)
+        if len(parts) == 4 and parts[3] == "queue":
+            return _sessions_queue_get(parts[2])
+        return 404, {"ok": False, "detail": "not found"}
+    if method == "POST":
+        if len(parts) == 3 and parts[2] == "handoff":
+            return _sessions_handoff(str((body or {}).get("session_id") or ""),
+                                     body or {})
+        if len(parts) == 4:
+            sid, sub = parts[2], parts[3]
+            if sub == "handoff":
+                return _sessions_handoff(sid, body or {})
+            if sub == "rename":
+                return _sessions_rename(sid, body or {})
+            if sub == "pin":
+                return _sessions_pin(sid, body or {})
+            if sub == "archive":
+                return _sessions_archive(sid, body or {})
+            if sub == "profile":
+                return _sessions_profile(sid, body or {})
+            if sub == "queue":
+                return _sessions_queue_post(sid, body or {})
+            if sub == "import-summary":
+                return _sessions_import_summary(sid, body or {})
+        return 404, {"ok": False, "detail": "not found"}
+    return 404, {"ok": False, "detail": "not found"}
+
+_WT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
+
+def _wt_name_ok(name: str) -> bool:
+    """A worktree name is spliced into a filesystem path and a git argv, so
+    only plain name characters pass; `..` and separators never get through."""
+    return bool(_WT_NAME_RE.match(name or "")) and ".." not in name
+
+def _worktree_rows(root) -> list:
+    """Pedacito-owned worktrees (direct children of .pedacito/worktrees)."""
+    from .. import worktree as wt
+    base = (Path(root) / ".pedacito" / "worktrees").resolve()
+    rows = []
+    for path, branch in wt.list_paths(root):
+        p = Path(path)
+        try:
+            if p.resolve().parent != base:
+                continue
+        except OSError:
+            continue
+        if not _wt_name_ok(p.name):
+            continue
+        try:
+            dirty = bool(wt.is_dirty(p))
+        except (wt.WorktreeError, OSError):
+            dirty = False
+        rows.append({
+            "name": p.name,
+            "path": str(p),
+            "branch": _agent_text(branch.replace("refs/heads/", "", 1), 200),
+            "dirty": dirty,
+        })
+    return rows
+
+def _worktrees_list(q, body=None):
+    from .. import worktree as wt
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "Open a project to manage its worktrees."}
+    try:
+        rows = _worktree_rows(root)
+    except wt.WorktreeError as exc:
+        return 400, {"ok": False, "detail": _agent_text(exc, 500)}
+    return 200, {"ok": True, "worktrees": rows, "count": len(rows)}
+
+def _worktrees_diff(name: str):
+    from .. import worktree as wt
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "Open a project to manage its worktrees."}
+    res = wt.diff_worktree(root, name)
+    if not res.get("ok"):
+        detail = _agent_text(res.get("detail") or "", 500)
+        code = 404 if "does not exist" in detail else 400
+        return code, {"ok": False, "detail": detail}
+    return 200, {
+        "ok": True,
+        "name": res["name"],
+        "branch": _agent_text(res.get("branch"), 200),
+        "base_branch": _agent_text(res.get("base_branch"), 200),
+        "files_changed": [_agent_text(f, 300) for f in res.get("files_changed") or []][:500],
+        "commits": [_agent_text(c, 300) for c in res.get("commits") or []][:200],
+        "diff": res.get("diff") or "",
+        "truncated": bool(res.get("truncated")),
+        "dirty": bool(res.get("dirty")),
+    }
+
+def _worktrees_merge(name: str, body: dict):
+    from .. import worktree as wt
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "Open a project to manage its worktrees."}
+    strategy = str(body.get("strategy") or "merge").strip().lower()
+    if strategy not in ("merge", "cherry-pick"):
+        return 400, {"ok": False,
+                     "detail": "strategy must be 'merge' or 'cherry-pick'."}
+    try:
+        res = wt.merge_worktree(
+            root, name, strategy=strategy,
+            delete_after=body.get("delete_after") is True,
+            allow_secrets=False, target_branch="")
+    except wt.WorktreeError as exc:
+        return 409, {"ok": False, "detail": _agent_text(exc, 500)}
+    payload = dataclasses.asdict(res)
+    payload["conflict_files"] = [_agent_text(f, 300) for f in res.conflict_files]
+    payload["detail"] = _agent_text(res.detail, 1000)
+    payload["ok"] = bool(res.ok)
+    return (200 if res.ok else 409), payload
+
+def _worktrees_delete(name: str, body: dict):
+    from .. import worktree as wt
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "Open a project to manage its worktrees."}
+    ok, detail = wt.delete_worktree_safe(
+        root, name, force=body.get("force") is True,
+        delete_branch=body.get("delete_branch", True) is not False)
+    detail = _agent_text(detail, 1000)
+    return (200 if ok else 409), {"ok": bool(ok), "name": name, "detail": detail}
+
+def _worktrees_prune(body: dict):
+    from .. import worktree as wt
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "Open a project to manage its worktrees."}
+    try:
+        res = wt.prune_orphaned_worktrees(
+            root, dry_run=body.get("dry_run") is True,
+            force=body.get("force") is True)
+    except wt.WorktreeError as exc:
+        return 400, {"ok": False, "detail": _agent_text(exc, 500)}
+    payload = dataclasses.asdict(res)
+    payload["ok"] = True
+    return 200, payload
+
+def _worktrees_route(method: str, path: str, query, body):
+    """Dispatch `/api/worktrees` and `/api/worktrees/<name>/{diff,merge,delete}`
+    plus `POST /api/worktrees/prune`."""
+    parts = [p for p in path.split("/") if p]
+    body = body or {}
+    if method == "GET":
+        if len(parts) == 2:
+            return _worktrees_list(query, body)
+        if len(parts) == 4 and parts[3] == "diff":
+            if not _wt_name_ok(parts[2]):
+                return 400, {"ok": False, "detail": "bad worktree name"}
+            return _worktrees_diff(parts[2])
+        return 404, {"ok": False, "detail": "not found"}
+    if method == "POST":
+        if len(parts) == 3 and parts[2] == "prune":
+            return _worktrees_prune(body)
+        if len(parts) == 4 and parts[3] in ("merge", "delete"):
+            if not _wt_name_ok(parts[2]):
+                return 400, {"ok": False, "detail": "bad worktree name"}
+            if parts[3] == "merge":
+                return _worktrees_merge(parts[2], body)
+            return _worktrees_delete(parts[2], body)
+        return 404, {"ok": False, "detail": "not found"}
+    return 404, {"ok": False, "detail": "not found"}
+
+@post("/api/session/consolidate")
+def _session_consolidate(q, body):
+    """Compact the live chat transcript into a structured handoff checkpoint
+    (.pedacito/consolidated_session.md), then reset the transcript to that
+    handoff alone so the next turn starts small. The Context Meter follows
+    immediately via the client's last-call token numbers."""
+    from .. import memory
+    with STATE.lock:
+        cfg, client = STATE.cfg, STATE.client
+        job = STATE.job if STATE.job is not None and STATE.job.active else None
+    root = _effective_root()
+    if job is not None:
+        return 409, {"ok": False,
+                     "detail": "A job is running. Stop it before "
+                               "consolidating the session."}
+    msgs = [m for m in jobs.model_transcript_snapshot(
+        STATE.messages_snapshot())
+            if m.get("role") in ("user", "assistant", "receipt",
+                                 "system", "diff", "activity", "error")
+            and (m.get("text") or m.get("results") or m.get("files"))]
+    try:
+        res = memory.consolidate_session(root, cfg, msgs or None)
+    except OSError as e:
+        return 400, {"ok": False, "detail": f"consolidate failed: {e}"}
+    # Reset the live buffer to the handoff: one visible system card replaces
+    # the compacted transcript (the thread file keeps the full history until
+    # this save, so nothing is lost that wasn't distilled).
+    STATE.clear_messages()
+    STATE.add_message("system", res["summary"], kind="handoff",
+                      consolidated=True)
+    if client is not None:
+        try:
+            client.last_prompt_tokens = int(res["after_tokens"])
+        except (AttributeError, TypeError, ValueError):
+            pass
+    STATE.bus.publish("status")
+    return 200, {"ok": True, **res, "status": STATE.status()}
+

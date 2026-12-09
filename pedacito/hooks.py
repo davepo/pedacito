@@ -22,7 +22,6 @@ project's own `.pedacito.toml` only run after `pedacito trust` (config.py).
 from __future__ import annotations
 
 import json
-import shlex
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,8 +79,7 @@ def _commands(cfg, event: str, root=None) -> list[str]:
 
 def _argv(command: str, payload: dict) -> list[str]:
     try:
-        parts = shlex.split(command) if sys.platform != "win32" else \
-            [p.strip("\"'") for p in shlex.split(command, posix=False)]
+        parts = proc.split_command(command)
     except ValueError:
         return []
     files = payload.get("files") or ([payload["file"]] if payload.get("file") else [])

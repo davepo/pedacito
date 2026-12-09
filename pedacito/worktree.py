@@ -40,9 +40,34 @@ class WorktreeError(RuntimeError):
 
 
 def _safe_name(name: str) -> str:
-    """Filesystem- and branch-safe worktree name."""
+    """Filesystem- and branch-safe worktree name.
+
+    `.`, `..` and any dot-only component are rejected (returned as ''), since
+    `pedacito/<name>` must never become a path that walks out of the worktree
+    directory or a branch ref git itself refuses.
+    """
+    cleaned = (name or "").strip()
+    if cleaned and set(cleaned) <= {"."}:
+        return ""                 # ".", "..", "..." -- a dot-only name
     return "".join(c if c.isalnum() or c in "-_." else "-"
-                   for c in (name or "").strip())
+                   for c in cleaned)
+
+
+def _check_branch_ref(branch: str, root: Path) -> None:
+    """Refuse a branch ref git itself rejects, validated with
+    `git check-ref-format --branch` (best effort: git absent defers to the
+    later `worktree add` failure)."""
+    if not shutil.which("git"):
+        return
+    p = subprocess.run(["git", "check-ref-format", "--branch", branch],
+                       cwd=str(root), check=False,
+                       capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=30)
+    if p.returncode != 0:
+        detail = ((p.stderr or "") + (p.stdout or "")).strip()
+        raise WorktreeError(
+            f"invalid worktree branch name '{branch}'"
+            + (f": {detail}" if detail else ""))
 
 
 def _git(root: Path, args: list[str], timeout: int = 60) -> str:
@@ -145,6 +170,7 @@ def create(root, name: str, base: str = "HEAD",
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     branch = f"pedacito/{safe}"
+    _check_branch_ref(branch, root)
     branches = _git(root, ["branch", "--list", branch])
     created_branch = not branches.strip()
     try:
@@ -440,6 +466,7 @@ def create_session_worktree(
 
     dest = repo / ".pedacito" / "worktrees" / f"{safe}-{short}-{seq}"
     dest.parent.mkdir(parents=True, exist_ok=True)
+    _check_branch_ref(branch, repo)
     try:
         _git(repo, ["worktree", "add", "-b", branch, str(dest), base])
         if carried:

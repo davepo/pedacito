@@ -27,6 +27,17 @@ class BudgetExceeded(LLMError):
 
     kind = "budget"
 
+
+class BudgetExhausted(BudgetExceeded):
+    """The resolved wall-clock budget (max_minutes / max_task_seconds) ran out.
+
+    Distinct from a generic token/cost stop and from a server timeout: the
+    message starts with ``budget_exhausted`` and ``kind`` is
+    ``budget_exhausted`` so callers/reports never blame the server for a
+    remaining-budget timeout."""
+
+    kind = "budget_exhausted"
+
 class RateLimitPausedError(LLMError):
     """A hosted request should park until its rate-limit cooldown expires."""
 
@@ -99,4 +110,4 @@ class _Transient(LLMError):
         self.retry_after = retry_after
         self.rate_limited = rate_limited
 
-__all__ = ['BudgetExceeded', 'CancelledError', 'CircuitOpenError', 'ContextOverflowError', 'LLMError', 'ModelLoadError', 'RateLimitPausedError', 'RunCancelledError', 'SecretConfirmationRequired', 'TemplateError', '_Transient']
+__all__ = ['BudgetExceeded', 'BudgetExhausted', 'CancelledError', 'CircuitOpenError', 'ContextOverflowError', 'LLMError', 'ModelLoadError', 'RateLimitPausedError', 'RunCancelledError', 'SecretConfirmationRequired', 'TemplateError', '_Transient']

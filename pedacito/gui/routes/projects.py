@@ -1,0 +1,424 @@
+"""Projects routes and their domain helpers."""
+
+# ruff: noqa: F401, F403, F405
+
+from __future__ import annotations
+
+from . import get, post
+from ._context import *  # noqa: F403
+
+@post("/api/peek")
+def _peek(q, body):
+    """Profile names for a folder, without opening it: reads the config files
+    only (no model-server contact, no warnings printed)."""
+    from .. import config as config_mod
+    p = Path(str(body.get("path", ""))).expanduser()
+    if not p.is_dir():
+        return 200, {"ok": False, "detail": f"not a directory: {p}"}
+    try:
+        cfg = config_mod.load(root=p.resolve(), require_hardware=False,
+                              warn_budgets=False, use_env=False)
+    except ConfigError as e:
+        return 200, {"ok": False, "detail": str(e)}
+    return 200, {"ok": True, "profiles": sorted(cfg.profiles),
+                 "default": cfg.default_profile}
+
+@post("/api/project")
+def _project(q, body):
+    path, profile = str(body.get("path", "")), str(body.get("profile", ""))
+    if not path.strip():
+        return 400, {"ok": False, "detail": "Enter a project path."}
+    sid = str(body.get("session_id") or "").strip()
+    target_state = None
+    if sid:
+        target_state = REGISTRY.get(sid, create=False)
+        if target_state is None:
+            return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
+    return _busy_reply(jobs.spawn(
+        "project", "opening project",
+        lambda job: jobs.open_project(path, profile),
+        _target_state=target_state))
+
+def _project_root():
+    with STATE.lock:
+        return STATE.root
+
+def _effective_root() -> Path:
+    """The workspace a route should act on: the open project, or the
+    persistent per-user scratchpad when no project is open.
+
+    Session history, memory, background servers and cleanup all need a
+    directory to write to. Refusing them with "Open a project first" left the
+    GUI's own buttons dead before the user opened anything, even though Ask
+    already runs there. The scratchpad is created on demand and shared across
+    reloads, so a project-less chat keeps its memory, threads and state."""
+    root = _project_root()
+    return root if root is not None else STATE.scratchpad_path()
+
+@post("/api/project/reset")
+def _project_reset(q, body):
+    """Wipe this workspace's `.pedacito/` state exactly like `pedacito reset`:
+    running background servers are stopped first, code and `.pedacito.toml`
+    are untouched, and `reindex` rebuilds the index afterwards as a job.
+    The auto-plan file (PLAN.md) is removed too -- a fresh start must not
+    inherit the old checklist. Source files are never touched.
+
+    With no project open this resets the scratchpad instead of refusing."""
+    from .. import processes
+    with STATE.lock:
+        project_open = STATE.root is not None
+    root = _effective_root()
+    with STATE.lock:
+        busy = STATE.job is not None and STATE.job.active
+    if busy:
+        return 409, {"ok": False, "detail": "A job is running. Stop it before "
+                                            "resetting the project state."}
+    dry_run = bool(body.get("dry_run"))
+    keep_memory = bool(body.get("keep_memory"))
+    keep_config = bool(body.get("keep_config"))
+    if not dry_run:
+        ok, reason = workspace.check_maintenance_safe(
+            root, action="reset", force=bool(body.get("force")))
+        if not ok:
+            return 409, {"ok": False, "detail": reason}
+    running = [str(r.get("name")) for r in processes.list_procs(root)
+               if r.get("status") == "running"]
+    stopped: list[str] = []
+    lock_held = False
+    if not dry_run:
+        try:
+            workspace.acquire_lock(root)
+            lock_held = True
+        except workspace.ProjectBusy as e:
+            return 409, {"ok": False, "detail": str(e)}
+    try:
+        if not dry_run:
+            for name in running:
+                try:
+                    processes.stop(root, name)
+                    stopped.append(name)
+                except Exception:
+                    pass
+        try:
+            plan = workspace.reset(root, keep_memory=keep_memory,
+                                   keep_config=keep_config, dry_run=dry_run)
+        except OSError as e:
+            return 400, {"ok": False, "detail": str(e)}
+        # The auto-plan checklist rides with the session state: a reset
+        # that left PLAN.md behind would resume the old plan on the next
+        # auto run. Only a regular file directly named by the setting is
+        # removed -- never a symlink or an escaping path.
+        plan_name = str(getattr(STATE.cfg, "auto_plan_file", "") or "PLAN.md")
+        plan_name = plan_name.replace("\\", "/").strip()
+        while plan_name.startswith("./"):
+            plan_name = plan_name[2:]
+        plan_path = root / plan_name
+        plan_removed = False
+        if (plan_name and not Path(plan_name).is_absolute()
+                and ".." not in plan_name.split("/")
+                and plan_path.is_file() and not plan_path.is_symlink()):
+            if dry_run:
+                plan_removed = True
+            else:
+                try:
+                    plan_path.unlink()
+                    plan_removed = True
+                except OSError:
+                    pass
+    finally:
+        if lock_held:
+            workspace.release_lock(root)
+    out = {"ok": True, "dry_run": dry_run, "path": str(plan.get("path", "")),
+           "removed": list(plan.get("removed") or []),
+           "kept": list(plan.get("kept") or []),
+           "files": int(plan.get("files") or 0),
+           "bytes": int(plan.get("bytes") or 0),
+           "running": running, "stopped": stopped,
+           "plan_file": plan_name, "plan_removed": plan_removed}
+    cleared = ["session history"]
+    if not keep_memory:
+        cleared.append("memory")
+    if plan_removed:
+        cleared.append(plan_name)
+    joined = (", ".join(cleared[:-1]) + ", and " + cleared[-1]
+              if len(cleared) > 2 else " and ".join(cleared))
+    out["summary"] = (("Would clear" if dry_run else "Cleared")
+                      + f" {joined} — ready for a fresh start.")
+    if dry_run:
+        out["would_stop"] = running
+        return 200, out
+    with STATE.lock:
+        STATE.idx = None
+        STATE.agent = None
+        STATE.plan_path = None
+        STATE.last_backup_dir = None
+    STATE.apply_index(None)
+    STATE.reset_threads()
+    out["reindex_started"] = False
+    # A scratchpad has no project index to rebuild; `build_index` would refuse
+    # the job anyway because STATE.root is still None.
+    if body.get("reindex") and project_open:
+        job = jobs.spawn("index", "rebuilding index after reset",
+                         lambda j: jobs.build_index(j, True))
+        out["reindex_started"] = job is not None
+        if job is not None:
+            out["job"] = job.id
+    return 200, out
+
+def _memory_payload(root) -> dict:
+    from .. import memory
+    entries = [{"scope": sc, "category": cat, "text": text}
+               for sc, cat, text in memory.entries(root)]
+    return {
+        "ok": True,
+        "entries": entries,
+        "facts": memory.load_micro_facts(root),
+        "lessons": memory.load_anti_patterns(root, prune=False),
+        "promoted": memory.load_promoted_lessons(root),
+        "retired": memory.load_retired_lessons(root),
+        "project_file": str(memory.project_file(root)),
+    }
+
+@get("/api/memory")
+def _memory_get(q, body=None):
+    return 200, _memory_payload(_effective_root())
+
+@post("/api/memory")
+def _memory_post(q, body):
+    from .. import memory
+    root = _effective_root()
+    action = str(body.get("action") or "add").strip().lower()
+    out: dict = {"ok": True}
+    if action == "add":
+        stored, msg = memory.remember(
+            root, str(body.get("text") or ""),
+            category=str(body.get("category") or ""),
+            scope=str(body.get("scope") or "project"))
+        out.update(stored=stored, detail=msg)
+        if not stored:
+            out["ok"] = False
+    elif action == "forget":
+        needle = str(body.get("text") or body.get("needle") or "").strip()
+        if not needle:
+            return 400, {"ok": False, "detail": "Say which fact to forget."}
+        out["forgot"] = memory.forget(root, needle,
+                                      scope=str(body.get("scope")
+                                                or "project"))
+    elif action in ("forget_lesson", "delete_lesson"):
+        lesson_id = str(body.get("id") or body.get("lesson_id") or "").strip()
+        if not lesson_id:
+            return 400, {"ok": False, "detail": "Name the lesson to delete."}
+        out["forgot"] = memory.forget_lesson(root, lesson_id)
+    else:
+        return 400, {"ok": False, "detail": f"unknown memory action {action!r}"}
+    ok = bool(out.get("ok", True))
+    out.update(_memory_payload(root))
+    out["ok"] = ok
+    return 200, out
+
+def _skills_payload(root, task: str = "") -> dict:
+    from .. import skills
+    out: dict = {"ok": True, "skills": skills.list_skills(root)}
+    if task.strip():
+        out["matches"] = [
+            {"name": r["name"], "score": r["score"]}
+            for r in skills.select_skills(root, task)]
+    return out
+
+@get("/api/skills")
+def _skills_get(q, body=None):
+    """Every skill (bundled / user / project) with its scope badge; an
+    optional `task` query previews which checklists select_skills injects.
+
+    With no project open this reads the built-in library plus the user's
+    global folder (and any skill saved into the scratchpad project)."""
+    task = (q.get("task") or [""])[0]
+    return 200, _skills_payload(_effective_root(), str(task or ""))
+
+@post("/api/skills")
+def _skills_save(q, body):
+    """Save a custom skill: {name, description, triggers, body, scope}.
+
+    `scope` is "project" or "user"/"global". With no project open the default
+    is the user's global library; an explicit project scope saves into the
+    scratchpad project instead of refusing."""
+    from .. import skills
+    root = _project_root()
+    raw_scope = str(body.get("scope") or "").strip().lower()
+    if not raw_scope:
+        scope = "project" if root is not None else "user"
+    elif raw_scope in ("user", "global"):
+        scope = "user"
+    elif raw_scope == "project":
+        scope = "project"
+    else:
+        return 400, {"ok": False, "detail": f"unknown scope {raw_scope!r}"}
+    target_root = _effective_root() if scope == "project" else root
+    triggers = body.get("triggers") or []
+    if isinstance(triggers, str):
+        triggers = [t.strip() for t in triggers.split(",") if t.strip()]
+    try:
+        path = skills.save_skill(
+            target_root, name=str(body.get("name") or ""),
+            description=str(body.get("description") or ""),
+            triggers=[str(t) for t in triggers],
+            body=str(body.get("body") or ""), scope=scope)
+    except ValueError as e:
+        return 400, {"ok": False, "detail": str(e)}
+    out = _skills_payload(_effective_root())
+    out.update(saved=str(path), scope=scope)
+    return 200, out
+
+@post("/api/skills/draft")
+def _skills_draft(q, body):
+    """Auto-draft a skill from one sentence with the active model. Returns
+    the draft for the form; saving stays an explicit second step."""
+    from .. import skills
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        return 400, {"ok": False, "detail": "Describe what the skill should "
+                                            "teach first."}
+    with STATE.lock:
+        cfg, client, profile = STATE.cfg, STATE.client, STATE.profile_request
+    if client is None:
+        # Project-less GUI: draft on the profile selected in the topbar.
+        from .. import config as config_mod
+        from ..llm import LLMClient
+        try:
+            cfg = config_mod.load(root=None, profile=profile or None,
+                                  require_hardware=False, warn_budgets=False,
+                                  upgrade_user_config=False)
+            client = LLMClient(cfg)
+        except (ConfigError, OSError, ValueError) as e:
+            return 400, {"ok": False,
+                         "detail": f"No model configured for drafting: {e}"}
+    try:
+        draft = skills.draft_skill_with_llm(client, prompt)
+    except Exception as e:
+        return 200, {"ok": False, "detail": f"draft failed: {e}"}
+    return 200, {"ok": True, "draft": draft}
+
+@post("/api/skills/delete")
+def _skills_delete(q, body):
+    """Delete a custom skill (built-ins are immutable). A project-scope
+    delete falls back to the scratchpad when no project is open."""
+    from .. import skills
+    root = _project_root()
+    name = str(body.get("name") or "")
+    raw_scope = str(body.get("scope") or "").strip().lower()
+    if not raw_scope:
+        scope = "project" if root is not None else "user"
+    elif raw_scope in ("user", "global"):
+        scope = "user"
+    elif raw_scope == "project":
+        scope = "project"
+    else:
+        return 400, {"ok": False, "detail": f"unknown scope {raw_scope!r}"}
+    target_root = _effective_root() if scope == "project" else root
+    try:
+        deleted = skills.delete_skill(target_root, name, scope=scope)
+    except ValueError as e:
+        return 400, {"ok": False, "detail": str(e)}
+    if not deleted:
+        detail = (f"'{name}' is a built-in skill and cannot be deleted."
+                  if name.strip().lower() in skills.BUILTIN_SKILLS
+                  else f"No {scope} skill named '{name}' to delete.")
+        return 400, {"ok": False, "detail": detail}
+    out = _skills_payload(_effective_root())
+    out["deleted"] = name
+    return 200, out
+
+@post("/api/project/check")
+def _project_check(q, body):
+    """Run one on-demand project check: diagnose, webcheck or domcheck."""
+    from .. import domcheck, diagnostics, webcheck
+    root = _project_root()
+    if root is None:
+        return 409, {"ok": False, "detail": "Open a project first."}
+    kind = str(body.get("kind") or "").strip().lower()
+    with STATE.lock:
+        cfg = STATE.cfg
+    cfg = cfg if cfg is not None else _how_config()
+    if kind == "diagnose":
+        passed, report = diagnostics.run(root, cfg)
+        return 200, {"ok": True, "kind": kind, "passed": bool(passed),
+                     "report": report, "findings": []}
+    if kind == "webcheck":
+        files = body.get("files")
+        found = webcheck.run(root, files=list(files)
+                             if isinstance(files, list) and files else None)
+        rows = [{"rel": f.rel, "line": f.line, "message": f.message,
+                 "peer": f.peer} for f in found[:500]]
+        report = "\n".join(str(f) for f in found[:500])
+        if len(found) > 500:
+            report += f"\n[... {len(found) - 500} more finding(s)]"
+        if not report:
+            report = ("no web contract problems found (looked at every "
+                      ".html/.js outside node_modules and friends)")
+        return 200, {"ok": True, "kind": kind, "passed": not found,
+                     "report": report, "findings": rows,
+                     "count": len(found)}
+    if kind == "domcheck":
+        entry = str(body.get("entry") or getattr(cfg, "dom_entry", "") or "")
+        try:
+            timeout = int(body.get("timeout")
+                          or getattr(cfg, "dom_timeout", 45) or 45)
+        except (TypeError, ValueError):
+            timeout = 45
+        res = domcheck.check(root, entry=entry, timeout=timeout)
+        rows = [{"kind": f.kind, "severity": f.severity,
+                 "message": f.message} for f in res.findings]
+        report = (res.error
+                  or "\n".join(str(f) for f in res.findings)
+                  or "no DOM problems found (page loaded cleanly)")
+        return 200, {"ok": True, "kind": kind, "passed": bool(res.ok),
+                     "entry": res.entry, "error": res.error,
+                     "report": report, "findings": rows}
+    return 400, {"ok": False, "detail":
+                 "kind must be diagnose, webcheck or domcheck"}
+
+@post("/api/project/prune")
+def _project_prune(q, body):
+    """Retention for sessions, backups, events and log.txt.
+
+    With no project open this prunes the scratchpad workspace."""
+    root = _effective_root()
+    with STATE.lock:
+        cfg = STATE.cfg
+    cfg = cfg if cfg is not None else _how_config()
+
+    def _int(key, fallback):
+        raw = body.get(key)
+        if raw in (None, ""):
+            return int(getattr(cfg, key, fallback) or 0)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise ConfigError(f"{key} must be a whole number")
+        if value < 0:
+            raise ConfigError(f"{key} must be zero or greater")
+        return value
+
+    keep_sessions = _int("keep_sessions", 0)
+    keep_backups = _int("keep_backups", 0)
+    dry_run = bool(body.get("dry_run"))
+    if not dry_run:
+        ok, reason = workspace.check_maintenance_safe(
+            root, action="prune", force=bool(body.get("force")))
+        if not ok:
+            return 409, {"ok": False, "detail": reason}
+    removed = workspace.prune(
+        root, keep_sessions, keep_backups,
+        int(getattr(cfg, "keep_events", 20) or 0),
+        int(getattr(cfg, "log_max_bytes", 2_000_000) or 0),
+        dry_run=dry_run)
+    verb = "would remove" if dry_run else "removed"
+    return 200, {
+        "ok": True, "dry_run": dry_run, "removed": removed,
+        "keep_sessions": keep_sessions, "keep_backups": keep_backups,
+        "summary": (f"{verb}: {removed['sessions']} session(s), "
+                    f"{removed['backups']} backup snapshot(s), "
+                    f"{removed['events']} event file(s), "
+                    f"{removed['log_bytes']:,} byte(s) of log.txt"),
+    }
+

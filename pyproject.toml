@@ -1,6 +1,6 @@
 [project]
 name = "pedacito"
-version = "0.8.0"
+version = "0.8.6"
 description = "Local-first AI coding harness and multi-model specialist orchestrator"
 readme = "README.md"
 requires-python = ">=3.11"   # tomllib
@@ -21,7 +21,8 @@ dependencies = [
     "tree-sitter>=0.23,<0.26",
     # Grammars for JS/TS, Go, Rust, Java, C/C++, C#, Ruby, and more, loaded
     # through get_parser() in pedacito/chunker_ts.py.
-    "tree-sitter-language-pack>=1.0",
+    # 2.0.0 removed get_parser(), which the pinned tree-sitter<0.26 still needs; keep the ceiling.
+    "tree-sitter-language-pack>=1.0,<2.0",
     # Runs the holdout rubric and the generated projects' tests (`pytest -q`
     # in pedacito/benchmarks.py and the verify/repair loop).
     "pytest>=8",
@@ -54,15 +55,15 @@ browser = ["playwright>=1.40"]
 keyring = ["keyring>=25"]
 # Optional local speech recognition. Imported only by pedacito.voice at use time.
 voice = ["faster-whisper>=1.0"]
-# Optional native desktop shell (pywebview) for `pedacito gui`: wraps the same
-# local web GUI in an OS WebView window with native file pickers and pop-outs.
-# Lazy-imported; `pedacito gui` falls back to the browser GUI when unavailable.
-desktop = [
-    "pywebview>=5.0",
-    "pywebview[qt]>=5.0; sys_platform == 'linux'",
-]
-desktop-qt = ["pywebview[qt]>=5.0"]
-desktop-gtk = ["pywebview[gtk]>=5.0"]
+# Optional CPU semantic routing (pedacito.semantic_router): static embeddings
+# via model2vec + numpy, zero GPU VRAM. Imported only inside the router loader,
+# never by the offline core; weights are pre-cached on demand for offline use.
+router = ["model2vec>=0.3", "numpy>=1.24"]
+# Optional native desktop shell (PySide6 / QtWebEngine) for `pedacito gui`:
+# wraps the same local web GUI in a native OS window with native file pickers
+# and pop-outs. Lazy-imported; `pedacito gui` falls back to the browser GUI
+# when unavailable.
+desktop = ["PySide6>=6.7"]
 # Every optional feature in one step: vision + browser + keyring.
 full = ["Pillow>=10", "playwright>=1.40", "keyring>=25"]
 # Optional fine-tuning backends; none are imported by the offline core.
@@ -106,13 +107,28 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["pedacito", "pedacito.cli", "pedacito.config", "pedacito.gui", "pedacito.llm", "pedacito.loop", "pedacito.sdk", "pedacito.tui"]
+packages = [
+    "pedacito",
+    "pedacito.cli",
+    "pedacito.config",
+    "pedacito.edits",
+    "pedacito.gui",
+    "pedacito.gui.routes",
+    "pedacito.llm",
+    "pedacito.llm.transports",
+    "pedacito.loop",
+    "pedacito.loop.phases",
+    "pedacito.sdk",
+    "pedacito.tools",
+    "pedacito.tui",
+]
 include-package-data = false
 
 # The browser GUI's page, stylesheet and scripts are served from the package.
 [tool.setuptools.package-data]
 "pedacito.gui" = ["static/*", "static/views/*", "static/icons/*"]
-"pedacito" = ["locales/*.json", "starter_packs/**/*"]
+"pedacito" = ["locales/*.json", "starter_packs/**/*", "data/how/*.json",
+              "data/routing_benchmark_en_es.json"]
 
 # `pedacito how` reads these files at runtime. Keep them in a normal
 # (non-editable) install as well as in a checkout. The modular guides keep

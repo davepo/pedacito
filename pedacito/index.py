@@ -22,8 +22,10 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import logging
 import os
 import re
+import sqlite3
 import sys
 import threading
 import unicodedata
@@ -36,6 +38,12 @@ from .imports import raw_imports
 from .llm import LLMError, ModelLoadError, estimate_tokens
 from .references import chunk_reference
 from .select import CODE_EXTS, PY_EXTS, REFERENCE_EXTS, Matcher, select
+
+logger = logging.getLogger(__name__)
+_BEST_EFFORT_ERRORS = (
+    OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+    ImportError, SyntaxError, sqlite3.Error,
+)
 
 INDEX_DIR = ".pedacito"
 CACHE_FILE = "summaries.json"
@@ -251,6 +259,12 @@ class Index:
                  file_imports: dict[str, list[str]] | None = None):
         """Build an Index in memory from a flat list of chunks. Prefer
         `build()` or `Index.load()`."""
+        # WP-8102: one reentrant lock guards every mutation, derived-cache
+        # build, and read so daemon, GUI tabs, ACP sessions and IndexWatcher
+        # can share an Index without corrupting its lookup tables. Lock
+        # ordering: Index._lock may be held while opening an IndexStore, but
+        # never the reverse, so it cannot deadlock against the store.
+        self._lock = threading.RLock()
         self.root = root
         self.chunks = chunks
         self.file_summaries = file_summaries or {}
@@ -332,19 +346,23 @@ class Index:
     def files(self) -> list[str]:
         """All indexed file paths (relative to root), sorted. The cached list
         is shared: callers must not mutate it."""
-        if self._files_sorted is None:
-            self._files_sorted = sorted(f for f, v in self._by_file.items() if v)
-        return self._files_sorted
+        with self._lock:
+            if self._files_sorted is None:
+                self._files_sorted = sorted(
+                    f for f, v in self._by_file.items() if v)
+            return self._files_sorted
 
     def in_file(self, rel: str) -> list[Chunk]:
         """All chunks belonging to one file, in line order."""
-        return self._by_file.get(rel, [])
+        with self._lock:
+            return self._by_file.get(rel, [])
 
     def top_level(self, rel: str) -> list[Chunk]:
         """A file's top-level definitions (never methods), as named on a file
         card."""
-        return [c for c in self.in_file(rel)
-                if c.kind in ("function", "class", "classheader")]
+        with self._lock:
+            return [c for c in self._by_file.get(rel, [])
+                    if c.kind in ("function", "class", "classheader")]
 
     # ----------------------------------------------------------- mutation
     def replace_file(self, rel: str, new_chunks: list[Chunk],
@@ -352,33 +370,35 @@ class Index:
         """Swap one file's chunks for `new_chunks` in place (O(that file),
         plus one pass over the chunk list), keeping every lookup table, the
         BM25 index and the generation counter in step."""
-        old = self._by_file.pop(rel, [])
-        if old:
-            self._uncache_chunks(old)
-            dead = {id(c) for c in old}
-            self.chunks[:] = [c for c in self.chunks if id(c) not in dead]
-        if self._bm25 is not None:
-            self._bm25.remove_file(rel)
-        if new_chunks:
-            self.chunks.extend(new_chunks)
-            self._by_file[rel] = sorted(new_chunks, key=lambda c: c.start)
-            self._cache_chunks(new_chunks)
+        with self._lock:
+            old = self._by_file.pop(rel, [])
+            if old:
+                self._uncache_chunks(old)
+                dead = {id(c) for c in old}
+                self.chunks[:] = [c for c in self.chunks if id(c) not in dead]
             if self._bm25 is not None:
-                self._bm25.add(new_chunks)
-        if imports is not None:
-            self.file_imports[rel] = imports
-        elif not new_chunks:
-            self.file_imports.pop(rel, None)
-        self.file_summaries.pop(rel, None)
-        self._files_sorted = None
-        self.generation += 1
+                self._bm25.remove_file(rel)
+            if new_chunks:
+                self.chunks.extend(new_chunks)
+                self._by_file[rel] = sorted(new_chunks, key=lambda c: c.start)
+                self._cache_chunks(new_chunks)
+                if self._bm25 is not None:
+                    self._bm25.add(new_chunks)
+            if imports is not None:
+                self.file_imports[rel] = imports
+            elif not new_chunks:
+                self.file_imports.pop(rel, None)
+            self.file_summaries.pop(rel, None)
+            self._files_sorted = None
+            self.generation += 1
 
     def forget(self, rel: str) -> None:
         """Remove a file from the index (chunks, summary, hash, stat)."""
-        self.replace_file(rel, [])
-        self.file_summaries.pop(rel, None)
-        self.file_hashes.pop(rel, None)
-        self.file_stats.pop(rel, None)
+        with self._lock:
+            self.replace_file(rel, [])
+            self.file_summaries.pop(rel, None)
+            self.file_hashes.pop(rel, None)
+            self.file_stats.pop(rel, None)
 
     def stale(self) -> tuple[list[str], list[str]]:
         """Return (changed, missing): files whose content hash no longer
@@ -388,52 +408,57 @@ class Index:
         without hashing. When only the stat differs (a touch) the file is
         hashed and, if unchanged, its stat entry is refreshed and
         `stats_refreshed` is set."""
-        changed, missing = [], []
-        self.stats_refreshed = False
-        for rel in self.files:
-            p = self.root / rel
-            if not p.exists():
-                missing.append(rel)
-                continue
-            stat_now = file_stat(p)
-            if stat_now is not None and self.file_stats.get(rel) == stat_now:
-                continue                    # untouched since indexing
-            known = self.file_hashes.get(rel)
-            if known and file_hash(p) != known:
-                changed.append(rel)
-            elif stat_now is not None and self.file_stats.get(rel) != stat_now:
-                self.file_stats[rel] = stat_now
-                self.stats_refreshed = True
-        return changed, missing
+        with self._lock:
+            changed, missing = [], []
+            self.stats_refreshed = False
+            for rel in self.files:
+                p = self.root / rel
+                if not p.exists():
+                    missing.append(rel)
+                    continue
+                stat_now = file_stat(p)
+                if stat_now is not None and self.file_stats.get(rel) == stat_now:
+                    continue                    # untouched since indexing
+                known = self.file_hashes.get(rel)
+                if known and file_hash(p) != known:
+                    changed.append(rel)
+                elif stat_now is not None and self.file_stats.get(rel) != stat_now:
+                    self.file_stats[rel] = stat_now
+                    self.stats_refreshed = True
+            return changed, missing
 
     def is_reference(self, rel: str) -> bool:
         """Whether a file was indexed structurally (reference file) rather
         than as parsed code."""
-        return all(c.kind == "reference" for c in self.in_file(rel))
+        with self._lock:
+            return all(c.kind == "reference" for c in self._by_file.get(rel, []))
 
     @property
     def code_files(self) -> list[str]:
         """Indexed files that were parsed as code, sorted."""
-        return [f for f in self.files if not self.is_reference(f)]
+        with self._lock:
+            return [f for f in self.files if not self.is_reference(f)]
 
     @property
     def reference_files(self) -> list[str]:
         """Indexed files that are reference material, sorted."""
-        return [f for f in self.files if self.is_reference(f)]
+        with self._lock:
+            return [f for f in self.files if self.is_reference(f)]
 
     def resolve_file(self, name: str) -> str | None:
         """Resolve a user- or model-typed file reference ('db.py',
         'src/db.py', 'src\\db.py', or the exact indexed path) to the exact
         path stored in the index, or None if no match."""
-        n = fileio.normalise_rel(name)
-        if not n:
+        with self._lock:
+            n = fileio.normalise_rel(name)
+            if not n:
+                return None
+            if n in self._by_file and self._by_file[n]:
+                return n
+            for f in self.files:
+                if f.endswith("/" + n) or Path(f).name == n:
+                    return f
             return None
-        if n in self._by_file and self._by_file[n]:
-            return n
-        for f in self.files:
-            if f.endswith("/" + n) or Path(f).name == n:
-                return f
-        return None
 
     def find_symbol(self, symbol: str) -> list[Chunk]:
         """Find chunk(s) matching a symbol name: exact qualname match first,
@@ -441,17 +466,18 @@ class Index:
         class that was indexed whole) the owning class. Lookups hit the
         prebuilt dicts from _build_symbol_caches."""
         s = symbol.strip()
-        hits = self._by_qualname.get(s)
-        if hits:
-            return list(hits)
-        # suffix map: every dotted suffix of every lower-cased qualname.
-        # Small classes are indexed whole, so a bare method name won't match
-        # a qualname; fall back to the class that declares it.
-        hits = self._by_suffix.get(s.lower())
-        if hits:
-            return list(hits)
-        base = s.split(".")[-1]
-        return [c for c in self.chunks if base in c.members]
+        with self._lock:
+            hits = self._by_qualname.get(s)
+            if hits:
+                return list(hits)
+            # suffix map: every dotted suffix of every lower-cased qualname.
+            # Small classes are indexed whole, so a bare method name won't match
+            # a qualname; fall back to the class that declares it.
+            hits = self._by_suffix.get(s.lower())
+            if hits:
+                return list(hits)
+            base = s.split(".")[-1]
+            return [c for c in self.chunks if base in c.members]
 
     def callers_of(self, symbol: str) -> list[Chunk]:
         """Chunks whose call list contains this symbol's bare name. An
@@ -467,41 +493,45 @@ class Index:
         ones after reading the actual call line."""
         s = symbol.strip()
         base = s.split(".")[-1]
-        bare = list(self._by_call.get(base, []))
-        if "." not in s:
-            return bare
-        exact = list(self._by_call.get(s, []))
-        seen = {id(c) for c in exact}
-        return exact + [c for c in bare if id(c) not in seen]
+        with self._lock:
+            bare = list(self._by_call.get(base, []))
+            if "." not in s:
+                return bare
+            exact = list(self._by_call.get(s, []))
+            seen = {id(c) for c in exact}
+            return exact + [c for c in bare if id(c) not in seen]
 
     # ------------------------------------------------- derived structures
     def imports_of(self, rel: str) -> list[str]:
         """Full import specifiers of one file (lazy for older indexes)."""
-        got = self.file_imports.get(rel)
-        if got is None:
-            try:
-                got = raw_imports(rel, fileio.read_text(self.root / rel))
-            except OSError:
-                got = []
-            self.file_imports[rel] = got
-        return got
+        with self._lock:
+            got = self.file_imports.get(rel)
+            if got is None:
+                try:
+                    got = raw_imports(rel, fileio.read_text(self.root / rel))
+                except OSError:
+                    got = []
+                self.file_imports[rel] = got
+            return got
 
     @property
     def bm25(self):
         """BM25 over the units, built on first use and kept in step."""
-        if self._bm25 is None:
-            from .search import BM25Index
-            self._bm25 = BM25Index(self.chunks)
-        return self._bm25
+        with self._lock:
+            if self._bm25 is None:
+                from .search import BM25Index
+                self._bm25 = BM25Index(self.chunks)
+            return self._bm25
 
     @property
     def graph(self):
         """The import/call graph, rebuilt only when the index changed."""
-        if self._graph is None or self._graph_gen != self.generation:
-            from .graph import Graph
-            self._graph = Graph(self)
-            self._graph_gen = self.generation
-        return self._graph
+        with self._lock:
+            if self._graph is None or self._graph_gen != self.generation:
+                from .graph import Graph
+                self._graph = Graph(self)
+                self._graph_gen = self.generation
+            return self._graph
 
     def callers_ranked(self, symbol: str, def_file: str | None
                        ) -> tuple[list[Chunk], list[Chunk]]:
@@ -509,15 +539,17 @@ class Index:
         when its file is the definition's own file or imports it (so the bare
         name can really refer to it); a bare-name match from an unrelated file
         is approximate -- two different `run()` methods look identical by name."""
-        callers = self.callers_of(symbol)
-        if not def_file:
-            return callers, []
-        try:
-            near = set(self.graph.importers_of(def_file)) | {def_file}
-        except Exception:
-            return callers, []
-        sure = [c for c in callers if c.file in near]
-        return sure, [c for c in callers if c.file not in near]
+        with self._lock:
+            callers = self.callers_of(symbol)
+            if not def_file:
+                return callers, []
+            try:
+                near = set(self.graph.importers_of(def_file)) | {def_file}
+            except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+                logger.debug("Could not read importers for %s: %s", def_file, exc)
+                return callers, []
+            sure = [c for c in callers if c.file in near]
+            return sure, [c for c in callers if c.file not in near]
 
     def importers_of(self, rel: str) -> list[str]:
         """Indexed files that import `rel`, from the resolved import graph
@@ -527,14 +559,15 @@ class Index:
     def hydrate(self, c: Chunk) -> Chunk:
         """Fill a chunk's source from disk on demand (loaded indexes keep only
         signatures and summaries in memory)."""
-        if c.source or c.kind == "reference":
+        with self._lock:
+            if c.source or c.kind == "reference":
+                return c
+            try:
+                lines = fileio.read_lines_cached(self.root / c.file)
+            except OSError:
+                return c
+            c.source = "\n".join(lines[c.start - 1: c.end])
             return c
-        try:
-            lines = fileio.read_lines_cached(self.root / c.file)
-        except OSError:
-            return c
-        c.source = "\n".join(lines[c.start - 1: c.end])
-        return c
 
     # ----------------------------------------------------------- rendering
     def render_files(self, line_ranges: bool = True) -> str:
@@ -546,12 +579,13 @@ class Index:
     def _test_maps(self) -> tuple[dict, dict]:
         """({(stem, family): [modules]}, {(stem, family): [tests]}) for the
         cards' `tested by:` / `tests:` links, across languages."""
-        key = ("tests", self.generation)
-        hit = self._map_cache.get(key)
-        if hit is None:
-            hit = testlinks.build_maps(self.files)
-            self._map_cache[key] = hit
-        return hit
+        with self._lock:
+            key = ("tests", self.generation)
+            hit = self._map_cache.get(key)
+            if hit is None:
+                hit = testlinks.build_maps(self.files)
+                self._map_cache[key] = hit
+            return hit
 
     @staticmethod
     def _test_link(rel: str, mods: dict, tests: dict) -> tuple[str, str] | None:
@@ -880,47 +914,50 @@ class Index:
     # --------------------------------------------------------- persistence
     def close(self) -> None:
         """Release an open SQLite backing store, if any (idempotent)."""
-        store = getattr(self, "_store", None)
-        if store is not None:
-            try:
-                store.close()
-            finally:
-                self._store = None
+        with self._lock:
+            store = getattr(self, "_store", None)
+            if store is not None:
+                try:
+                    store.close()
+                finally:
+                    self._store = None
 
     def _store_records(self) -> "list[dict]":
         """One ``IndexStore.upsert_files_batch`` record per indexed file."""
-        records: list[dict] = []
-        for rel in self.files:
-            st = self.file_stats.get(rel) or [0, 0]
-            records.append({
-                "rel": rel,
-                "chunks": self._by_file.get(rel, []),
-                "file_hash": self.file_hashes.get(rel, ""),
-                "mtime_ns": st[0],
-                "size": st[1],
-                "imports": self.file_imports.get(rel, []),
-                "file_summary": self.file_summaries.get(rel, ""),
-                "is_reference": self.is_reference(rel),
-            })
-        return records
+        with self._lock:
+            records: list[dict] = []
+            for rel in self.files:
+                st = self.file_stats.get(rel) or [0, 0]
+                records.append({
+                    "rel": rel,
+                    "chunks": self._by_file.get(rel, []),
+                    "file_hash": self.file_hashes.get(rel, ""),
+                    "mtime_ns": st[0],
+                    "size": st[1],
+                    "imports": self.file_imports.get(rel, []),
+                    "file_summary": self.file_summaries.get(rel, ""),
+                    "is_reference": self.is_reference(rel),
+                })
+            return records
 
     def save(self) -> Path:
         """Write the index to ``.pedacito/index.db`` (SQLite WAL + FTS5) under
         the project root. The legacy ``.pedacito/index.json`` blob is retired:
         SQLite is now the sole persistence format, so a store failure must
         propagate (there is no JSON fallback to lean on)."""
-        records = self._store_records()
-        current_files = {r["rel"] for r in records}
-        with index_store.IndexStore(self.root) as store:
-            for old_rel in store.list_files():
-                if old_rel not in current_files:
-                    store.remove_file(old_rel)
-            store.upsert_files_batch(records)
-        try:
-            (self.root / INDEX_DIR / INDEX_FILE).unlink(missing_ok=True)
-        except OSError:
-            pass
-        return self.root / INDEX_DIR / index_store.INDEX_DB_FILE
+        with self._lock:
+            records = self._store_records()
+            current_files = {r["rel"] for r in records}
+            with index_store.IndexStore(self.root) as store:
+                for old_rel in store.list_files():
+                    if old_rel not in current_files:
+                        store.remove_file(old_rel)
+                store.upsert_files_batch(records)
+            try:
+                (self.root / INDEX_DIR / INDEX_FILE).unlink(missing_ok=True)
+            except OSError:
+                pass
+            return self.root / INDEX_DIR / index_store.INDEX_DB_FILE
 
     @classmethod
     def load(cls, root: Path) -> "Index | None":
@@ -947,7 +984,8 @@ class Index:
             with index_store.IndexStore(root) as store:
                 meta = store.get_all_file_meta()
                 chunks = store.get_all_chunks()
-        except Exception:
+        except _BEST_EFFORT_ERRORS as exc:
+            logger.debug("Could not load index from %s: %s", root, exc)
             return None
         return cls(
             root,
@@ -1012,12 +1050,31 @@ def cache_models(cache: dict) -> dict[str, int]:
 
 # (path, mtime_ns, size) -> parsed cache. `reindex_file` runs per file in hot
 # loops; re-reading and re-parsing summaries.json each time was quadratic.
+# WP-8102: the process-global memo is capped so a long-running daemon/GUI that
+# opens many projects never leaks one parsed summary dict per project.
 _cache_memo: dict[str, tuple[tuple, dict]] = {}
 _cache_lock = threading.Lock()
+_CACHE_MEMO_MAX = 64
 
 
 def _cache_path(root: Path) -> Path:
     return root / INDEX_DIR / CACHE_FILE
+
+
+def _evict_cache_memo(path: Path | None = None) -> None:
+    """Drop one memoised summary cache (or all of them) from the process
+    global. Called on project/session close so a long-lived process does not
+    hold every project's parsed summaries.json in memory."""
+    with _cache_lock:
+        if path is None:
+            _cache_memo.clear()
+            return
+        _cache_memo.pop(str(path), None)
+
+
+def close_cache(root: Path) -> None:
+    """Release the memoised summary cache for `root` (session/project close)."""
+    _evict_cache_memo(_cache_path(root))
 
 
 def _load_cache(root: Path) -> dict:
@@ -1041,6 +1098,12 @@ def _load_cache(root: Path) -> dict:
     except (json.JSONDecodeError, OSError):
         data = {}
     with _cache_lock:
+        # Bound growth: when the memo is full, evict the first (oldest) entry.
+        if len(_cache_memo) >= _CACHE_MEMO_MAX and str(p) not in _cache_memo:
+            try:
+                _cache_memo.pop(next(iter(_cache_memo)))
+            except (StopIteration, KeyError):
+                pass
         _cache_memo[str(p)] = (stamp, data)
     return data
 
@@ -1250,10 +1313,11 @@ def _chunk_with_imports(rel: str, path: Path, cfg, raw: bytes | None = None
                 cfg.max_unit_lines, cfg.max_unit_chars,
                 cfg.max_unit_tokens, cfg.unit_overlap_lines)),
                 raw_imports(rel, src))
-        except Exception:
+        except _BEST_EFFORT_ERRORS as exc:
             # A missing grammar / failed download / unsafe tree-sitter version
             # must not crash `pedacito index` or `pedacito new`: degrade to
             # whole-file reference chunking (one concise warning per language).
+            logger.debug("Structural chunking failed for %s: %s", suffix, exc)
             _ts_fallback_warn(suffix)
     return _unique_qualnames(chunk_reference(rel, path,
                                              cfg.max_reference_bytes)), []
@@ -1273,7 +1337,8 @@ def _ts_fallback_warn(suffix: str) -> None:
               f"chunking them as whole-file references (install "
               f"tree-sitter-language-pack to restore structural chunking)",
               file=sys.stderr)
-    except Exception:
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.debug("Could not emit tree-sitter fallback warning: %s", exc)
         pass
 
 
@@ -1479,6 +1544,10 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
             imports_by_file[rel] = imps
         except SyntaxError as e:
             print(f"[skip] {rel}: syntax error line {e.lineno}", file=sys.stderr)
+        except (OSError, UnicodeError) as e:
+            # WP-8102: one locked (Windows sharing violation) or undecodable
+            # file must skip with a warning, never abort the entire build.
+            print(f"[skip] {rel}: could not be read ({e})", file=sys.stderr)
         hashes_by_rel[rel] = (
             hashlib.sha256(raw).hexdigest()[:16] if raw is not None
             else file_hash(f)
@@ -1563,13 +1632,15 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
     return idx
 
 
-def reindex_file(index: Index, rel: str, cfg, save: bool = True) -> Index:
-    """Re-chunk one changed file and update `index` IN PLACE (returned for
-    call-site compatibility). Summaries carry over by content hash; a changed
-    unit that has no cached summary keeps its OLD summary (matched by
-    qualname) flagged stale until `refresh_summaries` replaces it, instead of
-    going blank. Pass save=False when batching several reindexes and saving
-    once.
+def _reindex_file_into(index: Index, rel: str, cfg) -> bool:
+    """Re-chunk one file into `index` IN PLACE, returning True on success.
+
+    Summaries carry over by content hash; a changed unit that has no cached
+    summary keeps its OLD summary (matched by qualname) flagged stale until
+    `refresh_summaries` replaces it, instead of going blank. Returns False
+    (and leaves the index stale) when the file cannot be read/parsed or is a
+    sensitive path, so callers like ``IndexWatcher`` can skip persisting a
+    stale entry as fresh.
 
     Secret/credential files (`security.is_sensitive_path`) are NEVER folded
     in -- an explicitly approved read may show a file to the model for this
@@ -1579,9 +1650,7 @@ def reindex_file(index: Index, rel: str, cfg, save: bool = True) -> Index:
     if security.is_sensitive_path(Path(root) / rel):
         if rel in index.files:            # an older index leaked one in: drop it
             index.forget(rel)
-            if save:
-                index.save()
-        return index
+        return False
     path = root / rel
     suffix = path.suffix.lower()
     raw: bytes | None = None
@@ -1589,33 +1658,63 @@ def reindex_file(index: Index, rel: str, cfg, save: bool = True) -> Index:
         if suffix in PY_EXTS or _ts_available_for(suffix):
             raw = path.read_bytes()
         new, imports = _chunk_with_imports(rel, path, cfg, raw=raw)
-    except (SyntaxError, OSError) as e:
+    except (SyntaxError, OSError, UnicodeError) as e:
         print(f"[warn] {rel} could not be re-indexed ({e}); index left stale",
               file=sys.stderr)
-        return index
+        return False
     cache = _load_cache(root)
     old_by_name = {c.qualname: c.summary for c in index.in_file(rel)
                    if c.summary}
-    for c in new:
-        if c.sha in cache:
-            c.summary = _entry(cache[c.sha])[0]
-            index.stale_summaries.discard(c.key)
-        else:
-            inherited = old_by_name.get(c.qualname, "")
-            c.summary = inherited
-            if inherited and needs_summary(c, cfg):
-                index.stale_summaries.add(c.key)
-    index.replace_file(rel, new, imports)
-    index.file_hashes[rel] = (
-        hashlib.sha256(raw).hexdigest()[:16] if raw is not None
-        else file_hash(path)
-    )
+    digest = (hashlib.sha256(raw).hexdigest()[:16] if raw is not None
+              else file_hash(path))
     st = file_stat(path)
-    if st is not None:
-        index.file_stats[rel] = st
-    else:
-        index.file_stats.pop(rel, None)
-    if save:
+    # WP-8102: the whole in-memory mutation is one critical section so a
+    # concurrent reader/watcher never observes a half-updated file.
+    with index._lock:
+        for c in new:
+            if c.sha in cache:
+                c.summary = _entry(cache[c.sha])[0]
+                index.stale_summaries.discard(c.key)
+            else:
+                inherited = old_by_name.get(c.qualname, "")
+                c.summary = inherited
+                if inherited and needs_summary(c, cfg):
+                    index.stale_summaries.add(c.key)
+        index.replace_file(rel, new, imports)
+        index.file_hashes[rel] = digest
+        if st is not None:
+            index.file_stats[rel] = st
+        else:
+            index.file_stats.pop(rel, None)
+    return True
+
+
+def reindex_file(index: Index, rel: str, cfg, save: bool = True) -> Index:
+    """Re-chunk one changed file and update `index` IN PLACE (returned for
+    call-site compatibility). Pass save=False when batching several reindexes
+    and saving once (see ``reindex_files``)."""
+    ok = _reindex_file_into(index, rel, cfg)
+    if ok and save:
+        index.save()
+    return index
+
+
+def reindex_files(index: Index, rels, cfg, *, save: bool = True) -> Index:
+    """Re-chunk several changed files and save ONCE (O(total files), not O(N)
+    full-index rewrites). Each file re-indexes in place with ``save=False``;
+    files that fail to parse or read are skipped with a warning (their stale
+    entries are left as-is, exactly like ``reindex_file``). Returns the index
+    for call-site compatibility."""
+    rels = list(rels or [])
+    for rel in rels:
+        try:
+            _reindex_file_into(index, rel, cfg)
+        except _BEST_EFFORT_ERRORS as exc:
+            # A transient read/parse failure leaves one file stale but must
+            # never abort the batch.
+            logger.debug("Could not reindex %s: %s", rel, exc)
+            continue
+    if save and rels:
         index.save()
     return index
 

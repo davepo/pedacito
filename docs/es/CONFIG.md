@@ -149,6 +149,10 @@ y las etiquetas de esquema del Theme Manager la escriben ambos. Un navegador sin
 sigue el tema seleccionado en el Theme Manager o en la TUI (`themes.json`); las paletas personalizadas se
 guardan allí también. Una preferencia guardada que nombra un preajuste heredado eliminado recurre a `slate`.
 
+La etiqueta Active del Theme Manager sigue a `gui_theme` siempre que se pinta un esquema nativo de CSS; un `/theme` elegido en la TUI no puede cambiarla.
+
+**Alto contraste (cualquier tema).** `gui_high_contrast = true` (o el interruptor Alto contraste en Settings o en el Theme Manager, o `/theme high-contrast on` en la TUI) aplica una transformación WCAG AAA a la paleta activa: las superficies se acercan al negro o al blanco, cada color de texto (`text`, `muted`, `accent`, `success`, `warning`, `danger`) alcanza 7:1 frente a las tres superficies, el borde alcanza 3:1 y los anillos de foco pasan a un contorno nítido de 2px. La TUI lee el mismo interruptor desde `themes.json`, así que ambas interfaces coinciden.
+
 ### Crea un esquema personalizado
 
 Los esquemas personalizados viven en `themes.json`, junto a tu configuración de usuario. Puedes crear uno desde el
@@ -346,10 +350,9 @@ nuestra, y se deja en paz.
 
 ## Caché KV de prefijo persistente y decodificación especulativa
 
-Tres aceleraciones optativas se apoyan en las claves de inferencia local anteriores, y todas
-quedan desactivadas hasta que las actives (`kv_cache_persist = false`, `draft_model = ""`
-y `prefix_affinity_routing = false` por defecto), de modo que una instalación predeterminada se
-comporta exactamente igual que antes:
+La aceleración optativa que se apoya en las claves de inferencia local anteriores
+queda desactivada hasta que la actives (`kv_cache_persist = false` por defecto), de modo que
+una instalación predeterminada se comporta exactamente igual que antes:
 
 - `kv_cache_persist = true` pide a un servidor llama.cpp que guarde su caché KV del slot
   (`POST /slots/{id}?action=save`) bajo un nombre de archivo derivado del SHA-256 del prefijo
@@ -358,13 +361,13 @@ comporta exactamente igual que antes:
   arranca en caliente reproduciendo el prefijo de mapa/tarea en caché en lugar de
   re-prefillarlo. Cada llamada está limitada en el tiempo y es de mejor esfuerzo: un servidor
   sin la API de slots se omite en silencio.
-- `draft_model` (con un `draft_profile` opcional que nombra el perfil o servidor que lo
-  sirve) activa la decodificación especulativa: un modelo borrador pequeño propone tokens que
-  el objetivo verifica. Pedacito comprueba que el borrador cabe en VRAM junto al objetivo antes
-  de usarlo, y registra un evento de telemetría de tasa de aceptación a partir de los timings
-  `draft_n` / `draft_n_accepted` de llama.cpp.
-- `prefix_affinity_routing = true` prefiere el servidor local cálido que ya conserva el prefijo
-  de prompt que mejor coincide cuando más de un servidor sirve un modelo.
+
+> **Retiradas en v0.8.1 (WP-8106):** las claves de configuración `draft_model`,
+> `draft_profile` y `prefix_affinity_routing` se eliminaron porque ninguna ruta de
+> ejecución las leía. Los ayudantes de decodificación especulativa y afinidad de
+> prefijo en `pedacito/inference_opt.py` siguen disponibles como funciones de
+> biblioteca que reciben argumentos explícitos. Los archivos de configuración
+> antiguos siguen cargando: las claves retiradas se aceptan y se ignoran.
 
 `pedacito profile --advise` imprime las banderas de servidor conscientes del hardware con las
 que debería ejecutarse el modelo activo — la descarga de capas `-ngl`, la cuantización KV
@@ -552,28 +555,21 @@ notify_webhook_events = ["failed", "permission"]
 ## Programador local y vigilante de archivos (`schedules`, `watch_rules`)
 
 `pedacito schedule` ejecuta tareas cron locales y `pedacito watch` ejecuta una
-tarea cuando cambian archivos. Ambos guardan sus reglas como una lista de tablas
-en la configuración (`schedules` y `watch_rules`), pero la CLI es la forma
-prevista de gestionarlas (`pdc schedule add`, `pdc watch`).
+tarea cuando cambian archivos. Gestiónalas con la CLI (`pdc schedule add`,
+`pdc watch`): el programador persiste su propio almacén (`schedules.json`) y el
+vigilante construye su regla desde la línea de comandos.
 
-| Ajuste | Predeterminado | Qué hace |
-|---|---|---|
-| `schedules` | `[]` | Una lista de tareas cron locales, cada una una tabla con `id`, `cron` (5 campos), `project`, `task`, `mode` (auto/two_phase/interleaved), `max_cost_usd`, `max_minutes` y `enabled`. |
-| `watch_rules` | `[]` | Una lista de tareas activadas por cambios de archivo (con debounce), cada una una tabla con `id`, `project`, `patterns`, `ignore`, `task`, `debounce_ms`, `max_cost_usd` y `max_minutes`. |
+> **Retiradas en v0.8.1 (WP-8106):** los campos de configuración `schedules` y
+> `watch_rules` se eliminaron porque ninguna ruta de ejecución los leía (la CLI
+> es dueña de los almacenes). Los archivos de configuración antiguos siguen
+> cargando: las claves retiradas se aceptan y se ignoran.
 
 Cada ejecución activada — una tarea vencida o un cambio en un archivo vigilado —
 ejecuta `pedacito ask` bajo la protección compartida: un bloqueo de proyecto entre
 procesos, la compuerta D14 de sandbox de SO (rechazada cuando no hay backend
 activo), aislamiento en worktree para repositorios git, un tope de coste/tiempo
 `RunBudget`, `redact` en registros y notificaciones, y un `notify.dispatch` en
-done/failed/budget. Como estos ajustes hacen que Pedacito ejecute tareas por ti,
-son ajustes de ejecución: el `.pedacito.toml` de un proyecto no puede definirlos
-hasta `pedacito trust`.
-
-```toml
-# schedules = []
-# watch_rules = []
-```
+done/failed/budget.
 
 ## Hooks
 
@@ -791,6 +787,51 @@ control, y nunca cambian el muestreo. `max_effort_level` (por defecto `high`) es
 techo estricto del nivel efectivo: el `--effort` de la CLI, un sufijo `model:effort`
 en línea y los selectores de esfuerzo de la GUI y la TUI se limitan a él.
 `disable_thinking = true` gana sobre cualquier nivel de esfuerzo.
+
+### Sistema unificado de capacidad de pensamiento (`thinking_level`, `max_thinking_level`, `allow_orchestrator_thinking_override`)
+
+Pedacito v0.8.6 unifica `disable_thinking` y `reasoning_effort` bajo un sistema
+canónico de niveles de pensamiento (`default`, `off`, `on`, `low`, `medium`, `high`,
+`xhigh`; los alias heredados `minimal` → `low`, `max` → `xhigh`, `none` → `off`):
+
+- **Resolución de capacidades en 3 capas (`ThinkingSpec`).** Para cada modelo,
+  Pedacito resuelve sus capacidades en orden: (1) una tarjeta de modelo verificada
+  (`pedacito calibrate`), (2) metadatos vivos del servidor (p. ej. `/api/show` de
+  Ollama), (3) el registro local de familias y proveedores alojados, y (4) un
+  respaldo conservador `none`. Cada modelo pertenece a una de cuatro clases:
+  - `none` — modelo sin razonamiento (controles desactivados / `N/D`).
+  - `toggle` — interruptor binario (`default`, `off`, `on`).
+  - `always_on_levels` — siempre razona, nunca permite `off` (`gpt-oss`, `Inkling`:
+    `default`, `low`, `medium`, `high`).
+  - `levels` — control multinivel completo (`default`, `off`, `low`, `medium`,
+    `high`, `xhigh`).
+- **Adaptadores de red entre servidores y proveedores.** Antes de enviar una petición,
+  Pedacito traduce el nivel efectivo al formato exacto que espera cada runtime y
+  elimina los campos de proveedor no compatibles:
+  - **Runtimes locales:** Lemonade (`enable_thinking` + `chat_template_kwargs` +
+    `reasoning_effort`), Ollama nativo `/api/chat` (`think: false|true|low|medium|high`)
+    y `/v1` (`reasoning_effort`), llama.cpp (`chat_template_kwargs.enable_thinking` y
+    `reasoning_effort`, con avisos de inicio `--reasoning on/off`), LM Studio
+    (`reasoning_effort` / `enable_thinking`, o aviso honesto de cambio en servidor),
+    y vLLM / MLX-LM (`chat_template_kwargs.enable_thinking`, `reasoning_effort` o
+    sufijo suave `/think` / `/no_think`).
+  - **Proveedores alojados:** Gemini (`generationConfig.thinkingConfig.thinkingLevel`
+    o `thinkingBudget`), DeepSeek (`deepseek-chat` / `deepseek-reasoner` o
+    `thinking`), Qwen / DashScope (`enable_thinking` + `thinking_budget`), Z.ai y
+    Kimi / Moonshot (`thinking: {"type": "enabled"|"disabled"}`), OpenAI Chat
+    (`reasoning_effort`) y Responses (`reasoning.effort`), y Anthropic
+    (`thinking: {"type": "enabled"|"disabled", "budget_tokens": ...}`).
+- **Política de pensamiento dirigida por el usuario y limitación estricta.**
+  `max_thinking_level` (por defecto `high`) limita `thinking_level` en la
+  configuración, la CLI (`--think`, `profile:level`, `model:level`), la TUI
+  (`/think`), el selector de la barra superior de la GUI y las decisiones de
+  orquestación por paquete de trabajo. Cuando
+  `allow_orchestrator_thinking_override = true` (por defecto), las directivas en
+  lenguaje natural del usuario (p. ej. *"usa pensamiento bajo para tareas
+  rutinarias y alto para revisión de seguridad"*) y la política de complejidad
+  pueden ajustar el razonamiento por tarea o paquete, siempre limitadas por
+  `max_thinking_level` y `ThinkingSpec`; ponerlo en `false` fija todas las
+  ejecuciones al `thinking_level` estático.
 
 ## Perfilado avanzado del sistema y auto-ajuste
 
@@ -1315,6 +1356,62 @@ Los servidores locales nunca se limitan con estos ajustes.
 |---|---|---|---|
 | `unified_chat_default_mode` | `"auto-route"` | `"auto-route"`, `"ask"`, `"task"`, `"auto"`, `"plan"` | Modo inicial del compositor de chat unificado. `auto-route` deja que el enrutador de intención elija por mensaje; cualquier otro valor fija el modo hasta que lo cambies. |
 
+## Enrutador semántico opcional en CPU (`semantic_router_*`)
+
+El chat unificado elige una ruta (`ask`, `task`, `auto` o `plan`) y la delegación elige
+una etiqueta de especialista con reglas deterministas por palabras clave, sin llamar a
+ningún modelo. El enrutador semántico opcional puede afinar ambas decisiones con un
+pequeño modelo de embeddings estático ([model2vec](https://github.com/MinishLab/model2vec))
+que corre en la CPU. Está **desactivado por defecto**, nunca llama a un servidor de
+modelos y necesita el extra opcional:
+
+```bash
+pip install 'pedacito[router]'      # model2vec + numpy, solo CPU
+```
+
+| Clave | Valor por defecto | Valores permitidos | Qué hace |
+|---|---|---|---|
+| `semantic_router_enabled` | `false` | `true`, `false` | Activa el enrutador semántico. Desactivado, el enrutamiento heurístico sigue exactamente igual. |
+| `semantic_router_model` | `"minishlab/potion-multilingual-128M"` | `"minishlab/potion-multilingual-128M"` (bilingüe EN/ES), `"minishlab/potion-base-8M"`, `"minishlab/blink-8M"` (solo inglés). También se aceptan los nombres cortos `potion-base-8M` y `blink-8M`. | Los pesos model2vec que se cargan. Los modelos de 8M son más pequeños, para CPU con poca RAM. |
+| `semantic_router_threshold` | `0.65` | un número de `0.0` a `1.0`; los valores fuera de rango se ajustan a ese intervalo | Confianza mínima para que un veredicto semántico gane al heurístico. Valores más bajos enrutan más avisos semánticamente y cometen más errores. |
+
+```toml
+[universal]
+semantic_router_enabled = true
+semantic_router_model = "minishlab/potion-multilingual-128M"
+semantic_router_threshold = 0.65
+```
+
+Cómo se enruta un aviso:
+
+- **Nivel 1, determinista (0 ms).** Los modos fijados explícitamente, los avisos vacíos,
+  las preguntas e hipótesis, las peticiones explícitas de planificación y la redacción
+  explícitamente de solo lectura siempre ganan. Para ellos no se consulta el enrutador
+  semántico.
+- **Nivel 2, semántico (unos 2 ms en CPU).** El modelo puntúa el aviso. Un veredicto por
+  debajo de `semantic_router_threshold` se ignora.
+- **Nivel 3, respaldo heurístico.** Decide el heurístico existente cuando la función está
+  desactivada, falta el paquete, los pesos no están en la caché local o la respuesta es
+  dudosa.
+
+El enrutador solo restringe hacia solo lectura: un `auto` semántico sin intención de
+varios pasos ni de arquitectura se degrada, y los demás mínimos de seguridad siguen
+vigentes. Las etiquetas de especialista son orientativas. Un veredicto semántico puede
+ajustar la puntuación de la etiqueta, pero nunca fuerza un perfil, y
+`auto_route_allow_hosted` sigue decidiendo si se puede elegir un perfil alojado.
+
+Los pesos se leen solo desde la caché local de Hugging Face (`local_files_only`), así que
+el enrutamiento nunca usa la red. Si los pesos todavía no están en caché, el enrutador
+vuelve al heurístico. El asistente de configuración ofrece precargarlos, con tu
+confirmación.
+
+**Telemetría.** El `/status` de la TUI muestra el estado del enrutador, el backend, el
+modelo, el umbral, el estado del paquete y la última decisión: ruta, especialidad,
+confianza, latencia de CPU en milisegundos y motivo del respaldo. Cada informe de prompt
+registra los mismos campos, y el Inspector de trazas de la GUI los muestra para la
+ejecución. En la GUI, **Configuración → Todos los ajustes** tiene el interruptor, el selector de
+modelo y el umbral, e indica si `pedacito[router]` está instalado.
+
 ## Referencia de configuración
 
 `pedacito config` lista cada ajuste con su valor y origen; `pedacito
@@ -1385,6 +1482,9 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `circuit_breaker` / `circuit_failures` / `circuit_cooldown` | true / 4 / 60 | Falla rápido tras fallos repetidos de transporte/servidor; los límites de tasa, los desbordamientos de contexto y los errores 4xx no lo activan. |
 | `allow_diff` | true | Acción `diff` de solo lectura. |
 | `disable_thinking` | false | Pide el modo sin razonamiento usando el interruptor de la familia del modelo; los bloques de salida se eliminan en cualquier caso. |
+| `thinking_level` | `"default"` | Control unificado de razonamiento: `default`, `off`, `on`, `low`, `medium`, `high` o `xhigh` (`minimal` → `low`, `max` → `xhigh`, `none` → `off`). Filtrado por el `ThinkingSpec` del modelo y limitado a `max_thinking_level`. |
+| `max_thinking_level` | `"high"` | Techo estricto (`off`, `on`, `low`, `medium`, `high`, `xhigh`) aplicado a `thinking_level` en config, CLI (`--think`, `profile:level`), TUI (`/think`), selector de la barra superior de la GUI y anulaciones del orquestador. |
+| `allow_orchestrator_thinking_override` | true | Permite que el orquestador/enrutador y las directivas en lenguaje natural del usuario ajusten `thinking_level` por tarea o paquete de trabajo (siempre limitado a `max_thinking_level`). |
 | `default_profile` | `""` | Perfil usado cuando no se da `--profile`. |
 | `default_persona` | `""` | Persona aplicada a `ask`/`chat` (y a los nodos de un workflow sin persona) cuando no se da `--persona`: un nombre de `.pedacito/agents/NAME.md`, del directorio de agentes del usuario o una persona incluida (`planner`, `builder`, `reviewer`, `tester`, `documenter`). Una persona solo puede reducir permisos, herramientas y presupuestos. |
 | `scout_profile` | `""` | Perfil cuyo cliente ejecuta los pasos de búsqueda de la recolección mientras el perfil activo (arquitecto) planifica y edita; vacío = sin scout. |
@@ -1430,7 +1530,7 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `strict_cost_budget` | false | Aplica `max_cost` de forma estricta: reserva un máximo conservador a partir de precios/límite de salida conocidos antes de cada llamada facturable y rechaza precios desconocidos, uso desconocido tras una llamada, o salida no acotada. Por defecto false mantiene el `max_cost` estimativo heredado. Las correcciones de facturación del proveedor más allá del uso reportado quedan fuera de la garantía local. |
 | `prompt_cache` / `prompt_cache_ttl` / `prompt_cache_key` | `auto` / `5m` / `""` | Caché de prompts alojada (consulta [Caché de prompts alojada](#caché-de-prompts-alojada)): `auto` deja que decida la tabla de proveedores, `implicit`/`explicit`/`off` la anulan, `prompt_cache_key = "auto"` deriva una clave de afinidad de caché estable. |
 | `enable_prompt_cache` / `enable_prompt_lookup` / `prompt_lookup_num_tokens` | true / false / 10 | Aceleración del servidor local (consulta [Aceleración de inferencia local](#aceleración-de-inferencia-local)): envía `cache_prompt` y/o `prompt_lookup_num_tokens` solo a endpoints autoalojados; un rechazo 400/422 elimina la clave y se recuerda por servidor+modelo. |
-| `kv_cache_persist` / `draft_model` / `draft_profile` / `prefix_affinity_routing` | false / `""` / `""` / false | Caché KV de prefijo persistente y decodificación especulativa optativas (consulta [Caché KV de prefijo persistente y decodificación especulativa](#caché-kv-de-prefijo-persistente-y-decodificación-especulativa)): guarda/restaura una caché de slot de llama.cpp entre reinicios, nombra un modelo borrador y prefiere el servidor cálido que conserva el mejor prefijo. |
+| `kv_cache_persist` | false | Caché KV de prefijo persistente optativa (consulta [Caché KV de prefijo persistente y decodificación especulativa](#caché-kv-de-prefijo-persistente-y-decodificación-especulativa)): guarda/restaura una caché de slot de llama.cpp entre reinicios. (`draft_model` / `draft_profile` / `prefix_affinity_routing` se retiraron en v0.8.1.) |
 | `enable_mcp` / `mcp_servers` | true / `{}` | El puente MCP de servidores con nombre (consulta [Servidores MCP con nombre](#servidores-mcp-con-nombre)): tablas `[mcp_servers.<name>]` con `command`/`args`/`url`/`env`/`enabled`/`trusted`; la lista heredada `mcp_servers = ["cmd", ...]` sigue alimentando la acción `mcp`. Los servidores definidos por el `.pedacito.toml` de un proyecto no confiable se ignoran. |
 | `stuck_recovery` | true | Un prompt de recuperación dirigido antes de que la recolección se rinda. |
 | `use_model_card` | true | Deja que la tarjeta de `pedacito calibrate` complete los ajustes sin definir. |
@@ -1497,11 +1597,13 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `kv_cache_bytes_per_token` | `0` | Bytes de caché KV por token medidos. `0` = estimar a partir del tamaño del modelo. Un valor distinto de cero omite tanto el proxy de tamaño como el ajuste por cuantización. |
 | `auto_fit` | `true` | Ajusta cada presupuesto de tokens a la ventana de contexto real antes de cada ejecución: reduce los presupuestos excesivos y los amplía cuando hay espacio. |
 | `auto_detect_context` | `true` | Sondea al servidor para conocer su longitud de contexto configurada y la usa en lugar de `context_tokens`, salvo que definas esa clave explícitamente. `false` usa tu archivo tal cual. |
+| `auto_clamp_context` | `false` | Opcional: cuando un pin explícito de `context_tokens` supera en más de 2x lo que la estimación de VRAM local puede sostener, reduce la ventana efectiva solo para esta ejecución. `config.toml` nunca se reescribe, así que el pin no se pierde. |
 | `sampler` | `{}` | Parámetros extra del muestreador (`top_k`, `min_p`, `repeat_penalty`, `seed`, `stop`, ...) que se fusionan tal cual en cada cuerpo de `/chat/completions`. `model`, `messages` y `stream` no se pueden sobrescribir. |
 | `thinking_suffix` | `""` | Interruptor suave que se añade al último mensaje, como `/no_think`. Vacío = automático (`/no_think` solo para Qwen3 y SmolLM3). |
 | `reasoning_effort` | `"default"` | `default` no envía ningún campo. `off`, `minimal`, `low`, `medium`, `high` y `max` se reenvían como `reasoning_effort` en los modelos que lo exponen; el nivel efectivo nunca supera `max_effort_level`. |
 | `max_effort_level` | `"high"` | Techo estricto (`off`, `minimal`, `low`, `medium`, `high`, `max`) aplicado al `--effort` de la CLI, al `model:effort` en línea y a las peticiones de esfuerzo de la interfaz. Una petición superior se reduce a él. |
 | `gui_theme` | `"slate"` | Esquema de color de `pedacito gui`. Los nombres desconocidos vuelven al valor integrado por defecto. Consulta [Esquemas de color](#esquemas-de-color). |
+| `gui_high_contrast` | `false` | Alto contraste WCAG AAA (texto 7:1, bordes 3:1) para el tema activo en la GUI y la TUI. Consulta [Esquemas de color](#esquemas-de-color). |
 
 </details>
 
@@ -1532,7 +1634,8 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `default_projects_dir` | `""` | Carpeta padre donde se abren los proyectos nuevos por defecto (`pedacito new NAME`, el `/new` de la TUI y el navegador de carpetas de la GUI). Vacío significa el directorio actual o el padre del proyecto abierto; se expande `~`. |
 | `workspace_roots` | `[]` | Raíces de repositorios externos (relativas al proyecto o absolutas) para coordinar con este proyecto como un espacio de trabajo multi-repo. Los miembros del monorepo dentro del árbol se descubren automáticamente desde `pyproject.toml`, `package.json`, `Cargo.toml` y `go.work`; estas son raíces hermanas/fuera del árbol, por lo que es un ajuste de `EXEC_FIELDS`: un `.pedacito.toml` no confiable no puede montar un directorio externo sin `pedacito trust`. |
 | `workspace_manifest` | `""` | Ruta alternativa a un manifiesto de espacio de trabajo: un TOML estilo `.pedacito/workspace.toml` que enumera raíces externas (`[[roots]]` con `alias`, `path` y, opcionalmente, `package_name`, `language`, `policy_file`, `read_only`). Relativa al proyecto o absoluta; solo si es confiable (también `EXEC_FIELDS`). |
-| `allowed_read_roots` | `[]` | Carpetas externas de solo lectura (relativas al proyecto o absolutas) que el modelo puede leer —lecturas de archivos, listados de directorios, `find` y `grep`— sin pedir permiso por archivo. Las lecturas son estrictamente de solo lectura: las escrituras, ediciones, movimientos, borrados, renombrados y codemods siempre quedan confinados a la raíz del proyecto, y cada lectura pasa igualmente por la puerta de archivos sensibles y la contención de enlaces simbólicos con `realpath`. Es un ajuste de `EXEC_FIELDS`: un `.pedacito.toml` no confiable no puede conceder lecturas de un directorio fuera del árbol sin `pedacito trust`; la respuesta "Permitir siempre" de la GUI guarda la raíz en tu almacén de estado de usuario, nunca en la configuración del proyecto. |
+| `allowed_read_roots` | `[]` | Carpetas externas de solo lectura (relativas al proyecto o absolutas) que el modelo puede leer —lecturas de archivos, listados de directorios, `find` y `grep`— sin pedir permiso por archivo. **Solo de usuario** (`USER_ONLY_FIELDS`): nunca se respeta desde el `.pedacito.toml` de un repositorio, ni siquiera después de `pedacito trust` — configúralo en tu `config.toml` de usuario (o `--config`); la respuesta "Permitir siempre" de GUI/TUI/RPC guarda la raíz en tu almacén de estado de usuario (`external_read_roots.json`), nunca en la configuración del proyecto. Cada lectura sigue pasando por la puerta de archivos sensibles y la contención de enlaces simbólicos con `realpath()`. |
+| `allowed_write_roots` | `[]` | Carpetas externas (relativas al proyecto o absolutas) fuera de la raíz del proyecto donde se pueden aplicar escrituras/ediciones aprobadas sin pedir permiso por cada edición. **Solo de usuario** (`USER_ONLY_FIELDS`): nunca se respeta desde el `.pedacito.toml` de un repositorio, ni siquiera después de `pedacito trust` — configúralo en tu `config.toml` de usuario (o `--config`). Las rutas de la lista de denegación estricta del host (como `~/.ssh`, perfiles de inicio de shell, llaveros o `/etc`) y las raíces demasiado amplias (`/`, `~`, raíces de unidad) siempre se rechazan para preaprobación y persistencia de Permitir siempre, y cada escritura externa captura primero una copia de respaldo previa para `/undo` y falla de forma cerrada bajo cuarentena de contaminación. |
 | `use_ripgrep` | `true` | Usa ripgrep para `grep` cuando está instalado (mismo formato de salida). |
 
 </details>

@@ -33,7 +33,10 @@ from .schema import (
     NOTIFY_EVENTS,
     PRESETS,
     PRESET_TIERS,
+    PROFILE_EXTRA_FIELDS,
     PROFILE_SECTION,
+    RETIRED_FIELDS,
+    USER_ONLY_FIELDS,
     _canonical,
     _normalise_kv_quant,
     normalize_specialty,
@@ -60,10 +63,13 @@ def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
         if not isinstance(body, dict):
             raise ConfigError(f"{path}: [profiles.{name}] must be a table")
         body = {k: v for k, v in body.items()
-                if _canonical(k) not in _RUNTIME_ONLY_FIELDS}
+                if _canonical(k) not in _RUNTIME_ONLY_FIELDS
+                and _canonical(k) not in RETIRED_FIELDS}
         # `tier` is a preset selector consumed by _apply_preset, not a setting.
         bad = [k for k in body
-               if _canonical(k) not in _FIELDS and k != "tier"]
+               if _canonical(k) not in _FIELDS
+               and _canonical(k) not in PROFILE_EXTRA_FIELDS
+               and k != "tier"]
         if bad:
             raise ConfigError(f"{path}: [profiles.{name}] unknown setting(s): "
                               f"{', '.join(bad)}")
@@ -72,13 +78,17 @@ def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
         if _canonical(key) in _RUNTIME_ONLY_FIELDS:
             # Accepted but never applied: `safe_mode` is CLI/runtime only.
             continue
+        if _canonical(key) in RETIRED_FIELDS:
+            # WP-8106: removed settings (no runtime reader). Accepted so an
+            # existing file keeps loading, but never applied.
+            continue
         if isinstance(value, dict) and _canonical(key) not in _TABLE_FIELDS:
             if key not in _SECTIONS:
                 unknown.append(f"[{key}]")
                 continue
             for k, v in value.items():
                 field = _canonical(k)
-                if field in _RUNTIME_ONLY_FIELDS:
+                if field in _RUNTIME_ONLY_FIELDS or field in RETIRED_FIELDS:
                     continue
                 if field in _FIELDS:
                     flat[field] = v
@@ -102,11 +112,22 @@ def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
 def _coerce(name: str, value, path: Path | None = None):
     """Convert a raw TOML value to its Config field's type; forgives
     int-for-float and list-for-tuple, strict about everything else."""
+    where = f"{path}: " if path else ""
+    if name in PROFILE_EXTRA_FIELDS:
+        # CFG-04: profile-only bookkeeping (`model_size_bytes`) written by the
+        # scan/import so a non-`*B*` model resolves its size-based tier.
+        try:
+            if isinstance(value, bool):
+                raise ValueError(value)
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            raise ConfigError(
+                f"{where}{name} must be a whole number of bytes, "
+                f"got {value!r}")
     target = _FIELDS[name].type
     if isinstance(target, str):  # from __future__ annotations
         target = {"str": str, "float": float, "int": int, "bool": bool}.get(
             target, target)
-    where = f"{path}: " if path else ""
     if name == "vram_gb":
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ConfigError(
@@ -150,6 +171,21 @@ def _coerce(name: str, value, path: Path | None = None):
                 f"{where}{name} must be greater than 0 and at most 1, "
                 f"got {value!r}")
         return float(value)
+    if name == "semantic_router_threshold":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ConfigError(
+                f"{where}{name} must be a number from 0.0 to 1.0, "
+                f"got {value!r}")
+        return min(1.0, max(0.0, float(value)))
+    if name == "semantic_router_model":
+        if not isinstance(value, str):
+            raise ConfigError(f"{where}{name} must be a model id string, "
+                              f"got {value!r}")
+        from .. import semantic_router as semantic_router_mod
+        text = value.strip()
+        if not text:
+            return semantic_router_mod.DEFAULT_ROUTER_MODEL
+        return semantic_router_mod.ROUTER_MODEL_ALIASES.get(text, text)
     if name == "max_parallel_sessions":
         if isinstance(value, bool) or not isinstance(value, int) \
                 or not 1 <= value <= 16:
@@ -276,6 +312,20 @@ def _coerce(name: str, value, path: Path | None = None):
         from .. import i18n
         if i18n.is_valid_lang(value):
             return i18n.normalize_lang(value)
+    if name in ("thinking_level", "max_thinking_level"):
+        if not isinstance(value, str):
+            raise ConfigError(
+                f"{where}{name} should be str, "
+                f"got {type(value).__name__} ({value!r})")
+        norm = value.strip().lower()
+        norm = {"minimal": "low", "max": "xhigh", "none": "off"}.get(norm, norm)
+        if name == "thinking_level" and norm == "auto":
+            norm = "default"
+        if norm not in _ENUM_FIELDS[name]:
+            raise ConfigError(
+                f"{where}{name} must be one of "
+                f"{', '.join(repr(v) for v in _ENUM_FIELDS[name])}, got {value!r}")
+        return norm
     if name in _ENUM_FIELDS:
         norm = str(value).strip().lower()
         if norm not in _ENUM_FIELDS[name]:
@@ -406,7 +456,7 @@ def add_project_shell_pattern(project_root, pattern: str) -> bool:
         return False
     path = Path(_live_config().USER_CONFIG)
     try:
-        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        text = path.read_text(encoding="utf-8-sig") if path.exists() else ""
     except OSError:
         return False
     try:
@@ -471,6 +521,29 @@ def _drop_untrusted(path: Path, settings: dict, root, quiet: bool = False
     return {k: v for k, v in settings.items() if k not in EXEC_FIELDS}
 
 
+_user_only_warned: set[str] = set()
+
+
+def _drop_user_only(path: Path, settings: dict, root,
+                    quiet: bool = False) -> dict:
+    """`settings` minus the USER_ONLY_FIELDS (read/write boundary roots), which
+    a project config can NEVER set -- not even one trusted via `pedacito
+    trust`. One warning per file per process."""
+    bad = [k for k in settings if k in USER_ONLY_FIELDS]
+    if not bad:
+        return settings
+    key = str(path)
+    if not quiet and key not in _user_only_warned:
+        _user_only_warned.add(key)
+        print(
+            f"[config] ignoring {', '.join(bad)} from {path}: these are "
+            "user-only settings and can never be set by a project config, "
+            "even one you have trusted. Set them in your user config "
+            "(or --config) instead.",
+            file=sys.stderr)
+    return {k: v for k, v in settings.items() if k not in USER_ONLY_FIELDS}
+
+
 def load(root: Path | None = None, explicit: Path | None = None,
          use_env: bool = True, profile: str | None = None,
          require_hardware: bool = True, warn_budgets: bool = True,
@@ -532,6 +605,13 @@ def load(root: Path | None = None, explicit: Path | None = None,
             settings = _drop_untrusted(path, settings, root)
             found = {n: _drop_untrusted(path, b, root, quiet=True)
                      for n, b in found.items()}
+            # WP-8501: the read/write boundary roots are user-only. Strip them
+            # from ANY project config layer -- even one trusted via
+            # `pedacito trust` -- so a cloned repo can never widen where the
+            # model reads from or writes to.
+            settings = _drop_user_only(path, settings, root)
+            found = {n: _drop_user_only(path, b, root, quiet=True)
+                     for n, b in found.items()}
         # BUG-326: merge each profile per key over the earlier layers instead
         # of replacing it wholesale. A partial `[profiles.X]` in --config (say
         # only repair_rounds) used to drop the user profile's base_url/model,
@@ -573,6 +653,13 @@ def load(root: Path | None = None, explicit: Path | None = None,
         profile = "default"
         origin = "implicit [profiles.default]"
     if profile:
+        inline_profile_thinking = ""
+        if profile not in profiles:
+            from .. import thinking as _thinking_mod
+            clean_profile, maybe_level = _thinking_mod.parse_inline_thinking(profile)
+            if maybe_level and clean_profile in profiles:
+                profile = clean_profile
+                inline_profile_thinking = maybe_level
         if profile not in profiles:
             known = ", ".join(sorted(profiles)) or "(none defined)"
             # XDG_CONFIG_HOME can silently redirect the user config, so say
@@ -613,6 +700,11 @@ def load(root: Path | None = None, explicit: Path | None = None,
             cfg.sources[key] = f"profile '{profile}' (via {origin}; {how})"
         cfg.active_profile = profile
         cfg.active_tier = tier
+        if inline_profile_thinking:
+            cfg.thinking_level = _coerce("thinking_level", inline_profile_thinking)
+            cfg.sources["thinking_level"] = (
+                f"{origin} ({profile}:{inline_profile_thinking})")
+            cfg._inline_profile_thinking = cfg.thinking_level
 
     # default_profile is excluded: profile selection has already happened.
     if use_env:
@@ -630,6 +722,11 @@ def load(root: Path | None = None, explicit: Path | None = None,
         if lang_alias is not None:
             cfg.language = _parse_env("language", lang_alias)
             cfg.sources["language"] = "env PEDACITO_LANG"
+
+    # Keep legacy disable_thinking aligned when thinking_level is explicitly set.
+    if cfg.sources.get("thinking_level", "default") != "default":
+        if cfg.sources.get("disable_thinking", "default") == "default":
+            cfg.disable_thinking = (cfg.thinking_level == "off")
 
     # Tiered local MoE servers (Strata/Avalon) reason before they answer:
     # floor their output budgets and pin one stream. Hosted APIs with a

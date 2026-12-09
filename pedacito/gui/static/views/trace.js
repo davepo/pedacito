@@ -12,7 +12,7 @@ const tt = (key, fallback, vars) => PDC.t('gui.trace.' + key, vars || null, fall
 const KINDS = ['all', 'llm_call', 'tool', 'gate', 'compaction', 'error'];
 const KIND_NAMES = { all: 'All', llm_call: 'LLM', tool: 'Tools', gate: 'Gates', compaction: 'Compaction', error: 'Errors' };
 const STATUS_ICON = { ok: '\u2713', warn: '\u26A0', error: '\u2715', paused: '\u275A\u275A' };
-const LIVE_KIND = { step: 'turn', call: 'llm_call', fold: 'compaction', verify: 'gate', gate_error: 'gate', rate_limit_pause: 'llm_call' };
+const LIVE_KIND = { step: 'turn', call: 'llm_call', fold: 'compaction', verify: 'gate', gate_error: 'gate', thinking_policy: 'gate', campaign_wp_thinking: 'gate', rate_limit_pause: 'llm_call' };
 const haystacks = new WeakMap();
 
 const num = (v) => Number(v) || 0;
@@ -97,11 +97,81 @@ function toggle(set, id) {
   emit();
 }
 
+// Semantic-routing telemetry (WP-8303): which router backend ran, the route or
+// specialty it picked, its confidence, CPU latency and any fallback reason.
+// Read from the run's routing block or a span payload; null when there is none.
+function routingCard(r, compact) {
+  if (!r || typeof r !== 'object') return null;
+  const hasRouter = Boolean(r.backend || r.route || r.specialty || r.confidence != null || r.latency_ms != null || r.fallback_reason);
+  if (!hasRouter) return null;
+  const conf = r.confidence != null ? Number(r.confidence).toFixed(2) : '\u2014';
+  const lat = r.latency_ms != null ? Number(r.latency_ms).toFixed(1) + ' ms' : '\u2014';
+  const body = html`<div class="tr-meta mono">
+      <span>${tt('router', 'router')} ${r.backend || 'heuristic'}</span>
+      ${r.model ? html`<span>${r.model}</span>` : null}
+      ${r.route ? html`<span>${tt('route', 'route')} ${r.route}</span>` : null}
+      ${r.specialty ? html`<span>${tt('specialty', 'specialty')} ${r.specialty}</span>` : null}
+      <span>${tt('confidence', 'confidence')} ${conf}</span>
+      <span>${tt('latency', 'CPU latency')} ${lat}</span>
+      ${r.fallback_reason ? html`<span>${tt('fallback', 'fallback')} ${r.fallback_reason}</span>` : null}
+    </div>`;
+  if (compact) return html`<div class="tr-routing-line">${body}</div>`;
+  return html`
+    <section class="tr-card tr-routing" aria-label=${tt('routing', 'Semantic routing')}>
+      <h4>${tt('routing', 'Semantic routing')}</h4>
+      ${body}
+    </section>`;
+}
+
+function thinkingPolicyLine(tp) {
+  if (!tp || typeof tp !== 'object') return null;
+  const req = tp.requested_level || 'default';
+  const eff = tp.effective_level || req;
+  return html`<div class="tr-meta mono">
+      ${tp.wp_id ? html`<span class="tr-tp-wp">${tp.wp_id}</span>` : null}
+      <span>${tt('thinking_requested', 'requested')}: ${req}</span>
+      <span>${tt('thinking_effective', 'effective')}: <b>${eff}</b></span>
+      ${tp.max_thinking_level ? html`<span>${tt('thinking_max', 'max')}: ${tp.max_thinking_level}</span>` : null}
+      ${tp.clamped ? html`<span class="tr-badge tr-tp-clamped">${tt('thinking_clamped', 'clamped')}</span>` : null}
+      <span>${tp.allow_override === false ? tt('thinking_override_off', 'override: off') : tt('thinking_override_on', 'override: on')}</span>
+      ${tp.source ? html`<span>${tt('thinking_source', 'source')}: ${tp.source}</span>` : null}
+    </div>
+    ${tp.reason ? html`<div class="tr-tp-reason small-text">${tp.reason}</div>` : null}
+    ${tp.directive ? html`<div class="tr-tp-directive small-text muted">${tt('thinking_directive', 'directive')}: ${tp.directive}</div>` : null}`;
+}
+
+function thinkingPolicyCard(r, compact) {
+  if (!r || typeof r !== 'object') return null;
+  const tp = r.thinking_policy && typeof r.thinking_policy === 'object' && Object.keys(r.thinking_policy).length
+    ? r.thinking_policy : null;
+  const decisions = Array.isArray(r.thinking_decisions) ? r.thinking_decisions.filter((d) => d && typeof d === 'object') : [];
+  if (!tp && !decisions.length) return null;
+  if (compact) {
+    return html`<div class="tr-routing-line tr-thinking-line">${tp ? thinkingPolicyLine(tp) : null}</div>`;
+  }
+  return html`
+    <section class="tr-card tr-thinking-policy" id="traceThinkingPolicy" aria-label=${tt('thinking_policy', 'Thinking policy')}>
+      <h4>${tt('thinking_policy', 'Thinking policy')}</h4>
+      ${tp ? thinkingPolicyLine(tp) : null}
+      ${decisions.length ? html`
+        <div class="tr-tp-decisions">
+          <div class="muted small-text">${tt('thinking_decisions', 'Work-package thinking decisions')} (${decisions.length})</div>
+          <ul class="tr-list tr-tp-list">
+            ${decisions.map((d, i) => html`<li key=${i}>${thinkingPolicyLine(d)}</li>`)}
+          </ul>
+        </div>` : null}
+    </section>`;
+}
+
 function spanDetail(span) {
   const text = payloadText(span.payload);
+  const routed = span.payload && (span.payload.routing || span.payload.router);
+  const tpWrap = span.payload && span.payload.thinking_policy ? { thinking_policy: span.payload.thinking_policy } : null;
   return html`
     <div class="tr-detail">
       ${span.summary ? html`<div class="tr-summary">${span.summary}</div>` : null}
+      ${routingCard(routed, true)}
+      ${thinkingPolicyCard(tpWrap, true)}
       <div class="tr-meta mono">
         <span>${tt('span_id', 'span')} ${short(span.span_id, 16)}</span>
         ${span.turn_index != null ? html`<span>${tt('turn', 'turn')} ${span.turn_index}</span>` : null}
@@ -144,6 +214,7 @@ function renderSpan(span, depth, ctx) {
           <span class="tr-name">${name}</span>
         </button>
         ${statusBadge(span.status)}
+        ${span.payload && span.payload.thinking_policy ? html`<span class=${'tr-badge' + (span.payload.thinking_policy.clamped ? ' tr-tp-clamped' : '')}>${span.payload.thinking_policy.effective_level || 'default'}${span.payload.thinking_policy.clamped ? ' (' + tt('thinking_clamped', 'clamped') + ')' : ''}</span>` : null}
         ${span.prefix_boundary_idx != null ? html`<span class="tr-badge tr-kvb" title=${tt('kv_boundary', 'KV prefix ends at message')}>KV @${span.prefix_boundary_idx}</span>` : null}
         <span class="tr-timing mono" title=${tt('timing', 'start \u00B7 duration')}>${fmtMs(start)} \u00B7 ${fmtMs(dur)}</span>
         ${tokens ? html`<span class="tr-tok mono">${tokens}</span>` : null}
@@ -237,7 +308,7 @@ function traceLoad() {
   const seq = ++t.seq;
   t.loading = true;
   emit();
-  return PDC.api('/api/trace?run=' + encodeURIComponent(t.run || 'last')).then((j) => {
+  return PDC.api('/api/trace?run=' + encodeURIComponent(t.run || 'latest')).then((j) => {
     if (seq !== t.seq || sid !== S.activeSessionId) return;
     t.loading = false;
     if (j && j._status === 200 && j.ok && j.trace) {
@@ -373,6 +444,8 @@ function TraceView() {
         ${!d && !t.loading ? html`<div class=${t.error ? 'note-box err' : 'tip'}>${t.error || tt('empty', 'No run recorded yet. Run a Task or Auto job and its trace appears here live.')}</div>` : null}
         ${d ? html`
           ${runSummary(d)}
+          ${routingCard(d.routing)}
+          ${thinkingPolicyCard(d.routing)}
           ${autopsyCard(d)}
           ${promptTable(promptRows)}
           ${schemaList(schema)}

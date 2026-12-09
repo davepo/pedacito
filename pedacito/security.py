@@ -53,7 +53,6 @@ import ipaddress
 import json
 import os
 import re
-import shlex
 import socket
 import threading
 import time
@@ -62,12 +61,15 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from . import fileio, session_ctx
+from . import fileio, proc, safety, session_ctx
 
 __all__ = [
     "CATEGORY_LABELS",
     "CAT_EXTERNAL_READ",
+    "CAT_EXTERNAL_WRITE",
+    "CAT_LOCAL_SERVICE",
     "CAT_MCP_TOOL",
+    "CAT_MODE_ESCALATION",
     "CAT_PACKAGE_INSTALL",
     "CAT_SENSITIVE_FILE",
     "CAT_SHELL",
@@ -76,6 +78,8 @@ __all__ = [
     "CAT_WEB_ACCESS",
     "DENIED_MESSAGE",
     "EXTERNAL_READ_DENIED_MESSAGE",
+    "EXTERNAL_WRITE_DENIED_MESSAGE",
+    "LOCAL_SERVICE_DENIED_MESSAGE",
     "MCP_DENIED_MESSAGE",
     "NEVER_AUTO_APPROVE_CATEGORIES",
     "OUTBOUND_MODES",
@@ -86,13 +90,22 @@ __all__ = [
     "SecurityError",
     "SessionPermissionBroker",
     "acknowledge_findings",
+    "active_external_write_roots",
+    "active_local_service_ports",
+    "approve_local_service_command",
     "audit_artifacts",
     "check_git_secret_hygiene",
     "check_sensitive_write",
     "clear_security_cache",
+    "collect_external_write_roots",
+    "detect_local_service_target",
     "ensure_gitignore_entries",
+    "external_write_always_allow_refusal",
     "format_finding",
     "install_permission_hook",
+    "is_external_always_allow_blocked",
+    "is_external_write_unattended",
+    "is_host_denylisted",
     "is_install_command",
     "is_overly_broad_root",
     "is_private_host",
@@ -100,6 +113,7 @@ __all__ = [
     "is_sensitive_rel",
     "load_acknowledged_fingerprints",
     "load_trusted_external_roots",
+    "load_trusted_external_write_roots",
     "matches_shell_allowlist",
     "normalize_project_root",
     "outbound_mode",
@@ -111,17 +125,29 @@ __all__ = [
     "request_permission",
     "resolve_checked",
     "resolve_external_read_path",
+    "resolve_external_write_path",
     "resolve_safe_path",
+    "safe_tree_path",
     "save_trusted_external_root",
+    "save_trusted_external_write_root",
     "scan_messages_for_secrets",
     "scan_text_for_secrets",
     "scan_workspace_secrets",
+    "scrub",
     "security_status",
+    "select_command_external_rw_paths",
+    "set_active_grant_providers",
     "set_permission_handler",
     "ssrf_error",
     "suggest_shell_pattern",
     "unacknowledged_findings",
 ]
+
+
+# The canonical union secret scrubber (WP-8101): `safety.scrub` runs
+# `safety.redact` then `redact_secrets_in_text` (see safety.py). Re-exported
+# here so `security.scrub` is the one import a caller needs.
+scrub = safety.scrub
 
 
 class SecurityError(Exception):
@@ -271,6 +297,22 @@ def is_junction_or_reparse(path) -> bool:
     except OSError:
         return False
     return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def safe_tree_path(root, path) -> bool:
+    """True when `path` is safe to include in a workspace walk: not a symlink,
+    not a Windows junction/reparse point, and resolving it stays inside `root`
+    (so a link planted in the tree cannot pull a snapshot, scan, file list or
+    reset elsewhere)."""
+    try:
+        p = Path(str(path))
+        if p.is_symlink() or is_junction_or_reparse(p):
+            return False
+        resolved = p.resolve()
+        root_resolved = Path(str(root)).resolve()
+        return resolved == root_resolved or resolved.is_relative_to(root_resolved)
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def _display_rel(root: Path, rel: Any) -> str:
@@ -586,6 +628,17 @@ CAT_TEST_EXECUTION = "test_execution"
 CAT_MCP_TOOL = "mcp_tool"
 CAT_IMAGE_GENERATION = "image_generation"
 CAT_EXTERNAL_READ = "external_read"
+CAT_EXTERNAL_WRITE = "external_write"
+# A command that targets a local admin CLI or an explicit loopback service
+# (WP-8502b): `lemonade config set`, `ollama list`, `docker ps`, or a
+# `http://localhost:13305/...` URL. Reaching a local service is a deliberate
+# widening of the network/write boundary, so it is its own broker category and
+# is never silently auto-approved.
+CAT_LOCAL_SERVICE = "local_service"
+# A read-only -> mutating mode transition (ask -> task/auto) is its own broker
+# category, not a shell command: labelling it "shell" misleads the human into
+# thinking a command is about to run (WP-8101).
+CAT_MODE_ESCALATION = "mode_escalation"
 
 CATEGORY_LABELS = {
     CAT_WEB: "Web Access",
@@ -597,6 +650,9 @@ CATEGORY_LABELS = {
     CAT_MCP_TOOL: "MCP Tool",
     CAT_IMAGE_GENERATION: "Image Generation",
     CAT_EXTERNAL_READ: "External Folder Read",
+    CAT_EXTERNAL_WRITE: "External File Write",
+    CAT_LOCAL_SERVICE: "Local Service Access",
+    CAT_MODE_ESCALATION: "Mode Escalation",
 }
 
 # Broker category -> policy capability, so the taint quarantine gate can judge
@@ -612,14 +668,22 @@ _CATEGORY_CAPABILITY = {
     CAT_WEB_ACCESS: "network",
     CAT_IMAGE_GENERATION: "write",
     CAT_EXTERNAL_READ: "external_read",
+    CAT_EXTERNAL_WRITE: "external_write",
+    CAT_LOCAL_SERVICE: "local_service",
+    CAT_MODE_ESCALATION: "write",
 }
 
 # Categories that must ALWAYS go through a human decision: they are never
 # auto-approved by `auto-safe` / `auto-classified`, even when the risk level
 # is low and the turn is not quarantined. An external folder read widens where
-# a model can read from, and a sensitive file is secret/credential material,
-# so neither is ever a "safe" auto-approval.
-NEVER_AUTO_APPROVE_CATEGORIES = frozenset({CAT_EXTERNAL_READ, CAT_SENSITIVE_FILE})
+# a model can read from, an external file write widens where it can write, a
+# sensitive file is secret/credential material, and a local admin CLI or
+# loopback service grant widens the network/write boundary -- so none is ever
+# a "safe" auto-approval.
+NEVER_AUTO_APPROVE_CATEGORIES = frozenset({
+    CAT_EXTERNAL_READ, CAT_EXTERNAL_WRITE, CAT_SENSITIVE_FILE,
+    CAT_LOCAL_SERVICE,
+})
 
 # The exact text a gated tool returns when the human says no (or nobody is
 # there to ask). Deliberately a redirect, not a crash: the model pivots to
@@ -642,6 +706,26 @@ EXTERNAL_READ_DENIED_MESSAGE = (
     "`allowed_read_roots` entry or an interactive approval. Proceed using "
     "files inside the project only.]")
 
+# The redirect a gated external write returns when there is no broker to ask
+# (plain CLI) and the target is not covered by `allowed_write_roots`, a
+# persisted Always-Allow root, or a session folder grant. Writing outside the
+# project is a deliberate widening of the write boundary, so it never silently
+# fails open.
+EXTERNAL_WRITE_DENIED_MESSAGE = (
+    "[PERMISSION DENIED: writing outside the project root requires an "
+    "`allowed_write_roots` entry or an interactive approval. Proceed using "
+    "files inside the project only.]")
+
+# The redirect a gated local-service command returns when there is no broker to
+# ask (plain CLI / headless / `approval_policy == "never"` / a tainted turn
+# without explicit human approval). Reaching a local admin CLI or loopback
+# service is a deliberate widening of the network/write boundary, so it never
+# silently runs without approval (WP-8502b).
+LOCAL_SERVICE_DENIED_MESSAGE = (
+    "[PERMISSION DENIED: reaching a local admin CLI or loopback service "
+    "requires an interactive approval. Proceed using local project files and "
+    "the standard library only.]")
+
 @dataclass
 class PermissionRequest:
     """One permission request scoped strictly to a single session."""
@@ -658,6 +742,17 @@ class PermissionRequest:
     suggested_pattern: str
     project_root: str
     created_at: float
+    # Diff-gated approval payload for `CAT_EXTERNAL_WRITE` (WP-8501). Defaulted
+    # so every existing caller stays 100% compatible.
+    diff_preview: str = ""
+    target_path: str = ""
+    always_allow_blocked: bool = False
+    always_allow_block_reason: str = ""
+    # Local-service scoping payload for `CAT_LOCAL_SERVICE` (WP-8502b): the
+    # exact CLI and the loopback port(s) the command may reach. Defaulted so
+    # every existing caller stays 100% compatible.
+    service_ports: tuple[int, ...] = ()
+    service_cli: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -674,6 +769,12 @@ class PermissionRequest:
             "suggested_pattern": self.suggested_pattern,
             "project_root": self.project_root,
             "created_at": self.created_at,
+            "diff_preview": self.diff_preview,
+            "target_path": self.target_path,
+            "always_allow_blocked": self.always_allow_blocked,
+            "always_allow_block_reason": self.always_allow_block_reason,
+            "service_ports": list(self.service_ports),
+            "service_cli": self.service_cli,
         }
 
 
@@ -723,6 +824,16 @@ class SessionPermissionBroker:
         self._seq = 0
         self._run_grants: set[tuple[str, str]] = set()
         self._session_grants: set[tuple[str, str]] = set()
+        # External-write folder grants are tracked separately (not in
+        # `_run_grants`/`_session_grants`) so the exact-key cached-grant fast
+        # path in `request()` can never auto-approve one without the taint
+        # guard. Each entry is `(scope, key)` with scope in ("run", "session").
+        self._external_write_grants: set[tuple[str, str]] = set()
+        # Loopback ports approved for `CAT_LOCAL_SERVICE` commands in this
+        # session (deduplicated on read). Recorded whenever a local-service
+        # request is approved, so WP-8502b can scope the dynamic sandbox to the
+        # exact ports granted this run.
+        self._local_service_ports: set[int] = set()
 
     def _emit(self, kind: str, **fields: Any) -> None:
         bus = self._event_bus
@@ -747,6 +858,41 @@ class SessionPermissionBroker:
                 return True
         return False
 
+    def _taint_quarantined_external_write(self, key: str) -> bool:
+        """True when the active turn is taint-quarantined for the external
+        write capability, so a cached grant must NOT silently auto-approve."""
+        try:
+            from . import taint
+            quarantined, _reason = taint.quarantine_gate(
+                "external_write", key or "")
+            return bool(quarantined)
+        except Exception:
+            return False
+
+    def _taint_quarantined_local_service(self) -> bool:
+        """True when the active turn is taint-quarantined for the local-service
+        capability, so a cached grant must NOT silently auto-approve."""
+        try:
+            from . import taint
+            quarantined, _reason = taint.quarantine_gate("local_service", "")
+            return bool(quarantined)
+        except Exception:
+            return False
+
+    def _record_local_service_ports(self, ports) -> None:
+        """Record approved `CAT_LOCAL_SERVICE` loopback ports for the session."""
+        with self._lock:
+            for port in (ports or ()):
+                if (isinstance(port, int) and not isinstance(port, bool)
+                        and 1 <= port <= 65535):
+                    self._local_service_ports.add(port)
+
+    def active_local_service_ports(self) -> tuple[int, ...]:
+        """Deduplicated, sorted loopback ports granted to `CAT_LOCAL_SERVICE`
+        commands this session, for WP-8502b's dynamic sandbox scoping."""
+        with self._lock:
+            return tuple(sorted(self._local_service_ports))
+
     def _external_read_granted(self, key: str) -> bool:
         """True when `key` (a resolved external directory path) is already
         covered by an `allow_run`/`allow_session` grant for `CAT_EXTERNAL_READ`
@@ -763,6 +909,62 @@ class SessionPermissionBroker:
                     return True
         return False
 
+    def _external_write_granted(self, key: str) -> bool:
+        """True when `key` (a resolved external file path) is already covered
+        by an `allow_run`/`allow_session` grant for `CAT_EXTERNAL_WRITE` in
+        this session. Like the read grant, an overly broad or host-denylisted
+        granted root only ever matches exactly, never as a prefix."""
+        if not key:
+            return False
+        with self._lock:
+            grants = list(self._external_write_grants)
+        for _scope, k in grants:
+            if _external_write_grant_matches(key, k):
+                return True
+        return False
+
+    def _cache_external_write_grant(self, key: str, scope: str) -> None:
+        """Cache a session (folder) grant for `CAT_EXTERNAL_WRITE`, but only
+        when the granted key is not overly broad and not on the hard-blocked
+        host denylist. A broad or denylisted prefix is never cached (the caller
+        has already downgraded the key to the exact file in that case)."""
+        k = str(key or "").strip()
+        if not k:
+            return
+        try:
+            p = Path(k)
+            if not p.is_absolute():
+                return
+            blocked, _reason = is_external_always_allow_blocked(p)
+            if blocked:
+                return
+        except (OSError, ValueError):
+            return
+        with self._lock:
+            self._external_write_grants.add((scope, k))
+
+    def active_external_write_roots(self) -> tuple[Path, ...]:
+        """Session-granted external write folders that are non-broad and
+        non-denylisted, for WP-8502b to pass into OS sandbox bind-mounts."""
+        out: dict[str, Path] = {}
+        with self._lock:
+            grants = list(self._external_write_grants)
+        for _scope, k in grants:
+            text = str(k or "").strip()
+            if not text:
+                continue
+            try:
+                p = Path(text)
+                if not p.is_absolute():
+                    continue
+                if is_overly_broad_root(p) or is_host_denylisted(p)[0]:
+                    continue
+                resolved = p.resolve()
+                out[resolved.as_posix()] = resolved
+            except (OSError, ValueError):
+                continue
+        return tuple(sorted(out.values(), key=lambda p: p.as_posix()))
+
     def request(self, info: dict[str, Any]) -> tuple[bool, str]:
         category = str(info.get("category") or CAT_SHELL)
         detail = str(info.get("detail") or "")[:4000]
@@ -770,14 +972,28 @@ class SessionPermissionBroker:
         risk_level = str(info.get("risk_level") or "medium")
         reason = str(info.get("reason") or "")
         raw_key = str(info.get("key") or detail or "")
-        # An external read key is a resolved filesystem path; hashing it would
-        # break the `Path(key).is_absolute()` containment checks. Keep it raw.
-        key = raw_key if category == CAT_EXTERNAL_READ else _broker_key(raw_key)
+        # An external read/write key is a resolved filesystem path; a local
+        # service key carries the exact CLI and loopback port(s). Hashing any of
+        # these would break the containment checks below, so they stay raw.
+        key = raw_key if category in (
+            CAT_EXTERNAL_READ, CAT_EXTERNAL_WRITE,
+            CAT_LOCAL_SERVICE) else _broker_key(raw_key)
         setting_key = str(info.get("setting_key") or "")
         suggested_pattern = str(info.get("suggested_pattern") or "")
         if not suggested_pattern and category in (CAT_SHELL, CAT_TEST_EXECUTION):
             suggested_pattern = suggest_shell_pattern(detail)
         project_root = normalize_project_root(info.get("project_root") or "")
+        diff_preview = str(info.get("diff_preview") or "")[:4000]
+        target_path = str(info.get("target_path") or "")
+        always_allow_blocked = bool(info.get("always_allow_blocked"))
+        always_allow_block_reason = str(info.get("always_allow_block_reason") or "")
+        service_cli = str(info.get("service_cli") or "")
+        _raw_ports = info.get("service_ports")
+        if isinstance(_raw_ports, int):
+            _raw_ports = (_raw_ports,)
+        service_ports = tuple(int(p) for p in (_raw_ports or ())
+                              if isinstance(p, int) and not isinstance(p, bool)
+                              and 1 <= int(p) <= 65535)
 
         # `approval_policy == "never"` (or a headless broker) refuses BEFORE any
         # run/session grant is consulted, so a stale grant can never bypass an
@@ -798,16 +1014,25 @@ class SessionPermissionBroker:
 
         with self._lock:
             if (category, key) in self._run_grants or (category, key) in self._session_grants:
-                self._emit(
-                    "permission_decision",
-                    session_id=self.session_id,
-                    request_id="",
-                    category=category,
-                    key=key,
-                    decision="allow",
-                    reason="cached_grant",
-                )
-                return True, ""
+                # A cached local-service grant is still refused while the turn
+                # is taint-quarantined: reaching a local admin CLI/loopback
+                # service is mutating, and a quarantined turn must never
+                # silently widen the network/write boundary (WP-8502b).
+                if category == CAT_LOCAL_SERVICE \
+                        and self._taint_quarantined_local_service():
+                    pass
+                else:
+                    self._record_local_service_ports(service_ports)
+                    self._emit(
+                        "permission_decision",
+                        session_id=self.session_id,
+                        request_id="",
+                        category=category,
+                        key=key,
+                        decision="allow",
+                        reason="cached_grant",
+                    )
+                    return True, ""
             if category == CAT_EXTERNAL_READ and self._external_read_granted(key):
                 self._emit(
                     "permission_decision",
@@ -819,6 +1044,24 @@ class SessionPermissionBroker:
                     reason="cached_grant",
                 )
                 return True, ""
+            if category == CAT_EXTERNAL_WRITE and self._external_write_granted(key):
+                # A cached external-write grant is still refused while the turn
+                # is taint-quarantined: writing outside the project is mutating,
+                # and a quarantined turn must never silently widen the write
+                # boundary (WP-8501).
+                if self._taint_quarantined_external_write(key):
+                    pass
+                else:
+                    self._emit(
+                        "permission_decision",
+                        session_id=self.session_id,
+                        request_id="",
+                        category=category,
+                        key=key,
+                        decision="allow",
+                        reason="cached_grant",
+                    )
+                    return True, ""
 
         if (self.approval_policy == "auto-safe"
                 and risk_level.strip().lower() == "low"
@@ -861,6 +1104,12 @@ class SessionPermissionBroker:
                 suggested_pattern=suggested_pattern,
                 project_root=project_root,
                 created_at=time.time(),
+                diff_preview=diff_preview,
+                target_path=target_path,
+                always_allow_blocked=always_allow_blocked,
+                always_allow_block_reason=always_allow_block_reason,
+                service_ports=service_ports,
+                service_cli=service_cli,
             )
             slot_key = (self.session_id, request_id)
             slot: dict[str, Any] = {
@@ -895,6 +1144,8 @@ class SessionPermissionBroker:
                 allowed, message = bool(res[0]), str(res[1] or "")
                 if not allowed and not message:
                     message = DENIED_MESSAGE
+                if allowed:
+                    self._record_local_service_ports(service_ports)
                 self._emit(
                     "permission_decision",
                     session_id=self.session_id,
@@ -917,6 +1168,7 @@ class SessionPermissionBroker:
             message = str(slot.get("message") or "")
 
         if decision in ("allow", "allow_once", "once"):
+            self._record_local_service_ports(service_ports)
             self._emit(
                 "permission_decision",
                 session_id=self.session_id,
@@ -927,9 +1179,15 @@ class SessionPermissionBroker:
                 reason="user",
             )
             return True, message
-        if decision in ("allow_run", "run"):
-            with self._lock:
-                self._run_grants.add((category, key))
+        if decision in ("allow_run", "run", "allow_session", "session"):
+            if category == CAT_EXTERNAL_WRITE:
+                # Directory-scoped session grant, downgraded to single-file when
+                # the key is overly broad or host-denylisted (never a prefix).
+                self._cache_external_write_grant(key, "run")
+            else:
+                with self._lock:
+                    self._run_grants.add((category, key))
+            self._record_local_service_ports(service_ports)
             self._emit(
                 "permission_decision",
                 session_id=self.session_id,
@@ -941,17 +1199,31 @@ class SessionPermissionBroker:
             )
             return True, message
         if decision in ("allow_always", "allow_project", "always"):
-            with self._lock:
-                self._session_grants.add((category, key))
-            if category == CAT_EXTERNAL_READ:
-                # Persist the resolved external directory root as an
-                # Always-Allow for this project (overly broad roots are
-                # refused by save_trusted_external_root). The live session
-                # grant above is recorded either way, so this run proceeds.
+            if category == CAT_EXTERNAL_WRITE:
+                # Persist an Always-Allow external write root only when it is
+                # not overly broad and not on the hard-blocked host denylist.
+                self._cache_external_write_grant(key, "session")
                 try:
-                    save_trusted_external_root(project_root, Path(key))
+                    blocked, _reason = is_external_always_allow_blocked(
+                        Path(str(key or "")))
+                    if not blocked:
+                        save_trusted_external_write_root(
+                            project_root, Path(str(key or "")))
                 except (OSError, ValueError):
                     pass
+            else:
+                with self._lock:
+                    self._session_grants.add((category, key))
+                if category == CAT_EXTERNAL_READ:
+                    # Persist the resolved external directory root as an
+                    # Always-Allow for this project (overly broad roots are
+                    # refused by save_trusted_external_root). The live session
+                    # grant above is recorded either way, so this run proceeds.
+                    try:
+                        save_trusted_external_root(project_root, Path(key))
+                    except (OSError, ValueError):
+                        pass
+            self._record_local_service_ports(service_ports)
             self._emit(
                 "permission_decision",
                 session_id=self.session_id,
@@ -1027,18 +1299,46 @@ class SessionPermissionBroker:
         """Clear run-scoped (`allow_run`) grants for this session."""
         with self._lock:
             self._run_grants.clear()
+            self._external_write_grants = {
+                (scope, key) for scope, key in self._external_write_grants
+                if scope != "run"
+            }
 
 
 _hook = None
 _hook_lock = threading.Lock()
+_external_write_roots_provider: Callable[[], Any] | None = None
+_local_service_ports_provider: Callable[[], Any] | None = None
+
+
+def set_active_grant_providers(
+    *,
+    external_write_roots: Callable[[], Any] | None = None,
+    local_service_ports: Callable[[], Any] | None = None,
+) -> None:
+    """Register callables returning active session external-write roots and
+    local-service ports for the currently installed global permission handler.
+    Automatically cleared when `set_permission_handler(None)` (or a different
+    handler) is installed."""
+    global _external_write_roots_provider, _local_service_ports_provider
+    with _hook_lock:
+        _external_write_roots_provider = external_write_roots
+        _local_service_ports_provider = local_service_ports
 
 
 def install_permission_hook(hook) -> None:
     """Activate the live broker: `hook(info) -> (allowed: bool, message: str)`
     is called for every gated action and BLOCKS until the user decides (the
     GUI installs its own hook here; only the GUI server should)."""
-    global _hook
+    global _hook, _external_write_roots_provider, _local_service_ports_provider
     with _hook_lock:
+        try:
+            changed = (hook != _hook)
+        except Exception:
+            changed = (hook is not _hook)
+        if hook is None or changed:
+            _external_write_roots_provider = None
+            _local_service_ports_provider = None
         _hook = hook
 
 
@@ -1062,11 +1362,66 @@ def permission_broker_active() -> bool:
     return _hook is not None
 
 
+def is_external_write_unattended(cfg=None) -> bool:
+    """True when the active run has no human able to approve a ``CAT_EXTERNAL_WRITE``.
+
+    An external write must never be silently pre-approved in an unattended run:
+    the ``/goal`` loop and a Campaign work-package executor run autonomously
+    (there is no per-write human review), a daemon/subagent/headless session has
+    nobody waiting on a prompt, and ``approval_policy == "never"`` is an
+    explicit headless refusal. In any of these, ``allowed_write_roots`` (and a
+    persisted Always-Allow root) must NOT pre-approve the write -- it fails
+    closed (R-401 C1).
+
+    Any one of these marks the run unattended:
+
+    * ``cfg._unattended`` is truthy (set by ``goal_loop.run_goal_loop`` around
+      its loop);
+    * the config declares ``approval_policy == "never"``;
+    * the active session's ``mode`` is a non-interactive or read-only mode
+      (``headless``, ``daemon``, ``subagent``, ``unattended``, ``plan``,
+      ``ask``);
+    * the active session's permission broker is itself non-interactive
+      (``interactive`` is False, or its ``approval_policy == "never"``).
+
+    A plain CLI run with no bound session, the default approval policy and no
+    ``_unattended`` mark is NOT unattended: ``allowed_write_roots`` / a
+    persisted Always-Allow root remains the documented pre-approval for that
+    case (the v0.8.5 contract).
+    """
+    if cfg is not None and bool(getattr(cfg, "_unattended", False)):
+        return True
+    approval = str(getattr(cfg, "approval_policy", "ask") or "ask") \
+        .strip().lower()
+    if approval == "never":
+        return True
+    sess = session_ctx.current_session()
+    if sess is None:
+        return False
+    mode = str(getattr(sess, "mode", "") or "").strip().lower()
+    if mode in ("headless", "daemon", "subagent", "unattended",
+                "plan", "ask"):
+        return True
+    broker = getattr(sess, "permission_broker", None)
+    if broker is None:
+        return False
+    if not bool(getattr(broker, "_interactive", True)):
+        return True
+    broker_approval = str(getattr(broker, "approval_policy", "ask")
+                          or "ask").strip().lower()
+    return broker_approval == "never"
+
+
 def request_permission(category: str, action_summary: str, detail: str = "",
                        risk_level: str = "medium", reason: str = "",
                        key: str = "", setting_key: str = "",
                        suggested_pattern: str = "",
-                       project_root: str = "") -> tuple[bool, str]:
+                       project_root: str = "",
+                       diff_preview: str = "", target_path: str = "",
+                       always_allow_blocked: bool = False,
+                       always_allow_block_reason: str = "",
+                       service_ports: tuple[int, ...] = (),
+                       service_cli: str = "") -> tuple[bool, str]:
     """Ask the human. Returns `(allowed, message_for_model)`.
 
     `setting_key` optionally names the Config field an "Always Allow" should
@@ -1078,6 +1433,14 @@ def request_permission(category: str, action_summary: str, detail: str = "",
     shell/test requests without an explicit suggestion get one derived from
     `detail` when it is safe to persist.
 
+    `diff_preview`/`target_path`/`always_allow_blocked`/
+    `always_allow_block_reason` carry the diff-gated approval payload for
+    `CAT_EXTERNAL_WRITE`.
+
+    `service_ports`/`service_cli` carry the exact scoped CLI and loopback
+    port(s) for `CAT_LOCAL_SERVICE` (WP-8502b), so a GUI/TUI prompt can show
+    precisely what a command may reach.
+
     Consults `current_session().permission_broker` first, falling back to the
     legacy global hook. With neither active this answers
     `(False, DENIED_MESSAGE)`."""
@@ -1086,15 +1449,27 @@ def request_permission(category: str, action_summary: str, detail: str = "",
         pattern = suggest_shell_pattern(detail)
     cat = str(category or CAT_SHELL)
     raw_key = str(key or detail or "")
+    if isinstance(service_ports, int):
+        _ports = (service_ports,)
+    else:
+        _ports = tuple(service_ports or ())
     info = {"category": cat,
             "action_summary": str(action_summary or ""),
             "detail": str(detail or "")[:4000],
             "risk_level": str(risk_level or "medium"),
             "reason": str(reason or ""),
-            "key": raw_key if cat == CAT_EXTERNAL_READ else _broker_key(raw_key),
+            "key": raw_key if cat in (
+                CAT_EXTERNAL_READ, CAT_EXTERNAL_WRITE,
+                CAT_LOCAL_SERVICE) else _broker_key(raw_key),
             "setting_key": str(setting_key or ""),
             "suggested_pattern": pattern,
-            "project_root": normalize_project_root(project_root)}
+            "project_root": normalize_project_root(project_root),
+            "diff_preview": str(diff_preview or "")[:4000],
+            "target_path": str(target_path or ""),
+            "always_allow_blocked": bool(always_allow_blocked),
+            "always_allow_block_reason": str(always_allow_block_reason or ""),
+            "service_ports": _ports,
+            "service_cli": str(service_cli or "")}
     sess = session_ctx.current_session()
     if sess is not None and sess.permission_broker is not None:
         try:
@@ -1137,55 +1512,66 @@ def _exe_name(name: str) -> str:
     return stem or base
 
 
+def _installer_installs(installer: str, rest) -> bool:
+    """True when the installer `installer` (a bare `_INSTALL_EXES` name) with
+    args `rest` installs a package from an index. Flags are skipped, so
+    `pip --quiet install X` and `uv -v pip install X` are both caught."""
+    words = [w for w in rest if not w.startswith("-")]
+    first = words[0].lower() if words else ""
+    if installer in ("npm", "npx", "pnpm", "bun", "deno"):
+        return first in ("i", "ci", "install", "add", "get")
+    if installer == "yarn":
+        return first in ("add", "install") or (
+            first == "global" and len(words) > 1
+            and words[1].lower() in ("add", "install"))
+    if installer == "cargo":
+        return first in _INSTALL_SUBCOMMANDS
+    if installer == "go":
+        return first in ("get", "install")
+    if installer == "uv":
+        # `uv pip install`, `uv add`, `uv tool install`, `uv venv` (not a pkg)
+        if first == "pip":
+            return len(words) > 1 and words[1].lower() in ("install",)
+        return first in ("add", "install", "tool") or first == "sync"
+    if installer == "poetry":
+        return first in ("add", "install", "sync")
+    if installer in ("conda", "mamba"):
+        return first in ("install", "create")     # envs also download packages
+    if installer == "pipx":
+        return first in ("install", "ensurepip", "inject")
+    # pip / pip3
+    return first in _INSTALL_SUBCOMMANDS or first == "install"
+
+
 def is_install_command(argv) -> bool:
     """True when argv installs a package from an index: `pip install X`,
-    `python -m pip install X`, `uv pip install`, `npm i X`, `yarn add X`,
-    `cargo add`, `go get`... These fetch and execute third-party code, so
-    they need their own approval even with `allow_shell` on."""
+    `python -m pip install X`, `python -m pip --quiet install X`,
+    `python -m uv -v pip install X`, `uv pip install`, `npm i X`,
+    `yarn add X`, `cargo add`, `go get`... These fetch and execute third-party
+    code, so they need their own approval even with `allow_shell` on."""
     argv = [str(a) for a in (argv or [])]
     if not argv:
         return False
     exe = _exe_name(argv[0])
     rest = argv[1:]
     # Interpreters running an installer module: `python -m pip install`,
+    # `python -m pip --quiet install`, `python -m uv -v pip install`,
     # `node /usr/local/bin/npm install`...
     if exe in ("python", "python3", "py", "python2"):
-        if len(rest) >= 3 and rest[0] == "-m" and _exe_name(rest[1]) in _INSTALL_EXES:
-            return rest[2].lower() in _INSTALL_SUBCOMMANDS or (
-                _exe_name(rest[1]) in ("npm", "npx") and rest[2].lower() in ("i", "ci", "install", "add"))
+        if len(rest) >= 2 and rest[0] == "-m":
+            installer = _exe_name(rest[1])
+            if installer in _INSTALL_EXES:
+                # Scan past flags to the first subcommand token.
+                return _installer_installs(installer, rest[2:])
+            return False
         # `python /path/to/npm install x` style: an installer path as script.
-        if len(rest) >= 2 and _exe_name(rest[0]) in _INSTALL_EXES:
-            return rest[1].lower() in _INSTALL_SUBCOMMANDS | {"i", "ci"}
+        words = [w for w in rest if not w.startswith("-")]
+        if len(words) >= 2 and _exe_name(words[0]) in _INSTALL_EXES:
+            return words[1].lower() in _INSTALL_SUBCOMMANDS | {"i", "ci"}
         return False
     if exe not in _INSTALL_EXES:
         return False
-    # Skip flags (`pip --quiet install x`).
-    words = [w for w in rest if not w.startswith("-")]
-    first = words[0].lower() if words else ""
-    if exe in ("npm", "npx", "pnpm", "bun", "deno"):
-        return first in ("i", "ci", "install", "add", "get")
-    if exe in ("yarn",):
-        return first in ("add", "install") or (
-            first in ("global",) and len(words) > 1
-            and words[1].lower() in ("add", "install"))
-    if exe == "cargo":
-        return first in _INSTALL_SUBCOMMANDS
-    if exe == "go":
-        return first in ("get", "install")
-    if exe == "uv":
-        # `uv pip install`, `uv add`, `uv tool install`, `uv venv` (not a pkg)
-        if first == "pip":
-            return len(words) > 1 and words[1].lower() in ("install",)
-        return first in ("add", "install", "tool") or (
-            first == "sync")          # uv sync pulls the declared environment
-    if exe == "poetry":
-        return first in ("add", "install", "sync")
-    if exe in ("conda", "mamba"):
-        return first in ("install", "create")     # envs also download packages
-    if exe == "pipx":
-        return first in ("install", "ensurepip", "inject")
-    # pip / pip3
-    return first in _INSTALL_SUBCOMMANDS or first == "install"
+    return _installer_installs(exe, rest)
 
 
 # --- scoped shell allow-rules (shell_allowlist_by_project) -------------------
@@ -1249,6 +1635,235 @@ def is_overly_broad_root(path: Path) -> bool:
     except OSError:
         pass
     return False
+
+
+# --- 6b. hard-blocked host denylist (CAT_EXTERNAL_WRITE) ----------------------
+#
+# Paths a model may never write to with "Always Allow", and that are never
+# pre-approved via `allowed_write_roots`, a persisted `external_write_roots.json`
+# entry, or a session folder grant. Credential/keychain material, shell startup
+# profiles and critical system files are outside the write boundary a human can
+# hand the model, even diff-gated: a one-click "Always Allow" on `~/.ssh` would
+# otherwise let a later turn plant an `authorized_keys` backdoor.
+
+def _denylist_normalize(path) -> str:
+    """A cross-platform comparison key for one path: expand `~` and `%VAR%`,
+    normalise separators, case-fold, and drop empty/dot segments so a Windows
+    `C:\\Users\\me\\.ssh` and a POSIX `/c/Users/me/.ssh` collapse to one key."""
+    text = str(path or "").strip().strip("`\"'")
+    if not text:
+        return ""
+    # Expand a leading `~` (and `~user`).
+    try:
+        text = os.path.expanduser(text)
+    except (OSError, ValueError):
+        pass
+    # Expand `%VAR%` (Windows) so `%APPDATA%\Microsoft\Credentials` works even
+    # when the candidate arrives already expanded, and on POSIX test hosts.
+    text = re.sub(
+        r"%([A-Za-z_][A-Za-z0-9_]*)%",
+        lambda m: os.environ.get(m.group(1).upper(), m.group(0)), text)
+    text = text.replace("\\", "/")
+    parts = [p for p in text.split("/") if p and p not in (".",)]
+    return "/" + "/".join(p.lower() for p in parts)
+
+
+# Denylist entries as (kind, raw_template, label). `dir` entries match exactly
+# or as a prefix of the candidate; `file` entries match only exactly.
+_DENYLIST_DIRS = (
+    ("~/.ssh", "SSH keys/config"),
+    ("~/.aws", "AWS credentials"),
+    ("~/.gnupg", "GPG keyring"),
+    ("~/Library/Keychains", "macOS keychains"),
+    ("~/.local/share/keyrings", "Secret Service keyrings"),
+    ("~/.gnome2/keyrings", "GNOME2 keyrings"),
+    ("%APPDATA%/Microsoft/Credentials", "Windows Credential Manager"),
+    ("%LOCALAPPDATA%/Microsoft/Credentials", "Windows Credential Manager"),
+    ("%APPDATA%/Microsoft/Vault", "Windows Credential Vault"),
+    ("~/.kube", "Kubernetes config"),
+    ("~/.docker", "Docker credentials"),
+    ("~/.config/gcloud", "Google Cloud credentials"),
+    ("~/.config/gh", "GitHub CLI credentials"),
+    ("~/.config/pedacito", "Pedacito config"),
+    ("~/.config/fish/conf.d", "fish config drop-ins"),
+    ("~/.config/autostart", "desktop autostart"),
+    ("/etc/sudoers.d", "sudoers drop-ins"),
+    ("/etc/pam.d", "PAM configuration"),
+    ("/etc/cron.d", "cron drop-ins"),
+    ("/etc/cron.daily", "cron jobs"),
+    ("/etc/cron.hourly", "cron jobs"),
+    ("/etc/cron.weekly", "cron jobs"),
+    ("/etc/cron.monthly", "cron jobs"),
+    ("/usr", "system binaries"),
+    ("/bin", "system binaries"),
+    ("/sbin", "system binaries"),
+    ("/lib", "system libraries"),
+    ("/lib64", "system libraries"),
+    ("/boot", "boot files"),
+    ("/sys", "kernel sysfs"),
+    ("/proc", "process filesystem"),
+    ("/dev", "device files"),
+    ("/System", "macOS system"),
+    ("/Library/LaunchDaemons", "launch daemons"),
+    ("/Library/LaunchAgents", "launch agents"),
+    ("C:/Windows", "Windows system directory"),
+    ("C:/Program Files", "installed programs"),
+    ("C:/Program Files (x86)", "installed programs"),
+    ("C:/ProgramData/Microsoft", "Windows system data"),
+)
+
+_DENYLIST_FILES = (
+    ("~/.bashrc", "shell startup profile"),
+    ("~/.bash_profile", "shell startup profile"),
+    ("~/.bash_login", "shell startup profile"),
+    ("~/.bash_aliases", "shell startup profile"),
+    ("~/.profile", "shell startup profile"),
+    ("~/.zshrc", "shell startup profile"),
+    ("~/.zprofile", "shell startup profile"),
+    ("~/.zshenv", "shell startup profile"),
+    ("~/.zlogin", "shell startup profile"),
+    ("~/.cshrc", "shell startup profile"),
+    ("~/.tcshrc", "shell startup profile"),
+    ("~/.kshrc", "shell startup profile"),
+    ("~/.config/fish/config.fish", "fish startup profile"),
+    ("/etc/sudoers", "sudoers"),
+    ("/etc/passwd", "password database"),
+    ("/etc/shadow", "password database"),
+    ("/etc/crontab", "system crontab"),
+    ("/etc/ld.so.preload", "dynamic linker preload"),
+    ("/etc/environment", "system environment"),
+)
+
+
+def _denylist_keys() -> tuple[set[str], set[str]]:
+    """The normalised comparison keys for denylisted directories and files.
+
+    On macOS `/etc` is a symlink to `/private/etc`, so `Path("/etc/sudoers")
+    .resolve()` yields `/private/etc/sudoers`; every `/etc/...` entry therefore
+    also contributes its `/private/etc/...` counterpart, so the resolved
+    spelling is blocked on every platform."""
+    dirs = {_denylist_normalize(raw) for raw, _label in _DENYLIST_DIRS}
+    files = {_denylist_normalize(raw) for raw, _label in _DENYLIST_FILES}
+
+    def _with_private_aliases(keys: set[str]) -> set[str]:
+        out = set(keys)
+        for key in keys:
+            if key == "/etc" or key.startswith("/etc/"):
+                out.add("/private" + key)
+        return out
+
+    dirs = _with_private_aliases(dirs)
+    files = _with_private_aliases(files)
+    dirs.discard("/")
+    files.discard("/")
+    return dirs, files
+
+
+# PowerShell profiles are matched by file NAME anywhere under a `PowerShell`
+# or `WindowsPowerShell` directory (their location differs by host), so they
+# are handled separately from the exact-path lists above.
+_POWERSHELL_PROFILE_NAMES = frozenset({
+    "microsoft.powershell_profile.ps1",
+    "microsoft.vscode_profile.ps1",
+    "profile.ps1",
+})
+
+
+def _is_powershell_profile(key: str, parts: list[str]) -> bool:
+    """True when a denylist-normalised path is a PowerShell profile: the leaf is
+    a known profile name under a `PowerShell`/`WindowsPowerShell` directory."""
+    if not parts:
+        return False
+    if parts[-1] not in _POWERSHELL_PROFILE_NAMES:
+        return False
+    parents = [p.lower() for p in parts[:-1]]
+    return any(p == "windowspowershell" or p.startswith("powershell")
+               for p in parents)
+
+
+def is_host_denylisted(path) -> tuple[bool, str]:
+    """``(blocked, reason)`` for a hard-blocked host path.
+
+    A path is blocked when it is (or resolves to, or has a parent segment that
+    is) one of the credential/keychain directories, a shell/PowerShell startup
+    profile, or a critical system directory/file -- or when it is an overly
+    broad root (``/``, ``~``, a drive root like ``C:\\``, a UNC share root).
+    Matching is case-insensitive and separator-normalised, expands
+    `~`/`%VAR%`, resolves symlinks where possible, and also checks the
+    raw/unresolved spelling so a symlink into `~/.ssh` or a non-existent child
+    inside `~/.ssh` is caught either way.
+    """
+    raw = str(path or "").strip().strip("`\"'")
+    if not raw:
+        return False, ""
+    norm_raw = raw.replace("\\", "/").strip()
+    # Overly broad roots, judged cross-platform so a Windows spelling is caught
+    # on any host.
+    if norm_raw == "/":
+        return True, "filesystem root"
+    if re.fullmatch(r"[A-Za-z]:/?", norm_raw):
+        return True, "drive root"
+    if norm_raw.startswith("//") \
+            and len([p for p in norm_raw.split("/") if p]) == 2:
+        return True, "UNC share root"
+    try:
+        if Path(raw).expanduser().resolve() == Path.home().resolve():
+            return True, "home directory"
+    except (OSError, ValueError):
+        pass
+    dirs, files = _denylist_keys()
+    candidates: list[list[str]] = []
+    try:
+        key = _denylist_normalize(raw)
+    except (OSError, ValueError):
+        key = ""
+    if key:
+        candidates.append([p for p in key.split("/") if p])
+    # Resolved spelling (follows symlinks / junctions in the existing prefix).
+    try:
+        resolved = Path(os.path.realpath(Path(raw).expanduser()))
+        rkey = _denylist_normalize(resolved)
+        if rkey and rkey != key:
+            candidates.append([p for p in rkey.split("/") if p])
+    except (OSError, ValueError, RuntimeError):
+        pass
+    for parts in candidates:
+        if not parts:
+            continue
+        if _is_powershell_profile("", parts):
+            return True, "PowerShell startup profile"
+        # On macOS `/etc` resolves to `/private/etc`: also judge the alias
+        # without the leading `private` (and vice versa), so a candidate whose
+        # normalised spelling starts with `["private", "etc", ...]` matches the
+        # plain `/etc/...` denylist entries, and one spelled `/etc/...` matches
+        # the `/private/etc/...` counterparts.
+        variants: list[list[str]] = [parts]
+        if parts[:2] == ["private", "etc"]:
+            variants.append(parts[1:])
+        elif parts[:1] == ["etc"]:
+            variants.append(["private", *parts])
+        for variant in variants:
+            # Walk the candidate and every ancestor, checking each prefix.
+            for i in range(1, len(variant) + 1):
+                prefix = "/" + "/".join(variant[:i])
+                if prefix in files:
+                    return True, "shell startup / critical system file"
+                if prefix in dirs:
+                    return True, "credential / keychain / critical system directory"
+    return False, ""
+
+
+def is_external_always_allow_blocked(path) -> tuple[bool, str]:
+    """``(blocked, reason)`` combining `is_overly_broad_root` and
+    `is_host_denylisted`: the single gate for refusing an "Always Allow" (or a
+    pre-approved root) on an external write path."""
+    try:
+        if is_overly_broad_root(Path(str(path or ""))):
+            return True, "overly broad root"
+    except (OSError, ValueError, RuntimeError):
+        pass
+    blocked, reason = is_host_denylisted(path)
+    return blocked, reason
 
 
 def resolve_external_read_path(
@@ -1337,7 +1952,7 @@ def load_trusted_external_roots(project_root: Path) -> tuple[Path, ...]:
         p = Path(text).expanduser()
         if not p.is_absolute():
             p = base / p
-        if not is_overly_broad_root(p):
+        if not is_overly_broad_root(p) and not is_host_denylisted(p)[0]:
             out.append(p)
     return tuple(out)
 
@@ -1345,8 +1960,8 @@ def load_trusted_external_roots(project_root: Path) -> tuple[Path, ...]:
 def save_trusted_external_root(project_root: Path, external_root: Path) -> None:
     """Persist `external_root` as an Always-Allow external read root for
     `project_root`, written atomically to the user state store (never to a
-    project `.pedacito.toml`). Overly broad roots, empty paths and non-
-    absolute keys are refused and not saved."""
+    project `.pedacito.toml`). Overly broad roots, host-denylisted paths, empty
+    paths and non-absolute keys are refused and not saved."""
     key = normalize_project_root(project_root)
     if not key:
         return
@@ -1360,7 +1975,8 @@ def save_trusted_external_root(project_root: Path, external_root: Path) -> None:
         resolved = ext.resolve()
     except OSError:
         return
-    if not resolved.is_absolute() or is_overly_broad_root(resolved):
+    if not resolved.is_absolute() or is_overly_broad_root(resolved) \
+            or is_host_denylisted(resolved)[0]:
         return
     path = _external_read_roots_store()
     data: dict = {}
@@ -1379,6 +1995,320 @@ def save_trusted_external_root(project_root: Path, external_root: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fileio.write_bytes(path, json.dumps(data, indent=2, sort_keys=True)
                        .encode("utf-8"))
+
+
+def _external_write_roots_store() -> Path:
+    """The per-user Always-Allow external write store (``USER_STATE_DIR /
+    "external_write_roots.json"``), never a project file."""
+    from .config import USER_STATE_DIR
+    return Path(USER_STATE_DIR) / "external_write_roots.json"
+
+
+def load_trusted_external_write_roots(project_root: Path) -> tuple[Path, ...]:
+    """The persisted Always-Allow external write roots for `project_root`,
+    keyed by `normalize_project_root(project_root)` in the user state store.
+    Overly broad roots, host-denylisted paths (which should never have been
+    written) and empty entries are skipped; a relative entry is anchored to the
+    project root."""
+    key = normalize_project_root(project_root)
+    if not key:
+        return ()
+    try:
+        base = Path(str(project_root or "")).expanduser().resolve()
+    except OSError:
+        base = Path(str(project_root or "")).expanduser()
+    try:
+        data = json.loads(fileio.read_text(_external_write_roots_store()))
+    except (OSError, ValueError):
+        return ()
+    if not isinstance(data, dict):
+        return ()
+    roots = data.get(key)
+    if not isinstance(roots, list):
+        return ()
+    out: list[Path] = []
+    for entry in roots:
+        text = str(entry or "").strip()
+        if not text:
+            continue
+        p = Path(text).expanduser()
+        if not p.is_absolute():
+            p = base / p
+        if not is_overly_broad_root(p) and not is_host_denylisted(p)[0]:
+            out.append(p)
+    return tuple(out)
+
+
+def external_write_always_allow_refusal(project_root: Path,
+                                        external_root: Path) -> str:
+    """``""`` when `external_root` may be persisted as an Always-Allow external
+    write root for `project_root`, else a human-readable reason it was (or
+    would be) refused.
+
+    Mirrors :func:`save_trusted_external_write_root` exactly, so a caller can
+    report WHY an "Always Allow" click on a hard-blocked host path did not
+    stick instead of failing silently (C5-M8). The reason strings come from
+    `is_external_always_allow_blocked` / `is_host_denylisted`
+    (``"credential / keychain / critical system directory"``,
+    ``"shell startup / critical system file"``, ``"overly broad root"``, ...).
+    """
+    if not normalize_project_root(project_root):
+        return "no project root"
+    text = str(external_root or "").strip().strip("`\"'")
+    if not text:
+        return "empty path"
+    ext = Path(text).expanduser()
+    if not ext.is_absolute():
+        return "path is not absolute"
+    try:
+        resolved = ext.resolve()
+    except OSError as exc:
+        return f"path could not be resolved: {exc}"
+    if not resolved.is_absolute():
+        return "path is not absolute"
+    blocked, reason = is_external_always_allow_blocked(resolved)
+    if blocked:
+        return reason or "blocked path"
+    return ""
+
+
+def save_trusted_external_write_root(project_root: Path,
+                                     external_root: Path) -> None:
+    """Persist `external_root` as an Always-Allow external write root for
+    `project_root`, written atomically to the user state store (never to a
+    project `.pedacito.toml`). Overly broad roots and hard-blocked
+    host-denylisted paths are permanently refused and not saved."""
+    if external_write_always_allow_refusal(project_root, external_root):
+        return
+    key = normalize_project_root(project_root)
+    try:
+        resolved = Path(str(external_root or "").strip().strip("`\"'")
+                        ).expanduser().resolve()
+    except OSError:
+        return
+    path = _external_write_roots_store()
+    data: dict = {}
+    try:
+        loaded = json.loads(fileio.read_text(path))
+        if isinstance(loaded, dict):
+            data = loaded
+    except (OSError, ValueError):
+        pass
+    roots = data.get(key)
+    existing = [str(r) for r in roots] if isinstance(roots, list) else []
+    entry = resolved.as_posix()
+    if entry not in existing:
+        existing.append(entry)
+    data[key] = existing
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fileio.write_bytes(path, json.dumps(data, indent=2, sort_keys=True)
+                       .encode("utf-8"))
+
+
+def resolve_external_write_path(
+    project_root: Path,
+    target: str,
+    *,
+    approved_roots: tuple[Path, ...] = (),
+) -> tuple[Path, Path | None]:
+    """Resolve an external write `target` to its real path and, when it sits
+    under one of `approved_roots`, return `(resolved, approved_root)`.
+
+    `target` goes through `os.path.realpath()` + `Path.resolve()` (following
+    symlinks AND Windows junctions/reparse points), so a symlink inside an
+    approved root that points outside it fails the containment test for every
+    candidate root. For a non-existent new file the PARENT directory's symlinks
+    are resolved too, so a symlinked parent dir escaping an approved folder is
+    never treated as contained. A host-denylisted (or overly broad) approved
+    root is never treated as pre-approved. A non-absolute `target` (or root) is
+    anchored to the resolved project root, never the process CWD."""
+    try:
+        root_base = Path(str(project_root or "")).expanduser().resolve()
+    except OSError:
+        root_base = Path(str(project_root or "")).expanduser()
+    raw = str(target or "").strip().strip("`\"'")
+    if not raw:
+        raise SecurityError("empty path")
+    cand = Path(raw).expanduser()
+    if not cand.is_absolute():
+        cand = root_base / cand
+    try:
+        resolved = Path(os.path.realpath(cand)).resolve()
+    except OSError as exc:
+        raise SecurityError(f"path could not be resolved: {target} ({exc})")
+    for root in approved_roots:
+        root_raw = str(root or "").strip()
+        if not root_raw:
+            continue
+        rr = Path(root_raw).expanduser()
+        if not rr.is_absolute():
+            rr = root_base / rr
+        try:
+            rr = Path(os.path.realpath(rr)).resolve()
+        except OSError:
+            continue
+        try:
+            if is_external_always_allow_blocked(rr)[0]:
+                continue                     # never pre-approve a blocked root
+            if resolved == rr or resolved.is_relative_to(rr):
+                return resolved, rr
+        except (OSError, ValueError):
+            continue
+    return resolved, None
+
+
+def _external_write_grant_matches(key: str, granted_key: str) -> bool:
+    """True when `key` (a resolved external write path) is covered by the
+    already-granted `granted_key` directory root, mirroring the read grant but
+    additionally refusing a host-denylisted or overly broad granted root from
+    ever prefix-matching."""
+    try:
+        rk = Path(str(granted_key or ""))
+    except (TypeError, ValueError):
+        return False
+    if not rk.is_absolute():
+        return False
+    try:
+        if is_external_always_allow_blocked(rk)[0]:
+            return False
+    except (OSError, ValueError):
+        return False
+    return _external_read_grant_matches(key, granted_key)
+
+
+def _filter_external_write_roots(raw_roots) -> tuple[Path, ...]:
+    """Defense-in-depth filter: keep only absolute, resolved paths that are
+    not overly broad or on the host-denylist, deduplicated and sorted."""
+    out: dict[str, Path] = {}
+    for entry in (raw_roots or ()):
+        if entry is None:
+            continue
+        try:
+            p = entry if isinstance(entry, Path) else Path(str(entry).strip())
+            if not str(p).strip() or not p.is_absolute():
+                continue
+            if is_external_always_allow_blocked(p)[0]:
+                continue
+            resolved = p.resolve()
+            if is_external_always_allow_blocked(resolved)[0]:
+                continue
+            out[resolved.as_posix()] = resolved
+        except (OSError, ValueError, TypeError):
+            continue
+    return tuple(sorted(out.values(), key=lambda p: p.as_posix()))
+
+
+def _filter_local_service_ports(raw_ports) -> tuple[int, ...]:
+    """Defense-in-depth filter: keep only valid TCP port ints in 1..65535."""
+    ports: set[int] = set()
+    for port in (raw_ports or ()):
+        if (isinstance(port, int) and not isinstance(port, bool)
+                and 1 <= port <= 65535):
+            ports.add(port)
+    return tuple(sorted(ports))
+
+
+def active_external_write_roots() -> tuple[Path, ...]:
+    """Session-granted external write folders (non-broad, non-denylisted) from
+    the active session's permission broker or installed global permission
+    handler, for WP-8502b to pass into OS sandbox bind-mounts."""
+    sess = session_ctx.current_session()
+    broker = getattr(sess, "permission_broker", None) if sess is not None else None
+    if broker is not None and hasattr(broker, "active_external_write_roots"):
+        try:
+            return _filter_external_write_roots(
+                broker.active_external_write_roots())
+        except Exception:
+            return ()
+    with _hook_lock:
+        handler = _hook
+        provider = _external_write_roots_provider
+    if handler is None:
+        return ()
+    if callable(provider):
+        try:
+            return _filter_external_write_roots(provider())
+        except Exception:
+            return ()
+    attr = getattr(handler, "active_external_write_roots", None)
+    if callable(attr):
+        try:
+            return _filter_external_write_roots(attr())
+        except Exception:
+            return ()
+    return ()
+
+
+def active_local_service_ports() -> tuple[int, ...]:
+    """Deduplicated, sorted loopback ports granted to `CAT_LOCAL_SERVICE`
+    commands by the active session's permission broker or installed global
+    permission handler (empty with no session or handler). Mirrors
+    `SessionPermissionBroker.active_local_service_ports` for callers that only
+    hold the module (WP-8502b)."""
+    sess = session_ctx.current_session()
+    broker = getattr(sess, "permission_broker", None) if sess is not None else None
+    if broker is not None and hasattr(broker, "active_local_service_ports"):
+        try:
+            return _filter_local_service_ports(
+                broker.active_local_service_ports())
+        except Exception:
+            return ()
+    with _hook_lock:
+        handler = _hook
+        provider = _local_service_ports_provider
+    if handler is None:
+        return ()
+    if callable(provider):
+        try:
+            return _filter_local_service_ports(provider())
+        except Exception:
+            return ()
+    attr = getattr(handler, "active_local_service_ports", None)
+    if callable(attr):
+        try:
+            return _filter_local_service_ports(attr())
+        except Exception:
+            return ()
+    return ()
+
+
+def collect_external_write_roots(cfg, root) -> tuple[Path, ...]:
+    """The union of external write roots that may be dynamically bind-mounted
+    for a command (WP-8502b): session-granted `active_external_write_roots()`,
+    the `cfg.allowed_write_roots` entries, and the persisted Always-Allow roots
+    for this project. Every entry is filtered against overly-broad and
+    host-denylisted paths, and the result is deduplicated (resolved)."""
+    roots: list[Path] = list(active_external_write_roots())
+    try:
+        base = Path(str(root or "")).expanduser().resolve()
+    except OSError:
+        base = Path(str(root or "")).expanduser()
+    for entry in (getattr(cfg, "allowed_write_roots", ()) or ()):
+        text = str(entry or "").strip()
+        if not text:
+            continue
+        try:
+            p = Path(text).expanduser()
+        except (TypeError, ValueError):
+            continue
+        if not p.is_absolute():
+            p = base / p
+        try:
+            p = p.resolve()
+        except OSError:
+            continue
+        if is_external_always_allow_blocked(p)[0]:
+            continue
+        roots.append(p)
+    roots.extend(load_trusted_external_write_roots(root))
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in roots:
+        key = p.as_posix()
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return tuple(out)
 
 
 def _external_read_grant_matches(key: str, granted_key: str) -> bool:
@@ -1428,7 +2358,7 @@ def _shell_argv(cmd_or_argv):
     unsplittable (an unterminated quote is not a command we can judge)."""
     if isinstance(cmd_or_argv, str):
         try:
-            argv = shlex.split(cmd_or_argv)
+            argv = proc.split_command(cmd_or_argv)
         except ValueError:
             return None
     else:
@@ -1460,11 +2390,11 @@ def suggest_shell_pattern(cmd_or_argv) -> str:
         return f"cargo {words[0]} *"
     if exe == "go" and words and words[0] in ("test", "build", "vet", "fmt"):
         return f"go {words[0]} *"
-    if exe == "python" and len(rest) >= 2 and rest[0] == "-m":
+    if exe in ("python", "py") and len(rest) >= 2 and rest[0] == "-m":
         mod = _exe_name(rest[1])
         if mod in _INSTALL_EXES or mod == "venv":
             return ""
-        return f"python -m {rest[1]} *"
+        return f"{exe} -m {rest[1]} *"
     if exe == "git" and words and words[0] in (
             "status", "diff", "log", "show", "branch", "blame"):
         return f"git {words[0]} *"
@@ -1516,6 +2446,383 @@ def matches_shell_allowlist(cmd_or_argv, patterns) -> bool:
         if all(fnmatch.fnmatchcase(t, p) for t, p in zip(tokens, core)):
             return True
     return False
+
+
+# --- local-service target detection (CAT_LOCAL_SERVICE, WP-8502b) -----------
+
+# Local admin / host-service CLIs whose invocation is a local-service action.
+# `brew` is special-cased below to only its `services` subcommand (a plain
+# `brew install` is a package installer, not a service command).
+_LOCAL_SERVICE_CLIS = frozenset({
+    "lemonade", "lemonade-server", "ollama", "lms", "docker", "podman",
+    "systemctl", "nginx", "caddy", "launchctl",
+})
+
+# Documented default loopback ports for a handful of unambiguous CLIs. Only
+# applied when the executable is exactly that CLI and no explicit port was
+# given, so a `docker`/`nginx` invocation never gets an invented default.
+_LOCAL_SERVICE_DEFAULT_PORTS = {
+    "lemonade": 13305,
+    "lemonade-server": 13305,
+    "ollama": 11434,
+}
+
+# An explicit loopback host:port reference (in a URL or a bare host:port token).
+_LOOPBACK_HOST_PORT_RE = re.compile(
+    r"(?:localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})(?!\d)", re.IGNORECASE)
+
+_PORT_EQ_RE = re.compile(r"^--port=(\d{1,5})$", re.IGNORECASE)
+
+# Executables that only prefix/wrap the real command. Their own leading options
+# (`env NAME=VAL`, `sudo -u user`, `timeout <dur>`, ...) are skipped before the
+# wrapped executable is judged, so `env FOO=1 lemonade status` still resolves to
+# `lemonade` rather than being mistaken for an `env` invocation (WP-8501).
+_WRAPPER_EXES = frozenset({
+    "env", "sudo", "command", "nohup", "nice", "timeout",
+})
+
+# Shells whose `-c` / `-lc` / `-Command` / `/c` payload runs a command string
+# that must be split and inspected for a local-service target (WP-8501):
+# `bash -c "lemonade config set ..."` is still a `lemonade` local-service action.
+_SHELL_EXES = frozenset({
+    "sh", "bash", "zsh", "dash", "fish", "ksh",
+    "cmd", "powershell", "pwsh",
+})
+
+_SHELL_PAYLOAD_FLAGS = ("-c", "-lc", "-command", "/c")
+
+# Shell command separators: split a `-c` payload into sub-commands.
+_SHELL_SEPARATOR_RE = re.compile(r"&&|\|\||;|\||\n")
+
+
+def _iter_loopback_ports(text: str):
+    """Yield the valid loopback ports (1..65535) referenced in one argv token."""
+    for m in _LOOPBACK_HOST_PORT_RE.finditer(str(text or "")):
+        port = int(m.group(1))
+        if 1 <= port <= 65535:
+            yield port
+
+
+def _strip_wrapper_argv(argv) -> list[str]:
+    """Strip leading wrapper executables (and their own leading options) so the
+    wrapped command is what gets judged. Handles ``env`` (with ``-i``,
+    ``NAME=VAL`` and ``-u``/``--unset`` tokens), ``sudo``/``command``/``nohup``
+    (with their flag options), ``nice`` (``-n N`` or ``-N``) and ``timeout``
+    (its duration token)."""
+    argv = list(argv)
+    while argv:
+        exe = _exe_name(argv[0])
+        if exe == "env":
+            argv = argv[1:]
+            i = 0
+            while i < len(argv):
+                tok = str(argv[i])
+                if tok == "--":
+                    argv = argv[i + 1:]
+                    break
+                if tok in ("-i", "--ignore-environment"):
+                    i += 1
+                    continue
+                if tok in ("-u", "--unset"):
+                    i += 2
+                    continue
+                if tok.startswith("--unset="):
+                    i += 1
+                    continue
+                if "=" in tok and not tok.startswith("-"):
+                    i += 1
+                    continue
+                # First non-`env`-option token: the wrapped command starts here.
+                argv = argv[i:]
+                break
+            continue
+        if exe == "timeout":
+            argv = argv[1:]
+            if argv and re.fullmatch(r"\d+(\.\d+)?[smhd]?", str(argv[0])):
+                argv = argv[1:]
+            continue
+        if exe == "nice":
+            argv = argv[1:]
+            if argv and argv[0] == "-n" and len(argv) >= 2:
+                argv = argv[2:]
+            elif argv and re.fullmatch(r"-\d+", str(argv[0])):
+                argv = argv[1:]
+            continue
+        if exe in ("sudo", "command", "nohup"):
+            argv = argv[1:]
+            while argv and str(argv[0]).startswith("-"):
+                if argv[0] in ("-u", "-g", "-p") and len(argv) >= 2:
+                    argv = argv[2:]
+                    continue
+                argv = argv[1:]
+            if argv and argv[0] == "--":
+                argv = argv[1:]
+            continue
+        break
+    return argv
+
+
+def _shell_payloads(rest) -> list[str]:
+    """The command-string payload(s) of a shell's ``-c``/``-lc``/``/c``/
+    ``-Command`` flags (the token following each such flag)."""
+    payloads: list[str] = []
+    i = 0
+    while i < len(rest):
+        if str(rest[i]).lower() in _SHELL_PAYLOAD_FLAGS:
+            if i + 1 < len(rest):
+                payloads.append(str(rest[i + 1]))
+                i += 2
+                continue
+        i += 1
+    return payloads
+
+
+def _detect_local_service_core(argv, depth: int = 0) -> tuple[str, set[int]]:
+    """Return ``(cli, ports_set)`` for one argv, recursing through leading
+    wrappers and shell ``-c`` payloads. ``cli`` is ``""`` for a port-only
+    detection. Depth is capped so a nested shell cannot recurse unbounded."""
+    if depth > 4:
+        return "", set()
+    argv = _strip_wrapper_argv([str(a) for a in (argv or [])])
+    if not argv:
+        return "", set()
+    exe = _exe_name(argv[0])
+    rest = argv[1:]
+
+    # Explicit loopback host:port references anywhere in the command (all
+    # tokens, including a shell payload string).
+    ports: set[int] = set()
+    for token in argv:
+        ports.update(_iter_loopback_ports(token))
+
+    if exe in _SHELL_EXES:
+        payloads = _shell_payloads(rest)
+        if payloads:
+            cli = ""
+            for payload in payloads:
+                for sub in _SHELL_SEPARATOR_RE.split(payload):
+                    sub_argv = _shell_argv(sub.strip())
+                    if not sub_argv:
+                        continue
+                    sub_cli, sub_ports = _detect_local_service_core(
+                        sub_argv, depth + 1)
+                    if sub_cli:
+                        cli = sub_cli
+                    ports.update(sub_ports)
+            return cli, ports
+        return "", ports
+
+    cli = ""
+    if exe in _LOCAL_SERVICE_CLIS:
+        cli = exe
+    elif exe == "brew":
+        words = [w for w in rest if not w.startswith("-")]
+        if words and words[0].lower() in ("services", "service"):
+            cli = "brew services"
+
+    if cli:
+        # `--port N` / `--port=N` only on a known local-service CLI (a bare
+        # `-p` is NOT treated as a port: docker/podman use `-p` for host:container
+        # mappings, which are not loopback grants).
+        for i, token in enumerate(rest):
+            m = _PORT_EQ_RE.match(token)
+            if m:
+                p = int(m.group(1))
+                if 1 <= p <= 65535:
+                    ports.add(p)
+                continue
+            if token.lower() == "--port" and i + 1 < len(rest) \
+                    and rest[i + 1].isdigit():
+                p = int(rest[i + 1])
+                if 1 <= p <= 65535:
+                    ports.add(p)
+        # A documented default loopback port, only when no explicit port.
+        if not ports and cli in _LOCAL_SERVICE_DEFAULT_PORTS:
+            ports.add(_LOCAL_SERVICE_DEFAULT_PORTS[cli])
+
+    return cli, ports
+
+
+def detect_local_service_target(cmd_or_argv) -> dict[str, Any] | None:
+    """Detect a command that targets a local admin CLI or an explicit loopback
+    port, and return its scoped description -- or ``None`` for ordinary project
+    commands.
+
+    Returns ``{"cli": str, "ports": tuple[int, ...], "target_summary": str,
+    "key": str}``. ``cli`` names the local-service CLI (``""`` when the command
+    only references a loopback URL), ``ports`` the exact loopback port(s)
+    involved (a documented default for `lemonade`/`ollama`, otherwise only
+    ports spelled out as ``localhost:<port>`` / ``127.0.0.1:<port>`` /
+    ``[::1]:<port>`` or ``--port N`` on a known local-service CLI).
+
+    Ordinary dev/test commands (`pytest`, `python -m unittest`, `ruff`, `git`,
+    `npm test`) without an explicit loopback URL/port or a local host-service
+    CLI are never misclassified as a local service. Leading wrappers (`env`,
+    `sudo`, `command`, `nohup`, `nice`, `timeout`) are unwrapped, and a shell
+    running `-c`/`-lc`/`/c`/`-Command` has its payload split on shell
+    separators and inspected sub-command by sub-command."""
+    argv = _shell_argv(cmd_or_argv)
+    if not argv:
+        return None
+    cli, ports = _detect_local_service_core(argv)
+    if not cli and not ports:
+        return None
+
+    sorted_ports = tuple(sorted(ports))
+    if cli:
+        summary = f"local service CLI `{cli}`"
+        if sorted_ports:
+            summary += " (loopback port" + (
+                "s" if len(sorted_ports) > 1 else "") + " "
+            summary += ", ".join(str(p) for p in sorted_ports) + ")"
+        ports_str = ",".join(str(p) for p in sorted_ports)
+        key = f"local_service:{cli}:{ports_str}" if ports_str \
+            else f"local_service:{cli}"
+    else:
+        summary = "loopback " + ", ".join(
+            f"port {p}" for p in sorted_ports)
+        ports_str = ",".join(str(p) for p in sorted_ports)
+        key = (f"port:{ports_str}" if len(sorted_ports) == 1
+               else f"ports:{ports_str}")
+    return {
+        "cli": cli,
+        "ports": sorted_ports,
+        "target_summary": summary,
+        "key": key,
+    }
+
+
+def approve_local_service_command(cfg, root, argv, cmd: str = ""
+                                  ) -> tuple[tuple[int, ...], str]:
+    """Approve a command's local-service target through the Permission Broker.
+
+    Returns `(loopback_ports, error)`: `loopback_ports` is the exact set of
+    ports to grant (empty when the command is not a local-service target), and
+    `error` is a non-empty refusal (`LOCAL_SERVICE_DENIED_MESSAGE`) when the
+    target was denied or there was nobody to ask. WP-8502b wires this into
+    `tool_run` / `start_async_job` so a local admin CLI or loopback port grant
+    is never silently approved or run."""
+    local_svc = detect_local_service_target(argv)
+    if local_svc is None:
+        return (), ""
+    allowed, _msg = request_permission(
+        CAT_LOCAL_SERVICE,
+        action_summary=f"Access {local_svc['target_summary']}",
+        detail=str(cmd or "")[:4000],
+        risk_level="high",
+        reason="reaching a local admin CLI or loopback service",
+        key=local_svc["key"],
+        project_root=str(root or ""),
+        service_ports=local_svc["ports"],
+        service_cli=local_svc["cli"],
+    )
+    if not allowed:
+        return (), LOCAL_SERVICE_DENIED_MESSAGE
+    return local_svc["ports"], ""
+
+
+# --- dynamic external-write bind-mount selection (WP-8502b) -----------------
+
+def _looks_like_path_arg(token: str) -> bool:
+    """True when one argv token looks like a filesystem path rather than a
+    flag, a URL, or a bare word. Conservative: absolute spellings (`/`, `~`,
+    `C:\\`, `C:/`), leading-`.` relatives, and tokens carrying a separator."""
+    s = str(token or "").strip()
+    if not s:
+        return False
+    if s.startswith("-"):
+        return False
+    if "://" in s:
+        return False
+    if s.startswith(("~", "/", ".", "\\")):
+        return True
+    if re.match(r"^[A-Za-z]:[\\/]", s):
+        return True
+    return "/" in s or "\\" in s
+
+
+def select_command_external_rw_paths(
+    argv, approved_roots, *, cwd=None
+) -> tuple[Path, ...]:
+    """Return ONLY the exact approved external-write root(s) that contain a
+    path-like argument in `argv` (or the working directory), for dynamic
+    sandbox bind-mounts (WP-8502b).
+
+    Each path-like argument is resolved (relative entries against `cwd`, which
+    defaults to the process CWD) and matched against the already-filtered
+    `approved_roots`; a referenced argument returns its containing approved
+    root, so a command touching `/tmp/my_nginx/nginx.conf` gets ONLY
+    `/tmp/my_nginx` mounted -- never an unrelated approved directory.
+    Overly-broad and host-denylisted approved roots are dropped defensively,
+    and the result is deduplicated and sorted."""
+    if not approved_roots:
+        return ()
+    base = Path(str(cwd or "")).expanduser() if cwd else Path.cwd()
+    try:
+        base = base.resolve()
+    except OSError:
+        pass
+    roots: list[Path] = []
+    for raw in (approved_roots or ()):
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        # Judge the RAW spelling BEFORE joining a relative path to `base`: on
+        # Windows `Path("/private/etc/sudoers").is_absolute()` is False (no
+        # drive letter), so joining first would turn it into
+        # `C:\private\etc\sudoers` and hide the blocked spelling.
+        try:
+            if is_external_always_allow_blocked(text)[0]:
+                continue
+        except (OSError, ValueError):
+            continue
+        p = Path(text).expanduser()
+        if not p.is_absolute():
+            p = base / p
+        # Judge the RAW spelling before resolving it: on macOS `/etc` resolves
+        # to `/private/etc`, and on Windows `Path("/usr").resolve()` becomes
+        # `C:\usr`, so the raw spelling must be checked on every OS.
+        try:
+            if is_external_always_allow_blocked(p)[0]:
+                continue
+        except (OSError, ValueError):
+            continue
+        try:
+            p = p.resolve()
+        except OSError:
+            continue
+        try:
+            if is_external_always_allow_blocked(p)[0]:
+                continue
+        except (OSError, ValueError):
+            continue
+        if p not in roots:
+            roots.append(p)
+    if not roots:
+        return ()
+    matched: dict[str, Path] = {}
+    for a in (argv or ()):
+        token = str(a or "").strip()
+        if not _looks_like_path_arg(token):
+            continue
+        cand = Path(token.strip().strip("`\"'")).expanduser()
+        if not cand.is_absolute():
+            cand = base / cand
+        try:
+            resolved = Path(os.path.realpath(cand)).resolve()
+        except OSError:
+            try:
+                resolved = cand.parent.resolve() / cand.name
+            except OSError:
+                continue
+        for root in roots:
+            try:
+                if resolved == root or resolved.is_relative_to(root):
+                    matched[root.as_posix()] = root
+                    break
+            except (OSError, ValueError):
+                continue
+    return tuple(sorted(matched.values(), key=lambda p: p.as_posix()))
 
 
 # =====================================================================
@@ -1862,7 +3169,8 @@ def scan_text_for_secrets(text: str, source_label: str = "<prompt>") -> list[Sec
 
 def _iter_workspace_files(root: Path):
     """Bounded text-ish file walk; ignores VCS/venv/build trees and the
-    guard's own state directory."""
+    guard's own state directory. Symlinks and Windows junctions/reparse points
+    are never followed, and every entry must resolve back inside `root`."""
     stack = [Path(root)]
     seen = 0
     while stack and seen < _MAX_SCAN_FILES:
@@ -1875,7 +3183,7 @@ def _iter_workspace_files(root: Path):
             if seen >= _MAX_SCAN_FILES:
                 return
             try:
-                if entry.is_symlink():
+                if not safe_tree_path(root, entry):
                     continue
                 if entry.is_dir():
                     if entry.name.lower() not in _SKIP_SCAN_DIRS:

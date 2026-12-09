@@ -273,6 +273,7 @@ def test_max_parallel_enforcement_returns_429(server):
 def _job_cfg() -> Config:
     cfg = Config()
     cfg.sandbox = False
+    cfg.allow_shell = True
     return cfg
 
 

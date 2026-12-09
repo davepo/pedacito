@@ -283,8 +283,9 @@ def test_run_loop_rollback_warns_when_a_created_test_file_is_deleted(
 
 def test_complex_scaffold_names_empty_test_files(tmp_path, monkeypatch,
                                                  capsys):
-    """`new --complex`: after the loop, planned test files that hold no
-    executable tests are named before verification -- never a silent green."""
+    """`new --complex`: planned test files that hold no executable tests are
+    named before verification and then rejected by the scaffold write gate --
+    never a silent green."""
     _w(tmp_path, "main.py", '"""main.py -- CLI entry point"""\n')
     _w(tmp_path, "tests/test_bookmarks.py",
        '"""tests/test_bookmarks.py -- tests"""\n')
@@ -311,7 +312,9 @@ def test_complex_scaffold_names_empty_test_files(tmp_path, monkeypatch,
     code = scaffold._run_complex(tmp_path, cfg, None, idx, plan,
                                  scaffold.Spec("a bookmark CLI"),
                                  verify="python -m pytest -q")
-    assert code == 0
+    # TUI-02: the comment-only stub is named first and then fails the run,
+    # because pytest would collect 0 tests (exit 5).
+    assert code == 1
     err = capsys.readouterr().err
     assert "tests/test_bookmarks.py" in err
     assert "no executable tests" in err or "no\nexecutable tests" in err

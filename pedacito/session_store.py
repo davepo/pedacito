@@ -24,6 +24,7 @@ the ``checkpoint_id`` foreign reference on each turn.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -35,9 +36,19 @@ from typing import Any
 from . import config as config_mod
 from .index import state_dir
 
+logger = logging.getLogger(__name__)
+_SESSION_STORE_ERRORS = (
+    OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+    ImportError, sqlite3.Error,
+)
+
 DB_NAME = "sessions.db"
 GLOBAL_SESSIONS_SUBDIR = Path("sessions") / "global"
 SCHEMA_VERSION = 3
+# WP-8102: `PRAGMA user_version` marker, stamped on open so a reopened DB can
+# be told apart from a pre-FTS5 one independently of the table layout
+# (`schema_meta.schema_version`).
+USER_VERSION = 2
 
 # `distill_summary()` never returns more than this many characters, whatever
 # a caller asks for (the moat: a pinned summary must stay small).
@@ -305,6 +316,14 @@ class SessionStore:
                     "INSERT OR REPLACE INTO schema_meta(key, value) "
                     "VALUES (?, ?)",
                     ("schema_version", str(SCHEMA_VERSION)))
+            # Stamp the user_version marker only when it differs: writing it
+            # unconditionally dirties page 1 (bumping the file-change counter)
+            # on every open, so a read-only inspection -- `sessions gc
+            # --dry-run`, a reopen, anything that opens the store without
+            # changing a row -- would alter the DB bytes (DF-022).
+            uv = self._conn.execute("PRAGMA user_version").fetchone()[0]
+            if int(uv or 0) != USER_VERSION:
+                self._conn.execute(f"PRAGMA user_version = {USER_VERSION}")
             self._conn.commit()
 
     # -- lifecycle ---------------------------------------------------------
@@ -355,15 +374,39 @@ class SessionStore:
             " ON sessions(archived)")
         try:
             self._create_fts()
-            if prev_version < 2:
-                self._conn.execute(
-                    "INSERT INTO turns_fts(rowid, session_id, turn_id, role,"
-                    " content)"
-                    " SELECT rowid, session_id, turn_id, role, content"
-                    " FROM turns")
+            # WP-8102: backfill by row count, not just `prev_version < 2`, so a
+            # DB already at `schema_version >= 2` that was opened without FTS5
+            # (dropping `turns_fts`) and later reopened with FTS5 enabled gets
+            # its pre-existing turns indexed immediately.
+            self._backfill_fts()
         except sqlite3.OperationalError:
             self._fts5_enabled = False
             self._drop_fts()
+
+    def _backfill_fts(self) -> int:
+        """Populate ``turns_fts`` from any ``turns`` rows that predate the FTS
+        index. Idempotent and cheap: returns 0 once the FTS table already
+        covers every turn. Degrades cleanly (0) on a schema-drifted FTS table
+        or a SQLite build without FTS5."""
+        if not self._fts5_enabled:
+            return 0
+        try:
+            total = int(self._conn.execute(
+                "SELECT COUNT(*) FROM turns").fetchone()[0])
+            if not total:
+                return 0
+            fts = int(self._conn.execute(
+                "SELECT COUNT(*) FROM turns_fts").fetchone()[0])
+            if fts >= total:
+                return 0
+            self._conn.execute("DELETE FROM turns_fts")
+            cur = self._conn.execute(
+                "INSERT INTO turns_fts(rowid, session_id, turn_id, role,"
+                " content)"
+                " SELECT rowid, session_id, turn_id, role, content FROM turns")
+            return int(cur.rowcount)
+        except (sqlite3.OperationalError, sqlite3.DatabaseError):
+            return 0
 
     def _create_compaction_archives(self) -> None:
         """Idempotent v3 table + index (also covered by ``_SCHEMA_SQL``)."""
@@ -442,10 +485,12 @@ class SessionStore:
         from . import safety, security
         try:
             return security.redact_secrets_in_text(safety.redact(text))
-        except Exception:
+        except (ImportError, OSError, ValueError, TypeError, RuntimeError) as exc:
+            logger.debug("Full session-store redaction failed: %s", exc)
             try:
                 return safety.redact(text)
-            except Exception:
+            except (OSError, ValueError, TypeError, RuntimeError) as fallback_exc:
+                logger.debug("Fallback session-store redaction failed: %s", fallback_exc)
                 return text
 
     def _redact_data(self, value: Any) -> Any:
@@ -592,7 +637,8 @@ class SessionStore:
             from . import gitinfo
             if gitinfo.is_repo(self.root):
                 return str(gitinfo.status(self.root).get("branch") or "")
-        except Exception:
+        except (OSError, ValueError, TypeError, RuntimeError, AttributeError) as exc:
+            logger.debug("Could not read current session branch: %s", exc)
             pass
         return ""
 
@@ -1140,8 +1186,9 @@ class SessionStore:
                     wt_path = worktree.create(self.root, name)
                     worktree_path = str(wt_path.resolve())
                     worktree_branch = f"pedacito/{name}"
-                except Exception:
+                except (OSError, ValueError, RuntimeError) as exc:
                     # A worktree is best-effort: the branch is still recorded.
+                    logger.debug("Could not create session worktree: %s", exc)
                     worktree_path = ""
                     worktree_branch = ""
             with self._conn:
@@ -1230,6 +1277,51 @@ class SessionStore:
             self._conn.commit()
         return self.get_session(new_sid)  # type: ignore[return-value]
 
+    # -- legacy checkpoint import (read-only migration adapter) -------------
+    def import_legacy_checkpoint(self, *, task: str = "", reply: str = "",
+                                 messages: list[dict] | None = None,
+                                 mode: str = "ask", model: str = "",
+                                 profile: str = "", metadata: dict | None = None
+                                 ) -> SessionRecord:
+        """Re-record one legacy conversation checkpoint as a store session.
+
+        The migration path from `checkpoint.py`: a legacy
+        ``.pedacito/checkpoints/*.json`` record is read (never modified) and
+        re-recorded here, so `sessions`, `/tree` and resume treat it as
+        first-class history. The checkpoint's task becomes the session title
+        and first user turn, its stored messages become user/assistant turns,
+        and the final reply a trailing assistant turn. Returns the new session.
+        """
+        mode = str(mode or "ask").strip().lower() or "ask"
+        if mode not in SESSION_MODES:
+            mode = "ask"
+        title = (str(task or "").splitlines()[:1] or [""])[0][:200]
+        sess = self.create_session(title=title, mode=mode, metadata=metadata)
+        if str(task or "").strip():
+            self.append_turn(sess.session_id, "user", str(task or ""),
+                             model=str(model or ""),
+                             profile=str(profile or ""))
+        for m in list(messages or []):
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "").strip().lower()
+            content = m.get("content")
+            if isinstance(content, list):
+                content = "\n".join(
+                    str(p.get("text") or "") for p in content
+                    if isinstance(p, dict))
+            content = str(content or "")
+            if not content or role not in _TURN_ROLES:
+                continue
+            self.append_turn(sess.session_id, role, content,
+                             model=str(model or ""),
+                             profile=str(profile or ""))
+        if str(reply or "").strip():
+            self.append_turn(sess.session_id, "assistant", str(reply or ""),
+                             model=str(model or ""),
+                             profile=str(profile or ""))
+        return self.get_session(sess.session_id)  # type: ignore[return-value]
+
     # -- lockstep rewind ---------------------------------------------------
     def rewind(self, session_id: str, target_turn_id: str, *,
                restore_files: bool = True, force: bool = False) -> RewindResult:
@@ -1254,7 +1346,9 @@ class SessionStore:
                 try:
                     res = checkpoints.restore_checkpoint(
                         self.root, checkpoint_id, files=None)
-                except Exception as exc:
+                except _SESSION_STORE_ERRORS as exc:
+                    logger.debug("Could not restore rewind checkpoint %s: %s",
+                                 checkpoint_id, exc)
                     return RewindResult(
                         ok=False, session_id=sid, branch_name=turn.branch_name,
                         target_turn_id=target, checkpoint_id=checkpoint_id,
@@ -1275,7 +1369,9 @@ class SessionStore:
                         "UPDATE sessions SET head_turn_id = ?, active_branch = ?,"
                         " updated_at = ? WHERE session_id = ?",
                         (target, turn.branch_name, _now(), sid))
-            except Exception as exc:
+            except _SESSION_STORE_ERRORS as exc:
+                logger.debug("Could not complete rewind for session %s: %s",
+                             sid, exc)
                 return RewindResult(
                     ok=False, session_id=sid, branch_name=turn.branch_name,
                     target_turn_id=target, checkpoint_id=checkpoint_id,

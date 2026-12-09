@@ -2161,7 +2161,7 @@ def test_write_step_budget_and_chunking():
     big = "\n".join(f"line {i}" for i in range(300))
     obs = tools.dispatch(FakeIndex(), cfg, {"action": "write",
                                             "file": "a.txt", "content": big})
-    assert obs.startswith("ERROR") and "300 lines" in obs and "chunks" in obs
+    assert "Chunked write" in obs and "300 lines" in obs and "minify" in obs
 
     small = "\n".join(f"line {i}" for i in range(5))
     obs2 = tools.dispatch(FakeIndex(), cfg, {"action": "write",
@@ -2175,7 +2175,7 @@ def test_write_step_budget_and_chunking():
     idx.root.mkdir(parents=True, exist_ok=True)
     obs3 = tools.tool_write(idx, cfgw, "c.txt", big)
     assert "WROTE c.txt (300 lines)" in obs3 or "CREATED c.txt (300 lines)" in obs3
-    assert "Chunking is ON" in obs3
+    assert "per-step write budget" in obs3
 
     # Truncated-reply salvage: action + args survive a cut-off reasoning tail.
     text = ('{"action": "read", "file": "a.txt", "start": 1, "end": 10, '

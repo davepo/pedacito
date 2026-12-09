@@ -249,7 +249,8 @@ def _compact_tool_help(cfg) -> str:
         "mcp_code": "mcp_code code - run a small sandboxed Python snippet that "
                     "chains/filters MCP calls via mcp.search and mcp.call "
                     "(print(...) or `result` becomes the observation)",
-        "write": "write file content - overwrite a file (<=120 lines)",
+        "write": "write file content - overwrite a file (the harness chunks "
+                 "an oversized payload)",
         "append": "append file content - add to the END of a file",
         "move": "move file to - rename a file",
         "rename": "rename symbol to - rename ONE definition + its references",
@@ -856,7 +857,7 @@ _CREATIVE_BRIEF_SWAPS = (
      "  per reply, never a whole large file in one REPLACE/SEARCH section. If the\n"
      "  task needs changes to several files, edit ONE file (or a few small blocks)\n"
      "  this turn and say what remains; the next turn continues where you left off.\n"
-     "  Long replies get cut off mid-block at the token limit and are discarded.\n"
+     "  Long replies get cut off mid-block by the output budget and are discarded.\n"
      "- Do not output the whole file. Do not output a diff or patch format.",
      "- This is a creative/visual task: you MAY rewrite a whole hand-authored\n"
      "  .html or .css file in ONE block (empty SEARCH, the full new file in\n"

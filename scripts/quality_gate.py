@@ -49,6 +49,12 @@ _VULTURE_LINE_RE = re.compile(
     r"'(?P<name>[A-Za-z_]\w*)'"
 )
 
+# WP-8204b: categorized allowlist schema (v2). The union of all sections is
+# flattened back into the legacy 'modules'/'symbols' views for the sweep.
+_ALLOWLIST_CATEGORIES = ("public_api", "dynamic_cli_entrypoint", "test_helper")
+_ALLOWLIST_MODULE_KEY_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+_ALLOWLIST_SYMBOL_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_/]*\.py::[A-Za-z_]\w*")
+
 
 def load_perf_budget(path: Path = DEFAULT_BUDGET_PATH) -> dict[str, Any]:
     """Load and validate perf_budget.json."""
@@ -83,18 +89,102 @@ def load_perf_budget(path: Path = DEFAULT_BUDGET_PATH) -> dict[str, Any]:
     return data
 
 
+def _allowlist_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """json object_pairs_hook that rejects duplicate keys within one object
+    (plain json.loads would silently keep only the last occurrence)."""
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"dead_code_allowlist.json has duplicate key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _validate_allowlist_entries(
+    modules: Any, symbols: Any, where: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate one allowlist section's 'modules'/'symbols' entry dicts."""
+    if not isinstance(modules, dict) or not isinstance(symbols, dict):
+        raise ValueError(f"{where} must define 'modules' and 'symbols' dicts")
+    for key, reason in modules.items():
+        if not isinstance(key, str) or not _ALLOWLIST_MODULE_KEY_RE.fullmatch(key):
+            raise ValueError(f"{where} has invalid module key: {key!r}")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(f"{where} module {key!r} needs a non-empty reason string")
+    for key, reason in symbols.items():
+        if not isinstance(key, str) or not _ALLOWLIST_SYMBOL_KEY_RE.fullmatch(key):
+            raise ValueError(
+                f"{where} has invalid symbol key: {key!r} (expected 'path/to/file.py::name')"
+            )
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(f"{where} symbol {key!r} needs a non-empty reason string")
+    return modules, symbols
+
+
 def load_dead_code_allowlist(
     path: Path = DEFAULT_ALLOWLIST_PATH,
 ) -> dict[str, Any]:
-    """Load and validate scripts/dead_code_allowlist.json."""
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("schema_version") != 1:
-        raise ValueError("dead_code_allowlist.json must have schema_version == 1")
-    modules = data.get("modules")
-    symbols = data.get("symbols")
-    if not isinstance(modules, dict) or not isinstance(symbols, dict):
-        raise ValueError("dead_code_allowlist.json must define 'modules' and 'symbols' dicts")
-    return data
+    """Load and validate scripts/dead_code_allowlist.json.
+
+    Schema v1 (legacy): flat top-level 'modules' and 'symbols' dicts, accepted
+    unchanged for backwards compatibility. Schema v2 (WP-8204b): a 'categories'
+    object with the required sections 'public_api', 'dynamic_cli_entrypoint'
+    and 'test_helper', each holding optional 'modules'/'symbols' dicts with
+    documented reasons and no entries duplicated across sections. For v2 the
+    returned dict also exposes merged flat 'modules'/'symbols' views so
+    existing consumers (check_dead_code, vulture bypass) keep working.
+    """
+    data = json.loads(
+        Path(path).read_text(encoding="utf-8"),
+        object_pairs_hook=_allowlist_object_pairs,
+    )
+    if not isinstance(data, dict):
+        raise ValueError("dead_code_allowlist.json must be a JSON object")
+    version = data.get("schema_version")
+    if version == 1:
+        modules = data.get("modules")
+        symbols = data.get("symbols")
+        if not isinstance(modules, dict) or not isinstance(symbols, dict):
+            raise ValueError("dead_code_allowlist.json must define 'modules' and 'symbols' dicts")
+        return data
+    if version != 2:
+        raise ValueError("dead_code_allowlist.json must have schema_version == 1 or 2")
+    categories = data.get("categories")
+    if not isinstance(categories, dict):
+        raise ValueError("dead_code_allowlist.json schema v2 requires a 'categories' object")
+    missing = [c for c in _ALLOWLIST_CATEGORIES if c not in categories]
+    if missing:
+        raise ValueError(
+            f"dead_code_allowlist.json missing required categories: {', '.join(missing)}"
+        )
+    unknown = sorted(set(categories) - set(_ALLOWLIST_CATEGORIES))
+    if unknown:
+        raise ValueError(
+            f"dead_code_allowlist.json has unknown categories: {', '.join(unknown)}"
+        )
+    flat_modules: dict[str, Any] = {}
+    flat_symbols: dict[str, Any] = {}
+    for cat in _ALLOWLIST_CATEGORIES:
+        section = categories[cat]
+        if not isinstance(section, dict):
+            raise ValueError(f"dead_code_allowlist.json category {cat!r} must be an object")
+        extra = sorted(set(section) - {"modules", "symbols"})
+        if extra:
+            raise ValueError(
+                f"dead_code_allowlist.json category {cat!r} has unknown keys: {', '.join(extra)}"
+            )
+        modules, symbols = _validate_allowlist_entries(
+            section.get("modules", {}), section.get("symbols", {}), f"category {cat!r}"
+        )
+        for key, reason in modules.items():
+            if key in flat_modules:
+                raise ValueError(f"module {key!r} is allowlisted in multiple categories")
+            flat_modules[key] = reason
+        for key, reason in symbols.items():
+            if key in flat_symbols:
+                raise ValueError(f"symbol {key!r} is allowlisted in multiple categories")
+            flat_symbols[key] = reason
+    return {**data, "modules": flat_modules, "symbols": flat_symbols}
 
 
 def _resolve_import_module(
@@ -228,6 +318,18 @@ def check_dead_code(
     allowlist = load_dead_code_allowlist(allow_path)
     allow_modules = set(allowlist.get("modules", {}).keys())
     allow_symbols = set(allowlist.get("symbols", {}).keys())
+    categories = allowlist.get("categories")
+    category_counts = (
+        {
+            cat: {
+                "modules": len(sec.get("modules", {})),
+                "symbols": len(sec.get("symbols", {})),
+            }
+            for cat, sec in categories.items()
+        }
+        if isinstance(categories, dict)
+        else None
+    )
 
     pkg_dir = root / pkg_name
     if not pkg_dir.is_dir():
@@ -241,6 +343,8 @@ def check_dead_code(
     trees: dict[str, ast.Module] = {}
     defs_by_rel: dict[str, dict[str, ast.AST]] = {}
     route_symbols: set[str] = set()
+    static_all: dict[str, set[str]] = {}
+    dynamic_all: set[str] = set()
 
     for p in py_files:
         rel = p.relative_to(root).as_posix()
@@ -259,6 +363,21 @@ def check_dead_code(
                 defs[node.name] = node
                 if _is_route_decorated(node):
                     route_symbols.add(f"{rel}::{node.name}")
+            elif isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
+            ):
+                # WP-8205a: a literal __all__ pins the star-import surface;
+                # a computed one (e.g. routes/_context.py) exports every
+                # non-dunder global at runtime.
+                if isinstance(node.value, (ast.List, ast.Tuple, ast.Set)) and all(
+                    isinstance(e, ast.Constant) and isinstance(e.value, str)
+                    for e in node.value.elts
+                ):
+                    static_all[rel] = {e.value for e in node.value.elts}
+                    dynamic_all.discard(rel)
+                else:
+                    dynamic_all.add(rel)
+                    static_all.pop(rel, None)
         defs_by_rel[rel] = defs
 
     # 1. Module reachability from package entrypoints + allowlisted modules
@@ -267,6 +386,7 @@ def check_dead_code(
     mod_deps: dict[str, set[str]] = {}
     file_sym_imports: dict[str, dict[str, set[tuple[str, str]]]] = {}
     file_mod_aliases: dict[str, dict[str, set[str]]] = {}
+    star_imports: dict[str, set[str]] = {}
 
     for p in py_files:
         rel = p.relative_to(root).as_posix()
@@ -303,8 +423,10 @@ def check_dead_code(
                     elif target_mod in mod_to_rel:
                         trel = mod_to_rel[target_mod]
                         if alias.name == "*":
-                            for sname in defs_by_rel.get(trel, {}):
-                                sym_map.setdefault(sname, set()).add((trel, sname))
+                            # Expanded after every file's direct imports are
+                            # known (a star import re-exports imported symbols
+                            # and module aliases too, not just local defs).
+                            star_imports.setdefault(rel, set()).add(trel)
                         else:
                             sym_map.setdefault(local, set()).add((trel, alias.name))
             elif (
@@ -333,23 +455,73 @@ def check_dead_code(
         file_sym_imports[rel] = sym_map
         file_mod_aliases[rel] = mod_map
 
-    reachable_mods: set[str] = set()
-    mod_queue = [m for m in mod_seeds if m in mod_to_rel]
-    while mod_queue:
-        m = mod_queue.pop()
-        if m in reachable_mods:
-            continue
-        reachable_mods.add(m)
-        for nxt in mod_deps.get(m, ()):
-            if nxt not in reachable_mods:
-                mod_queue.append(nxt)
+    # WP-8205a: the package decomposition shares namespaces between modules in
+    # three ways the flat import scan must model to stay accurate:
+    #   * ``from .facade import *`` re-exports the facade's imported symbols
+    #     and module aliases, not just its local definitions (the gui route
+    #     modules pull their whole shared context from routes/_context.py);
+    #   * ``globals().update(vars(mod))`` merges another module's public
+    #     namespace wholesale (the CLI cmd modules share cli/common.py);
+    #   * ``bind_routes(namespace)`` rebinds route-module functions into the
+    #     host module's globals (modeled further below).
+    ns_merges: dict[str, set[str]] = {}
+    for rel, tree in trees.items():
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "update"
+                and isinstance(node.func.value, ast.Call)
+                and isinstance(node.func.value.func, ast.Name)
+                and node.func.value.func.id == "globals"
+            ):
+                continue
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Name)
+                    and sub.func.id == "vars"
+                    and len(sub.args) == 1
+                    and isinstance(sub.args[0], ast.Name)
+                ):
+                    for trel in file_mod_aliases.get(rel, {}).get(sub.args[0].id, ()):
+                        ns_merges.setdefault(rel, set()).add(trel)
 
-    unreachable_modules = [
-        {"module": m, "file": mod_to_rel[m]}
-        for m in sorted(set(mod_to_rel) - reachable_mods)
-    ]
+    def surface_names(trel: str, respect_all: bool) -> set[str]:
+        """Names a star import (respect_all) or a vars() namespace merge
+        copies out of module ``trel``."""
+        names = set(defs_by_rel.get(trel, {}))
+        names |= file_sym_imports.get(trel, {}).keys()
+        names |= file_mod_aliases.get(trel, {}).keys()
+        if respect_all:
+            if trel in static_all:
+                return set(static_all[trel])
+            if trel not in dynamic_all:
+                return {n for n in names if not n.startswith("_")}
+        return {n for n in names if not n.startswith("__")}
 
-    # 2. Symbol (function / class) reachability across pedacito/
+    # Fixpoint: re-export chains and cycles settle once no map grows.
+    changed = True
+    while changed:
+        changed = False
+        for rel in sorted(set(star_imports) | set(ns_merges)):
+            sym_map = file_sym_imports.setdefault(rel, {})
+            mod_map = file_mod_aliases.setdefault(rel, {})
+            sources = [(trel, True) for trel in sorted(star_imports.get(rel, ()))]
+            sources += [(trel, False) for trel in sorted(ns_merges.get(rel, ()))]
+            for trel, respect_all in sources:
+                for name in surface_names(trel, respect_all):
+                    add_syms = set(file_sym_imports.get(trel, {}).get(name, ()))
+                    if name in defs_by_rel.get(trel, {}):
+                        add_syms.add((trel, name))
+                    if add_syms and not add_syms <= sym_map.get(name, set()):
+                        sym_map.setdefault(name, set()).update(add_syms)
+                        changed = True
+                    add_mods = file_mod_aliases.get(trel, {}).get(name, set())
+                    if add_mods and not add_mods <= mod_map.get(name, set()):
+                        mod_map.setdefault(name, set()).update(add_mods)
+                        changed = True
+
     def resolve_sym(
         rel: str, name: str, seen: set[tuple[str, str]] | None = None
     ) -> set[tuple[str, str]]:
@@ -365,25 +537,142 @@ def check_dead_code(
             out |= resolve_sym(trel, tname, seen)
         return out
 
-    def extract_edges(rel: str, nodes: list[ast.AST]) -> set[tuple[str, str]]:
+    # ``bind_routes(namespace)`` (gui/routes/__init__.py) rebinds every
+    # route-module function into the host module's globals. Therefore:
+    #   (a) the host may reference route symbols it never imports statically;
+    #   (b) route function bodies resolve free names against the host namespace
+    #       (e.g. server.py's list_dir / plan_payload / shutdown_server);
+    #   (c) relative imports inside those bodies resolve against the host's
+    #       package (``from .. import trace_store`` in a rebound route handler
+    #       means pedacito.trace_store, not pedacito.gui.trace_store).
+    rebound_into: dict[str, str] = {}
+    for rel, tree in trees.items():
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            fname = (
+                func.id if isinstance(func, ast.Name)
+                else func.attr if isinstance(func, ast.Attribute)
+                else None
+            )
+            if fname != "bind_routes":
+                continue
+            for mrel, mname in resolve_sym(rel, fname):
+                if mname != "bind_routes":
+                    continue
+                m_mod = rel_to_mod[mrel]
+                bound = sorted({
+                    srel
+                    for alias_rels in file_mod_aliases.get(mrel, {}).values()
+                    for srel in alias_rels
+                    if rel_to_mod[srel].startswith(m_mod + ".")
+                })
+                for srel in bound:
+                    rebound_into[srel] = rel
+                    host_sym = file_sym_imports.setdefault(rel, {})
+                    host_mod_map = file_mod_aliases.setdefault(rel, {})
+                    for name in defs_by_rel.get(srel, {}):
+                        if not name.startswith("__"):
+                            host_sym.setdefault(name, set()).add((srel, name))
+                    for name, tgts in list(file_sym_imports.get(srel, {}).items()):
+                        if not name.startswith("__"):
+                            host_sym.setdefault(name, set()).update(tgts)
+                    for name, mods in list(file_mod_aliases.get(srel, {}).items()):
+                        if not name.startswith("__"):
+                            host_mod_map.setdefault(name, set()).update(mods)
+
+    for srel, host_rel in sorted(rebound_into.items()):
+        host_mod = rel_to_mod[host_rel]
+        host_is_pkg = host_rel.endswith("/__init__.py")
+        deps = mod_deps.setdefault(rel_to_mod[srel], set())
+        sym_map = file_sym_imports.setdefault(srel, {})
+        mod_map = file_mod_aliases.setdefault(srel, {})
+        for top in trees[srel].body:
+            if not isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in ast.walk(top):
+                if not (isinstance(node, ast.ImportFrom) and node.level > 0):
+                    continue
+                target_mod = _resolve_import_module(
+                    host_mod, node.level, node.module, host_is_pkg
+                )
+                if not target_mod or not (
+                    target_mod == pkg_name or target_mod.startswith(pkg_name + ".")
+                ):
+                    continue
+                if target_mod in mod_to_rel:
+                    deps.add(target_mod)
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    sub_mod = f"{target_mod}.{alias.name}"
+                    if sub_mod in mod_to_rel:
+                        deps.add(sub_mod)
+                        mod_map.setdefault(local, set()).add(mod_to_rel[sub_mod])
+                    elif target_mod in mod_to_rel:
+                        trel = mod_to_rel[target_mod]
+                        if alias.name == "*":
+                            for sname in defs_by_rel.get(trel, {}):
+                                sym_map.setdefault(sname, set()).add((trel, sname))
+                        else:
+                            sym_map.setdefault(local, set()).add((trel, alias.name))
+
+    reachable_mods: set[str] = set()
+    mod_queue = [m for m in mod_seeds if m in mod_to_rel]
+    while mod_queue:
+        m = mod_queue.pop()
+        if m in reachable_mods:
+            continue
+        reachable_mods.add(m)
+        for nxt in mod_deps.get(m, ()):
+            if nxt not in reachable_mods:
+                mod_queue.append(nxt)
+    # Importing a submodule always imports its parent packages first, so a
+    # package whose children are imported directly (e.g. loop/phases, whose
+    # __init__ stays import-light) is reachable too.
+    for m in sorted(reachable_mods):
+        parts = m.split(".")
+        for i in range(1, len(parts)):
+            ancestor = ".".join(parts[:i])
+            if ancestor in mod_to_rel:
+                reachable_mods.add(ancestor)
+
+    unreachable_modules = [
+        {"module": m, "file": mod_to_rel[m]}
+        for m in sorted(set(mod_to_rel) - reachable_mods)
+    ]
+
+    # 2. Symbol (function / class) reachability across pedacito/
+    def extract_edges(
+        rel: str, nodes: list[ast.AST], contexts: list[str] | None = None
+    ) -> set[tuple[str, str]]:
+        """Reference edges out of ``nodes``. ``contexts`` lists the module
+        namespaces the code resolves names against: its own file, plus the
+        bind_routes host for rebound route functions."""
         edges: set[tuple[str, str]] = set()
-        local_defs = defs_by_rel[rel]
-        mod_imp = file_mod_aliases[rel]
+        ctxs = contexts if contexts is not None else [rel]
         for n in nodes:
             for sub in ast.walk(n):
                 if isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Store):
-                    edges |= resolve_sym(rel, sub.id)
+                    for ctx in ctxs:
+                        edges |= resolve_sym(ctx, sub.id)
                 elif isinstance(sub, ast.Attribute):
-                    if isinstance(sub.value, ast.Name) and sub.value.id in mod_imp:
-                        for trel in mod_imp[sub.value.id]:
-                            edges |= resolve_sym(trel, sub.attr)
-                    else:
+                    matched = False
+                    for ctx in ctxs:
+                        mod_imp = file_mod_aliases.get(ctx, {})
+                        if isinstance(sub.value, ast.Name) and sub.value.id in mod_imp:
+                            matched = True
+                            for trel in mod_imp[sub.value.id]:
+                                edges |= resolve_sym(trel, sub.attr)
+                    if not matched:
                         dn = _dotted_name(sub.value)
                         if dn and dn in mod_to_rel:
                             edges |= resolve_sym(mod_to_rel[dn], sub.attr)
                 elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                    if sub.value.isidentifier() and sub.value in local_defs:
-                        edges.add((rel, sub.value))
+                    if sub.value.isidentifier():
+                        for ctx in ctxs:
+                            if sub.value in defs_by_rel.get(ctx, {}):
+                                edges.add((ctx, sub.value))
         return edges
 
     top_edges: dict[str, set[tuple[str, str]]] = {}
@@ -392,6 +681,7 @@ def check_dead_code(
     for p in py_files:
         rel = p.relative_to(root).as_posix()
         tree = trees[rel]
+        contexts = [rel, rebound_into[rel]] if rel in rebound_into else None
         top_nodes: list[ast.AST] = []
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -400,18 +690,39 @@ def check_dead_code(
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         top_nodes.extend(node.args.defaults)
                         top_nodes.extend(d for d in node.args.kw_defaults if d is not None)
+                        # Signature annotations are real symbol references
+                        # (e.g. a Protocol used only in a public signature).
+                        sig: list[ast.AST] = [
+                            a.annotation
+                            for a in (
+                                *node.args.posonlyargs,
+                                *node.args.args,
+                                *node.args.kwonlyargs,
+                            )
+                            if a.annotation is not None
+                        ]
+                        for extra in (node.args.vararg, node.args.kwarg):
+                            if extra is not None and extra.annotation is not None:
+                                sig.append(extra.annotation)
+                        if node.returns is not None:
+                            sig.append(node.returns)
+                        body_nodes = list(node.body) + sig
                     else:
                         top_nodes.extend(node.bases)
                         top_nodes.extend(node.keywords)
-                    def_edges[(rel, node.name)] = extract_edges(rel, list(node.body))
+                        body_nodes = list(node.body)
+                    def_edges[(rel, node.name)] = extract_edges(
+                        rel, body_nodes, contexts
+                    )
             else:
                 top_nodes.append(node)
         top_edges[rel] = extract_edges(rel, top_nodes)
 
     sym_queue: list[tuple[str, str]] = []
     for sym_key in entry_syms:
-        if sym_key[1] in defs_by_rel.get(sym_key[0], {}):
-            sym_queue.append(sym_key)
+        # Follow facade re-exports: a console-script target may be defined in
+        # a submodule and only re-exported by the entrypoint package.
+        sym_queue.extend(resolve_sym(sym_key[0], sym_key[1]))
     default_cli = mod_to_rel.get(f"{pkg_name}.cli", f"{pkg_name}/cli.py")
     if "main" in defs_by_rel.get(default_cli, {}):
         sym_queue.append((default_cli, "main"))
@@ -466,6 +777,7 @@ def check_dead_code(
         "scanned_files": len(py_files),
         "allowlisted_modules": len(allow_modules),
         "allowlisted_symbols": len(allow_symbols),
+        "allowlist_categories": category_counts,
         "unreachable_modules": unreachable_modules,
         "unreachable_symbols": unreachable_symbols,
         "vulture": vulture_res,
@@ -1137,6 +1449,12 @@ def _print_human(results: dict[str, Any]) -> None:
             f"allowlisted_modules={dc['allowlisted_modules']}, "
             f"allowlisted_symbols={dc['allowlisted_symbols']})"
         )
+        if dc.get("allowlist_categories"):
+            breakdown = ", ".join(
+                f"{cat}={counts['modules']}m/{counts['symbols']}s"
+                for cat, counts in dc["allowlist_categories"].items()
+            )
+            print(f"  allowlist categories: {breakdown}")
         for mod in dc["unreachable_modules"]:
             print(f"  unreachable module: {mod['module']} ({mod['file']})")
         for sym in dc["unreachable_symbols"]:

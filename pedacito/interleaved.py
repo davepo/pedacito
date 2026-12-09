@@ -107,6 +107,28 @@ _NOTHING_TO_DO_RE = re.compile(
     r"no work (?:was )?required|does not (?:need|require) (?:a|any) change)\b",
     re.I)
 
+# A prose turn that is really a refused/failed edit: fenced code, an edit
+# block, or a dense run of code lines. Nudging it a second time just burns a
+# turn, so the first one fails fast with the schema/tool instruction.
+_CODE_LINE_RE = re.compile(
+    r"^\s*(?:def|class|function|async\s+def|const|let|var|import\s|from\s+\S+\s+import|"
+    r"export\s|public\s|private\s|#include|package\s|func\s|fn\s|use\s+\S+;|"
+    r"if\s*\(|for\s*\(|while\s*\(|return\s|await\s|print\()", re.M)
+
+
+def _code_shaped_prose(text: str) -> bool:
+    """True when a no-tool reply is clearly code, a fence or an edit block."""
+    body = str(text or "")
+    low = body.lower()
+    if "```" in body or "<<<<<<< search" in low or "--- file:" in low:
+        return True
+    lines = [ln for ln in body.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    code = sum(1 for ln in lines if _CODE_LINE_RE.match(ln))
+    return code >= 2 and code / max(1, len(lines)) >= 0.35
+
+
 # Names a model sometimes uses for a tool we do offer under another name.
 _ALIASES = {
     "edit": "edit_file", "edit_files": "edit_file", "str_replace": "edit_file",
@@ -116,6 +138,10 @@ _ALIASES = {
     "pytest": "run_test", "done": "finish", "complete": "finish",
     "search": "grep", "git_diff": "diff", "view": "read", "cat": "read",
     "read_file": "read", "bash": "run", "shell": "run",
+    # The step schema advertises `move`; the interleaved tool set spells it
+    # `move` too. Accept the model's other common names instead of rejecting
+    # an advertised action as an unknown tool (F-15).
+    "mv": "move", "rename": "move", "move_file": "move",
 }
 
 
@@ -260,6 +286,17 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
              "command": {**_STR, "description": "Alternative: a full test "
                          "command such as `pytest -q tests/test_x.py`."}}),
     ]
+    if apply and getattr(cfg, "allow_write", False):
+        # The step schema advertises `move`, so the interleaved tool set must
+        # offer the same action whenever writes are enabled instead of
+        # rejecting it as unknown (F-15).
+        schemas.append(_fn(
+            "move",
+            "Rename or move one file. `file` is the old path and `to` is the "
+            "new path; never overwrites an existing destination.",
+            {"file": {**_STR, "description": "Old project-relative path."},
+             "to": {**_STR, "description": "New project-relative path."}},
+            ("file", "to")))
     if getattr(cfg, "allow_shell", False) or security.permission_broker_active():
         schemas.append(_fn(
             "run",
@@ -455,8 +492,75 @@ _CALL_META = frozenset({"tool", "name", "action", "function", "id", "type",
                         "reasoning", "thought", "thinking", "arguments",
                         "args", "parameters", "input"})
 
+# A grammar-constrained step model sometimes wraps its real step in an extra
+# object: {"arguments": {"action": "read", "file": "a.py"}}. Normalise that
+# shape instead of silently dropping the turn; an unnamed wrapper gets an
+# actionable schema error.
+_WRAPPER_META = frozenset({"arguments", "args", "parameters", "input",
+                           "reasoning", "thought", "thinking"})
+
+
+def normalize_arguments_wrapper(obj):
+    """(normalised object, error) for a grammar-model arguments wrapper.
+
+    Returns the inner step when the wrapper carries a recognisable
+    ``action``/``tool``/``name``, leaves ordinary objects untouched, and
+    returns an actionable error for an unnamed wrapper that cannot be routed.
+    """
+    if not isinstance(obj, dict):
+        return obj, ""
+    if not any(k in obj for k in ("arguments", "args", "parameters", "input")):
+        return obj, ""
+    # An outer name/action already routes this call; _call_from_obj handles it.
+    if any(obj.get(k) for k in ("tool", "name", "action", "function")):
+        return obj, ""
+    inner = None
+    for key in ("arguments", "args", "parameters", "input"):
+        if isinstance(obj.get(key), dict):
+            inner = obj[key]
+            break
+    if inner is None or set(obj) - _WRAPPER_META - {"id", "type"}:
+        return obj, ""
+    step = dict(inner)
+    for alias in ("tool", "name"):
+        if not step.get("action") and step.get(alias):
+            step["action"] = step.pop(alias)
+            break
+    if not str(step.get("action") or "").strip():
+        return None, (
+            "the reply wrapped the arguments in {\"arguments\": {...}} "
+            "without a tool name. Put the tool in a top-level `action` "
+            "field, e.g. {\"action\": \"read\", \"file\": \"a.py\"}.")
+    return step, ""
+
+
+def arguments_wrapper_error(text: str) -> str:
+    """The actionable schema error for an unnamed `{arguments: ...}` reply.
+
+    Empty when the text is not such a wrapper (so the caller can keep treating
+    it as prose)."""
+    body = str(text or "")
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        i = body.find("{", pos)
+        if i < 0:
+            return ""
+        try:
+            obj, end = decoder.raw_decode(body, i)
+        except ValueError:
+            pos = i + 1
+            continue
+        _step, err = normalize_arguments_wrapper(obj)
+        if err:
+            return err
+        pos = end
+
 
 def _call_from_obj(obj, valid, n: int) -> ToolCall | None:
+    if not isinstance(obj, dict):
+        return None
+    obj, _err = normalize_arguments_wrapper(obj)
     if not isinstance(obj, dict):
         return None
     fn = obj.get("function")
@@ -479,6 +583,88 @@ def _call_from_obj(obj, valid, n: int) -> ToolCall | None:
         return None
     args, err = _load_args(raw)
     return ToolCall(str(obj.get("id") or f"call_json_{n}"), name, args, err)
+
+
+def _call_tool_name(item: dict) -> str:
+    """The tool name an emitted call object carries, from any known key."""
+    if not isinstance(item, dict):
+        return ""
+    fn = item.get("function")
+    if isinstance(fn, dict):
+        name = fn.get("name")
+    elif isinstance(fn, str):
+        name = fn
+    else:
+        name = None
+    return str(name or item.get("name") or item.get("tool")
+               or item.get("action") or "").strip()
+
+
+# A bare `{"tool_calls": [` envelope written as assistant text (BUG-010).
+_TOOL_CALLS_ENVELOPE_RE = re.compile(
+    r"\{\s*\"tool_calls\"\s*:\s*\[", re.IGNORECASE)
+
+
+def text_tool_calls_error(text: str, valid) -> str:
+    """The corrective protocol message for a bare text-emitted
+    ``{"tool_calls": [...]}`` envelope, or "" when there is nothing to
+    correct.
+
+    BUG-010: an interleaved local model wrote the tool-call envelope as plain
+    assistant text, sometimes with a missing/malformed `name`. Without this
+    the turn looked like ordinary prose and the run ended with
+    `[no edit blocks in the reply]`. Returns "" when the envelope carries at
+    least one runnable call (the normal parser dispatches those), so this is
+    only the "nothing here can run" diagnostic.
+    """
+    body = str(text or "")
+    if not _TOOL_CALLS_ENVELOPE_RE.search(body):
+        return ""
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        i = body.find("{", pos)
+        if i < 0:
+            return ("the `tool_calls` JSON could not be parsed (it looks "
+                    "truncated or malformed)")
+        try:
+            obj, end = decoder.raw_decode(body, i)
+        except ValueError:
+            pos = i + 1
+            continue
+        pos = end
+        if not isinstance(obj, dict) \
+                or not isinstance(obj.get("tool_calls"), list):
+            continue
+        items = obj["tool_calls"]
+        if not items:
+            return ("the `tool_calls` list was empty; it must contain at "
+                    "least one call object.")
+        problems: list[str] = []
+        runnable = 0
+        for n, item in enumerate(items, 1):
+            if not isinstance(item, dict):
+                problems.append(f"call {n} is not a JSON object")
+                continue
+            call = _call_from_obj(item, valid, n)
+            if call is not None:
+                if call.error:
+                    problems.append(f"call {n} (`{call.name}`): {call.error}")
+                else:
+                    runnable += 1
+                continue
+            raw_name = _call_tool_name(item)
+            if not raw_name:
+                keys = ", ".join(sorted(item)) or "no fields"
+                problems.append(f"call {n} has no tool `name` (has {keys})")
+            else:
+                problems.append(f"call {n} names an unknown tool "
+                                f"`{raw_name}`")
+        if runnable:
+            return ""
+        if problems:
+            return "; ".join(problems[:4])
+    return ""
 
 
 _XML_FUNC_RE = re.compile(
@@ -818,26 +1004,53 @@ class _ModelIO:
                 if hosted and k in llm_mod._HOSTED_SAMPLING_KEYS:
                     continue
                 payload[k] = v
-            effort = llm_mod.resolve_effective_effort(
-                cfg, inline_effort=getattr(client, "inline_effort", ""),
-                cli_effort=getattr(client, "cli_effort", ""))
-            want_off = bool(getattr(cfg, "disable_thinking", False)
-                            or effort == "off")
-            if want_off:
-                kwargs, top = llm_mod.thinking_off_fields(cfg)
-            else:
-                kwargs, top = llm_mod.effort_transport_fields(cfg, effort)
-            if kwargs:
-                current = payload.get("chat_template_kwargs")
-                merged = dict(current) if isinstance(current, dict) else {}
-                merged.update(kwargs)
-                payload["chat_template_kwargs"] = merged
-            payload.update(top)
-            if want_off and msgs:
-                suffix = llm_mod.thinking_suffix_for(cfg)
-                if suffix:
+            from .llm.thinking_wire import (
+                build_thinking_wire_for_cfg,
+                strip_unsupported_thinking_fields,
+                thinking_level_is_set,
+            )
+            wire = None
+            if thinking_level_is_set(getattr(cfg, "thinking_level", "default")):
+                wire = build_thinking_wire_for_cfg(
+                    cfg, endpoint_kind="openai_chat")
+                want_off = wire.effective_level == "off"
+                if wire.chat_template_kwargs:
+                    current = payload.get("chat_template_kwargs")
+                    merged = dict(current) if isinstance(current, dict) else {}
+                    merged.update(wire.chat_template_kwargs)
+                    payload["chat_template_kwargs"] = merged
+                payload.update(wire.top_level)
+                if wire.strip_fields:
+                    payload = strip_unsupported_thinking_fields(
+                        payload,
+                        allowed_keys=set(wire.top_level)
+                        | ({"chat_template_kwargs"} if wire.chat_template_kwargs else set()),
+                        strip_fields=wire.strip_fields,
+                    )
+                if wire.prompt_suffix and msgs:
                     llm_mod._append_message_text(
-                        msgs[-1], "\n\n" + suffix)
+                        msgs[-1], "\n\n" + wire.prompt_suffix)
+            else:
+                effort = llm_mod.resolve_effective_effort(
+                    cfg, inline_effort=getattr(client, "inline_effort", ""),
+                    cli_effort=getattr(client, "cli_effort", ""))
+                want_off = bool(getattr(cfg, "disable_thinking", False)
+                                or effort == "off")
+                if want_off:
+                    kwargs, top = llm_mod.thinking_off_fields(cfg)
+                else:
+                    kwargs, top = llm_mod.effort_transport_fields(cfg, effort)
+                if kwargs:
+                    current = payload.get("chat_template_kwargs")
+                    merged = dict(current) if isinstance(current, dict) else {}
+                    merged.update(kwargs)
+                    payload["chat_template_kwargs"] = merged
+                payload.update(top)
+                if want_off and msgs:
+                    suffix = llm_mod.thinking_suffix_for(cfg)
+                    if suffix:
+                        llm_mod._append_message_text(
+                            msgs[-1], "\n\n" + suffix)
         with contextlib.suppress(Exception):
             key = getattr(cfg, "prompt_cache_key", "") or ""
             if key:
@@ -1072,7 +1285,7 @@ class _ToolRunner:
         self.cfg = agent.cfg
         self.index = agent.index
         self.client = agent.client
-        self.valid = frozenset(tool_names(schemas))
+        self.valid = frozenset(tool_names(schemas)) | {"move"}
         self.emit = emit
         self.gates = gates
         self.tests_run = 0
@@ -1086,7 +1299,7 @@ class _ToolRunner:
 
     # ------------------------------------------------------------ routing
     def run(self, call: ToolCall) -> ToolOutcome:
-        name = call.name
+        name = canonical_name(call.name, self.valid)
         if name not in self.valid and name != "finish":
             return ToolOutcome(
                 f"ERROR: unknown tool `{name}`. Available tools: "
@@ -1158,6 +1371,13 @@ class _ToolRunner:
         max_lines = max(1, _as_int(getattr(self.cfg, "max_read_lines", 200), 200))
         start = max(1, _as_int(_arg(args, "start_line", "start", default=1), 1))
         end = _as_int(_arg(args, "end_line", "end", default=0), 0)
+        # BUG-012a: never quietly turn `start=226, end=223` into a forward
+        # slice; name the corrected range so the model can retry exactly once.
+        if end > 0 and start > end:
+            return ToolOutcome(
+                f"ERROR: inverted line range start={start} > end={end} for "
+                f"{rel}. This is an invalid line range: start must be <= end "
+                f"(e.g. start={end}, end={start}).", ok=False)
         if start > total:
             return ToolOutcome(
                 f"ERROR: {rel} has {total} line(s); start_line {start} is "
@@ -1368,6 +1588,65 @@ class _ToolRunner:
         res = self.ws.delete(file)
         return self._after_mutation(res, snap)
 
+    def _t_move(self, args: dict) -> ToolOutcome:
+        src_name = _as_text(_arg(args, "file", "path", "from", "old")).strip()
+        dst_name = _as_text(_arg(args, "to", "target", "new", "new_path")).strip()
+        if not src_name or not dst_name:
+            return ToolOutcome(
+                "ERROR: move needs `file` (the old path) and `to` (the new "
+                "path).", ok=False)
+        blocked = self._allowlist_error(src_name)
+        if blocked:
+            return ToolOutcome(blocked, ok=False)
+        try:
+            src = self.ws.resolve(src_name, write=True)
+            dst = self.ws.resolve(dst_name, write=True)
+        except WorkspaceError as exc:
+            return ToolOutcome(f"ERROR: {exc}", ok=False)
+        if src == dst:
+            return ToolOutcome(
+                f"ERROR: move source and destination are the same: {src}.",
+                ok=False)
+        if self.ws.exists(dst):
+            return ToolOutcome(
+                f"ERROR: destination already exists: {dst}. Choose another "
+                "path or read it first.", ok=False)
+        if not self.ws.exists(src):
+            return ToolOutcome(
+                f"ERROR: {src} is not an existing file.", ok=False)
+        policy_err = self._policy_deny("write", src) \
+            or self._policy_deny("write", dst)
+        if policy_err:
+            return ToolOutcome(policy_err, ok=False)
+        self.gates.prepare_frontend(dst)
+        snap = self.ws.snapshot()
+        try:
+            text = self.ws.read(src)
+        except (WorkspaceError, OSError) as exc:
+            return ToolOutcome(f"ERROR: could not read {src}: {exc}", ok=False)
+        written = self.ws.write(dst, text)
+        if not written.ok:
+            return ToolOutcome(
+                f"ERROR: could not move {src} -> {dst}: {written.message}",
+                ok=False, file=src)
+        deleted = self.ws.delete(src)
+        if not deleted.ok:
+            self.ws.rollback(snap)
+            return ToolOutcome(
+                f"ERROR: could not move {src} -> {dst}: {deleted.message}. "
+                "The file is unchanged.", ok=False, file=src)
+        out_write = self._after_mutation(written, snap)
+        if not out_write.ok:
+            return out_write
+        out_delete = self._after_mutation(deleted, snap)
+        if not out_delete.ok:
+            return out_delete
+        verb = "APPLIED" if self.ws.apply else "STAGED"
+        return ToolOutcome(
+            f"{verb}: MOVED {src} -> {dst} "
+            f"({len(text.splitlines())} lines).", ok=True, staged=True,
+            file=dst)
+
     def _candidate(self, rel: str, search: str, replace: str) -> str | None:
         """The text an exact search/replace WOULD have produced, to show the
         parser window of a rejected edit."""
@@ -1499,9 +1778,9 @@ class _ToolRunner:
     @staticmethod
     def _pytest_args(command: str) -> tuple[str, str] | None:
         """(target, filter) from a `pytest ...` command line, else None."""
-        import shlex
+        from . import proc
         try:
-            parts = shlex.split(command)
+            parts = proc.split_command(command)
         except ValueError:
             return None
         if parts[:3] == ["python", "-m", "pytest"] \
@@ -1688,7 +1967,7 @@ class _Loop:
         self.on_event = on_event
         self.result = InterleavedResult(workspace=ws, applied=ws.apply)
         self.schemas = build_tool_schemas(self.cfg, apply=ws.apply)
-        self.valid = frozenset(tool_names(self.schemas))
+        self.valid = frozenset(tool_names(self.schemas)) | {"move"}
         self.io = _ModelIO(agent.client, self.cfg)
         self.gates = _Gates(ws, self.cfg)
         self.runner = _ToolRunner(agent, ws, self.schemas, self.emit, self.gates)
@@ -1702,6 +1981,7 @@ class _Loop:
         self.finish_refused = False
         self.pre_stop_intercepts = 0       # bounded (max 2) pre-stop gate
         self.text_nudges = 0
+        self.envelope_nudges = 0           # bounded (max 1) BUG-010 correction
         self.folds = 0
         self.t0 = time.time()
         self._user0 = ""
@@ -1992,8 +2272,54 @@ class _Loop:
         """A reply with no tool call. Nudge once (it may be a plan); a second
         consecutive one is taken as the final answer, unless the pre-stop
         gate intercepts it (0 edits on an edit task, or edits after the last
-        test run)."""
+        test run).
+
+        An unnamed ``{"arguments": ...}`` wrapper or a clearly code-shaped
+        reply fails on the FIRST turn: re-asking it would only burn budget.
+        """
         text = turn.content.strip()
+        # BUG-010: a bare text-emitted `{"tool_calls": [...]}` that could not
+        # be dispatched (missing/unknown `name`, bad arguments) must not fall
+        # through to the generic nudge and end as `[no edit blocks in the
+        # reply]`. Tell the model the exact schema once; a second bad payload
+        # stops with the explicit error rather than looping.
+        envelope_err = text_tool_calls_error(text, self.valid)
+        if envelope_err:
+            names = ", ".join(sorted(self.valid))
+            msg = (
+                "Your reply wrote `{\"tool_calls\": [...]}` as plain text, "
+                f"but it could not be executed: {envelope_err}. Every call "
+                "needs a tool `name` and an `arguments` object, e.g.\n"
+                '{"tool_calls": [{"name": "read", "arguments": '
+                '{"file": "a.py"}}]}\n'
+                f"Valid tool names: {names}.")
+            self.result.error = msg
+            self.emit("schema_error", protocol="tool_calls_text",
+                      message=msg)
+            if self.envelope_nudges < 1:
+                self.envelope_nudges += 1
+                self._append({"turn": turn, "calls": [], "results": [],
+                              "content": text, "nudge": msg})
+                self.no_progress += 1
+                return self._progress_stop()
+            self.result.summary = "ERROR: " + msg
+            return STOP_ERROR
+        wrapper_err = arguments_wrapper_error(text)
+        if wrapper_err:
+            self.result.error = wrapper_err
+            self.result.summary = "ERROR: " + wrapper_err
+            self.emit("schema_error", protocol="arguments_wrapper",
+                      message=wrapper_err)
+            return STOP_ERROR
+        if _code_shaped_prose(text):
+            msg = ("the reply contained code or an edit block but no tool "
+                   "call. Call the tool directly (edit_file/write_file) with "
+                   "its arguments as one JSON object -- do not paste the code "
+                   "as prose.")
+            self.result.error = msg
+            self.result.summary = "ERROR: " + msg
+            self.emit("schema_error", protocol="code_prose", message=msg)
+            return STOP_ERROR
         self.text_nudges += 1
         if self.text_nudges >= 2:
             reason = self._pre_stop_reason(text)

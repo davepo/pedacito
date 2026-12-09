@@ -79,8 +79,9 @@ _OBS_MARKERS = (
 
 _SCALAR_FIELDS = (
     "file", "action", "gate", "n", "step", "field", "stopped", "ok",
-    "applied", "failed", "errors", "code", "obs_code", "phase", "rc",
-    "steps", "signal", "reason_code", "timeout_s", "stage", "stop_reason",
+    "applied", "failed", "reconciled", "errors", "code", "obs_code", "phase",
+    "rc", "steps", "signal", "reason_code", "timeout_s", "stage",
+    "stop_reason",
 )
 
 # Scalar fields the trace inspector (pedacito.trace_store) correlates into a
@@ -88,14 +89,20 @@ _SCALAR_FIELDS = (
 # hash, and gate/verify metadata. Additive to `_SCALAR_FIELDS`.
 _TIMELINE_FIELDS = (
     "file", "action", "gate", "n", "step", "field", "stopped", "ok",
-    "applied", "failed", "errors", "code", "obs_code", "phase", "rc",
-    "steps", "signal", "reason_code", "timeout_s", "stage", "stop_reason",
+    "applied", "failed", "reconciled", "errors", "code", "obs_code", "phase",
+    "rc", "steps", "signal", "reason_code", "timeout_s", "stage",
+    "stop_reason",
     "prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens",
     "cached_tokens", "cache_write_tokens", "tokens_in", "tokens_out",
     "cache_read_tokens", "duration_ms", "elapsed_ms", "seconds",
     "prefix_hash", "prefix_message_count", "model", "provider", "site",
     "finish", "reason", "decision", "kinds", "run_id", "section_count",
-    "schema_actions",
+    "schema_actions", "cost", "thinking_level",
+    "router_backend", "router_model", "router_route", "router_specialty",
+    "router_confidence", "router_latency_ms", "router_fallback_reason",
+    "wp_id", "campaign_id", "requested_level", "effective_level",
+    "max_thinking_level", "clamped", "overridden", "allow_override",
+    "source", "directive", "thinking_category",
 )
 
 _NEXT_STEPS = {
@@ -190,6 +197,13 @@ def typed_category(ev: dict) -> str:
     if kind in ("budget_stop", "timeout"):
         return kind
     if kind == "incremental_partial":
+        # WP-8522 / BUG-005: an incremental batch whose failed blocks were all
+        # reconciled (a later block on the same file landed) is NOT a partial
+        # failure -- ``reconciled == failed`` means the final state is whole.
+        failed = int(ev.get("failed") or 0)
+        reconciled = int(ev.get("reconciled") or 0)
+        if failed and reconciled >= failed:
+            return ""
         return "partial_batch"
     if kind == "llm_error":
         code = str(ev.get("code") or "")

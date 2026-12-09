@@ -267,6 +267,23 @@ def _print_audit_findings(findings) -> None:
             print(f"    evidence: {finding.evidence}")
 
 
+def _audit_client(args, cfg):
+    """The ``LLMClient`` for a live ``pdc audit``, or ``None`` for `--offline`
+    / no configured model.
+
+    Construction is local and makes no network call; the live runner inside
+    `security_audit` falls back to the deterministic scan (with a warning) when
+    the server is unreachable or a node's model call fails."""
+    if getattr(args, "offline", False):
+        return None
+    if not str(getattr(cfg, "model", "") or ""):
+        return None
+    try:
+        return LLMClient(cfg)
+    except Exception:
+        return None
+
+
 def _cmd_audit(args) -> int:
     """`pedacito audit [PROJECT] [--offline] [--fix ID ...]`: run the security
     review DAG (deterministic pre-scan by default, zero model calls with
@@ -284,7 +301,11 @@ def _cmd_audit(args) -> int:
     report = security_audit.run_security_audit(
         root, cfg, offline=offline,
         max_cost_usd=float(getattr(args, "max_cost", 1.0) or 1.0),
-        max_minutes=float(getattr(args, "max_minutes", 15.0) or 15.0))
+        max_minutes=float(getattr(args, "max_minutes", 15.0) or 15.0),
+        client=_audit_client(args, cfg) if not offline else None)
+
+    for warning in getattr(report, "warnings", ()) or ():
+        print(f"audit: warning: {warning}", file=sys.stderr)
 
     min_severity = str(getattr(args, "severity", None) or "").strip().lower()
     findings = report.findings
@@ -852,6 +873,17 @@ def _cmd_daemon(args) -> int:
     channels_arg = getattr(args, "channels", None)
     cfg = (_light_config(args)
            if (channels_arg or getattr(args, "foreground", False)) else None)
+    # WP-8106: `daemon_port` is a live runtime default -- when --port is not
+    # given (0 = ephemeral), fall back to the config's daemon_port so the
+    # setting actually selects the loopback port.
+    if port == 0:
+        if cfg is None:
+            try:
+                cfg = _light_config(args)
+            except ConfigError:
+                cfg = None
+        if cfg is not None:
+            port = int(getattr(cfg, "daemon_port", 0) or 0)
     if channels_arg and cfg is not None:
         # BUG-5109: say why a `--channels` selection is a no-op instead of
         # silently starting with an empty relay.
@@ -1771,10 +1803,15 @@ def _cmd_serve(args) -> int:
         from .. import remote_server
         cfg = _light_config(args)
         root = _root(args)
+        # WP-8106: `remote_allow` is a live runtime default -- a persistent
+        # `--allow-remote` from the (trust-gated) config. The TLS / insecure-
+        # LAN gate in remote_server.validate_bind still applies unchanged.
+        allow_remote = bool(getattr(args, "allow_remote", False)) \
+            or bool(getattr(cfg, "remote_allow", False))
         return remote_server.run_remote(
             host=getattr(args, "host", None) or "127.0.0.1",
             port=int(getattr(args, "port", None) or 0),
-            allow_remote=bool(getattr(args, "allow_remote", False)),
+            allow_remote=allow_remote,
             tls_cert=getattr(args, "tls_cert", None),
             tls_key=getattr(args, "tls_key", None),
             tls_self_signed=bool(getattr(args, "tls_self_signed", False)),

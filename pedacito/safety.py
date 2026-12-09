@@ -177,6 +177,24 @@ def has_secret(text: str) -> bool:
     return bool(text) and redact(text) != text
 
 
+def scrub(text, *, root=None, redact_acknowledged: bool = False) -> str:
+    """The canonical union secret scrubber (WP-8101).
+
+    Runs `redact` (provider-shaped tokens, private keys and high-entropy
+    assignments) and then `security.redact_secrets_in_text` (the audit
+    scanner's own rules: PyPI, GitHub, AWS, Google, Slack, GitLab and Hugging
+    Face tokens, JWT, PEM keys). Use this wherever text may persist or be shown
+    to the model; it covers the union of both scanners in one pass.
+
+    `root`/`redact_acknowledged` pass through to `redact_secrets_in_text` so a
+    caller that consults the acknowledgment store can still honour it.
+    """
+    from . import security
+    return security.redact_secrets_in_text(
+        redact(str(text or "")), root=root,
+        redact_acknowledged=redact_acknowledged)
+
+
 # --------------------------------------------------------------------------
 # Untrusted-observation framing
 # --------------------------------------------------------------------------

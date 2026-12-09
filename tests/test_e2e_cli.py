@@ -147,7 +147,12 @@ def test_jsonl_streams_events_on_stdout_only(fake_port, env, capsys):
 
 @pytest.mark.network
 def test_plan_mode_dry_run_lists_one_step_per_requirement(fake_port, env, capsys):
-    task = "- raise LIMIT in app.py to 25\n- keep check() working\n"
+    # CLI-13: a bulleted brief that names ONE file is a single task, so name
+    # a second file here to exercise the per-requirement split.
+    (env / "checks.py").write_text("def check():\n    return True\n",
+                                   encoding="utf-8")
+    task = ("- raise LIMIT in app.py to 25\n"
+            "- keep check() working in checks.py\n")
     args = ["ask", str(env), "-t", task, "--url", f"http://127.0.0.1:{fake_port}/v1",
             "--model", "fake-model", "--plan"]
     assert cli.main(args) == 0

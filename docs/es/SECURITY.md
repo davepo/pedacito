@@ -222,9 +222,10 @@ ocurre en silencio. Las herramientas `read`, `find` y `grep` sirven una ruta ext
 directorio, el listado de archivos o el grep— y nunca añaden la carpeta externa a
 `.pedacito/index.db`. La lectura se autoriza solo cuando el destino cae bajo una raíz de confianza:
 
-- **`allowed_read_roots`** (tu configuración de usuario, o una configuración de proyecto confiable)
-  nombra directorios que el modelo puede leer sin pedir permiso por archivo. Es un ajuste de
-  `EXEC_FIELDS`, así que un `.pedacito.toml` no confiable no puede conceder lecturas fuera del árbol.
+- **`allowed_read_roots`** (en tu `config.toml` de usuario o `--config`)
+  nombra directorios que el modelo puede leer sin pedir permiso por archivo. Es un ajuste
+  **solo de usuario** (`USER_ONLY_FIELDS`): el `.pedacito.toml` de un repositorio nunca
+  puede establecerlo, ni siquiera después de `pedacito trust`.
 - **El corredor de permisos.** Con la GUI/TUI/RPC activos, la primera lectura fuera del proyecto se
   pausa para tu respuesta. "Permitir para esta ejecución" limita la concesión al directorio externo
   resuelto, de modo que otros archivos bajo esa carpeta no vuelven a preguntar; "Permitir siempre"
@@ -237,8 +238,42 @@ Incluso dentro de una raíz aprobada las protecciones habituales siguen activas:
 `security.is_sensitive_path` sigue bloqueando `.env`, claves y archivos de credenciales (mantienen su
 propia aprobación humana), y se aplica la contención de enlaces simbólicos con `realpath()` —un enlace
 simbólico dentro de una carpeta aprobada que apunta fuera de ella nunca se sigue. Las escrituras,
-ediciones, movimientos, borrados, renombrados y codemods permanecen estrictamente confinados a la raíz
-del proyecto, sin importar `allowed_read_roots`.
+ediciones, movimientos, borrados, renombrados y codemods quedan fuera de `allowed_read_roots`
+(las escrituras externas pasan por su propio corredor por diff y por `allowed_write_roots` más abajo).
+
+### Escrituras externas por diff y lista de denegación del host
+
+Editar un archivo de configuración de una aplicación anfitriona fuera de la raíz del proyecto pasa por
+`CAT_EXTERNAL_WRITE`, que está en `NEVER_AUTO_APPROVE_CATEGORIES` (nunca se autoaprueba en silencio,
+ni siquiera bajo `auto-safe` o `auto-classified`):
+
+- **Frontera solo de usuario (`USER_ONLY_FIELDS`).** Tanto `allowed_read_roots` como
+  `allowed_write_roots` se eliminan incondicionalmente de cualquier `.pedacito.toml` de proyecto
+  mediante `loader._drop_user_only`, incluso después de `pedacito trust`. Las carpetas externas de
+  escritura preaprobadas solo provienen de tu `config.toml` de usuario, `--config` o de una respuesta
+  interactiva de Permitir siempre guardada por proyecto en tu directorio de estado de usuario
+  (`external_write_roots.json`).
+- **Avisos con vista previa de diff.** Antes de escribir fuera del proyecto, Pedacito resuelve el
+  destino y su carpeta padre con `realpath()` y comprobaciones de junction de Windows, escanea el
+  contenido propuesto con el depurador unido de secretos (rechazando cualquier secreto) y calcula un
+  diff unificado antes/después depurado. En GUI, TUI y RPC el aviso muestra `target_path` y el diff
+  con cuatro opciones: **Permitir esta edición** (`allow_once`), **Permitir carpeta en esta sesión**
+  (`allow_session`), **Permitir carpeta siempre** (`allow_always`) o **Denegar y redirigir** (`deny`).
+- **Lista de denegación estricta del host (`is_host_denylisted`).** Los almacenes de credenciales y
+  llaveros (`~/.ssh`, `~/.aws`, `~/.gnupg`, llaveros de macOS, keyrings de Linux, Administrador/Almacén
+  de Credenciales de Windows, `~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.config/gh`,
+  `~/.config/pedacito`), perfiles de inicio de shell/PowerShell (`~/.bashrc`, `~/.zshrc`,
+  `profile.ps1`, etc.), directorios/archivos críticos del sistema (`/etc/sudoers`, `/usr`, `/bin`,
+  `C:/Windows`) y raíces demasiado amplias (`/`, `~`, raíces de unidad, recursos compartidos UNC)
+  quedan bloqueados permanentemente para Permitir siempre, caché de carpeta en sesión y preaprobación.
+  La interfaz oculta o desactiva Permitir siempre en estas rutas y muestra el motivo del bloqueo.
+- **Cuarentena de contaminación.** Cuando el turno activo está en cuarentena (`taint.quarantine_gate`),
+  las concesiones en caché y `allowed_write_roots` nunca autoaprueban una escritura externa.
+- **Copias de respaldo previas externas para `/undo`.** Cada escritura externa aprobada registra primero
+  una copia previa atómica en `USER_STATE_DIR/external_backups/` (capturando los bytes originales o
+  marcando un archivo nuevo para que `/undo` lo elimine). Si el respaldo falla, la escritura falla de
+  forma cerrada. `/undo` (CLI, TUI y Restaurar en GUI) revierte la última edición externa junto con el
+  checkpoint del proyecto.
 
 ### Las escrituras están protegidas
 
@@ -301,9 +336,11 @@ solo. Estos ajustes se ignoran en un archivo de proyecto hasta que lo leas y eje
   el límite de concurrencia.
 - Cualquier cosa que amplíe adónde pueden ir los datos: `fetch_allowed_hosts`,
   `browser_eval_hosts`, `shell_allowlist`.
-- Ampliación de la frontera de lectura: `allowed_read_roots`. Un archivo de proyecto no puede
-  conceder acceso de solo lectura a un directorio fuera del árbol; las `workspace_roots` /
-  `workspace_manifest` del espacio de trabajo siguen la misma regla.
+- Ampliación de la frontera de lectura/escritura (`USER_ONLY_FIELDS`): `allowed_read_roots`
+  y `allowed_write_roots` son **solo de usuario** — se eliminan de cualquier `.pedacito.toml` de
+  proyecto de forma incondicional, incluso tras `pedacito trust`, y solo se respetan desde tu
+  `config.toml` de usuario o `--config`. `workspace_roots` y `workspace_manifest` siguen protegidos
+  por `EXEC_FIELDS`.
 
 Editar un archivo en el que confías revoca la aprobación. Los ajustes inofensivos del mismo
 archivo siguen aplicándose, y estos campos se siguen respetando desde tu configuración de usuario, desde
@@ -421,9 +458,11 @@ rama de sesión nueva, nunca sobre tu árbol de trabajo), un tope de coste/tiemp
 (`--max-cost`, `--max-minutes`), redacción de secretos en registros y notificaciones, y un
 `notify.dispatch` en done/failed/budget. El snapshot de `os.scandir` del vigilante nunca
 sigue enlaces simbólicos/junctions y omite `.git/`, `.pedacito/`, `node_modules/`, `.venv/`
-y archivos sensibles. Los ajustes `schedules` y `watch_rules` ejecutan `pedacito ask` por
-ti, así que son ajustes de ejecución: el `.pedacito.toml` de un proyecto no puede definirlos
-hasta `pedacito trust`.
+y archivos sensibles. El programador y el vigilante (`pdc schedule`, `pdc watch`)
+ejecutan `pedacito ask` por ti bajo la misma protección. (Los antiguos campos de
+configuración `schedules` / `watch_rules` se retiraron en v0.8.1; la CLI es dueña
+de los almacenes, y las claves retiradas se aceptan y se ignoran en archivos
+antiguos.)
 
 Los argumentos de `bwrap` en Linux ofrecen las siguientes garantías:
 
@@ -475,6 +514,26 @@ backend como `landlock`:
 
 Define `sandbox_strict = true` cuando una ejecución no deba continuar sin `bwrap` ni
 otro backend completo activo.
+
+### Puentes a servicios locales y alcance dinámico del sandbox del SO
+
+Los comandos que interactúan con un servicio local del host o una CLI administrativa (como
+`lemonade`, `ollama`, `lms`, `docker`, `podman`, `systemctl`, `nginx`, `caddy`, `launchctl`,
+`brew services` o una referencia explícita a `localhost:<port>` / `127.0.0.1:<port>` /
+`[::1]:<port>`) pasan por dos protecciones dinámicas:
+
+- **Puerta del intermediario `CAT_LOCAL_SERVICE`.** Detectada por `detect_local_service_target`
+  (desenvolviendo prefijos `env`/`sudo`/`timeout`/`bash -c`) e incluida en
+  `NEVER_AUTO_APPROVE_CATEGORIES`. Los avisos en GUI, TUI y RPC muestran el `service_cli` y los
+  `service_ports` exactos (`localhost:<port>`), ofrecen **Permitir una vez** o **Permitir en esta
+  sesión** (nunca se persisten en reglas amplias de shell ni se usa el comodín `local_service:*`) y
+  vuelven a preguntar siempre si el turno está en cuarentena de contaminación.
+- **Montajes bind dinámicos y alcance por puerto loopback.** Para cada comando aprobado,
+  `select_command_external_rw_paths` monta solo los directorios externos de escritura aprobados a
+  los que realmente hace referencia el `argv` del comando (filtrando raíces amplias o de la lista de
+  denegación, y omitiéndolos en modo `read-only`), mientras `sandbox.wrap` puentea únicamente los
+  `allowed_loopback_ports` aprobados dentro del sandbox del SO (manteniendo la red general cerrada
+  cuando `sandbox_network = false`).
 
 ### El modo de sandbox y `approval_policy` se combinan de forma independiente
 

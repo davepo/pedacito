@@ -57,24 +57,25 @@ headless browser (playwright). Or pick one: `pip install -e ".[vision]"` or
 
 ### Desktop shell (`pedacito[desktop]`)
 
-`pip install -e ".[desktop]"` adds the native pywebview desktop shell for
-`pedacito gui` (Windows WebView2 / macOS WKWebView / Linux Qt or GTK), with
-native file/folder pickers, drag-and-drop paths and pop-out windows. On
-Windows and macOS, `pywebview` uses the built-in OS WebView2 / WKWebView
-runtime; on **Linux**, `pywebview` requires a Qt WebEngine or GTK/GObject
-WebKit2 binding in the same Python environment:
+`pip install -e ".[desktop]"` adds the native PySide6 (QtWebEngine) desktop
+shell for `pedacito gui` (Windows / macOS / Linux), with native file/folder
+pickers, drag-and-drop paths and pop-out windows. PySide6's QtWebEngine bundles
+its own Chromium engine on every platform, so there is no separate system
+WebView runtime to install:
 
-- `pip install "pedacito[desktop]"` (or `pip install "pedacito[desktop-qt]"` /
-  `pip install "pywebview[qt]"`) installs the Qt WebEngine backend on Linux.
-- For GTK (`WebKit2` / `PyGObject`), install `pip install "pedacito[desktop-gtk]"`
-  (`pip install "pywebview[gtk]"`), or create the virtualenv with
-  `--system-site-packages` so it sees your distribution's system Qt/GTK Python
-  packages.
+- `pip install "pedacito[desktop]"` installs the `PySide6>=6.7` wheels
+  (LGPL) for your platform.
 
-`pedacito gui` falls back to the browser GUI automatically when the extra (or
-its WebView/Qt/GTK backend) is unavailable, and `pdc gui --browser` forces the
-browser GUI. Right-click Cut/Copy/Paste/Select All works natively on Windows
-WebView2 and Linux Qt/GTK while keeping DevTools disabled.
+`pedacito gui` runs a clean 2-tier launch model automatically:
+
+- **Tier 1 (native desktop shell)** — opens the native `PySide6` (`QWebEngineView`)
+  window when `pedacito[desktop]` is installed.
+- **Tier 2 (browser fallback)** — opens the local control panel in your default
+  system browser (`webbrowser.open`) when `pedacito[desktop]` is absent or fails
+  to start, or when you pass `pdc gui --browser`.
+
+Right-click Cut/Copy/Paste/Select All works natively in the desktop shell while
+keeping DevTools disabled.
 
 <details>
 <summary>Install from source (development)</summary>

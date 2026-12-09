@@ -57,6 +57,47 @@ def _float(value, default: float = 0.0) -> float:
         return default
 
 
+# Bytes per parameter assumed when only the model FILE SIZE is known and no
+# quantization hint exists: the same conservative ~Q4 average
+# `profiler.quant_bytes_per_param` falls back to for unknown quants.
+_SIZE_BYTES_PER_PARAM = 0.6
+
+
+def params_from_size_bytes(size_bytes, quant: str = "") -> float:
+    """Estimated TOTAL parameters (billions) from the model file size.
+
+    The fallback for model ids that carry no ``*B`` parameter token (e.g.
+    ``Inkling-2-Mini``): a 17 GiB Q4-ish GGUF is ~30B total weights, not a
+    <=14b small model. ``quant`` (a GGUF quant name) refines the bytes-per-
+    parameter estimate via the shared profiler table. Returns 0.0 when the
+    size is unknown, so callers keep their existing fallbacks.
+    """
+    try:
+        size = int(size_bytes or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if size <= 0:
+        return 0.0
+    bpp = _SIZE_BYTES_PER_PARAM
+    if str(quant or "").strip():
+        try:
+            from . import profiler
+            bpp = float(profiler.quant_bytes_per_param(str(quant))) or bpp
+        except Exception:
+            pass
+    if bpp <= 0:
+        bpp = _SIZE_BYTES_PER_PARAM
+    return round(size / (bpp * 1e9), 1)
+
+
+def tier_from_size_bytes(size_bytes, quant: str = "") -> str:
+    """The legacy preset tier implied by a model file size ("" when unknown).
+    Mirrors the name-token boundaries: <=4B tiny, <=10B small, <=32B medium,
+    else large."""
+    total = params_from_size_bytes(size_bytes, quant)
+    return _legacy_tier_from_total(total) if total > 0 else ""
+
+
 def _float_or_none(value) -> float | None:
     try:
         return float(value) if value is not None else None
@@ -87,6 +128,25 @@ def model_param_counts(cfg) -> tuple[float, float, bool]:
             is_moe = is_moe or p_moe
         except Exception:
             pass
+    if total <= 0:
+        # WP-8106: no ``*B`` token in the model id (e.g. Inkling-2-Mini) --
+        # infer the size band from the model file size (server metadata or a
+        # calibrated card) instead of dropping into the bare <=14b budgets.
+        size = _float(getattr(cfg, "model_size_bytes", 0))
+        if size <= 0:
+            card = getattr(cfg, "_card", None)
+            if isinstance(card, dict):
+                size = _float((card.get("measured") or {}).get("size_bytes"))
+        if size > 0:
+            quant = str(getattr(cfg, "model_quant", "") or "")
+            if not quant:
+                try:
+                    from . import profiler
+                    quant = profiler._quant_from_name(
+                        str(getattr(cfg, "model", "") or ""))
+                except Exception:
+                    quant = ""
+            total = params_from_size_bytes(size, quant)
     if not is_moe and active <= 0:
         active = total
     return total, active, is_moe
@@ -297,6 +357,8 @@ __all__ = [
     "BANDS",
     "ModelBandProfile",
     "model_param_counts",
+    "params_from_size_bytes",
+    "tier_from_size_bytes",
     "resolve_model_band",
     "eocc_ceiling_trigger",
 ]

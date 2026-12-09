@@ -838,6 +838,38 @@ def test_calibrate_records_arch_choices_local_only(home):
     assert "temperature" not in hcard["choices"]
 
 
+def test_calibrate_probes_use_arch_recommended_window(home):
+    """The client fits every reply against cfg.context_tokens; calibration must
+    probe with the recommended window, not leave a stale 8192 default in place."""
+    cfg = _cfg(model="Qwen2.5-Coder-14B")
+    assert cfg.context_tokens == 8192
+
+    class _WindowClient(_ArchProbeClient):
+        def __init__(self, cfg):
+            super().__init__()
+            self.cfg = cfg
+            self.windows: list[int] = []
+
+        def _note_window(self) -> None:
+            self.windows.append(int(self.cfg.context_tokens))
+
+        def chat(self, messages, max_tokens, **kw):
+            self._note_window()
+            return super().chat(messages, max_tokens, **kw)
+
+        def chat_json(self, messages, schema, max_tokens, **kw):
+            self._note_window()
+            return super().chat_json(messages, schema, max_tokens, **kw)
+
+    client = _WindowClient(cfg)
+    card = modelcard.calibrate(client, cfg, verbose=False, quick=True)
+    assert card["choices"]["context_tokens"] == 32768
+    assert client.windows
+    assert min(client.windows) >= 32768
+    # The calibration probe window is temporary: the caller's cfg is restored.
+    assert cfg.context_tokens == 8192
+
+
 def test_calibrate_records_non_thinking_pair_when_thinking_off(home):
     cfg = _cfg(model="Qwen2.5-Coder-14B")
     client = _ArchProbeClient()

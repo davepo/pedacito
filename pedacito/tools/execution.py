@@ -1,0 +1,2122 @@
+"""Execution tools and the central dispatcher.
+
+``tool_run``, async jobs, the centralized execution-approval gate,
+``tool_screenshot``, ``tool_browser``, ``tool_serve``, ``run_test`` and the
+``dispatch`` entry point.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+from .. import (browser, env_resolve, proc, safety, sandbox, security,
+                vision)
+
+from ._common import (
+    _as_int as _as_int,
+    _as_text as _as_text,
+    _pkg_call as _pkg_call,
+    _rel_or_abs as _rel_or_abs,
+    _root_rel as _root_rel,
+)
+from .schema import (
+    API_ACTION as API_ACTION,
+    APPEND_ACTION as APPEND_ACTION,
+    BROWSER_ACTION as BROWSER_ACTION,
+    CODEMOD_ACTION as CODEMOD_ACTION,
+    DELETE_ACTION as DELETE_ACTION,
+    DIAGNOSE_ACTION as DIAGNOSE_ACTION,
+    DIFF_ACTION as DIFF_ACTION,
+    FETCH_URL_ACTION as FETCH_URL_ACTION,
+    GENERATE_IMAGE_ACTION as GENERATE_IMAGE_ACTION,
+    GIT_DIFF_ACTION as GIT_DIFF_ACTION,
+    MCP_ACTION as MCP_ACTION,
+    MCP_CALL_ACTION as MCP_CALL_ACTION,
+    MCP_CODE_ACTION as MCP_CODE_ACTION,
+    MOVE_ACTION as MOVE_ACTION,
+    MUTATING_ACTIONS as MUTATING_ACTIONS,
+    RUN_ACTION as RUN_ACTION,
+    RUN_TEST_ACTION as RUN_TEST_ACTION,
+    SCREENSHOT_ACTION as SCREENSHOT_ACTION,
+    TODO_ACTION as TODO_ACTION,
+    UNDO_ACTION as UNDO_ACTION,
+    USAGES_ACTION as USAGES_ACTION,
+    WEB_SEARCH_ACTION as WEB_SEARCH_ACTION,
+)
+from .navigation import (
+    DEFAULT_OBSERVATION_CHARS as DEFAULT_OBSERVATION_CHARS,
+    SCRATCH_SPILL_ACTIONS as SCRATCH_SPILL_ACTIONS,
+    hosted_observation_cap as hosted_observation_cap,
+    spill_observation as spill_observation,
+    tool_api as tool_api,
+    tool_callers as tool_callers,
+    tool_context as tool_context,
+    tool_diagnose as tool_diagnose,
+    tool_diff as tool_diff,
+    tool_find as tool_find,
+    tool_grep as tool_grep,
+    tool_lsp as tool_lsp,
+    tool_outline as tool_outline,
+    tool_read as tool_read,
+    tool_sessions as tool_sessions,
+    tool_todo as tool_todo,
+    tool_usages as tool_usages,
+)
+from .write import (
+    _note_created as _note_created,
+    _note_mutation as _note_mutation,
+    tool_codemod as tool_codemod,
+    tool_delete as tool_delete,
+    tool_generate_image as tool_generate_image,
+    tool_move as tool_move,
+    tool_undo as tool_undo,
+    tool_write as tool_write,
+    tool_write_chunked as tool_write_chunked,
+)
+from .web import fetch_url as fetch_url, web_search as web_search
+from .mcp import tool_mcp as tool_mcp, tool_mcp_code as tool_mcp_code
+
+
+def tool_serve(index, cfg, symbol: str = "", command: str = "",
+               file: str = "") -> str:
+    """Start/list/log/stop background dev servers (opt-in allow_serve)."""
+    if not getattr(cfg, "allow_serve", False):
+        return ("ERROR: `serve` is disabled (config allow_serve = false). "
+                "Enable it to manage background servers.")
+    from .. import processes
+    op = (_as_text(symbol).strip() or "start").lower()
+    name = _as_text(file).strip()
+    cmd = _as_text(command).strip()
+    if op in ("list", "ls"):
+        return processes.render_list(index.root)
+    if op in ("logs", "log"):
+        # Dev-server stdout is external, untrusted text (and usually ANSI
+        # coloured): fence it exactly like `run` output so a prompt-injected
+        # log line is data, not an instruction.
+        return safety.frame("serve", processes.logs(index.root, name or cmd),
+                            cfg)
+    if op in ("stop", "kill"):
+        return processes.stop(index.root, name or cmd)
+    if op in ("start", "up", "serve"):
+        if not cmd:
+            return "ERROR: serve start needs a command."
+        argv, err = _approve_command(
+            cfg, cmd, index.root, broker_prompt=False, require_allow_shell=False,
+            install_refusal=("ERROR: `serve` refuses to install packages "
+                             f"(`{cmd[:120]}`). Give it the command that runs "
+                             "the server, not a package installer."))
+        if err:
+            return err
+        try:
+            rec = processes.start(index.root, argv, name=name, cfg=cfg,
+                                  wait=float(getattr(cfg, "serve_wait", 3.0)))
+        except (OSError, ValueError) as e:
+            return f"ERROR: could not start server: {e}"
+        bits = [f"started {rec['name']} (pid {rec.get('pid')})"]
+        if rec.get("url"):
+            bits.append(f"url: {rec['url']}")
+        if rec.get("status") != "running":
+            bits.append(f"status: {rec.get('status')} "
+                        f"(see logs with action=serve, symbol=logs, "
+                        f"file={rec['name']})")
+        bits.append(f"log: {rec.get('log')}")
+        return "\n".join(bits)
+    return ("ERROR: serve symbol must be start, list, logs, or stop; "
+            "put the command in `command` and the process name in `file`.")
+
+
+def _split_command(cmd: str) -> list[str]:
+    """Split a command into argv without a shell (the canonical
+    `proc.split_command`): POSIX shlex quoting on POSIX, non-POSIX + quote
+    stripping on Windows so path backslashes survive."""
+    return proc.split_command(cmd)
+
+
+def _deny_error(cfg, argv: list[str]) -> str:
+    """Error when the command line matches a `shell_deny` pattern (fnmatch on
+    the whole line, case-insensitive), else ''.
+
+    The match runs on the joined line AND on normalised variants, so the
+    obvious evasions fail too: extra whitespace between arguments, and a
+    path-qualified executable (`./rm`, `/bin/rm`, `rm.exe`) against a rule
+    written for the bare name (`rm *`)."""
+    pats = tuple(getattr(cfg, "shell_deny", ()) or ())
+    if not pats or not argv:
+        return ""
+    argv = [str(a) for a in argv]
+    joined = " ".join(argv)
+    head = str(argv[0])
+    base = (PureWindowsPath(head) if "\\" in head
+            else PurePosixPath(head)).name
+    if base.lower().endswith(".exe"):
+        base = base[:-4]
+    rebased = " ".join([base, *argv[1:]])
+    lines = {joined, " ".join(joined.split()),
+             rebased, " ".join(rebased.split())}
+    for pat in pats:
+        pl = str(pat).lower()
+        for line in lines:
+            if fnmatch.fnmatchcase(line.lower(), pl):
+                return (f"ERROR: `{joined[:80]}` matches the shell_deny "
+                        f"rule `{pat}`.")
+    return ""
+
+
+def _allowlist_error(cfg, argv: list[str]) -> str:
+    """Return an allowlist/denylist error for `argv`, or '' when it may run."""
+    denied = _deny_error(cfg, argv)
+    if denied:
+        return denied
+    allow = tuple(getattr(cfg, "shell_allowlist", ()) or ())
+    if not allow:
+        return ""
+
+    def _exe(name: str) -> str:
+        # PureWindowsPath parses backslash paths on every host; pathlib.Path
+        # would try to instantiate WindowsPath when os.name is patched, which
+        # raises on POSIX (and inside tests that simulate Windows).
+        base = (PureWindowsPath(name) if os.name == "nt"
+                else Path(name)).name.lower()
+        # Compare without `.exe` on Windows.
+        if os.name == "nt" and base.endswith(".exe"):
+            base = base[:-4]
+        return base
+
+    names = {_exe(a) for a in allow}
+    exe = _exe(argv[0])
+    if exe in names or argv[0].lower() in {a.lower() for a in allow}:
+        return ""
+    return (f"ERROR: `{argv[0]}` is not in shell_allowlist "
+            f"({', '.join(allow)}).")
+
+
+def _project_shell_patterns(cfg, root) -> tuple[str, ...]:
+    """The scoped allow-rules (`shell_allowlist_by_project`) that apply to
+    this project root. Map keys are normalised the same way the persistence
+    writer normalises them, so `~/proj`, a relative path and the resolved
+    absolute path all name the same project."""
+    mapping = getattr(cfg, "shell_allowlist_by_project", None) or {}
+    if not isinstance(mapping, dict):
+        return ()
+    want = security.normalize_project_root(root)
+    if not want:
+        return ()
+    out: list[str] = []
+    for key, pats in mapping.items():
+        if security.normalize_project_root(key) != want:
+            continue
+        if isinstance(pats, str):
+            pats = [pats]
+        for p in (pats or ()):
+            p = str(p).strip()
+            if p and p not in out:
+                out.append(p)
+    return tuple(out)
+
+
+# Commands that only mean something to a shell. `run` executes argv directly
+# (no shell), so these never background anything -- they either hand `&` to the
+# program as a literal argument or leave a silent process to the idle-kill.
+# `serve` (registered processes under .pedacito/procs) is the supported path.
+_ADHOC_BG_HEADS = frozenset({"nohup", "setsid", "disown", "bg"})
+
+
+def _call_unattended_gate(cfg, *, permission_mode="", approval_policy="",
+                          background=False, requires_sandbox=False) -> None:
+    """Call `sandbox.enforce_unattended_gate`, passing `requires_sandbox` when
+    the installed sandbox accepts it (Track A lands that parameter in parallel;
+    the `TypeError` fallback keeps Track B green either way)."""
+    try:
+        sandbox.enforce_unattended_gate(
+            cfg,
+            permission_mode=permission_mode,
+            approval_policy=approval_policy,
+            background=background,
+            requires_sandbox=requires_sandbox,
+        )
+    except TypeError:
+        sandbox.enforce_unattended_gate(
+            cfg,
+            permission_mode=permission_mode,
+            approval_policy=approval_policy,
+            background=background,
+        )
+
+
+def _run_gate(cfg, command: str, root, *, decision=None) -> str:
+    """The D14 unattended-execution gate, or "" when the run may proceed.
+
+    Evaluates the `run` policy decision (unless one is handed in), then calls
+    `sandbox.enforce_unattended_gate` with the decision's `requires_sandbox`
+    and a `background` flag derived from the session. Returns a refusal error
+    string on `SandboxRefused` or a policy evaluation error (fail-closed)."""
+    from .. import policy as policy_mod
+    from .. import session_ctx
+    if decision is None:
+        try:
+            decision = policy_mod.enforce(cfg, "run", command, root=root)
+        except Exception as exc:
+            return (f"ERROR: denied by policy: policy evaluation error: {exc}")
+    perm = str(getattr(cfg, "permission_mode", "ask") or "ask").lower()
+    approval = str(getattr(cfg, "approval_policy", "ask") or "ask").lower()
+    sess = session_ctx.current_session()
+    sess_mode = str(getattr(sess, "mode", "") or "").lower()
+    background = False
+    if perm in ("workspace-write", "danger") or approval == "never":
+        if sess_mode in ("daemon", "headless") \
+                or not getattr(cfg, "_interactive", True):
+            background = True
+    requires_sandbox = bool(decision is not None
+                            and decision.requires_sandbox)
+    try:
+        _call_unattended_gate(
+            cfg,
+            permission_mode=perm,
+            approval_policy=approval,
+            background=background,
+            requires_sandbox=requires_sandbox,
+        )
+    except sandbox.SandboxRefused as exc:
+        return f"ERROR: {exc}"
+    return ""
+
+
+def _approve_command(cfg, command, root, *, install_refusal="",
+                     broker_prompt=True, require_allow_shell=True) -> tuple[list[str], str]:
+    """The single canonical execution-approval gate (WP-8101).
+
+    Every entrypoint that spawns a model-chosen command -- `tool_run` (both the
+    foreground path and the async `job_action="start"` / `background=True`
+    branch), `tool_screenshot`, `tool_browser`, `tool_serve`, and
+    `processes.start_async_job` -- routes through here BEFORE any process is
+    spawned. Returns ``(argv, error)``:
+
+    * ``argv`` is the allowlist-cleared argv to run when ``error`` is empty;
+    * ``error`` is a non-empty refusal string when the command may not run
+      (allow_shell off with no broker, policy denial, allowlist/deny block, an
+      installer without approval, an unattended-execution gate refusal, or a
+      human "Deny").
+
+    `install_refusal`, when set, is returned verbatim for a package-install
+    command instead of asking the human (serve/browser/screenshot refuse
+    installs outright). `broker_prompt=False` skips the human broker prompt and
+    returns an allowlist/deny block directly (serve/browser/screenshot have no
+    broker override). `require_allow_shell=False` skips the leading
+    allow_shell/broker gate (serve has its own `allow_serve` knob).
+    """
+    if require_allow_shell:
+        allow = bool(getattr(cfg, "allow_shell", False))
+        broker = security.permission_broker_active()
+        if not allow and not broker:
+            return [], ("ERROR: `run` is disabled (config allow_shell = false). "
+                        "Enable it to run tests or linters from the gather "
+                        "loop, or run the command yourself.")
+    cmd = _as_text(command).strip()
+    if not cmd:
+        return [], "ERROR: run needs a `command`, e.g. `pytest -q`."
+    try:
+        argv = _split_command(cmd)
+    except ValueError as e:
+        return [], f"ERROR: could not parse command ({e})."
+    if not argv:
+        return [], "ERROR: run needs a `command`."
+    policy_err = _pkg_call("_policy_denied", cfg, "run", cmd, root=root)
+    if policy_err:
+        return [], policy_err
+    denied = _allowlist_error(cfg, argv)
+    proj_ok = security.matches_shell_allowlist(
+        argv, _project_shell_patterns(cfg, root))
+    if proj_ok and not _deny_error(cfg, argv):
+        denied = ""
+    install = security.is_install_command(argv)
+    if install and install_refusal:
+        return [], install_refusal
+    if broker_prompt:
+        allow = bool(getattr(cfg, "allow_shell", False))
+        broker = security.permission_broker_active()
+        overridable = bool(denied) and broker and not _deny_error(cfg, argv)
+        if denied and not overridable:
+            return [], denied
+        if broker and not proj_ok and (not allow or overridable or install):
+            summary = (f"Install packages: `{cmd[:120]}`" if install
+                       else f"Run command: `{cmd[:120]}`")
+            why = []
+            if install:
+                why.append("installs third-party code from a package index")
+            if not allow:
+                why.append("allow_shell is off in the config")
+            if overridable:
+                why.append("the executable is not in shell_allowlist")
+            allowed, msg = security.request_permission(
+                category=(security.CAT_PACKAGE_INSTALL if install
+                          else security.CAT_SHELL),
+                action_summary=summary, detail=cmd, risk_level="high",
+                reason="; ".join(why), key=cmd, project_root=str(root))
+            if not allowed:
+                return [], msg
+            denied = ""
+    if denied:
+        return [], denied
+    gate_err = _pkg_call("_run_gate", cfg, cmd, root)
+    if gate_err:
+        return [], gate_err
+    return argv, ""
+
+
+_PY_WRITE_CODE_RE = re.compile(
+    r"(?i)(?:open\s*\(\s*[^)]*['\"][wa]x?['\"]|\.write_text\s*\(|"
+    r"\.write_bytes\s*\(|os\.remove\s*\(|os\.unlink\s*\(|"
+    r"shutil\.(?:move|copy|rmtree)\s*\()")
+_NODE_WRITE_CODE_RE = re.compile(
+    r"(?i)(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|"
+    r"rmSync)\s*\(")
+_SHELL_ONELINER_EXES = frozenset(
+    {"bash", "sh", "zsh", "fish", "cmd", "powershell", "pwsh"})
+_REDIRECT_RE = re.compile(r">>?|<<?")
+
+
+def _detect_file_write_oneliner(cmd: str, argv: list[str]) -> str | None:
+    """A short description when a `run` command looks like a shell one-liner
+    that writes project files directly, else None.
+
+    Covers the three shapes that bypass the edit path: `node -e
+    "fs.writeFileSync(...)"`, `python -c "open(...,'w')..."`, and a shell
+    interpreter one-liner (`bash -c`, `cmd /c`, `powershell -c`) carrying a
+    redirection. A hit is logged and surfaced so a silent file write cannot
+    masquerade as a read-only check (WP-8101).
+    """
+    if not argv:
+        return None
+    exe = Path(argv[0]).name.lower()
+    if exe in ("python", "python3", "py", "python.exe") \
+            and len(argv) >= 3 and argv[1] == "-c":
+        code = " ".join(str(a) for a in argv[2:])
+        if _PY_WRITE_CODE_RE.search(code):
+            return "python -c one-liner writes files"
+    if exe == "node" and len(argv) >= 3 and argv[1] in ("-e", "--eval"):
+        code = " ".join(str(a) for a in argv[2:])
+        if _NODE_WRITE_CODE_RE.search(code):
+            return "node -e one-liner writes files"
+    if exe in _SHELL_ONELINER_EXES and len(argv) >= 2 \
+            and argv[1].lower() in ("-c", "/c", "--command", "-command"):
+        code = " ".join(str(a) for a in argv[2:])
+        if _REDIRECT_RE.search(code):
+            return "shell one-liner redirects to a file"
+    return None
+
+
+def _windows_unsandboxed_notice(cfg, root) -> str:
+    """A prominent warning when a command runs on Windows without the Job
+    Object sandbox (the only thing that restricts writes there), else ''."""
+    if os.name != "nt" or sandbox.windows_sandbox_active(cfg, root=root):
+        return ""
+    return ("\n[WARNING: this command ran UNSANDBOXED on Windows. The Windows "
+            "Job Object sandbox is not active, so the command could write "
+            "outside the project. Prefer `sandbox = true` (a workspace-write "
+            "sandbox mode) for model-chosen commands.]")
+
+
+def _run_file_write_event(root, cfg, cmd: str, note: str) -> None:
+    """Log and emit a typed event for a detected shell one-liner file write."""
+    try:
+        from .. import workspace
+        workspace.log_event(root, f"run one-liner file write ({note}): {cmd}",
+                            kind="WARN")
+    except Exception:
+        pass
+    try:
+        from .. import events as events_mod
+        events_mod.get(root, cfg).emit("run_file_write_oneliner",
+                                       command=cmd[:300], note=note)
+    except Exception:
+        pass
+
+
+def _unsandboxed_run_event(root, cfg, cmd: str) -> None:
+    """Log and emit a typed event for an unsandboxed Windows run."""
+    try:
+        from .. import workspace
+        workspace.log_event(root, f"unsandboxed Windows run: {cmd}",
+                            kind="WARN")
+    except Exception:
+        pass
+    try:
+        from .. import events as events_mod
+        events_mod.get(root, cfg).emit("unsandboxed_windows_run",
+                                       command=cmd[:300])
+    except Exception:
+        pass
+
+
+def _render_async_job(info) -> str:
+    """A short, redacted summary of one async job for the model."""
+    exit_part = (f", exit {info.exit_code}"
+                 if info.exit_code is not None else "")
+    head = (f"async job {info.job_id} [{info.status}] pid {info.pid} "
+            f"started {info.started_at:.0f}{exit_part}")
+    if info.command:
+        head += f"\ncommand: {info.command}"
+    tail = (info.log_tail or "").strip()
+    if tail:
+        head += f"\n--- log tail ---\n{tail}"
+    return head
+
+
+def tool_run(index, cfg, command: str, *, background: bool = False,
+             job_id: str = "", job_action: str = "") -> str:
+    """Run one command in the project root and return its output. Gated by
+    `allow_shell`.
+
+    The command runs as an argv WITHOUT a shell (pipes and `&&` are inert);
+    `shell_allowlist` restricts the executable; output and runtime are capped.
+    `proc.run` stops a process that is silent for `shell_idle_seconds` (a
+    GUI or server), while test runners get the full `shell_timeout`.
+
+    With the live permission broker up (GUI), a disabled or unlisted command
+    -- and any package install (`pip install ...`), which fetches third-party
+    code even when the shell is allowed -- asks the user first instead of
+    failing: Allow Once/for Run/Always continue the command, Deny hands the
+    model a clean redirect.
+
+    Optional `background` / `job_id` / `job_action` (WP-4202A) drive a
+    task-scoped async command job through `processes.start_async_job` /
+    `poll_async_job` / `stop_async_job` when `allow_shell` is enabled. No new
+    gather action name is added: the model drives these through the existing
+    `run` action's optional parameters (native/interleaved tool call paths),
+    so standard/lean prompt schemas stay byte-identical.
+    """
+    allow = bool(getattr(cfg, "allow_shell", False))
+    broker = security.permission_broker_active()
+    if not allow and not broker:
+        return ("ERROR: `run` is disabled (config allow_shell = false). Enable "
+                "it to run tests or linters from the gather loop, or run the "
+                "command yourself.")
+    cmd = _as_text(command).strip()
+    # --- async command jobs (task-scoped) ---------------------------------
+    action = str(job_action or "").strip().lower()
+    if action == "status":
+        from .. import processes
+        info = processes.poll_async_job(index.root, str(job_id or "").strip())
+        return _render_async_job(info)
+    if action == "stop":
+        from .. import processes
+        info = processes.stop_async_job(index.root, str(job_id or "").strip())
+        return _render_async_job(info)
+    if action == "start" or (background and not str(job_id or "").strip()):
+        # Route through the SAME approval gate as the foreground path before
+        # spawning anything: policy, allowlist, install + broker, unattended
+        # gate (WP-8101 closes the async approval bypass here).
+        argv, err = _approve_command(cfg, cmd, index.root)
+        if err:
+            return err
+        from .. import processes
+        try:
+            info = processes.start_async_job(index.root, argv, cfg=cfg,
+                                             _approved=True)
+        except ValueError as e:
+            return f"ERROR: {e}"
+        return _render_async_job(info)
+    argv, err = _approve_command(cfg, cmd, index.root)
+    if err:
+        return err
+
+    # `run` executes argv WITHOUT a shell: `&` reaches the program as a
+    # literal argument, and `nohup`-style wrappers do not detach -- a quiet
+    # server started this way just idles until the idle-kill stops it. Long
+    # lives belong to the registered-process flow, not ad-hoc backgrounding.
+    if (Path(argv[0]).name in _ADHOC_BG_HEADS
+            or any(t in ("&", "&&", "||") for t in argv)):
+        return ("ERROR: `run` executes argv without a shell: `&` is passed to "
+                "the program as a literal argument, and `nohup`/`setsid` do "
+                "not background it here (a silent server is then stopped by "
+                "the idle-output kill). To start a dev server or any "
+                "long-lived process, use the `serve` action instead -- it "
+                "registers under .pedacito/procs, stays alive across steps, "
+                "and is listed/stopped via `pedacito procs`.")
+
+    timeout = max(1, _as_int(getattr(cfg, "shell_timeout", 120), 120))
+    idle = max(0, _as_int(getattr(cfg, "shell_idle_seconds", 10), 10))
+    cap = max(200, _as_int(getattr(cfg, "max_shell_output_chars", 8000), 8000))
+
+    # WP-8502b: dynamic sandbox scope for THIS command only. A local admin CLI
+    # or loopback port grant is approved through the broker (never silently
+    # auto-approved), and only the approved external-write folder(s) actually
+    # referenced by this command are dynamically bind-mounted.
+    cmd_loopback_ports, local_err = security.approve_local_service_command(
+        cfg, index.root, argv, cmd)
+    if local_err:
+        return local_err
+    cmd_rw_paths = security.select_command_external_rw_paths(
+        argv, security.collect_external_write_roots(cfg, index.root),
+        cwd=index.root)
+    try:
+        run_argv, box = sandbox.wrap(
+            argv, cfg, index.root,
+            extra_rw_paths=cmd_rw_paths,
+            allowed_loopback_ports=cmd_loopback_ports)
+    except sandbox.SandboxRefused as e:
+        return f"ERROR: {e}"
+    resolved, env = _resolved_execution_env(cfg, index.root)
+    rc, out, stopped, _elapsed = proc.run(
+        run_argv, cwd=index.root, timeout=timeout, idle_timeout=idle,
+        max_output=cap, env=env,
+        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=index.root),
+        sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=index.root),
+        bin_dirs=resolved.bin_dirs,
+        sandbox_extra_rw=cmd_rw_paths,
+        sandbox_loopback_ports=cmd_loopback_ports)
+    if stopped == "error":
+        return f"ERROR: could not run command: {out}"
+
+    # TokenEconomizer micro-facts: only a bounded, finished execution is
+    # evidence. A GUI/server stopped for idleness or a timeout says nothing
+    # about whether the command is the project's test/lint command.
+    if stopped not in ("idle", "timeout"):
+        try:
+            from .. import memory
+            low = cmd.lower()
+            kind = "test" if any(w in low for w in
+                                 ("pytest", "test", "npm run", "cargo test",
+                                  "go test", "tox", "nox", "rspec")) \
+                else "command"
+            memory.observe_command(index.root, cmd, rc == 0, cfg, kind=kind)
+        except Exception:
+            pass
+
+    # A command can rewrite source; refresh the index so line ranges stay valid.
+    try:
+        from .. import index as index_mod
+        from .. import select as select_mod
+        changed, missing = index.stale()
+        # #47: the same stale() result feeds the task's mutation ledger, so a
+        # shell-only worker's disk changes still get post-edit verification
+        # when the answer phase produces no edit blocks. Recorded whatever
+        # the exit code: the ledger tracks disk state, not command success.
+        _note_mutation(cfg, *changed, *missing)
+        for rel in missing:
+            index.forget(rel)
+        for rel in changed:
+            fresh = index_mod.reindex_file(index, rel, cfg, save=False)
+            index.__dict__.update(fresh.__dict__)
+
+        # stale() only sees already-indexed files. A command that CREATES a
+        # source file used to leave it invisible to the index, the ledger and
+        # every post-edit gate. Walk the workspace with the same selection
+        # rules the index uses, then reindex and record each new file.
+        exts = set(select_mod.CODE_EXTS)
+        if getattr(cfg, "include_references", True):
+            exts |= set(select_mod.REFERENCE_EXTS)
+        exts |= {e if e.startswith(".") else "." + e
+                 for e in getattr(cfg, "extra_extensions", ())}
+        matcher = select_mod.Matcher.from_files(index.root)
+        known = set(index.files)
+        added: list[str] = []
+        for f in select_mod.select([str(index.root)], index.root, matcher,
+                                    exts):
+            try:
+                rel = f.resolve().relative_to(index.root).as_posix()
+            except ValueError:
+                continue
+            if rel not in known:
+                added.append(rel)
+        for rel in added:
+            _note_created(index, cfg, rel)
+            fresh = index_mod.reindex_file(index, rel, cfg, save=False)
+            index.__dict__.update(fresh.__dict__)
+        if added:
+            _note_mutation(cfg, *added)
+        if changed or missing or added:
+            index.save()
+            bits = []
+            if changed:
+                bits.append(f"{len(changed)} changed")
+            if missing:
+                bits.append(f"{len(missing)} removed")
+            if added:
+                bits.append(f"{len(added)} new")
+            print(f"[run] index refreshed ({', '.join(bits)})",
+                  file=sys.stderr)
+    except Exception as e:                     # stale index is not fatal
+        print(f"[run] index refresh skipped: {e}", file=sys.stderr)
+
+    out = out.strip() or "(no output)"
+    if stopped == "idle":
+        head = (f"RUN: {cmd}\nSTOPPED: no output for {idle}s; the process was "
+                "still running and has been killed.")
+        tail = ("\n[This usually means a GUI or a server. Startup is all this "
+                "check can observe; do not re-run it just to watch it. Use a "
+                "bounded test command for pass/fail.]")
+    elif stopped == "timeout":
+        head = f"RUN: {cmd}\nSTOPPED: timed out after {timeout}s (killed)."
+        tail = ("\n[The command was still running at the hard limit; the output "
+                "above is what it produced before being stopped.]")
+    else:
+        status = "OK" if rc == 0 else "FAILED"
+        head = f"RUN: {cmd}\nEXIT: {rc} ({status})"
+        tail = ""
+        if rc != 0 and box:
+            tail = (f"\n[ran in a sandbox ({box}); a failure caused by a "
+                    "blocked write outside the project or by no network is "
+                    "the sandbox, not the code. Do not retry it.]")
+    server_url = browser.find_server_url(out)
+    if server_url:
+        head += f"\nSERVER: {server_url}"
+        if getattr(cfg, "allow_browser", False):
+            tail += ("\n[This was a WEB SERVER, not a GUI window. `run` stops "
+                     "a quiet server; use `browser` with command set to this "
+                     "launch command or its URL to open the page, interact, "
+                     "and capture it.]")
+        else:
+            tail += ("\n[This was a WEB SERVER. `run` stopped it after idle; "
+                     "a desktop screenshot cannot see its page. Enable "
+                     "allow_browser (and install the browser extra) to drive "
+                     "it, or verify with a console/headless check.]")
+    write_note = _detect_file_write_oneliner(cmd, argv)
+    if write_note:
+        tail += (f"\n[WARNING: this command is a shell one-liner that writes "
+                 f"project files ({write_note}); its file changes are NOT "
+                 f"captured by the edit path.]")
+        _run_file_write_event(index.root, cfg, cmd, write_note)
+    win_notice = _windows_unsandboxed_notice(cfg, index.root)
+    if win_notice:
+        tail += win_notice
+        _unsandboxed_run_event(index.root, cfg, cmd)
+    return f"{head}\nOUTPUT:\n{out}{tail}"
+
+
+def _child_env(cfg=None, root=None) -> dict:
+    """Environment for launched commands: no colour, no pagers, and (unless
+    `scrub_env` is off) no ambient API keys or tokens. With `root`, the
+    project's resolved interpreter/bin directories join PATH (detect-only)."""
+    if root is None:
+        return safety.child_env(cfg)
+    return env_resolve.command_env(env_resolve.resolve_environment(root), cfg)
+
+
+def _resolved_execution_env(cfg, root) -> tuple:
+    """(resolved environment, scrubbed child env) for one project root."""
+    resolved = env_resolve.resolve_environment(root)
+    return resolved, env_resolve.command_env(resolved, cfg)
+
+
+# ------------------------------------------------------------ run_test ----
+# The gather phase's scoped test runner: ONE pytest invocation, argv-only
+# (NEVER a shell), a workspace-validated file/node target, a tight timeout,
+# and a token-bounded condensed traceback. It exists because a small model
+# that has SEEN the live failure writes a far better edit than one guessing
+# from a static read.
+
+_RUN_TEST_NODE_RE = re.compile(r"""^[\w.\-\[\],:='"]{1,160}$""")
+_RUN_TEST_TIMEOUT_CAP = 15
+_RUN_TEST_CHARS_PER_TOKEN = 3.5
+_PYTEST_TALLY_RE = re.compile(
+    r"\d+ (?:passed|failed|errors?|xfailed|xpassed|skipped|deselected)"
+    r"|no tests ran", re.I)
+# `def test_x`, `async def test_x`, `class TestX`: what pytest collects.
+_PYTEST_COLLECT_RE = re.compile(r"^(?:async\s+)?def\s+test_|^class\s+Test\b",
+                                re.M)
+# pytest's own exit codes: 5 in particular is "I collected nothing", which is
+# not a verdict about the code and must not read like one.
+_PYTEST_EXIT_LABELS = {
+    1: "TESTS FAILED",
+    2: "INTERRUPTED (a test or conftest raised; the run stopped early)",
+    3: "PYTEST INTERNAL ERROR (the runner itself crashed: look at conftest.py"
+       " and installed plugins, not at the code under test)",
+    4: "USAGE ERROR (bad invocation: an unknown option, or a target path"
+       " pytest cannot parse)",
+    5: "NO TESTS COLLECTED -- nothing matched, so this says NOTHING about"
+       " whether the code works",
+}
+
+
+_RUN_TEST_RUNNER_CACHE: dict[str, list[str]] = {}
+
+
+def _test_runner_cache() -> dict[str, list[str]]:
+    """Session-scoped test-runner probe cache, with module fallback when no
+    SessionContext is bound."""
+    from .. import session_ctx
+    sess = session_ctx.current_session()
+    if sess is not None:
+        return sess.cache("run_test_runner")
+    return _RUN_TEST_RUNNER_CACHE
+
+
+def _pytest_runner_ok(argv: list[str], root: Path, cfg) -> bool:
+    """Does this argv actually start pytest? Probed once per interpreter with
+    `--version` (a few milliseconds, capped and cached per session/root). A PATH
+    `python -m pytest` from the repo's detected test command often points at
+    a DIFFERENT interpreter than the one running pedacito -- typically a
+    system python with no pytest installed -- so nothing is trusted sight
+    unseen."""
+    cache = _test_runner_cache()
+    key = str(Path(argv[0])) if argv else ""
+    hit = cache.get(key)
+    if hit is not None:
+        return True
+    try:
+        resolved, env = _resolved_execution_env(cfg, root)
+        rc, _out, stopped, _el = proc.run(
+            argv + ["--version"], cwd=root, timeout=15, max_output=4096,
+            env=env, bin_dirs=resolved.bin_dirs)
+    except Exception:
+        return False
+    if rc == 0 and not stopped:
+        cache[key] = argv
+        return True
+    return False
+
+
+def _has_pytest_tests(path: Path) -> bool:
+    """True when a Python file holds anything pytest would collect as a test.
+
+    `pedacito new` writes verification scripts that run standalone (`def
+    check(...)`, `if __name__ == "__main__"`); pointed at one of those, pytest
+    collects nothing and exits 5 -- a code that reads like a failure, and sent
+    one real campaign renaming working functions to `test_*` to chase it."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True                      # unreadable: leave the run to pytest
+    return bool(_PYTEST_COLLECT_RE.search(text))
+
+
+def _run_test_runner(root: Path, cfg) -> list[str] | None:
+    """The project's pytest runner argv, never a shell string. Preference:
+    the interpreter running pedacito (`sys.executable -m pytest` -- it is the
+    one holding the installed packages), then the repo's own detected pytest
+    command with its interpreter rewritten to sys.executable when it is a
+    bare python, then `pytest` from PATH. Each candidate is proven with a
+    `--version` probe; none works: None (the caller explains that instead of
+    running a guaranteed crash)."""
+    candidates: list[list[str]] = []
+    try:
+        resolved = env_resolve.resolve_environment(root)
+    except Exception:
+        resolved = None
+    if resolved is not None and resolved.python is not None:
+        candidates.append([str(resolved.python), "-m", "pytest"])
+    candidates.append([sys.executable, "-m", "pytest"])
+    det = ""
+    try:
+        from .. import testsel
+        det = testsel.detect_test_command(root, cfg) or ""
+    except Exception:
+        det = ""
+    explicit = bool((getattr(cfg, "test_command", "") or "").strip())
+    if det and "pytest" in det.lower():
+        try:
+            argv = _split_command(det)
+        except ValueError:
+            argv = []
+        if argv:
+            if (not explicit
+                    and Path(argv[0]).name.lower().rstrip(".exe") in (
+                        "python", "python3", "py")):
+                argv[0] = sys.executable
+            candidates.append(argv)
+    if shutil.which("pytest"):
+        candidates.append(["pytest"])
+    for argv in candidates:
+        if _pytest_runner_ok(argv, root, cfg):
+            return list(argv)
+    return None
+
+
+def _pytest_tally(out: str) -> str:
+    """pytest's own final count line ("3 passed, 1 failed in 0.42s"), or ''."""
+    for ln in reversed((out or "").splitlines()):
+        clean = ln.strip().strip("=").strip()
+        if clean and _PYTEST_TALLY_RE.search(clean):
+            return clean[:200]
+    return ""
+
+
+# `node --test` prints a TAP/spec summary: `ℹ tests 11`, `# pass 8`, ...
+_NODE_TALLY_RE = re.compile(
+    r"^(?:[#ℹ]\s*)?(tests|suites|pass|fail|cancelled|skipped|todo)\s+(\d+)",
+    re.M)
+
+
+def _node_tally(out: str) -> str:
+    """Node's own summary counts ("tests 11, pass 8, fail 3"), or ''."""
+    counts: dict[str, str] = {}
+    for m in _NODE_TALLY_RE.finditer(out or ""):
+        counts.setdefault(m.group(1), m.group(2))
+    if "tests" not in counts:
+        return ""
+    order = ("tests", "pass", "fail", "cancelled", "skipped", "todo")
+    return ", ".join(f"{k} {counts[k]}" for k in order if k in counts)[:200]
+
+
+def _maybe_run_test_node(root: Path, cfg, tgt: str, filt: str):
+    """Run the project's Node tests when the runner is Node, else return None
+    so the caller falls through to pytest (BUG-203). `run_test` used to be
+    pytest-only, which made a `node --test` suite invisible to gather
+    introspection: a task could name `node --test tests/x.test.js` and the
+    action would refuse it, so the run never saw the failing tests.
+
+    Same safety contract as the pytest path: the target resolves INSIDE the
+    project, the run is an argv list (no shell), the timeout is capped, and
+    the sandbox wraps it. Node's exit code is the verdict (0 pass, non-zero
+    fail); unlike pytest there is no distinct "collected nothing" code."""
+    from .. import testsel
+    try:
+        det = testsel.detect_test_command(root, cfg) or ""
+    except Exception:
+        det = ""
+    low = det.lower()
+    is_node_cmd = (low.startswith("node --test") or low == "node -t"
+                   or low.startswith(("npm test", "pnpm test", "yarn test")))
+
+    js_target = ""
+    if tgt:
+        file_part = tgt.partition("::")[0]
+        try:
+            resolved = security.resolve_safe_path(root, file_part)
+        except security.SecurityError as e:
+            return f"ERROR: run_test refused the target: {e}"
+        if not resolved.exists():
+            return (f"ERROR: run_test target does not exist: "
+                    f"{file_part[:120]} -- use `find`/`grep` to locate the "
+                    "test file, then run it.")
+        if resolved.is_file():
+            if resolved.suffix.lower() in (".js", ".mjs", ".cjs"):
+                js_target = resolved.relative_to(root).as_posix()
+            else:
+                return None        # a .py (or other) target is pytest's job
+    if not is_node_cmd and not js_target:
+        return None                # not a Node project: the pytest path owns it
+    if not shutil.which("node"):
+        return ("ERROR: this project's tests run under Node, but no `node` "
+                "binary is on PATH here. Install Node, or point the config "
+                "test_command at a runner that exists in this environment.")
+
+    if js_target:
+        cmd = (testsel.narrow_command(det, [js_target])[0] if is_node_cmd
+               else f"node --test {js_target}")
+    else:
+        cmd = det if is_node_cmd else "node --test"
+    try:
+        argv = _split_command(cmd)
+    except ValueError:
+        argv = cmd.split()
+    if not argv:
+        return None
+    # `filter` is a pytest -k expression; the honest Node equivalent is a
+    # test-name pattern, and only a direct `node --test` invocation takes it.
+    if filt and Path(argv[0]).name.lower() in ("node", "node.exe") \
+            and "--test" in argv:
+        if filt.startswith("-"):
+            return ("ERROR: the run_test `filter` cannot start with '-' (it "
+                    "would read as an option). Use a name pattern like "
+                    "'save or retry'.")
+        argv += ["--test-name-pattern", filt]
+    display = " ".join(argv)[:200]
+
+    timeout = max(1, min(_as_int(getattr(cfg, "test_timeout", 300), 300),
+                         _RUN_TEST_TIMEOUT_CAP))
+    cap = max(2000, _as_int(getattr(cfg, "max_shell_output_chars", 8000),
+                             8000))
+    gate_err = _pkg_call("_run_gate", cfg, display, root)
+    if gate_err:
+        return gate_err
+    try:
+        run_argv, box = sandbox.wrap(argv, cfg, root)
+    except sandbox.SandboxRefused as e:
+        return f"ERROR: {e}"
+    resolved, env = _resolved_execution_env(cfg, root)
+    rc, out, stopped, _elapsed = proc.run(
+        run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
+        max_output=cap, env=env,
+        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+        sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
+        bin_dirs=resolved.bin_dirs)
+    if stopped == "error":
+        return f"ERROR: could not run the Node tests: {str(out)[:300]}"
+    try:
+        from .. import memory
+        memory.observe_command(root, display, rc == 0 and stopped == "",
+                               cfg, kind="test")
+    except Exception:
+        pass
+    _pkg_call("_emit_test_result", root, cfg, rc, stopped)
+
+    raw = (out or "").strip()
+    if stopped == "timeout":
+        return ("RUN TEST: {d}\nSTOPPED: timed out after {t}s (killed; a "
+                "scoped run keeps a tight ceiling).\nPARTIAL OUTPUT:\n{p}\n"
+                "[Narrow the scope with `target`; do not re-run the same "
+                "whole suite.]").format(
+                    d=display, t=timeout,
+                    p=_condense_failures(raw, 1500) or "(no output)")
+
+    verdict = "OK" if rc == 0 else "FAILED"
+    lines = [f"RUN TEST: {display}", f"EXIT: {rc} ({verdict})"]
+    tally = _node_tally(raw)
+    if tally:
+        lines.append(f"SUMMARY: {tally}")
+    if rc == 0:
+        lines.append("PASSED: this scope is green, so whatever is broken is "
+                     "NOT in these tests. Do not re-run to watch it pass "
+                     "again.")
+    else:
+        if "could not find" in raw.lower():
+            lines.append("The runner could not find the target file -- check "
+                         "the path with `find`/`grep` before running again.")
+        budget_tokens = max(200, _as_int(getattr(cfg, "max_read_tokens",
+                                                 1200), 1200))
+        condensed = _condense_failures(raw, int(budget_tokens
+                                                * _RUN_TEST_CHARS_PER_TOKEN))
+        if condensed:
+            lines.append("FAILURES (condensed):")
+            lines.append(condensed)
+        lines.append("[Read the failing lines above, `read` the implicated "
+                     "source, and fix THAT -- with the live error now in "
+                     "front of you.]")
+        if box:
+            lines.append(f"[ran in a sandbox ({box}); a failure caused by a "
+                         "blocked write outside the project or by no "
+                         "network is the sandbox, not the code.]")
+    obs = "\n".join(lines)
+    hard_cap = int(max(200, _as_int(getattr(cfg, "max_read_tokens", 1200),
+                                    1200)) * _RUN_TEST_CHARS_PER_TOKEN) + 500
+    if len(obs) > hard_cap:
+        obs = obs[:hard_cap].rstrip() + "\n[observation capped]"
+    return obs
+
+
+# JS/TS test-file naming used by both Node's built-in runner and Vitest.
+_JS_TEST_FILE_RE = re.compile(
+    r"\.(?:test|spec)\.(?:[cm]?[jt]sx?)$", re.IGNORECASE)
+
+
+def _js_uses_vitest(root: Path, cfg) -> bool:
+    """True when package.json or the detected test command names Vitest."""
+    pkg = root / "package.json"
+    if pkg.is_file():
+        try:
+            if "vitest" in pkg.read_text(encoding="utf-8",
+                                         errors="replace").lower():
+                return True
+        except OSError:
+            pass
+    try:
+        from .. import testsel
+        det = testsel.detect_test_command(root, cfg) or ""
+    except Exception:  # noqa: BLE001 - detection is best-effort
+        det = ""
+    return "vitest" in det.lower()
+
+
+def _polyglot_test_argv(root: Path, cfg, target: str,
+                        k_filter: str) -> tuple[list[str], str] | str | None:
+    """Argv for a non-Python test target, or None to fall through to pytest.
+
+    Exactly the same contract as the pytest/Node paths: the target resolves
+    INSIDE the project, the result is an argv list (never a shell string), a
+    filter starting with `-` is refused as an option, and the argv is built
+    only from project-relative paths. A string return is a refusal message.
+    """
+    if not target:
+        return None
+    file_part = target.partition("::")[0]
+    try:
+        resolved = security.resolve_safe_path(root, file_part)
+    except security.SecurityError as e:
+        return f"ERROR: run_test refused the target: {e}"
+    if not resolved.exists():
+        return (f"ERROR: run_test target does not exist: "
+                f"{file_part[:120]} -- use `find`/`grep` to locate the "
+                "test file, then run it.")
+    if k_filter.startswith("-"):
+        return ("ERROR: the run_test `filter` cannot start with '-' (it "
+                "would read as an option). Use a name pattern like "
+                "'save or retry'.")
+
+    rel = resolved.relative_to(root).as_posix()
+    suffix = resolved.suffix.lower()
+
+    if resolved.is_file() and _JS_TEST_FILE_RE.search(resolved.name):
+        if _js_uses_vitest(root, cfg):
+            argv = ["npx", "--no-install", "vitest", "run", rel]
+            if k_filter:
+                argv += ["-t", k_filter]
+            return argv, "js"
+        argv = ["node", "--test", rel]
+        if k_filter:
+            argv += ["--test-name-pattern", k_filter]
+        return argv, "js"
+
+    if resolved.is_file() and resolved.name.endswith("_test.go"):
+        rel_dir = PurePosixPath(rel).parent.as_posix()
+        package = "." if rel_dir in ("", ".") else "./" + rel_dir
+        argv = ["go", "test", package]
+        if k_filter:
+            argv += ["-run", k_filter]
+        return argv, "go"
+
+    if resolved.is_dir():
+        try:
+            has_go_tests = next(resolved.glob("*_test.go"), None) is not None
+        except OSError:
+            has_go_tests = False
+        if has_go_tests:
+            package = "." if rel in ("", ".") else "./" + rel
+            argv = ["go", "test", package]
+            if k_filter:
+                argv += ["-run", k_filter]
+            return argv, "go"
+
+    if (resolved.is_file() and suffix == ".rs"
+            and PurePosixPath(rel).parent.as_posix() == "tests"):
+        argv = ["cargo", "test", "--test", resolved.stem]
+        if k_filter:
+            argv.append(k_filter)
+        return argv, "rust"
+
+    return None
+
+
+def _emit_test_result(root: Path, cfg, rc, stopped) -> None:
+    """Typed `test_result` event for autopsy: outcome and stop reason only,
+    never the test output. Never raises."""
+    try:
+        from .. import events as events_mod
+        events_mod.get(root, cfg).emit(
+            "test_result", ok=bool(rc == 0 and not stopped),
+            stopped=str(stopped or ""),
+            rc=int(rc) if isinstance(rc, int) else -1)
+    except Exception:  # noqa: BLE001 - the event is best-effort
+        pass
+
+
+def _run_polyglot_test(root: Path, cfg, argv: list[str], kind: str,
+                       display: str) -> str:
+    """Execute one non-Python scoped test argv with the shared safety net:
+    sandbox wrapper, `min(test_timeout, 15)` ceiling, scrubbed environment,
+    token-capped output, and the micro-facts observer."""
+    timeout = max(1, min(_as_int(getattr(cfg, "test_timeout", 300), 300),
+                         _RUN_TEST_TIMEOUT_CAP))
+    cap = max(2000, _as_int(getattr(cfg, "max_shell_output_chars", 8000),
+                             8000))
+    gate_err = _pkg_call("_run_gate", cfg, display, root)
+    if gate_err:
+        return gate_err
+    try:
+        run_argv, box = sandbox.wrap(argv, cfg, root)
+    except sandbox.SandboxRefused as e:
+        return f"ERROR: {e}"
+    resolved, env = _resolved_execution_env(cfg, root)
+    rc, out, stopped, _elapsed = proc.run(
+        run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
+        max_output=cap, env=env,
+        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+        sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
+        bin_dirs=resolved.bin_dirs)
+    if stopped == "error":
+        return f"ERROR: could not run the tests: {str(out)[:300]}"
+    try:
+        from .. import memory
+        memory.observe_command(root, display, rc == 0 and stopped == "",
+                               cfg, kind="test")
+    except Exception:  # noqa: BLE001, S110 - evidence is best-effort
+        pass
+    _pkg_call("_emit_test_result", root, cfg, rc, stopped)
+
+    raw = (out or "").strip()
+    if stopped == "timeout":
+        return ("RUN TEST: {d}\nSTOPPED: timed out after {t}s (killed; a "
+                "scoped run keeps a tight ceiling).\nPARTIAL OUTPUT:\n{p}\n"
+                "[Narrow the scope with `target`; do not re-run the same "
+                "whole suite.]").format(
+                    d=display, t=timeout,
+                    p=_condense_failures(raw, 1500) or "(no output)")
+
+    verdict = "OK" if rc == 0 else "FAILED"
+    lines = [f"RUN TEST: {display}", f"EXIT: {rc} ({verdict})"]
+    if kind == "js":
+        tally = _node_tally(raw)
+        if tally:
+            lines.append(f"SUMMARY: {tally}")
+    if rc == 0:
+        lines.append("PASSED: this scope is green, so whatever is broken is "
+                     "NOT in these tests. Do not re-run to watch it pass "
+                     "again.")
+    else:
+        budget_tokens = max(200, _as_int(getattr(cfg, "max_read_tokens",
+                                                 1200), 1200))
+        condensed = _condense_failures(
+            raw, int(budget_tokens * _RUN_TEST_CHARS_PER_TOKEN))
+        if condensed:
+            lines.append("FAILURES (condensed):")
+            lines.append(condensed)
+        lines.append("[Read the failing lines above, `read` the implicated "
+                     "source, and fix THAT -- with the live error now in "
+                     "front of you.]")
+        if box:
+            lines.append(f"[ran in a sandbox ({box}); a failure caused by a "
+                         "blocked write outside the project or by no "
+                         "network is the sandbox, not the code.]")
+    obs = "\n".join(lines)
+    hard_cap = int(max(200, _as_int(getattr(cfg, "max_read_tokens", 1200),
+                                    1200)) * _RUN_TEST_CHARS_PER_TOKEN) + 500
+    if len(obs) > hard_cap:
+        obs = obs[:hard_cap].rstrip() + "\n[observation capped]"
+    return obs
+
+
+def _condense_failures(out: str, budget_chars: int) -> str:
+    """A compact failure digest instead of the raw transcript: loop.py's
+    failure identities when importable (the same condenser the repair
+    packets use: node id + assertion signature + the error lines of the
+    traceback block), else the assertion-ish tail of the output."""
+    condense = None
+    try:
+        from ..loop import failure_identities as condense  # noqa: F811
+    except Exception:
+        condense = None
+    blocks: list[str] = []
+    if condense is not None:
+        try:
+            infos = list(condense(out).items())
+        except Exception:
+            infos = []
+        for fid, info in infos[:4]:
+            head = f"- {fid} ({getattr(info, 'kind', 'failed') or 'failed'})"
+            sig = str(getattr(info, "signature", "") or "").strip()
+            if sig:
+                head += f" -- {sig[:140]}"
+            chunk = [head]
+            block = str(getattr(info, "block", "") or "")
+            kept = [ln for ln in block.splitlines()
+                    if ln.startswith("E") or re.search(r"\b\w*Error\b", ln)]
+            for ln in (kept or block.splitlines())[-5:]:
+                chunk.append("  " + ln[:200])
+            blocks.append("\n".join(chunk))
+    if not blocks:
+        tail = [ln.rstrip() for ln in (out or "").splitlines() if ln.strip()]
+        kept = [ln for ln in tail
+                if ln.startswith("E") or re.search(
+                    r"\b\w*Error\b|assert", ln, re.I)]
+        for ln in (kept or tail)[-10:]:
+            blocks.append("  " + ln[:200])
+    text = "\n".join(blocks)
+    return text[:max(200, budget_chars)]
+
+
+_TEST_JS_EXTS = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx",
+                           ".mts", ".cts"})
+_TEST_PY_EXTS = frozenset({".py", ".pyi"})
+_TEST_RUNNER_WORDS = frozenset({
+    "pytest", "py.test", "python", "python3", "node", "node.exe", "npm",
+    "npm.cmd", "pnpm", "pnpm.cmd", "yarn", "yarn.cmd", "npx", "npx.cmd",
+    "vitest", "jest", "test", "run", "-m", "--test", "--",
+})
+
+
+def _requested_test_runner(tokens: list[str]) -> str:
+    """'pytest' or 'node' when `tokens` starts with an explicit runner."""
+    if not tokens:
+        return ""
+    first = Path(tokens[0]).name.lower()
+    if first in ("pytest", "py.test", "pytest.exe", "py.test.exe"):
+        return "pytest"
+    if (len(tokens) >= 3 and first.startswith(("python", "py"))
+            and tokens[1].lower() == "-m"
+            and tokens[2].lower() in ("pytest", "py.test")):
+        return "pytest"
+    if first in ("node", "node.exe") \
+            and any(t.lower() in ("--test", "-t") for t in tokens[1:]):
+        return "node"
+    if first in ("npm", "npm.cmd", "pnpm", "pnpm.cmd", "yarn", "yarn.cmd"):
+        return "node"
+    if first in ("npx", "npx.cmd") \
+            and any(t.lower() in ("vitest", "jest") for t in tokens[1:]):
+        return "node"
+    if first in ("vitest", "jest", "vitest.cmd", "jest.cmd"):
+        return "node"
+    return ""
+
+
+def _test_path_token(tokens: list[str]) -> str:
+    """The first file-looking argument in a runner command, or ''."""
+    for tok in tokens:
+        low = tok.lower()
+        if not tok or tok.startswith("-") or low in _TEST_RUNNER_WORDS:
+            continue
+        suffix = PurePosixPath(tok.replace("\\", "/")).suffix.lower()
+        if suffix in _TEST_JS_EXTS or suffix in _TEST_PY_EXTS:
+            return tok
+    return ""
+
+
+def _is_node_test_command(command: str) -> bool:
+    low = (command or "").lower()
+    return (low.startswith(("node --test", "node -t", "npm test",
+                            "pnpm test", "yarn test"))
+            or "vitest" in low or "jest" in low)
+
+
+def _test_runner_mismatch(root: Path, cfg, raw_target: str) -> str:
+    """A clear refusal when the requested runner cannot run the target (B8).
+
+    A small model called `run_test pytest tests/game.test.js` on a Node
+    project; pytest collected nothing (exit 5), which reads like a verdict
+    about code it never executed. Naming the project's detected command in
+    the refusal sends the next call to the right runner instead."""
+    target = str(raw_target or "").strip().strip("`\"'")
+    if not target:
+        return ""
+    try:
+        tokens = _split_command(target)
+    except ValueError:
+        tokens = target.split()
+    if not tokens:
+        return ""
+    runner = _requested_test_runner(tokens)
+    path = _test_path_token(tokens)
+    suffix = (PurePosixPath(path.replace("\\", "/")).suffix.lower()
+              if path else "")
+    try:
+        from .. import testsel
+        detected = testsel.detect_test_command(root, cfg) or ""
+    except Exception:
+        detected = ""
+    det_hint = (f"this project's detected test command is `{detected}`"
+                if detected else "the project's test runner is Node")
+
+    if runner == "pytest" and suffix in _TEST_JS_EXTS:
+        return (
+            f"ERROR: run_test refused `{target[:120]}`: `{path}` is a "
+            "JavaScript/TypeScript test file, not a Python one, so pytest "
+            "would collect nothing (exit 5) and prove nothing about the "
+            f"code. {det_hint}; pass just the file as `target` (run_test "
+            "runs it under Node) or use `run` with allow_shell.")
+    if runner == "node" and suffix in _TEST_PY_EXTS:
+        return (
+            f"ERROR: run_test refused `{target[:120]}`: `{path}` is a "
+            "Python test file; Node's test runner cannot execute it. "
+            f"{det_hint}; pass just the file as `target` (run_test runs it "
+            "under pytest) or use `run` with allow_shell.")
+    if runner == "pytest" and not path and not detected:
+        return (
+            "ERROR: run_test takes a test `target` (a file or node id), not "
+            "a bare runner command. Pass the test file itself.")
+    if not runner and suffix in _TEST_PY_EXTS and _is_node_test_command(
+            detected):
+        try:
+            from .. import testsel
+            probe = getattr(testsel, "_has_py_tests", None)
+            has_py_tests = bool(probe(root)) if probe else False
+        except Exception:
+            has_py_tests = False
+        if not has_py_tests:
+            return (
+                f"ERROR: run_test target `{target[:120]}` is a Python file, "
+                f"but this project's detected test command is `{detected}` "
+                "(a JavaScript/TypeScript runner) and no Python test files "
+                "exist. Pass the JS test target, or use `run` with "
+                "allow_shell for a Python script.")
+    return ""
+
+
+def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
+    """Run ONE scoped test check in the project root during gather and return
+    a compact pass/fail observation with the condensed failure output.
+
+    The runner follows the project: pytest for a Python suite, Node's test
+    runner (`node --test` / `npm test`) for a JS one (BUG-203) -- so a task
+    that names `node --test tests/x.test.js` is visible to gather instead of
+    being refused as "pytest only".
+
+    The signature is `{action: "run_test", target: <file or node id>,
+    filter: <pytest -k expr / node --test-name-pattern>}`; both arguments are
+    optional. Safety rules, in order:
+      * NO shell, ever: the runner is started as an argv list (`shell=False`
+        by construction through `proc.run`), so pipes, redirection and `;`
+        are inert arguments.
+      * `target` (its file portion before `::`) must resolve INSIDE the
+        project through `security.resolve_safe_path`; traversal, symlink
+        escape and non-existent paths are refused with a hint.
+      * the whole run gets `min(cfg.test_timeout, 15)` seconds.
+      * with `enable_run_test_in_gather` off the human Permission Broker
+        decides (category `test_execution`); no broker means no run.
+    Output is token-bounded (`cfg.max_read_tokens`): the tally line plus a
+    condensed failure digest, using loop.py's traceback condenser when it is
+    importable."""
+    root = Path(index.root).resolve()
+    tgt = _as_text(target).strip().strip("`\"'")
+    filt = _as_text(k_filter).strip()[:160]
+    preview = (f"{tgt}" if tgt else "the whole suite") \
+        + (f" -k {filt}" if filt else "")
+    mismatch = _test_runner_mismatch(root, cfg, tgt)
+    if mismatch:
+        return mismatch
+    policy_err = _pkg_call("_policy_denied", cfg, "run", f"run_test {preview}",
+                                root=index.root)
+    if policy_err:
+        return policy_err
+    if not bool(getattr(cfg, "enable_run_test_in_gather", True)):
+        # A scoped project rule ("pytest *" in this project) is the human's
+        # standing answer for exactly this: run without asking.
+        rep = ["pytest", tgt] if tgt else ["pytest"]
+        proj_ok = security.matches_shell_allowlist(
+            rep, _project_shell_patterns(cfg, root))
+        if not proj_ok:
+            if not security.permission_broker_active():
+                return ("ERROR: `run_test` is disabled (config "
+                        "enable_run_test_in_gather = false) and no permission "
+                        "broker is listening. Investigate with `read`/`grep`, or "
+                        "ask the user to enable the setting.")
+            allowed, msg = security.request_permission(
+                category=security.CAT_TEST_EXECUTION,
+                action_summary=f"Run scoped tests: `{preview[:120]}`",
+                detail=f"pytest {preview}"[:4000],
+                risk_level="low",
+                reason="enable_run_test_in_gather is off in the config",
+                key=preview[:120],
+                setting_key="enable_run_test_in_gather",
+                project_root=str(root))
+            if not allowed:
+                return msg
+
+    # Non-Python test files dispatch to their own runner (JS/TS, Go, Rust).
+    # Returns None for a Python target, falling through to pytest.
+    poly = _polyglot_test_argv(root, cfg, tgt, filt)
+    if isinstance(poly, str):
+        return poly
+    if poly is not None:
+        argv, kind = poly
+        return _run_polyglot_test(root, cfg, argv, kind, " ".join(argv)[:200])
+
+    # BUG-203: a Node project's suite is a first-class run_test target too.
+    # Returns None when this is not a Node run, falling through to pytest.
+    node_obs = _maybe_run_test_node(root, cfg, tgt, filt)
+    if node_obs is not None:
+        return node_obs
+
+    argv_target = ""
+    if tgt:
+        file_part, sep, node_part = tgt.partition("::")
+        try:
+            resolved = security.resolve_safe_path(root, file_part)
+        except security.SecurityError as e:
+            return f"ERROR: run_test refused the target: {e}"
+        if not resolved.exists():
+            return (f"ERROR: run_test target does not exist: "
+                    f"{file_part[:120]} -- use `find`/`grep` to locate the "
+                    "test file, then run it.")
+        if resolved.is_file() and resolved.suffix.lower() not in (".py", ""):
+            return (f"ERROR: run_test runs pytest or Node's test runner; "
+                    f"{resolved.suffix} is outside their scope (use `run` "
+                    "with allow_shell for other runners).")
+        rel = resolved.relative_to(root).as_posix()
+        if sep:
+            node = node_part.strip()
+            if not node or not _RUN_TEST_NODE_RE.match(node):
+                return ("ERROR: unsupported pytest node id after '::': "
+                        f"{node_part[:60]!r} (letters, digits, _ . - [ ] , : "
+                        "and quotes only).")
+            argv_target = f"{rel}::{node}"
+        else:
+            argv_target = rel
+            if (resolved.is_file() and resolved.suffix.lower() == ".py"
+                    and not _has_pytest_tests(resolved)):
+                return (f"ERROR: {rel} declares no pytest tests -- no "
+                        "`def test_...` and no `class Test...` -- so pytest "
+                        "collects nothing there and exits 5 (`No tests ran`), "
+                        "which says nothing about whether the file works. "
+                        "If it is a standalone script, run it as one "
+                        f"(`run`/`python {rel}` with allow_shell) or read it; "
+                        "if it is meant to hold tests, that is the gap: write "
+                        "`def test_...` functions in it first. Do NOT rename "
+                        "or rewrite its existing functions to make an exit "
+                        "code 5 go away.")
+    if filt.startswith("-"):
+        return ("ERROR: the run_test `filter` cannot start with '-' (it "
+                "would read as an option). Use an expression like "
+                "'save or retry'.")
+    filt = " ".join(filt.split())          # newlines/tabs collapse to spaces
+
+    argv = _run_test_runner(root, cfg)
+    if argv is None:
+        return ("ERROR: no working pytest runner in this environment: neither "
+                "`python -m pytest --version` nor `pytest --version` succeeds "
+                "here. Install pytest in the interpreter running pedacito "
+                "(python -m pip install pytest). (This is a Python target; a "
+                "JS test file would run under Node's test runner instead.)")
+    for flag in ("-q", "--tb=short", "--maxfail=3"):
+        if flag not in argv:
+            argv.append(flag)
+    if argv_target:
+        argv.append(argv_target)
+    if filt:
+        argv += ["-k", filt]
+    display = " ".join(argv)
+    if sys.executable and sys.executable in display:
+        display = display.replace(sys.executable, "python")
+    display = display[:200]
+
+    timeout = max(1, min(_as_int(getattr(cfg, "test_timeout", 300), 300),
+                         _RUN_TEST_TIMEOUT_CAP))
+    cap = max(2000, _as_int(getattr(cfg, "max_shell_output_chars", 8000),
+                             8000))
+    gate_err = _pkg_call("_run_gate", cfg, display, root)
+    if gate_err:
+        return gate_err
+    try:
+        run_argv, box = sandbox.wrap(argv, cfg, root)
+    except sandbox.SandboxRefused as e:
+        return f"ERROR: {e}"
+    resolved, env = _resolved_execution_env(cfg, root)
+    # BUG-009: a private basetemp keeps pytest's `pytest-of-<user>` tree out
+    # of the project root (also a Windows sandbox writable dir and temp env).
+    from .. import testsel as testsel_mod
+    scratch = tempfile.mkdtemp(prefix="pdc-pytest-")
+    run_argv += testsel_mod._pytest_temp_args(testsel_mod._pytest_basetemp(scratch))
+    env = dict(env)
+    env.update(testsel_mod._pytest_temp_env(scratch))
+    try:
+        rc, out, stopped, _elapsed = proc.run(
+            run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
+            max_output=cap, env=env,
+            windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+            sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
+            writable_dirs=(Path(scratch),),
+            bin_dirs=resolved.bin_dirs)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if stopped == "error":
+        return f"ERROR: could not run pytest: {str(out)[:300]}"
+
+    # TokenEconomizer micro-facts: a finished scoped run is command evidence
+    # like any other (`run` records the same way).
+    try:
+        from .. import memory
+        memory.observe_command(root, display, rc == 0 and stopped == "",
+                               cfg, kind="test")
+    except Exception:
+        pass
+    _pkg_call("_emit_test_result", root, cfg, rc, stopped)
+
+    raw = (out or "").strip()
+    if stopped == "timeout":
+        return ("RUN TEST: {d}\nSTOPPED: timed out after {t}s (killed; a "
+                "scoped run keeps a tight ceiling).\nPARTIAL OUTPUT:\n{p}\n"
+                "[Narrow the scope with `target` or `filter`; do not re-run "
+                "the same whole suite.]").format(
+                    d=display, t=timeout,
+                    p=_condense_failures(raw, 1500) or "(no output)")
+
+    verdict = "OK" if rc == 0 else ("NOT COLLECTED" if rc == 5 else "FAILED")
+    lines = [f"RUN TEST: {display}", f"EXIT: {rc} ({verdict})"]
+    label = _PYTEST_EXIT_LABELS.get(rc)
+    if rc and label:
+        lines.append(f"EXIT CODE MEANS: {label}")
+    tally = _pytest_tally(raw)
+    if tally:
+        lines.append(f"SUMMARY: {tally}")
+    if rc == 5:
+        lines.append(
+            "NOTHING WAS COLLECTED: the target has no `def test_...` or "
+            "`class Test...` for pytest to find. That is not a failure of "
+            "the code under test and it is not a reason to rename anything: "
+            "run a standalone script as a script (`run` with the interpreter, "
+            "or read it and check its logic), or write the tests the target "
+            "is missing. Do NOT edit working code to chase this exit code.")
+    if "no module named pytest" in raw.lower():
+        lines.append("ERROR: pytest is not installed for this interpreter "
+                     "-- the project may need a different runner (config "
+                     "test_command), or install pytest and retry later.")
+    elif rc == 0:
+        lines.append("PASSED: this scope is green, so whatever is broken is "
+                     "NOT in these tests. Do not re-run to watch it pass "
+                     "again.")
+    else:
+        from .. import loop as loop_mod
+        from .. import test_classify
+        infra = test_classify.classify_output_kind(
+            raw, has_node_failures=test_classify.has_test_node(
+                loop_mod.failure_identities(raw)))
+        if infra:
+            lines.append(f"CATEGORY: {infra} -- the run stopped before a "
+                         "verdict on the code, so it is unverified, not a "
+                         "failing test. Do not edit working code to chase it.")
+        budget_tokens = max(200, _as_int(getattr(cfg, "max_read_tokens",
+                                                 1200), 1200))
+        condensed = _condense_failures(raw, int(budget_tokens
+                                                * _RUN_TEST_CHARS_PER_TOKEN))
+        if condensed:
+            lines.append("FAILURES (condensed traceback):")
+            lines.append(condensed)
+        lines.append("[Read the failing lines above, `read` the implicated "
+                     "source, and fix THAT -- with the live error now in "
+                     "front of you.]")
+        if box:
+            lines.append(f"[ran in a sandbox ({box}); a failure caused by a "
+                         "blocked write outside the project or by no "
+                         "network is the sandbox, not the code.]")
+    obs = "\n".join(lines)
+    hard_cap = int(max(200, _as_int(getattr(cfg, "max_read_tokens", 1200),
+                                    1200)) * _RUN_TEST_CHARS_PER_TOKEN) + 500
+    if len(obs) > hard_cap:
+        obs = obs[:hard_cap].rstrip() + "\n[observation capped]"
+    return obs
+
+
+def _stop_process(p) -> None:
+    proc.terminate(p)
+    try:
+        p.wait(timeout=5)
+    except Exception:
+        pass
+
+
+def _vision_text(client, cfg, image: Path) -> str:
+    """Description from the configured vision model, or '' when none is set."""
+    if not (getattr(cfg, "vision_model", "") or "").strip():
+        return ""
+    try:
+        return vision.describe(client, cfg, image)
+    except Exception as e:
+        return f"(vision model failed: {str(e)[:200]})"
+
+
+def _resolve_screenshot(index, name: str) -> Path | None:
+    """Resolve an existing screenshot under the project root: a project-relative
+    path, or a bare filename from `.pedacito/screenshots/`. Paths outside the
+    root are refused."""
+    n = _as_text(name).strip().strip("`\"'")
+    if not n:
+        return None
+    root = Path(index.root).resolve()
+    cands = []
+    p = Path(n)
+    if p.is_absolute():
+        cands.append(p)
+    else:
+        cands.append(root / n)
+        cands.append(root / ".pedacito" / "screenshots" / Path(n).name)
+    for c in cands:
+        try:
+            c = c.resolve()
+            c.relative_to(root)
+        except (OSError, ValueError):
+            continue
+        if c.is_file():
+            return c
+    return None
+
+
+def tool_screenshot(index, cfg, client, command: str = "", file: str = "",
+                    start: int = 0) -> str:
+    """Capture the screen (optionally launching an app first) and report it as
+    text: pixel statistics and a blank verdict (Pillow), OCR text (tesseract),
+    and an optional `vision_model` description. The PNG is kept under
+    `.pedacito/screenshots/`.
+
+    Gated by `allow_screenshots`; a `command` also needs `allow_shell`. The
+    launched process is stopped after the capture.
+    """
+    if not getattr(cfg, "allow_screenshots", False):
+        return ("ERROR: `screenshot` is disabled (config allow_screenshots = "
+                "false). Enable it to capture the screen for visual checks.")
+    cmd = _as_text(command).strip()
+    file = _as_text(file).strip()
+    start = _as_int(start, 0)
+    # H7: writing a screenshot is a write; launching a command is a run. Both
+    # funnel through the policy engine so `plan` mode cannot capture screens.
+    policy_err = _pkg_call("_policy_denied", cfg, "write", ".pedacito/screenshots/shot.png",
+                                root=index.root)
+    if policy_err:
+        return policy_err
+    prev = _resolve_screenshot(index, file) if file else None
+    if file and prev is None:
+        return f"ERROR: no screenshot named '{file}' under the project root."
+
+    argv = []
+    if cmd:
+        if not getattr(cfg, "allow_shell", False):
+            return ("ERROR: launching a screenshot command needs allow_shell "
+                    "= true as well as allow_screenshots.")
+        argv, err = _approve_command(
+            cfg, cmd, index.root, broker_prompt=False,
+            install_refusal=("ERROR: `screenshot` cannot install packages "
+                             f"(`{cmd[:120]}`). Launch the app you want to "
+                             "capture instead."))
+        if err:
+            return err
+
+    root = Path(index.root).resolve()
+    out_dir = root / ".pedacito" / "screenshots"
+    out = out_dir / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".png")
+    delay = start or _as_int(getattr(cfg, "screenshot_wait_seconds", 5), 5)
+    delay = max(0, min(delay, 60))
+    env = _child_env(cfg, root)
+
+    launched = None
+    exit_code = None
+    server_url = ""
+    launch_output = ""
+    if prev is not None and not argv:
+        # File-only mode: analyse that image instead of capturing again.
+        out = prev
+        method = "existing screenshot"
+    else:
+        if argv:
+            if delay:
+                # Server-aware launcher: recognises a dev server's printed URL.
+                try:
+                    launched, server_url, launch_output = \
+                        browser.launch_server(
+                            argv, cwd=root, env=env, wait_seconds=delay)
+                except Exception as e:
+                    return f"ERROR: could not launch '{cmd}': {e}"
+                if launched is None:
+                    return f"ERROR: could not launch '{cmd}': {launch_output}"
+            else:
+                try:
+                    launched = proc.spawn(argv, cwd=root, env=env)
+                except OSError as e:
+                    return f"ERROR: could not launch '{cmd}': {e}"
+        elif delay:
+            # Give the currently running app a moment to settle.
+            time.sleep(delay)
+
+        exit_code = launched.poll() if launched is not None else None
+        ok, method = vision.capture(out)
+        if launched is not None:
+            _stop_process(launched)
+        if not ok:
+            return f"ERROR: could not capture the screen: {method}"
+
+    # Compare only against a NEW capture; in file-only mode out is prev.
+    report = vision.analyze(out, previous=prev if argv else None)
+    desc = _vision_text(client, cfg, out)
+
+    rel_out = _rel_or_abs(root, out)
+    bits = [f"SCREENSHOT: {rel_out}", f"CAPTURE: {method}"]
+    if argv:
+        status = (f" (process had already exited with code {exit_code} before "
+                  f"the capture)" if exit_code is not None else
+                  " (still running; stopped after capture)")
+        bits.append(f"LAUNCHED: {cmd}{status}")
+    if server_url:
+        bits.append(f"SERVER: {server_url}")
+        if getattr(cfg, "allow_browser", False):
+            bits.append(
+                "[This command is a WEB SERVER. The screenshot above is the "
+                "DESKTOP, not its page. Do not infer game/runtime behavior "
+                "from it. Use `browser` with command set to the URL or this "
+                "launch command, and pattern set to e.g. 'press Enter', to "
+                "open the page, interact, wait, and capture it.]")
+        else:
+            bits.append(
+                "[This command is a WEB SERVER. The screenshot above is the "
+                "DESKTOP, not its page. `allow_browser` is off, so this run "
+                "cannot open or drive the page. Do not claim runtime behavior "
+                "from this image; enable allow_browser (and install the "
+                "browser extra) or verify with a console/headless check.]")
+    if prev is not None and argv:
+        bits.append("COMPARED WITH: " + _rel_or_abs(root, prev))
+    bits.append("ANALYSIS:\n" + report)
+    if desc:
+        bits.append("VISION DESCRIPTION:\n" + desc)
+    else:
+        bits.append("[No vision_model configured: the evidence above is "
+                    "pixel/OCR text. Set vision_model to a multimodal model "
+                    "for an image description. The saved PNG can also be "
+                    "opened by a human.]")
+    bits.append("[A text model cannot see the image directly. Treat a "
+                "black/blank verdict or OCR text as evidence, not a guess "
+                "about rendering quality.]")
+    return "\n".join(bits)
+
+
+def tool_browser(index, cfg, client, command: str = "", pattern: str = "",
+                 start: int = 0, file: str = "") -> str:
+    """Open a web page, optionally interact with it, wait, and capture it.
+
+    `command` is an http(s) URL or a command that starts a local web server
+    and prints its URL. `pattern` is an interaction list (`press Enter;
+    hold Space 1.5; click #start; wait 2; eval <js>`, see
+    browser.parse_actions); `hold` keeps a key down for N seconds (an
+    instant press is invisible to fixed-timestep game loops), `eval`
+    consumes the rest of the pattern and its result is clipped at 2,000
+    chars. `start` is the wait before capture. Reports the page's text,
+    canvas sizes, console errors, failed network requests (a 404 asset, a
+    refused load) and an optional vision description.
+
+    Gated by `allow_browser`; launching a command also needs `allow_shell`.
+    """
+    if not getattr(cfg, "allow_browser", False):
+        return ("ERROR: `browser` is disabled (config allow_browser = false). "
+                "Enable it and install the browser extra:\n"
+                "  pip install \"pedacito[browser]\"\n"
+                "  python -m playwright install chromium")
+    cmd = _as_text(command).strip()
+    actions = _as_text(pattern).strip()
+    start = _as_int(start, 0)
+    file = _as_text(file).strip()
+    if not cmd:
+        return ("ERROR: browser needs `command`: an http(s) URL, or a command "
+                "that starts a local server and prints its URL.")
+    # H7: driving a browser is a run/network action; `plan` mode must not
+    # launch a browser or reach a page.
+    policy_err = _pkg_call("_policy_denied", cfg, "network" if re.match(
+        r"^(?:https?://|localhost(?::\d+)?(?:/|$)|"
+        r"127\.0\.0\.1(?::\d+)?(?:/|$))", cmd, re.IGNORECASE)
+        else "run", cmd, root=index.root)
+    if policy_err:
+        return policy_err
+    prev = _resolve_screenshot(index, file) if file else None
+    if file and prev is None:
+        return f"ERROR: no screenshot named '{file}' under the project root."
+
+    root = Path(index.root).resolve()
+    env = _child_env(cfg, root)
+    server = None
+    server_url = ""
+    if re.match(r"^(?:https?://|localhost(?::\d+)?(?:/|$)|"
+                r"127\.0\.0\.1(?::\d+)?(?:/|$))", cmd, re.IGNORECASE):
+        url = cmd if "://" in cmd else "http://" + cmd
+        url = browser.normalise_url(url)
+        # SSRF guard for a URL passed straight to the browser: loopback /
+        # link-local / private hosts are refused unless the user listed them
+        # in fetch_allowed_hosts or browser_eval_hosts. A server the tool
+        # itself launches below is exempt (its URL is loopback by design).
+        allowed = tuple(getattr(cfg, "fetch_allowed_hosts", ()) or ()) \
+            + tuple(getattr(cfg, "browser_eval_hosts", ()) or ())
+        ssrf = security.ssrf_error(url, allowed)
+        if ssrf:
+            return f"ERROR: {ssrf}"
+    else:
+        if not getattr(cfg, "allow_shell", False):
+            return ("ERROR: launching a browser server command needs "
+                    "allow_shell = true as well as allow_browser. Pass the "
+                    "URL directly if the server is already running.")
+        argv, err = _approve_command(
+            cfg, cmd, index.root, broker_prompt=False,
+            install_refusal=("ERROR: launching a browser server cannot install "
+                             f"packages (`{cmd[:120]}`). Start the server "
+                             "yourself and pass its URL, or give a run command "
+                             "instead of an installer."))
+        if err:
+            return err
+        wait = max(1, _as_int(getattr(cfg, "browser_server_wait_seconds", 15),
+                              15))
+        try:
+            server, url, launch_output = browser.launch_server(
+                argv, cwd=root, env=env, wait_seconds=wait)
+        except Exception as e:
+            return f"ERROR: could not launch '{cmd}': {e}"
+        if server is None:
+            return f"ERROR: could not launch '{cmd}': {launch_output}"
+        if not url:
+            _stop_process(server)
+            detail = (launch_output or "").strip()[-1200:]
+            hint = ""
+            if getattr(cfg, "allow_shell", False):
+                hint = (" Start the server yourself and pass its URL as "
+                        "`command`, or run it with a console check.")
+            return (f"ERROR: '{cmd}' ran but printed no http:// URL within "
+                    f"{wait}s, so there is no page to open.{hint}\n"
+                    f"OUTPUT:\n{detail or '(no output)'}")
+        server_url = url
+
+    # `eval` runs model-authored JavaScript inside the page: on a remote site
+    # that is an exfiltration channel, so it is limited to local hosts (or
+    # hosts the user listed in browser_eval_hosts).
+    if actions and any(k == "eval" for k, _a in browser.parse_actions(actions)):
+        from urllib.parse import urlparse
+        host = (urlparse(url).hostname or "").lower()
+        allowed = {h.lower() for h in
+                   (getattr(cfg, "browser_eval_hosts", ()) or ())}
+        if "*" not in allowed and host not in allowed:
+            if server is not None:
+                _stop_process(server)
+            return (f"ERROR: `eval` is only allowed on local pages "
+                    f"(browser_eval_hosts = {sorted(allowed)}); {host or url} "
+                    "is not one of them. Drop the eval and use click/type/"
+                    "press actions, or add the host to browser_eval_hosts.")
+
+    out_dir = root / ".pedacito" / "screenshots"
+    out = out_dir / ("browser-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+                     + ".png")
+    delay = start or _as_int(getattr(cfg, "browser_wait_seconds", 3), 3)
+    delay = max(0, min(delay, 60))
+    timeout = max(5, _as_int(getattr(cfg, "browser_timeout_seconds", 20), 20))
+    try:
+        ok, info = browser.run(
+            url, actions=actions, wait=delay, out=out, timeout=timeout,
+            headless=bool(getattr(cfg, "browser_headless", True)))
+    finally:
+        if server is not None:
+            _stop_process(server)
+    if not ok:
+        return f"ERROR: {info}"
+
+    report = vision.analyze(out, previous=prev)
+    desc = _vision_text(client, cfg, out)
+
+    rel_out = _rel_or_abs(root, out)
+    bits = [f"BROWSER: {info.get('url') or url}",
+            f"CAPTURE: {info.get('method') or 'browser'}"
+            f" ({rel_out})"]
+    if server_url:
+        bits.append(f"LAUNCHED: {cmd} (server {server_url}; stopped after "
+                    f"capture)")
+    if info.get("title"):
+        bits.append(f"TITLE: {info['title']}")
+    performed = info.get("actions") or []
+    if performed:
+        bits.append("ACTIONS: " + "; ".join(performed))
+    if actions and not performed:
+        bits.append(f"ACTIONS REQUESTED: {actions}")
+    if info.get("action_errors"):
+        bits.append("ACTION ERRORS:\n" + "\n".join(
+            f"- {e}" for e in info["action_errors"]))
+    if info.get("canvas"):
+        bits.append("CANVAS: " + str(info["canvas"]))
+    text = (info.get("text") or "").strip()
+    if text:
+        bits.append("PAGE TEXT:\n" + text[:3000])
+    else:
+        bits.append("PAGE TEXT: (none visible -- the page may draw only to "
+                    "a canvas)")
+    if info.get("console"):
+        bits.append("CONSOLE:\n" + "\n".join(
+            f"- {e}" for e in info["console"][-8:]))
+    if info.get("network_errors"):
+        bits.append("NETWORK ERRORS (requests that failed or answered "
+                    ">= 400 -- a missing asset, a dead API route):\n"
+                    + "\n".join(f"- {e}" for e in info["network_errors"]))
+    if prev is not None:
+        bits.append("COMPARED WITH: " + _rel_or_abs(root, prev))
+    bits.append("ANALYSIS:\n" + report)
+    if desc:
+        bits.append("VISION DESCRIPTION:\n" + desc)
+    else:
+        bits.append("[No vision_model configured: the evidence above is the "
+                    "page's text/canvas and pixel analysis. Set vision_model "
+                    "for an image description.]")
+    if not actions:
+        bits.append("[If the game waits behind a start screen, run `browser` "
+                    "again with pattern='press Enter' (or a click/type "
+                    "action) so the capture shows the running game.]")
+    bits.append("[A single capture is a snapshot. To judge time-dependent "
+                "behavior, take another capture after a known wait and "
+                "compare the two images/text.]")
+    return "\n".join(bits)
+
+
+def _spill_hosted_observation(cfg, action: str, text: str) -> str:
+    """Spill a verbose hosted observation above the hosted scratch floor."""
+    if action not in SCRATCH_SPILL_ACTIONS or not isinstance(text, str):
+        return text
+    try:
+        from ..config import is_hosted
+        if not is_hosted(cfg):
+            return text
+    except Exception:
+        return text
+    cap = hosted_observation_cap(cfg, DEFAULT_OBSERVATION_CHARS)
+    if len(text) <= cap:
+        return text
+    return spill_observation(cfg, text, action, cap)
+
+
+def dispatch(index, cfg, step: dict, client=None, agent=None,
+             parent=None) -> str:
+    """Route one parsed agent step and apply hosted scratchpad offloading."""
+    action = (_as_text(step.get("action")).strip()
+              if isinstance(step, dict) else "")
+    result = _dispatch_impl(index, cfg, step, client=client, agent=agent,
+                            parent=parent)
+    return _spill_hosted_observation(cfg, action, result)
+
+
+def _dispatch_impl(index, cfg, step: dict, client=None, agent=None,
+                   parent=None) -> str:
+    """Route one parsed agent step (matching STEP_SCHEMA) to its tool_*
+    function and return the text observation. `client` is only needed for
+    semantic search, screenshot and browser vision descriptions. `agent`/
+    `parent`, when supplied, is the parent Agent a `task` subagent hands its
+    evidence back to; otherwise the back-reference on `cfg` is used."""
+    if not isinstance(step, dict):
+        return f"ERROR: malformed step (expected an object, got {type(step).__name__})."
+    action = _as_text(step.get("action")).strip()
+    if action:
+        try:
+            from .. import memory
+            memory.record_tool_use(index.root, action, cfg)
+        except Exception:
+            pass
+    if action == "read":
+        return tool_read(index, cfg, step.get("file", ""),
+                         step.get("start", 1), step.get("end", 0),
+                         step.get("symbol", ""))
+    if action == "grep":
+        return _pkg_call("tool_grep", index, step.get("pattern", ""),
+                         step.get("file", ""), cfg=cfg, client=client)
+    if action == "find":
+        return _pkg_call("tool_find", index, step.get("pattern", ""),
+                         cfg=cfg)
+    if action == "callers":
+        return tool_callers(index, step.get("symbol", ""))
+    if action == USAGES_ACTION:
+        return tool_usages(index, cfg, step.get("symbol", ""))
+    if action == "context":
+        return tool_context(index, cfg, step.get("symbol", ""),
+                            step.get("file", ""))
+    if action == "git":
+        from .. import gitinfo
+        return gitinfo.tool_git(index, cfg, step.get("pattern", ""))
+    if action == GIT_DIFF_ACTION:
+        from .. import gitinfo
+        return gitinfo.tool_git_diff(index, cfg, step.get("file", ""))
+    if action == "remember":
+        # H7: `remember` mutates project memory; gate it as a write so `plan`
+        # mode cannot change `.pedacito/memory.md`.
+        policy_err = _pkg_call("_policy_denied", cfg, "write", ".pedacito/memory.md",
+                                    root=getattr(index, "root", None))
+        if policy_err:
+            return policy_err
+        from .. import memory
+        return memory.tool_remember(index, cfg, step.get("content", ""))
+    if action == "skill":
+        from .. import skills
+        return skills.tool_skill(index, cfg, step.get("symbol", ""))
+    if action == "task":
+        from .. import subagent
+        owner = parent if parent is not None else (
+            agent if agent is not None else getattr(cfg, "_agent", None))
+        return subagent.tool_task(index, cfg, client, step.get("content", ""),
+                                  parent=owner)
+    if action == "question":
+        return ("ERROR: `question` is only available in an interactive "
+                "session. State the ambiguity in your answer and take the "
+                "safest reading.")
+    if action == "fetch":
+        from .. import webfetch
+        return webfetch.tool_fetch(index, cfg, step.get("pattern", ""))
+    if action == FETCH_URL_ACTION:
+        return fetch_url(cfg, _as_text(step.get("url"))
+                         or _as_text(step.get("pattern")))
+    if action == WEB_SEARCH_ACTION:
+        return web_search(cfg, _as_text(step.get("query"))
+                          or _as_text(step.get("pattern")))
+    if action == "outline":
+        return tool_outline(index, cfg, step.get("file", ""))
+    if action == "sessions":
+        return tool_sessions(index, cfg, step.get("pattern", ""),
+                             step.get("file", ""), step.get("start", 1),
+                             step.get("end", 0))
+    if action == DIFF_ACTION:
+        return tool_diff(index, cfg, step.get("file", ""))
+    if action == DIAGNOSE_ACTION:
+        return tool_diagnose(index, cfg, step.get("file", ""))
+    if action == TODO_ACTION:
+        # `todo` mutates `.pedacito/todo.md` when content is given; gate that
+        # write so `plan` mode cannot edit the checklist.
+        if _as_text(step.get("content")).strip():
+            policy_err = _pkg_call("_policy_denied", cfg, "write", ".pedacito/todo.md",
+                                        root=getattr(index, "root", None))
+            if policy_err:
+                return policy_err
+        return tool_todo(index, cfg, step.get("content", ""))
+    if action == MCP_ACTION:
+        return tool_mcp(index, cfg, step.get("symbol", ""),
+                        step.get("content", ""))
+    if action == MCP_CALL_ACTION:
+        return _pkg_call("tool_mcp_call", index, cfg, step.get("server", ""),
+                             step.get("tool", ""), step.get("arguments", ""))
+    if action == MCP_CODE_ACTION:
+        return tool_mcp_code(index, cfg, _as_text(step.get("code")))
+    if action == "serve":
+        return tool_serve(index, cfg, step.get("symbol", ""),
+                          step.get("command", ""), step.get("file", ""))
+    if action == "lsp":
+        return tool_lsp(index, cfg, step.get("symbol", ""),
+                        step.get("file", ""), step.get("start", 0),
+                        step.get("end", 0))
+    if action == API_ACTION:
+        return tool_api(index, cfg, _as_text(step.get("symbol")),
+                        _as_text(step.get("pattern")))
+    if action == RUN_ACTION:
+        return tool_run(index, cfg, step.get("command", ""),
+                        background=bool(step.get("background", False)),
+                        job_id=_as_text(step.get("job_id")) or "",
+                        job_action=_as_text(step.get("job_action")) or "")
+    if action == RUN_TEST_ACTION:
+        return tool_run_test(index, cfg,
+                             _as_text(step.get("target")) or _as_text(step.get("file")),
+                             _as_text(step.get("filter")) or _as_text(step.get("pattern")))
+    if action == SCREENSHOT_ACTION:
+        return tool_screenshot(index, cfg, client, step.get("command", ""),
+                               step.get("file", ""), step.get("start", 0))
+    if action == BROWSER_ACTION:
+        return tool_browser(index, cfg, client, step.get("command", ""),
+                            step.get("pattern", ""), step.get("start", 0),
+                            step.get("file", ""))
+    if action == "rename":
+        from .. import refactor
+        return refactor.tool_rename(index, cfg, step.get("symbol", ""),
+                                    step.get("to", ""), step.get("file", ""))
+    if action == "rename_symbol":
+        from .. import refactor
+        return refactor.tool_rename_symbol(index, cfg, step.get("symbol", ""),
+                                           step.get("to", ""),
+                                           step.get("file", ""))
+    if action == CODEMOD_ACTION:
+        return tool_codemod(index, cfg,
+                            _as_text(step.get("operation")),
+                            _as_text(step.get("recipe")),
+                            _as_text(step.get("file")),
+                            _as_text(step.get("symbol")),
+                            step.get("options", ""))
+    if action == GENERATE_IMAGE_ACTION:
+        return tool_generate_image(index, cfg, _as_text(step.get("prompt")),
+                                   _as_text(step.get("file")),
+                                   _as_text(step.get("size")))
+    if action in MUTATING_ACTIONS:
+        if not getattr(cfg, "allow_write", False):
+            return (f"ERROR: `{action}` is disabled (config allow_write = false). "
+                    "Answer the task with search/replace edit blocks instead -- "
+                    "`read` the lines you want to change, then emit them in your "
+                    "final reply.")
+        if action == UNDO_ACTION:
+            # Before the write-budget logic: undo carries no content.
+            return tool_undo(index, cfg, step.get("file", ""))
+        if action == MOVE_ACTION:
+            return tool_move(index, cfg, step.get("file", ""),
+                             step.get("to", ""))
+        if action == DELETE_ACTION:
+            return tool_delete(index, cfg, step.get("file", ""))
+        # An oversized payload is not a refusal: split it deterministically
+        # into the same `write` + `append` calls the prompt teaches, so a
+        # complete file the model composed is never thrown away. The actual
+        # line/byte limits are reported instead of the misleading "token
+        # limit", and model-side minification is forbidden.
+        budget = max(1, _as_int(getattr(cfg, "max_write_lines", 0), 0))
+        max_chars = max(1, _as_int(getattr(cfg, "max_write_chars", 200_000),
+                                   200_000))
+        raw_content = step.get("content", "")
+        content = raw_content if isinstance(raw_content, str) else ""
+        nlines = len(content.splitlines())
+        if budget and (nlines > budget or len(content) > max_chars):
+            return tool_write_chunked(index, cfg, step.get("file", ""),
+                                      content,
+                                      append=action == APPEND_ACTION)
+        return tool_write(index, cfg, step.get("file", ""), content,
+                          append=action == APPEND_ACTION)
+    return f"ERROR: unknown action '{action}'."

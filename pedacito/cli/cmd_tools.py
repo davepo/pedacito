@@ -2420,6 +2420,51 @@ def _cmd_doctor_bundle(args, cfg) -> int:
     print(i18n.t("cli.doctor.bundle.redacted"))
     return 0
 
+
+_PLACEHOLDER_API_KEYS = frozenset((
+    "lm-studio", "ollama", "not-needed", "none", "local", "dummy", "empty",
+))
+
+
+def _is_placeholder_api_key(value) -> bool:
+    """CFG-03: True for the built-in dummy keys local servers expect.
+
+    LM Studio/Ollama accept any bearer token, and Pedacito's own default is
+    ``api_key = "lm-studio"``. Flagging those as an inline secret was pure
+    noise on a file with no secret in it; a real inline key (``sk-...``,
+    ``AIza...``) is still reported.
+    """
+    return str(value or "").strip().strip("\"'").lower() \
+        in _PLACEHOLDER_API_KEYS
+
+
+def _plaintext_key_lint(cfg) -> list[str]:
+    """WP-8106: warnings for plaintext inline ``api_key`` values.
+
+    A literal key written in the config file (top level or a profile) is a
+    secret at rest; ``api_key_env`` (an environment variable) or
+    ``api_key_keyring`` (the OS keyring) keep it out of the file. Returns one
+    warning per inline key, naming where it lives. CFG-03: the known local
+    placeholders (``lm-studio``, ``ollama``, ``not-needed``, ...) are not
+    secrets and are skipped.
+    """
+    warns: list[str] = []
+    recommend = ("use api_key_env = \"VAR\" (read from the environment) or "
+                 "api_key_keyring instead of a literal api_key")
+    src = (getattr(cfg, "sources", None) or {}).get("api_key", "default")
+    if str(getattr(cfg, "api_key", "") or "") \
+            and not src.startswith("env") and "keyring" not in src \
+            and not _is_placeholder_api_key(cfg.api_key):
+        warns.append("api_key is stored inline (plaintext) in the config; "
+                     + recommend)
+    for name, body in (getattr(cfg, "profiles", None) or {}).items():
+        if isinstance(body, dict) and str(body.get("api_key") or "") \
+                and not _is_placeholder_api_key(body.get("api_key")):
+            warns.append(f"[profiles.{name}] api_key is stored inline "
+                         "(plaintext); " + recommend)
+    return warns
+
+
 def _cmd_config(args, cfg) -> int:
     """`pedacito config`: write a starter (--init) or the reference template,
     else show each resolved setting and its origin; --check also tests the
@@ -2507,6 +2552,82 @@ def _cmd_config(args, cfg) -> int:
                   "Then: pedacito config --check", file=sys.stderr)
         return 0
 
+    if getattr(args, "resolved", False):
+        # WP-8106: `config --profile NAME --resolved` shows the post-auto-fit
+        # token budgets and which layer won each one (explicit config vs the
+        # model card vs auto-fit), so a stale pin or a card override is visible.
+        from ..config import _is_explicit_limit
+        card = (modelcard.apply(cfg) if getattr(cfg, "use_model_card", True)
+                else modelcard.load(cfg))
+        try:
+            auto_fit(cfg, verbose=False)
+        except ConfigError as exc:
+            print(f"auto-fit could not run: {exc}", file=sys.stderr)
+        name = cfg.active_profile or "(default)"
+        print(f"Resolved token budgets (post auto-fit) for profile '{name}':")
+        keys = ("context_tokens", "reserve_tokens", "request_max_tokens_cap",
+                "max_tokens_step", "max_tokens_summary", "max_tokens_answer",
+                "max_tokens_build", "max_tokens_plan",
+                "flat_map_token_budget", "max_gathered_chars")
+        width = max(len(k) for k in keys)
+        card_choices = (card or {}).get("choices") or {}
+        overridden = []
+        for key in keys:
+            value = getattr(cfg, key, 0)
+            origin = cfg.sources.get(key, "default")
+            if origin == "default":
+                tag = "default"
+            elif origin.startswith("model card"):
+                tag = "model card"
+            elif origin.startswith(("auto-fit", "auto-detected")):
+                tag = "auto-fit"
+            elif _is_explicit_limit(origin):
+                tag = "explicit config"
+                if key in card_choices:
+                    overridden.append(key)
+            else:
+                tag = origin
+            print(f"  {key:<{width}}  {value:>9,}   <- {tag}")
+        if overridden:
+            print("\nExplicit config values overriding the model card: "
+                  + ", ".join(overridden))
+        warn = modelcard.stale_context_pin_warning(
+            cfg, int(card_choices.get("context_tokens") or 0))
+        if warn:
+            print("\n" + warn)
+
+        # WP-8601/F-13: surface the resolved thinking capability alongside the
+        # budgets so `config --resolved` (and `--profile NAME --resolved`) shows
+        # the effective thinking_level / max_thinking_level and the mode, levels,
+        # source and verified flag that the UI/TUI controls derive from.
+        from .. import thinking as thinking_mod
+        raw_model = str(getattr(cfg, "model", "") or "")
+        clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
+        spec = thinking_mod.resolve_thinking_spec(
+            clean_model or raw_model,
+            base_url=str(getattr(cfg, "base_url", "") or ""),
+            provider=str(getattr(cfg, "provider", "") or ""),
+            server_kind=str(getattr(cfg, "server_kind", "") or ""),
+            model_card=card if isinstance(card, dict) else None,
+            cfg=cfg,
+        )
+        print(f"\nThinking (resolved) for profile '{name}':")
+        print(f"  thinking_level             "
+              f"{str(getattr(cfg, 'thinking_level', 'default') or 'default')}")
+        # C5-M2: a model with no thinking mode has no max level to show; the
+        # config default ("high") read as if the model supported it.
+        thinking_mode = str(spec.mode or "")
+        max_level = ("N/A (non-thinking)" if thinking_mode == "none"
+                     else str(getattr(cfg, 'max_thinking_level', 'high')
+                              or 'high'))
+        print(f"  max_thinking_level         {max_level}")
+        print(f"  thinking_mode              {thinking_mode}")
+        levels = ", ".join(spec.levels) if spec.levels else "(none)"
+        print(f"  supported_thinking_levels  {levels}")
+        print(f"  source                     {spec.source}")
+        print(f"  verified                   {'yes' if spec.verified else 'no'}")
+        return 0
+
     root = _root(args)
     print("Config files, in increasing precedence:")
     for label, path in (("user   ", USER_CONFIG), ("project", find_project_config(root))):
@@ -2552,14 +2673,33 @@ def _cmd_config(args, cfg) -> int:
               "measures it and tunes prompt pack, answer mode and verifier.")
     doctor = getattr(args, "doctor", False)
     if not args.check and not doctor:
+        # WP-8106: this routine hint goes to stdout, not stderr, so a
+        # PowerShell pipeline (`pdc config | ...`, 2>&1) does not raise a
+        # false NativeCommandError on a successful, purely informational run.
         print("\nRun `pedacito config --check` to test the connection, or "
-              "`--doctor` to also probe its structured-output modes.",
-              file=sys.stderr)
+              "`--doctor` to also probe its structured-output modes.")
         return 0
 
     if doctor:
         print("\n" + _environment_report(root, cfg))
 
+    # WP-8106: security-hygiene lint -- flag plaintext inline api_key values
+    # and recommend api_key_env / keyring so a secret never sits in the file.
+    security_warnings = _plaintext_key_lint(cfg)
+    if security_warnings:
+        # The model card / resolved settings went to stdout (block-buffered
+        # when piped) and the lint goes to stderr. Flush stdout first and start
+        # the warnings on a fresh line, so `pdc config --check 2>&1` cannot
+        # splice `[security]` onto the last card line (B11).
+        print(file=sys.stdout)
+        sys.stdout.flush()
+        for warning in security_warnings:
+            print(f"[security] {warning}", file=sys.stderr)
+
+    # C4-L1: --check probes only the resolved endpoint (the explicit
+    # --profile when one was given). It never walks cfg.profiles' other local
+    # servers, so `--profile <hosted>` cannot wake a local daemon just to test
+    # an unrelated profile.
     print(f"\nConnecting to {cfg.base_url} ...")
     client = LLMClient(cfg)
     try:

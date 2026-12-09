@@ -284,9 +284,13 @@ def test_gui_raw_save_refuses_orphan_sentinel(gui):
 # =============================================================================
 
 def _registered_post_routes() -> set:
-    src = Path(server.__file__).read_text(encoding="utf-8")
+    gui_dir = Path(server.__file__).parent
+    sources = [gui_dir / "server.py",
+               *sorted((gui_dir / "routes").glob("*.py"))]
+    src = "\n".join(path.read_text(encoding="utf-8") for path in sources)
     names = set(re.findall(r'@post\("([^"]+)"\)', src))
     names |= set(re.findall(r'POST_ROUTES\["([^"]+)"\]\s*=', src))
+    names |= set(re.findall(r'\bpost\("([^"]+)"\)\s*\(', src))
     return names
 
 
