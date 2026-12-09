@@ -739,6 +739,21 @@ class Config:
     reasoning_effort: str = "default"
     # Strict ceiling applied to CLI, inline model and UI effort requests.
     max_effort_level: str = "high"
+    # Unified thinking level for models that support reasoning control:
+    # "default" (let the model/server decide), "off", "on" (for binary
+    # toggles), "low", "medium", "high", or "xhigh". Supersedes
+    # disable_thinking and reasoning_effort while preserving backwards
+    # compatibility. Clamped by max_thinking_level and the model's ThinkingSpec.
+    thinking_level: str = "default"
+    # Strict ceiling applied to thinking_level requests across config, CLI
+    # (--think / --effort / profile:level), TUI (/think / /effort), GUI, and
+    # orchestrator overrides. Valid levels: off, on, low, medium, high, xhigh.
+    max_thinking_level: str = "high"
+    # Allow auto-routing and the campaign orchestrator to dynamically adjust
+    # thinking_level per step or work package (respecting max_thinking_level
+    # and each model's ThinkingSpec). Set false to keep the configured static
+    # thinking_level everywhere.
+    allow_orchestrator_thinking_override: bool = True
 
     # --- Editing --------------------------------------------------------------
     # Snapshot originals into .pedacito/backups/<timestamp>/ before writing;
@@ -1608,6 +1623,8 @@ _ENUM_FIELDS = {
     "reasoning_effort": ("default", "off", "minimal", "low", "medium",
                          "high", "max"),
     "max_effort_level": ("off", "minimal", "low", "medium", "high", "max"),
+    "thinking_level": ("default", "off", "on", "low", "medium", "high", "xhigh"),
+    "max_thinking_level": ("off", "on", "low", "medium", "high", "xhigh"),
     "edit_mode": ("legacy", "structured"),
     "execution_mode": ("two_phase", "interleaved", "auto"),
     "update_channel": ("stable", "any"),

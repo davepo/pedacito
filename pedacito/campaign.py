@@ -121,6 +121,7 @@ class WorkPackage:
     dependencies: list[str] = field(default_factory=list)
     mutex_groups: list[str] = field(default_factory=list)
     profile_tier: str = "worker_fast"
+    thinking_level: str = ""
     test_command: str = ""
     status: WPStatus = "pending"
     checkpoint_id: str | None = None
@@ -144,6 +145,7 @@ class WorkPackage:
             "dependencies": list(self.dependencies),
             "mutex_groups": list(self.mutex_groups),
             "profile_tier": self.profile_tier,
+            "thinking_level": self.thinking_level,
             "test_command": self.test_command,
             "status": self.status,
             "checkpoint_id": self.checkpoint_id,
@@ -182,6 +184,7 @@ class WorkPackage:
             dependencies=_list("dependencies"),
             mutex_groups=_list("mutex_groups"),
             profile_tier=str(data.get("profile_tier") or "worker_fast"),
+            thinking_level=str(data.get("thinking_level") or ""),
             test_command=str(data.get("test_command") or ""),
             status=_coerce_status(data.get("status")),
             checkpoint_id=data.get("checkpoint_id") or None,
@@ -219,6 +222,7 @@ class CampaignPlan:
     max_minutes: float | None = None
     created_at: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    thinking_policy: dict[str, Any] = field(default_factory=dict)
 
     def approve(self) -> "CampaignPlan":
         """Approve this plan (mirrors :func:`approve_plan`)."""
@@ -239,6 +243,7 @@ class CampaignPlan:
             "max_minutes": self.max_minutes,
             "created_at": self.created_at,
             "metadata": dict(self.metadata),
+            "thinking_policy": dict(self.thinking_policy),
         }
 
     @classmethod
@@ -251,6 +256,7 @@ class CampaignPlan:
         wps = data.get("work_packages") or []
         locks = data.get("mutex_locks") or {}
         meta = data.get("metadata") or {}
+        tpol = data.get("thinking_policy") or data.get("thinking_directive") or {}
         return cls(
             campaign_id=campaign_id,
             goal=str(data.get("goal") or ""),
@@ -265,6 +271,7 @@ class CampaignPlan:
             max_minutes=data.get("max_minutes"),
             created_at=str(data.get("created_at") or ""),
             metadata=dict(meta) if isinstance(meta, dict) else {},
+            thinking_policy=dict(tpol) if isinstance(tpol, dict) else {},
         )
 
 
@@ -304,6 +311,7 @@ class WPExecutionContext:
     session_store: Any = None
     session_branch_id: str = ""
     campaign_session_id: str = ""
+    thinking_decision: dict[str, Any] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- #
@@ -795,7 +803,8 @@ _SPEC_WP_ID_RE = re.compile(
     r"[A-Za-z0-9_.-]*)\s*[:\-\u2013\u2014]\s*(.+)$")
 _SPEC_KEY_RE = re.compile(
     r"^\s*(files?|targets?|target_files?|deps?|depends(?:\s*on)?|dependencies"
-    r"|tier|profile(?:\s*tier)?|tests?|test_command|verify)\s*[:=]\s*(.*)$",
+    r"|tier|profile(?:\s*tier)?|thinking(?:_level)?|tests?|test_command|verify)"
+    r"\s*[:=]\s*(.*)$",
     re.IGNORECASE)
 _SPEC_BULLET_PREFIX_RE = re.compile(r"^\s*[-*+]\s+")
 
@@ -823,6 +832,8 @@ def _spec_apply_key(wp: dict[str, Any], key: str, value: str) -> None:
         wp.setdefault("dependencies", []).extend(_spec_split_list(value))
     elif low == "tier" or low.startswith("profile"):
         wp["profile_tier"] = " ".join(value.split())
+    elif low.startswith("thinking"):
+        wp["thinking_level"] = value.strip().lower()
     elif low.startswith("test") or low == "verify":
         wp["test_command"] = value.strip()
 
@@ -1127,6 +1138,44 @@ def plan_campaign(
                 wp.micro_facts = {}
             wp.micro_facts["_test_command_explicit"] = True
 
+    # WP-8603a: parse natural-language thinking directives from goal/spec and
+    # assign per-WP thinking levels when orchestrator overrides are allowed.
+    from . import thinking as thinking_mod
+    directive_text = "\n".join(p for p in (goal, spec_text or "") if p)
+    directive = thinking_mod.parse_thinking_directive(directive_text)
+    thinking_policy_dict = directive.to_dict() if directive.has_overrides else {}
+    allow_override = (
+        True if cfg is None
+        else bool(getattr(cfg, "allow_orchestrator_thinking_override", True))
+    )
+    if allow_override:
+        for wp in wps:
+            if wp.thinking_level:
+                dec = resolve_wp_thinking_decision(wp, None, cfg)
+                wp.thinking_level = dec["effective_level"]
+                continue
+            worker_cfg = _resolve_wp_worker_cfg(cfg, wp) or cfg
+            spec = None
+            if worker_cfg is not None:
+                raw_m = str(getattr(worker_cfg, "model", "") or "")
+                clean_m, _ = thinking_mod.parse_inline_thinking(raw_m)
+                spec = thinking_mod.resolve_thinking_spec(
+                    clean_m or raw_m,
+                    base_url=str(getattr(worker_cfg, "base_url", "") or ""),
+                    provider=str(getattr(worker_cfg, "provider", "") or ""),
+                    server_kind=str(getattr(worker_cfg, "server_kind", "") or ""),
+                    cfg=worker_cfg,
+                )
+            dec = thinking_mod.resolve_orchestrator_thinking(
+                cfg,
+                task_text=f"{wp.title}\n{wp.description}".strip(),
+                directive=directive,
+                spec=spec,
+                profile_tier=wp.profile_tier,
+            )
+            if dec.source in ("user_directive", "orchestrator_policy"):
+                wp.thinking_level = dec.effective_level
+
     # Validate the DAG (duplicate ids, unknown deps, cycles) before returning.
     topological_order(wps)
 
@@ -1165,6 +1214,7 @@ def plan_campaign(
         max_minutes=max_minutes,
         created_at=_now_iso(),
         metadata=meta,
+        thinking_policy=thinking_policy_dict,
     )
     return plan
 
@@ -1374,6 +1424,93 @@ def _re_root_index(idx: Any, root: Path) -> Any:
     )
 
 
+def _resolve_wp_worker_cfg(cfg: Any, wp: WorkPackage) -> Any:
+    """Resolve the worker profile Config for ``wp`` when configured, else ``cfg``."""
+    if cfg is None:
+        return None
+    tier = str(getattr(wp, "profile_tier", "") or "").strip()
+    if not tier:
+        return cfg
+    roles_map = getattr(cfg, "roles", None) or {}
+    profiles_map = getattr(cfg, "profiles", None) or {}
+    target_profile = ""
+    if isinstance(roles_map, dict) and tier in roles_map:
+        target_profile = str(roles_map.get(tier) or "").strip()
+    elif isinstance(profiles_map, dict) and tier in profiles_map:
+        target_profile = tier
+    if not target_profile or not isinstance(profiles_map, dict) \
+            or target_profile not in profiles_map:
+        return cfg
+    try:
+        from . import roles as roles_mod
+        derived = roles_mod.derive_config(cfg, target_profile)
+        return derived if derived is not None else cfg
+    except Exception:
+        return cfg
+
+
+def resolve_wp_thinking_decision(
+    wp: WorkPackage,
+    plan: CampaignPlan | None,
+    cfg: Any,
+) -> dict[str, Any]:
+    """Resolve and strictly clamp a work package's effective thinking level.
+
+    Enforces ``cfg.allow_orchestrator_thinking_override``, clamps against BOTH
+    the worker profile's ``ThinkingSpec`` and ``cfg.max_thinking_level``, and
+    returns a trace-ready decision dict.
+    """
+    from . import thinking as thinking_mod
+
+    worker_cfg = _resolve_wp_worker_cfg(cfg, wp)
+    spec_cfg = worker_cfg if worker_cfg is not None else cfg
+    spec = None
+    if spec_cfg is not None:
+        raw_model = str(getattr(spec_cfg, "model", "") or "")
+        clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
+        spec = thinking_mod.resolve_thinking_spec(
+            clean_model or raw_model,
+            base_url=str(getattr(spec_cfg, "base_url", "") or ""),
+            provider=str(getattr(spec_cfg, "provider", "") or ""),
+            server_kind=str(getattr(spec_cfg, "server_kind", "") or ""),
+            cfg=spec_cfg,
+        )
+
+    directive = None
+    if plan is not None:
+        tpol = getattr(plan, "thinking_policy", None)
+        if isinstance(tpol, dict) and tpol:
+            directive = thinking_mod.ThinkingDirective.from_dict(tpol)
+        if directive is None or not directive.has_overrides:
+            directive = thinking_mod.parse_thinking_directive(
+                getattr(plan, "goal", "") or "")
+
+    ceiling_cfg = cfg if cfg is not None else worker_cfg
+    task_text = f"{wp.title}\n{wp.description}".strip()
+    dec = thinking_mod.resolve_orchestrator_thinking(
+        ceiling_cfg,
+        task_text=task_text,
+        directive=directive,
+        spec=spec,
+        profile_tier=wp.profile_tier,
+        explicit_level=wp.thinking_level,
+    )
+    out = dec.to_dict()
+    # If the worker profile has an even stricter max_thinking_level, honor it.
+    if worker_cfg is not None and worker_cfg is not cfg and dec.allow_override:
+        worker_cap = thinking_mod.max_thinking_ceiling(worker_cfg)
+        if worker_cap and spec is not None and out["effective_level"] != "default":
+            clamped_eff = spec.clamp_level(
+                out["effective_level"], max_level=worker_cap)
+            if clamped_eff != out["effective_level"]:
+                out["effective_level"] = clamped_eff
+                out["clamped"] = True
+                out["max_thinking_level"] = worker_cap
+                out["reason"] = f"{out['reason']} (worker profile cap {worker_cap})"
+    out["wp_id"] = wp.wp_id
+    return out
+
+
 def build_agent_wp_executor(cfg: Any, *, index: Any = None,
                             enforcer: Any = None) -> Callable[..., Any]:
     """Build a real ``wp_executor`` callable that runs one Pedacito task turn.
@@ -1441,14 +1578,41 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
         # so the loop's verification runner executes it (a user-declared test
         # command carries its own consent) instead of reporting
         # "tests: NOT RUN -- verify_tests/allow_shell is off".
+        existing_tdec = getattr(ctx, "thinking_decision", None)
+        if isinstance(existing_tdec, dict) and existing_tdec:
+            tdec = existing_tdec
+        else:
+            tdec = resolve_wp_thinking_decision(wp, None, cfg)
+            try:
+                from . import events as events_mod
+                ev_fields = dict(tdec)
+                ev_fields["thinking_category"] = ev_fields.pop("category", "")
+                events_mod.get(workspace, cfg).emit(
+                    "campaign_wp_thinking",
+                    session_id=str(getattr(ctx, "campaign_session_id", "") or ""),
+                    **ev_fields,
+                )
+            except Exception:
+                pass
+
         run_cfg = cfg
         test_command = str(wp.test_command or "").strip()
-        if test_command:
+        need_clone = bool(test_command) or bool(tdec.get("effective_level"))
+        if need_clone and cfg is not None:
             try:
                 import copy
                 run_cfg = copy.copy(cfg)
-                run_cfg.verify_tests = True
-                run_cfg.test_command = test_command
+                if test_command:
+                    run_cfg.verify_tests = True
+                    run_cfg.test_command = test_command
+                eff_level = str(tdec.get("effective_level") or "")
+                if eff_level:
+                    run_cfg.thinking_level = eff_level
+                    run_cfg.disable_thinking = (eff_level == "off")
+                    run_cfg.sources = dict(getattr(cfg, "sources", None) or {})
+                    run_cfg.sources["thinking_level"] = (
+                        f"campaign:{tdec.get('source', 'orchestrator')}"
+                    )
             except Exception:  # noqa: BLE001 - fall back to the shared cfg
                 run_cfg = cfg
 
@@ -2178,6 +2342,20 @@ class CampaignRunner:
 
     def _execute(self, wp: WorkPackage, work_root: Path,
                  ws: Any) -> Any:
+        tdec = resolve_wp_thinking_decision(wp, self.plan, self.cfg)
+        self._emit("wp_thinking_policy", wp, tdec)
+        try:
+            from . import events as events_mod
+            ev_fields = dict(tdec)
+            ev_fields["thinking_category"] = ev_fields.pop("category", "")
+            events_mod.get(self.root, self.cfg).emit(
+                "campaign_wp_thinking",
+                session_id=self._campaign_session_id or self.plan.campaign_id,
+                campaign_id=self.plan.campaign_id,
+                **ev_fields,
+            )
+        except Exception:
+            pass
         ctx = WPExecutionContext(
             wp=wp,
             root=Path(work_root),
@@ -2190,6 +2368,7 @@ class CampaignRunner:
             session_store=self._session_store,
             session_branch_id=wp.session_branch_id or "",
             campaign_session_id=self._campaign_session_id,
+            thinking_decision=tdec,
         )
         executor = self.wp_executor or self._default_executor
         return executor(wp, ctx)

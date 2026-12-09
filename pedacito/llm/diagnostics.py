@@ -169,7 +169,13 @@ def resolve_effective_effort(cfg, *, inline_effort: str = "",
     elif requested not in EFFORT_ORDER:
         requested = ""
     caps = []
-    for cap in (getattr(cfg, "max_effort_level", "high"), policy_max):
+    from .. import thinking as _thinking_mod
+    unified_cap = _thinking_mod.max_thinking_ceiling(cfg)
+    if unified_cap == "xhigh":
+        unified_cap = "max"
+    elif unified_cap == "on":
+        unified_cap = "medium"
+    for cap in (unified_cap or getattr(cfg, "max_effort_level", "high"), policy_max):
         cap = str(cap or "").strip().lower()
         if cap == "none":
             cap = "off"

@@ -173,10 +173,16 @@ class _OpenAICompatMixin:
         # table can be stripped before dispatch just like on the wire path.
         legacy_top_keys: set[str] = set()
         legacy_kwargs = False
-        if thinking_level is not None or thinking_level_is_set(
-                getattr(self.cfg, "thinking_level", "default")):
+        wire_inline = (self.inline_effort
+                       if self.inline_effort in ("on", "xhigh") else None)
+        if thinking_level is not None or wire_inline is not None \
+                or thinking_level_is_set(
+                    getattr(self.cfg, "thinking_level", "default")):
             wire = build_thinking_wire_for_cfg(
-                self.cfg, level=thinking_level, disable_thinking=disable_thinking,
+                self.cfg,
+                level=(thinking_level if thinking_level is not None
+                       else wire_inline),
+                disable_thinking=disable_thinking,
                 endpoint_kind="openai_chat")
             want_off = wire.effective_level == "off"
             self.last_thinking_level = wire.effective_level

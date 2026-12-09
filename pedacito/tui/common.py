@@ -88,6 +88,7 @@ _TAB_PREFIX = {
     "/aut": "/auto-delegate ",
     "/auto-r": "/auto-route ",
     "/cre": "/creative ",
+    "/thi": "/think ",
     "/eff": "/effort ",
     "/mod": "/mode ",
     "/ser": "/servers",

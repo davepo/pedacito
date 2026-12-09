@@ -166,6 +166,11 @@ class LLMClient(
         self.cli_effort = str(getattr(cfg, "_cli_effort", "") or "")
         clean_model, inline_effort = parse_model_effort(
             str(getattr(cfg, "model", "") or ""))
+        if not inline_effort:
+            from .. import thinking as _thinking_mod
+            clean_model, inline_thinking = _thinking_mod.parse_inline_thinking(
+                str(getattr(cfg, "model", "") or ""))
+            inline_effort = inline_thinking
         self._wire_model = clean_model
         self.inline_effort = inline_effort
         from .. import context_manager as context_manager_mod

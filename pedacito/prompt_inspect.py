@@ -164,6 +164,16 @@ def router_meta(value: Any) -> dict[str, Any]:
                 continue
         else:
             out[key] = _bounded(raw, MAX_MODEL if key == "model" else 80)
+    tp = value.get("thinking_policy")
+    if isinstance(tp, dict) and tp:
+        out["thinking_policy"] = {
+            "requested_level": _bounded(tp.get("requested_level"), 24),
+            "effective_level": _bounded(tp.get("effective_level"), 24),
+            "clamped": bool(tp.get("clamped")),
+            "reason": _bounded(tp.get("reason"), MAX_REASON),
+            "directive": _bounded(tp.get("directive"), MAX_REASON),
+            "allow_override": bool(tp.get("allow_override", True)),
+        }
     return out
 
 

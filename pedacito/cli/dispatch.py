@@ -575,14 +575,59 @@ def _main(argv=None) -> int:
         print(f"Config error: {e}", file=sys.stderr)
         return 2
 
+    no_think = bool(getattr(args, "no_think", False))
     cli_effort = getattr(args, "effort", None)
-    if cli_effort:
+    inline_profile_think = getattr(cfg, "_inline_profile_thinking", "")
+    raw_think = "off" if no_think else (cli_effort or inline_profile_think or None)
+    if raw_think:
+        from .. import thinking as thinking_mod
         from ..llm.client import resolve_effective_effort
-        cfg._cli_effort = cli_effort
-        cfg.reasoning_effort = resolve_effective_effort(
-            cfg, cli_effort=cli_effort)
+        from ..llm.thinking_wire import resolve_requested_thinking_level
+
+        norm_think = thinking_mod.normalize_level(raw_think)
+        raw_model = str(getattr(cfg, "model", "") or "")
+        clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
+        spec = thinking_mod.resolve_thinking_spec(
+            clean_model or raw_model,
+            base_url=str(getattr(cfg, "base_url", "") or ""),
+            provider=str(getattr(cfg, "provider", "") or ""),
+            server_kind=str(getattr(cfg, "server_kind", "") or ""),
+            cfg=cfg,
+        )
+        if norm_think == "default":
+            effective_think = "default"
+        else:
+            capped = resolve_requested_thinking_level(
+                cfg, thinking_level=norm_think)
+            effective_think = (
+                spec.clamp_level(capped) if spec.supports_thinking else capped
+            )
+
+        src = ("--no-think" if no_think
+               else ("--think" if cli_effort else "profile:level"))
+        cfg.thinking_level = effective_think
+        cfg.disable_thinking = (effective_think == "off")
+        if cli_effort or no_think:
+            legacy_arg = "off" if no_think else cli_effort
+            if legacy_arg == "xhigh":
+                legacy_arg = "max"
+            elif legacy_arg == "on":
+                legacy_arg = "default"
+            cfg._cli_effort = legacy_arg
+            if legacy_arg == "default":
+                cfg.reasoning_effort = "default"
+            else:
+                cfg.reasoning_effort = resolve_effective_effort(
+                    cfg, cli_effort=legacy_arg)
+        else:
+            cfg.reasoning_effort = (
+                "max" if effective_think == "xhigh"
+                else ("default" if effective_think == "on" else effective_think)
+            )
         try:
-            cfg.sources["reasoning_effort"] = "--effort"
+            cfg.sources["thinking_level"] = src
+            cfg.sources["disable_thinking"] = src
+            cfg.sources["reasoning_effort"] = src
         except Exception:
             pass
 
@@ -629,9 +674,6 @@ def _main(argv=None) -> int:
             except (OSError, ValueError) as e:
                 print(f"ERROR: {e}", file=sys.stderr)
                 return 2
-            if getattr(args, "no_think", False):
-                cfg.disable_thinking = True
-                cfg.sources["disable_thinking"] = "--no-think"
             if getattr(args, "apply", True):
                 try:
                     workspace.acquire_lock(root)

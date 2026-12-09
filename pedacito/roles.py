@@ -166,6 +166,14 @@ def derive_config(cfg, profile: str):
     applied on top; None when the profile does not exist."""
     from . import config as config_mod
     body = (cfg.profiles or {}).get(profile)
+    inline_thinking = ""
+    if body is None:
+        from . import thinking as thinking_mod
+        clean_profile, maybe_level = thinking_mod.parse_inline_thinking(profile)
+        if maybe_level and clean_profile in (cfg.profiles or {}):
+            profile = clean_profile
+            body = cfg.profiles[profile]
+            inline_thinking = maybe_level
     if body is None:
         return None
     new = copy.copy(cfg)
@@ -175,6 +183,10 @@ def derive_config(cfg, profile: str):
     for key, value in merged.items():
         setattr(new, key, config_mod._coerce(key, value))
         new.sources[key] = f"role profile '{profile}'"
+    if inline_thinking:
+        new.thinking_level = config_mod._coerce("thinking_level", inline_thinking)
+        new.disable_thinking = (new.thinking_level == "off")
+        new.sources["thinking_level"] = f"role profile '{profile}:{inline_thinking}'"
     new.active_profile = profile
     new.active_tier = tier or cfg.active_tier
     # A tiered MoE profile gets its output/timeout/stream floors BEFORE

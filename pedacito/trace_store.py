@@ -166,6 +166,8 @@ _SPAN_KINDS: dict[str, tuple[str, str]] = {
     "budget_stop": ("gate", "gate:budget"),
     "timeout": ("gate", "gate:timeout"),
     "task_budget": ("gate", "gate:budget"),
+    "thinking_policy": ("gate", "gate:thinking_policy"),
+    "campaign_wp_thinking": ("gate", "gate:thinking_policy"),
 }
 
 # Fields that never belong in a span payload (they are surfaced elsewhere).
@@ -218,6 +220,11 @@ def _span_name(kind: str, ev: dict) -> str:
         action = str(ev.get("action") or ev.get("tool") or "step")
         return f"tool:{_redact(action)[:40]}"
     if kind == "gate":
+        ev_kind = str(ev.get("kind") or "")
+        if ev_kind in ("thinking_policy", "campaign_wp_thinking"):
+            wp_id = str(ev.get("wp_id") or "")
+            return (f"gate:thinking_policy:{_redact(wp_id)[:24]}"
+                    if wp_id else "gate:thinking_policy")
         gate = str(ev.get("gate") or "")
         if gate:
             return f"gate:{_redact(gate)[:40]}"
@@ -264,6 +271,16 @@ def _span_summary(ev: dict, kind: str) -> str:
         target = str(ev.get("file") or "")
         return _bounded(f"{action} {target}".strip() or str(ev.get("kind") or "step"))
     if kind == "gate":
+        ev_kind = str(ev.get("kind") or "")
+        if ev_kind in ("thinking_policy", "campaign_wp_thinking"):
+            wp_id = str(ev.get("wp_id") or "")
+            req = str(ev.get("requested_level") or "default")
+            eff = str(ev.get("effective_level") or req)
+            clamped = " (clamped)" if ev.get("clamped") else ""
+            reason = str(ev.get("reason") or "")
+            prefix = f"{wp_id}: " if wp_id else ""
+            tail = f" \u2014 {reason}" if reason else ""
+            return _bounded(f"{prefix}{req} -> {eff}{clamped}{tail}")
         if ev.get("category"):
             return _bounded(ev["category"])
         return _bounded(str(ev.get("gate") or ev.get("kind") or "gate"))
@@ -369,11 +386,38 @@ def _prompt_meta(report):
     }
 
 
+def _event_thinking_policy(ev: dict) -> dict:
+    """Extract a bounded, redacted thinking-policy record from an event, or {}."""
+    ev_kind = str(ev.get("kind") or "")
+    tp = ev.get("thinking_policy")
+    if isinstance(tp, dict) and tp:
+        raw = tp
+    elif ev_kind in ("thinking_policy", "campaign_wp_thinking"):
+        raw = ev
+    else:
+        return {}
+    out: dict[str, Any] = {
+        "requested_level": _redact(str(raw.get("requested_level") or ""))[:24],
+        "effective_level": _redact(str(raw.get("effective_level") or ""))[:24],
+        "clamped": bool(raw.get("clamped")),
+        "reason": _redact(str(raw.get("reason") or ""))[:200],
+        "source": _redact(str(raw.get("source") or ""))[:60],
+        "directive": _redact(str(raw.get("directive") or ""))[:200],
+        "allow_override": bool(raw.get("allow_override", True)),
+    }
+    if raw.get("wp_id"):
+        out["wp_id"] = _redact(str(raw.get("wp_id")))[:40]
+    if raw.get("max_thinking_level"):
+        out["max_thinking_level"] = _redact(str(raw.get("max_thinking_level")))[:24]
+    return out
+
+
 def _event_routing(ev: dict) -> dict:
     """Routing telemetry carried as flat `router_*` scalars on a timeline event
     (a `prompt_report` event, or any event that routed a turn); {} otherwise."""
+    tp = _event_thinking_policy(ev)
     if not (ev.get("router_backend") or ev.get("router_route")):
-        return {}
+        return {"thinking_policy": tp} if tp else {}
     telemetry = {
         "router_backend": ev.get("router_backend"),
         "router_model": ev.get("router_model"),
@@ -382,6 +426,8 @@ def _event_routing(ev: dict) -> dict:
         "router_fallback_reason": ev.get("router_fallback_reason"),
         "specialty": ev.get("router_specialty"),
     }
+    if tp:
+        telemetry["thinking_policy"] = tp
     return prompt_inspect.router_meta(hybrid_routing.routing_snapshot(
         telemetry, route=str(ev.get("router_route") or "")))
 
@@ -391,12 +437,23 @@ def _routing_meta(events, report) -> dict:
     the saved prompt report's block. Bounded and redacted; {} when no router
     ran."""
     found: dict = {}
+    wp_decisions: list[dict] = []
     if report is not None and report.router:
         found = prompt_inspect.router_meta(report.router)
     for ev in events:
         block = _event_routing(ev)
         if block:
-            found = block
+            if set(block) == {"thinking_policy"}:
+                tp = block["thinking_policy"]
+                if tp.get("wp_id"):
+                    wp_decisions.append(tp)
+                found["thinking_policy"] = tp
+            else:
+                if "thinking_policy" in found and "thinking_policy" not in block:
+                    block["thinking_policy"] = found["thinking_policy"]
+                found = block
+    if wp_decisions:
+        found["thinking_decisions"] = wp_decisions[-20:]
     return found
 
 

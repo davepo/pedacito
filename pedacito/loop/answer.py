@@ -525,9 +525,15 @@ def _local_reasoning_model(model: str) -> bool:
 
 def _thinking_preserved(cfg) -> bool:
     """True when the user explicitly asked to keep thinking on this local
-    model: ``disable_thinking = false`` set by hand, or ``preserve_thinking``
-    in the sampler's chat-template kwargs (CLI-06)."""
+    model: ``thinking_level`` set to a thinking-on level, ``disable_thinking
+    = false`` set by hand, or ``preserve_thinking`` in the sampler's
+    chat-template kwargs (CLI-06)."""
     try:
+        tl = str(getattr(cfg, "thinking_level", "default") or "default").strip().lower()
+        if tl == "off":
+            return False
+        if tl in ("on", "low", "medium", "high", "xhigh"):
+            return True
         if bool(getattr(cfg, "disable_thinking", False)):
             return False          # already disabled elsewhere
         sources = getattr(cfg, "sources", None) or {}

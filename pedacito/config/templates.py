@@ -413,6 +413,9 @@ enforce_json_schema = true
 #                           # (sampling keys are stripped for hosted APIs)
 disable_thinking = false
 thinking_suffix = ""
+# thinking_level = "default"
+# max_thinking_level = "high"
+# allow_orchestrator_thinking_override = true
 # Local inference acceleration (self-hosted endpoints only; hosted servers
 # never see these keys). cache_prompt keeps the KV prefix of the replayed
 # gather context warm between steps; the lookup pair switches on n-gram
