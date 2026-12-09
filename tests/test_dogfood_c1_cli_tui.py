@@ -10,6 +10,8 @@ import io
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from pedacito import config as config_mod
 from pedacito import diagnostics, goal_loop, testsel
 from pedacito.btw import ask_btw
@@ -67,6 +69,67 @@ def test_goal_gates_are_red_for_a_declarative_missing_file(tmp_path, monkeypatch
         tmp_path, config_mod.Config(), None, spec, [])
     assert green is False
     assert "does not exist" in report
+
+
+# Windows CI used to fail here: `str(tmp_path / "missing.txt")` is
+# `C:\Users\...\missing.txt`, which the POSIX-only extractor never matched, so
+# the gate looked green. These use literal Windows paths so the regression is
+# caught on every platform, not only on windows-latest.
+_WINDOWS_MISSING = [
+    r"C:\Users\runneradmin\AppData\Local\Temp\pedacito-missing\missing.txt",
+    "C:/Users/runneradmin/AppData/Local/Temp/pedacito-missing/missing.txt",
+]
+
+
+def test_goal_path_extractor_reads_each_path_flavour():
+    tokens = goal_loop.extract_goal_paths(
+        r"write src/app.js, C:\Users\me\proj\report.txt and "
+        "C:/Users/me/proj/data.csv, then check /tmp/out/log.txt")
+    assert tokens == [
+        "src/app.js",
+        r"C:\Users\me\proj\report.txt",
+        "C:/Users/me/proj/data.csv",
+        "/tmp/out/log.txt",
+    ]
+
+
+def test_goal_path_extractor_ignores_urls_and_unrelated_colons():
+    assert goal_loop.extract_goal_paths(
+        "see https://example.com/docs/readme.txt") == []
+    # A colon that is not a drive letter must not start a path token.
+    assert goal_loop.extract_goal_paths(
+        "retry: 3 times, then write src/a.py") == ["src/a.py"]
+
+
+@pytest.mark.parametrize("missing", _WINDOWS_MISSING)
+def test_goal_windows_absolute_missing_path_is_not_green(tmp_path, missing):
+    met, reason = goal_loop.verify_goal_paths(
+        tmp_path, f"the file {missing} exists")
+    assert met is False
+    assert missing in reason and "does not exist" in reason
+
+
+@pytest.mark.parametrize("missing", _WINDOWS_MISSING)
+def test_goal_gates_are_red_for_a_windows_style_missing_file(
+        tmp_path, monkeypatch, missing):
+    monkeypatch.setattr(diagnostics, "run_changed", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(testsel, "run_impacted",
+                        lambda *a, **k: (True, "", "no test command detected"))
+    spec = goal_loop.GoalSpec(
+        condition=f"the file {missing} exists", max_iterations=1,
+        use_scout_verifier=False)
+    green, report, _fingerprint = goal_loop._run_deterministic_gates(
+        tmp_path, config_mod.Config(), None, spec, [])
+    assert green is False
+    assert missing in report and "does not exist" in report
+
+
+def test_goal_relative_backslash_path_resolves_under_root(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "app.js").write_text("x()\n", encoding="utf-8")
+    met, reason = goal_loop.verify_goal_paths(tmp_path, r"fix src\app.js")
+    assert met is True and reason == ""
 
 
 def test_cmd_goal_reports_the_missing_file_reason(tmp_path, monkeypatch, capsys):
