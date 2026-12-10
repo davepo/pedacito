@@ -470,6 +470,21 @@ def _render_async_job(info) -> str:
     return head
 
 
+def _session_cancel_event():
+    """The bound session's cancel_event, or None when no session is bound.
+
+    Forwarded to `proc.run` so a command (including the Windows Job Object
+    sandbox path) is terminated immediately on `SessionContext.cancel()`."""
+    try:
+        from .. import session_ctx
+        sess = session_ctx.current_session()
+        if sess is not None:
+            return sess.cancel_event
+    except Exception:
+        pass
+    return None
+
+
 def tool_run(index, cfg, command: str, *, background: bool = False,
              job_id: str = "", job_action: str = "") -> str:
     """Run one command in the project root and return its output. Gated by
@@ -568,6 +583,7 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
     rc, out, stopped, _elapsed = proc.run(
         run_argv, cwd=index.root, timeout=timeout, idle_timeout=idle,
         max_output=cap, env=env,
+        cancel_event=_session_cancel_event(),
         windows_sandbox=sandbox.windows_sandbox_active(cfg, root=index.root),
         sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=index.root),
         bin_dirs=resolved.bin_dirs,
@@ -766,7 +782,8 @@ def _pytest_runner_ok(argv: list[str], root: Path, cfg) -> bool:
         resolved, env = _resolved_execution_env(cfg, root)
         rc, _out, stopped, _el = proc.run(
             argv + ["--version"], cwd=root, timeout=15, max_output=4096,
-            env=env, bin_dirs=resolved.bin_dirs)
+            env=env, cancel_event=_session_cancel_event(),
+            bin_dirs=resolved.bin_dirs)
     except Exception:
         return False
     if rc == 0 and not stopped:
@@ -937,6 +954,7 @@ def _maybe_run_test_node(root: Path, cfg, tgt: str, filt: str):
     rc, out, stopped, _elapsed = proc.run(
         run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
         max_output=cap, env=env,
+        cancel_event=_session_cancel_event(),
         windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
         sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
         bin_dirs=resolved.bin_dirs)
@@ -1119,6 +1137,7 @@ def _run_polyglot_test(root: Path, cfg, argv: list[str], kind: str,
     rc, out, stopped, _elapsed = proc.run(
         run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
         max_output=cap, env=env,
+        cancel_event=_session_cancel_event(),
         windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
         sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
         bin_dirs=resolved.bin_dirs)
@@ -1489,6 +1508,7 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
         rc, out, stopped, _elapsed = proc.run(
             run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
             max_output=cap, env=env,
+            cancel_event=_session_cancel_event(),
             windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
             sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
             writable_dirs=(Path(scratch),),
