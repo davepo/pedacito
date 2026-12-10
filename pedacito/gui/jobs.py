@@ -321,14 +321,32 @@ def _merge_client_usage(shared, isolated) -> None:
             except (TypeError, ValueError):
                 pass
         for key in ("last_prompt_tokens", "last_completion_tokens",
-                    "last_total_tokens", "last_reasoning_tokens",
-                    "last_elapsed_s", "last_tok_per_s"):
+                    "last_total_tokens", "last_elapsed_s", "last_tok_per_s",
+                    "last_ttft_s", "last_prefill_tok_per_s",
+                    "last_thinking_level", "last_thinking_mechanism",
+                    "last_thinking_ui_hint"):
             val = getattr(isolated, key, None)
             if val not in (None, 0, 0.0, ""):
                 try:
                     setattr(shared, key, val)
                 except (AttributeError, TypeError):
                     pass
+        # Dictionaries are copied, never aliased (they belong to the isolated
+        # client that is about to be discarded).
+        for key in ("last_timings", "active_model_role"):
+            val = getattr(isolated, key, None)
+            if isinstance(val, dict):
+                try:
+                    setattr(shared, key, dict(val))
+                except (AttributeError, TypeError):
+                    pass
+        # `last_reasoning_tokens` always overwrites (including 0) so a stale
+        # non-zero reasoning count from a previous turn never sticks.
+        try:
+            setattr(shared, "last_reasoning_tokens",
+                    int(getattr(isolated, "last_reasoning_tokens", 0) or 0))
+        except (AttributeError, TypeError, ValueError):
+            pass
     except Exception:  # noqa: BLE001 - usage merging must never break a run
         pass
 

@@ -32,7 +32,8 @@ class _AnthropicTransportMixin:
                              cancel_event=None, on_stream=None,
                              _count_call: bool = True,
                              trip_circuit: bool = True,
-                             cost_decision=None) -> str:
+                             cost_decision=None, tools=None,
+                             tool_choice=None) -> str:
         """One native /v1/messages request (see `_chat_once` for the contract).
 
         Step schemas become a forced `step` tool (Anthropic has no
@@ -56,7 +57,10 @@ class _AnthropicTransportMixin:
                   and "action" in (fmt_schema.get("properties") or {}))
         openai_tools = None
         openai_tool_choice = None
-        if native:
+        if tools is not None:
+            openai_tools = tools
+            openai_tool_choice = tool_choice if tool_choice is not None else None
+        elif native:
             openai_tools = [{"type": "function", "function": {
                 "name": "step",
                 "description": "Choose the next action for the task.",
@@ -142,23 +146,17 @@ class _AnthropicTransportMixin:
                         messages, max_tokens, schema=schema, stream=stream,
                         disable_thinking=disable_thinking, json_schema=json_schema,
                         cancel_event=cancel_event, on_stream=on_stream,
+                        thinking_level=thinking_level,
                         _count_call=False, trip_circuit=trip_circuit,
-                        cost_decision=cost_decision)
+                        cost_decision=cost_decision, tools=tools,
+                        tool_choice=tool_choice)
                 raise
             try:
                 data = r.json()
             finally:
                 _close(r)
-            parsed = transport_anthropic.parse_json_response(data)
-            self.last_finish_reason = parsed["finish_reason"]
-            if parsed["finish_reason"] == "length":
-                self.stream_truncated = True
-            text = self._anthropic_text(parsed, native)
-            if native and self._native_ok is None and text:
-                self._native_ok = True
-            self._account(parsed.get("usage") or {}, None, time.time() - t0,
-                          prompt_est, text)
-            return text
+            return self._consume_anthropic_data(
+                data, native=native, prompt_est=prompt_est, t0=t0)
 
         # Streaming.
         sink = self.stream_callback
@@ -167,6 +165,7 @@ class _AnthropicTransportMixin:
         pending_reasoning: list[str] = []
         pending_content: list[str] = []
         chunks = 0
+        counted_chars = 0
         events = 0
         started = time.monotonic()
         last_emit = started
@@ -181,7 +180,8 @@ class _AnthropicTransportMixin:
             now = time.monotonic()
             elapsed = max(now - (self.first_token_at or started), 0.001)
             cpt = self.chars_per_token or CHARS_PER_TOKEN
-            tokens = int((len(rtext) + len(ctext)) / cpt) if not final else \
+            # Cumulative tokens since the FIRST token, not the 0.1s delta.
+            tokens = int(counted_chars / cpt) if not final else \
                 int(self.last_completion_tokens or 0)
             if not tokens:
                 tokens = 1
@@ -209,11 +209,12 @@ class _AnthropicTransportMixin:
             }, callback=on_stream)
 
         def on_text(delta: str) -> None:
-            nonlocal chunks, last_emit
+            nonlocal chunks, last_emit, counted_chars
             if self.first_token_at is None:
                 self.first_token_at = time.monotonic()
             out_parts.append(delta)
             pending_content.append(delta)
+            counted_chars += len(delta)
             if sink is not None:
                 try:
                     sink(delta)
@@ -229,11 +230,12 @@ class _AnthropicTransportMixin:
                 emit()
 
         def on_reasoning(delta: str) -> None:
-            nonlocal chunks, last_emit
+            nonlocal chunks, last_emit, counted_chars
             if self.first_token_at is None:
                 self.first_token_at = time.monotonic()
             reasoning_parts.append(delta)
             pending_reasoning.append(delta)
+            counted_chars += len(delta)
             chunks += 1
             now = time.monotonic()
             if chunks >= 15 or (pending_reasoning or pending_content) \
@@ -255,7 +257,10 @@ class _AnthropicTransportMixin:
                     messages, max_tokens, schema=schema, stream=stream,
                     disable_thinking=disable_thinking, json_schema=json_schema,
                     cancel_event=cancel_event, on_stream=on_stream,
-                    _count_call=False, cost_decision=cost_decision)
+                    thinking_level=thinking_level,
+                    _count_call=False, trip_circuit=trip_circuit,
+                    cost_decision=cost_decision, tools=tools,
+                    tool_choice=tool_choice)
             raise
 
         with self._active_response_lock:
@@ -304,13 +309,15 @@ class _AnthropicTransportMixin:
             self.stream_truncated = True
         self.last_reasoning_chars = len(reasoning_text)
         self.partial_text = text
+        self.last_tool_calls = list(parsed.get("tool_calls") or [])
         if native and parsed.get("tool_calls"):
             text = parsed["tool_calls"][0]["arguments_json"]
             if self._native_ok is None and text:
                 self._native_ok = True
 
         self._record_reasoning(text, "anthropic",
-                               parsed.get("reasoning_items"), reasoning_text)
+                               parsed.get("reasoning_items"), reasoning_text,
+                               tool_calls=parsed.get("tool_calls"))
         if sink is None and self.echo_stream:
             sys.stdout.write("\n")
 
@@ -334,9 +341,12 @@ class _AnthropicTransportMixin:
         text = self._anthropic_text(parsed, native)
         if native and self._native_ok is None and text:
             self._native_ok = True
+        self.last_tool_calls = list(parsed.get("tool_calls") or [])
+        self.last_reasoning_chars = len(parsed.get("reasoning") or "")
         self._record_reasoning(text, "anthropic",
                                parsed.get("reasoning_items"),
-                               parsed.get("reasoning") or "")
+                               parsed.get("reasoning") or "",
+                               tool_calls=parsed.get("tool_calls"))
         self._account(parsed.get("usage") or {}, None, time.time() - t0,
                       prompt_est, text)
         return text

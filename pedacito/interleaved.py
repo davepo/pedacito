@@ -165,6 +165,11 @@ class ModelTurn:
     usage: dict = field(default_factory=dict)
     finish_reason: str = ""
     from_text: bool = False     # the tool calls were parsed out of plain text
+    # Opaque provider reasoning carried forward to the next tool turn (Anthropic
+    # signed thinking blocks, Gemini thoughtSignature, Responses encrypted
+    # reasoning). Never merged into `content`.
+    reasoning_items: list[dict] = field(default_factory=list)
+    reasoning: str = ""
 
 
 @dataclass
@@ -286,10 +291,11 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
              "command": {**_STR, "description": "Alternative: a full test "
                          "command such as `pytest -q tests/test_x.py`."}}),
     ]
-    if apply and getattr(cfg, "allow_write", False):
+    if apply and (getattr(cfg, "allow_write", False)
+                  or security.permission_broker_active()):
         # The step schema advertises `move`, so the interleaved tool set must
-        # offer the same action whenever writes are enabled instead of
-        # rejecting it as unknown (F-15).
+        # offer the same action whenever writes are enabled (or a broker can
+        # approve it) instead of rejecting it as unknown (F-15).
         schemas.append(_fn(
             "move",
             "Rename or move one file. `file` is the old path and `to` is the "
@@ -340,6 +346,74 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
             {"prompt": _STR,
              "file": {**_STR, "description": "Optional output path."},
              "size": _STR}, ("prompt",)))
+    # Broker-aware tool parity (CORE-03): the web/browser/screenshot/subagent/
+    # question/memory/skill/todo tools the two-phase loop offers, gated the same
+    # way so a live Permission Broker can approve them even when the config
+    # flag is off. They are OFF for a bare Config() so the default schema stays
+    # byte-identical.
+    broker = security.permission_broker_active()
+    web_on = bool(getattr(cfg, "enable_web", False)) or broker
+    if web_on:
+        schemas.append(_fn(
+            "web_search",
+            "Search the web and return summarized results (snippets + URLs).",
+            {"query": {**_STR, "description": "The search query."}},
+            ("query",)))
+        schemas.append(_fn(
+            "fetch_url",
+            "Fetch and read the text of one http(s) URL.",
+            {"url": {**_STR, "description": "The exact http(s) URL."}},
+            ("url",)))
+    if bool(getattr(cfg, "allow_browser", False)) or broker:
+        schemas.append(_fn(
+            "browser",
+            "Open a URL or run a command in headless Chromium and capture the "
+            "resulting page.",
+            {"command": {**_STR, "description": "URL or command that prints "
+                          "one."},
+             "pattern": {**_STR, "description": "Optional text to wait for."}},
+            ("command",)))
+    if bool(getattr(cfg, "allow_screenshots", False)) or broker:
+        schemas.append(_fn(
+            "screenshot",
+            "Launch an app, wait, capture the screen, and return a text "
+            "analysis.",
+            {"command": {**_STR, "description": "Executable and arguments."},
+             "file": {**_STR, "description": "Optional output image path."}},
+            ("command",)))
+    if bool(getattr(cfg, "allow_subagents", False)) or broker:
+        schemas.append(_fn(
+            "task",
+            "Delegate a self-contained sub-question to a read-only subagent "
+            "and return its findings.",
+            {"content": {**_STR, "description": "The question for the "
+                         "subagent."}},
+            ("content",)))
+    if bool(getattr(cfg, "_interactive", False)):
+        schemas.append(_fn(
+            "question",
+            "Ask the user a clarifying question mid-task.",
+            {"content": {**_STR, "description": "The question to ask."}},
+            ("content",)))
+    has_root = bool(getattr(cfg, "_root", ""))
+    if has_root and bool(getattr(cfg, "use_memory", True)):
+        schemas.append(_fn(
+            "remember",
+            "Remember a durable project fact or convention for future runs.",
+            {"content": {**_STR, "description": "The fact to remember."}},
+            ("content",)))
+    if has_root and bool(getattr(cfg, "use_skills", True)):
+        schemas.append(_fn(
+            "skill",
+            "Run a saved project skill by name.",
+            {"name": {**_STR, "description": "The skill name."}},
+            ("name",)))
+    if has_root:
+        schemas.append(_fn(
+            "todo",
+            "Show or update the task checklist (one '- [ ]' / '- [x]' line per "
+            "item).",
+            {"content": {**_STR, "description": "Optional full checklist text."}}))
     schemas.append(_fn(
         "finish",
         "End the task. Call it once the work is done and verified, with a "
@@ -906,33 +980,20 @@ class _ModelIO:
     def _llm_native(self, messages, tools, max_tokens, cancel_event, valid,
                     turn) -> ModelTurn:
         from . import llm as llm_mod
-        from . import transport_anthropic
         client = self.client
-        cfg = self.cfg
-        client._check_budget()
         external = cancel_event if cancel_event is not None \
             else getattr(client, "cancel_event", None)
-        client._cancel.clear()
-        if client._token_set(external):
-            raise llm_mod.RunCancelledError(
-                "Cancelled before the request left; nothing was sent.")
-        msgs = [dict(m) for m in messages]
-        anthropic = transport_anthropic.is_anthropic_native(cfg)
-        if anthropic:
-            msgs = client._apply_outbound_guard(
-                {"messages": msgs}).get("messages", msgs)
-        prompt_est = llm_mod.estimate_messages(msgs, client.estimate_tokens)
-        with client._stats_lock:
-            client.stats["calls"] += 1
-        t0 = time.time()
+        # Stream live tokens & reasoning when a listener is attached (CORE-01).
+        stream = bool(getattr(client, "stream_callback", None)
+                      or getattr(client, "on_stream", None)
+                      or getattr(client, "on_stream_event", None))
         attempts = 0
         while True:
             attempts += 1
             try:
-                if anthropic:
-                    data = self._anthropic_request(msgs, tools, max_tokens)
-                else:
-                    data = self._openai_request(msgs, tools, max_tokens)
+                data = client.chat_turn(
+                    messages, tools=tools, max_tokens=max_tokens,
+                    cancel_event=external, stream=stream)
                 break
             except llm_mod._Transient as exc:
                 if attempts > 5:
@@ -943,163 +1004,27 @@ class _ModelIO:
                 client._sleep_cancelable(wait, cancel_event=external)
             except llm_mod.LLMError as exc:
                 if not isinstance(exc, (llm_mod.ContextOverflowError,
-                                        llm_mod.CancelledError)) \
+                                        llm_mod.CancelledError,
+                                        llm_mod.RunCancelledError,
+                                        llm_mod.BudgetExceeded)) \
                         and client._tools_rejected(exc):
                     client._native_ok = False
                     raise NativeUnsupported(str(exc)) from exc
                 raise
-        if anthropic:
-            parsed = transport_anthropic.parse_json_response(data)
-            content = parsed["text"]
-            calls = _calls_from_native(
-                [{"id": c["id"], "name": c["name"],
-                  "arguments": c["arguments_json"]}
-                 for c in parsed["tool_calls"]], valid, turn)
-            usage, finish, timings = parsed["usage"], parsed["finish_reason"], None
-        else:
-            try:
-                msg = data["choices"][0]["message"]
-                finish = data["choices"][0].get("finish_reason") or ""
-            except (KeyError, IndexError, TypeError, AttributeError) as exc:
-                raise llm_mod.LLMError(
-                    f"Unexpected response shape: {json.dumps(data)[:500]}") \
-                    from exc
-            content = llm_mod.extract_content(msg) if not msg.get("tool_calls") \
-                else (msg.get("content") or "")
-            calls = _calls_from_native(msg.get("tool_calls"), valid, turn)
-            usage, timings = data.get("usage") or {}, data.get("timings")
+        content = data.get("content") or ""
+        calls = _calls_from_native(data.get("tool_calls") or [], valid, turn)
+        usage = dict(data.get("usage") or {})
+        finish = data.get("finish_reason") or ""
         client.last_finish_reason = finish
         if calls and getattr(client, "_native_ok", None) is None:
             client._native_ok = True
-        out_text = content + "".join(json.dumps(c.arguments) for c in calls)
-        with contextlib.suppress(Exception):
-            client._account(usage, timings, time.time() - t0, prompt_est,
-                            out_text)
-        return ModelTurn(content=content, tool_calls=calls, usage=dict(usage),
-                         finish_reason=finish)
-
-    def _openai_request(self, msgs, tools, max_tokens) -> dict:
-        from . import llm as llm_mod
-        client, cfg = self.client, self.cfg
-        msgs = [dict(message) for message in msgs]
-        payload = {"model": getattr(client, "_wire_model", cfg.model),
-                   "messages": msgs,
-                   "max_tokens": max_tokens, "stream": False,
-                   "tools": tools, "tool_choice": "auto"}
-        with contextlib.suppress(Exception):
-            hosted, pinned = llm_mod._hosted_sampling(cfg)
-            omit = llm_mod._omit_hosted_temp(cfg, hosted, pinned)
-            temp = (pinned if pinned is not None
-                    else client._temp_override
-                    if client._temp_override is not None else cfg.temperature)
-            if not omit and not (client._provider().omit_temperature
-                                 and float(temp) < 1.0):
-                payload["temperature"] = temp
-            cap = getattr(cfg, "request_max_tokens_cap", 0) or 0
-            if cap and max_tokens > cap:
-                payload["max_tokens"] = cap
-            for k, v in (cfg.sampler or {}).items():
-                if k in llm_mod._PROTECTED_SAMPLER_KEYS:
-                    continue
-                if hosted and k in llm_mod._HOSTED_SAMPLING_KEYS:
-                    continue
-                payload[k] = v
-            from .llm.thinking_wire import (
-                build_thinking_wire_for_cfg,
-                strip_unsupported_thinking_fields,
-                thinking_level_is_set,
-            )
-            wire = None
-            if thinking_level_is_set(getattr(cfg, "thinking_level", "default")):
-                wire = build_thinking_wire_for_cfg(
-                    cfg, endpoint_kind="openai_chat")
-                want_off = wire.effective_level == "off"
-                if wire.chat_template_kwargs:
-                    current = payload.get("chat_template_kwargs")
-                    merged = dict(current) if isinstance(current, dict) else {}
-                    merged.update(wire.chat_template_kwargs)
-                    payload["chat_template_kwargs"] = merged
-                payload.update(wire.top_level)
-                if wire.strip_fields:
-                    payload = strip_unsupported_thinking_fields(
-                        payload,
-                        allowed_keys=set(wire.top_level)
-                        | ({"chat_template_kwargs"} if wire.chat_template_kwargs else set()),
-                        strip_fields=wire.strip_fields,
-                    )
-                if wire.prompt_suffix and msgs:
-                    llm_mod._append_message_text(
-                        msgs[-1], "\n\n" + wire.prompt_suffix)
-            else:
-                effort = llm_mod.resolve_effective_effort(
-                    cfg, inline_effort=getattr(client, "inline_effort", ""),
-                    cli_effort=getattr(client, "cli_effort", ""))
-                want_off = bool(getattr(cfg, "disable_thinking", False)
-                                or effort == "off")
-                if want_off:
-                    kwargs, top = llm_mod.thinking_off_fields(cfg)
-                else:
-                    kwargs, top = llm_mod.effort_transport_fields(cfg, effort)
-                if kwargs:
-                    current = payload.get("chat_template_kwargs")
-                    merged = dict(current) if isinstance(current, dict) else {}
-                    merged.update(kwargs)
-                    payload["chat_template_kwargs"] = merged
-                payload.update(top)
-                if want_off and msgs:
-                    suffix = llm_mod.thinking_suffix_for(cfg)
-                    if suffix:
-                        llm_mod._append_message_text(
-                            msgs[-1], "\n\n" + suffix)
-        with contextlib.suppress(Exception):
-            key = getattr(cfg, "prompt_cache_key", "") or ""
-            if key:
-                from .providers import cache_key, provider_for
-                key = cache_key(cfg)
-                if key and provider_for(cfg.base_url, cfg.model).cache_key_ok \
-                        and not llm_mod._is_local_server(cfg):
-                    payload["prompt_cache_key"] = key
-        r = client._post(payload)
-        try:
-            return r.json()
-        finally:
-            llm_mod._close(r)
-
-    def _anthropic_request(self, msgs, tools, max_tokens) -> dict:
-        from . import llm as llm_mod
-        from . import transport_anthropic
-        from .providers import cache_mode_for
-        client, cfg = self.client, self.cfg
-        cache_enabled = (cache_mode_for(cfg) == "explicit"
-                         and not client._cache_markers_rejected)
-        ttl = (getattr(cfg, "prompt_cache_ttl", "5m") or "5m").strip().lower()
-        if ttl not in ("5m", "1h"):
-            ttl = "5m"
-        temp = None
-        with contextlib.suppress(Exception):
-            hosted, pinned = llm_mod._hosted_sampling(cfg)
-            if not llm_mod._omit_hosted_temp(cfg, hosted, pinned):
-                temp = (pinned if pinned is not None
-                        else client._temp_override
-                        if client._temp_override is not None
-                        else cfg.temperature)
-                if client._provider().omit_temperature and float(temp) < 1.0:
-                    temp = None
-        # Extended thinking would require the signed thinking blocks of every
-        # earlier assistant turn to be sent back with the tool results; this
-        # loop does not carry them, so tool turns run with thinking off.
-        payload = transport_anthropic.build_payload(
-            cfg, msgs, max_tokens, stream=False, disable_thinking=True,
-            tools=tools, tool_choice=None, temperature=temp,
-            cache_enabled=cache_enabled, cache_ttl=ttl)
-        headers = transport_anthropic.build_headers(llm_mod._api_key(cfg),
-                                                    ttl=ttl)
-        r = client._anthropic_post(payload, headers, stream=False)
-        try:
-            return r.json()
-        finally:
-            llm_mod._close(r)
-
+        # Carry provider reasoning blocks (signed thinking) forward so the next
+        # tool turn can replay them (CORE-02 / ARCH-12).
+        mt = ModelTurn(content=content, tool_calls=calls, usage=usage,
+                       finish_reason=finish)
+        mt.reasoning_items = list(
+            getattr(client, "last_reasoning_items", None) or [])
+        return mt
 
 # =========================================================================
 # Deterministic gates
@@ -1349,6 +1274,18 @@ class _ToolRunner:
         if not file:
             return ToolOutcome("ERROR: read needs a `file`. Use `grep`, `find` "
                                "or `outline` to locate code first.", ok=False)
+        # External-path support (v0.8.5): an ABSOLUTE path routes through the
+        # CAT_EXTERNAL_READ authorization flow; a relative `..` traversal stays
+        # with the workspace's own containment refusal.
+        if tools_mod._is_external_read_candidate(file) \
+                and Path(file).expanduser().is_absolute():
+            start = _as_int(_arg(args, "start_line", "start", default=1), 1)
+            end = _as_int(_arg(args, "end_line", "end", default=0), 0)
+            max_lines = max(1, _as_int(
+                getattr(self.cfg, "max_read_lines", 200), 200))
+            obs = tools_mod._external_read(
+                self.index, self.cfg, file, start, end, max_lines)
+            return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
         try:
             text = self.ws.read(file)
         except PathRefused as exc:
@@ -1563,6 +1500,15 @@ class _ToolRunner:
             return ToolOutcome("ERROR: write_file needs a `file`.", ok=False)
         if "content" not in args:
             return ToolOutcome("ERROR: write_file needs `content`.", ok=False)
+        # External-path support (v0.8.5): an ABSOLUTE path routes through the
+        # CAT_EXTERNAL_WRITE authorization + diff flow; a relative `..`
+        # traversal stays with the workspace's own containment refusal.
+        if tools_mod._is_external_write_candidate(file) \
+                and Path(file).expanduser().is_absolute():
+            obs = tools_mod._external_write(
+                self.index, self.cfg, file, _as_text(args.get("content")),
+                verb="write", dry_run=not self.ws.apply)
+            return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
         blocked = self._allowlist_error(file)
         if blocked:
             return ToolOutcome(blocked, ok=False)
@@ -1893,6 +1839,100 @@ class _ToolRunner:
             _as_text(_arg(args, "size")))
         return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
 
+    # -------------------------------------------------- broker/web parity
+    def _t_web_search(self, args: dict) -> ToolOutcome:
+        query = _as_text(_arg(args, "query", "pattern")).strip()
+        if not query:
+            return ToolOutcome("ERROR: web_search needs a `query`.", ok=False)
+        obs = tools_mod.web_search(self.cfg, query)
+        return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
+
+    def _t_fetch_url(self, args: dict) -> ToolOutcome:
+        url = _as_text(_arg(args, "url", "pattern")).strip()
+        if not url:
+            return ToolOutcome("ERROR: fetch_url needs a `url`.", ok=False)
+        obs = tools_mod.fetch_url(self.cfg, url)
+        return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
+
+    def _t_browser(self, args: dict) -> ToolOutcome:
+        command = _as_text(_arg(args, "command", "url")).strip()
+        if not command:
+            return ToolOutcome("ERROR: browser needs a `command` (URL or a "
+                               "command that prints one).", ok=False)
+        obs = tools_mod.tool_browser(
+            self.index, self.cfg, self.client, command,
+            _as_text(_arg(args, "pattern")))
+        return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
+
+    def _t_screenshot(self, args: dict) -> ToolOutcome:
+        command = _as_text(_arg(args, "command")).strip()
+        if not command:
+            return ToolOutcome("ERROR: screenshot needs a `command`.", ok=False)
+        obs = tools_mod.tool_screenshot(
+            self.index, self.cfg, self.client, command,
+            _as_text(_arg(args, "file", "path")))
+        return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
+
+    def _t_task(self, args: dict) -> ToolOutcome:
+        brief = _as_text(_arg(args, "content", "question")).strip()
+        if not brief:
+            return ToolOutcome("ERROR: task needs `content`.", ok=False)
+        try:
+            from . import subagent
+            obs = subagent.tool_task(self.index, self.cfg, self.client, brief,
+                                     parent=self.agent)
+        except Exception as exc:
+            return ToolOutcome(
+                f"ERROR: task failed ({type(exc).__name__}: {str(exc)[:200]}).",
+                ok=False)
+        return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
+
+    def _t_question(self, args: dict) -> ToolOutcome:
+        text = _as_text(_arg(args, "content", "question")).strip()
+        if not text:
+            return ToolOutcome("ERROR: question needs `content`.", ok=False)
+        try:
+            from . import steering as steering_mod
+            answer = steering_mod.terminal_question(text)
+        except Exception:
+            answer = ""
+        if not answer:
+            return ToolOutcome(
+                "No answer given; state the ambiguity and take the safest "
+                "reading.", ok=False)
+        return ToolOutcome(f"User answered: {answer}")
+
+    def _t_skill(self, args: dict) -> ToolOutcome:
+        name = _as_text(_arg(args, "name", "symbol")).strip()
+        if not name:
+            return ToolOutcome("ERROR: skill needs a `name`.", ok=False)
+        try:
+            from . import skills
+            obs = skills.tool_skill(self.index, self.cfg, name)
+        except Exception as exc:
+            return ToolOutcome(
+                f"ERROR: skill failed ({type(exc).__name__}: {str(exc)[:200]}).",
+                ok=False)
+        return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
+
+    def _t_remember(self, args: dict) -> ToolOutcome:
+        content = _as_text(_arg(args, "content")).strip()
+        if not content:
+            return ToolOutcome("ERROR: remember needs `content`.", ok=False)
+        try:
+            from . import memory
+            obs = memory.tool_remember(self.index, self.cfg, content)
+        except Exception as exc:
+            return ToolOutcome(
+                f"ERROR: remember failed ({type(exc).__name__}: "
+                f"{str(exc)[:200]}).", ok=False)
+        return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
+
+    def _t_todo(self, args: dict) -> ToolOutcome:
+        content = _as_text(_arg(args, "content")).strip()
+        obs = tools_mod.tool_todo(self.index, self.cfg, content)
+        return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
+
     def _t_finish(self, args: dict) -> ToolOutcome:
         summary = _as_text(_arg(args, "summary", "message", "result")).strip()
         return ToolOutcome("Finished.", finish=True, summary=summary)
@@ -2190,6 +2230,25 @@ class _Loop:
             return STOP_TOKENS
         return ""
 
+    def _inject_steering(self) -> None:
+        """Deliver mid-run steering notes before the next model call (CORE-04).
+
+        Notes are appended as a fresh user turn so the server's cached prefix
+        (system prompt + first user turn + prior turns) survives untouched, and
+        a `steer` event is emitted for the GUI/TUI.
+        """
+        from . import steering as steering_mod
+        notes = steering_mod.drain(getattr(self.cfg, "_steer", None))
+        if not notes:
+            return
+        for note in notes:
+            self.messages.append({
+                "role": "user",
+                "content": (f"[The USER says, mid-task: {note}  -- follow "
+                            "this over your earlier plan.]"),
+            })
+            self.emit("steer", turn=self.result.turns, chars=len(note))
+
     # -------------------------------------------------------------- run
     def run(self) -> InterleavedResult:
         res = self.result
@@ -2207,6 +2266,7 @@ class _Loop:
             if stop:
                 break
             self._fold_if_needed()
+            self._inject_steering()
             self.model_calls += 1
             res.turns += 1
             try:

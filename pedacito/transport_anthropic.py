@@ -416,8 +416,12 @@ def build_payload(cfg, messages: list[dict], max_tokens: int, *,
         if budget > 0 and max_tokens <= budget:
             max_tokens = budget + 1
 
+    # Thinking is only "on" for tool-choice purposes when it is actually
+    # ENABLED: `{"type": "disabled"}` must never downgrade a forced tool
+    # choice to auto, and must never strip temperature (ARCH-13).
+    thinking_on = isinstance(thinking, dict) and thinking.get("type") == "enabled"
     anthropic_tools, anthropic_choice = translate_tools(
-        tools, tool_choice, thinking_on=thinking is not None)
+        tools, tool_choice, thinking_on=thinking_on)
 
     body: dict = {
         "model": model if model is not None else getattr(cfg, "model", "") or "",
@@ -433,6 +437,8 @@ def build_payload(cfg, messages: list[dict], max_tokens: int, *,
         body["tool_choice"] = anthropic_choice
     if thinking is not None:
         body["thinking"] = thinking
+        if not thinking_on and temperature is not None:
+            body["temperature"] = temperature
     elif temperature is not None:
         body["temperature"] = temperature
     return body
