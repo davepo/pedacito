@@ -761,7 +761,10 @@ def load(root: Path | None = None, explicit: Path | None = None,
         prov = providers_mod.provider_for(cfg.base_url, cfg.model)
     except Exception:
         prov = None
-    if prov is not None:
+    # Provider-table quirks describe HOSTED APIs only: a local server that
+    # happens to serve a claude/deepseek-named GGUF keeps its local defaults
+    # (ARCH-09 -- a tunneled self-hosted GPU is not api.anthropic.com).
+    if prov is not None and remote:
         if prov.json_mode and cfg.sources.get("json_mode") == "default":
             cfg.json_mode = prov.json_mode
             cfg._hosted_server = True
@@ -780,9 +783,14 @@ def load(root: Path | None = None, explicit: Path | None = None,
     # filled; any explicit price_* wins. Local servers stay at 0.
     _endpoints.fill_default_prices(cfg)
 
+    # The DeepSeek json_mode downgrade is a MODEL quirk (DeepSeek-trained
+    # models reject json_schema even when served locally), but the hosted
+    # flag is an ENDPOINT property: a local DeepSeek GGUF is not hosted
+    # (ARCH-09). Only a non-local endpoint sets _hosted_server here.
     if (remote or deepseek) and cfg.sources.get("json_mode") == "default":
         cfg.json_mode = "object"
-        cfg._hosted_server = True
+        if remote:
+            cfg._hosted_server = True
         cfg.sources["json_mode"] = (
             "auto-detected hosted API "
             f"({host or cfg.model}); set json_mode explicitly to override")
@@ -793,7 +801,8 @@ def load(root: Path | None = None, explicit: Path | None = None,
               "produce valid JSON'. Set json_mode explicitly to override.",
               file=sys.stderr)
         cfg.json_mode = "object"
-        cfg._hosted_server = True
+        if remote:
+            cfg._hosted_server = True
 
     # Hosted thinking models (e.g. dashscope Qwen) cut a single reply off near
     # 8k tokens despite a huge context window; default max_output_tokens to
@@ -832,6 +841,7 @@ def load(root: Path | None = None, explicit: Path | None = None,
         has_explicit_budget = any(
             _budgets._is_explicit_limit(
                 cfg.sources.get(field, "default"))
+            or str(cfg.sources.get(field, "default")).startswith("model card")
             for field in budget_fields)
         if has_explicit_budget:
             for warning in _budgets.budget_warnings(cfg):

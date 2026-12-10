@@ -120,7 +120,8 @@ def _guess_tier(name: str, body: dict) -> str | None:
     # local-only pool. An explicit local base_url decides; with no base_url
     # the name heuristic still stands (the config's fallback may be remote).
     base = str(body.get("base_url", "") or "")
-    remote = not base or not _endpoint_is_local(base)
+    remote = not base or not _endpoint_is_local(
+        base, str(body.get("provider", "") or ""))
     if is_local_moe(model=body.get("model"), provider=body.get("provider"),
                     profile=name, base_url=base):
         return "local-moe"
@@ -334,7 +335,7 @@ def is_local_moe(cfg=None, model=None, provider=None, base_url=None,
         return True
     local = True
     if base_s:
-        local = _endpoint_is_local(base_s)
+        local = _endpoint_is_local(base_s, provider_s)
     if not local:
         return False
     return any(p.search(model_s) for p in _LOCAL_MOE_PATTERNS)

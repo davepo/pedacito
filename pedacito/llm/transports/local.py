@@ -111,16 +111,50 @@ class _LocalTransportMixin:
             _close(r)
 
     def _kv_persist_enabled(self) -> bool:
-        """Whether persistent slot KV-cache save/restore applies to this client."""
-        return (bool(getattr(self.cfg, "kv_cache_persist", False))
-                and _is_local_server(self.cfg))
+        """Whether persistent slot KV-cache save/restore applies to this client.
+
+        The ``/slots`` save/restore API is llama.cpp-specific: identified
+        non-llama.cpp runtimes (Ollama, LM Studio, vLLM, MLX, Lemonade, ...)
+        are never probed. A generic/unknown local endpoint is assumed to be
+        llama.cpp (the reference server for this API); the once-per-cold-prefix
+        restore guard bounds any mistaken probe to a single request.
+        """
+        if not bool(getattr(self.cfg, "kv_cache_persist", False)):
+            return False
+        if not _is_local_server(self.cfg):
+            return False
+        kind = str(getattr(self.cfg, "server_kind", "") or "").strip().lower()
+        if not kind:
+            try:
+                from ... import servers
+                kind = str(servers._kind_for(
+                    "", str(getattr(self.cfg, "provider", "") or ""),
+                    str(getattr(self.cfg, "base_url", "") or "")) or "").lower()
+            except Exception:
+                kind = ""
+        return kind in ("", "custom", "local", "llama-server", "llamacpp",
+                        "llama.cpp", "llama-cpp")
+
+    def _slot_prefix_sha(self, messages: list[dict]) -> str:
+        """Model-scoped canonical prefix digest for slot cache files.
+
+        Two models sharing the same ``messages[:2]`` prefix must never restore
+        each other's KV files, so the model id is mixed into the digest while
+        the on-disk filename stays the safe pure-hex ``<sha[:16]>.bin``.
+        """
+        from ... import kv_persist
+        return kv_persist.model_scoped_prefix_sha(
+            kv_persist.prefix_hash(messages),
+            str(getattr(self.cfg, "model", "") or ""))
 
     def _slot_cache_restore(self, messages: list[dict]) -> None:
         """Best-effort restore of a saved llama.cpp slot KV cache (opt-in).
 
-        No-op unless `kv_cache_persist` is on and the endpoint is local; the
-        HTTP call is time-boxed and a server without the slot API is silently
-        skipped. Never mutates `messages` and never raises.
+        No-op unless `kv_cache_persist` is on and the endpoint is a llama.cpp
+        local server; the HTTP call is time-boxed and a server without the
+        slot API is silently skipped. Restores at most once per cold prefix
+        per client: on Turn 2+ the slot is already warm in VRAM and a stale
+        disk restore would clobber it. Never mutates `messages`, never raises.
         """
         if not self._kv_persist_enabled():
             return
@@ -128,10 +162,18 @@ class _LocalTransportMixin:
             return
         try:
             from ... import kv_persist
+            sha = self._slot_prefix_sha(messages)
+            seen = getattr(self, "_kv_restored_prefixes", None)
+            if seen is None:
+                seen = set()
+                self._kv_restored_prefixes = seen
+            if sha in seen:
+                return
+            seen.add(sha)
             kv_persist.restore_slot_cache(
                 self.cfg.base_url, backend="llamacpp",
                 model_id=str(getattr(self.cfg, "model", "") or ""),
-                prefix_sha=kv_persist.prefix_hash(messages),
+                prefix_sha=sha,
                 headers=self.headers, timeout=5.0)
         except Exception:
             pass
@@ -147,7 +189,7 @@ class _LocalTransportMixin:
             kv_persist.save_slot_cache(
                 self.cfg.base_url, backend="llamacpp",
                 model_id=str(getattr(self.cfg, "model", "") or ""),
-                prefix_sha=kv_persist.prefix_hash(messages),
+                prefix_sha=self._slot_prefix_sha(messages),
                 headers=self.headers, timeout=5.0)
         except Exception:
             pass

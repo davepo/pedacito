@@ -121,7 +121,7 @@ def _card_missing_temperatures(card) -> bool:
     if not url:
         return False
     from .config import _endpoint_is_local
-    if not _endpoint_is_local(url):
+    if not _endpoint_is_local(url, str(card.get("provider") or "")):
         return False
     choices = card.get("choices")
     return (isinstance(choices, dict)
@@ -147,7 +147,8 @@ def card_meta(card: dict | None) -> dict:
     age_days = int((time.time() - ts) / 86400) if ts else 0
     at = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""
     stale = (age_days > CARD_TTL_DAYS or card.get("version") != CARD_VERSION
-             or _card_missing_temperatures(card))
+             or _card_missing_temperatures(card)
+             or bool(card.get("_fingerprint_drift")))
     measured = card.get("measured") or {}
     score = float(measured.get("overall") or 0.0)
     is_image = _card_is_image(card)
@@ -213,6 +214,63 @@ def _refilter_saved_cards() -> dict:
     return data
 
 
+def card_fingerprint(info: dict | None = None, cfg=None) -> dict:
+    """The served artifact's identity: file size, server context length,
+    model digest and quantization -- whatever is actually known (ARCH-25).
+
+    ``info`` is live server metadata (``client.model_info()``); ``cfg`` only
+    contributes the file size / digest / quant the config already carries.
+    The client's ``context_tokens`` budget is deliberately NOT a fingerprint
+    field: auto-fit may shrink it without the served model changing at all.
+    """
+    info = info if isinstance(info, dict) else {}
+
+    def _int(value) -> int:
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    fp: dict = {}
+    size = _int(info.get("size_bytes"))
+    if size <= 0 and cfg is not None:
+        size = _int(getattr(cfg, "model_size_bytes", 0))
+    if size > 0:
+        fp["size_bytes"] = size
+    ctx = _int(info.get("context_length"))
+    if ctx > 0:
+        fp["context_length"] = ctx
+    digest = str(info.get("digest") or info.get("model_digest") or "").strip()
+    if not digest and cfg is not None:
+        digest = str(getattr(cfg, "model_digest", "") or "").strip()
+    if digest:
+        fp["model_digest"] = digest
+    quant = str(info.get("quantization") or info.get("quant") or "").strip()
+    if not quant and cfg is not None:
+        quant = str(getattr(cfg, "model_quant", "") or "").strip()
+    if quant:
+        fp["quantization"] = quant.lower()
+    return fp
+
+
+def fingerprint_drift(card, info: dict | None = None, cfg=None) -> list[str]:
+    """Fingerprint fields where current evidence contradicts the saved card.
+
+    Empty for a card without a fingerprint (pre-WP-9006 cards stay valid) and
+    whenever either side is unknown -- a missing reader is never a change.
+    A non-empty result means the card measured a DIFFERENT artifact (another
+    quant, a re-pulled digest, a resized server window) and must not steer
+    budgets until re-calibration.
+    """
+    fp = (card or {}).get("fingerprint") if isinstance(card, dict) else None
+    if not isinstance(fp, dict) or not fp:
+        return []
+    now = card_fingerprint(info, cfg)
+    return [key for key in ("size_bytes", "context_length", "model_digest",
+                            "quantization")
+            if fp.get(key) and now.get(key) and fp[key] != now[key]]
+
+
 def load(cfg, allow_stale: bool = False) -> dict | None:
     """The saved card for the configured server+model, or None when there is
     none, it is from an unknown card version, or it has expired. A v1 card is
@@ -222,6 +280,12 @@ def load(cfg, allow_stale: bool = False) -> dict | None:
     if not isinstance(card, dict) or card.get("version") not in (1, CARD_VERSION):
         return None
     card["_needs_recalibrate"] = card.get("version") != CARD_VERSION
+    # ARCH-25: fingerprint stale invalidation -- a card whose served artifact
+    # changed (quant re-pull, digest, server num_ctx) is shown but not applied.
+    drift = fingerprint_drift(card, cfg=cfg)
+    if drift:
+        card["_needs_recalibrate"] = True
+        card["_fingerprint_drift"] = drift
     age_days = (time.time() - float(card.get("ts", 0))) / 86400
     if age_days > CARD_TTL_DAYS and not allow_stale:
         return None
@@ -302,6 +366,64 @@ def calibration_map(cfg) -> dict:
     return dict(out)
 
 
+def _soft_apply_arch_defaults(cfg) -> None:
+    """ARCH-26: an uncalibrated LOCAL model still gets its family's recommended
+    temperatures and sampler instead of the stale universal greedy defaults.
+
+    Only settings left at their BUILT-IN defaults are filled -- a config-file
+    value, an explicit per-profile key, an env var or a CLI flag always wins
+    (stricter than the calibrated-card fill, which may replace universal-level
+    file defaults). No card is created: calibration stays the only writer of
+    model_cards.json, and auto_fit still owns the context window.
+    """
+    try:
+        from .config import _endpoint_is_local, is_hosted
+        base_url = str(getattr(cfg, "base_url", "") or "")
+        provider = str(getattr(cfg, "provider", "") or "")
+        if is_hosted(cfg) or not _endpoint_is_local(base_url, provider):
+            return
+        model = str(getattr(cfg, "model", "") or "")
+        if not model.strip():
+            return
+        entry = arch_defaults.match_arch(model)
+        if entry is None:
+            return
+        sources = getattr(cfg, "sources", None)
+        if not isinstance(sources, dict):
+            sources = {}
+            cfg.sources = sources
+
+        def unset(name: str) -> bool:
+            return sources.get(name, "default") == "default"
+
+        # The family's thinking default decides the temperature pair, unless
+        # the user already spelled a thinking level / disable switch.
+        spec = arch_defaults.arch_thinking_spec(model) or {}
+        default_level = str(spec.get("default") or "").strip().lower()
+        thinking_enabled = default_level not in ("", "off", "none")
+        if not unset("thinking_level"):
+            level = str(getattr(cfg, "thinking_level", "") or "").lower()
+            thinking_enabled = level not in ("", "default", "off", "none")
+        elif not unset("disable_thinking"):
+            thinking_enabled = not bool(getattr(cfg, "disable_thinking", False))
+        temp, answer, sampler = arch_defaults.recommended_temperatures(
+            entry, thinking_enabled=thinking_enabled,
+            tier=str(getattr(cfg, "active_tier", "")
+                     or getattr(cfg, "tier", "") or ""))
+        provenance = f"arch library ({entry['family']})"
+        if unset("temperature"):
+            cfg.temperature = temp
+            sources["temperature"] = provenance
+        if unset("temperature_answer"):
+            cfg.temperature_answer = answer
+            sources["temperature_answer"] = provenance
+        if sampler and unset("sampler"):
+            cfg.sampler = dict(sampler)
+            sources["sampler"] = provenance
+    except Exception:
+        pass                    # best-effort: never break a run over defaults
+
+
 def apply(cfg) -> dict | None:
     """Attach the card to `cfg` and let its choices fill settings the user
     left at their built-in defaults. Returns the card (or None)."""
@@ -319,6 +441,9 @@ def apply(cfg) -> dict | None:
         card = None
     cfg._card = card
     if not card:
+        # ARCH-26: no card yet -- the family library still soft-fills the
+        # sampler/temperature defaults for a local model (never hosted).
+        _soft_apply_arch_defaults(cfg)
         return None
     if card.get("modality") == "image":
         return None
@@ -349,12 +474,30 @@ def apply(cfg) -> dict | None:
     card_provenance = f"model card ({family})" if family else "model card"
 
     for name in ("best_of", "verify_answer", "fold_tail_steps", "plan_threshold",
-                 "tool_mode", "disable_thinking", "step_reasoning_first",
-                 "fewshot_steps", "fuzzy_match", "edit_style", "edit_mode",
-                 "incremental_edit_loop"):
+                 "tool_mode", "disable_thinking", "thinking_level",
+                 "step_reasoning_first", "fewshot_steps", "fuzzy_match",
+                 "edit_style", "edit_mode", "incremental_edit_loop"):
         if name in ch and unset(name):
             setattr(cfg, name, ch[name])
             sources[name] = "model card"
+    # ARCH-25: the card's execution-mode verdict fills an untouched default,
+    # but a local model only interleaves when its band agrees with the auto
+    # resolver (15b-39b / 40b+ / hosted / local-MoE): tiny/small/medium stay
+    # on the two_phase ladder even when their native channel measured well.
+    if "execution_mode" in ch and unset("execution_mode"):
+        want_mode = str(ch["execution_mode"])
+        allow = want_mode == "two_phase"
+        if not allow and want_mode == "interleaved":
+            try:
+                from . import tiers
+                band = tiers.resolve_model_band(cfg, card=card)
+                allow = (band.band in ("15b-39b", "40b+", "hosted")
+                         or band.legacy_tier == "local-moe")
+            except Exception:
+                allow = False
+        if allow:
+            cfg.execution_mode = want_mode
+            sources["execution_mode"] = "model card"
     # Specialty tags fill the same way: an explicit list always wins, the
     # card only tags a profile the user left untagged.
     if "specialties" in ch and unset("specialties"):
@@ -1801,7 +1944,13 @@ def choose(measured: dict, hosted: bool) -> dict:
     hon = measured.get("honesty", 0.0)
     needle = measured.get("needle", 0.0)
     cont = measured.get("continuation", 0.0)
-    overall = (2 * tc + js + 2 * ed + ins + hon + needle) / 8.0
+    if measured.get("needle_probed") is False:
+        # ARCH-25: a --quick card never ran the long-context needle. Score
+        # only the arms actually measured instead of crediting a fake 1.0
+        # that inflated the overall (and the pack/verify choices with it).
+        overall = (2 * tc + js + 2 * ed + ins + hon) / 7.0
+    else:
+        overall = (2 * tc + js + 2 * ed + ins + hon + needle) / 8.0
     measured["overall"] = round(overall, 2)
     pack = "full" if overall >= 0.8 else "small" if overall >= 0.55 else "tiny"
     # Small local windows cannot afford the ~3K-token "full" prompt pack (nor
@@ -1878,6 +2027,33 @@ def choose(measured: dict, hosted: bool) -> dict:
     if measured.get("thinking_on_ok", 1.0) < 0.5 \
             and measured.get("thinking_off_ok", 0.0) >= 0.5:
         ch["disable_thinking"] = True
+        # ARCH-25: the canonical knob is thinking_level; disable_thinking
+        # stays alongside it for legacy readers (scorecard, old configs).
+        ch["thinking_level"] = "off"
+    elif measured.get("thinking_on_ok", 0.0) >= 0.5 \
+            and measured.get("thinking_off_ok", 1.0) < 0.5:
+        # The mirror verdict: thinking-on usable, thinking-off broken.
+        ch["thinking_level"] = "on"
+    # ARCH-25: unified execution-mode verdict from the same tool evidence
+    # the auto resolver reads (budgets.resolve_execution_mode). `apply()`
+    # only fills it when the user left execution_mode at its default, and
+    # the conservative band gate there keeps tiny/small/medium local models
+    # on the two_phase ladder.
+    native_score = measured.get("tool_choice_native")
+    try:
+        native_strong = (native_score is not None
+                         and float(native_score) >= 0.85)
+    except (TypeError, ValueError):
+        native_strong = False
+    if tool_mode == "grammar" and not native_strong:
+        # A grammar-only card never interleaves: that engine has no grammar
+        # fallback (same rule as budgets._grammar_only_card, hosted too).
+        ch["execution_mode"] = "two_phase"
+    elif hosted or (tool_mode == "native"
+                    and (native_score is None or native_strong)):
+        ch["execution_mode"] = "interleaved"
+    else:
+        ch["execution_mode"] = "two_phase"
     if not hosted:
         ch["best_of"] = 2 if overall < 0.5 else 1
         ch["fold_tail_steps"] = 2 if overall < 0.55 else 3 if overall < 0.8 else 5
@@ -2035,10 +2211,13 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         str(getattr(cfg, "base_url", "") or ""),
         str(getattr(cfg, "provider", "") or ""))
     # The base-architecture recommendation applies to LOCAL models only; a
-    # hosted API keeps its provider-table defaults.
-    allow_hf = bool(getattr(cfg, "auto_refresh_model_catalog", True))
+    # hosted API keeps its provider-table defaults. The HuggingFace fallback
+    # obeys the catalog opt-out (env PEDACITO_AUTO_REFRESH_MODEL_CATALOG +
+    # cfg.auto_refresh_model_catalog), not just the cfg flag.
+    from . import model_catalog
+    allow_hf = model_catalog.catalog_enabled(cfg)
     arch = None if hosted else arch_defaults.match_arch(
-        cfg.model, info=info, allow_hf_lookup=allow_hf)
+        cfg.model, info=info, allow_hf_lookup=allow_hf, cfg=cfg)
     local_moe = not hosted and is_local_moe(cfg)
     arch_ctx = 0
     if arch is not None:
@@ -2225,9 +2404,13 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         # never breaks the rest of the suite.
         try:
             from . import profiler
+            # ARCH-25: the specific-first override table (qwen3-coder,
+            # gemma-4, granite-3.2/4, lfm2.5-thinking) wins over the raw
+            # family entry, whose patterns span a thinking generation.
             thinking_fields = profiler.probe_thinking_control(
-                client, cfg,
-                arch_spec=arch.get("thinking_spec") if arch is not None else None)
+                client, cfg, server_metadata=info,
+                arch_spec=arch_defaults.arch_thinking_spec(cfg.model,
+                                                           info=info))
             say(f"  thinking         {thinking_fields.get('thinking_mode')}"
                 + (" (verified)" if thinking_fields.get("thinking_verified")
                    else ""))
@@ -2259,6 +2442,7 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
                         f"retrying at {nxt:,}")
                     window = nxt
                 final_ctx = window
+                measured["needle_probed"] = True
             finally:
                 cfg.context_tokens = saved_ctx
             caps = _t_capabilities(client, cfg)
@@ -2267,7 +2451,10 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
                 f"{k}={'?' if v is None else 'yes' if v else 'no'}"
                 for k, v in caps.items()))
         else:
-            measured["needle"] = 1.0
+            # ARCH-25: --quick skips the long-context needle. The old fake
+            # `needle = 1.0` inflated the overall score of every quick card;
+            # record it as unprobed and let choose() score the measured arms.
+            measured["needle_probed"] = False
     finally:
         cfg.context_tokens = saved_probe_ctx
     # Size and context are metadata, not probes: a --quick card carries them too.
@@ -2406,10 +2593,490 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
     card = {"version": CARD_VERSION, "key": card_key(cfg), "ts": time.time(),
             "model": cfg.model, "url": cfg.base_url, "measured": measured,
             "choices": choices, "notes": combined_notes[:12], "repeats": repeats,
-            "seconds": round(time.time() - t0, 1)}
+            "seconds": round(time.time() - t0, 1),
+            "fingerprint": card_fingerprint(info, cfg)}
+    # ARCH-25: the full suite does not re-measure prefill/decode split or KV
+    # prefix reuse; keep a previous Tier-0 micro card's speeds when it
+    # fingerprinted the SAME artifact (a drifted one measured another model).
+    try:
+        old = _load_all().get(card_key(cfg))
+        if isinstance(old, dict) and not fingerprint_drift(old, info, cfg):
+            old_m = old.get("measured") or {}
+            for key in ("prefill_tok_per_s", "decode_tok_per_s",
+                        "kv_cache_hit_ok", "interleaved_ok"):
+                if key in old_m and key not in measured:
+                    measured[key] = old_m[key]
+    except Exception:
+        pass
     if thinking_fields:
         card.update(thinking_fields)
     return card
+
+
+# ------------------------------------------------- Tier-0 micro-calibration
+# ARCH-25: the full suite above is a manual, minutes-long calibration. Tier-0
+# is the automatic seconds-long probe for an unseen local model: server
+# metadata, tokenizer ratio, prefill vs decode speed, KV prefix reuse, the
+# thinking toggle, native-tool readiness and one edit-format sanity call.
+# Every probe is best-effort -- an offline or mocked client yields partial
+# fields, never an exception -- and nothing here mutates cfg.
+
+_MICRO_CPT_TEXT = (
+    "def is_leech(self, lapses):\n    return lapses >= 8\n\n"
+    "def next_due(self):\n    return self.queue[0]\n\n"
+    "class Scheduler:\n    def __init__(self, threshold=8):\n"
+    "        self.threshold = threshold\n        self.queue = []\n"
+    "    def push(self, item):\n        self.queue.append(item)\n"
+    "    def pop(self):\n        return self.queue.pop(0)\n")
+
+_MICRO_SPEED_TEXT = (
+    "You are reviewing a small Python module. Read it carefully.\n\n"
+    + _MICRO_CPT_TEXT * 6
+    + "\nThe module schedules retry lapses against a threshold. Keep the "
+    "public API stable: is_leech, next_due, push and pop must keep their "
+    "signatures. The queue is a plain list and order matters.")
+
+
+def _micro_chat(client, messages: list, max_tokens: int):
+    """One bounded probe call: ``complete_once`` when the client has it
+    (exactly one HTTP request, no retry/continuation), else a plain
+    non-stream chat with thinking off."""
+    if hasattr(client, "complete_once"):
+        return client.complete_once(messages, max_tokens, stream=False,
+                                    disable_thinking=True)
+    return client.chat(messages, max_tokens=max_tokens, stream=False,
+                       disable_thinking=True)
+
+
+def _micro_timing(client) -> dict:
+    """A snapshot of the client's last-call timing, tolerant of test doubles
+    that expose neither ``timing_record()`` nor the raw attributes."""
+    rec = None
+    try:
+        if hasattr(client, "timing_record"):
+            rec = client.timing_record()
+    except Exception:
+        rec = None
+    src = rec if rec is not None else client
+
+    def _f(name) -> float:
+        try:
+            return float(getattr(src, name, 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    started = _f("request_started_at")
+    first = _f("first_token_at")
+    ttft = first - started if (started > 0 and first > started) else 0.0
+    return {
+        "timings": dict(getattr(src, "last_timings", {}) or {}),
+        "prompt_tokens": int(_f("prompt_tokens")
+                             or _f("last_prompt_tokens")),
+        "completion_tokens": int(_f("completion_tokens")
+                                 or _f("last_completion_tokens")),
+        "elapsed_s": _f("elapsed_s") or _f("last_elapsed_s"),
+        "ttft_s": ttft,
+        "stream_tok_per_s": _f("stream_tok_per_s")
+        or _f("last_stream_tok_per_s"),
+        "chars_per_token": _f("chars_per_token"),
+    }
+
+
+def _micro_speeds(t: dict) -> tuple[float, float]:
+    """(prefill tok/s, decode tok/s) from one timing snapshot: server timings
+    first (llama.cpp ``timings``), then TTFT / stream / usage fallbacks."""
+    timings = t.get("timings") or {}
+
+    def _f(key) -> float:
+        try:
+            return float(timings.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    prefill = _f("prompt_per_second")
+    if prefill <= 0 and t["prompt_tokens"] > 0 and t["ttft_s"] > 0.01:
+        prefill = t["prompt_tokens"] / t["ttft_s"]
+    decode = _f("predicted_per_second") or t["stream_tok_per_s"]
+    if decode <= 0 and t["completion_tokens"] > 1 and t["elapsed_s"] > 0:
+        decode = t["completion_tokens"] / t["elapsed_s"]
+    return round(prefill, 1), round(decode, 1)
+
+
+def _micro_kv_hit(t1: dict, t2: dict) -> bool | None:
+    """Whether the second call reused the first call's KV prefix.
+
+    llama.cpp ``timings.prompt_n`` counts the tokens actually processed: a
+    warm slot processes only the new suffix. Without server timings, a
+    halved time-to-first-token on the identical prefix is the fallback
+    signal. Neither available -> None (unknown, never a fake verdict).
+    """
+    if not t1:
+        return None
+
+    def _n(t) -> int:
+        try:
+            return int((t.get("timings") or {}).get("prompt_n") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    n1, n2 = _n(t1), _n(t2)
+    if n1 > 0 and n2 > 0:
+        return n2 <= n1 * 0.5
+    if t1["ttft_s"] > 0.05 and t2["ttft_s"] > 0:
+        return t2["ttft_s"] <= t1["ttft_s"] * 0.5
+    return None
+
+
+def _micro_tool_probe(client, cfg) -> tuple[dict, bool]:
+    """One gather scenario through the JSON grammar, then -- when the client
+    supports the native channel -- the same scenario natively. Records
+    ``interleaved_ok`` only from a real native attempt. Returns ``(scores,
+    contacted)``; ``contacted`` is True only when a chat actually reached the
+    server (so an unreachable client never inflates the micro-probe count)."""
+    schema = _step_schema(cfg)
+    task, extra, ok = _SCENARIOS[0]
+    msgs = [{"role": "system", "content": _gather_system(cfg)},
+            {"role": "user", "content":
+             f"PROJECT MAP\n\n{_MAP}\n\nTASK\n{task}\n\n"
+             "[Next action? No lookup limit -- choose 'done' once the "
+             "task is covered.]"}] + list(extra)
+    budget = _probe_step_budget(cfg)
+    out: dict = {}
+    contacted = False
+
+    def _score(step) -> tuple[float, float]:
+        if isinstance(step, dict) and step.get("action"):
+            return (1.0 if step["action"] in ok else 0.0), 1.0
+        return 0.0, 0.0
+
+    try:
+        step = client.chat_json(msgs, schema, budget, disable_thinking=True)
+        out["tool_choice"], out["json_ok"] = _score(step)
+        contacted = True
+    except Exception:
+        out["tool_choice"], out["json_ok"] = 0.0, 0.0
+    if hasattr(client, "native_override"):
+        client.native_override = True
+        try:
+            step = client.chat_json(msgs, schema, budget,
+                                    disable_thinking=True)
+            contacted = True
+            if getattr(client, "_native_ok", None) is not False:
+                good, parsed = _score(step)
+                out["tool_choice_native"] = good
+                out["json_ok_native"] = parsed
+                out["interleaved_ok"] = bool(good)
+        except Exception:
+            pass                    # a server that rejects tools: no verdict
+        finally:
+            client.native_override = None
+    return out, contacted
+
+
+def _micro_edit_probe(client, cfg) -> tuple[float | None, bool]:
+    """One edit-format sanity call (the first paired task). Returns ``(score,
+    contacted)``: score 1.0 when the block anchors and applies, 0.0 when it
+    does not, None when unreachable; ``contacted`` is True only when the chat
+    reached the server."""
+    from .agent import EDIT_FORMAT
+    task, check = _EDIT_TASKS[0]
+    numbered = "\n".join(f"{i:>3} | {ln}" for i, ln in
+                         enumerate(_FIXTURE.splitlines(), 1))
+    system = "You are a code assistant. Complete the task.\n\n" + EDIT_FORMAT
+    probe_max = min(int(getattr(cfg, "max_tokens_answer", 3000) or 3000),
+                    _SKILL_PROBE_MAX)
+    try:
+        reply = client.chat(
+            [{"role": "system", "content": system},
+             {"role": "user", "content":
+              f"SOURCE YOU REQUESTED\n\nsrc/m.py lines 1-5:\n{numbered}\n\n"
+              f"TASK\n{task}"}], max_tokens=probe_max,
+            disable_thinking=True)
+    except Exception:
+        return None, False
+    blocks = edits_mod.parse_edits(reply or "")
+    if not blocks:
+        return 0.0, True
+    applied = _apply_probe_blocks(_FIXTURE, blocks, cfg)
+    return (1.0 if applied is not None and check(applied) else 0.0), True
+
+
+def micro_calibrate(client, cfg, *, verbose: bool = False) -> dict:
+    """Tier-0 micro-probe (ARCH-25): ~7 tiny probe groups, seconds not minutes.
+
+    Returns ``{"measured", "thinking", "fingerprint", "info", "seconds",
+    "probes", "chats_ok"}``. ``measured`` carries the fields the full suite
+    does not measure separately -- ``prefill_tok_per_s``, ``decode_tok_per_s``,
+    ``kv_cache_hit_ok``, ``interleaved_ok`` -- plus the tokenizer ratio, one
+    tool-choice score and one edit-format score. The needle is never run, so
+    ``needle_probed`` is False. Best-effort throughout: a broken client yields
+    partial fields and ``chats_ok == 0``, never an exception.
+    """
+    t0 = time.time()
+    measured: dict = {}
+    probes = chats_ok = 0
+
+    def say(msg: str) -> None:
+        if verbose:
+            print(msg)
+
+    # 1. Server metadata: size / window / digest for the fingerprint.
+    try:
+        info = client.model_info() or {}
+    except Exception:
+        info = {}
+    probes += 1
+
+    # 2. Tokenizer ratio from one tiny call's reported usage.
+    try:
+        _micro_chat(client, [{"role": "user", "content":
+                              _MICRO_CPT_TEXT
+                              + "\n\nReply with the single word OK."}], 8)
+        chats_ok += 1
+        cpt = float(getattr(client, "chars_per_token", 0) or 0)
+        if cpt <= 0:
+            cpt = _micro_timing(client)["chars_per_token"]
+        if cpt > 0:
+            measured["chars_per_token"] = round(cpt, 2)
+    except Exception:
+        pass
+    probes += 1
+
+    # 3. Prefill vs decode on one medium prompt.
+    t1: dict = {}
+    speed_msgs = [{"role": "user", "content":
+                   _MICRO_SPEED_TEXT
+                   + "\n\nSummarize the snippet in one sentence."}]
+    try:
+        _micro_chat(client, speed_msgs, 64)
+        chats_ok += 1
+        t1 = _micro_timing(client)
+        prefill, decode = _micro_speeds(t1)
+        if prefill > 0:
+            measured["prefill_tok_per_s"] = prefill
+        if decode > 0:
+            measured["decode_tok_per_s"] = decode
+            measured["tok_per_s"] = decode
+        say(f"  micro speeds     prefill {prefill:.0f} tok/s, "
+            f"decode {decode:.1f} tok/s")
+    except Exception:
+        pass
+    probes += 1
+
+    # 4. KV prefix reuse: a second turn on the identical prefix.
+    try:
+        _micro_chat(client, speed_msgs
+                    + [{"role": "assistant", "content": "OK."},
+                       {"role": "user", "content":
+                        "Reply with the single word OK."}], 8)
+        chats_ok += 1
+        hit = _micro_kv_hit(t1, _micro_timing(client))
+        if hit is not None:
+            measured["kv_cache_hit_ok"] = bool(hit)
+            say(f"  micro KV reuse   {'hit' if hit else 'miss'}")
+    except Exception:
+        pass
+    probes += 1
+
+    # 5. Thinking toggle (resolve + live A/B verification).
+    thinking: dict = {}
+    try:
+        from . import profiler
+        thinking = profiler.probe_thinking_control(
+            client, cfg, server_metadata=info,
+            arch_spec=arch_defaults.arch_thinking_spec(
+                str(getattr(cfg, "model", "") or ""), info=info)) or {}
+        if thinking.get("thinking_verified"):
+            chats_ok += 1       # a live A/B actually reached the server
+    except Exception:
+        thinking = {}
+    probes += 1
+
+    # 6. Native vs grammar tool channel (one scenario each).
+    try:
+        tool_out, contacted = _micro_tool_probe(client, cfg)
+        measured.update(tool_out)
+        if contacted:
+            chats_ok += 1
+    except Exception:
+        pass
+    probes += 1
+
+    # 7. Edit-format sanity (one paired task).
+    try:
+        ed, contacted = _micro_edit_probe(client, cfg)
+        if contacted:
+            chats_ok += 1
+        if ed is not None:
+            measured["edit_format"] = ed
+    except Exception:
+        pass
+    probes += 1
+
+    measured["needle_probed"] = False
+    if info.get("context_length"):
+        measured["context_length"] = int(info["context_length"])
+    fp = card_fingerprint(info, cfg)
+    if fp.get("size_bytes"):
+        measured["size_bytes"] = fp["size_bytes"]
+    return {"measured": measured, "thinking": thinking, "fingerprint": fp,
+            "info": info, "seconds": round(time.time() - t0, 2),
+            "probes": probes, "chats_ok": chats_ok}
+
+
+def auto_micro_calibrate(cfg, client=None, *, verbose: bool = False) -> dict | None:
+    """Tier-0 automatic entry point: micro-calibrate an unseen LOCAL model and
+    persist the card, so the first real run already knows its speeds, thinking
+    mode and tool channel. Returns the saved card, or None when the feature is
+    off, the endpoint is hosted, a fresh card already exists, or no probe call
+    reached the server. Never raises; the caller's config is only touched by
+    attaching the new card as ``cfg._card``.
+    """
+    try:
+        if not bool(getattr(cfg, "auto_micro_calibrate", False)):
+            return None
+        from .config import _endpoint_is_local, is_hosted
+        base_url = str(getattr(cfg, "base_url", "") or "")
+        provider = str(getattr(cfg, "provider", "") or "")
+        if is_hosted(cfg) or not _endpoint_is_local(base_url, provider):
+            return None
+        if not str(getattr(cfg, "model", "") or "").strip():
+            return None
+        existing = load(cfg)
+        if existing is not None and not existing.get("_needs_recalibrate"):
+            return None
+        if client is None:
+            from .llm import LLMClient
+            client = LLMClient(cfg)
+        micro = micro_calibrate(client, cfg, verbose=verbose)
+        if not micro.get("chats_ok"):
+            return None             # unreachable server: nothing to record
+        measured = dict(micro.get("measured") or {})
+        thinking = micro.get("thinking") or {}
+        info = micro.get("info") or {}
+        choices: dict = {}
+        arch = arch_defaults.match_arch(cfg.model, info=info)
+        if arch is not None:
+            choices["arch_family"] = arch["family"]
+            mode = str(thinking.get("thinking_mode") or "")
+            choices["temperature"], choices["temperature_answer"], \
+                choices["sampler"] = arch_defaults.recommended_temperatures(
+                    arch, thinking_enabled=mode not in ("", "none"),
+                    tier=str(getattr(cfg, "active_tier", "")
+                             or getattr(cfg, "tier", "") or ""))
+            ctx = arch_defaults.arch_context_tokens(
+                arch, info, int(getattr(cfg, "vram_gb", 0) or 0),
+                int(info.get("size_bytes") or 0),
+                k_cache_quant=str(getattr(cfg, "k_cache_quant", "") or ""),
+                v_cache_quant=str(getattr(cfg, "v_cache_quant", "") or ""),
+                kv_cache_bytes_per_token=int(
+                    getattr(cfg, "kv_cache_bytes_per_token", 0) or 0))
+            if ctx > 0:
+                choices["context_tokens"] = ctx
+        else:
+            # Unlisted local model: the same calibrated-temperature fallback
+            # the full suite uses, so a Tier-0 card is never "missing
+            # temperatures" (which would mark it stale on sight).
+            choices["temperature"] = 0.3
+            choices["temperature_answer"] = 0.3
+        card = {"version": CARD_VERSION, "key": card_key(cfg),
+                "ts": time.time(), "model": cfg.model, "url": cfg.base_url,
+                "measured": measured, "choices": choices, "notes": [],
+                "repeats": 1, "seconds": micro.get("seconds", 0.0),
+                "tier": 0, "fingerprint": micro.get("fingerprint") or {}}
+        if thinking:
+            card.update(thinking)
+        save_card(card)
+        cfg._card = card
+        return card
+    except Exception:
+        return None
+
+
+# ------------------------------------------------- passive drift monitoring
+def detect_card_drift(events, card: dict | None = None) -> list[dict]:
+    """Passive runtime drift monitor (ARCH-25): scan ``call`` telemetry events
+    for signals that the served model no longer matches its card, without
+    sending a single probe.
+
+    Accepts raw call records or EventLog rows (``event``/``kind`` == "call",
+    payload inline or under ``data``). Signals: repeated truncated replies
+    (thinking overrun or a too-small window), repeated empty replies, and --
+    when a card with measured speeds is supplied -- a sustained prefill/decode
+    slowdown below half the calibrated speed. Returns a list of
+    ``{"signal", "detail", "suggest": "recalibrate"}``; empty means no drift
+    observed. Pure: no I/O, no mutation.
+    """
+    calls: list[dict] = []
+    for event in events or ():
+        if not isinstance(event, dict):
+            continue
+        kind = str(event.get("event") or event.get("kind") or "")
+        if kind and kind != "call":
+            continue
+        payload = event.get("data")
+        calls.append(payload if isinstance(payload, dict) else event)
+    if not calls:
+        return []
+    window = calls[-12:]
+    out: list[dict] = []
+
+    def _f(rec: dict, key: str) -> float:
+        try:
+            return float(rec.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    length_finishes = [r for r in window
+                       if str(r.get("finish") or "") == "length"]
+    if len(length_finishes) >= 3:
+        reasoning = sum(1 for r in length_finishes
+                        if _f(r, "reasoning_tokens") > 0)
+        if reasoning >= 2:
+            out.append({
+                "signal": "thinking_overrun",
+                "detail": f"{reasoning} of the last {len(window)} calls were "
+                          "truncated while emitting reasoning; the thinking "
+                          "mode or answer budget no longer fits this model",
+                "suggest": "recalibrate"})
+        else:
+            out.append({
+                "signal": "context_truncation",
+                "detail": f"{len(length_finishes)} of the last {len(window)} "
+                          "calls hit the token cap; the server window or "
+                          "budgets may have changed since calibration",
+                "suggest": "recalibrate"})
+    empty = [r for r in window if _f(r, "completion_tokens") == 0]
+    if len(empty) >= 2:
+        out.append({
+            "signal": "empty_replies",
+            "detail": f"{len(empty)} of the last {len(window)} calls returned "
+                      "no completion tokens; the served model or its chat "
+                      "template may have changed",
+            "suggest": "recalibrate"})
+    measured = (card or {}).get("measured") or {}
+    for field, event_key, label in (
+            ("prefill_tok_per_s", "prefill_tok_per_sec", "prefill"),
+            ("decode_tok_per_s", "decode_tok_per_sec", "decode")):
+        try:
+            baseline = float(measured.get(field) or 0)
+        except (TypeError, ValueError):
+            baseline = 0.0
+        if baseline <= 0:
+            continue
+        speeds = [_f(r, event_key) for r in window]
+        speeds = [s for s in speeds if s > 0]
+        if len(speeds) >= 3:
+            median = statistics.median(speeds)
+            if median < baseline * 0.5:
+                out.append({
+                    "signal": f"{label}_slowdown",
+                    "detail": f"recent {label} speed ({median:.0f} tok/s) is "
+                              f"below half the calibrated {baseline:.0f} "
+                              "tok/s; quantization, server flags or the "
+                              "served artifact may have changed",
+                    "suggest": "recalibrate"})
+    return out
 
 
 _HONESTY_NOTE_RE = re.compile(

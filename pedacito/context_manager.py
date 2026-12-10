@@ -15,6 +15,21 @@ from dataclasses import dataclass
 from typing import Any
 
 
+def prefix_hash(messages: list[dict]) -> str:
+    """The one canonical SHA-256 of the immutable ``messages[0:2]`` prefix.
+
+    Compact canonical JSON (sorted keys, no whitespace, UTF-8 verbatim) so
+    compaction, folding and KV persistence all correlate on the same digest,
+    including non-ASCII prompts. Every other ``prefix_hash`` in the codebase
+    delegates here.
+    """
+    payload = json.dumps(
+        list(messages or [])[:2], sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False, default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 @dataclass(frozen=True)
 class CompactionResult:
     compacted: bool
@@ -43,11 +58,7 @@ class ContextManager:
 
     def prefix_hash(self, messages: list[dict]) -> str:
         """SHA-256 of canonical JSON for the immutable ``messages[0:2]``."""
-        payload = json.dumps(
-            list(messages[:2]), sort_keys=True, separators=(",", ":"),
-            ensure_ascii=False, default=str,
-        ).encode("utf-8")
-        return hashlib.sha256(payload).hexdigest()
+        return prefix_hash(messages)
 
     @staticmethod
     def _tokens(messages: list[dict]) -> int:
@@ -162,7 +173,8 @@ class ContextManager:
     def _project_hash(self) -> str:
         project = (getattr(self.cfg, "project_hash", "")
                    or getattr(self.cfg, "project_root", "")
-                   or getattr(self.cfg, "root", ""))
+                   or getattr(self.cfg, "root", "")
+                   or getattr(self.cfg, "_root", ""))
         if not project:
             project = getattr(self.cfg, "base_url", "") or "pedacito"
         return hashlib.sha256(str(project).encode("utf-8")).hexdigest()[:24]
@@ -322,17 +334,29 @@ class ContextManager:
         continuation = anchors.get("continuation")
         if continuation is None and summary_client is not None:
             continuation = _model_continuation(self.cfg, summary_client)
-        brief = build_eocc_handoff_brief(
-            self.cfg,
-            user_goal=anchors.get("user_goal", ""),
-            plan_progress=anchors.get("plan_progress", ""),
-            micro_facts=anchors.get("micro_facts"),
-            modified_files=anchors.get("modified_files", ()),
-            diff_stat=anchors.get("diff_stat", ""),
-            recent_failures=anchors.get("recent_failures", ()),
-            continuation=continuation,
-            max_chars=max(600, int(max_chars or 2400)),
-        )
+        budget = max(600, int(max_chars or 2400))
+        has_anchors = any((
+            anchors.get("user_goal"), anchors.get("plan_progress"),
+            anchors.get("micro_facts"), anchors.get("modified_files"),
+            anchors.get("diff_stat"), anchors.get("recent_failures"),
+        ))
+        if not has_anchors and continuation is None:
+            # No harness anchors and no summary client: never collapse the
+            # caller's history to "(no prior context)". Keep a deterministic
+            # bounded excerpt of the recent turns instead.
+            brief = self._recent_excerpt(messages, max_chars=budget)
+        else:
+            brief = build_eocc_handoff_brief(
+                self.cfg,
+                user_goal=anchors.get("user_goal", ""),
+                plan_progress=anchors.get("plan_progress", ""),
+                micro_facts=anchors.get("micro_facts"),
+                modified_files=anchors.get("modified_files", ()),
+                diff_stat=anchors.get("diff_stat", ""),
+                recent_failures=anchors.get("recent_failures", ()),
+                continuation=continuation,
+                max_chars=budget,
+            )
         candidate = list(messages[:2]) + [
             {"role": "assistant", "content": fold_mod._FOLDED_ACTION},
             {"role": "user",
@@ -346,6 +370,36 @@ class ContextManager:
             return False
         messages[2:] = candidate[2:]
         return True
+
+    def _recent_excerpt(self, messages: list[dict], *, max_chars: int) -> str:
+        """Deterministic bounded excerpt of the recent history (zero LLM calls).
+
+        Used when EoCC compaction fires without harness anchors or a summary
+        client. Keeps the most recent turns verbatim, newest first in the
+        budget, so the conversation never collapses to "(no prior context)".
+        The budget is capped at half the current tail so the rewrite still
+        nets a real shrink and passes the commit gate.
+        """
+        tail = messages[2:]
+        tail_chars = sum(len(str(m.get("content") or "")) for m in tail)
+        budget = max(200, min(int(max_chars), tail_chars // 2))
+        pieces: list[str] = []
+        used = 0
+        for m in reversed(tail):
+            content = str(m.get("content") or "").strip()
+            if not content:
+                continue
+            room = budget - used
+            if room <= 0:
+                break
+            if len(content) > room:
+                content = content[-room:]      # keep the most recent text
+            role = str(m.get("role") or "user")
+            pieces.append(f"[{role}] {content}")
+            used += len(content)
+        if not pieces:
+            return "(no prior context)"
+        return "\n".join(reversed(pieces))
 
     def _compact_sac(self, messages: list[dict], *, sac_state: dict | None) -> bool:
         """Reset ``messages[2:]`` to a single SAC semantic-state message.

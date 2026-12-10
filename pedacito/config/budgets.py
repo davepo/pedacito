@@ -412,7 +412,10 @@ def missing_hardware(cfg: Config) -> list[str]:
         cfg.base_url, getattr(cfg, "provider", ""))
     if is_lan:
         return []
-    if _is_explicit_limit(cfg.sources.get("context_tokens", "default")):
+    ctx_src = str(cfg.sources.get("context_tokens", "default") or "default")
+    # A model-card window also supplies the context auto_fit would derive
+    # from VRAM, so it waives the VRAM requirement just like a user pin.
+    if _is_explicit_limit(ctx_src) or ctx_src.startswith("model card"):
         return []
     return ["vram_gb"] if int(cfg.vram_gb or 0) <= 0 else []
 
@@ -470,12 +473,18 @@ def hardware_context_tokens(vram_gb: int, model_size_bytes: int,
 def _is_explicit_limit(source: str) -> bool:
     """True when a budget came from a user choice (file/profile/env/CLI).
 
-    Presets, defaults and earlier auto_fit/auto-detected values are fallbacks
-    that hardware-derived budgets may replace.
+    Presets, defaults, earlier auto_fit/auto-detected values, model-card
+    fills and provider output caps are fallbacks that hardware-derived
+    budgets may replace -- they are not user pins (ARCH-25). Mirrors the
+    `_is_user_budget` exclusions so the three auto-tuners agree on what a
+    user really chose.
     """
     if not source or source == "default" or "preset" in source:
         return False
-    return not source.startswith(("auto-fit", "auto-detected"))
+    if source.startswith(("auto-fit", "auto-detected", "model card",
+                          "max_output_tokens")):
+        return False
+    return not source.strip().lower().endswith(" default")
 
 
 def _is_moe_config(cfg: Config) -> bool:
@@ -569,6 +578,30 @@ def auto_fit(cfg: Config, verbose: bool = True, *,
     ctx = cfg.context_tokens
     origin = cfg.sources.get("context_tokens", "default")
     if not hosted:
+        # ARCH-25: a zero-config local run probes this machine's GPU instead
+        # of crashing on vram_gb. Only loopback describes the machine running
+        # the model; on a remote/headless box detection returns 0 and
+        # missing_hardware still raises cleanly (LAN endpoints are exempt).
+        if _probe and int(cfg.vram_gb or 0) <= 0:
+            host0 = _endpoints._hostname(cfg.base_url)
+            if host0 in _endpoints._LOCAL_HOSTS:
+                try:
+                    from .. import servers as servers_mod
+                    hw_mem = servers_mod.get_hardware_memory()
+                    vram = hw_mem.get("vram") or {}
+                    cards = vram.get("cards") or []
+                    gpu_gb = max(
+                        (float(c.get("total_gb") or 0) for c in cards),
+                        default=float(vram.get("total_gb") or 0))
+                    gpu_whole = int(round(gpu_gb))
+                    if gpu_whole > 0:
+                        cfg.vram_gb = gpu_whole
+                        cfg.sources["vram_gb"] = "auto-detected from hardware"
+                        notes.append(
+                            f"vram_gb: auto-detected {gpu_whole} GB from this "
+                            "machine's GPU")
+                except Exception:
+                    pass
         missing = missing_hardware(cfg)
         if missing:
             raise ConfigError(
@@ -993,6 +1026,37 @@ def auto_fit(cfg: Config, verbose: bool = True, *,
         setv("max_gathered_chars", min(cfg.max_gathered_chars,
                                        gathered_tok * 4))
 
+    # ARCH-25: a large resolved window (>=64k) deserves large source budgets
+    # even on a small-tier model; the tight 4B-14B defaults stay for small
+    # windows. Compaction thresholds already follow the live window through
+    # tiers.resolve_model_band.
+    if ctx >= 65536:
+        _scale_large_context_budgets(cfg, ctx, usable, notes)
+
+    # ARCH-25: a measured prefill speed plus max_prefill_seconds cap the
+    # prompt budget so the first token arrives within the user's patience
+    # window. Applied last so it wins over the large-context growth.
+    prefill_cap = _prefill_prompt_cap(cfg)
+    if prefill_cap > 0:
+        map_tok = int(cfg.flat_map_token_budget or 0)
+        gathered = int(cfg.max_gathered_chars or 0)
+        if map_tok + gathered // 4 > prefill_cap:
+            new_map = map_tok
+            if new_map > prefill_cap - 256:
+                new_map = max(256, prefill_cap // 3)
+            new_gathered = max(0, prefill_cap - new_map) * 4
+            for key, val in (("flat_map_token_budget", new_map),
+                             ("max_gathered_chars", new_gathered)):
+                cur = int(getattr(cfg, key) or 0)
+                if val >= cur:
+                    continue
+                if _is_explicit_limit(cfg.sources.get(key, "default")):
+                    continue
+                setattr(cfg, key, val)
+                cfg.sources[key] = f"auto-fit (prefill cap {prefill_cap:,} tok)"
+                notes.append(
+                    f"{key}: {cur:,} -> {val:,} (max_prefill_seconds)")
+
     if not hosted:
         # Final pass: every reply budget must leave room for the prompt
         # (llama.cpp 400s when prompt + max_tokens > n_ctx; Ollama truncates).
@@ -1022,6 +1086,63 @@ def auto_fit(cfg: Config, verbose: bool = True, *,
     if notes and verbose:
         print("[auto-fit] " + "; ".join(notes), file=sys.stderr)
     return notes
+
+
+def _prefill_prompt_cap(cfg) -> int:
+    """Prompt-token ceiling implied by ``max_prefill_seconds`` and a measured
+    prefill speed (model card). 0 when either is unset."""
+    try:
+        secs = float(getattr(cfg, "max_prefill_seconds", 0) or 0)
+    except (TypeError, ValueError):
+        secs = 0.0
+    if secs <= 0:
+        return 0
+    speed = 0.0
+    card = getattr(cfg, "_card", None)
+    if isinstance(card, dict):
+        try:
+            speed = float(card.get("prefill_tok_per_s")
+                          or (card.get("measured") or {}).get(
+                              "prefill_tok_per_s") or 0)
+        except (TypeError, ValueError):
+            speed = 0.0
+    if speed <= 0:
+        try:
+            speed = float(getattr(cfg, "prefill_tok_per_s", 0) or 0)
+        except (TypeError, ValueError):
+            speed = 0.0
+    if speed <= 0:
+        return 0
+    return max(256, int(secs * speed))
+
+
+def _scale_large_context_budgets(cfg, ctx: int, usable: int,
+                                 notes: list) -> None:
+    """Grow source/read budgets for a >=64k window (local or hosted).
+
+    Only non-explicit values grow, and nothing ever shrinks here. The map and
+    gathered-source budgets share the prompt room left by the answer budget;
+    read lines scale with the window (300 at 64k up to 800 at 256k+).
+    """
+    answer = int(getattr(cfg, "max_tokens_answer", 0) or 0)
+    prompt_room = max(usable - answer, 512)
+    want_map = min(16000, max(int(cfg.flat_map_token_budget or 0),
+                              prompt_room // 3))
+    want_gathered = min(200000, max(int(cfg.max_gathered_chars or 0),
+                                    max(prompt_room - want_map, 256) * 4))
+    want_lines = min(800, max(int(cfg.max_read_lines or 0),
+                              300 + max(0, ctx - 65536) // 256))
+    for key, val in (("flat_map_token_budget", want_map),
+                     ("max_gathered_chars", want_gathered),
+                     ("max_read_lines", want_lines)):
+        cur = int(getattr(cfg, key) or 0)
+        if val <= cur:
+            continue
+        if _is_explicit_limit(cfg.sources.get(key, "default")):
+            continue
+        setattr(cfg, key, val)
+        cfg.sources[key] = f"auto-fit (large context {ctx:,} tok)"
+        notes.append(f"{key}: {cur:,} -> {val:,} (large context)")
 
 
 def resolve_execution_mode(cfg) -> str:

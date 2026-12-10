@@ -380,9 +380,10 @@ class Agent:
 
     def _hook(self, event: str, **fields):
         """Fire a user hook (hooks.py) when one is configured for `event`."""
-        if not hooks_mod.has_hooks(self.cfg, event, self.index.root):
+        root = getattr(self.index, "root", None)
+        if root is None or not hooks_mod.has_hooks(self.cfg, event, root):
             return hooks_mod.HookResult()
-        return hooks_mod.fire(self.cfg, self.index.root, event, **fields)
+        return hooks_mod.fire(self.cfg, root, event, **fields)
 
     def _cap_observation(self, action: str, obs: str) -> str:
         return _gather_mod.cap_observation(self, action, obs)

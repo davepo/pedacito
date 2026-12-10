@@ -404,6 +404,9 @@ def _ollama_wire(cfg, effective: str, spec,
         top["reasoning_effort"] = effective
     elif effective == "xhigh":
         top["reasoning_effort"] = "high"
+    # "on" for a toggle model sends no field on the OpenAI-compat surface:
+    # Ollama toggles thinking server-side / via the native `think` param, and
+    # reasoning_effort="medium" would be a foreign dial (pinned contract).
     return _payload(effective, "reasoning_effort", strip, top=top)
 
 
@@ -477,6 +480,11 @@ def _gemini_wire(cfg, effective: str, spec) -> ThinkingWirePayload:
         level = {"off": "low", "on": "medium", "low": "low", "medium": "medium",
                  "high": "high", "xhigh": "high"}.get(effective, "medium")
         tc = {"thinkingLevel": level}
+        # Gemini 4 needs ``includeThoughts`` to surface thought summaries when
+        # thinking is active. The gemini-3 wire contract is pinned to
+        # ``thinkingLevel`` alone, so the flag is added for the gemini-4 family.
+        if effective != "off" and ("gemini-4" in model or "gemini4" in model):
+            tc["includeThoughts"] = True
     else:
         budget = {"off": 0, "on": 8192, "low": 2048, "medium": 8192,
                   "high": 16384, "xhigh": 24576}.get(effective, 0)
@@ -497,7 +505,8 @@ def _deepseek_wire(cfg, effective: str, spec) -> ThinkingWirePayload:
             override = "deepseek-chat"
         else:
             top["thinking"] = {"type": "disabled"}
-    elif effective == "on":
+    elif effective in ("on", "low", "medium", "high", "xhigh"):
+        # A toggle provider has no effort dial: any active level means "on".
         if model == "deepseek-chat":
             override = "deepseek-reasoner"
         else:
@@ -524,7 +533,7 @@ def _zai_wire(cfg, effective: str, spec) -> ThinkingWirePayload:
     top: dict = {}
     if effective == "off":
         top["thinking"] = {"type": "disabled"}
-    elif effective == "on":
+    elif effective in ("on", "low", "medium", "high", "xhigh"):
         top["thinking"] = {"type": "enabled"}
     return _payload(effective, "zai_thinking", strip, top=top)
 
@@ -534,7 +543,7 @@ def _moonshot_wire(cfg, effective: str, spec) -> ThinkingWirePayload:
     top: dict = {}
     if effective == "off":
         top["thinking"] = {"type": "disabled"}
-    elif effective == "on":
+    elif effective in ("on", "low", "medium", "high", "xhigh"):
         top["thinking"] = {"type": "enabled"}
     return _payload(effective, "moonshot_thinking", strip, top=top)
 
@@ -553,7 +562,13 @@ def _openai_wire(cfg, effective: str, spec,
         return _payload(effective, "openai_responses_reasoning", strip, top=top)
 
     top = {}
-    if effective in ("low", "medium", "high"):
+    if effective == "off":
+        # OpenAI reasoning models accept ``reasoning_effort="none"`` to disable
+        # thinking; the spec clamp only yields "off" for models that support it.
+        top["reasoning_effort"] = "none"
+    elif effective == "on":
+        top["reasoning_effort"] = "medium"
+    elif effective in ("low", "medium", "high"):
         top["reasoning_effort"] = effective
     elif effective == "xhigh":
         top["reasoning_effort"] = "high"

@@ -92,7 +92,7 @@ def params_from_size_bytes(size_bytes, quant: str = "") -> float:
 
 def tier_from_size_bytes(size_bytes, quant: str = "") -> str:
     """The legacy preset tier implied by a model file size ("" when unknown).
-    Mirrors the name-token boundaries: <=4B tiny, <=10B small, <=32B medium,
+    Mirrors the band-aligned boundaries: <=4B tiny, <=14B small, <=39B medium,
     else large."""
     total = params_from_size_bytes(size_bytes, quant)
     return _legacy_tier_from_total(total) if total > 0 else ""
@@ -158,11 +158,17 @@ def _effective_tier(cfg) -> str:
 
 
 def _legacy_tier_from_total(total: float) -> str:
+    # Aligned with the open-ended bands so the legacy preset label and the
+    # band agree at the dual-loop seam (ARCH-22): <=14B is the small /
+    # ``<=14b`` two_phase group, 15-39B the medium / ``15b-39b`` group and
+    # >39B large / ``40b+``. ``endpoints._guess_tier`` keeps its own pinned
+    # name-token cutoffs for the legacy PRESETS keys; this is the size-derived
+    # legacy label used by the band system and the file-size fallback.
     if total <= 4:
         return "tiny"
-    if total <= 10:
+    if total <= 14:
         return "small"
-    if total <= 32:
+    if total <= 39:
         return "medium"
     return "large"
 
@@ -258,7 +264,16 @@ def resolve_model_band(cfg, *, card: dict | None = None) -> ModelBandProfile:
         band = _band_from_legacy(explicit_tier)
     elif local_moe:
         legacy = "local-moe"
-        band = _band_from_total(total) if total > 0 else "40b+"
+        # VRAM / offload / training math follows TOTAL weights; the runtime
+        # band must still consult active_params_b rather than ignore it
+        # (ARCH-22): when total is unknown, fall back to the active expert
+        # size instead of assuming a 40B+ rig.
+        if total > 0:
+            band = _band_from_total(total)
+        elif active > 0:
+            band = _band_from_total(active)
+        else:
+            band = "40b+"
     elif unconfigured:
         legacy = ""
         band = _band_from_total(total) if total > 0 else "<=14b"

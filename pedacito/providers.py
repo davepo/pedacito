@@ -200,7 +200,7 @@ PROVIDERS: tuple[Provider, ...] = (
         auth_kind="x-api-key", base_url_template="https://api.anthropic.com/v1",
         hosts=("api.anthropic.com",),
         capabilities=_caps(
-            native_tools=True, parallel_tools=True, json_schema=False,
+            native_tools=True, parallel_tools=True, json_schema=True,
             reasoning_blocks=True, vision=True, cache_mode="explicit",
             context_tokens=200_000),
         economics=ProviderEconomics(
@@ -740,6 +740,9 @@ _LOCAL_THINKING_WIRE_HINT = {
     "vllm": "chat_template_kwargs",
     "mlx-lm": "chat_template_kwargs",
     "sglang": "chat_template_kwargs",
+    "tabbyapi": "chat_template_kwargs",
+    "koboldcpp": "server_toggle_only",
+    "localai": "chat_template_kwargs",
     "local": "server_toggle_only",
 }
 
@@ -808,19 +811,26 @@ def provider_thinking_spec(provider_id_or_url: str = "",
 
 
 def _provider_for_cfg(base_url: str, model: str, cfg) -> Provider:
-    """Host match first, then an explicit provider label (local gateways)."""
-    provider = provider_for(base_url, model)
+    """One lookup precedence, shared with ``thinking_wire._provider_id``:
+    an explicit provider label wins, host matching is the fallback (ARCH-22).
+
+    A tunneled self-hosted GPU labeled ``llamacpp``/``lemonade`` keeps its
+    local-runtime entry even when the URL host matches nothing; an explicit
+    hosted label is honored even behind a gateway URL. The openai-responses
+    opt-in still upgrades the resolved entry's transport.
+    """
+    label = ""
+    responses = False
     if cfg is not None:
         label = str(getattr(cfg, "provider", "") or "").strip().lower()
         responses = (label == "openai-responses"
                      or bool(getattr(cfg, "openai_responses", False)))
-        if responses and provider.transport != "openai-responses":
-            base = provider if provider.id else _BY_ID.get("openai", provider)
-            return replace(base, transport="openai-responses")
-        if not provider.id and label:
-            explicit = provider_by_id(label)
-            if explicit is not None:
-                return explicit
+    provider = provider_by_id(label) if label else None
+    if provider is None or not provider.id:
+        provider = provider_for(base_url, model)
+    if responses and provider.transport != "openai-responses":
+        base = provider if provider.id else _BY_ID.get("openai", provider)
+        return replace(base, transport="openai-responses")
     return provider
 
 
@@ -1115,8 +1125,15 @@ def _auth_headers(provider: Provider, cfg) -> dict:
 
 
 def _probe_request(provider: Provider, base_url: str, model: str,
-                   cfg) -> tuple[str, dict, dict]:
-    """A bounded, minimal probe request for one transport."""
+                   cfg, *, surface: str = "tools") -> tuple[str, dict, dict]:
+    """A bounded, minimal probe request for one transport.
+
+    ``surface`` selects a SINGLE capability channel for the OpenAI-compatible
+    transport (``"tools"``, ``"schema"`` or ``"plain"``): ``tools`` and
+    ``json_schema`` are never mixed in one payload, because a server may reject
+    the combination even when each surface works on its own.  Native transports
+    (anthropic / gemini / openai-responses) ignore ``surface``.
+    """
     prompt = "ping"
     if provider.transport == "anthropic":
         from . import transport_anthropic
@@ -1152,11 +1169,10 @@ def _probe_request(provider: Provider, base_url: str, model: str,
             "max_tokens": 4,
             "stream": False,
         }
-        # Ask for a tiny strict schema and one harmless tool.  A refusal is
-        # evidence the surface does not accept them; a 200 alone is not proof
-        # that the model will use them, so only positive tool calls upgrade
-        # native_tools.
-        if provider.capabilities.json_schema is not False:
+        # One surface per request.  A refusal is evidence the surface does not
+        # accept it; a 200 alone is not proof that the model will use it, so
+        # only positive tool calls upgrade native_tools.
+        if surface == "schema" and provider.capabilities.json_schema is not False:
             payload["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
@@ -1170,7 +1186,7 @@ def _probe_request(provider: Provider, base_url: str, model: str,
                     },
                 },
             }
-        if provider.capabilities.native_tools is not False:
+        elif surface == "tools" and provider.capabilities.native_tools is not False:
             payload["tools"] = [{
                 "type": "function",
                 "function": {
@@ -1207,18 +1223,23 @@ def probe_capabilities(base_url: str, model: str, *, cfg,
     provider = _provider_for_cfg(base_url, model, cfg)
     static = _static_capabilities(base_url, model, provider)
     try:
-        now = time.monotonic()
-    except Exception:
-        now = 0.0
-    try:
         target = float(deadline)
+    except (TypeError, ValueError):
+        target = None
+
+    def _remaining() -> float:
+        try:
+            now = time.monotonic()
+        except Exception:
+            now = 0.0
+        if target is None:
+            return 15.0
         # Callers in this codebase pass a monotonic deadline; accept an epoch
         # timestamp too rather than treating it as already expired.
-        remaining = (target - time.time()) if target > 1_000_000_000 \
+        return (target - time.time()) if target > 1_000_000_000 \
             else (target - now)
-    except (TypeError, ValueError):
-        remaining = 15.0
-    if remaining <= 0:
+
+    if _remaining() <= 0:
         return _probe_failure(static, "deadline")
     if provider.gateway_only:
         return _probe_failure(static, "gateway-only")
@@ -1236,64 +1257,110 @@ def probe_capabilities(base_url: str, model: str, *, cfg,
     except Exception:
         pass
 
-    url, payload, headers = _probe_request(provider, base_url, model, cfg)
-    if not url:
-        return _probe_failure(static, "no-url")
-    timeout = max(0.1, min(15.0, remaining))
-    try:
-        import requests
-        response = requests.post(
-            url, headers=headers, json=payload,
-            timeout=(min(5.0, timeout), timeout), allow_redirects=False)
-    except Exception as exc:
-        name = type(exc).__name__.lower()
-        reason = "timeout" if "timeout" in name else "unreachable"
-        return _probe_failure(static, reason)
+    # Single-surface stages: never mix `tools` and `json_schema` in one
+    # payload.  Stage 1 exercises the tool channel when it is not known to be
+    # absent, else the schema channel, else a plain ping.  A second schema-only
+    # stage runs only when the tool stage left json_schema unknown (generic
+    # providers), so a fully-catalogued provider like OpenAI costs one request.
+    if provider.transport == "openai":
+        if provider.capabilities.native_tools is not False:
+            surfaces = ["tools"]
+            if provider.capabilities.json_schema is None:
+                surfaces.append("schema")
+        elif provider.capabilities.json_schema is not False:
+            surfaces = ["schema"]
+        else:
+            surfaces = ["plain"]
+    else:
+        surfaces = ["native"]
 
-    status = int(getattr(response, "status_code", 0) or 0)
-    if status in (301, 302, 303, 307, 308):
-        return _probe_failure(static, "redirect-refused")
-    if status in (401, 403):
-        return _probe_failure(static, "auth-failed")
-    if status >= 400:
-        body = str(getattr(response, "text", "") or "")[:1200].lower()
-        changes: dict = {}
-        if "response_format" in body or "json_schema" in body \
-                or "schema" in body and "unsupported" in body:
-            changes["json_schema"] = False
-        if "tool" in body and ("unsupported" in body or "unknown" in body
-                               or "not supported" in body):
-            changes["native_tools"] = False
-        if changes:
-            caps = replace(static, **changes)
-            return _probe_failure(caps, f"http-{status}")
-        return _probe_failure(static, f"http-{status}")
-    if status != 200:
-        return _probe_failure(static, f"http-{status}")
-
-    probed = replace(static, probed_at=time.time(), source="probe")
-    try:
-        data = response.json()
-    except Exception:
-        data = None
-    if isinstance(data, dict):
-        text, reasoning, tool_calls = _probe_response_parts(
-            provider.transport, data)
-        changes = {}
-        if provider.transport == "openai" and isinstance(
-                payload.get("response_format"), dict) and text:
-            changes["json_schema"] = True
-        if tool_calls:
-            changes["native_tools"] = True
-            if len(tool_calls) > 1:
-                changes["parallel_tools"] = True
-        if reasoning:
-            changes["reasoning_blocks"] = True
-        if changes:
-            probed = replace(probed, **changes)
     auth_hash = _auth_identity(base_url, provider, cfg)
-    _cache_put(_cache_key(base_url, model, auth_hash),
-               base_url, model, auth_hash, probed)
+    cache_key = _cache_key(base_url, model, auth_hash)
+    probed = static
+    for index, surface in enumerate(surfaces):
+        remaining = _remaining()
+        if remaining <= 0:
+            if index == 0:
+                return _probe_failure(static, "deadline")
+            break
+        url, payload, headers = _probe_request(
+            provider, base_url, model, cfg, surface=surface)
+        if not url:
+            return _probe_failure(static, "no-url")
+        timeout = max(0.1, min(15.0, remaining))
+        try:
+            import requests
+            response = requests.post(
+                url, headers=headers, json=payload,
+                timeout=(min(5.0, timeout), timeout), allow_redirects=False)
+        except Exception as exc:
+            name = type(exc).__name__.lower()
+            reason = "timeout" if "timeout" in name else "unreachable"
+            if index == 0:
+                return _probe_failure(static, reason)
+            break
+        try:
+            status = int(getattr(response, "status_code", 0) or 0)
+            if status in (301, 302, 303, 307, 308):
+                return _probe_failure(static, "redirect-refused")
+            if status in (401, 403):
+                return _probe_failure(static, "auth-failed")
+            if status >= 400:
+                body = str(getattr(response, "text", "") or "")[:1200].lower()
+                changes: dict = {}
+                if "response_format" in body or "json_schema" in body \
+                        or ("schema" in body and "unsupported" in body):
+                    changes["json_schema"] = False
+                if "tool" in body and ("unsupported" in body
+                                       or "unknown" in body
+                                       or "not supported" in body):
+                    changes["native_tools"] = False
+                if changes:
+                    # A parsed refusal is a durable negative verdict: cache it
+                    # so the same unsupported surface is not re-probed.
+                    caps = replace(probed, **changes)
+                    caps = replace(caps, probed_at=time.time())
+                    caps = _probe_failure(caps, f"http-{status}")
+                    _cache_put(cache_key, base_url, model, auth_hash, caps)
+                    return caps
+                if index == 0:
+                    return _probe_failure(static, f"http-{status}")
+                break
+            if status != 200:
+                if index == 0:
+                    return _probe_failure(static, f"http-{status}")
+                break
+
+            stage = replace(probed, probed_at=time.time(), source="probe")
+            try:
+                data = response.json()
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                text, reasoning, tool_calls = _probe_response_parts(
+                    provider.transport, data)
+                changes = {}
+                if provider.transport == "openai" and isinstance(
+                        payload.get("response_format"), dict) and text:
+                    changes["json_schema"] = True
+                if tool_calls:
+                    changes["native_tools"] = True
+                    if len(tool_calls) > 1:
+                        changes["parallel_tools"] = True
+                if reasoning:
+                    changes["reasoning_blocks"] = True
+                if changes:
+                    stage = replace(stage, **changes)
+            probed = stage
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+    _cache_put(cache_key, base_url, model, auth_hash, probed)
     return probed
 
 

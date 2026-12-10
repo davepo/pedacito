@@ -762,8 +762,9 @@ def fit_messages(agent, messages: list[dict], client=None) -> bool:
         max_chars = max(500, min(2500, int(room * 3.6 * 0.10)))
         while True:
             before = estimate_messages(messages, est)
-            pre = agent._hook("pre_compact", mode="fold_middle")
-            if pre.denied:
+            pre = agent._hook("pre_compact", mode="fold_middle") \
+                if callable(getattr(agent, "_hook", None)) else None
+            if getattr(pre, "denied", False):
                 # A pre_compact hook may veto the fold; fall through to eviction.
                 break
             compacted = manager.compact(
@@ -832,8 +833,9 @@ def maybe_eocc_compact(agent, messages: list[dict], client=None) -> bool:
     else:
         brief = cm.build_eocc_handoff_brief(cfg, **anchors)
     manager = cm.ContextManager(cfg, provider_kind=str(getattr(cfg, "provider", "") or ""))
-    pre = agent._hook("pre_compact", mode=regime)
-    if pre.denied:
+    pre = agent._hook("pre_compact", mode=regime) \
+        if callable(getattr(agent, "_hook", None)) else None
+    if getattr(pre, "denied", False):
         return False
     if regime == "sac":
         state = getattr(agent, "_sac_state", None)
@@ -1061,8 +1063,9 @@ def idle_compact_if_due(agent, now=None) -> fold_mod.IdleCompactResult | None:
     manager = context_manager_mod.ContextManager(
         cfg, provider_kind=str(getattr(cfg, "provider", "") or ""))
     before_chars = fold_mod._total_chars(msgs)
-    pre = agent._hook("pre_compact", mode="idle_compact")
-    if pre.denied:
+    pre = agent._hook("pre_compact", mode="idle_compact") \
+        if callable(getattr(agent, "_hook", None)) else None
+    if getattr(pre, "denied", False):
         return None
     compacted = manager.compact(msgs, mode="idle_compact", keep_pairs=2)
     res = fold_mod.IdleCompactResult(
