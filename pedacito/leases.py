@@ -34,9 +34,10 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Any
+from typing import Any, Iterator
 
 
 class LeasePriority(IntEnum):
@@ -150,6 +151,7 @@ class _Waiter:
     enqueued_at: float
     seq: int
     granted: bool = False
+    cancelled: bool = False
     record: "_LeaseRecord | None" = None
 
 
@@ -180,6 +182,12 @@ class ModelLeaseManager:
         self._pools: dict[str, _Pool] = {}
         self._leases: dict[str, _LeaseRecord] = {}
         self._pinned: set[ModelKey] = set()
+        # Eviction guards held across an HTTP unload handshake (ARCH-14
+        # TOCTOU). ModelKey(url, "") marks the whole server; an exact key
+        # marks one model. While marked, new acquisitions for the key queue
+        # instead of granting, so a session cannot slip in between the
+        # can_evict check and the unload landing on the server.
+        self._evicting: set[ModelKey] = set()
         self._seq = 0
         self._clock = time.monotonic
 
@@ -302,7 +310,19 @@ class ModelLeaseManager:
                 # Snapshot the wait state under the lock; emit it below once
                 # the lock is released (never emit while holding ``_cond``).
                 wait_info = self._wait_info_locked(pool, waiter)
+
+        # Announce the wait BEFORE blocking on it (ARCH-14): the UI must see
+        # ``lease_waiting`` while the session is queued, not only after the
+        # lease finally lands. Emitted outside ``_cond`` (lock-order safety).
+        if wait_info is not None:
+            self._emit_lease_waiting(session_id, key, wait_info)
+
+        with self._cond:
             while not waiter.granted:
+                if waiter.cancelled:
+                    # release_session() dropped this waiter; exit immediately
+                    # instead of hanging until the acquire timeout.
+                    raise RuntimeError("lease acquisition cancelled")
                 if cancel_event is not None and cancel_event.is_set():
                     self._drop_waiter(pool, waiter)
                     self._drain(pool)
@@ -320,10 +340,12 @@ class ModelLeaseManager:
             waited_s = round(max(0.0, self._clock() - waiter.enqueued_at), 2)
             rec = waiter.record
             assert rec is not None
-            self._leases[rec.lease_id] = rec
+            # ``rec`` was registered in ``self._leases`` atomically inside
+            # ``_grant`` under this same lock: there is no window where the
+            # pool counts the lease but can_evict/release_session cannot see
+            # it (ARCH-14 grant/register split-brain).
 
         if wait_info is not None:
-            self._emit_lease_waiting(session_id, key, wait_info)
             self._emit_lease_acquired(session_id, key, waited_s)
         return self._handle(rec)
 
@@ -443,6 +465,18 @@ class ModelLeaseManager:
         })
 
     # ------------------------------------------------------------ scheduling
+    def _eviction_blocked_locked(self, url: str, model_id: str) -> bool:
+        """Whether an in-flight eviction guard blocks new grants for a key.
+
+        ``ModelKey(url, "")`` in ``_evicting`` marks the whole server; an
+        exact key marks one model. A server-wide unload (``model_id == ""``)
+        is blocked by any guard on that server."""
+        if ModelKey(url, "") in self._evicting:
+            return True
+        if model_id:
+            return ModelKey(url, model_id) in self._evicting
+        return any(k.server_url == url for k in self._evicting)
+
     def _drain(self, pool: _Pool) -> None:
         """Grant as many queued waiters as the current pool state allows."""
         while True:
@@ -454,26 +488,59 @@ class ModelLeaseManager:
                     return
                 self._grant(pool, waiter)
                 continue
-            # A resident model is loaded: only same-key shared waiters proceed.
+            # A resident model is loaded: only same-key shared waiters
+            # proceed, and never ahead of an exclusive or sufficiently aged
+            # cross-model head waiter (ARCH-14 exclusive starvation).
             resident = pool.resident
             mc = pool.resident_mc
             if mc == 0 or len(pool.active) < mc:
                 same = self._first_same_key(pool, resident)
-                if same is not None:
+                if same is not None and not self._head_waiter_blocks(pool,
+                                                                     same):
                     self._grant(pool, same)
                     continue
             return
 
+    def _head_waiter_blocks(self, pool: _Pool, same: _Waiter) -> bool:
+        """Whether ``same`` (a same-key shared waiter) must yield the pool.
+
+        An exclusive waiter (calibrate / models scan / explicit unload) always
+        blocks further same-key sharing so the pool can drain toward it. A
+        cross-model waiter blocks once its priority + aging score catches up
+        with the same-key waiter's score (which carries the cache-affinity
+        boost), bounding starvation without giving up cache affinity for
+        short waits.
+        """
+        now = self._clock()
+        same_score = self._waiter_score(same, pool, now)
+        for w in pool.waiters:
+            if w is same:
+                continue
+            if self._eviction_blocked_locked(w.key.server_url,
+                                             w.key.model_id):
+                continue
+            if w.exclusive:
+                return True
+            if w.key != pool.resident \
+                    and self._waiter_score(w, pool, now) >= same_score:
+                return True
+        return False
+
     def _pick_waiter(self, pool: _Pool) -> "_Waiter | None":
         now = self._clock()
+        candidates = [w for w in pool.waiters
+                      if not self._eviction_blocked_locked(w.key.server_url,
+                                                           w.key.model_id)]
+        if not candidates:
+            return None
         # Exclusive waiters (calibrate / models scan) win when the pool frees.
-        exclusive = [w for w in pool.waiters if w.exclusive]
+        exclusive = [w for w in candidates if w.exclusive]
         if exclusive:
             return max(exclusive,
                        key=lambda w: (self._aging(w, now), -w.seq))
         best: _Waiter | None = None
         best_score: float | None = None
-        for w in pool.waiters:
+        for w in candidates:
             score = self._waiter_score(w, pool, now)
             if best is None or score > best_score:
                 best, best_score = w, score
@@ -488,7 +555,9 @@ class ModelLeaseManager:
 
     def _first_same_key(self, pool: _Pool, resident: ModelKey) -> "_Waiter | None":
         for w in pool.waiters:
-            if not w.exclusive and w.key == resident:
+            if not w.exclusive and w.key == resident \
+                    and not self._eviction_blocked_locked(w.key.server_url,
+                                                          w.key.model_id):
                 return w
         return None
 
@@ -498,6 +567,10 @@ class ModelLeaseManager:
                            waiter.priority, waiter.exclusive,
                            waiter.do_not_evict, waiter.pinned, self._clock(),
                            pool.key)
+        # Register atomically with the grant (ARCH-14): from the moment the
+        # pool counts this lease, can_evict / release_session / snapshot see
+        # it too. Caller holds ``self._cond``.
+        self._leases[rec.lease_id] = rec
         waiter.granted = True
         waiter.record = rec
         if waiter.exclusive:
@@ -533,17 +606,23 @@ class ModelLeaseManager:
 
     def release_session(self, session_id: str) -> int:
         """Release every lease held by ``session_id`` (hosted included) and
-        drop its queued waiters. Returns the number of leases released."""
+        cancel its queued waiters. Returns the number of leases released.
+
+        Dropped waiters are marked ``cancelled`` and woken so their acquire
+        calls raise immediately instead of hanging until the acquire timeout
+        (ARCH-14 300s hang)."""
         with self._cond:
             ids = [lid for lid, rec in self._leases.items()
                    if rec.session_id == session_id]
             for lid in ids:
                 self._release_locked(lid)
             for pool in self._pools.values():
-                before = len(pool.waiters)
-                pool.waiters = [w for w in pool.waiters
-                                if w.session_id != session_id]
-                if len(pool.waiters) != before:
+                dropped = [w for w in pool.waiters
+                           if w.session_id == session_id]
+                if dropped:
+                    for w in dropped:
+                        w.cancelled = True
+                        pool.waiters.remove(w)
                     self._drain(pool)
             self._cond.notify_all()
         return len(ids)
@@ -557,26 +636,69 @@ class ModelLeaseManager:
         ``do_not_evict`` or ``pinned`` lease, and any *non-exclusive* lease
         (an active session's model), protect the model. An exclusive lease
         (calibrate / models scan) only blocks *new* acquisitions, never the
-        holder's own load/unload, so it does not veto eviction here.
-        """
+        holder's own load/unload, so it does not veto eviction here. An
+        in-flight eviction guard on the same key also blocks a second
+        concurrent eviction."""
         from . import servers as servers_mod
 
         url = servers_mod.normalize_url(base_url)
         with self._cond:
-            for rec in self._leases.values():
-                if rec.key.server_url != url:
-                    continue
-                if model_id and rec.key.model_id != model_id:
-                    continue
-                if rec.do_not_evict or rec.pinned:
-                    return False
-                if not rec.exclusive:
-                    return False
-            for key in self._pinned:
-                if key.server_url == url and (not model_id
-                                              or key.model_id == model_id):
-                    return False
+            return self._can_evict_locked(url, model_id)
+
+    def _can_evict_locked(self, url: str, model_id: str) -> bool:
+        """``can_evict`` body; caller holds ``self._cond``."""
+        if self._eviction_blocked_locked(url, model_id):
+            return False
+        for rec in self._leases.values():
+            if rec.key.server_url != url:
+                continue
+            if model_id and rec.key.model_id != model_id:
+                continue
+            if rec.do_not_evict or rec.pinned:
+                return False
+            if not rec.exclusive:
+                return False
+        for key in self._pinned:
+            if key.server_url == url and (not model_id
+                                          or key.model_id == model_id):
+                return False
         return True
+
+    @contextmanager
+    def eviction_lease(self, base_url: str, model_id: str = "") -> Iterator[bool]:
+        """Hold an eviction guard across an HTTP unload handshake (ARCH-14
+        TOCTOU).
+
+        Yields ``True`` when the caller may proceed with the unload: the
+        model is not leased/pinned, and from this moment new acquisitions
+        for the key queue behind the guard instead of granting, so no
+        session can slip in between the eviction check and the unload
+        landing. Yields ``False`` when the model is protected or another
+        eviction already holds the guard -- the caller must skip the unload.
+
+        The guard is a mark, not a drain: it never waits on active leases
+        for *other* models, so the auto-evict handshake is not stalled by an
+        unrelated busy session. Always releases the guard on exit, even when
+        the body raises. ``model_id == ""`` guards the whole server.
+        """
+        from . import servers as servers_mod
+
+        url = servers_mod.normalize_url(base_url)
+        key = ModelKey(url, str(model_id or ""))
+        acquired = False
+        with self._cond:
+            if self._can_evict_locked(url, key.model_id):
+                self._evicting.add(key)
+                acquired = True
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                with self._cond:
+                    self._evicting.discard(key)
+                    for pool in self._pools.values():
+                        self._drain(pool)
+                    self._cond.notify_all()
 
     def pin(self, base_url: str, model_id: str, *,
             cfg: Any = None) -> dict[str, Any]:
@@ -629,11 +751,17 @@ class ModelLeaseManager:
         for st in states:
             url = servers_mod.normalize_url(str(st.get("base_url") or ""))
             loaded = {str(m) for m in (st.get("loaded_models") or []) if m}
+            online = bool(st.get("online"))
             out["servers"].append({
                 "url": url,
-                "online": bool(st.get("online")),
+                "online": online,
                 "loaded_models": sorted(loaded),
             })
+            if not online:
+                # An offline / sleeping server reports no loaded models; that
+                # is not evidence its pins are stale. Keep them (ARCH-14
+                # offline pin wipe) and reconcile again when it is back.
+                continue
             with self._cond:
                 stale = [k for k in self._pinned
                          if k.server_url == url and k.model_id not in loaded]
