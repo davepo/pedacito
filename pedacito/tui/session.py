@@ -215,6 +215,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._running = False
         self._write_lock = threading.RLock()
         self._input_lock = threading.Lock()
+        # Per-prompt cancel flag: set when the main loop catches Ctrl+C during a
+        # task, so a worker blocked in `_read_answer_line()` abandons its stdin
+        # read instead of competing with `_run_interactive()` (SEC-04).
+        self._perm_cancel = threading.Event()
         self._terminal_ready = False
         self._old_signals: dict = {}
         self._event_path: Path | None = None
@@ -684,6 +688,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         )
 
     def _permission_hook(self, info: dict) -> tuple[bool, str]:
+        if self._perm_cancel.is_set():
+            return False, "Cancelled."
         category = str(info.get("category") or security.CAT_SHELL)
         label = security.CATEGORY_LABELS.get(category, category)
         detail = (str(info.get("detail") or "")
@@ -727,7 +733,21 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 self._local_service_ports.update(service_ports)
                 return True, f"Allowed for this session ({label})."
         elif key in self._session_allows or f"{category}:*" in self._session_allows:
-            return True, f"Allowed for this session ({label})."
+            # A cached mutating session allow (or the `f"{category}:*"` wildcard)
+            # is refused while the turn is taint-quarantined: a prior shell/test
+            # allow must never silently auto-approve a later quarantined action
+            # (SEC-03 / WP-9001a). Read-only categories (external_read) pass.
+            capability = security._CATEGORY_CAPABILITY.get(category)
+            if capability is None:
+                return True, f"Allowed for this session ({label})."
+            tainted = False
+            try:
+                from .. import taint
+                tainted, _ = taint.quarantine_gate(capability, key)
+            except Exception:
+                tainted = False
+            if not tainted:
+                return True, f"Allowed for this session ({label})."
 
         pattern = str(info.get("suggested_pattern") or "")
         if not pattern and category in (security.CAT_SHELL,
@@ -972,6 +992,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
     # --- task worker -------------------------------------------------------
     def _run_in_worker(self, work) -> dict:
         holder: dict = {"result": None, "error": None, "telemetry": {}}
+        self._perm_cancel.clear()
         self._start_watcher()
 
         def runner():
@@ -992,10 +1013,19 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         try:
             thread.join()
         except KeyboardInterrupt:
+            # Signal any in-flight permission prompt to abandon its stdin read,
+            # then wait briefly for the worker to leave `_read_answer_line()` so
+            # it never competes with `_run_interactive()` for the tty or
+            # approves a cancelled tool call (SEC-04).
+            self._perm_cancel.set()
             cancel = getattr(self.client, "cancel", None)
             try:
                 if callable(cancel):
                     cancel()
+            except Exception:
+                pass
+            try:
+                thread.join(timeout=0.5)
             except Exception:
                 pass
             self._append("cancelled (the session stays open)", "error")

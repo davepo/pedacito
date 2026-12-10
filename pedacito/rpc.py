@@ -878,7 +878,14 @@ class RpcServer:
                         return True, ""
             else:
                 if (category, key) in self._allowed:
-                    return True, ""
+                    # A cached mutating grant (shell/test/mcp/web/install/…) is
+                    # refused while the turn is taint-quarantined: a prior allow
+                    # must never silently auto-approve a later quarantined
+                    # action through the session allow cache (SEC-03 / WP-9001a).
+                    capability = security._CATEGORY_CAPABILITY.get(category)
+                    if capability is None or not self._taint_quarantined(
+                            capability, key):
+                        return True, ""
                 if category == security.CAT_EXTERNAL_READ and _external_read_covered(
                         self._allowed, key):
                     return True, ""

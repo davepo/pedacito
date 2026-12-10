@@ -68,8 +68,13 @@ def test_python_code_execution_and_other_modules_stay_denied(command):
     assert ok is False, command
 
 
-def test_python_script_run_is_still_allowed():
-    assert auto_classifier._command_is_safe("python tests/test_x.py")[0] is True
+def test_python_script_run_is_not_auto_approved():
+    # ARCH-05 / WP-9001a: bare `python <script>` is arbitrary code execution
+    # and must not be auto-approved under `auto-classified`; safe `-m` test
+    # runners and read-only `--version` remain auto-approved.
+    assert auto_classifier._command_is_safe("python tests/test_x.py")[0] is False
+    assert auto_classifier._command_is_safe("python -m pytest tests/test_x.py")[0] is True
+    assert auto_classifier._command_is_safe("python --version")[0] is True
 
 
 def test_policy_auto_classified_allows_python_m_pytest(tmp_path):

@@ -178,12 +178,16 @@ def _task_allowlist_error(index, cfg, rel: str, verb: str) -> str:
 
 # Broker category for a taint-quarantined mutating capability (the policy
 # capability taxonomy maps onto the broker's category labels for the prompt).
+# Retained for `pedacito.tools` export compatibility; the live escalation now
+# goes through `security.resolve_quarantine_ask` (WP-9001a).
 _TAINT_CATEGORY = {
     "run": security.CAT_SHELL,
     "hook": security.CAT_SHELL,
     "mcp": security.CAT_MCP_TOOL,
     "network": security.CAT_WEB_ACCESS,
     "sensitive_write": security.CAT_SENSITIVE_FILE,
+    "external_write": security.CAT_EXTERNAL_WRITE,
+    "local_service": security.CAT_LOCAL_SERVICE,
 }
 
 
@@ -203,21 +207,12 @@ def _policy_denied(cfg, capability: str, target: str, root=None) -> str:
     if d is not None and d.decision == "ask" \
             and d.matched_rule == "taint:quarantined":
         # A quarantined turn may not auto-approve a mutating capability. Route
-        # through the human broker when one is live; fail closed otherwise.
-        category = _TAINT_CATEGORY.get(capability, security.CAT_SHELL)
-        if security.permission_broker_active():
-            allowed, msg = security.request_permission(
-                category=category,
-                action_summary=f"Approve quarantined {capability}: {target}",
-                detail=d.reason,
-                risk_level="high",
-                reason=d.reason,
-                key=f"taint:{capability}:{target}")
-            if allowed:
-                return ""
-            return msg or security.DENIED_MESSAGE
-        return (f"ERROR: denied by policy ({d.matched_rule}): {d.reason} "
-                "(headless: a quarantined turn needs explicit human approval)")
+        # through the shared helper: prompt the live broker, else fail closed.
+        refusal = security.resolve_quarantine_ask(d, capability, target)
+        if refusal:
+            return refusal if refusal.startswith("ERROR:") \
+                else "ERROR: " + refusal
+        return ""
     return ""
 
 
@@ -478,6 +473,16 @@ def _external_write_run(index, cfg, file: str, content: str,
                                    "file)."))
         return _result(False, ("ERROR: write needs non-empty `content` (the "
                                "complete new file text)."))
+
+    # 0. Route through the unified PolicyEngine BEFORE any external write: a
+    # `plan`/`read-only` permission mode, a `[paths].deny` rule, a persona
+    # `denied_tools`, or an exhausted budget ledger must refuse the write here
+    # (fail closed), never bypass the engine (ARCH-05).
+    policy_err = _pkg_call("_policy_denied", cfg, "external_write", raw,
+                           root=index.root)
+    if policy_err:
+        _note_refusal(cfg, raw)
+        return _result(False, policy_err)
 
     # 1. Resolve strictly (realpath + junction checks on target and parents).
     approved = _collect_approved_external_write_roots(index, cfg)

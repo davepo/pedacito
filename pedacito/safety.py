@@ -269,11 +269,13 @@ def frame(action: str, obs: str, cfg=None, force: bool = False) -> str:
     flag = looks_like_injection(text)
     if flag:
         # Layer-1 taint: an untrusted observation that trips injection
-        # detection marks the session tainted for the current step window, so
-        # `auto-classified` Layer-2 refuses any shell/network action within it.
+        # detection marks BOTH the policy-engine `TaintTracker` and the
+        # auto-classifier Layer-2 window (via `taint.mark_tainted`'s bridge), so
+        # neither auto-approval path can treat the turn as a clean slate.
         try:
-            from . import auto_classifier
-            auto_classifier.mark_session_tainted(action or "frame")
+            from . import taint
+            taint.mark_tainted(action or "frame", action or "frame",
+                               injection_detected=True)
         except Exception:
             pass
     if action in EXTERNAL_ACTIONS:
@@ -300,8 +302,9 @@ _ENV_ALLOW = (
     "GOFLAGS", "GOMODCACHE", "JAVA_HOME", "MAVEN_*", "GRADLE_*", "DOTNET_*",
     "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_*", "DBUS_SESSION_BUS_ADDRESS",
     "PLAYWRIGHT_*", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
-    "CURL_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy",
-    "https_proxy", "no_proxy", "CI", "SYSTEMROOT", "WINDIR", "COMSPEC",
+    "CURL_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy", "CI", "SYSTEMROOT",
+    "WINDIR", "COMSPEC",
     "PATHEXT", "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMDATA",
     "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "OS", "PROCESSOR_ARCHITECTURE",
     "NUMBER_OF_PROCESSORS", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH",
@@ -311,6 +314,43 @@ _ENV_ALLOW = (
 _ENV_SECRETISH = re.compile(
     r"(?i)(?:key|token|secret|passw|credential|auth|cookie|session|private|"
     r"index_url|_pat$|^pat_)")
+
+
+# Dangerous dynamic-loader / interpreter / node injection vectors. They would
+# otherwise ride through `_ENV_ALLOW` (`LD_LIBRARY_PATH` is listed explicitly,
+# and `PYTHONPATH`/`PYTHONSTARTUP` match `PYTHON*`, `NODE_OPTIONS` matches
+# `NODE_*`): a model-chosen command must never inherit an ambient preload or
+# path override. A trusted caller may still preserve them via `env_passthrough`.
+_DANGEROUS_ENV = (
+    "LD_LIBRARY_PATH", "LD_PRELOAD", "DYLD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES", "PYTHONPATH", "PYTHONSTARTUP", "NODE_OPTIONS",
+)
+
+# Proxy variables that may carry `user:pass@` userinfo. A credential-bearing
+# proxy is degraded (userinfo stripped), never forwarded verbatim.
+_PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+               "http_proxy", "https_proxy", "all_proxy")
+
+
+def _scrub_proxy_value(value: str) -> str:
+    """Strip `user:pass@` userinfo from a proxy URL; "" when unparseable (so a
+    malformed or credential-bearing proxy is never forwarded verbatim)."""
+    from urllib.parse import urlsplit, urlunsplit
+    v = str(value or "").strip()
+    if not v or "@" not in v:
+        return v
+    try:
+        parts = urlsplit(v)
+    except ValueError:
+        return ""
+    netloc = parts.netloc or ""
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[-1]
+    try:
+        return urlunsplit((parts.scheme, netloc, parts.path,
+                           parts.query, parts.fragment))
+    except ValueError:
+        return ""
 
 
 def _env_match(name: str, patterns) -> bool:
@@ -333,8 +373,18 @@ def child_env(cfg=None, base: dict | None = None, extra: dict | None = None
         for k, v in src.items():
             if passthrough and _env_match(k, passthrough):
                 env[k] = v
+            elif _env_match(k, _DANGEROUS_ENV):
+                # Dynamic-loader / interpreter / node injection vectors are
+                # stripped unless the trusted caller preserved them above.
+                continue
             elif _env_match(k, _ENV_ALLOW) and not _ENV_SECRETISH.search(k):
-                env[k] = v
+                if _env_match(k, _PROXY_VARS):
+                    scrubbed = _scrub_proxy_value(v)
+                    if scrubbed:
+                        env[k] = scrubbed
+                    # else: drop the credential-bearing proxy entirely
+                else:
+                    env[k] = v
     # No .pyc writes from commands the harness launches: an edit followed by a
     # same-second test run with a same-size change would otherwise import STALE
     # bytecode (a pyc is validated by mtime-in-seconds and size) and report the

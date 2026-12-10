@@ -192,6 +192,13 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                     False, rel,
                     f"denied by policy ({d.matched_rule}): {d.reason}"))
                 del groups[rel]
+                continue
+            # A `taint:quarantined` `"ask"` must never be silently allowed:
+            # prompt the live broker, else fail closed (ARCH-05 / WP-9001a).
+            refusal = security.resolve_quarantine_ask(d, "write", rel)
+            if refusal:
+                results.append(Result(False, rel, refusal))
+                del groups[rel]
     except Exception as exc:
         # FAIL CLOSED: a policy evaluation error must never read as "allowed";
         # every remaining edit is refused rather than applied un-gated.
@@ -420,6 +427,12 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                 results.append(Result(
                     False, rel,
                     f"denied by policy ({d.matched_rule}): {d.reason}"))
+                continue
+            # A `taint:quarantined` `"ask"` must never be silently allowed
+            # (ARCH-05 / WP-9001a): prompt the live broker, else fail closed.
+            refusal = security.resolve_quarantine_ask(d, "delete", rel)
+            if refusal:
+                results.append(Result(False, rel, refusal))
                 continue
             try:
                 path = security.resolve_safe_path(root_resolved, rel)

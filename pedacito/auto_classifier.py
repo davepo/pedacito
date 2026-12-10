@@ -92,6 +92,11 @@ def mark_session_tainted(source: str = "") -> None:
         slot["source"] = source
         return
     with _lock:
+        # Prune stale entries first so the fallback table cannot grow without
+        # bound across short-lived worker threads (WP-9001a).
+        now = time.monotonic()
+        for ident in [i for i, e in _thread_taint.items() if e <= now]:
+            _thread_taint.pop(ident, None)
         _thread_taint[threading.get_ident()] = expiry
 
 
@@ -100,7 +105,23 @@ def clear_session_taint() -> None:
     if slot is not None:
         slot.pop("expires_at", None)
         slot.pop("source", None)
-        return
+    else:
+        with _lock:
+            _thread_taint.pop(threading.get_ident(), None)
+    # Keep the policy-engine `TaintTracker` in lock-step: a session/test/turn
+    # boundary clears BOTH taint systems (WP-9001a).
+    try:
+        from . import taint
+        taint.reset_turn()
+    except Exception:
+        pass
+
+
+def reset_thread_taint() -> None:
+    """Clear the thread-local fallback taint (the SessionContext slot is
+    cleared via `clear_session_taint`). Called at turn/task boundaries so a
+    poisoned step cannot quarantine the next clean step in a sessionless
+    context (plain CLI / RPC / ACP)."""
     with _lock:
         _thread_taint.pop(threading.get_ident(), None)
 
@@ -114,8 +135,14 @@ def session_tainted() -> bool:
             return True
         return False
     with _lock:
+        now = time.monotonic()
         expiry = _thread_taint.get(threading.get_ident())
-    return bool(expiry is not None and time.monotonic() < expiry)
+        if expiry is None:
+            return False
+        if now < expiry:
+            return True
+        _thread_taint.pop(threading.get_ident(), None)
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -214,7 +241,15 @@ def probe_input_injection(text: str, *, source: str = "") -> ClassificationVerdi
     if not risks:
         return ClassificationVerdict(True, "safe", "input_probe", "clean input")
 
-    mark_session_tainted(source or "input_probe")
+    # Mark BOTH the policy-engine `TaintTracker` and this module's Layer-1 TTL
+    # window (via `taint.mark_tainted`'s bridge), so a Layer-1 hit quarantines
+    # auto-classified AND policy-engine auto-approval alike (WP-9001a).
+    try:
+        from . import taint
+        taint.mark_tainted(source or "input_probe", source or "input_probe",
+                           injection_detected=True)
+    except Exception:
+        mark_session_tainted(source or "input_probe")
     reason = "injection detected: " + "; ".join(risks)
     return ClassificationVerdict(
         False, level, "input_probe", reason,
@@ -268,9 +303,10 @@ _SAFE_PYTHON_MODULES = frozenset({
 })
 
 # `git` / `cargo` / `go` subcommands that are read-only or a local test/lint.
+# `checkout`/`switch`/`restore`/`fetch`/`stash` are mutating (or network) and
+# must never be auto-approved (ARCH-05): they fail closed below.
 _SAFE_GIT = frozenset({"status", "diff", "log", "show", "blame", "branch",
-                       "ls-files", "rev-parse", "checkout", "switch",
-                       "restore", "fetch", "remote", "stash"})
+                       "ls-files", "rev-parse", "remote"})
 _SAFE_CARGO = frozenset({"check", "test", "build", "clippy", "fmt", "run",
                          "doc"})
 _SAFE_GO = frozenset({"test", "vet", "build", "fmt", "run", "list", "doc"})
@@ -372,14 +408,18 @@ def _is_inline_code_flag(token: str) -> bool:
 
 
 def _python_is_safe(args: list[str]) -> tuple[bool, str]:
-    """`python <script>` and `python -m <runner>` only. Interpreter options
-    before the module name must be plain flags; `-c` and any other `-m`
-    module stay denied (fail closed)."""
+    """`python`/`python3`/`py` is safe only for explicit read-only invocations
+    (`--version` / `-V` / `--help` / `-h`) or a known safe test/lint `-m`
+    module. A bare `python <script>` is NOT auto-approved (arbitrary code
+    execution), and `-c` / any other `-m` module stay denied (fail closed)."""
     code_msg = "python code execution is not auto-approved"
+    if not args:
+        return False, code_msg
+    # A lone read-only interpreter query is safe (`python --version`).
+    if all(t in ("--version", "-V", "--help", "-h") for t in args):
+        return True, "python version/help"
     if "-m" not in args:
-        if any(_is_inline_code_flag(t) for t in args):
-            return False, code_msg
-        return True, "local python script"
+        return False, code_msg
     idx = args.index("-m")
     lead = args[:idx]
     if any(not t.startswith("-") or _is_inline_code_flag(t) for t in lead):
