@@ -296,6 +296,13 @@ def _config(args) -> Config:
         cfg.sources["sandbox"] = "--sandbox-mode"
     if getattr(args, "safe_mode", False):
         apply_safe_mode(cfg)
+    # A measured model card (`pedacito calibrate`) fills settings the user
+    # left at their defaults; explicit values always win. Applied BEFORE
+    # auto_fit so the fit sees the card's context window and speeds -- the
+    # same order `pdc config --profile NAME --resolved` uses, so live runs
+    # and the resolved display never disagree (ARCH-25).
+    if getattr(args, "cmd", "") not in ("config", "calibrate"):
+        modelcard.apply(cfg)
     # Fit token budgets to the server's real context window before any request;
     # `config` skips this so it reports the true sources. `tui` starts before
     # any model connection and fits lazily when its first task runs.
@@ -305,10 +312,6 @@ def _config(args) -> Config:
         # every new non-run command has to remember to join) keeps `diagnose`,
         # `how`, `checkpoints`, `codemod`, `plan --check` and friends quiet.
         auto_fit(cfg, verbose=getattr(args, "cmd", "") in _MODEL_RUN_COMMANDS)
-    # A measured model card (`pedacito calibrate`) fills settings the user
-    # left at their defaults; explicit values always win.
-    if getattr(args, "cmd", "") not in ("config", "calibrate"):
-        modelcard.apply(cfg)
     persona_name = str(getattr(args, "persona", None)
                        or getattr(cfg, "default_persona", "") or "").strip()
     if persona_name and getattr(args, "cmd", "") in ("ask", "chat", "auto"):

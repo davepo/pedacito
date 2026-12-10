@@ -18,6 +18,11 @@ Matching is by model-id substring, case-insensitive, with `-`/`_` folded to
 `.` on both sides so `Qwen2.5-Coder-32B`, `qwen2_5_coder` and
 `qwen2.5-coder` all land on the same entry. The library is ordered
 specific-first: the coder variants precede the base family they contain.
+
+WP-9006 (ARCH-26): the library itself is data -- `pedacito/data/arch_library.json`
+(schema-validated at import) merged with optional user overrides from
+`~/.config/pedacito/arch_overrides.json` / `.toml`. `ARCH_LIBRARY`,
+`_GGUF_ARCH_MAP` and `_THINKING_OVERRIDES` keep their historical shapes.
 """
 
 from __future__ import annotations
@@ -27,273 +32,281 @@ import os
 import re
 import struct
 import time
+import tomllib
 from pathlib import Path
 
+# ---------------------------------------------------------------------------
+# WP-9006 (ARCH-26): the family library is DATA, not code. The bundled
+# `pedacito/data/arch_library.json` is schema-validated at import and merged
+# with optional user overrides from `~/.config/pedacito/arch_overrides.json`
+# (or `.toml`). `ARCH_LIBRARY`, `_GGUF_ARCH_MAP` and `_THINKING_OVERRIDES`
+# keep their historical shapes (tuple of dicts / dict / tuple of pairs), so
+# every existing caller keeps working unchanged.
+#
 # Each entry: the id fragments that select it, the recommended sampler and
-# window, and the specialty tags the family is good at. `family` is the
-# human-readable label recorded on the card as `arch_family`.
-ARCH_LIBRARY: tuple[dict, ...] = (
-    # Temperatures stay warm enough to escape degenerate verbatim loops:
-    # logic families answer at 0.3-0.4, the creative/frontend families at
-    # 0.6. Cold 0.0-0.1 answers froze weak local models into repetition;
-    # a retry nudge (presence_penalty 0.15) handles a loop that still forms.
-    # Reasoning (thinking-on) runs get warmer temperatures, since the hidden
-    # thought block already spends budget and a cold sampler cuts it short.
-    {
-        "family": "qwen2.5-coder",
-        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
-                          "wire_hint": "none"},
-        "patterns": ("qwen2.5-coder", "qwen3-coder"),
-        "temperature": 0.3, "temperature_answer": 0.3,
-        "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
-        "sampler": {"top_p": 0.8, "top_k": 20, "repeat_penalty": 1.05},
-        "context_tokens": 32768,
-        "specialties": ("coding", "testing_qa"),
-    },
-    {
-        "family": "qwen3.5",
-        "thinking_spec": {"mode": "toggle", "levels": ("off", "on"),
-                          "default": "on", "wire_hint": "chat_template_kwargs"},
-        "patterns": ("qwen3.5.", "qwen3.8.", "qwen4"),
-        "temperature": 0.3, "temperature_answer": 0.3,
-        "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
-        "sampler": {"top_p": 0.95, "top_k": 20},
-        "context_tokens": 32768,
-        "specialties": ("general", "coding"),
-    },
-    {
-        "family": "qwen3",
-        "thinking_spec": {"mode": "toggle", "levels": ("off", "on"),
-                          "default": "on", "wire_hint": "chat_template_kwargs"},
-        "patterns": ("qwen3",),
-        "temperature": 0.3, "temperature_answer": 0.3,
-        "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
-        "sampler": {"top_p": 0.8, "top_k": 20},
-        "context_tokens": 32768,
-        "specialties": ("general", "coding"),
-    },
-    {
-        "family": "deepseek-coder",
-        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
-                          "wire_hint": "none"},
-        "patterns": ("deepseek-coder",),
-        "temperature": 0.3, "temperature_answer": 0.3,
-        "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
-        "sampler": {"top_p": 0.95},
-        "context_tokens": 32768,
-        "specialties": ("coding", "testing_qa"),
-    },
-    {
-        "family": "deepseek",
-        "thinking_spec": {"mode": "toggle", "levels": ("off", "on"),
-                          "default": "on", "wire_hint": "chat_template_kwargs"},
-        "patterns": ("deepseek-r1", "deepseek-v3", "deepseek-v4", "qwq"),
-        "temperature": 0.3, "temperature_answer": 0.3,
-        "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
-        "sampler": {"top_p": 0.95},
-        "context_tokens": 32768,
-        "specialties": ("math_algorithms",),
-    },
-    {
-        "family": "glm",
-        "thinking_spec": {"mode": "toggle", "levels": ("off", "on"),
-                          "default": "on", "wire_hint": "chat_template_kwargs"},
-        "patterns": ("glm-4", "glm-5"),
-        "temperature": 0.3, "temperature_answer": 0.3,
-        "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
-        "sampler": {"top_p": 0.95},
-        "context_tokens": 32768,
-        "specialties": ("general",),
-    },
-    {
-        "family": "inkling",
-        "thinking_spec": {"mode": "always_on_levels", "levels": ("low", "medium",
-                          "high"), "default": "medium",
-                          "wire_hint": "reasoning_effort"},
-        "patterns": ("inkling",),
-        "temperature": 0.35, "temperature_answer": 0.3,
-        "thinking_temperature": 0.65, "thinking_temperature_answer": 0.6,
-        "sampler": {"top_p": 0.95},
-        "context_tokens": 32768,
-        "prefer_native_tools": True,
-        "specialties": ("general", "coding"),
-    },
-    {
-        "family": "gemma",
-        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
-                          "wire_hint": "none"},
-        "patterns": ("gemma-3", "gemma-4"),
-        "temperature": 0.6, "temperature_answer": 0.6,
-        "thinking_temperature": 0.7, "thinking_temperature_answer": 0.7,
-        "sampler": {"top_p": 0.95, "top_k": 64},
-        "context_tokens": 32768,
-        "specialties": ("general", "frontend_ui", "3d_graphics_svg",
-                        "translation_i18n"),
-    },
-    {
-        "family": "gpt-oss",
-        "thinking_spec": {"mode": "always_on_levels", "levels": ("low", "medium",
-                          "high"), "default": "medium",
-                          "wire_hint": "reasoning_effort"},
-        "patterns": ("gpt-oss",),
-        "temperature": 0.4, "temperature_answer": 0.4,
-        "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
-        "sampler": {"top_p": 0.95},
-        "context_tokens": 32768,
-        "specialties": ("general",),
-    },
-    {
-        "family": "mistral",
-        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
-                          "wire_hint": "none"},
-        "patterns": ("codestral", "devstral", "ministral", "mistral"),
-        "temperature": 0.3, "temperature_answer": 0.3,
-        "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
-        "sampler": {"top_p": 0.9},
-        "context_tokens": 32768,
-        "specialties": ("coding", "general"),
-    },
-    {
-        "family": "llama",
-        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
-                          "wire_hint": "none"},
-        "patterns": ("llama-3", "llama-4"),
-        "temperature": 0.3, "temperature_answer": 0.3,
-        "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
-        "sampler": {"top_p": 0.9},
-        "context_tokens": 32768,
-        "specialties": ("general", "coding"),
-    },
-    {
-        "family": "nemotron",
-        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
-                          "wire_hint": "none"},
-        "patterns": ("nemotron",),
-        "temperature": 0.3, "temperature_answer": 0.3,
-        "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
-        "sampler": {"top_p": 0.9},
-        "context_tokens": 32768,
-        "specialties": ("general",),
-    },
-    {
-        "family": "starcoder",
-        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
-                          "wire_hint": "none"},
-        "patterns": ("starcoder", "dolphincoder"),
-        "temperature": 0.3, "temperature_answer": 0.3,
-        "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
-        "sampler": {"top_p": 0.95},
-        "context_tokens": 16384,
-        "specialties": ("coding",),
-    },
-    {
-        "family": "granite",
-        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
-                          "wire_hint": "none"},
-        "patterns": ("granite",),
-        "temperature": 0.3, "temperature_answer": 0.3,
-        "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
-        "sampler": {"top_p": 0.9},
-        "context_tokens": 16384,
-        "specialties": ("coding", "sql_data"),
-    },
-    {
-        "family": "phi-4",
-        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
-                          "wire_hint": "none"},
-        "patterns": ("phi-4",),
-        "temperature": 0.3, "temperature_answer": 0.4,
-        "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
-        "sampler": {"top_p": 0.9},
-        "context_tokens": 16384,
-        "specialties": ("math_algorithms", "coding"),
-    },
-    {
-        "family": "lfm2.5-24b-a2b",
-        "thinking_spec": {"mode": "toggle", "levels": ("off", "on"),
-                          "default": "on", "wire_hint": "chat_template_kwargs"},
-        "patterns": ("lfm2.5-24b-a2b", "lfm-2.5-24b-a2b", "lfm2.5.24b"),
-        "temperature": 0.3, "temperature_answer": 0.3,
-        "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
-        "sampler": {"top_p": 0.9, "min_p": 0.15, "repeat_penalty": 1.05},
-        "context_tokens": 32768,
-        "specialties": ("general", "coding"),
-    },
-    {
-        "family": "lfm3",
-        "thinking_spec": {"mode": "toggle", "levels": ("off", "on"),
-                          "default": "on", "wire_hint": "chat_template_kwargs"},
-        "patterns": ("lfm3", "lfm-3"),
-        "temperature": 0.3, "temperature_answer": 0.3,
-        "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
-        "sampler": {"top_p": 0.9, "repeat_penalty": 1.05},
-        "context_tokens": 32768,
-        "specialties": ("general", "coding"),
-    },
-    {
-        "family": "lfm",
-        "thinking_spec": {"mode": "none", "levels": (), "default": "none",
-                          "wire_hint": "none"},
-        "patterns": ("lfm2.5", "lfm2", "lfm"),
-        "temperature": 0.3, "temperature_answer": 0.3,
-        "thinking_temperature": 0.5, "thinking_temperature_answer": 0.5,
-        "sampler": {"top_p": 0.9, "min_p": 0.15, "repeat_penalty": 1.05},
-        "context_tokens": 32768,
-        "specialties": ("general",),
-    },
-)
+# window, the specialty tags the family is good at, and (optionally) the
+# representative KV geometry (`num_layers`, `num_kv_heads`, `head_dim`),
+# native tool format and parameter counts used for offline VRAM math.
+# `family` is the human-readable label recorded on the card as `arch_family`.
+# Geometry numbers are REPRESENTATIVE of the family's common local member;
+# live server metadata and calibration always outrank them.
+#
+# Temperatures stay warm enough to escape degenerate verbatim loops: logic
+# families answer at 0.3-0.4, the creative/frontend families at 0.6. Reasoning
+# (thinking-on) runs get warmer temperatures, since the hidden thought block
+# already spends budget and a cold sampler cuts it short.
+# ---------------------------------------------------------------------------
+
+_LIBRARY_PATH = Path(__file__).resolve().parent / "data" / "arch_library.json"
+_THINKING_MODES = ("none", "toggle", "levels", "always_on_levels")
+_GEOMETRY_INT_KEYS = ("num_layers", "num_kv_heads", "head_dim")
+_GEOMETRY_FLOAT_KEYS = ("params_b", "active_params_b")
+_TEMP_KEYS = ("temperature", "temperature_answer",
+              "thinking_temperature", "thinking_temperature_answer")
+
+ARCH_LIBRARY: tuple[dict, ...] = ()
+_GGUF_ARCH_MAP: dict[str, str] = {}
+_THINKING_OVERRIDES: tuple[tuple[tuple[str, ...], dict], ...] = ()
+_LIBRARY_ERROR: str = ""
 
 
-# GGUF `general.architecture` (and Ollama/LM Studio `family` / `arch`) slugs
-# mapped to an ARCH_LIBRARY `family` name. Used when a custom fine-tune's model
-# id (e.g. `DaisyRose-27B-GGUF`) does not carry its base family name, but the
-# runtime or GGUF header identifies the underlying architecture.
-_GGUF_ARCH_MAP: dict[str, str] = {
-    "qwen35": "qwen3.5",
-    "qwen35moe": "qwen3.5",
-    "qwen3.5": "qwen3.5",
-    "qwen3": "qwen3",
-    "qwen3moe": "qwen3",
-    "qwen3next": "qwen3.5",
-    "qwen2": "qwen3",
-    "qwen2moe": "qwen3",
-    "qwen2vl": "qwen3",
-    "qwen25vl": "qwen3",
-    "gemma4": "gemma",
-    "gemma3": "gemma",
-    "gemma3n": "gemma",
-    "gemma2": "gemma",
-    "gemma": "gemma",
-    "deepseek2": "deepseek",
-    "deepseek": "deepseek",
-    "glm4": "glm",
-    "glm4moe": "glm",
-    "chatglm": "glm",
-    "inkling": "inkling",
-    "inklingmoe": "inkling",
-    "inkling2": "inkling",
-    "gptoss": "gpt-oss",
-    "gpt.oss": "gpt-oss",
-    "mistral": "mistral",
-    "mistral3": "mistral",
-    "mixtral": "mistral",
-    "llama": "llama",
-    "llama4": "llama",
-    "nemotron": "nemotron",
-    "nemotron.h": "nemotron",
-    "nemotronh": "nemotron",
-    "starcoder2": "starcoder",
-    "starcoder": "starcoder",
-    "granite": "granite",
-    "granitemoe": "granite",
-    "granitehybrid": "granite",
-    "phi3": "phi-4",
-    "phi2": "phi-4",
-    "phimoe": "phi-4",
-    "lfm3": "lfm3",
-    "lfm2": "lfm",
-    "lfm2moe": "lfm",
-}
+def _is_num(val) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _validate_spec(spec, where: str) -> None:
+    if not isinstance(spec, dict):
+        raise ValueError(f"{where}: thinking_spec must be an object")
+    mode = spec.get("mode")
+    if mode not in _THINKING_MODES:
+        raise ValueError(f"{where}: unknown thinking mode {mode!r}")
+    levels = spec.get("levels")
+    if not isinstance(levels, (list, tuple)) \
+            or not all(isinstance(x, str) for x in levels):
+        raise ValueError(f"{where}: thinking levels must be a list of strings")
+    default = spec.get("default")
+    hint = spec.get("wire_hint")
+    if not isinstance(default, str) or not default:
+        raise ValueError(f"{where}: thinking default must be a non-empty string")
+    if not isinstance(hint, str) or not hint:
+        raise ValueError(f"{where}: thinking wire_hint must be a non-empty string")
+    if mode == "none":
+        if levels or default != "none":
+            raise ValueError(
+                f"{where}: mode 'none' needs empty levels and default 'none'")
+    elif default not in levels:
+        raise ValueError(f"{where}: default {default!r} not in levels")
+
+
+def _validate_entry(entry, where: str) -> None:
+    if not isinstance(entry, dict):
+        raise ValueError(f"{where}: entry must be an object")
+    family = entry.get("family")
+    if not isinstance(family, str) or not family.strip():
+        raise ValueError(f"{where}: family must be a non-empty string")
+    patterns = entry.get("patterns")
+    if not isinstance(patterns, (list, tuple)) or not patterns \
+            or not all(isinstance(p, str) and p.strip() for p in patterns):
+        raise ValueError(f"{where}: patterns must be a non-empty list of strings")
+    _validate_spec(entry.get("thinking_spec"), where)
+    for key in _TEMP_KEYS:
+        val = entry.get(key)
+        if not _is_num(val) or not 0.0 <= float(val) <= 2.0:
+            raise ValueError(f"{where}: {key} must be a number in [0, 2]")
+    sampler = entry.get("sampler")
+    if not isinstance(sampler, dict) \
+            or not all(isinstance(k, str) and _is_num(v)
+                       for k, v in sampler.items()):
+        raise ValueError(f"{where}: sampler must be an object of numbers")
+    ctx = entry.get("context_tokens")
+    if not isinstance(ctx, int) or isinstance(ctx, bool) or ctx <= 0:
+        raise ValueError(f"{where}: context_tokens must be a positive integer")
+    tags = entry.get("specialties")
+    if not isinstance(tags, (list, tuple)) \
+            or not all(isinstance(t, str) for t in tags):
+        raise ValueError(f"{where}: specialties must be a list of strings")
+    if "prefer_native_tools" in entry \
+            and not isinstance(entry["prefer_native_tools"], bool):
+        raise ValueError(f"{where}: prefer_native_tools must be a boolean")
+    fmt = entry.get("native_tool_format")
+    if fmt is not None and (not isinstance(fmt, str) or not fmt.strip()):
+        raise ValueError(f"{where}: native_tool_format must be a non-empty string")
+    for key in _GEOMETRY_INT_KEYS:
+        if key in entry:
+            val = entry[key]
+            if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
+                raise ValueError(f"{where}: {key} must be a positive integer")
+    for key in _GEOMETRY_FLOAT_KEYS:
+        if key in entry:
+            val = entry[key]
+            if not _is_num(val) or float(val) <= 0:
+                raise ValueError(f"{where}: {key} must be a positive number")
+
+
+def _validate_library_data(data, where: str) -> dict:
+    """Schema-validate a whole library document (bundled or merged). Raises
+    ValueError with a precise location on the first bad field."""
+    if not isinstance(data, dict):
+        raise ValueError(f"{where}: top level must be an object")
+    version = data.get("version", 1)
+    if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+        raise ValueError(f"{where}: version must be a positive integer")
+    lib = data.get("library")
+    if not isinstance(lib, list) or not lib:
+        raise ValueError(f"{where}: library must be a non-empty list")
+    families: set[str] = set()
+    for i, entry in enumerate(lib):
+        _validate_entry(entry, f"{where} library[{i}]")
+        fam = entry["family"]
+        if fam in families:
+            raise ValueError(f"{where}: duplicate family {fam!r}")
+        families.add(fam)
+    gmap = data.get("gguf_arch_map", {})
+    if not isinstance(gmap, dict) \
+            or not all(isinstance(k, str) and isinstance(v, str)
+                       for k, v in gmap.items()):
+        raise ValueError(f"{where}: gguf_arch_map must be an object of strings")
+    for slug, fam in gmap.items():
+        if fam not in families:
+            raise ValueError(
+                f"{where}: gguf_arch_map[{slug!r}] -> unknown family {fam!r}")
+    overrides = data.get("thinking_overrides", [])
+    if not isinstance(overrides, list):
+        raise ValueError(f"{where}: thinking_overrides must be a list")
+    for i, ov in enumerate(overrides):
+        if not isinstance(ov, dict):
+            raise ValueError(f"{where} thinking_overrides[{i}]: must be an object")
+        pats = ov.get("patterns")
+        if not isinstance(pats, (list, tuple)) or not pats \
+                or not all(isinstance(p, str) and p.strip() for p in pats):
+            raise ValueError(
+                f"{where} thinking_overrides[{i}]: patterns must be a non-empty list")
+        _validate_spec(ov.get("spec"), f"{where} thinking_overrides[{i}]")
+    return data
+
+
+def _merge_raw(bundled: dict, user: dict) -> dict:
+    """Merge user overrides into the bundled document, specific-first:
+
+    * a user entry whose `family` already exists REPLACES the bundled entry
+      in place (the library's specific-first order is preserved);
+    * a user entry with a NEW family is prepended, so it wins over broader
+      bundled patterns;
+    * `gguf_arch_map` keys are overridden per slug;
+    * user `thinking_overrides` are checked before the bundled ones.
+    """
+    lib = list(bundled.get("library") or [])
+    user_lib = user.get("library") or []
+    if not isinstance(user_lib, list):
+        raise ValueError("override library must be a list")
+    if user_lib:
+        position: dict[str, int] = {}
+        for i, e in enumerate(lib):
+            position.setdefault(str(e.get("family")), i)
+        prepend: list = []
+        for e in user_lib:
+            if not isinstance(e, dict):
+                raise ValueError("override library entry must be an object")
+            fam = e.get("family")
+            if isinstance(fam, str) and fam in position:
+                lib[position[fam]] = e
+            else:
+                prepend.append(e)
+        lib = prepend + lib
+    gmap = dict(bundled.get("gguf_arch_map") or {})
+    user_map = user.get("gguf_arch_map") or {}
+    if not isinstance(user_map, dict):
+        raise ValueError("override gguf_arch_map must be an object")
+    gmap.update(user_map)
+    user_ovs = user.get("thinking_overrides") or []
+    if not isinstance(user_ovs, list):
+        raise ValueError("override thinking_overrides must be a list")
+    ovs = list(user_ovs) + list(bundled.get("thinking_overrides") or [])
+    return {"version": bundled.get("version", 1), "library": lib,
+            "gguf_arch_map": gmap, "thinking_overrides": ovs}
+
+
+def _entry_from_raw(raw: dict) -> dict:
+    entry = dict(raw)
+    entry["patterns"] = tuple(raw["patterns"])
+    entry["specialties"] = tuple(raw.get("specialties") or ())
+    spec = dict(raw["thinking_spec"])
+    spec["levels"] = tuple(spec.get("levels") or ())
+    entry["thinking_spec"] = spec
+    entry["sampler"] = dict(raw.get("sampler") or {})
+    return entry
+
+
+def _install_library(data: dict) -> None:
+    global ARCH_LIBRARY, _GGUF_ARCH_MAP, _THINKING_OVERRIDES
+    ARCH_LIBRARY = tuple(_entry_from_raw(e) for e in data.get("library") or ())
+    _GGUF_ARCH_MAP = dict(data.get("gguf_arch_map") or {})
+    _THINKING_OVERRIDES = tuple(
+        (tuple(ov["patterns"]),
+         dict(ov["spec"], levels=tuple(ov["spec"].get("levels") or ())))
+        for ov in data.get("thinking_overrides") or ())
+
+
+def _read_user_overrides() -> dict | None:
+    """Best-effort read of `arch_overrides.json` / `.toml` beside the user
+    config. Never raises: a missing, unreadable or non-object file is a miss."""
+    try:
+        from . import config as config_mod
+        base = Path(config_mod.user_config_dir())
+    except Exception:
+        return None
+    for name in ("arch_overrides.json", "arch_overrides.toml"):
+        p = base / name
+        try:
+            if not p.is_file():
+                continue
+            text = p.read_text(encoding="utf-8")
+            data = tomllib.loads(text) if name.endswith(".toml") \
+                else json.loads(text)
+            if isinstance(data, dict) and data:
+                return data
+        except Exception:
+            continue
+    return None
+
+
+def reload_arch_library() -> str:
+    """(Re)load the bundled JSON library plus user overrides into the module
+    globals. Returns "" on success, or a short detail string when something
+    was degraded. A broken OVERRIDE file is ignored (the bundled library
+    stands); a missing/corrupt BUNDLED file leaves an empty library and a
+    recorded error instead of breaking every import (packaging safety)."""
+    global _LIBRARY_ERROR
+    try:
+        raw = json.loads(_LIBRARY_PATH.read_text(encoding="utf-8"))
+        bundled = _validate_library_data(raw, "arch_library.json")
+    except Exception as exc:
+        _LIBRARY_ERROR = f"bundled arch library unavailable: {exc}"
+        _install_library({})
+        return _LIBRARY_ERROR
+    detail = ""
+    data = bundled
+    user = _read_user_overrides()
+    if user:
+        try:
+            data = _validate_library_data(_merge_raw(bundled, user),
+                                          "arch_overrides")
+        except Exception as exc:
+            detail = f"ignored invalid arch overrides: {exc}"
+            data = bundled
+    _install_library(data)
+    _LIBRARY_ERROR = detail
+    return detail
+
+
+def library_status() -> dict:
+    """Diagnostics for `config --doctor`: entry count, source path, and any
+    degradation detail from the last load."""
+    return {"entries": len(ARCH_LIBRARY), "path": str(_LIBRARY_PATH),
+            "error": _LIBRARY_ERROR}
+
+
+reload_arch_library()
 
 # Generic runtime wrappers that carry no model-family signal.
 _GENERIC_ARCH_TAGS = frozenset((
@@ -339,6 +352,30 @@ def _entry_by_family(family: str) -> dict | None:
     return None
 
 
+def _pattern_hits(name: str, pattern: str) -> bool:
+    """Substring match with a token boundary for version-like patterns.
+
+    A pattern ending in a digit (``qwen3.8``, ``gemma-3``, ``lfm2``) must land
+    on a boundary: it matches bare ``qwen3.8`` and ``qwen3.8-27b`` (normalized
+    ``qwen3.8.27b``) but NEVER ``Qwen3-8B`` (normalized ``qwen3.8b``). This is
+    what lets the library carry bare version ids without the old trailing-dot
+    patterns that missed them."""
+    pat = _norm(pattern)
+    if not pat:
+        return False
+    if not pat[-1].isdigit():
+        return pat in name
+    start = 0
+    while True:
+        i = name.find(pat, start)
+        if i < 0:
+            return False
+        end = i + len(pat)
+        if end >= len(name) or not name[end].isalnum():
+            return True
+        start = i + 1
+
+
 def _match_text(text: str) -> dict | None:
     name = _norm(text)
     if not name or name in _GENERIC_ARCH_TAGS:
@@ -350,7 +387,7 @@ def _match_text(text: str) -> dict | None:
     if mapped:
         return _entry_by_family(mapped)
     for entry in ARCH_LIBRARY:
-        if any(_norm(p) in name for p in entry["patterns"]):
+        if any(_pattern_hits(name, p) for p in entry["patterns"]):
             return entry
     return None
 
@@ -526,14 +563,17 @@ def _hf_cache_path() -> Path | None:
 
 
 def fetch_hf_gguf_arch(checkpoint: str, *,
-                       timeout: float = 3.0) -> dict[str, str]:
+                       timeout: float = 3.0, cfg=None) -> dict[str, str]:
     """Best-effort anonymous HuggingFace Hub metadata lookup for a GGUF repo
     such as ``RadixArk/DaisyRose-27B-GGUF:Q4_K_XL``.
 
     Used only during calibration when a remote/LAN server (e.g. Lemonade on
     another machine) reports a HuggingFace checkpoint whose `.gguf` file is
     not on the client's local disk. Results are cached for 30 days under the
-    user config directory; any network/offline error returns ``{}`` silently."""
+    user config directory (atomic write); any network/offline error returns
+    ``{}`` silently. The network call obeys the same opt-out as the hosted
+    catalog (``model_catalog.catalog_enabled``): a fresh disk-cache hit is
+    still served when networking is disabled."""
     raw = str(checkpoint or "").strip()
     repo = raw.partition(":")[0].strip().strip("/")
     if not _HF_REPO_RE.fullmatch(repo):
@@ -556,6 +596,18 @@ def fetch_hf_gguf_arch(checkpoint: str, *,
         except Exception:
             store = {}
 
+    # When a config is supplied, the network call obeys the same opt-out as
+    # the hosted catalog. A direct `allow_hf_lookup=True` call (no cfg) is
+    # already an explicit opt-in by the caller.
+    if cfg is not None:
+        try:
+            from . import model_catalog
+            if not model_catalog.catalog_enabled(cfg):
+                return {}
+        except Exception:
+            pass
+
+    r = None
     try:
         import requests
         r = requests.get(f"https://huggingface.co/api/models/{repo}",
@@ -566,6 +618,13 @@ def fetch_hf_gguf_arch(checkpoint: str, *,
         data = r.json()
     except Exception:
         return {}
+    finally:
+        close = getattr(r, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
     if not isinstance(data, dict):
         return {}
 
@@ -583,16 +642,17 @@ def fetch_hf_gguf_arch(checkpoint: str, *,
 
     if cache_file is not None and meta:
         try:
+            from . import fileio
             store[repo] = {"ts": now, "meta": meta}
-            cache_file.parent.mkdir(parents=True, exist_ok=True)
-            cache_file.write_text(json.dumps(store, indent=2), encoding="utf-8")
+            fileio.write_bytes(cache_file,
+                               json.dumps(store, indent=2).encode("utf-8"))
         except OSError:
             pass
     return meta
 
 
 def match_arch(model_id: str, info: dict | None = None, *,
-               allow_hf_lookup: bool = False) -> dict | None:
+               allow_hf_lookup: bool = False, cfg=None) -> dict | None:
     """The library entry matching `model_id` (or GGUF/runtime metadata in
     `info`), or None.
 
@@ -648,7 +708,7 @@ def match_arch(model_id: str, info: dict | None = None, *,
     # Remote/LAN server fallback: resolve GGUF architecture from HuggingFace
     # Hub metadata when the client has no local copy of the GGUF file.
     if allow_hf_lookup and info.get("checkpoint"):
-        meta = fetch_hf_gguf_arch(str(info["checkpoint"]))
+        meta = fetch_hf_gguf_arch(str(info["checkpoint"]), cfg=cfg)
         for key in ("general.base_model.0.name", "general.architecture"):
             val = meta.get(key)
             if val:
@@ -658,25 +718,14 @@ def match_arch(model_id: str, info: dict | None = None, *,
     return None
 
 
-# Model-id overrides for family groupings whose ARCH_LIBRARY patterns span a
-# thinking generation. The coder entry matches qwen3-coder (a toggle model)
+# `_THINKING_OVERRIDES` (defined at the top of this module) is populated from
+# the `thinking_overrides` section of `data/arch_library.json`: explicit
+# per-generation entries for family groupings whose ARCH_LIBRARY patterns span
+# a thinking generation. The coder entry matches qwen3-coder (a toggle model)
 # alongside non-thinking qwen2.5-coder; gemma-4, granite-3.2/4 and
 # lfm2.5-thinking are toggle models inside otherwise non-thinking families.
 # Checked specific-first before the family entry's own ``thinking_spec``.
-_THINKING_OVERRIDES: tuple[tuple[tuple[str, ...], dict], ...] = (
-    (("qwen3-coder",),
-     {"mode": "toggle", "levels": ("off", "on"), "default": "on",
-      "wire_hint": "chat_template_kwargs"}),
-    (("gemma-4", "gemma4"),
-     {"mode": "toggle", "levels": ("off", "on"), "default": "on",
-      "wire_hint": "chat_template_kwargs"}),
-    (("granite-3.2", "granite3.2", "granite-4", "granite4"),
-     {"mode": "toggle", "levels": ("off", "on"), "default": "on",
-      "wire_hint": "chat_template_kwargs"}),
-    (("lfm2.5-thinking", "lfm-2.5-thinking"),
-     {"mode": "toggle", "levels": ("off", "on"), "default": "on",
-      "wire_hint": "chat_template_kwargs"}),
-)
+# User `arch_overrides` entries are checked before the bundled ones.
 
 
 def arch_thinking_spec(model_id: str, info: dict | None = None) -> dict | None:
@@ -771,3 +820,106 @@ def needle_step_down(window: int) -> int | None:
     if window > 8192:
         return 8192
     return None
+
+
+def arch_kv_geometry(model_id: str, info: dict | None = None) -> dict:
+    """Representative KV geometry and tool format for a model's family, from
+    the data-driven library: ``num_layers``, ``num_kv_heads``, ``head_dim``,
+    ``native_tool_format`` and (when known) ``params_b`` / ``active_params_b``.
+
+    Empty dict for an unknown family. These are REPRESENTATIVE numbers for the
+    family's common local member; live server metadata and a calibrated card
+    always outrank them (see `kvcache.kv_bytes_per_token` evidence precedence).
+    """
+    entry = match_arch(model_id, info=info)
+    if entry is None:
+        return {}
+    out: dict = {}
+    for key in ("num_layers", "num_kv_heads", "head_dim", "native_tool_format",
+                "params_b", "active_params_b"):
+        if key in entry:
+            out[key] = entry[key]
+    return out
+
+
+def recommend_local_models(vram_gb: float, *, quant: str = "Q4_K_M",
+                           context_tokens: int = 32768,
+                           limit: int = 8) -> list[dict]:
+    """Offline, deterministic local-model family recommendations for a VRAM
+    budget (the library surface behind `pdc models recommend`).
+
+    Pure: no network, no server probes, no hardware reads. For every library
+    family with a representative parameter count, estimates the Q4-ish weight
+    residency (MoE families count TOTAL weights -- all experts stay resident)
+    plus an f16 KV cache at `context_tokens` from the family geometry, and a
+    10% (min 1 GiB) runtime reserve. Returns the families that fit, largest
+    first; when nothing fits, returns the single cheapest family honestly
+    marked ``fits=False``. An unknown/zero VRAM budget returns ``[]``.
+    """
+    try:
+        vram = float(vram_gb)
+    except (TypeError, ValueError):
+        return []
+    if vram <= 0:
+        return []
+    from . import kvcache
+    try:
+        from . import profiler
+        bpp = float(profiler.quant_bytes_per_param(quant))
+    except Exception:
+        bpp = 0.0
+    if bpp <= 0:
+        bpp = 0.58                      # conservative Q4_K_M-ish default
+    ctx = max(1024, int(context_tokens or 32768))
+    reserve = max(1.0, vram * 0.10)
+    gib = 1024 ** 3
+    recs: list[dict] = []
+    for entry in ARCH_LIBRARY:
+        params = float(entry.get("params_b") or 0.0)
+        if params <= 0:
+            continue
+        active = float(entry.get("active_params_b") or 0.0)
+        is_moe = 0 < active < params
+        weights_gb = params * 1e9 * bpp / gib
+        layers = int(entry.get("num_layers") or 0)
+        heads = int(entry.get("num_kv_heads") or 0)
+        dim = int(entry.get("head_dim") or 0)
+        kv_gb = 0.0
+        if layers > 0 and heads > 0 and dim > 0:
+            bpt = kvcache.kv_bytes_per_token(
+                n_layers=layers, n_kv_heads=heads, head_dim=dim)
+            kv_gb = bpt * ctx / gib
+        need = weights_gb + kv_gb + reserve
+        fits = need <= vram
+        size = (f"{params:g}B MoE ({active:g}B active)" if is_moe
+                else f"{params:g}B")
+        if fits:
+            reason = (f"{entry['family']} {size}: ~{weights_gb:.1f} GB weights "
+                      f"+ ~{kv_gb:.1f} GB KV at {ctx} ctx fits {vram:g} GB "
+                      f"VRAM ({quant}).")
+        else:
+            reason = (f"{entry['family']} {size}: needs ~{need:.1f} GB "
+                      f"(weights + KV + reserve) > {vram:g} GB VRAM; use a "
+                      f"smaller quant, a shorter context, or CPU offload.")
+        recs.append({
+            "family": entry["family"],
+            "params_b": params,
+            "active_params_b": active if is_moe else 0.0,
+            "is_moe": is_moe,
+            "quant": str(quant or "Q4_K_M"),
+            "context_tokens": ctx,
+            "est_weights_gb": round(weights_gb, 2),
+            "est_kv_gb": round(kv_gb, 2),
+            "est_need_gb": round(need, 2),
+            "fits": fits,
+            "specialties": list(entry.get("specialties") or ()),
+            "native_tool_format": str(entry.get("native_tool_format") or ""),
+            "reason": reason,
+        })
+    fitting = sorted((r for r in recs if r["fits"]),
+                     key=lambda r: -r["params_b"])
+    if fitting:
+        return fitting[:max(1, int(limit))]
+    if not recs:
+        return []
+    return [min(recs, key=lambda r: r["est_need_gb"])]

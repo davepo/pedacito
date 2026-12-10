@@ -22,7 +22,6 @@ re-`read` before it is quoted.
 from __future__ import annotations
 
 import ast
-import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -222,11 +221,11 @@ class IdleCompactResult:
 
 def _prefix_hash(messages: list[dict]) -> str:
     """SHA-256 of the canonical JSON of the first two messages -- the stable
-    KV-cache prefix that compaction must never touch."""
-    h = hashlib.sha256()
-    for m in messages[:2]:
-        h.update(json.dumps(m, sort_keys=True, default=str).encode("utf-8"))
-    return h.hexdigest()
+    KV-cache prefix that compaction must never touch. Delegates to the one
+    canonical implementation so fold, compaction and KV persistence correlate
+    on the same digest (including non-ASCII prompts)."""
+    from .context_manager import prefix_hash
+    return prefix_hash(messages)
 
 
 def _total_chars(messages: list[dict]) -> int:

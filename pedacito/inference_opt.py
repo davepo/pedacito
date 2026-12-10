@@ -12,6 +12,8 @@ Three opt-in helpers, all offline-friendly and best-effort:
 * :func:`advise_server_flags` -- recommend ``-ngl``, ``--n-cpu-moe``, ``-ctk`` /
   ``-ctv`` and ``-fa`` from measured VRAM/RAM and the model size, abstaining
   with a clear note when VRAM is unknown.
+* :func:`server_flag_advice` -- pure review of an explicit flag list (CPU
+  offload, missing ``-fa`` / KV quant, tiny ``num_ctx``); no probing.
 
 None of this starts or restarts a server, and every knob is off by default so
 default behavior and cold-import latency are unchanged.
@@ -403,8 +405,78 @@ def advise_server_flags(cfg, *, runtime: str = "llamacpp",
         estimated_vram_gb=round(estimated, 2), available_vram_gb=round(free, 2))
 
 
+def server_flag_advice(*, vram_gb: float = 0.0, model_gb: float = 0.0,
+                       kv_gb: float = 0.0, context_tokens: int = 0,
+                       flags: tuple | list = (),
+                       runtime: str = "llamacpp") -> ServerFlagAdvice:
+    """Pure review of a server's flag list -- no hardware probe, no cfg reads.
+
+    The caller supplies the numbers (VRAM, weight/KV footprint, configured
+    window) and the server's current ``flags``; the returned ``flags`` are the
+    suggested additions/corrections and ``notes`` explain each. Calls out CPU
+    offload when the footprint exceeds VRAM, missing ``-fa`` / KV-quantization
+    flags, and a ``num_ctx`` too small for the configured window. With
+    ``vram_gb`` unset the memory verdict abstains but the flag review stands.
+    """
+    current = [str(f).strip() for f in (flags or []) if str(f).strip()]
+    have = {f.split()[0].lower() for f in current}
+    vram = max(0.0, float(vram_gb or 0))
+    estimated = max(0.0, float(model_gb or 0)) + max(0.0, float(kv_gb or 0))
+    suggested: list[str] = []
+    notes: list[str] = []
+
+    ngl = next((f for f in current if f.split()[0] == "-ngl"), "")
+    ngl_val = ngl.split()[1] if len(ngl.split()) > 1 else ""
+    if vram > 0 and estimated > vram:
+        if ngl_val != "0":
+            suggested.append("-ngl 0")
+        notes.append(
+            f"Model + KV cache (~{estimated:.1f} GB) exceed {vram:.1f} GB "
+            "VRAM: offload to CPU (-ngl 0), lower context_tokens, or use a "
+            "smaller KV quantization.")
+    elif vram > 0 and "-ngl" not in have:
+        suggested.append("-ngl 999")
+        notes.append(
+            f"Model + KV cache (~{estimated:.1f} GB) fit in {vram:.1f} GB "
+            "VRAM: offload every layer (-ngl 999).")
+
+    if "-fa" not in have:
+        suggested.append("-fa")
+        notes.append(
+            "Flash attention (-fa) is missing: it cuts KV-cache memory and "
+            "speeds up prefill.")
+    if "-ctk" not in have and "-ctv" not in have:
+        suggested.extend(["-ctk q8_0", "-ctv q8_0"])
+        notes.append(
+            "KV-cache quantization (-ctk/-ctv) is missing: q8_0 roughly "
+            "halves the cache with negligible quality loss.")
+
+    ctx = int(context_tokens or 0)
+    num_ctx = 0
+    for f in current:
+        parts = f.split()
+        if parts[0] in ("-c", "--ctx-size", "--num-ctx") and len(parts) > 1:
+            try:
+                num_ctx = int(parts[1])
+            except ValueError:
+                pass
+    if ctx > 0 and 0 < num_ctx < ctx:
+        suggested.append(f"-c {ctx}")
+        notes.append(
+            f"num_ctx ({num_ctx:,}) is below the configured window "
+            f"({ctx:,}): the server will truncate prompts; raise -c.")
+    elif 0 < num_ctx < 4096:
+        notes.append(
+            f"num_ctx ({num_ctx:,}) is tiny for a coding agent; raise -c to "
+            "at least 8192 or the map and task preamble will not fit.")
+
+    return ServerFlagAdvice(
+        runtime=runtime, flags=tuple(suggested), notes=tuple(notes),
+        estimated_vram_gb=round(estimated, 2), available_vram_gb=round(vram, 2))
+
+
 __all__ = [
     "SpeculativeFit", "ServerFlagAdvice", "check_speculative_fit",
     "record_speculative_acceptance", "select_prefix_affinity_server",
-    "advise_server_flags", "total_active_params",
+    "advise_server_flags", "server_flag_advice", "total_active_params",
 ]

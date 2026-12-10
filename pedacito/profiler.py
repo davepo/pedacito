@@ -932,7 +932,9 @@ def resolve_architecture(cfg, fetch: bool = True,
         return explicit
     local = False
     try:
-        local = servers.is_local_url(str(getattr(cfg, "base_url", "") or ""))
+        local = servers.is_local_url(
+            str(getattr(cfg, "base_url", "") or ""),
+            str(getattr(cfg, "provider", "") or ""))
     except Exception:
         local = False
     if cfg is not None and fetch and local:
@@ -1332,7 +1334,8 @@ def probe_model_speed(base_url: str, model: str, config,
     """
     base = str(base_url or getattr(config, "base_url", "") or "")
     mid = str(model or getattr(config, "model", "") or "")
-    if base and not servers.is_local_url(base):
+    if base and not servers.is_local_url(
+            base, str(getattr(config, "provider", "") or "")):
         return {"ok": False, "refused": True, "base_url": base, "model": mid,
                 "detail": HOSTED_PROBE_REFUSAL, "measured_at": time.time()}
     if not force:
@@ -1484,7 +1487,8 @@ def maybe_probe_async(config, *, base_url: str = "", model: str = "",
         return None
     # A speed probe is meaningful for loopback and private-LAN servers; a
     # cloud endpoint is never probed automatically.
-    if not servers.is_local_url(base):
+    if not servers.is_local_url(
+            base, str(getattr(config, "provider", "") or "")):
         return None
     key = probe_cache_key(base, mid)
     if not force and read_cached_probe(base, mid) is not None:
@@ -1522,12 +1526,17 @@ def _is_explicit(cfg, key: str) -> bool:
     # refine them. `config._is_explicit_limit` treats the same `auto-tune ...`
     # source as explicit, so auto_fit leaves the tuned window alone. This
     # one-way pinning is covered by tests and explained in docs/CONFIG.md.
+    # Model-card fills and provider output caps are adaptive values, not user
+    # pins, so the tuner may refine them too (ARCH-25).
     source = str((getattr(cfg, "sources", None) or {}).get(key, "default")
                  or "default")
     if source in ("", "default") or "preset" in source:
         return False
+    if source.strip().lower().endswith(" default"):
+        return False
     return not source.startswith(("auto-fit", "auto-tune", "auto-detected",
-                                  "local-moe"))
+                                  "local-moe", "model card",
+                                  "max_output_tokens"))
 
 
 def _is_moe(cfg) -> bool:
@@ -1743,6 +1752,19 @@ def tune_profile(cfg, snapshot: dict | None, footprint: dict | None,
         }
 
     footprint = footprint if isinstance(footprint, dict) else {}
+    # ARCH-13: when the model is already resident (a fresh successful probe,
+    # or an explicit measured loaded-weights figure), the live free pool
+    # ALREADY excludes its weights. Add them back before subtracting so they
+    # are not counted twice -- the double count collapsed snug windows to the
+    # 4096 safety floor on a loaded model. With no residency evidence the
+    # conservative weights+KV sizing stands (the model may not be loaded yet).
+    loaded_gb = 0.0
+    if isinstance(probe, dict) and probe.get("ok") \
+            and _float(probe.get("age_s", 0)) <= 600:
+        loaded_gb = weights
+    measured_loaded = _float(footprint.get("vram_loaded_gb"))
+    if measured_loaded > 0:
+        loaded_gb = max(loaded_gb, min(weights, measured_loaded))
     guessed = sorted(_KV_GUESSED_FIELDS.intersection(
         str(field) for field in (footprint.get("estimated_fields") or [])))
     if guessed:
@@ -1755,7 +1777,7 @@ def tune_profile(cfg, snapshot: dict | None, footprint: dict | None,
     confident = confidence >= 0.5
     proposal = 0
     if kv_per_1k > 0 and confidence > 0:
-        headroom = free_gb - weights - reserve
+        headroom = free_gb + loaded_gb - weights - reserve
         supported = int(max(0.0, headroom) / kv_per_1k * 1000.0) if \
             headroom > 0 else 0
         current = max(0, _int(values["context_tokens"]))
@@ -1913,6 +1935,7 @@ def tune_profile(cfg, snapshot: dict | None, footprint: dict | None,
         "proposed_context_tokens": proposal,
         "memory": {"pool": pool, "free_gb": _round(free_gb),
                    "source": pool_source, "weights_gb": _round(weights),
+                   "loaded_weights_gb": _round(loaded_gb),
                    "reserve_gb": _round(reserve),
                    "display_total_gb": _round(_float(vram.get("total_gb"))),
                    "tuning_card": (vram_basis or {}).get("card", ""),

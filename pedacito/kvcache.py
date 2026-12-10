@@ -87,7 +87,7 @@ def kv_bytes_per_token(*, kv_cache_bytes_per_token: int = 0,
                        model_size_bytes: int = 0,
                        n_layers: int = 0, n_kv_heads: int = 0,
                        head_dim: int = 0,
-                       weight_bytes_per_param: float = 0.0,
+                       weight_bytes_per_param: float | None = None,
                        k_cache_quant: str = "",
                        v_cache_quant: str = "") -> int:
     """KV-cache bytes per token from the best available evidence.
@@ -96,6 +96,9 @@ def kv_bytes_per_token(*, kv_cache_bytes_per_token: int = 0,
     known. `weight_bytes_per_param` is the legacy fallback used by the
     profiler when no file size and no cache quantization are available; the
     config path always has a file size, so it never reaches that branch.
+    When it is unset (None) the cache is sized at FP16 (2 bytes per K/V
+    element): cache quantization is independent of weight quantization, so
+    a 4-bit weight file must never shrink the KV estimate 4x.
     """
     explicit = int(kv_cache_bytes_per_token or 0)
     if explicit > 0:
@@ -120,6 +123,10 @@ def kv_bytes_per_token(*, kv_cache_bytes_per_token: int = 0,
     if elements <= 0:
         return 0
     if bits is None:
-        return int(elements * float(weight_bytes_per_param or 0.0))
+        # No cache quantization known: K/V elements are FP16 (2 bytes) unless
+        # the caller explicitly passes the legacy weight-quantization factor.
+        bpp = 2.0 if weight_bytes_per_param is None else float(
+            weight_bytes_per_param)
+        return int(elements * bpp)
     k_bits, v_bits = bits
     return int(elements * (k_bits + v_bits) / F16_BITS)
