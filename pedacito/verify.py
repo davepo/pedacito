@@ -3294,16 +3294,23 @@ def check_ungrounded_identifiers(agent, reply: str, task: str) -> list[Finding]:
     return out[:4]
 
 
-def prose_shadow(agent, task: str, reply: str, edits=None) -> list[Finding]:
+def prose_shadow(agent, task: str, reply: str, edits=None,
+                 read_only: bool = False) -> list[Finding]:
     """Shadow-mode prose verification (P1a): the checks run on a no-edit
     answer, and every finding is a `warn` that is logged for later labelling --
-    never promoted to an error or fed to repair."""
+    never promoted to an error or fed to repair.
+
+    ``read_only=True`` (an `explain`/`ask` run where edits are prohibited)
+    skips the edit-implementation coverage check: a read-only answer that
+    describes a change in prose is not a missing implementation, so the
+    "emit the edit for it" warning is noise (B-06)."""
     findings: list[Finding] = []
     try:
         findings += check_citations(agent, reply)
         findings += check_ungrounded_identifiers(agent, reply, task)
-        findings += check_coverage(clean_task_for_coverage(task), reply,
-                                   edits or [])
+        if not read_only:
+            findings += check_coverage(clean_task_for_coverage(task), reply,
+                                       edits or [])
     except Exception:
         pass
     for f in findings:

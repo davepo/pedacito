@@ -34,7 +34,17 @@ from ._common import (
     _unified_diff,
     normalise_symbol_indent,
 )
-from .validate_targets import _validate, fragment_refusal
+from .validate_targets import (
+    _validate,
+    binary_asset_text_refusal,
+    fragment_refusal,
+    generated_asset_text_skip,
+)
+from .guards import (
+    forbidden_target_refusal,
+    merge_conflict_refusal,
+    negative_file_scope,
+)
 
 STRUCTURED_ACTIONS = (
     "replace_symbol", "insert_after_symbol", "search_replace",
@@ -511,6 +521,35 @@ def materialize_structured_edits(root, intents: list[StructuredIntent],
         if allowed is not None and key not in allowed:
             errors.append(f"{rel}: not in the authorized file set "
                           "(allowed_files)")
+            continue
+
+        # ---- binary asset / negative scope / merge conflict (ARCH-17) ------
+        # A text edit can never produce a binary asset; a generated image is a
+        # satisfied no-op; the task's negative file scope and any unresolved git
+        # merge conflict gate structured edits exactly like the other paths.
+        generated = getattr(cfg, "_task_generated_images", None) or ()
+        skip = generated_asset_text_skip(rel, generated)
+        if skip:
+            errors.append(f"{rel}: {skip}")
+            continue
+        refusal = binary_asset_text_refusal(rel, generated)
+        if refusal:
+            errors.append(f"{rel}: {refusal}")
+            continue
+        deny_paths, forbids_existing, exempt_paths = negative_file_scope(
+            task_text)
+        if deny_paths or forbids_existing:
+            created = set(getattr(cfg, "_task_created_keys", None) or ()) \
+                if cfg is not None else set()
+            scope_refusal = forbidden_target_refusal(
+                root_resolved, rel, deny_paths, forbids_existing, created,
+                exempt_paths)
+            if scope_refusal:
+                errors.append(f"{rel}: {scope_refusal}")
+                continue
+        conflict_refusal = merge_conflict_refusal(root_resolved, rel)
+        if conflict_refusal:
+            errors.append(f"{rel}: {conflict_refusal}")
             continue
 
         read = _lookup_read(read_spans, key)

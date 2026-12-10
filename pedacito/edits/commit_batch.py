@@ -20,6 +20,11 @@ from .classify_renames import (
     _placeholder_comment,
     classify_renames,
 )
+from .guards import (
+    forbidden_target_refusal,
+    merge_conflict_refusal,
+    negative_file_scope,
+)
 from .validate_targets import (
     _plausible_new_path,
     _validate,
@@ -235,6 +240,30 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                     "task never read this file and its title does not name "
                     "it, so it may not be modified; creating new files is "
                     "still allowed"))
+                del groups[rel]
+
+    # ---- negative file scope + git merge conflicts (shared with answer.py) --
+    # ARCH-17: the "do not modify <path>" / "do not modify any existing file"
+    # constraints and the mid-merge refusal gate EVERY edit entry point, not
+    # just the ordinary answer path. A dry run filters the negative scope the
+    # same way (so a preflight sees exactly what the write would refuse); the
+    # merge-conflict refusal is apply-only (a review still shows the proposal).
+    deny_paths, forbids_existing, exempt_paths = negative_file_scope(task_text)
+    if deny_paths or forbids_existing:
+        created = set(getattr(cfg, "_task_created_keys", None) or ()) \
+            if cfg is not None else set()
+        for rel in list(groups):
+            refusal = forbidden_target_refusal(
+                root_resolved, rel, deny_paths, forbids_existing, created,
+                exempt_paths)
+            if refusal:
+                results.append(Result(False, rel, refusal))
+                del groups[rel]
+    if not dry_run:
+        for rel in list(groups):
+            refusal = merge_conflict_refusal(root_resolved, rel)
+            if refusal:
+                results.append(Result(False, rel, refusal))
                 del groups[rel]
 
     # ---- whole-file deletions ----------------------------------------------
@@ -808,6 +837,15 @@ def _apply_edits_atomic_locked(
             continue
         write_rels[r.file] = r.after
         delete_rels.update(r.renames_from)
+
+    # ARCH-17: refuse an atomic commit that would bury unresolved git merge
+    # conflicts. The preflight dry run above intentionally does NOT run the
+    # apply-only merge-conflict gate (a review still shows the proposal), so it
+    # is enforced here, before any preimage is read or written.
+    for rel in sorted(set(write_rels) | delete_rels):
+        refusal = merge_conflict_refusal(root_resolved, rel)
+        if refusal:
+            return [Result(False, rel, refusal)]
 
     # Read the preimage bytes of every existing affected file; new files are
     # recorded as creations so recovery can remove them.

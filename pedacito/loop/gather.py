@@ -1249,9 +1249,11 @@ def run_gather(agent, task: str, verbose: bool = True,
         print(f"  [scout: gather runs on profile "
               f"'{getattr(agent.cfg, 'scout_profile', '')}']",
               file=sys.stderr)
-    if agent.events is None:
-        agent.events = events_mod.get(root, agent.cfg)
-        events_mod.attach(agent.client, agent.events)
+    # B-05: ALWAYS refresh the event log at the start of a gather (not only
+    # when it is None) and re-attach the client, so a reused GUI `STATE.agent`
+    # never logs Turn 2+ events under Turn 1's stale session_id.
+    agent.events = events_mod.get(root, agent.cfg)
+    events_mod.attach(agent.client, agent.events)
     if gclient is not agent.client:
         events_mod.attach(gclient, agent.events)
     agent._set_site("gather", gclient)
@@ -2452,7 +2454,9 @@ def run_gather(agent, task: str, verbose: bool = True,
                                 args={k: v for k, v in stepjson.items()
                                       if v not in ("", 0, None)
                                       and k != "reasoning"})
-                if not hk.denied and action == "run":
+                if not hk.denied and action in ("run", "run_test"):
+                    # ARCH-19: `run_test` runs the same pre_run/post_run hooks
+                    # as `run` (a test subprocess is a command execution).
                     hk = agent._hook("pre_run", command=str(
                         stepjson.get("command", "")))
                 if hk.denied:
@@ -2461,9 +2465,10 @@ def run_gather(agent, task: str, verbose: bool = True,
                 else:
                     obs = _agent_attr("dispatch", dispatch)(agent.index, agent.cfg, stepjson,
                                    client=agent.client)
-                    post = agent._hook("post_run" if action == "run"
-                                      else "post_tool", action=action,
-                                      ok=not obs.startswith("ERROR"))
+                    post = agent._hook("post_run"
+                                       if action in ("run", "run_test")
+                                       else "post_tool", action=action,
+                                       ok=not obs.startswith("ERROR"))
                     if post.context and not obs.startswith("ERROR"):
                         obs += f"\n[hook output: {post.context}]"
                 if (action in ("run", "run_test", "screenshot", "browser")

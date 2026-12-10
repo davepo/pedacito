@@ -49,6 +49,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -2585,6 +2586,11 @@ class CampaignRunner:
         self._init_lock = threading.RLock()
         self._externally_paused = False
         self._pause_takeover_wp_id = ""
+        # ARCH-03: wall-clock + dollar budget accounting for plan.max_minutes /
+        # plan.max_cost, checked before launching each WP/wave.
+        self._started_monotonic = time.monotonic()
+        self._spent_usd = 0.0
+        self._wp_cost: dict[str, float] = {}
 
     def _read_on_disk_pause(self) -> tuple[bool, str]:
         """Return ``(paused, takeover_wp_id)`` from the on-disk campaign journal."""
@@ -2651,6 +2657,39 @@ class CampaignRunner:
             raise CampaignApprovalRequiredError(
                 "the campaign plan is not approved; call approve_plan(plan) "
                 "before running any work package")
+
+    def _campaign_deadline(self) -> float | None:
+        """Monotonic deadline derived from ``plan.max_minutes`` (None = uncapped)."""
+        raw = getattr(self.plan, "max_minutes", None)
+        try:
+            minutes = float(raw) if raw else 0.0
+        except (TypeError, ValueError):
+            minutes = 0.0
+        if minutes <= 0:
+            return None
+        return self._started_monotonic + minutes * 60.0
+
+    def _campaign_max_cost(self) -> float:
+        """Cumulative dollar cap from ``plan.max_cost`` (0 = uncapped)."""
+        raw = getattr(self.plan, "max_cost", None)
+        try:
+            return float(raw) if raw else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _budget_stop_reason(self) -> str:
+        """``""`` when within budget, else ``"deadline"`` / ``"budget_exceeded"``.
+
+        ARCH-03: a strict wall-clock deadline and a cumulative dollar cap are
+        enforced before launching each work package/wave, so an over-budget
+        campaign stops cleanly instead of draining funds or time."""
+        deadline = self._campaign_deadline()
+        if deadline is not None and time.monotonic() >= deadline:
+            return "deadline"
+        max_cost = self._campaign_max_cost()
+        if max_cost > 0 and self._spent_usd >= max_cost:
+            return "budget_exceeded"
+        return ""
 
     def _default_cfg(self) -> Any:
         try:
@@ -2971,7 +3010,14 @@ class CampaignRunner:
         the repaired ``changed`` list after each successful repair. Returns
         True when the WP stays applied, False otherwise.
         """
-        self._mark_applied(wp, self.root, step, changed, summary)
+        work_root_path = Path(work_root)
+        is_worktree = work_root_path != self.root
+        if is_worktree:
+            # Gate before merge (ARCH-03): bookkeeping only, no root ratchet/
+            # status until the caller merges the branch after the gate passes.
+            self._mark_for_gate(wp, step, changed, summary)
+        else:
+            self._mark_applied(wp, self.root, step, changed, summary)
         while True:
             verdict = self._gate_verdict(wp)
             if verdict in (None, "approved"):
@@ -3000,7 +3046,10 @@ class CampaignRunner:
                 except CampaignError as exc:
                     wp.error = f"commit/merge: {exc}"
                     return False
-            self._mark_applied(wp, self.root, step, changed, summary)
+            if is_worktree:
+                self._mark_for_gate(wp, step, changed, summary)
+            else:
+                self._mark_applied(wp, self.root, step, changed, summary)
             # Loop to re-run the gate on the repaired WP.
 
     def _journal_hook(self, wp: WorkPackage, ok: bool) -> None:
@@ -3073,15 +3122,27 @@ class CampaignRunner:
             usage["cost_usd"] = 0.0
         return usage
 
-    @staticmethod
-    def _record_usage(wp: WorkPackage, usage: dict[str, Any]) -> None:
+    def _record_usage(self, wp: WorkPackage, usage: dict[str, Any]) -> None:
         """Stash a WP's token/cost usage on ``micro_facts['_usage']`` so the
-        ``journal_hook(plan, wp, event)`` callback can add it to the ledger."""
+        ``journal_hook(plan, wp, event)`` callback can add it to the ledger, and
+        accumulate the cumulative dollar spend (idempotent per WP id) for
+        ``plan.max_cost`` enforcement (ARCH-03)."""
         if not usage or not any(usage.values()):
             return
         if not isinstance(wp.micro_facts, dict):
             wp.micro_facts = {}
         wp.micro_facts["_usage"] = dict(usage)
+        try:
+            cost = float((usage or {}).get("cost_usd") or 0.0)
+        except (TypeError, ValueError):
+            cost = 0.0
+        if cost <= 0:
+            return
+        wid = str(getattr(wp, "wp_id", "") or "")
+        if not wid:
+            return
+        self._wp_cost[wid] = max(self._wp_cost.get(wid, 0.0), cost)
+        self._spent_usd = sum(self._wp_cost.values())
 
     @staticmethod
     def _refuse_silent_noop(ok: bool, error: str, changed: list[str],
@@ -3239,6 +3300,18 @@ class CampaignRunner:
         self._reindex_changed(self.index, changed, self.cfg)
         self._publish_findings(wp, changed)
 
+    def _mark_for_gate(self, wp: WorkPackage, step: int, changed: list[str],
+                       summary: str) -> None:
+        """Pre-gate bookkeeping only (worktree mode): record the step/summary/
+        changed files so the gate hook and review packet see the real work,
+        WITHOUT ``ratchet.green``, ``status="applied"``, reindex or publish --
+        those land only after the gate passes and (in worktree mode) the branch
+        is merged into the campaign root (ARCH-03)."""
+        wp.ratchet_id = str(step)
+        wp.handoff_brief = summary
+        wp.changed_files = list(changed or [])
+        wp.error = None
+
     def _repair_failure(self, wp: WorkPackage, work_root: Path, ws: Any,
                         error: str, step: int
                         ) -> tuple[bool, list[str], str]:
@@ -3285,12 +3358,25 @@ class CampaignRunner:
             return True
 
         # Build a fresh controller from the shared template so parallel WPs
-        # never race on the shared repair/verify callables. The controller's
-        # default rollback targets the campaign root (where the checkpoint /
-        # ratchet snapshot live), not the worktree.
+        # never race on the shared repair/verify callables. The controller runs
+        # against the isolated `work_root` (the worktree in worktree mode, the
+        # campaign root in serial mode), so Phase-1 autofix/rollback never touch
+        # the campaign root from inside a parallel worktree WP (ARCH-03).
+        work_root_path = Path(work_root)
+        is_worktree = work_root_path != self.root
+        if is_worktree:
+            # Never roll back the campaign root's ratchet/checkpoint across
+            # parallel WPs: a worktree failure is isolated to the worktree
+            # (which is preserved for inspection), never wiped via the root.
+            def _worktree_rollback(_root: Path, _wp: WorkPackage) -> str:
+                return "worktree preserved"
+            rollback: Any = _worktree_rollback
+        else:
+            rollback = getattr(template, "rollback", None)
+
         from .campaign_gates import RepairEscalationController
         controller = RepairEscalationController(
-            getattr(template, "root", None) or self.root,
+            work_root_path,
             cfg=getattr(template, "cfg", None),
             max_repair_attempts=getattr(template, "max_repair_attempts", 2),
             worker_profile=getattr(template, "worker_profile", ""),
@@ -3299,7 +3385,7 @@ class CampaignRunner:
             codemod=getattr(template, "codemod", None),
             repair=_repair,
             verify=lambda w: True,
-            rollback=getattr(template, "rollback", None),
+            rollback=rollback,
             preserve_candidate=getattr(template, "preserve_candidate", None),
             notify=getattr(template, "notify", None),
             enforcer=getattr(template, "policy_enforcer", None),
@@ -3327,6 +3413,16 @@ class CampaignRunner:
         self._require_approved()
         self._ensure_environment()
         self._bind_campaign_session()
+        # ARCH-03: refuse to launch a work package once the plan's wall-clock
+        # deadline or cumulative dollar budget is exhausted.
+        budget_reason = self._budget_stop_reason()
+        if budget_reason:
+            wp.status = "blocked"
+            wp.error = f"campaign budget exhausted ({budget_reason})"
+            self._journal_hook(wp, False)
+            self._emit("wp_end", wp)
+            return {"ok": False, "wp_id": wp.wp_id, "status": "blocked",
+                    "budget": budget_reason, "changed": []}
         if not self._wp_by_id:
             self._wp_by_id = {w.wp_id: w for w in self.plan.work_packages}
         self._bind_session(wp)
@@ -3412,6 +3508,10 @@ class CampaignRunner:
                     if not wp.error:
                         wp.error = error
         finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
             self._release_locks(wp)
         self._journal_hook(wp, ok)
         self._emit("wp_end", wp)
@@ -3526,6 +3626,13 @@ class CampaignRunner:
                 if repaired:
                     ok = True
 
+            # ARCH-03: gate + Phase-1 autofix run against the isolated worktree
+            # BEFORE committing/merging the branch back into self.root. Only
+            # after the gate passes is the branch merged (under _merge_lock).
+            if ok:
+                ok = self._resolve_gate(wp, handle.path, ws, step, changed,
+                                        summary, error)
+
             if ok:
                 try:
                     self._commit_worktree(handle, changed, wp)
@@ -3537,28 +3644,25 @@ class CampaignRunner:
                     changed = []
 
             if ok:
-                def _recommit(changed_files: list[str]) -> None:
-                    self._commit_worktree(handle, changed_files, wp)
-
-                ok = self._resolve_gate(wp, handle.path, ws, step, changed,
-                                        summary, error, recommit=_recommit)
-                if ok:
-                    try:
-                        worktree.remove_session_worktree(handle, force=True,
-                                                         delete_branch=False)
-                    except Exception:
-                        pass
-                    # C5-L1: after a clean merge into the campaign branch and a
-                    # removed worktree, drop the temporary WP branch with a SAFE
-                    # ``git branch -d``. It only deletes a branch that is fully
-                    # merged, so an absent or still-unmerged branch is left
-                    # alone and never fails the WP; the checkpoint/ratchet
-                    # snapshots are untouched, preserving rollback.
-                    try:
-                        _run_git(self.root, "branch", "-d", handle.branch)
-                    except CampaignError:
-                        pass
-                    wp.worktree_path = None
+                # Gate passed and the branch merged: mark green on the root and
+                # clean up the worktree + (safely) the WP branch.
+                self._mark_applied(wp, root, step, changed, summary)
+                try:
+                    worktree.remove_session_worktree(handle, force=True,
+                                                     delete_branch=False)
+                except Exception:
+                    pass
+                # C5-L1: after a clean merge into the campaign branch and a
+                # removed worktree, drop the temporary WP branch with a SAFE
+                # ``git branch -d``. It only deletes a branch that is fully
+                # merged, so an absent or still-unmerged branch is left alone
+                # and never fails the WP; the checkpoint/ratchet snapshots are
+                # untouched, preserving rollback.
+                try:
+                    _run_git(self.root, "branch", "-d", handle.branch)
+                except CampaignError:
+                    pass
+                wp.worktree_path = None
             else:
                 if self.repair_controller is None:
                     wp.status = "failed"
@@ -3567,12 +3671,16 @@ class CampaignRunner:
                     if wp.repair_attempts > self.max_repair_attempts:
                         wp.escalated = True
                 else:
-                    if wp.status != "failed":
+                    if wp.status not in ("failed", "gated"):
                         wp.status = "failed"
                     if not wp.error:
                         wp.error = error
                 # Preserve the worktree + branch on failure for inspection.
         finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
             self._release_locks(wp)
         self._journal_hook(wp, ok)
         self._emit("wp_end", wp)
@@ -3624,6 +3732,12 @@ class CampaignRunner:
         remaining = list(order)
         paused = False
         while remaining:
+            # ARCH-03: stop cleanly when the wall-clock deadline or cumulative
+            # dollar budget is exhausted before launching the next wave.
+            budget_reason = self._budget_stop_reason()
+            if budget_reason:
+                summary["budget"] = budget_reason
+                break
             if self._check_external_pause():
                 paused = True
                 break
@@ -3638,8 +3752,11 @@ class CampaignRunner:
                     summary["blocked"].append(wid)
                 break
             if self._worktree_mode and len(wave) > 1:
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(
+                # ContextThreadPoolExecutor copies the SessionContext
+                # (contextvars) into each worker, so parallel waves preserve the
+                # session-scoped budget/event/policy state (ARCH-03).
+                from .session_ctx import ContextThreadPoolExecutor
+                with ContextThreadPoolExecutor(
                         max_workers=min(len(wave), self.max_parallel)) as pool:
                     list(pool.map(self.execute_wp, wave))
             else:
@@ -3677,12 +3794,20 @@ class CampaignRunner:
             self._emit("campaign_paused", None, summary)
             return summary
 
-        if summary["blocked"]:
+        if summary.get("budget"):
+            summary["ok"] = False
+            summary["status"] = summary["budget"]
+        elif summary["blocked"]:
             summary["ok"] = False
             summary["status"] = "blocked"
         elif summary["failed"]:
             summary["ok"] = False
             summary["status"] = "failed"
+        elif summary["gated"]:
+            # ARCH-03: a campaign with gated leaf work package(s) is a gated
+            # campaign, never masked as a clean "done".
+            summary["ok"] = False
+            summary["status"] = "gated"
         else:
             summary["ok"] = True
             summary["status"] = "done"
