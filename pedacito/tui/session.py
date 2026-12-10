@@ -31,6 +31,9 @@ TUI_DEFAULT_SESSION_ID = "tui-current"
 SWITCHER_MAX_ROWS = 60
 # How often an open live /diff pane re-reads the working tree while idle.
 DIFF_PANE_REFRESH_S = 2.0
+# F-02: persistent command history lives at <root>/.pedacito/tui_history.
+TUI_HISTORY_PATH = ".pedacito" / Path("tui_history")
+TUI_HISTORY_MAX = 500
 
 
 class _TuiSignalExit(SystemExit):
@@ -149,6 +152,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self.command_history: list[str] = []
         self._history_pos = 0
         self._history_draft = ""
+        self._load_tui_history()
         self.scroll_offset = 0
         self.sidebar_scroll_offset = 0
         self.sidebar_tab = "all"
@@ -249,6 +253,12 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._switcher_query = ""
         self._switcher_index = 0
         self._switcher_items: list[dict] = []
+        # CORE-05: one durable SessionStore session per TUI session, mirroring
+        # every user/assistant turn so `pdc tree` / `/resume` / the GUI sidebar
+        # see TUI conversations (instead of a RAM-only transcript lost on exit).
+        self._session_store = None
+        self._store_sid = ""
+        self._store_title = ""
         # Ephemeral /btw side-question overlay: never written to the transcript,
         # SessionStore or the coding prompt. `_btw_seq` discards stale answers
         # after /btw clear or a newer question.
@@ -340,6 +350,105 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         except Exception:
             self.theme_name = themes_mod.DEFAULT_THEME
             self.theme = dict(themes_mod.BUILTIN_THEMES[themes_mod.DEFAULT_THEME])
+        self._dirty = True
+
+    # --- durable SessionStore mirror + command history (CORE-05 / F-02) ------
+    def _load_tui_history(self) -> None:
+        """Restore the bounded command history from `.pedacito/tui_history`."""
+        path = self.root / TUI_HISTORY_PATH
+        try:
+            lines = path.read_text(encoding="utf-8",
+                                   errors="replace").splitlines()
+            self.command_history = [ln for ln in lines if ln][-TUI_HISTORY_MAX:]
+        except OSError:
+            self.command_history = []
+
+    def _save_tui_history(self) -> None:
+        """Persist the command history (bounded to 500 entries)."""
+        if not self.command_history:
+            return
+        path = self.root / TUI_HISTORY_PATH
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                "\n".join(self.command_history[-TUI_HISTORY_MAX:]) + "\n",
+                encoding="utf-8")
+        except OSError:
+            pass
+
+    def _append(self, text: str, kind: str = "system") -> None:
+        """Append a transcript row; assistant answers mirror into the durable
+        SessionStore session (CORE-05). User turns are mirrored explicitly by
+        the runners (so slash-command echoes never become store turns)."""
+        if kind == "assistant":
+            self._mirror_turn(kind, text)
+        super()._append(text, kind)
+
+    def _mirror_turn(self, role: str, text: str) -> None:
+        """Append one user/assistant turn to this TUI session's SessionStore.
+
+        Best-effort: a SessionStore failure must never disturb the transcript.
+        """
+        text = str(text or "").strip()
+        if not text:
+            return
+        try:
+            from .. import session_store
+            with self._write_lock:
+                if self._closed:
+                    return
+                if self._session_store is None:
+                    self._session_store = session_store.SessionStore(self.root)
+                store = self._session_store
+                if self._store_sid and store.get_session(self._store_sid) is None:
+                    self._store_sid = ""
+                if not self._store_sid:
+                    title = (self._store_title
+                             or (text.splitlines()[:1] or [""])[0][:80]
+                             or "tui session")
+                    sess = store.create_session(title=title, mode="tui")
+                    self._store_sid = sess.session_id
+                    self._store_title = sess.title
+                store.append_turn(self._store_sid, role, text)
+        except Exception:
+            pass
+
+    def _active_store_session(self, store):
+        """The SessionStore session `/tree` & friends should act on: the active
+        session id when it names a stored session, else the latest session."""
+        sid = str(getattr(self, "_active_session_id", "") or "")
+        if sid and sid != TUI_DEFAULT_SESSION_ID:
+            sess = store.get_session(sid)
+            if sess is not None:
+                return sess
+        return store.latest_session()
+
+    def _load_session_into_transcript(self, sid: str) -> None:
+        """Replace the transcript with a stored session's turns and set
+        `resume_context` to its distilled summary (Ctrl+K / `/resume`)."""
+        try:
+            from .. import session_store
+            with session_store.SessionStore(self.root) as store:
+                sess = store.get_session(sid)
+                if sess is None:
+                    return
+                turns = store.lineage(sess.session_id)
+                summary = store.distill_summary(sess.session_id)
+        except Exception:
+            return
+        self.transcript = []
+        self.tool_cards = []
+        self._tool_call_starts.clear()
+        for t in turns:
+            if t.role not in ("user", "assistant"):
+                continue
+            for line in (t.content.splitlines() or [""]):
+                self.transcript.append((t.role, line))
+        if summary.get("ok"):
+            self.resume_context = str(summary.get("summary") or "")
+        else:
+            self.resume_context = ""
+        self.scroll_offset = 0
         self._dirty = True
 
     # --- events ------------------------------------------------------------
@@ -967,6 +1076,19 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         if self.idx is not None and self.agent is not None:
             self.agent.index = self.idx
 
+    def _refresh_index_after_rewind(self) -> None:
+        """Reload the index after /rewind, /undo or /checkout changed files, so
+        the next turn sees the restored tree (F-02)."""
+        try:
+            idx = index_mod.Index.load(self.root)
+        except Exception:
+            idx = None
+        if idx is not None:
+            self.idx = idx
+            if self.agent is not None:
+                self.agent.index = idx
+        self._dirty = True
+
     def _sync_pins(self) -> None:
         """Publish the session pin list to every phase of the next run."""
         try:
@@ -1297,6 +1419,14 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._closed = True
         if already_closed:
             return
+        # F-02: persist the command history before the session goes away.
+        self._save_tui_history()
+        store, self._session_store = self._session_store, None
+        if store is not None:
+            try:
+                store.close()
+            except Exception:
+                pass
         # Restore the process-global broker first: it must never leak even if
         # a later terminal/listener teardown step raises.
         self._restore_permission_handler()
@@ -1369,6 +1499,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._save_session_ui()
         self._active_session_id = sid
         self._session_ui_state.setdefault(sid, {})["title"] = title
+        if sid != TUI_DEFAULT_SESSION_ID:
+            # F-02: a stored session swap actually loads its turns into the
+            # live transcript and resumes from its distilled summary.
+            self._load_session_into_transcript(sid)
         self._append(f"switched to session: {title}", "system")
         self._restore_session_ui(sid)
         self._dirty = True

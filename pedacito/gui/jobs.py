@@ -38,7 +38,8 @@ from ..config import ConfigError
 from ..llm import CancelledError, LLMClient, LLMError
 from ..llm.errors import RateLimitPausedError
 from .core import (REGISTRY, RUN_KINDS, STATE, Job, apply_thinking_override,
-                   args_for, remember_recent, thinking_status_fields)
+                   args_for, remember_recent, saved_thread_profile,
+                   thinking_status_fields)
 
 logger = logging.getLogger(__name__)
 _GUI_JOB_ERRORS = (
@@ -469,6 +470,7 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             except (ConfigError, LLMError) as e:
                 err = str(e)
                 STATE.add_message("error", err)
+                record_turn_failure(error=err)
             except SystemExit as e:
                 # index.build signals a fatal condition (e.g. the model cannot
                 # respond) with SystemExit. It is a BaseException, so without
@@ -476,10 +478,15 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 # leave the page stuck with no error shown.
                 err = str(e).strip() or "The job stopped before finishing."
                 STATE.add_message("error", err)
+                record_turn_failure(error=err)
             except Exception as e:  # surface it in the UI, keep the server up
                 traceback.print_exc()
                 err = f"{type(e).__name__}: {e}"
                 STATE.add_message("error", err)
+                # E-03: keep a bounded stderr tail in the ledger so a follow-up
+                # question sees the actual exception, not just its class name.
+                stderr_tail = traceback.format_exc()
+                record_turn_failure(error=err, stderr=stderr_tail)
         except KeyboardInterrupt:
             pass            # a Stop that arrived after the job body finished
         finally:
@@ -583,6 +590,122 @@ def _record_resolved_route(cfg, route: str) -> None:
     except (AttributeError, TypeError, ValueError) as exc:
         logger.debug("Could not remember intent route: %s", exc)
         pass
+
+
+# --- turn-failure ledger & follow-up context (E-03) --------------------------
+_PRIOR_FAILURE_MAX_CHARS = 800
+
+
+def _plan_issue_text(issue) -> str:
+    """One human-readable blocker line from a PlanIssue dict or object."""
+    if isinstance(issue, dict):
+        severity = str(issue.get("severity") or "")
+        task_index = issue.get("task_index") or 0
+        file_ = str(issue.get("file") or "")
+        symbol = str(issue.get("symbol") or "")
+        message = str(issue.get("message") or "")
+    else:
+        severity = str(getattr(issue, "severity", "") or "")
+        task_index = getattr(issue, "task_index", 0) or 0
+        file_ = str(getattr(issue, "file", "") or "")
+        symbol = str(getattr(issue, "symbol", "") or "")
+        message = str(getattr(issue, "message", "") or "")
+    where = file_
+    if where and symbol:
+        where += ":" + symbol
+    prefix = f"task {task_index}: " if task_index else ""
+    middle = f"{where}: " if where else ""
+    sev = f"[{severity}] " if severity else ""
+    return f"- {prefix}{sev}{middle}{message}" if message else ""
+
+
+def _scrub_ledger_text(text: str, root=None) -> str:
+    """Union secret scrub for ledger fields that may carry command output."""
+    try:
+        from .. import safety
+        return safety.scrub(str(text or ""), root=root)
+    except (OSError, ValueError, TypeError, RuntimeError, ImportError):
+        return str(text or "")
+
+
+def record_turn_failure(*, exit_code: int = 0, plan_issues=None,
+                        error: str = "", stderr: str = "") -> None:
+    """Persist a compact, redacted turn-failure ledger (E-03).
+
+    `exit_code`, blocking `PlanIssue`s, an error summary and a bounded stderr
+    tail are the exact bits a follow-up question needs to answer
+    "what caused that to fail?" without re-reading logs. Cleared (None) when
+    there is nothing to record.
+    """
+    plan_issues = list(plan_issues or [])
+    error = str(error or "").strip()
+    stderr = str(stderr or "").strip()
+    if not exit_code and not plan_issues and not error and not stderr:
+        STATE.record_turn_failure(None)
+        return
+    ledger = {
+        "exit_code": int(exit_code or 0),
+        "plan_issues": [_plan_issue_dict(i) for i in plan_issues][:6],
+        "error": _scrub_ledger_text(error)[:2000],
+        "stderr": _scrub_ledger_text(stderr)[:4000],
+    }
+    STATE.record_turn_failure(ledger)
+
+
+def _prior_failure_context() -> str:
+    """A compact, redacted follow-up summary of the last failed turn, or ''."""
+    try:
+        with STATE.lock:
+            ledger = STATE.last_turn_failure
+    except Exception:
+        return ""
+    if not ledger:
+        return ""
+    lines: list[str] = []
+    code = ledger.get("exit_code")
+    if code:
+        lines.append(f"exit code: {code}")
+    for issue in (ledger.get("plan_issues") or []):
+        line = _plan_issue_text(issue)
+        if line:
+            lines.append(line)
+    err = str(ledger.get("error") or "").strip()
+    if err:
+        lines.append(f"error: {err}")
+    stderr = str(ledger.get("stderr") or "").strip()
+    if stderr:
+        lines.append("stderr tail:\n" + stderr)
+    text = "\n".join(lines).strip()
+    if len(text) > _PRIOR_FAILURE_MAX_CHARS:
+        text = text[:_PRIOR_FAILURE_MAX_CHARS - 3].rstrip() + "..."
+    return text
+
+
+def _attach_prior_turn_failure(cfg) -> str:
+    """Attach the last failed turn's summary to `cfg` for the current turn.
+
+    `loop.gather` (and the follow-up Explain path) fold it into the prompt as a
+    compact `[Prior turn outcome]` note, so a follow-up question sees the exact
+    gate_plan error / exit code / stderr instead of guessing (E-03). Returns the
+    note ('' when there is no prior failure), so callers can also inline it.
+    """
+    note = _prior_failure_context()
+    if not note:
+        return ""
+    try:
+        cfg._prior_turn_failure = note
+    except (AttributeError, TypeError, ValueError) as exc:
+        logger.debug("Could not attach prior turn failure: %s", exc)
+        pass
+    return note
+
+
+def _begin_turn(cfg) -> str:
+    """Start a fresh turn: capture the prior failure as follow-up context and
+    reset the ledger so it only ever reflects the turn that just finished."""
+    note = _attach_prior_turn_failure(cfg)
+    STATE.record_turn_failure(None)
+    return note
 
 
 def _escalation_blocked(cfg, root, opts: dict, to_route: str) -> str:
@@ -1243,7 +1366,9 @@ def _echo_user(mode: str, text: str, attachments: list | None,
                opts: dict | None = None, images: list | None = None) -> None:
     if opts is not None and opts.get("_echoed"):
         return                      # already recorded synchronously by spawn
-    shown = text if len(text) <= 4000 else text[:4000] + "\n[...]"
+    # E-08: persist the FULL prompt text (the UI collapses long messages
+    # visually); truncation here used to destroy prompt history for replay.
+    shown = text
     combined = list(attachments or ()) + list(images or ())
     STATE.add_message("user", shown, mode=mode, attachments=[
         _attachment_summary(a) for a in combined if isinstance(a, dict)])
@@ -1302,7 +1427,23 @@ def open_project(path: str, profile: str, announce: bool = True) -> None:
     p = Path(path).expanduser()
     if not p.is_dir():
         raise ConfigError(f"not a directory: {p}")
-    args = args_for(str(p), profile)
+    # E-08: restore the thread's own profile on reopen (local-only policy).
+    # Only when the caller passed no explicit profile, and only when the saved
+    # name still exists in the project's config -- never silently switching a
+    # local session to a hosted profile the thread did not explicitly choose.
+    requested = str(profile or "").strip()
+    restored = ""
+    if not requested:
+        candidate = saved_thread_profile(p)
+        if candidate:
+            try:
+                probe = cli_mod._config(args_for(str(p), candidate))
+                if candidate in (probe.profiles or {}):
+                    restored = candidate
+            except (ConfigError, OSError, ValueError):
+                restored = ""
+    active_profile = requested or restored
+    args = args_for(str(p), active_profile)
     cfg = cli_mod._config(args)
     root = cli_mod._root(args)
     STATE.set_root(root)            # adopt + auto-detect any existing index
@@ -1318,7 +1459,7 @@ def open_project(path: str, profile: str, announce: bool = True) -> None:
     with STATE.lock:
         STATE.args, STATE.cfg = args, cfg
         STATE.client, STATE.idx, STATE.agent = client, idx, agent
-        STATE.profile_request = profile or ""
+        STATE.profile_request = active_profile or ""
         STATE.thinking_override = None
         STATE.index_gen += 1
         STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
@@ -2112,6 +2253,8 @@ def run_task(job: Job, opts: dict) -> None:
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
     _apply_execution_mode(cfg, opts)
+    # E-03: a follow-up task in the same thread sees the prior failure ledger.
+    _begin_turn(cfg)
     blocked = _escalation_blocked(cfg, root, opts, "task")
     if blocked:
         STATE.add_message("assistant", blocked, kind="error", level="warn",
@@ -2282,6 +2425,10 @@ def run_explain(job: Job, opts: dict) -> None:
                opts.get("attachments"), opts, images=images)
     _set_pinned_refs(p.cfg, opts)
     _record_resolved_route(p.cfg, "ask")
+    # E-03: a follow-up question in the same thread sees the prior failure.
+    prior_note = _begin_turn(p.cfg)
+    if prior_note:
+        question = question + "\n\n[Prior turn outcome]\n" + prior_note
     _evict_other_servers(p.cfg)
     with session(p, job, interactive=False, lock=False) as feed:
         p.client.warmup()
@@ -2290,10 +2437,21 @@ def run_explain(job: Job, opts: dict) -> None:
                                         stream=True, images=images or None)
         else:
             p.client.site = "answer"
+            # CORE-05: the Scratchpad Ask keeps real multi-turn memory --
+            # prior user/assistant turns ride along (bounded to ~12 turns), so
+            # a follow-up question in the same chat is answered in context.
+            history = model_transcript_snapshot(STATE.messages_snapshot())
+            prior = [m for m in history
+                     if str(m.get("role") or "") in ("user", "assistant")
+                     and str(m.get("text") or "").strip()][-12:]
             user_content = imagegen_mod.make_multimodal_content(question, images)
+            messages = [{"role": "system", "content": SCRATCH_SYSTEM}]
+            for m in prior:
+                messages.append({"role": str(m.get("role") or "user"),
+                                 "content": str(m.get("text") or "")})
+            messages.append({"role": "user", "content": user_content})
             answer = p.client.chat(
-                [{"role": "system", "content": SCRATCH_SYSTEM},
-                 {"role": "user", "content": user_content}],
+                messages,
                 max_tokens=p.cfg.max_tokens_answer, stream=True)
     text = (answer or "").strip()
     if not text and feed.stream_mid:
@@ -2438,6 +2596,8 @@ def run_auto(job: Job, opts: dict) -> None:
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
     _apply_execution_mode(cfg, opts)
+    # E-03: a follow-up Auto turn in the same thread sees the prior failure.
+    _begin_turn(cfg)
     if apply:
         blocked = _escalation_blocked(cfg, root, opts, "auto")
         if blocked:
@@ -2534,6 +2694,12 @@ def run_auto(job: Job, opts: dict) -> None:
             level="ok" if code == 0 else "warn", auto=True,
             files=changed, changed=changed, git=git_status,
             stats=_usage_stats(client), **_route_fields(opts))
+    # E-03: persist a compact turn-failure ledger (exit code + gate blockers)
+    # so a follow-up question in the same thread sees exactly why Auto stopped.
+    if code != 0:
+        record_turn_failure(
+            exit_code=code, plan_issues=gate_issues,
+            error=f"Auto stopped: {done}/{total} task(s) done.")
     _security_post_run(root, cfg, files=changed or None)
 
 

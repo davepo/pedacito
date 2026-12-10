@@ -44,7 +44,7 @@ from .common import _FILES_LIMIT, _MAP_FILE_LIMIT, _MAP_SYMBOL_KINDS, _MAP_SYMBO
 
 if "/create-skill" not in _tui_common._SLASH_COMMANDS:
     _tui_common._SLASH_COMMANDS.append("/create-skill")
-for _chat_cmd in ("/ask", "/how", "/chat-mode"):
+for _chat_cmd in ("/ask", "/how", "/chat-mode", "/resume"):
     if _chat_cmd not in _tui_common._SLASH_COMMANDS:
         _tui_common._SLASH_COMMANDS.append(_chat_cmd)
 for _prefix, _completion in (("/as", "/ask "),
@@ -178,6 +178,8 @@ Pedacito TUI commands
   /clone [TURN]             copy a session's lineage up to TURN into a new id
   /rewind TURN              restore the workspace + transcript to TURN
                             (lockstep with its checkpoint)
+  /resume [ID]              load a stored session into the transcript and
+                            continue from its distilled summary
   /run [CMD]                run the detected entrypoint or CMD, show output
   /fix                      send the last /run crash traceback into a repair
                             task
@@ -352,6 +354,8 @@ Comandos de Pedacito TUI
   /clone [TURNO]            copiar el linaje de una sesión hasta TURNO en un id nuevo
   /rewind TURNO             restaurar el espacio de trabajo y la transcripción
                             hasta TURNO (en sincronía con su checkpoint)
+  /resume [ID]              cargar una sesión guardada en la transcripción y
+                            continuar desde su resumen destilado
   /run [CMD]                ejecutar el punto de entrada detectado o CMD
   /fix                      enviar el último error de /run para repararlo
   /update [run]             buscar actualizaciones en PyPI y actualizar
@@ -1243,6 +1247,7 @@ class CommandsMixin:
         client, agent, idx = self._ensure_backend()
         self._sync_pins()
         self._append(f"\u00bb {'/plan' if plan else '/ask'} {question}", "user")
+        self._mirror_turn("user", question)
         if not self._security_outbound_guard(question):
             self._redraw(force=True)
             return
@@ -1293,6 +1298,7 @@ class CommandsMixin:
                          "user")
         else:
             self._append(f"\u00bb {task}", "user")
+        self._mirror_turn("user", task)
         if not self._security_outbound_guard(task):
             self._redraw(force=True)
             return
@@ -1415,6 +1421,7 @@ class CommandsMixin:
         self._sync_pins()
         plan_path = self._plan_path()
         self._append(f"\u00bb /auto {goal}", "user")
+        self._mirror_turn("user", goal)
         if not self._security_outbound_guard(goal):
             self._redraw(force=True)
             return
@@ -1540,6 +1547,7 @@ class CommandsMixin:
         client, agent, idx = self._ensure_backend()
         cfg = self.cfg
         self._append(f"\u00bb /goal {condition}", "user")
+        self._mirror_turn("user", condition)
         if not self._security_outbound_guard(condition):
             self._redraw(force=True)
             return
@@ -1708,6 +1716,7 @@ class CommandsMixin:
         goal = " ".join(str(goal or "").split())
         if goal:
             self._append(f"\u00bb /plan {goal}", "user")
+            self._mirror_turn("user", goal)
             previous_mode = str(getattr(self.cfg, "permission_mode", "ask")
                                 or "ask")
             self._set_plan_mode(True)
@@ -2189,6 +2198,9 @@ class CommandsMixin:
             return
         if cmd == "rewind":
             self._rewind(arg)
+            return
+        if cmd == "resume":
+            self._resume(arg)
             return
         if cmd == "worktree":
             self._worktree(arg)
@@ -4296,6 +4308,8 @@ class CommandsMixin:
                          "system")
         if result.get("safety_id"):
             self._append(f"  safety snapshot: {result['safety_id']}", "system")
+        # F-02: the restored tree must be what the next turn indexes.
+        self._refresh_index_after_rewind()
 
     def _tools_command(self, arg: str) -> None:
         """/tools [TASK]: the same availability view as `pedacito tools`,
@@ -4330,6 +4344,8 @@ class CommandsMixin:
             if result.get("safety_id"):
                 self._append(f"  safety snapshot: {result['safety_id']}",
                              "system")
+            # F-02: the restored tree must be what the next turn indexes.
+            self._refresh_index_after_rewind()
             return
         # BUG-019: a git-HEAD move or a workspace clobber refused the workspace
         # undo. Show the reason and hint clearly instead of silently falling
@@ -4406,7 +4422,7 @@ class CommandsMixin:
                         lines.append(store.render_tree(record.session_id,
                                                        ascii_only=True))
                 else:
-                    latest = store.latest_session()
+                    latest = self._active_store_session(store)
                     if latest is not None:
                         lines.append(store.render_tree(latest.session_id,
                                                        ascii_only=True))
@@ -4436,7 +4452,7 @@ class CommandsMixin:
         create_wt = bool(getattr(self.cfg, "session_worktree_per_branch", False))
         try:
             with session_store.SessionStore(self.root) as store:
-                latest = store.latest_session()
+                latest = self._active_store_session(store)
                 if latest is None:
                     self._append("fork: no sessions recorded yet.", "system")
                     return
@@ -4457,7 +4473,7 @@ class CommandsMixin:
         name = str(arg or "").strip()
         try:
             with session_store.SessionStore(self.root) as store:
-                latest = store.latest_session()
+                latest = self._active_store_session(store)
                 if latest is None:
                     self._append("branch: no sessions recorded yet.", "system")
                     return
@@ -4489,7 +4505,7 @@ class CommandsMixin:
         turn_id = str(arg or "").strip()
         try:
             with session_store.SessionStore(self.root) as store:
-                latest = store.latest_session()
+                latest = self._active_store_session(store)
                 if latest is None:
                     self._append("clone: no sessions recorded yet.", "system")
                     return
@@ -4499,6 +4515,32 @@ class CommandsMixin:
         except Exception as exc:
             self._append(f"clone: {exc}", "error")
 
+    def _resume(self, arg: str) -> None:
+        """`/resume [ID]`: load a stored session's turns into the live
+        transcript and continue from its distilled summary (F-02)."""
+        from .. import session_store
+        sid = str(arg or "").strip()
+        try:
+            with session_store.SessionStore(self.root) as store:
+                if sid:
+                    sess = store.get_session(sid)
+                else:
+                    sess = self._active_store_session(store)
+                if sess is None:
+                    self._append("resume: no sessions recorded yet.", "system")
+                    return
+                sid = sess.session_id
+        except Exception as exc:
+            self._append(f"resume: {exc}", "error")
+            return
+        self._save_session_ui()
+        self._active_session_id = sid
+        self._session_ui_state.setdefault(sid, {})["title"] = sess.title or sid
+        self._load_session_into_transcript(sid)
+        self._append(f"resumed session {sid} ({sess.title or 'untitled'})",
+                     "system")
+        self._dirty = True
+
     def _rewind(self, arg: str) -> None:
         from .. import session_store
         turn_id = str(arg or "").strip()
@@ -4507,7 +4549,7 @@ class CommandsMixin:
             return
         try:
             with session_store.SessionStore(self.root) as store:
-                latest = store.latest_session()
+                latest = self._active_store_session(store)
                 if latest is None:
                     self._append("rewind: no sessions recorded yet.", "system")
                     return
@@ -4519,6 +4561,9 @@ class CommandsMixin:
                     f"rewound to {result.target_turn_id}: "
                     f"{result.files_restored} file(s) restored, "
                     f"{result.files_unchanged} unchanged", "system")
+                # F-02: refresh the transcript and index from the store.
+                self._load_session_into_transcript(latest.session_id)
+                self._refresh_index_after_rewind()
         except Exception as exc:
             self._append(f"rewind: {exc}", "error")
 

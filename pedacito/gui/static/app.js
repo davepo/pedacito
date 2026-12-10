@@ -16,6 +16,7 @@ import { HelpDrawer, HowPane } from './views/help.js';
 import { openBenchmarks } from './views/benchmarks.js';
 import { SecurityBanner } from './views/security.js';
 import { decidePermission, syncPermissionModal } from './views/permission.js';
+import { SearchMessageList, SessionsSidebar, loadRecentSessions, toggleSessionsSidebar } from './views/sessions.js';
 
 // ------------------------------------------------------------------ helpers ---
 const $ = (id) => document.getElementById(id);
@@ -471,11 +472,16 @@ function persistSessionDrafts() {
 const S = {
   status: {},
   statusLoaded: false,                    // false until the first /api/state lands
-  activeSessionId: GUI_DEFAULT_SESSION,   // the tab this page shows
+  activeSessionId: (() => {
+    try { return sessionStorage.getItem('pedacito_active_session') || GUI_DEFAULT_SESSION; }
+    catch (e) { return GUI_DEFAULT_SESSION; }
+  })(),                                   // the tab this page shows (survives reload)
   guiSessions: [],                        // open tabs: /api/state gui_sessions rows
   sessionDrafts: readSessionDrafts(),     // session id -> unsent composer text
   sessionScroll: {},                      // session id -> transcript scrollTop
   pendingScroll: null,                    // {sid, top}: applied once messages render
+  connLost: false,                        // EventSource disconnected (reconnecting)
+  search: { q: '' },                      // in-thread search filter (Ctrl+F)
   profile_availability: {},               // profile -> available|unavailable|offline|unknown
   memory: null,                           // live RAM/VRAM snapshot (topbar chip + dialog)
   msgs: [], msgTick: 0,                   // msgTick bumps on any message change
@@ -1051,6 +1057,12 @@ function reconcileMessages(incoming) {
 function loadSnapshot() {
   const epoch = sessionEpoch;
   return PDC.api('/api/snapshot').then((snap) => {
+    if (snap._status === 404 && S.activeSessionId !== GUI_DEFAULT_SESSION) {
+      // The tab this page reloaded onto was closed elsewhere: fall back.
+      PDC.toast('That tab was closed.', true);
+      switchGuiSession(GUI_DEFAULT_SESSION, { keep: false });
+      return;
+    }
     if (snap._status !== 200 || epoch !== sessionEpoch) return;
     S.msgs = (snap.messages || []).map((m) => ({ ...m, rev: 0 }));
     S.msgTick++;
@@ -1182,6 +1194,10 @@ function connect(seq) {
   on('rate_limit_resume', () => { S.rateLimit = null; emit(); });
   ['status', 'review', 'review_done'].forEach((t) => on(t, () => refreshState()));
   stream.addEventListener('resync', () => { stream.close(); es = null; loadSnapshot(); });
+  // GUI-03: a dropped SSE stream shows a clean "Disconnected — reconnecting…"
+  // banner instead of silently stalling; it clears as soon as the stream opens.
+  stream.onopen = () => { if (S.connLost) { S.connLost = false; emit(); } };
+  stream.onerror = () => { if (!S.connLost) { S.connLost = true; emit(); } };
 }
 
 // ---- GUI tabs: switch, open, close, sidebar (WP-5402) ----
@@ -1198,16 +1214,18 @@ function switchGuiSession(sid, opts) {
   if (es) { es.close(); es = null; }
   sessionEpoch++;
   S.activeSessionId = next;
+  try { sessionStorage.setItem('pedacito_active_session', next); } catch (e) {}
   S.ui.pendingProfile = null;
   S.peek = null;
   peeked = '';
   S.msgs = []; S.msgTick++;
   S.rateLimit = null;
   S.pendingScroll = { sid: next, top: S.sessionScroll[next] || 0 };
-  connect(0);
-  refreshState({ full: true });
-  loadPlan();
-  loadReview();
+  // GUI-03: load the fresh snapshot (which reconnects the SSE stream at the
+  // right seq) instead of `connect(0)` + `refreshState({full:true})` -- the old
+  // path replayed stale `notify` toasts, corrupted #term without term.reset(),
+  // and risked doubled `msg_append`.
+  loadSnapshot();
   requestAnimationFrame(() => {
     if (S.activeSessionId !== next) return;
     const draft = S.sessionDrafts[next] || '';
@@ -1239,59 +1257,6 @@ function closeGuiSession(sid) {
     delete S.sessionScroll[sid];
     persistSessionDrafts();
     emit();
-  });
-}
-
-function loadRecentSessions() {
-  PDC.api('/api/sessions').then((j) => {
-    if (!j.ok) return;
-    S.ui.sessionRecent = j.sessions || [];
-    emit();
-  });
-}
-
-let sessionSearchTimer = 0;
-function runSessionSearch() {
-  const text = (S.ui.sessionQuery || '').trim();
-  if (!text) { S.ui.sessionHits = null; emit(); return; }
-  PDC.api('/api/sessions/search?q=' + encodeURIComponent(text) + '&scope=repo&archived=0').then((j) => {
-    if ((S.ui.sessionQuery || '').trim() !== text) return;   // a newer query is in flight
-    const seen = new Set();
-    S.ui.sessionHits = j.ok ? (j.hits || []).filter((hit) => {
-      if (seen.has(hit.session_id)) return false;
-      seen.add(hit.session_id);
-      return true;
-    }) : [];
-    emit();
-  });
-}
-
-function setSessionQuery(q) {
-  S.ui.sessionQuery = q;
-  clearTimeout(sessionSearchTimer);
-  sessionSearchTimer = setTimeout(runSessionSearch, 220);
-  emit();
-}
-
-function toggleSessionsSidebar() {
-  S.ui.sessionsOpen = !S.ui.sessionsOpen;
-  if (S.ui.sessionsOpen) loadRecentSessions();
-  emit();
-}
-
-function sessionAction(kind, row) {
-  let body;
-  if (kind === 'pin') body = { pinned: !row.pinned };
-  else if (kind === 'archive') body = { archived: !row.archived };
-  else {
-    const title = window.prompt(PDC.t('gui.session.rename_prompt', null, 'Rename session'), row.title || '');
-    if (!title || !title.trim()) return;
-    body = { title: title.trim() };
-  }
-  PDC.api('/api/sessions/' + encodeURIComponent(row.session_id) + '/' + kind, body).then((j) => {
-    if (!j.ok) { PDC.toast(j.detail || 'Could not update that session.', true); return; }
-    loadRecentSessions();
-    runSessionSearch();
   });
 }
 
@@ -1345,39 +1310,6 @@ function SessionTabBar() {
                 onClick=${toggleSessionsSidebar}>${open ? '\u25BE' : '\u25B8'} ${PDC.t('gui.session.sidebar', null, 'Sessions')}</button>
       </div>
       ${open ? html`<${SessionsSidebar} />` : null}
-    </div>`;
-}
-
-function SessionsSidebar() {
-  const query = S.ui.sessionQuery || '';
-  const searching = !!query.trim();
-  const rows = searching ? (S.ui.sessionHits || []) : (S.ui.sessionRecent || []);
-  return html`
-    <div class="sess-side" id="sessionSide">
-      <input type="search" class="sess-search" id="sessionSearch" value=${query}
-             placeholder=${PDC.t('gui.session.search', null, 'Search saved sessions')}
-             oninput=${(e) => setSessionQuery(e.target.value)} />
-      <div class="sess-list">
-        ${!rows.length ? html`<div class="muted small-text">${searching
-          ? PDC.t('gui.session.no_hits', null, 'No matching sessions.')
-          : PDC.t('gui.session.none', null, 'No saved sessions yet.')}</div>` : null}
-        ${rows.map((row) => html`
-          <div key=${row.session_id} class=${'sess-row' + (row.archived ? ' archived' : '')}>
-            <div class="sess-row-main">
-              <div class="sess-row-title">
-                ${row.pinned ? html`<span class="sess-pill">pinned</span>` : null}
-                <span class="sess-row-name">${row.title || row.session_id}</span>
-                ${row.git_branch ? html`<span class="sess-pill">${row.git_branch}</span>` : null}
-              </div>
-              ${row.snippet ? html`<div class="sess-snippet">${row.snippet}</div>` : null}
-            </div>
-            <div class="sess-row-actions">
-              <button class="ghost small" onClick=${() => sessionAction('pin', row)}>${row.pinned ? 'Unpin' : 'Pin'}</button>
-              <button class="ghost small" onClick=${() => sessionAction('rename', row)}>Rename</button>
-              <button class="ghost small" onClick=${() => sessionAction('archive', row)}>${row.archived ? 'Unarchive' : 'Archive'}</button>
-            </div>
-          </div>`)}
-      </div>
     </div>`;
 }
 
@@ -4648,6 +4580,11 @@ function App() {
       <${SessionTabBar} />
       <${SecurityBanner} />
       <${UpdateBanner} />
+      ${S.connLost ? html`
+        <div class="conn-banner" id="connBanner" role="status"
+             style="padding:6px 14px;text-align:center;font-weight:600;background:var(--warning,#b45309);color:var(--primary-foreground,#fff);">
+          ${PDC.t('gui.conn_lost', null, 'Disconnected \u2014 reconnecting\u2026')}
+        </div>` : null}
       <main id="app" ref=${appRef} data-diff=${dm}>
         <section class="panel" id="chatPanel">
           <div class="panel-head">
@@ -4674,6 +4611,12 @@ function App() {
                     disabled=${!!s.job} onClick=${deleteCurrentThread}>${PDC.t('gui.delete', null, 'Delete')}</button>
             <button class="ghost small" id="clearChat" title=${S.mode === 'how' ? PDC.t('gui.how.clear_title', null, 'Clear the How / Help answer') : PDC.t('gui.thread.clear_title', null, 'clear the conversation')}
                     onClick=${() => (S.mode === 'how' ? clearHow() : PDC.api('/api/clear', {}))}>${PDC.t('gui.clear', null, 'Clear')}</button>
+            <input type="search" class="in-thread-search" id="inThreadSearch"
+                   placeholder=${PDC.t('gui.search.placeholder', null, 'Search conversation (Ctrl+F)')}
+                   value=${S.search.q}
+                   oninput=${(e) => { S.search.q = e.target.value; emit(); }}
+                   onKeyDown=${(e) => { if (e.key === 'Escape') { S.search.q = ''; emit(); e.target.blur(); } }}
+                   title=${PDC.t('gui.search.title', null, 'Filter the conversation in place')} />
           </div>
           ${s.review && s.review.pending ? html`
             <div class="card review-staged-banner" id="reviewStagedBanner" role="region" aria-label=${PDC.t('gui.diff.review_staged', null, 'Review staged')}>
@@ -4689,7 +4632,7 @@ function App() {
                 </div>
               </div>
             </div>` : null}
-          <${MessageList} />
+          ${S.search.q ? html`<${SearchMessageList} />` : html`<${MessageList} />`}
           ${S.howDrawer.open ? html`<${HelpDrawer} />` : null}
           <${Composer} />
         </section>
@@ -4781,7 +4724,22 @@ document.addEventListener('keydown', (e) => {
   }
   const reloadKey = e.key === 'F5'
     || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R'));
-  if (!reloadKey) return;
+  if (!reloadKey) {
+    // Ctrl/Cmd+F: focus the in-thread search (F-02), unless the user is typing
+    // in the composer or another field (the browser's native find still works).
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
+        && (e.key === 'f' || e.key === 'F')) {
+      const el = document.activeElement;
+      const typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
+        || (el.tagName === 'SELECT'));
+      if (!typing) {
+        e.preventDefault();
+        const box = $('inThreadSearch');
+        if (box) { box.focus(); box.select(); }
+      }
+    }
+    return;
+  }
   e.preventDefault();
   window.location.reload();
 });
@@ -4814,4 +4772,4 @@ document.addEventListener('keydown', (e) => {
 })();
 
 
-export { $, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, askHow, btwClose, btwToggle, buildIndex, callSettings, clearHow, clear, composerHeightNow, consolidateSession, copyText, diffMode, dismissUpdateReminder, dragComposer, emit, h, helpClose, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadRunnerTargets, md, openProject, openSetting, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft };
+export { $, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, askHow, btwClose, btwToggle, buildIndex, callSettings, clearHow, clear, composerHeightNow, consolidateSession, copyText, diffMode, dismissUpdateReminder, dragComposer, emit, h, helpClose, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadRunnerTargets, loadSnapshot, md, newThread, openProject, openSetting, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft };

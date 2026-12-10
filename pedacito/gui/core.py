@@ -258,6 +258,32 @@ def _redact_queue_text(text) -> str:
         return str(text or "")
 
 
+def _scrub_thread_text(text, root=None) -> str:
+    """Union secret scrub for a persisted thread message (SEC-05).
+
+    `safety.scrub` runs `safety.redact` + `security.redact_secrets_in_text`,
+    so a persisted message can never leak a provider token, private key or
+    high-entropy assignment into `.pedacito/gui/threads/`.
+    """
+    try:
+        return safety.scrub(str(text or ""), root=root)
+    except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
+        logger.debug("Could not scrub GUI thread text: %s", exc)
+        return str(text or "")
+
+
+def _scrub_thread_value(value, root=None):
+    """Recursively scrub every string inside a persisted thread value."""
+    if isinstance(value, str):
+        return _scrub_thread_text(value, root)
+    if isinstance(value, dict):
+        return {key: _scrub_thread_value(val, root)
+                for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub_thread_value(val, root) for val in value]
+    return value
+
+
 # Job kinds that drive the Engine V2 loop (and thus the activity telemetry).
 RUN_KINDS = ("task", "explain", "auto", "new", "arena")
 # Harness event kind -> the phase the ACTIVITY & PLAN panel should show.
@@ -327,7 +353,8 @@ _THREAD_MSG_EXTRA_KEYS = (
     "files", "outcome", "review_id", "detail", "qid", "answered", "answer",
     "kind", "hunks_accepted", "hunks_total", "clauses", "mode", "attachments",
     "level", "head", "results", "stats", "needs_index", "consolidated",
-    "benchmark",
+    "benchmark", "resolved_route", "route_badge", "site", "cancelled",
+    "partial",
 )
 
 
@@ -375,9 +402,19 @@ def read_thread_file(path):
     except (TypeError, ValueError):
         created = updated = time.time()
     title = str(data.get("title") or "").strip() or default_thread_title()
+    try:
+        mirrored_max_id = int(data.get("mirrored_max_id") or 0)
+    except (TypeError, ValueError):
+        mirrored_max_id = 0
+    last_turn_failure = data.get("last_turn_failure")
+    if not isinstance(last_turn_failure, dict):
+        last_turn_failure = None
     return {"id": tid, "title": title, "created_at": created, "updated_at": updated,
             "profile": str(data.get("profile") or ""),
             "title_custom": bool(data.get("title_custom")),
+            "session_store_id": str(data.get("session_store_id") or ""),
+            "mirrored_max_id": mirrored_max_id,
+            "last_turn_failure": last_turn_failure,
             "messages": messages}
 
 
@@ -391,6 +428,19 @@ def load_thread_records(root):
     records = [rec for rec in (read_thread_file(p) for p in paths) if rec]
     records.sort(key=lambda r: r["updated_at"], reverse=True)
     return records[:MAX_THREADS]
+
+
+def saved_thread_profile(root) -> str:
+    """The most recently updated saved thread's profile for `root`, or "".
+
+    Used to restore the thread's own profile on reopen (E-08); the caller must
+    still verify the name exists in the loaded config (local-only policy: a
+    local session is never silently switched to a hosted profile the thread
+    did not explicitly choose)."""
+    records = load_thread_records(root)
+    if not records:
+        return ""
+    return str(records[0].get("profile") or "")
 
 
 class Bus:
@@ -1073,6 +1123,11 @@ class State:
 
         self.last_backup_dir: Path | None = None
         self.last_auto: dict = {}
+        # Compact redacted turn-failure ledger for the most recent failed run
+        # (E-03): exit code, blocking PlanIssues, an error summary and a
+        # bounded stderr tail. Persisted on the thread so a follow-up turn in
+        # the same thread sees exactly why the last run failed.
+        self.last_turn_failure: dict | None = None
         # Backup-list cache for the /api/state poll: (root, backups-dir
         # mtime_ns) -> [Path]. A backup/restore/prune changes the dir's mtime
         # and therefore invalidates it.
@@ -1537,8 +1592,11 @@ class State:
             self.messages.clear()
             self._mid = 0
             rec = self.threads.get(self.thread_id)
-            if rec is not None and not rec.get("title_custom"):
-                rec["title"] = default_thread_title()
+            if rec is not None:
+                if not rec.get("title_custom"):
+                    rec["title"] = default_thread_title()
+                # Message ids restart; the SessionStore mirror cursor must too.
+                rec["mirrored_max_id"] = 0
         self.bus.publish("msgs_clear")
         self.save_active_thread(force=True)
         self.bus.publish("status")
@@ -1576,6 +1634,58 @@ class State:
         self.save_active_thread(force=True)
         self.bus.publish("status")
 
+    def import_session_turns(self, session_id: str) -> dict:
+        """Load a `SessionStore` session's turns into the active GUI thread.
+
+        `POST /api/sessions/<id>/open` calls this: the session's user/assistant
+        lineage replaces the active chat, its title becomes the thread title
+        (unless hand-renamed), and the thread re-links to that store session so
+        future turns keep appending to it (CORE-05 / F-02). Returns an ok/error
+        payload; never raises.
+        """
+        sid = str(session_id or "").strip()
+        if not sid:
+            return {"ok": False, "detail": "A session id is required."}
+        if self.root is None:
+            return {"ok": False, "detail": "Open a project first."}
+        try:
+            from .. import session_store
+        except (ImportError, OSError) as exc:
+            return {"ok": False, "detail": f"SessionStore unavailable: {exc}"}
+        try:
+            with session_store.SessionStore(self.root) as store:
+                sess = store.get_session(sid)
+                if sess is None:
+                    return {"ok": False, "detail": f"no such session {sid!r}"}
+                turns = store.lineage(sess.session_id)
+                title = sess.title
+        except Exception as exc:
+            return {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+        with self.lock:
+            rec = self.threads.get(self.thread_id)
+            if rec is None:
+                return {"ok": False, "detail": "no active thread"}
+            rec["messages"].clear()
+            self._mid = 0
+            imported = 0
+            for t in turns:
+                if t.role not in ("user", "assistant"):
+                    continue
+                self._mid += 1
+                rec["messages"].append({
+                    "id": self._mid, "role": t.role, "text": t.content,
+                    "time": t.created_at,
+                })
+                imported += 1
+            if title and not rec.get("title_custom"):
+                rec["title"] = thread_title_from(title) or title[:THREAD_TITLE_CHARS]
+            rec["session_store_id"] = sess.session_id
+            rec["mirrored_max_id"] = self._mid
+        self.bus.publish("msgs_clear")
+        self.save_active_thread(force=True)
+        self.bus.publish("status")
+        return {"ok": True, "session_id": sess.session_id, "turns": imported}
+
     def reset_threads(self) -> None:
         """Forget every in-memory chat after `pedacito reset` deleted
         `.pedacito/`. A single fresh thread opens; nothing is written until
@@ -1587,20 +1697,22 @@ class State:
         self.bus.publish("msgs_clear")
         self.bus.publish("status")
 
-    # --- chat threads (per-project, with a project-less global scope) ----------
-
     def _new_thread_locked(self, profile: str = "") -> dict:
         """Build a fresh unsaved thread record. Caller holds `self.lock`."""
         now = time.time()
         return {"id": uuid.uuid4().hex, "title": default_thread_title(),
                 "created_at": now, "updated_at": now, "profile": profile,
-                "title_custom": False, "messages": []}
+                "title_custom": False, "session_store_id": "",
+                "mirrored_max_id": 0, "last_turn_failure": None,
+                "messages": []}
 
     def _attach_thread(self, rec: dict) -> None:
         """Point the live transcript at a thread record. Caller holds `self.lock`."""
         self.thread_id = rec["id"]
         self.messages = rec["messages"]
         self._mid = max((m.get("id", 0) for m in self.messages), default=0)
+        failure = rec.get("last_turn_failure")
+        self.last_turn_failure = failure if isinstance(failure, dict) else None
 
     def _load_threads(self) -> None:
         """Restore the current scope's saved threads (used at startup);
@@ -1618,16 +1730,23 @@ class State:
 
     def _thread_payload_locked(self, rec: dict) -> dict:
         """The JSON file content for one thread record. Caller holds `lock`
-        (the active record's `messages` IS the live transcript list)."""
+        (the active record's `messages` IS the live transcript list).
+
+        Message text and string-valued extra keys are scrubbed here (SEC-05)
+        so the persisted transcript is always redacted."""
         msgs = []
         for m in rec["messages"]:
             row = {"role": m.get("role"),
-                   "content": str(m.get("text") or ""),
+                   "content": _scrub_thread_text(str(m.get("text") or ""),
+                                                 self.root),
                    "ts": m.get("time")}
             for k in _THREAD_MSG_EXTRA_KEYS:
                 if k in m and m[k] is not None:
-                    row[k] = m[k]
+                    row[k] = _scrub_thread_value(m[k], self.root)
             msgs.append(row)
+        failure = rec.get("last_turn_failure")
+        if not isinstance(failure, dict):
+            failure = None
         return {
             "id": rec["id"],
             "title": rec["title"],
@@ -1635,6 +1754,10 @@ class State:
             "updated_at": rec["updated_at"],
             "profile": rec.get("profile", ""),
             "title_custom": bool(rec.get("title_custom")),
+            "session_store_id": str(rec.get("session_store_id") or ""),
+            "mirrored_max_id": int(rec.get("mirrored_max_id") or 0),
+            "last_turn_failure": _scrub_thread_value(failure, self.root)
+                if failure is not None else None,
             "messages": msgs,
         }
 
@@ -1676,6 +1799,82 @@ class State:
             root = self.root
             payload = self._thread_payload_locked(rec)
         self._write_thread_file(payload, root=root)
+        if force:
+            # CORE-05: mirror this thread's user/assistant turns into the
+            # unified SessionStore on each forced save (a new message or a job
+            # end), so CLI/TUI resume and the GUI Sessions sidebar see them.
+            self._mirror_to_session_store()
+
+    def _mirror_to_session_store(self) -> None:
+        """Mirror user + final assistant turns into `SessionStore(self.root)`.
+
+        One durable `mode="gui"` session per thread (its id rides the thread
+        record), so `pdc tree` / `pdc sessions` / `/resume`, the GUI Sessions
+        sidebar and the `@session:` picker all see GUI conversations (CORE-05).
+        Best-effort: a SessionStore failure must never disturb the chat.
+        """
+        if self.root is None:
+            return
+        try:
+            from .. import session_store
+        except (ImportError, OSError) as exc:
+            logger.debug("SessionStore unavailable for mirror: %s", exc)
+            return
+        with self.lock:
+            rec = self.threads.get(self.thread_id)
+            if rec is None:
+                return
+            max_id = int(rec.get("mirrored_max_id") or 0)
+            new_turns: list[tuple[str, str]] = []
+            for m in rec["messages"]:
+                role = str(m.get("role") or "")
+                text = str(m.get("text") or "").strip()
+                if role not in ("user", "assistant") or not text:
+                    continue
+                if int(m.get("id", 0) or 0) > max_id:
+                    new_turns.append((role, text))
+            if not new_turns:
+                return
+            title = (str(rec.get("title") or "").strip()
+                     or thread_title_from(new_turns[0][1]) or default_thread_title())
+            sid = str(rec.get("session_store_id") or "")
+            root = self.root
+        try:
+            with session_store.SessionStore(root) as store:
+                if sid:
+                    if store.get_session(sid) is None:
+                        sid = ""
+                if not sid:
+                    sess = store.create_session(title=title, mode="gui")
+                    sid = sess.session_id
+                for role, text in new_turns:
+                    store.append_turn(sid, role, text)
+        except Exception as exc:
+            logger.debug("Could not mirror GUI turns into SessionStore: %s", exc)
+            return
+        with self.lock:
+            rec = self.threads.get(self.thread_id)
+            if rec is None:
+                return
+            rec["session_store_id"] = sid
+            rec["mirrored_max_id"] = max(
+                max_id, max((m.get("id", 0) for m in rec["messages"]), default=0))
+
+    def record_turn_failure(self, ledger: dict | None) -> None:
+        """Set (or clear) the persisted turn-failure ledger on the active thread.
+
+        The in-memory `last_turn_failure` and the thread record stay in step, and
+        a non-empty ledger is persisted immediately so a follow-up turn in the
+        same thread -- even after a GUI restart -- sees why the run failed (E-03).
+        """
+        failure = ledger if isinstance(ledger, dict) else None
+        with self.lock:
+            self.last_turn_failure = failure
+            rec = self.threads.get(self.thread_id)
+            if rec is not None:
+                rec["last_turn_failure"] = failure
+        if failure is not None:
+            self.save_active_thread(force=True)
 
     def rename_thread(self, tid: str, title: str) -> str | None:
         """Give a thread a hand-picked name and mark it `title_custom`, so no
@@ -3475,6 +3674,9 @@ class State:
                 # the chat thread currently open, plus the project's history
                 # (see `_load_threads`), so the page can offer "switch back"
                 "active_thread_id": self.thread_id,
+                "active_thread_store_id": (
+                    (self.threads.get(self.thread_id) or {}).get(
+                        "session_store_id") or ""),
                 "thread_title": (self.threads.get(self.thread_id) or {}).get(
                     "title") or default_thread_title(),
                 "thread_title_custom": bool((self.threads.get(self.thread_id) or
@@ -3568,6 +3770,10 @@ class State:
                 # the oldest modal ("1 of N pending").
                 "pending_permission_count": len(self._perm_slots),
                 "last_auto": dict(self.last_auto),
+                # E-03: the last turn's failure ledger (null after a clean run),
+                # so the page can surface a "why did that fail?" follow-up hint.
+                "last_turn_failure": (dict(self.last_turn_failure)
+                                       if self.last_turn_failure else None),
                 "engine": engine_payload,
             }
 
@@ -3713,6 +3919,10 @@ class SessionRegistry:
             st.root = Path(root)
         else:
             st.root = base_root
+        if st.root is not None:
+            # GUI-03: a `+ New Tab` on a project must see its saved threads
+            # (the most recent one becomes active), exactly like reopening it.
+            st._load_threads()
         if profile:
             # B14: honour the requested profile. Validate it against the base
             # tab's profile table, then load that profile's FULL config
