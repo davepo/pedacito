@@ -15,6 +15,7 @@ from ..diagnostics import (
     _real_post,
 )
 from ..errors import (
+    BudgetExhausted,
     ContextOverflowError,
     LLMError,
     ModelLoadError,
@@ -23,6 +24,29 @@ from ..errors import (
 )
 from ..routing import requests
 from ..streaming import _retry_after
+
+
+def _timeout_with_hint(err: LLMError) -> LLMError:
+    """Append the two supported timeout knobs to a plain request timeout."""
+    if isinstance(err, BudgetExhausted):
+        return err
+    hint = ("\n  - Raise `timeout` in your config, or set "
+            "PEDACITO_TIMEOUT=<seconds> for this shell, then retry.")
+    if "PEDACITO_TIMEOUT" in str(err):
+        return err
+    return LLMError(f"{err}{hint}")
+
+
+def _auth_hint(cfg) -> str:
+    """Actionable credential guidance naming api_key_env / the keyring."""
+    env = str(getattr(cfg, "api_key_env", "") or "").strip()
+    if env:
+        return (f"  - api_key_env = \"{env}\": export {env}=<key> for this "
+                "shell, or store it in the OS keyring with "
+                "`pdc config --keys`")
+    return ("  - No api_key_env is configured: add api_key_env to the "
+            "profile, or store the key in the OS keyring with "
+            "`pdc config --keys` (plaintext api_key is discouraged)")
 
 
 class _HttpTransportMixin:
@@ -138,7 +162,7 @@ class _HttpTransportMixin:
             raise LLMError(CONNECT_HELP.format(url=self.cfg.base_url)) from e
         except requests.exceptions.Timeout as e:
             _fail()
-            raise self._timeout_error(req_timeout) from e
+            raise _timeout_with_hint(self._timeout_error(req_timeout)) from e
         except requests.exceptions.RequestException as e:
             _fail()
             raise LLMError(
@@ -161,9 +185,15 @@ class _HttpTransportMixin:
             if any(k in low for k in _TEMPLATE_HINTS):
                 raise TemplateError(body[:400])
             loading = any(k in low for k in _LOADING)
+            if r.status_code in (401, 403):
+                raise LLMError(
+                    f"The provider rejected the credentials "
+                    f"({r.status_code}): {body[:300]}\n{_auth_hint(self.cfg)}")
             if r.status_code in (429, 503) or loading:
                 raise _Transient(
-                    f"{r.status_code}: {body[:200]}",
+                    f"{r.status_code}: {body[:200]}\n  - If rate limits keep "
+                    "pausing long runs, set auto_resume_rate_limits = true so "
+                    "Pedacito waits and resumes the task.",
                     retry_after=None if loading else _retry_after(r),
                     rate_limited=not loading)
             if self._context_too_long(body):
@@ -181,6 +211,16 @@ class _HttpTransportMixin:
             if r.status_code >= 500 and not loading:
                 _fail()
             hint = _oom_hint(body) if r.status_code >= 500 else ""
+            if r.status_code == 400:
+                hint += ("\n  - 400 usually means the server rejected the "
+                         "request format: run `pdc models show` to confirm the "
+                         "model id and `pdc doctor` to probe structured-output "
+                         "support.")
+            elif r.status_code == 404:
+                hint += ("\n  - 404 means the endpoint is missing: check "
+                         f"base_url ({self.cfg.base_url}); it usually ends in "
+                         "/v1. `pdc models show` and `pdc doctor` list what "
+                         "this server actually exposes.")
             raise LLMError(f"Server returned {r.status_code}: {body[:500]}{hint}")
         _ok()
         return r

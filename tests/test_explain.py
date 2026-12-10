@@ -46,11 +46,11 @@ def _make_agent(tmp_path: Path):
     return Agent(idx, client, cfg), client, cfg
 
 
-def test_no_index_prints_direction_and_returns_zero(tmp_path, monkeypatch,
+def test_no_index_prints_direction_and_returns_two(tmp_path, monkeypatch,
                                                     capsys):
     monkeypatch.chdir(tmp_path)
     code = main(["explain", ".", "-q", "how does this work?"])
-    assert code == 0
+    assert code == 2
     err = capsys.readouterr().err
     assert "No index found" in err
     assert "pedacito index" in err

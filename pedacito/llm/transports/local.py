@@ -807,8 +807,18 @@ class _LocalTransportMixin:
                             "GEMINI_API_KEY (or api_key_env), or api_key in "
                             "the profile; it is sent as x-goog-api-key.")
                 else:
-                    hint = ("\n  - The server rejected the credentials: check "
-                            "api_key in your config (`pedacito config --check`).")
+                    env = str(getattr(self.cfg, "api_key_env", "") or "").strip()
+                    if env:
+                        hint = ("\n  - The server rejected the credentials: "
+                                f"api_key_env = \"{env}\" is set, so make sure "
+                                f"that environment variable holds a valid key "
+                                f"(export {env}=...), or store it with "
+                                "`pdc config --keys`.")
+                    else:
+                        hint = ("\n  - The server rejected the credentials: "
+                                "set api_key_env in the profile, or store the "
+                                "key in the OS keyring with `pdc config "
+                                "--keys`.")
             raise LLMError(f"Server returned {status}: {body}{hint}") from e
         except requests.exceptions.Timeout as e:
             self._emit_event("timeout", timeout_s=15.0,
@@ -817,6 +827,15 @@ class _LocalTransportMixin:
                 f"The server at {self.cfg.base_url} did not answer within "
                 "15s while listing models. A local model may still be "
                 "loading; try again shortly.") from e
+        except ValueError as e:
+            # The server answered but with something that is not JSON (an HTML
+            # error page, a proxy login screen). That is not an unreachable
+            # server, so do not send the user to check the port.
+            raise LLMError(
+                f"The server at {self.cfg.base_url} answered, but not with "
+                "JSON while listing models (an HTML error page or proxy "
+                "response is likely). Check base_url and the server logs; "
+                "`pedacito doctor` probes the endpoint and model.") from e
         except Exception as e:
             raise LLMError(
                 CONNECT_HELP.format(url=self.cfg.base_url) + "\n"

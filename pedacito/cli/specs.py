@@ -15,8 +15,9 @@ from __future__ import annotations
 
 from argparse import REMAINDER, SUPPRESS
 
-__all__ = ["COMMAND_SPECS", "SUPPRESS", "REMAINDER", "arg", "grp", "mutex",
-           "sub", "t_", "i_", "ot_", "cih_", "ref_", "LANGS", "TIERS"]
+__all__ = ["COMMAND_GROUPS", "COMMAND_SPECS", "SUPPRESS", "REMAINDER", "arg",
+           "grp", "mutex", "sub", "t_", "i_", "ot_", "cih_", "ref_", "LANGS",
+           "TIERS"]
 
 
 class _Marker:
@@ -120,8 +121,56 @@ _PERMISSION_FLAGS = [
 ]
 
 
+# WP-9014 (CLI-05): the grouped `pdc --help` surface. Every top-level
+# command is listed here (or appended to "Other Commands" by the formatter),
+# so the 85 flat subcommands become a short, scannable daily-driver menu.
+COMMAND_GROUPS = (
+    ("Core Daily Commands", (
+        "ask", "explain", "tui", "gui", "init", "setup", "auto", "chat",
+        "plan", "campaign", "how", "doctor", "map", "index")),
+    ("Planning & Campaigns", (
+        "goal", "workflow", "schedule", "watch", "recipe", "autopsy",
+        "redteam", "eval", "bench", "tune", "scorecard")),
+    ("Sessions & Checkpoints", (
+        "sessions", "agents", "checkpoints", "tree", "checkout", "recover",
+        "undo", "restore", "history", "context", "worktree", "reset", "prune",
+        "export", "new")),
+    ("Models & Config", (
+        "models", "config", "profile", "profiles", "calibrate", "mcp",
+        "memory", "trust", "connect", "serve", "daemon", "procs", "lsp",
+        "tests", "parsers")),
+    ("Advanced & Power Tools", (
+        "commit", "pr", "issue", "review", "fix-ci", "diagnose", "files",
+        "cost", "artifacts", "tools", "prompt", "rpc", "acp", "workspace",
+        "bundle", "create-skill", "pkg", "audit", "import", "webcheck",
+        "domcheck", "skills", "rename", "codemod", "image", "update", "deps",
+        "dataset", "train", "distill", "debug-report")),
+)
+
+
 COMMAND_SPECS = [
-    {"name": "index", "help": t_("cli.cmd.index"), "args": [
+    {"name": "init", "help": "one-command repo onboarding: detect the test "
+                             "runner/linter, write .pedacitoignore, and draft "
+                             "AGENTS.md + .pedacito.toml", "args": [
+        arg(("project",), nargs="?", default=".",
+            help="project directory (default: current directory)"),
+        arg(("--root",), default=None, help="project root"),
+        arg(("-y", "--yes"), dest="yes", action="store_true",
+            help="accept the detected defaults without prompting"),
+        arg(("--dry-run",), action="store_true",
+            help="show what would be written without writing anything"),
+        arg(("--force",), action="store_true",
+            help="overwrite an existing AGENTS.md or .pedacito.toml"),
+        arg(("--json",), action="store_true",
+            help="print the onboarding report as JSON"),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+    ]},
+    {"name": "index", "help": t_("cli.cmd.index"),
+     "description": "Build or refresh the index. `pdc index scope ...` "
+                    "inspects or edits which folders are indexed "
+                    "(.pedacitoignore / .gitignore rules).", "args": [
         grp("common"),
         arg(("--no-summaries",), action="store_true",
             help="static index only; instant, no LLM calls"),
@@ -129,6 +178,25 @@ COMMAND_SPECS = [
             dest="resummarise",
             help="discard cached summaries and regenerate with the "
                  "current model"),
+        # Shadow subparser: it is described in help and `pdc index scope`
+        # is parsed explicitly by the builder, while a normal `pdc index .`
+        # keeps its historical positional parsing.
+        sub([{"name": "scope",
+              "help": "list/add/remove index scope rules, or write the sane "
+                      "built-in defaults into .pedacitoignore",
+              "args": [
+                  arg(("scope_action",), nargs="?", default="list",
+                      choices=("list", "add", "remove", "init-defaults"),
+                      help="list (default), add, remove or init-defaults"),
+                  arg(("patterns",), nargs="*", default=[],
+                      help="patterns for add/remove (gitignore syntax)"),
+                  arg(("--depth",), type=int, default=3, metavar="N",
+                      help="folder-tree depth for list (default 3)"),
+                  arg(("--root",), default=None, help="project root"),
+                  arg(("--json",), action="store_true",
+                      help="print the scope rules as JSON"),
+              ], "defaults": {"index_scope": True}}],
+            dest=SUPPRESS, shadow=True),
     ]},
     {"name": "map", "help": t_("cli.cmd.map"), "args": [
         grp("common"),
@@ -186,6 +254,12 @@ COMMAND_SPECS = [
         arg(("--config",), metavar="FILE", help="use this config file as well"),
         arg(("--bundle",), nargs="?", const="", default=None, metavar="OUT_ZIP",
             help=t_("cli.doctor.bundle.help")),
+        arg(("--fix",), action="store_true",
+            help="inspect and safely repair common broken states (stale "
+                 "context pins, expired/corrupt model cards, orphaned "
+                 "run.lock, missing .git/info/exclude, plaintext api_key)"),
+        arg(("--dry-run",), action="store_true",
+            help="with --fix: print the repair plan without changing anything"),
         arg(("--json",), action="store_true",
             help="print the doctor-bundle metadata as JSON"),
     ]},
@@ -478,12 +552,20 @@ COMMAND_SPECS = [
             ]},
         ], dest="parsers_action", required=True),
     ]},
-    {"name": "ask", "help": t_("cli.cmd.ask"), "description": t_("cli.cmd.ask_desc"),
+    {"name": "ask", "help": "run one coding/editing task",
+     "description": "Run a single coding task against the indexed project "
+                    "(edits are previewed unless --apply). For read-only "
+                    "questions about the codebase use `pdc explain`.",
      "args": [
         # M2: `--task-file` supplies the task, so an omitted project target
         # must default to the current directory instead of failing argparse.
         grp("common", paths_nargs="*"),
         arg(("-t", "--task"), default=None, help=t_("cli.opt.task")),
+        arg(("-p", "--print"), dest="print_mode", action="store_true",
+            default=SUPPRESS,
+            help="scripting mode: print only the task's answer on stdout "
+                 "(no prompts, no review page, quiet stderr); also accepts "
+                 "`pdc ask \"fix the bug\"` or `echo \"fix the bug\" | pdc ask`"),
         arg(("--task-file",), dest="task_file", metavar="PATH", default=None,
             help="read the task text from this file instead of "
                  "-t (a UTF-8 .md/.txt); '-' reads stdin. Avoids "
@@ -549,7 +631,10 @@ COMMAND_SPECS = [
         grp("sandbox_mode"),
         *_PERMISSION_FLAGS,
     ], "defaults": {"paths": ["."]}},
-    {"name": "explain", "help": t_("cli.cmd.explain"), "args": [
+    {"name": "explain", "help": "read-only Q&A about an indexed project",
+     "description": "Answer questions about an already-indexed project in "
+                    "prose (no edits, no index build). For a coding task that "
+                    "may edit files use `pdc ask`.", "args": [
         grp("common"),
         arg(("-q", "--question"), dest="question_opt", metavar="TEXT",
             help="your question; omit for an interactive prompt"),
@@ -814,6 +899,15 @@ COMMAND_SPECS = [
                  "(default: the real terminal size)"),
         arg(("--screen-reader",), dest="screen_reader", action="store_true",
             default=False, help=t_("cli.opt.screen_reader")),
+        arg(("--resume",), nargs="?", const="latest", default=SUPPRESS,
+            metavar="ID",
+            help="seed the first task with a prior TUI session: the newest "
+                 "(no argument), or the session with this id/prefix"),
+        arg(("--yes",), dest="yes", action="store_true", default=SUPPRESS,
+            help="auto-confirm plan/review prompts for scripted runs"),
+        arg(("--execution-mode",), dest="execution_mode",
+            choices=("two_phase", "interleaved", "auto"), default=SUPPRESS,
+            help=t_("cli.opt.execution_mode")),
         grp("sandbox_mode"),
         *_PERMISSION_FLAGS,
     ]},
@@ -868,7 +962,8 @@ COMMAND_SPECS = [
                  "per-user state folder)"),
         grp("channels"),
     ], "defaults": _defaults()},
-    {"name": "sessions", "help": t_("cli.cmd.sessions"), "args": [
+    {"name": "sessions", "help": "list, search, pin, archive or garbage-collect "
+                                 "saved sessions and their worktrees", "args": [
         arg(("action",), nargs="?", default="list",
             choices=("list", "search", "rename", "pin", "unpin",
                      "archive", "unarchive", "gc",
@@ -1411,9 +1506,21 @@ COMMAND_SPECS = [
     ]},
     {"name": "mcp", "help": t_("cli.cmd.mcp"), "args": [
         arg(("action",), nargs="?", default="list",
-            choices=["list", "status", "login", "logout", "restart", "serve"]),
+            choices=["list", "status", "login", "logout", "restart", "serve",
+                     "add"]),
         arg(("name",), nargs="?", default="",
-            help="server name for login/logout/restart"),
+            help="server name for login/logout/restart, or the recipe name "
+                 "for add"),
+        arg(("--list-recipes",), dest="list_recipes", action="store_true",
+            help="print the curated offline MCP recipes (filesystem, github, "
+                 "sqlite, postgres, playwright, fetch)"),
+        arg(("--project",), dest="project_scope", action="store_true",
+            help="with add: write [mcp_servers.<name>] to the project's "
+                 ".pedacito.toml instead of the user config"),
+        arg(("--force",), action="store_true",
+            help="with add: replace an existing server table of the same name"),
+        arg(("--dry-run",), action="store_true",
+            help="with add: show the recipe/table without writing"),
         arg(("--root",), default=None),
         arg(("--read-only",), action="store_true",
             help="with serve: expose read-only tools only "
@@ -1569,7 +1676,7 @@ COMMAND_SPECS = [
         arg(("--profile",), metavar="NAME"),
     ]},
     {"name": "import", "help": t_("cli.cmd.import"), "args": [
-        arg(("source",), choices=("claude", "opencode", "pi", "cursor")),
+        arg(("source",), choices=("claude", "opencode", "pi", "cursor", "mcp")),
         arg(("project",), nargs="?", default="."),
         arg(("--apply",), action="store_true",
             help="write the previewed files (default: dry run)"),

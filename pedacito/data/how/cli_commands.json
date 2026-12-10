@@ -2266,6 +2266,52 @@
     "common": true
   },
   {
+    "name": "init",
+    "usage": "pedacito init [PROJECT] [--yes] [--dry-run] [--force] [--json]",
+    "summary": "One-command repo onboarding: detects languages, the test runner, linter and build files, verifies the test command, writes .pedacitoignore and registers Pedacito artifacts in .git/info/exclude (never .gitignore), and drafts AGENTS.md + .pedacito.toml. Existing AGENTS.md/.pedacito.toml are preserved unless --force.",
+    "keywords": [
+      "init",
+      "onboard",
+      "onboarding",
+      "agents.md",
+      ".pedacito.toml",
+      ".pedacitoignore",
+      "test command",
+      "linter",
+      "first run",
+      "git exclude"
+    ],
+    "examples": [
+      "pedacito init .",
+      "pedacito init . --dry-run",
+      "pedacito init . --yes --json",
+      "pedacito init . --force"
+    ],
+    "flags": [
+      {
+        "flag": "PROJECT",
+        "help": "project directory (default: current directory)"
+      },
+      {
+        "flag": "-y, --yes",
+        "help": "accept the detected defaults without prompting"
+      },
+      {
+        "flag": "--dry-run",
+        "help": "show what would be written without writing"
+      },
+      {
+        "flag": "--force",
+        "help": "overwrite an existing AGENTS.md or .pedacito.toml"
+      },
+      {
+        "flag": "--json",
+        "help": "print the onboarding report as JSON"
+      }
+    ],
+    "common": true
+  },
+  {
     "name": "bundle",
     "usage": "pedacito bundle create OUT_DIR [--include-wheels] [--json] | pedacito bundle verify BUNDLE_DIR [--json]",
     "summary": "Build or verify an air-gapped offline bundle: Pedacito's docs, EN/ES locale catalogs, parser grammar metadata, prompt/model pack metadata and optional wheels, plus a SHA-256 bundle-manifest.json. verify rejects traversal, symlinks/junctions, missing or extra files and any digest mismatch. Both actions are local-only.",
@@ -4331,8 +4377,8 @@
   },
   {
     "name": "mcp",
-    "usage": "pedacito mcp [list|status|login NAME|logout NAME|restart NAME|serve]",
-    "summary": "Inspect and manage the named MCP servers ([mcp_servers.<name>] tables): list every tool they expose with its trust and risk flag, show connector status, run the OAuth login/logout lifecycle, restart a connector, or serve Pedacito's own read-only tools (find, outline, callers, context, read) over stdio.",
+    "usage": "pedacito mcp [list|status|login NAME|logout NAME|restart NAME|serve|add RECIPE] [--list-recipes] [--project] [--force] [--dry-run]",
+    "summary": "Inspect and manage the named MCP servers ([mcp_servers.<name>] tables): list every tool they expose with its trust and risk flag, show connector status, run the OAuth login/logout lifecycle, restart a connector, add a curated offline recipe (filesystem, github, sqlite, postgres, playwright, fetch) with no plaintext token, or serve Pedacito's own read-only tools over stdio.",
     "keywords": [
       "mcp",
       "model context protocol",
@@ -4347,7 +4393,16 @@
       "connector",
       "risk annotation",
       "destructive tool",
-      "tool_search"
+      "tool_search",
+      "mcp add",
+      "mcp recipe",
+      "mcp recipes",
+      "filesystem",
+      "github",
+      "sqlite",
+      "postgres",
+      "playwright",
+      "fetch"
     ],
     "examples": [
       "pedacito mcp list",
@@ -4355,16 +4410,19 @@
       "pedacito mcp login docs",
       "pedacito mcp logout docs",
       "pedacito mcp restart docs",
-      "pedacito mcp serve --root ~/projects/app"
+      "pedacito mcp serve --root ~/projects/app",
+      "pedacito mcp --list-recipes",
+      "pedacito mcp add github --project",
+      "pedacito mcp add fetch --dry-run"
     ],
     "flags": [
       {
-        "flag": "list|status|login|logout|restart|serve",
+        "flag": "list|status|login|logout|restart|serve|add",
         "help": "the action (default: list)"
       },
       {
         "flag": "NAME",
-        "help": "server name for login/logout/restart"
+        "help": "server name for login/logout/restart, or the recipe name for add"
       },
       {
         "flag": "--read-only",
@@ -4385,6 +4443,22 @@
       {
         "flag": "--profile NAME",
         "help": "apply a profile block"
+      },
+      {
+        "flag": "--list-recipes",
+        "help": "print the curated offline MCP recipes"
+      },
+      {
+        "flag": "--project",
+        "help": "with add: write the project's .pedacito.toml"
+      },
+      {
+        "flag": "--force",
+        "help": "with add: replace an existing server table"
+      },
+      {
+        "flag": "--dry-run",
+        "help": "with add: preview the table without writing"
       }
     ]
   },
