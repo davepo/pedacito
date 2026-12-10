@@ -31,6 +31,10 @@ negation always wins).
 Directory walking follows symlinks (`Path.rglob` does not descend into
 symlinked directories) and guards against cycles by tracking resolved paths;
 a file reachable by several routes is kept once.
+
+The Interactive Index Scope helpers (WP-9013) live here too:
+`index_scope_tree()` previews per-folder counts/reasons/token weight, and
+`update_pedacitoignore()` atomically manages `.pedacitoignore` rules/presets.
 """
 
 from __future__ import annotations
@@ -46,9 +50,14 @@ from pathlib import Path
 
 from . import fileio, security
 
-# Directories and files excluded from every project by default.
+# Directories and files excluded from every project by default -- even when
+# `.pedacitoignore` is missing or empty (WP-9013). CI/meta dirs (`.github/`,
+# `.gitlab/`) are excluded too; a project that WANTS its workflows indexed
+# opts back in with a negation line in `.pedacitoignore` (`!.github/` or
+# `!.github/workflows/`); the last matching rule wins.
 DEFAULT_IGNORE = [
-    ".git/", "__pycache__/", ".venv/", "venv/", "env/", "node_modules/",
+    ".git/", ".github/", ".gitlab/", "__pycache__/", ".venv/", "venv/",
+    "env/", "node_modules/",
     ".mypy_cache/", ".pytest_cache/", ".ruff_cache/", ".tox/",
     ".pedacito/", "build/", "dist/", "*.egg-info/",
     # pytest's per-run temp tree (BUG-009): never index or checkpoint it.
@@ -346,6 +355,344 @@ def _selectable_suffix(name: str, suffix: str, exts: set[str]) -> bool:
     if suffix == ".pub" and not security.is_sensitive_path(low):
         return True
     return False
+
+
+# --------------------------------------------------------------------------
+# Interactive Index Scope (WP-9013): folder-tree preview + .pedacitoignore
+# management. Pure stdlib, offline, no model calls.
+# --------------------------------------------------------------------------
+
+# Size-based token estimate for the scope tree (~3.6 chars/token for source,
+# mirroring llm.tokens.CHARS_PER_TOKEN without importing the LLM stack).
+_SCOPE_CHARS_PER_TOKEN = 3.6
+# Never walked by the scope preview, whatever the ignore rules say.
+_SCOPE_HARD_PRUNE = frozenset({".git", "node_modules"})
+
+# Quick presets for `update_pedacitoignore` and the GUI picker.
+SCOPE_PRESETS: dict[str, tuple[str, ...]] = {
+    "defaults": (
+        ".git/", ".github/", ".gitlab/", ".venv/", "venv/", "node_modules/",
+        "__pycache__/", "dist/", "build/", ".pedacito/",
+    ),
+    "ignore_ci": (
+        ".github/", ".gitlab/", ".circleci/", ".travis.yml",
+        "azure-pipelines.yml", "Jenkinsfile",
+    ),
+    "ignore_tests": (
+        "tests/", "test/", "__tests__/", "test_*.py", "*_test.py",
+        "*_test.go", "*.test.js", "*.spec.js", "*.test.jsx", "*.spec.jsx",
+        "*.test.ts", "*.spec.ts", "*.test.tsx", "*.spec.tsx",
+    ),
+    # Special: copy the project's .gitignore rules (handled in the function).
+    "sync_gitignore": (),
+}
+
+
+def index_scope_tree(root: Path, *, max_depth: int = 3) -> dict:
+    """A bounded folder-tree preview of what the index would select.
+
+    Each node carries ``path`` (project-relative POSIX, "" for the root),
+    ``name``, ``depth``, ``ignored``, ``reason`` (``default`` /
+    ``.pedacitoignore`` / ``.gitignore`` / ``included``), recursive ``files``
+    and ``included_files`` counts, an estimated ``tokens`` weight for the
+    included files, ``children`` (emitted down to `max_depth`) and
+    ``truncated`` when deeper folders were counted but not emitted.
+
+    Symlinked directories and Windows junctions/reparse points are never
+    followed; `.git/` and `node_modules/` are never walked inside (they are
+    reported as pruned nodes). Ignored directories are pruned before descent,
+    so their counts are zero. Reason attribution is best-effort: the
+    last-read ignore file wins, matching `Matcher.from_files` order.
+    """
+    root = Path(root).expanduser().resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(f"project root is not a directory: {root}")
+    try:
+        max_depth = int(max_depth)
+    except (TypeError, ValueError):
+        max_depth = 3
+    max_depth = max(0, min(8, max_depth))
+
+    matcher = Matcher.from_files(root)
+    m_defaults = Matcher(DEFAULT_IGNORE)
+    ped_path, git_path = root / ".pedacitoignore", root / ".gitignore"
+    ped_lines = fileio.read_lines(ped_path) if ped_path.is_file() else []
+    git_lines = fileio.read_lines(git_path) if git_path.is_file() else []
+    m_ped, m_git = Matcher(ped_lines), Matcher(git_lines)
+    indexable = CODE_EXTS | REFERENCE_EXTS
+    ignored_dirs = 0
+
+    def reason_for(rel: str) -> str:
+        if m_git.excluded(rel):
+            return ".gitignore"
+        if m_ped.excluded(rel):
+            return ".pedacitoignore"
+        if m_defaults.excluded(rel):
+            return "default"
+        return "included"
+
+    def read_nested(d: Path, rel: str) -> None:
+        if not rel:
+            return                      # root files already in the matchers
+        for name, m in ((".pedacitoignore", m_ped), (".gitignore", m_git)):
+            f = d / name
+            if f.is_file():
+                try:
+                    lines = fileio.read_lines(f)
+                except OSError:
+                    continue
+                matcher.add_scoped(rel, lines)
+                m.add_scoped(rel, lines)
+
+    def pruned_node(rel: str, name: str, depth: int, reason: str) -> dict:
+        return {"path": rel, "name": name, "depth": depth, "ignored": True,
+                "reason": reason, "files": 0, "included_files": 0,
+                "tokens": 0, "children": [], "truncated": False,
+                "pruned": True}
+
+    def walk(d: Path, rel: str, depth: int) -> dict:
+        nonlocal ignored_dirs
+        read_nested(d, rel)
+        node = {"path": rel, "name": d.name if rel else root.name,
+                "depth": depth, "ignored": False, "reason": "included",
+                "files": 0, "included_files": 0, "tokens": 0,
+                "children": [], "truncated": False}
+        if rel:
+            probe = rel + "/_"
+            node["ignored"] = bool(matcher.excluded(probe))
+            node["reason"] = reason_for(probe) if node["ignored"] else "included"
+        try:
+            entries = sorted(os.scandir(d), key=lambda e: e.name)
+        except OSError:
+            return node
+        for entry in entries:
+            child_rel = f"{rel}/{entry.name}" if rel else entry.name
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                child = Path(entry.path)
+                # Never follow symlinks or Windows junctions/reparse points.
+                if entry.is_symlink() or security.is_junction_or_reparse(child):
+                    continue
+                if entry.name in _SCOPE_HARD_PRUNE or is_venv_dir(child):
+                    ignored_dirs += 1
+                    if depth < max_depth:
+                        node["children"].append(pruned_node(
+                            child_rel, entry.name, depth + 1, "default"))
+                    continue
+                if matcher.prunable_dir(child_rel):
+                    ignored_dirs += 1
+                    if depth < max_depth:
+                        node["children"].append(pruned_node(
+                            child_rel, entry.name, depth + 1,
+                            reason_for(child_rel + "/_")))
+                    continue
+                sub = walk(child, child_rel, depth + 1)
+                if depth < max_depth:
+                    node["children"].append(sub)
+                else:
+                    node["truncated"] = True
+                node["files"] += sub["files"]
+                node["included_files"] += sub["included_files"]
+                node["tokens"] += sub["tokens"]
+            elif entry.is_file(follow_symlinks=False):
+                node["files"] += 1
+                suffix = os.path.splitext(entry.name)[1].lower()
+                if suffix not in indexable:
+                    continue
+                if matcher.excluded(child_rel):
+                    continue
+                if security.is_sensitive_path(child_rel):
+                    continue
+                node["included_files"] += 1
+                try:
+                    size = entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    size = 0
+                node["tokens"] += int(size / _SCOPE_CHARS_PER_TOKEN) + 1
+        return node
+
+    tree = walk(root, "", 0)
+    return {
+        "root": str(root),
+        "max_depth": max_depth,
+        "tree": tree,
+        "totals": {"files": tree["files"],
+                   "included_files": tree["included_files"],
+                   "tokens": tree["tokens"],
+                   "ignored_dirs": ignored_dirs},
+        "defaults": list(DEFAULT_IGNORE),
+        "rules": {".pedacitoignore": ped_lines, ".gitignore": git_lines},
+    }
+
+
+def _scope_rule_key(line: str) -> tuple[bool, str] | None:
+    """(negate, pattern without trailing '/') for one rule line, else None."""
+    p = str(line or "").strip()
+    if not p or p.startswith("#"):
+        return None
+    negate = p.startswith("!")
+    if negate:
+        p = p[1:].strip()
+    if not p:
+        return None
+    return negate, p.rstrip("/")
+
+
+def _validate_scope_pattern(raw: str) -> str:
+    """One gitignore-style pattern, normalised to POSIX, escape-free.
+
+    A leading '/' is the gitignore root anchor (allowed); '..' components,
+    drive letters and empty patterns are refused so a rule can never name a
+    path outside the project.
+    """
+    p = str(raw or "").strip().replace("\\", "/")
+    if not p:
+        raise ValueError("empty ignore pattern")
+    if p.startswith("#"):
+        raise ValueError(f"a comment is not an ignore pattern: {raw!r}")
+    if re.match(r"^[A-Za-z]:", p):
+        raise ValueError(f"absolute/drive path refused in ignore rule: {raw!r}")
+    if p.startswith("//"):
+        raise ValueError(f"absolute/UNC path refused in ignore rule: {raw!r}")
+    if ".." in [x for x in p.split("/") if x not in ("", ".")]:
+        raise ValueError(f"path escape refused ('..') in ignore rule: {raw!r}")
+    return p
+
+
+def update_pedacitoignore(root: Path, *, add_ignores=(), remove_ignores=(),
+                          include_paths=(), preset: str = "") -> dict:
+    """Atomically update `<root>/.pedacitoignore` with deduplicated rules.
+
+    `add_ignores` appends patterns, `remove_ignores` drops matching rules,
+    `include_paths` appends `!path` negations (the explicit opt-in that
+    re-includes a default-excluded dir such as `.github/workflows/`), and
+    `preset` applies one of `SCOPE_PRESETS` (`defaults`, `ignore_ci`,
+    `ignore_tests`, `sync_gitignore`). Comments and rule order are preserved;
+    the write is a temp-file + rename (`fileio.write`), never an in-place
+    truncation. Every pattern is validated against path escapes first.
+    Returns ``{ok, path, changed, added, removed, included, preset, rules}``.
+    """
+    root = Path(root).expanduser().resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(f"project root is not a directory: {root}")
+    preset = str(preset or "").strip().lower()
+    if preset and preset not in SCOPE_PRESETS:
+        raise ValueError(
+            f"unknown preset {preset!r}; choose from "
+            + ", ".join(sorted(SCOPE_PRESETS)))
+    # Validate everything BEFORE touching the file: a bad pattern in the
+    # middle of a batch must not leave a half-applied update behind.
+    add_rules = [_validate_scope_pattern(p) for p in (add_ignores or ())]
+    remove_rules = [_validate_scope_pattern(p) for p in (remove_ignores or ())]
+    include_rules = [_validate_scope_pattern(p) for p in (include_paths or ())]
+
+    target = root / ".pedacitoignore"
+    if target.is_symlink():
+        raise ValueError(
+            "refusing to write through a symlinked .pedacitoignore")
+    try:
+        text, style = fileio.read(target) if target.exists() \
+            else ("", fileio.TextStyle())
+    except OSError:
+        text, style = "", fileio.TextStyle()
+    original = text.splitlines()
+    lines = list(original)
+    added: list[str] = []
+    removed: list[str] = []
+    included: list[str] = []
+
+    def present_keys() -> set:
+        return {k for k in (_scope_rule_key(ln) for ln in lines)
+                if k is not None}
+
+    # 1. Explicit removals (exact rule match; '!x' removes the negation).
+    remove_keys = set()
+    for p in remove_rules:
+        k = _scope_rule_key(p)
+        if k is not None:
+            remove_keys.add(k)
+    if remove_keys:
+        kept = []
+        for ln in lines:
+            k = _scope_rule_key(ln)
+            if k is not None and k in remove_keys:
+                removed.append(ln.strip())
+                continue
+            kept.append(ln)
+        lines = kept
+
+    # 2. Preset rules.
+    preset_rules: list[str] = []
+    if preset == "sync_gitignore":
+        gi = root / ".gitignore"
+        if gi.is_file():
+            preset_rules = [ln.strip() for ln in fileio.read_lines(gi)
+                            if _scope_rule_key(ln) is not None]
+    elif preset:
+        preset_rules = list(SCOPE_PRESETS[preset])
+        # The preset's intent beats an earlier opt-in negation of the same
+        # path (e.g. `!.github/` before the "Ignore CI" preset).
+        drop = {(False, p.rstrip("/")) for p in preset_rules}
+        kept = []
+        for ln in lines:
+            k = _scope_rule_key(ln)
+            if k is not None and k[0] and (False, k[1]) in drop:
+                removed.append(ln.strip())
+                continue
+            kept.append(ln)
+        lines = kept
+    present = present_keys()
+    for rule in preset_rules:
+        k = _scope_rule_key(rule)
+        if k is None or k in present:
+            continue
+        lines.append(rule)
+        present.add(k)
+        added.append(rule)
+
+    # 3. Explicit adds (an add overrides an earlier negation of the path).
+    for p in add_rules:
+        k = _scope_rule_key(p)
+        if k is None or k in present:
+            continue
+        if not k[0] and (True, k[1]) in present:
+            lines = [ln for ln in lines
+                     if _scope_rule_key(ln) != (True, k[1])]
+            present.discard((True, k[1]))
+        lines.append(p)
+        present.add(k)
+        added.append(p)
+
+    # 4. Explicit includes: negation lines, last match wins.
+    for p in include_rules:
+        body = p[1:].strip() if p.startswith("!") else p
+        if not body:
+            raise ValueError("empty include path")
+        rule = "!" + body
+        k = _scope_rule_key(rule)
+        if k is None or k in present:
+            continue
+        lines.append(rule)
+        present.add(k)
+        included.append(rule)
+
+    changed = lines != original
+    if changed:
+        fileio.write(target, "\n".join(lines) + "\n", style)
+    return {
+        "ok": True,
+        "path": str(target),
+        "changed": changed,
+        "added": list(dict.fromkeys(added)),
+        "removed": list(dict.fromkeys(removed)),
+        "included": included,
+        "preset": preset,
+        "rules": [ln.strip() for ln in lines
+                  if _scope_rule_key(ln) is not None],
+    }
 
 
 # --------------------------------------------------------------------------

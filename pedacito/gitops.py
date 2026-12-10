@@ -14,11 +14,16 @@ Safety rules, by construction:
   :func:`pedacito.security.resolve_safe_path` before it reaches `git`;
 * the staged diff is scanned with
   :func:`pedacito.security.scan_text_for_secrets` before every commit, and the
-  branch diff before a pull request, so a key cannot ride along unnoticed.
+  branch diff before a pull request, so a key cannot ride along unnoticed;
+* Pedacito runtime artifacts (`.pedacito/` sessions, checkpoints, journals,
+  events, traces, `index.db`, `sessions.db`, `*.pedacito-tmp`, `pytest-of-*/`)
+  are refused at staging, commit and pull-request time
+  (:func:`find_pedacito_artifacts`), so local sessions can never be pushed.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 import shutil
@@ -33,6 +38,7 @@ __all__ = [
     "stage_files",
     "stage_all_files",
     "unstage_files",
+    "find_pedacito_artifacts",
     "scan_staged_secrets",
     "draft_commit_message",
     "create_commit",
@@ -240,10 +246,76 @@ def _safe_paths(root: Path, paths) -> list[str]:
     return rels
 
 
+# --- Pedacito artifact guard (WP-9013 / E-07) ------------------------------------
+#
+# `.pedacito/` holds local sessions, checkpoints, journals, events, traces and
+# the index/session databases. None of it may ever be staged, committed or
+# pushed to a remote. The guard runs at every guided mutation point; a path
+# already kept out by `.git/info/exclude` never reaches git status in the
+# first place, so the normal flow is unaffected.
+
+_ARTIFACT_GLOBS = ("*.pedacito-tmp", "pytest-of-*")
+
+
+def _is_pedacito_artifact(rel: str) -> bool:
+    parts = [p for p in str(rel or "").replace("\\", "/").split("/")
+             if p not in ("", ".")]
+    for part in parts:
+        if part == ".pedacito":
+            return True
+        if any(fnmatch.fnmatch(part, g) for g in _ARTIFACT_GLOBS):
+            return True
+    return False
+
+
+def find_pedacito_artifacts(paths) -> list[str]:
+    """The Pedacito runtime-artifact paths among `paths` (deduplicated).
+
+    Accepts project-relative POSIX or Windows-style paths (a string or an
+    iterable); matches `.pedacito/` at any depth, `*.pedacito-tmp` scratch
+    files and `pytest-of-*/` temp trees. Pure path inspection: no git call.
+    """
+    if isinstance(paths, (str, Path)):
+        paths = [paths]
+    out: list[str] = []
+    for raw in paths or []:
+        rel = str(raw).replace("\\", "/").strip()
+        while rel.startswith("./"):
+            rel = rel[2:]
+        rel = rel.strip("/")
+        if rel and _is_pedacito_artifact(rel) and rel not in out:
+            out.append(rel)
+    return out
+
+
+def _artifact_refusal(paths: list[str], action: str) -> GitOpsError:
+    listed = ", ".join(repr(p) for p in paths[:10])
+    more = f" (+{len(paths) - 10} more)" if len(paths) > 10 else ""
+    return GitOpsError(
+        f"refusing to {action}: Pedacito runtime artifact(s) in the change: "
+        f"{listed}{more}.\n"
+        "  .pedacito/ holds local sessions, checkpoints, journals and "
+        "indexes; it must never be committed or pushed.\n"
+        "  Unstage them (`git restore --staged <path>`) and keep them "
+        "ignored via .git/info/exclude (workspace.ensure registers them "
+        "automatically).")
+
+
+def _staged_paths(root: Path) -> list[str]:
+    proc = _git(root, "diff", "--cached", "--name-only", "-z")
+    if proc.returncode != 0:
+        raise GitOpsError(
+            _output(proc) or "`git diff --cached --name-only` failed.")
+    return [p for p in (proc.stdout or "").split("\0") if p]
+
+
 def stage_files(root, paths) -> dict:
     """Stage validated project-relative paths."""
     resolved = _require_repo(root)
     rels = _safe_paths(resolved, paths)
+    artifacts = find_pedacito_artifacts(rels)
+    if artifacts:
+        raise _artifact_refusal(artifacts, "stage")
     proc = _git(resolved, "add", "--", *rels)
     if proc.returncode != 0:
         raise GitOpsError(_output(proc) or "`git add` failed.")
@@ -312,6 +384,14 @@ def _malformed_stage_error(paths: list[str]) -> GitOpsError:
 def stage_all_files(root) -> dict:
     """Stage every change (including deletions) in the repository."""
     resolved = _require_repo(root)
+    # `git add -A` would sweep in an unignored .pedacito/ tree; refuse first.
+    status = _git(resolved, "status", "--porcelain=v1")
+    if status.returncode == 0:
+        parsed = _parse_status(status.stdout or "")
+        artifacts = find_pedacito_artifacts(
+            parsed["staged"] + parsed["unstaged"] + parsed["untracked"])
+        if artifacts:
+            raise _artifact_refusal(artifacts, "stage every change")
     malformed = _malformed_paths(resolved)
     if malformed:
         raise _malformed_stage_error(malformed)
@@ -500,6 +580,9 @@ def create_commit(root, message, *, stage_all: bool = False,
         raise GitOpsError("a commit message is required.")
     if stage_all:
         stage_all_files(resolved)
+    staged_artifacts = find_pedacito_artifacts(_staged_paths(resolved))
+    if staged_artifacts:
+        raise _artifact_refusal(staged_artifacts, "commit")
     findings = scan_staged_secrets(resolved)
     if findings and not allow_secrets:
         raise _secret_refusal(findings, "commit")
@@ -720,6 +803,17 @@ def create_pr(root, title, body, *, base: str = "main",
         raise GitOpsError(
             "the current branch is the base branch; create a feature branch "
             "before opening a pull request.")
+    # Pre-push guard: a PR publishes every commit on the branch, so a
+    # force-added .pedacito/ artifact must stop here even if it slipped past
+    # the staging/commit guards (e.g. a manual `git add -f`).
+    branch_paths: list[str] = []
+    for line in context["files"]:
+        parts = line.split("\t")
+        branch_paths.extend(p.strip().strip('"') for p in parts[1:]
+                            if p.strip())
+    artifacts = find_pedacito_artifacts(branch_paths)
+    if artifacts:
+        raise _artifact_refusal(artifacts, "open a pull request")
     findings = security.scan_text_for_secrets(
         context["diff"], f"<branch diff vs {base_name}>")
     if findings:

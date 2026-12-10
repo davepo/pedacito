@@ -21,6 +21,7 @@ const SHELL = [
   '/views/campaign.js',
   '/views/chat.js',
   '/views/help.js',
+  '/views/index_scope.js',
   '/views/permission.js',
   '/views/plan.js',
   '/views/review.js',

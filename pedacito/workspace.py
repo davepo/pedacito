@@ -11,8 +11,10 @@ Everything Pedacito writes for a project lives in one place:
         sessions/<stamp>.md what was asked, looked up, and changed
         log.txt             operational run log
 
-On first run this also creates a `.pedacitoignore` file and adds `.pedacito/`
-to `.gitignore`.
+On first run this also creates a `.pedacitoignore` file. In a git checkout,
+Pedacito's runtime artifacts are registered in `.git/info/exclude` (local,
+never committed) so opening a project never dirties a tracked `.gitignore`
+(E-07); the tracked file is only edited on explicit opt-in.
 """
 
 from __future__ import annotations
@@ -46,6 +48,15 @@ GITIGNORE_ENTRIES = (
     "pytest-of-*/",
     "__pycache__/",
     "*.pyc",
+)
+
+# Runtime artifacts registered in `.git/info/exclude` on passive project open
+# (WP-9013 / E-07): local-only, never committed, never dirties `.gitignore`.
+GIT_EXCLUDE_ENTRIES = (
+    ".pedacito/",
+    "*.pedacito-tmp",
+    "PLAN.md",
+    "pytest-of-*/",
 )
 
 IGNORE_TEMPLATE = """\
@@ -99,9 +110,15 @@ def log_event(root: Path, message: str, kind: str = "INFO") -> None:
 
 
 def ensure(root: Path, manage_gitignore: bool = True,
-           create_ignore: bool = True) -> Path:
-    """Create .pedacito/ under `root` plus the ignore scaffolding
-    (.pedacitoignore, a .gitignore entry). Idempotent."""
+           create_ignore: bool = True, *,
+           update_gitignore: bool = False) -> Path:
+    """Create .pedacito/ under `root` plus the ignore scaffolding. Idempotent.
+
+    With `manage_gitignore` (the legacy default), Pedacito's runtime artifacts
+    are registered in `.git/info/exclude` -- local-only, so a passive project
+    open never dirties a tracked `.gitignore` (E-07). The tracked `.gitignore`
+    is edited only when `update_gitignore=True` is explicitly passed, or when
+    no usable gitdir exists (the legacy scaffolding fallback)."""
     root = Path(root).resolve()
     d = state_dir(root)
     first_run = not d.exists()
@@ -117,11 +134,95 @@ def ensure(root: Path, manage_gitignore: bool = True,
                 fh.write("\n.pedacito/\n")
 
     if manage_gitignore:
-        _add_to_gitignore(root)
+        excluded = _add_to_git_exclude(root)
+        if update_gitignore or not excluded:
+            _add_to_gitignore(root)
 
     if first_run:
         print(f"  state for this project lives in {d}", file=sys.stderr)
     return d
+
+
+def _resolve_gitdir(root: Path) -> Path | None:
+    """The COMMON gitdir for `root`, or None when it is not a git checkout.
+
+    Handles a `.git` directory and a `.git` worktree pointer file (`gitdir:`
+    line); for a linked worktree the `commondir` file points back at the main
+    `.git`, which is where `info/exclude` is read from. A bare `.git` directory
+    without a HEAD file is not a functioning repository: None (the legacy
+    `.gitignore` scaffolding then applies)."""
+    dot = root / ".git"
+    try:
+        if dot.is_dir():
+            return dot if (dot / "HEAD").exists() else None
+        if dot.is_file():
+            text = dot.read_text(encoding="utf-8", errors="replace").strip()
+            if not text.startswith("gitdir:"):
+                return None
+            target = Path(text[len("gitdir:"):].strip())
+            if not target.is_absolute():
+                target = root / target
+            target = target.resolve()
+            if not target.is_dir():
+                return None
+            common = target / "commondir"
+            if common.is_file():
+                rel = common.read_text(encoding="utf-8",
+                                       errors="replace").strip()
+                if rel:
+                    c = Path(rel)
+                    if not c.is_absolute():
+                        c = target / rel
+                    c = c.resolve()
+                    if c.is_dir():
+                        return c
+            return target
+    except OSError:
+        return None
+    return None
+
+
+def _add_to_git_exclude(root: Path) -> bool:
+    """Register `GIT_EXCLUDE_ENTRIES` in the repo's `.git/info/exclude`.
+
+    Local-only and idempotent: existing entries are never duplicated, and the
+    file is updated atomically under the cross-process advisory lock. Returns
+    True when every entry is registered afterwards (nothing to do counts)."""
+    gitdir = _resolve_gitdir(root)
+    if gitdir is None:
+        return False
+    exclude = gitdir / "info" / "exclude"
+
+    def updater(text: str) -> str:
+        present = {
+            ln.strip().rstrip("/")
+            for ln in text.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        }
+        to_add = [e for e in GIT_EXCLUDE_ENTRIES
+                  if e.rstrip("/") not in present]
+        if not to_add:
+            return text
+        out = text
+        if out and not out.endswith("\n"):
+            out += "\n"
+        if out:
+            out += "\n"
+        out += ("# Pedacito runtime artifacts (auto-added; local only, "
+                "never committed)\n")
+        out += "\n".join(to_add) + "\n"
+        return out
+
+    try:
+        before = exclude.read_text(encoding="utf-8", errors="replace") \
+            if exclude.exists() else ""
+        after = atomic_update_text(exclude, updater)
+    except (OSError, TimeoutError):
+        return False
+    if after != before:
+        print(f"  registered Pedacito artifacts in {exclude} "
+              "(local only; .gitignore untouched)", file=sys.stderr)
+    return True
 
 
 def _add_to_gitignore(root: Path) -> None:

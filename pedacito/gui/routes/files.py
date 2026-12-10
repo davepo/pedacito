@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from . import get, post
 from ._context import *  # noqa: F403
+from ... import select as select_mod  # noqa: F401  (WP-9013 index scope)
 
 @get("/api/files")
 def _files(q, body=None):
@@ -121,6 +122,63 @@ def _rules_post(q, body):
 def _backups(q, body=None):
     """Backup snapshots for the WORKSPACE panel's BACKUPS tab."""
     return 200, {"backups": backup_snapshots()}
+
+# --- Index Scope & .pedacitoignore picker (WP-9013) ----------------------------
+# NOTE for routes/__init__.py: register '/api/index/scope' in _ROUTE_ORDER
+# (GET and POST) so server.py binds these handlers.
+
+@get("/api/index/scope")
+def _index_scope_get(q, body=None):
+    """Folder-tree preview of the index scope: per-folder file counts,
+    ignored status/reason and estimated token weight, plus the current
+    `.pedacitoignore` / `.gitignore` rules and the built-in defaults."""
+    root, _idx = _active_context()
+    if root is None:
+        raise ConfigError("No project is open.")
+    depth = _opt_int((q.get("depth") or [""])[0])
+    try:
+        payload = select_mod.index_scope_tree(
+            root, max_depth=3 if depth is None else depth)
+    except (OSError, ValueError) as e:
+        return 400, {"ok": False, "detail": str(e)}
+    return 200, {"ok": True, **payload}
+
+@post("/api/index/scope")
+def _index_scope_post(q, body):
+    """Update `.pedacitoignore` (add/remove rules, include paths, presets)
+    and, with `reindex: true`, kick off a structural (no-summary) reindex so
+    the new scope applies immediately."""
+    root, _idx = _active_context()
+    if root is None:
+        raise ConfigError("No project is open.")
+    body = body or {}
+    try:
+        result = select_mod.update_pedacitoignore(
+            root,
+            add_ignores=body.get("add_ignores") or body.get("add") or (),
+            remove_ignores=body.get("remove_ignores") or body.get("remove") or (),
+            include_paths=body.get("include_paths") or body.get("include") or (),
+            preset=str(body.get("preset") or ""))
+    except (ValueError, security.SecurityError) as e:
+        return 400, {"ok": False, "detail": str(e)}
+    except OSError as e:
+        return 500, {"ok": False, "detail": str(e)}
+    out = {"ok": True, **result}
+    if body.get("reindex"):
+        # Same structural Quick-Index path as POST /api/index: no model
+        # calls, cached summaries reused, runs in the single job slot.
+        empty = jobs.empty_workspace_index()
+        if empty is not None:
+            out["reindex"] = {"started": True, "synchronous": True, **empty}
+        else:
+            job = jobs.spawn(
+                "index", "reindexing after index-scope change",
+                lambda job: jobs.build_index(job, False))
+            out["reindex"] = (
+                {"started": True, "job": job.id} if job is not None else
+                {"started": False,
+                 "detail": "Another job is running. Wait for it or press Stop."})
+    return 200, out
 
 @get("/api/file")
 def _file(q, body=None):
