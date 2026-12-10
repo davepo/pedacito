@@ -258,6 +258,32 @@ def start(root, command, *, name: str = "", cfg=None,
         argv = _argv(command_text) if command_text else []
     if not argv:
         raise ValueError("empty command")
+    # Defense-in-depth (ARCH-04): a direct `serve` / `servers` caller that
+    # supplies a config must still go through the unified policy gate and the
+    # OS sandbox, exactly like `start_async_job`. `cfg is None` (and a config
+    # with the sandbox off/disabled) keeps the legacy unsandboxed path.
+    if cfg is not None:
+        if getattr(cfg, "safe_mode", False):
+            raise ValueError("safe mode is on: refusing to start a server")
+        from . import policy as policy_mod
+        try:
+            decision = policy_mod.enforce(cfg, "run", command_text, root=root)
+        except Exception as exc:
+            raise ValueError(
+                f"denied by policy: policy evaluation error: {exc}") from exc
+        if decision is not None and getattr(decision, "decision", "") == "deny":
+            raise ValueError(
+                f"denied by policy ({getattr(decision, 'matched_rule', '')}): "
+                f"{getattr(decision, 'reason', '')}")
+        if decision is not None and getattr(decision, "decision", "") == "ask":
+            refusal = security.resolve_quarantine_ask(
+                decision, "run", command_text)
+            if refusal:
+                raise ValueError(refusal)
+        try:
+            argv = sandbox.wrap(argv, cfg, root)[0]
+        except sandbox.SandboxRefused as exc:
+            raise ValueError(f"sandbox refused: {exc}") from exc
     base = name or _default_name(command_text)
     with _START_LOCK:
         name = _unique_name(root, base)

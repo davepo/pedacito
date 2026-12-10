@@ -719,6 +719,11 @@ class AcpServer:
                 raise AcpError(-32602, str(exc)) from exc
             except OSError as exc:
                 raise AcpError(-32602, f"cannot read {target!r}: {exc}") from exc
+            if security.is_sensitive_path(path):
+                # ARCH-07: a resolved (symlink-followed) sensitive file must
+                # never be embedded in a prompt, even via @mention.
+                raise AcpError(-32602,
+                               f"refusing to read sensitive file: {target}")
             if not path.is_file():
                 raise AcpError(-32602, f"resource not found: {target}")
             try:
@@ -733,6 +738,9 @@ class AcpServer:
                 rel = path.relative_to(root).as_posix()
             except (security.SecurityError, OSError, ValueError) as exc:
                 raise AcpError(-32602, str(exc)) from exc
+            if security.is_sensitive_path(path):
+                raise AcpError(-32602,
+                               f"refusing to read sensitive file: {target}")
             body = embedded
         body = body[:MAX_RESOURCE_CHARS]
         try:
