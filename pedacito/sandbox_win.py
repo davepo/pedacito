@@ -86,8 +86,9 @@ FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 # Medium Integrity so `.git/hooks`, `.pedacito/policy.toml` and
 # `.pedacito.toml` cannot be rewritten by the child. Mirrors the guarded set in
 # `sandbox.py` plus the extra config filenames and cache dirs.
-GUARDED = (".git", ".pedacito", ".pedacito.toml", ".pedacito.yml",
-           ".pedacito.yaml", "node_modules", ".venv")
+GUARDED = (".git", ".pedacito", ".pedacito.toml", "pedacito.toml",
+           ".pedacitoignore", ".pedacito.yml", ".pedacito.yaml",
+           "node_modules", ".venv")
 
 # Directory trees larger than this are not walked to relabel; the root is still
 # relabeled, and the child simply cannot write to the unrelabeled remainder
@@ -418,9 +419,24 @@ def _entry_is_reparse(entry) -> bool:
 _SE_FILE_OBJECT = 1
 _LABEL_SECURITY_INFORMATION = 0x00000010
 _SDDL_REVISION_1 = 1
-_LABELED_CACHE: dict[str, str] = {}
+# Keyed by (normcase path, inode/file-index, mtime_ns) so an atomic `os.replace`
+# (which gives the file a new identity) re-labels instead of trusting a stale
+# entry that would leave the edited file Medium Integrity and fail with
+# ACCESS_DENIED in the Low-Integrity child.
+_LABELED_CACHE: dict[tuple, str] = {}
 _LABELED_LOCK = threading.Lock()
 _SACL_CACHE: dict[str, tuple[ctypes.c_void_p, ctypes.c_void_p]] = {}
+
+
+def _label_cache_key(target: str) -> tuple:
+    """A cache key that changes when the file's identity changes."""
+    key = os.path.normcase(str(target))
+    try:
+        st = os.stat(target)
+    except OSError:
+        return (key, None, None)
+    identity = getattr(st, "st_ino", 0) or getattr(st, "st_file_index", 0)
+    return (key, identity, getattr(st, "st_mtime_ns", 0))
 
 
 def _get_label_sacl(level: str) -> ctypes.c_void_p | None:
@@ -480,7 +496,7 @@ def _icacls_setintegrity(target: str, level: str) -> bool:
     cache so repeat commands on the same project skip already-labeled paths.
     Falls back to `icacls <target> /setintegritylevel <level> /L /Q` only when
     Win32 API is unavailable."""
-    cache_key = os.path.normcase(target)
+    cache_key = _label_cache_key(target)
     with _LABELED_LOCK:
         if _LABELED_CACHE.get(cache_key) == level:
             return True
@@ -505,7 +521,7 @@ def _icacls_setintegrity(target: str, level: str) -> bool:
         return False
 
 
-def _label_low_integrity(path: Path, *, guarded=None) -> bool:
+def _label_low_integrity(path: Path, *, guarded=None) -> list[str]:
     """Best-effort: relabel `path` (and its safe, non-reparse, non-guarded
     descendants) Low Integrity so the restricted-token child can write there
     -- and only there. The Low Integrity SID makes the child refuse writes to
@@ -513,15 +529,20 @@ def _label_low_integrity(path: Path, *, guarded=None) -> bool:
     dirs (the Windows analogue of bwrap/seatbelt "writes limited to the
     project").
 
+    Returns the list of paths actually relabeled Low, so the caller can restore
+    every one of them to Medium Integrity afterwards (no silent leak).
+
     Never uses `icacls /T`: a Python walker skips every symlink / NTFS
     junction / reparse point and every guarded name, relabels the root and its
     non-guarded children/files non-recursively, and pins guarded paths back to
     Medium Integrity if a previous run left them Low. A failure just means the
     child cannot write there (still a sandbox)."""
     if not _is_safe_to_relabel(path):
-        return False
+        return []
     guarded = set(guarded if guarded is not None else GUARDED)
-    ok = _icacls_setintegrity(str(path), "L")
+    relabeled: list[str] = []
+    if _icacls_setintegrity(str(path), "L"):
+        relabeled.append(str(path))
     budget = _MAX_RELABEL_ENTRIES
     stack = [path]
     while stack and budget > 0:
@@ -538,7 +559,7 @@ def _label_low_integrity(path: Path, *, guarded=None) -> bool:
                 # Keep `.git`, `.pedacito`, `.pedacito.toml`, ... Medium so a
                 # Low-Integrity child cannot rewrite hooks/policy/config.
                 if not _entry_is_reparse(entry):
-                    ok = _icacls_setintegrity(entry.path, "M") and ok
+                    _icacls_setintegrity(entry.path, "M")
                 continue
             if _entry_is_reparse(entry):
                 continue
@@ -547,11 +568,13 @@ def _label_low_integrity(path: Path, *, guarded=None) -> bool:
             except OSError:
                 continue
             if _stat.S_ISDIR(st.st_mode):
-                ok = _icacls_setintegrity(entry.path, "L") and ok
+                if _icacls_setintegrity(entry.path, "L"):
+                    relabeled.append(str(entry.path))
                 stack.append(Path(entry.path))
             elif _stat.S_ISREG(st.st_mode):
-                ok = _icacls_setintegrity(entry.path, "L") and ok
-    return ok
+                if _icacls_setintegrity(entry.path, "L"):
+                    relabeled.append(str(entry.path))
+    return relabeled
 
 
 def _under_temp(path: Path) -> bool:
@@ -571,22 +594,23 @@ def _restore_medium_integrity(path: Path) -> None:
     """Best-effort: relabel `path` (and its safe, non-reparse descendants) back
     to Medium Integrity, undoing a prior Low-Integrity label so a `read-only`
     run never finds the workspace still writable by the Low-Integrity child.
-    Reparse points/junctions are skipped exactly like `_label_low_integrity`."""
+    Reparse points/junctions are skipped exactly like `_label_low_integrity`.
+
+    This full-tree walk is crash recovery only (a killed run can strand labels);
+    the normal path restores the exact set of paths a run actually relabeled via
+    `_restore_medium_integrity_paths`, so there is no arbitrary entry cap that
+    would silently leak Low-Integrity labels."""
     if not _is_safe_to_relabel(path):
         return
     _icacls_setintegrity(str(path), "M")
-    budget = _MAX_RELABEL_ENTRIES
     stack = [path]
-    while stack and budget > 0:
+    while stack:
         d = stack.pop()
         try:
             entries = list(os.scandir(d))
         except OSError:
             continue
         for entry in entries:
-            budget -= 1
-            if budget <= 0:
-                break
             if _entry_is_reparse(entry):
                 continue
             try:
@@ -598,6 +622,15 @@ def _restore_medium_integrity(path: Path) -> None:
                 stack.append(Path(entry.path))
             elif _stat.S_ISREG(st.st_mode):
                 _icacls_setintegrity(entry.path, "M")
+
+
+def _restore_medium_integrity_paths(paths) -> None:
+    """Relabel the exact set of paths `_label_low_integrity` returned back to
+    Medium Integrity. Unlike `_restore_medium_integrity` (full-tree crash
+    recovery), this restores exactly what a run relabeled, with no arbitrary
+    entry cap, so a large project cannot silently leak Low-Integrity labels."""
+    for p in paths or ():
+        _icacls_setintegrity(str(p), "M")
 
 
 # --------------------------------------------------------------------------- #
@@ -806,6 +839,53 @@ def _sanitize_ports(ports) -> tuple[int, ...]:
     return tuple(sorted(valid))
 
 
+def _cancel_requested(cancel_event) -> bool:
+    """True when the explicit `cancel_event` or the bound session's is set, so
+    a Windows sandbox run is terminated by `SessionContext.cancel()` even when
+    no explicit event was forwarded."""
+    if cancel_event is not None and cancel_event.is_set():
+        return True
+    try:
+        from . import session_ctx
+        sess = session_ctx.current_session()
+        if sess is not None and sess.cancel_event.is_set():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _register_child(child, argv) -> str | None:
+    """Register a spawned sandbox child with the bound session's resource
+    registry so `SessionContext.cancel()`/teardown terminates the whole Job
+    Object immediately (mirrors `proc._register_subprocess`)."""
+    try:
+        from . import session_ctx
+        sess = session_ctx.current_session()
+    except Exception:
+        return None
+    if sess is None or sess.resource_registry is None:
+        return None
+    label = " ".join(str(x) for x in argv)[:120]
+    try:
+        return sess.resource_registry.register(
+            "subprocess", label, lambda: child.terminate())
+    except Exception:
+        return None
+
+
+def _unregister_child(resource_id: str | None) -> None:
+    if not resource_id:
+        return
+    try:
+        from . import session_ctx
+        sess = session_ctx.current_session()
+        if sess is not None and sess.resource_registry is not None:
+            sess.resource_registry.unregister(resource_id)
+    except Exception:
+        pass
+
+
 def _run_nt(argv, *, cwd, env, timeout, idle_timeout, max_output,
             stdin_text, cancel_event, writable_dirs=(),
             sandbox_mode="workspace-write"):
@@ -826,6 +906,9 @@ def _run_nt(argv, *, cwd, env, timeout, idle_timeout, max_output,
     except Exception as exc:            # could not start
         return None, "", f"{type(exc).__name__}: {exc}", \
             time.monotonic() - started, "error"
+
+    resource_id = _register_child(child, argv)
+    relabeled = getattr(child, "relabeled", ())
 
     state = {"last": started, "overflow": False}
     head = bytearray()
@@ -870,9 +953,10 @@ def _run_nt(argv, *, cwd, env, timeout, idle_timeout, max_output,
     stopped = ""
     try:
         while True:
-            # Cancellation wins over an already-reaped child: the caller may
-            # set the event and terminate the process between two polls.
-            if cancel_event is not None and cancel_event.is_set():
+            # Cancellation (explicit event OR the bound session's) wins over an
+            # already-reaped child: the caller may set the event and terminate
+            # the process between two polls.
+            if _cancel_requested(cancel_event):
                 child.terminate()
                 stopped = "cancelled"
                 break
@@ -891,7 +975,7 @@ def _run_nt(argv, *, cwd, env, timeout, idle_timeout, max_output,
                 stopped = "idle"
                 break
             time.sleep(0.02)
-        if not stopped and cancel_event is not None and cancel_event.is_set():
+        if not stopped and _cancel_requested(cancel_event):
             stopped = "cancelled"
         if not stopped:
             rc = child.wait(5.0)
@@ -902,6 +986,10 @@ def _run_nt(argv, *, cwd, env, timeout, idle_timeout, max_output,
         for t in threads:
             t.join(timeout=1)
         child.close()
+        _unregister_child(resource_id)
+        # Restore every path this run relabeled Low back to Medium Integrity
+        # (exact set, no arbitrary cap).
+        _restore_medium_integrity_paths(relabeled)
 
     with lock:
         raw_head = bytes(head)
@@ -1036,6 +1124,31 @@ def _close_handle(h) -> None:
         pass
 
 
+def _write_all(handle, data: bytes) -> None:
+    """Write `data` to the pipe in bounded chunks, stopping cleanly on a broken
+    pipe / closed reader (never blocking forever on a child that ignores
+    stdin)."""
+    k = _kernel32()
+    view = memoryview(data)
+    while view:
+        written = wintypes.DWORD()
+        chunk = bytes(view[:65536])
+        ok = k.WriteFile(wintypes.HANDLE(handle), chunk, len(chunk),
+                         ctypes.byref(written), None)
+        if not ok or written.value == 0:
+            return
+        view = view[written.value:]
+
+
+def _collect_relabeled(result, path: Path, bucket: set) -> None:
+    """Add `_label_low_integrity`'s return to `bucket`: the list of exact paths
+    it relabeled, or (a legacy/mocked truthy bool) the root `path` itself."""
+    if isinstance(result, (list, tuple, set, frozenset)):
+        bucket.update(str(p) for p in result)
+    elif result:
+        bucket.add(str(path))
+
+
 def _spawn_child(argv, *, cwd: Path, env: dict[str, str],
                  stdin_text: str | None,
                  writable_dirs: tuple[Path, ...] = (),
@@ -1054,15 +1167,18 @@ def _spawn_child(argv, *, cwd: Path, env: dict[str, str],
     # that are genuinely under the system temp directory (the private temp
     # scratch space) are relabeled -- so the Low-Integrity child cannot write
     # the workspace or any extra writable dir outside temp.
+    # Every path actually relabeled is tracked so it can be restored to Medium
+    # afterwards (including on a failed spawn, so a label is never leaked).
+    relabeled: set[str] = set()
     if sandbox_mode == "read-only":
         _restore_medium_integrity(Path(cwd))
         for p in writable_dirs:
             pp = Path(p)
             if _under_temp(pp):
-                _label_low_integrity(pp)
+                _collect_relabeled(_label_low_integrity(pp), pp, relabeled)
     else:
         for d in dict.fromkeys((Path(cwd), *[Path(p) for p in writable_dirs])):
-            _label_low_integrity(d)
+            _collect_relabeled(_label_low_integrity(d), d, relabeled)
 
     job = None
     token = None
@@ -1084,6 +1200,23 @@ def _spawn_child(argv, *, cwd: Path, env: dict[str, str],
                 ctypes.byref(info), ctypes.sizeof(info)):
             err = ctypes.get_last_error()
             raise OSError(err, f"SetInformationJobObject failed (winerror {err})")
+
+        # UI restrictions: the sandboxed command must not drive the user's
+        # desktop, clipboard, system parameters or global atoms.
+        ui = JOBOBJECT_BASIC_UI_RESTRICTIONS()
+        ui.UIRestrictionsClass = (
+            JOB_OBJECT_UILIMIT_HANDLES
+            | JOB_OBJECT_UILIMIT_READCLIPBOARD
+            | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+            | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+            | JOB_OBJECT_UILIMIT_GLOBALATOMS
+            | JOB_OBJECT_UILIMIT_DESKTOP)
+        if not k.SetInformationJobObject(
+                job, JobObjectBasicUIRestrictions,
+                ctypes.byref(ui), ctypes.sizeof(ui)):
+            err = ctypes.get_last_error()
+            raise OSError(err, f"SetInformationJobObject (UI) failed (winerror {err})")
 
         # Restricted token (DISABLE_MAX_PRIVILEGE + Low Integrity).
         cur = wintypes.HANDLE()
@@ -1164,18 +1297,12 @@ def _spawn_child(argv, *, cwd: Path, env: dict[str, str],
         _close_handle(in_r)
         in_r = None
 
-        # Feed stdin, if any, then close the write end so the child sees EOF.
-        if stdin_text is not None:
-            data = stdin_text.encode("utf-8", "replace")
-            written = wintypes.DWORD()
-            k.WriteFile(wintypes.HANDLE(in_w), data, len(data),
-                        ctypes.byref(written), None)
-        _close_handle(in_w)
-        in_w = None
-
         # Put the child in the job, then let it run. Every Win32 call is
         # checked: on failure the suspended child is terminated and never
-        # resumed un-sandboxed.
+        # resumed un-sandboxed. The child is resumed BEFORE stdin is fed: a
+        # synchronous WriteFile on the stdin pipe before ResumeThread deadlocks
+        # once `stdin_text` exceeds the pipe buffer (the suspended child never
+        # drains it).
         if not k.AssignProcessToJobObject(job, proc):
             err = ctypes.get_last_error()
             raise OSError(err, f"AssignProcessToJobObject failed (winerror {err})")
@@ -1183,8 +1310,27 @@ def _spawn_child(argv, *, cwd: Path, env: dict[str, str],
             err = ctypes.get_last_error()
             raise OSError(err, f"ResumeThread failed (winerror {err})")
 
+        # Feed stdin on a helper writer thread (closing the write end cleanly
+        # in `finally`) while the parent drains stdout/stderr concurrently.
+        if stdin_text is not None:
+            data = stdin_text.encode("utf-8", "replace")
+            write_handle = in_w
+
+            def _feed() -> None:
+                try:
+                    _write_all(write_handle, data)
+                finally:
+                    _close_handle(write_handle)
+
+            threading.Thread(target=_feed, daemon=True).start()
+            in_w = None
+        else:
+            _close_handle(in_w)
+            in_w = None
+
         child = _WinChild(job, proc, thread, wintypes.HANDLE(out_r),
                           wintypes.HANDLE(err_r), token=token)
+        child.relabeled = tuple(sorted(relabeled))
         job = token = proc = thread = None
         out_r = err_r = None
         return child
@@ -1199,6 +1345,12 @@ def _spawn_child(argv, *, cwd: Path, env: dict[str, str],
         for h in (in_r, in_w, out_r, out_w, err_r, err_w, thread, proc,
                   job, token):
             _close_handle(h)
+        # Restore whatever this spawn relabeled before it failed, so a
+        # half-spawned run cannot leave Low-Integrity labels behind.
+        try:
+            _restore_medium_integrity_paths(relabeled)
+        except Exception:
+            pass
         raise
 
 
