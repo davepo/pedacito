@@ -974,6 +974,24 @@ def _run_autofix_pass(root, cfg, results, reply, changed):
     return refreshed, (reply.rstrip() + note if reply.strip() else reply)
 
 
+def _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir):
+    """Re-apply one repair reply with ``pre_edit``/``post_edit`` hooks fired
+    exactly like the primary answer path (ARCH-19). Agents without a ``_hook``
+    (test doubles) fall back to the plain apply."""
+    hook = getattr(agent, "_hook", None)
+    if not callable(hook):
+        return agent._apply_once(fixed, False, backup_dir)
+    edit_files = sorted({e.file for e in parse_edits(fixed)})
+    pre = hook("pre_edit", files=edit_files, task=(task or "")[:300])
+    if pre.denied:
+        reason = f"blocked by a pre_edit hook: {pre.message}"
+        return ([Result(False, f, reason) for f in edit_files]
+                or [Result(False, "*", reason)])
+    new = agent._apply_once(fixed, False, backup_dir)
+    hook("post_edit", files=sorted({r.file for r in new if r.ok}))
+    return new
+
+
 def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                      baseline, edit_files, collect=None, lsp=()):
     """After edits were written, run the impacted tests (`verify_tests`).
@@ -1193,7 +1211,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             if not fixed:
                 unresolved('syntax', syntax)   # BUG-311: keep the blocker
                 break
-            new = agent._apply_once(fixed, False, backup_dir)
+            new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
             if not any(r.ok for r in new):
                 unresolved('syntax', syntax)
                 break
@@ -1237,7 +1255,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             if not fixed:
                 unresolved('static', static)    # BUG-311: keep the blocker
                 break
-            new = agent._apply_once(fixed, False, backup_dir)
+            new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
             if not any(r.ok for r in new):
                 unresolved('static', static)
                 break
@@ -1312,7 +1330,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 unresolved('frontend', fe)      # BUG-311: keep the blocker
                 rollback_frontend(fe)
                 break
-            new = agent._apply_once(fixed, False, backup_dir)
+            new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
             if not any(r.ok for r in new):
                 unresolved('frontend', fe)
                 rollback_frontend(fe)
@@ -1360,7 +1378,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             if not fixed:
                 unresolved('contract', ce)      # BUG-311: keep the blocker
                 break
-            new = agent._apply_once(fixed, False, backup_dir)
+            new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
             if not any(r.ok for r in new):
                 unresolved('contract', ce)
                 break
@@ -1406,7 +1424,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             if not fixed:
                 unresolved('lang gate', le)     # BUG-311: keep the blocker
                 break
-            new = agent._apply_once(fixed, False, backup_dir)
+            new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
             if not any(r.ok for r in new):
                 unresolved('lang gate', le)
                 break
@@ -1443,7 +1461,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 if not fixed:
                     unresolved('lsp', blockers)     # BUG-311: keep the blocker
                     break
-                new = agent._apply_once(fixed, False, backup_dir)
+                new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
                 if not any(r.ok for r in new):
                     unresolved('lsp', blockers)
                     break
@@ -1492,7 +1510,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             if not fixed:
                 unresolved('dom', de)           # BUG-311: keep the blocker
                 break
-            new = agent._apply_once(fixed, False, backup_dir)
+            new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
             if not any(r.ok for r in new):
                 unresolved('dom', de)
                 break
@@ -1647,7 +1665,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         if not fixed:
             unresolved_tests("error", diff, score, last_out)  # BUG-323
             break
-        new = agent._apply_once(fixed, False, backup_dir)
+        new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
         if not any(r.ok for r in new):
             unresolved_tests("error", diff, score, last_out)  # BUG-323
             break

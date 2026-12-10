@@ -37,6 +37,7 @@ import shutil
 import tempfile
 import threading
 import weakref
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -210,6 +211,38 @@ class Snapshot:
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# Preimage journal compression (ARCH-17): each raw preimage is stored either
+# zlib-compressed (when it saves bytes) or verbatim, behind a one-byte marker,
+# so rollback stays byte-exact while the in-memory journal growth is capped.
+_PRE_RAW = b"\x01"
+_PRE_ZLIB = b"\x00"
+
+
+def _compress_preimage(data: bytes | None) -> bytes | None:
+    if data is None:
+        return None
+    try:
+        packed = zlib.compress(data, 6)
+    except Exception:
+        packed = b""
+    if packed and len(packed) < len(data):
+        return _PRE_ZLIB + packed
+    return _PRE_RAW + data
+
+
+def _decompress_preimage(data: bytes | None) -> bytes | None:
+    if data is None:
+        return None
+    if data[:1] == _PRE_ZLIB:
+        try:
+            return zlib.decompress(data[1:])
+        except Exception:
+            return data[1:]
+    if data[:1] == _PRE_RAW:
+        return data[1:]
+    return data
 
 
 def _unified(rel: str, before: str, after: str, deleted: bool = False) -> str:
@@ -398,7 +431,7 @@ class VirtualWorkspace:
                                 path.unlink()
                             self._prune_empty_parents(path)
                         else:
-                            fileio.write_bytes(path, data)
+                            fileio.write_bytes(path, _decompress_preimage(data))
                     except OSError as exc:
                         failures.append(f"{rel}: {exc}")
                 del self._journal[snap.journal_len:]
@@ -436,14 +469,16 @@ class VirtualWorkspace:
 
     def _scratch_apply(self, rel: str, text: str | None,
                        style: fileio.TextStyle, edit: Edit) -> Result:
-        """Run `edit` through the real edit engine against a one-file scratch
-        directory that holds the file's current virtual text."""
+        """Run `edit` through the real edit engine against the file's current
+        virtual text.
+
+        Editing an EXISTING text file is a pure in-memory ``apply_group`` (no
+        per-edit tempdir churn); a creation still runs through a one-file
+        scratch directory so the empty-SEARCH creation semantics stay exact."""
+        if text is not None:
+            return self._apply_existing_in_memory(rel, text, style, edit)
         with tempfile.TemporaryDirectory(prefix="pedacito-ovl-") as tmp:
             scratch = Path(tmp)
-            if text is not None:
-                target = scratch / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                fileio.write(target, text, style)
             results = apply_edits(scratch, [dataclasses.replace(edit, file=rel)],
                                   backup=False, dry_run=True, cfg=self.cfg,
                                   allow_whole_file=True)
@@ -452,6 +487,83 @@ class VirtualWorkspace:
             return failed[0]
         return results[0] if results else Result(
             False, rel, "the edit engine returned nothing")
+
+    def _apply_existing_in_memory(self, rel: str, text: str,
+                                  style: fileio.TextStyle, edit: Edit) -> Result:
+        """Apply one edit to an existing text file without touching a tempdir.
+
+        Re-runs the SAME path-level gates the scratch ``apply_edits`` would
+        (policy, binary-asset, negative file scope, merge conflict), then the
+        real ``apply_group`` engine against the in-memory text, then the syntax
+        gate -- so staged and applied edits stay byte-identical in behaviour."""
+        from .edits.apply_group import apply_group
+        from .edits.guards import (
+            forbidden_target_refusal,
+            merge_conflict_refusal,
+            negative_file_scope,
+        )
+        from .edits.validate_targets import (
+            _validate,
+            binary_asset_text_refusal,
+            generated_asset_text_skip,
+        )
+
+        cfg = self.cfg
+        task_text = str(getattr(cfg, "_task_text", "") or "") \
+            if cfg is not None else ""
+
+        # Unified policy gate, fail closed (deny + quarantine "ask" both refuse).
+        try:
+            from . import policy as policy_mod
+            decision = policy_mod.enforce(cfg, "write", rel, root=self.root)
+        except Exception as exc:
+            return Result(False, rel,
+                          f"denied by policy: policy evaluation error: {exc}")
+        if decision is not None and getattr(decision, "decision", "") == "deny":
+            return Result(False, rel,
+                          f"denied by policy ({getattr(decision, 'matched_rule', '')}): "
+                          f"{getattr(decision, 'reason', '')}")
+        refusal = security.resolve_quarantine_ask(decision, "write", rel)
+        if refusal:
+            return Result(False, rel, refusal)
+
+        generated = getattr(cfg, "_task_generated_images", None) or ()
+        skip = generated_asset_text_skip(rel, generated)
+        if skip:
+            return Result(True, rel, skip)
+        refusal = binary_asset_text_refusal(rel, generated)
+        if refusal:
+            return Result(False, rel, refusal)
+
+        deny_paths, forbids_existing, exempt_paths = negative_file_scope(task_text)
+        if deny_paths or forbids_existing:
+            created = set(getattr(cfg, "_task_created_keys", None) or ()) \
+                if cfg is not None else set()
+            scope_refusal = forbidden_target_refusal(
+                self.root, rel, deny_paths, forbids_existing, created,
+                exempt_paths)
+            if scope_refusal:
+                return Result(False, rel, scope_refusal)
+
+        conflict_refusal = merge_conflict_refusal(self.root, rel)
+        if conflict_refusal:
+            return Result(False, rel, conflict_refusal)
+
+        outcome = apply_group(rel, self.root / rel,
+                              [dataclasses.replace(edit, file=rel)],
+                              text, style, cfg, task_text)
+        if outcome.result is not None:
+            return outcome.result
+        final = outcome.final
+        if final is None:
+            return Result(False, rel, "the edit engine returned nothing")
+        err = _validate(self.root / rel, final)
+        if err and not _validate(self.root / rel, text):
+            return Result(False, rel, f"edit produced {err}; not written",
+                          fuzzy=outcome.fuzzy)
+        diff = _unified(rel, text, final)
+        return Result(True, rel, outcome.note, diff, text, final, _sha(text),
+                      fuzzy=outcome.fuzzy)
 
     def _commit(self, rel: str, path: Path, before: str | None,
                 before_style: fileio.TextStyle, after: str | None,
@@ -462,7 +574,7 @@ class VirtualWorkspace:
         if self.apply:
             pre = path.read_bytes() if path.is_file() else None
             self._backup(rel, path, existed=pre is not None)
-            self._journal.append((rel, pre))
+            self._journal.append((rel, _compress_preimage(pre)))
             try:
                 if after is None:
                     path.unlink()
@@ -533,14 +645,57 @@ class VirtualWorkspace:
 
         In apply mode the batch goes through :func:`edits.apply_edits_atomic`
         (preflight, durable WAL snapshot, preimage hash re-check, rollback on
-        write error). In overlay mode every edit is staged in memory and a
-        failure anywhere rolls the whole batch back to its snapshot."""
+        write error), and the overlay's ``_entries`` / ``_journal`` /
+        ``revision`` are re-synchronized with the committed transaction so
+        ``changed_files()`` / ``to_file_diffs()`` / ``rollback()`` stay exact.
+        In overlay mode every edit is staged in memory and a failure anywhere
+        rolls the whole batch back to its snapshot."""
         if self.apply:
             from .edits import apply_edits_atomic
-            return apply_edits_atomic(
-                self.root, list(edits),
-                backup=bool(getattr(self.cfg, "backup", True)),
-                backup_dir=self.backup_dir, cfg=self.cfg)
+            with self._lock:
+                # Snapshot the preimages up front (under the overlay lock) so
+                # the in-memory journal can restore them later, then run the
+                # durable atomic transaction against the same tree.
+                rel_of: dict[str, str] = {}
+                preimages: dict[str, bytes | None] = {}
+                for e in edits:
+                    try:
+                        rel, path = self._resolve(e.file, write=True)
+                    except PathRefused:
+                        continue
+                    rel_of[e.file] = rel
+                    if rel not in preimages:
+                        preimages[rel] = (
+                            path.read_bytes() if path.is_file() else None)
+                results = apply_edits_atomic(
+                    self.root, list(edits),
+                    backup=bool(getattr(self.cfg, "backup", True)),
+                    backup_dir=self.backup_dir, cfg=self.cfg)
+                # Fold the committed results back into the overlay state.
+                for r in results:
+                    if not r.ok or not getattr(r, "sha", ""):
+                        continue
+                    rel = rel_of.get(r.file, r.file)
+                    pre = preimages.get(rel)
+                    existed = pre is not None
+                    before = r.before if existed else None
+                    after = None if getattr(r, "deleted", False) else r.after
+                    style = fileio.detect(pre) if pre is not None \
+                        else fileio.TextStyle()
+                    self._journal.append((rel, _compress_preimage(pre)))
+                    prev = self._entries.get(rel)
+                    if prev is None:
+                        self._entries[rel] = _Entry(
+                            before, style if existed else None, after, style,
+                            1, bool(getattr(r, "fuzzy", False)))
+                    else:
+                        self._entries[rel] = dataclasses.replace(
+                            prev, current=after, style=style,
+                            edits=prev.edits + 1,
+                            fuzzy=prev.fuzzy or bool(getattr(r, "fuzzy", False)))
+                if results:
+                    self.revision += 1
+                return results
         snap = self.snapshot()
         applied: list[Result] = []
         for i, e in enumerate(edits):
@@ -658,13 +813,16 @@ class VirtualWorkspace:
     def exec_root(self):
         """The directory commands should run in: the real root when edits are
         applied, otherwise a temp mirror with the staged edits laid over a
-        copy of the tracked project files (the real tree is never touched)."""
+        copy of the tracked project files (the real tree is never touched).
+
+        The overlay lock is held for the whole command so a concurrent edit can
+        never rewrite the mirror files underneath a running command (ARCH-17)."""
         if self.apply:
             yield self.root
             return
         with self._lock:
             mirror = self._sync_mirror()
-        yield mirror
+            yield mirror
 
     def scrub_paths(self, text: str) -> str:
         """Show the real project path instead of the temp mirror's."""

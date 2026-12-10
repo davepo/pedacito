@@ -107,15 +107,23 @@ def _goal_met(green: bool, task_ok: bool, verifier_met: bool | None, tr) -> bool
     """The goal holds when every deterministic gate is green and nothing
     objected: an already-satisfied condition needs no edits to land. A task
     that left edit clauses unaccepted is never a met goal (WP-8103): the work
-    is provably incomplete even when the gates are green."""
+    is provably incomplete even when the gates are green.
+
+    Verifier honesty (ARCH-10): an explicit ``verifier_met is False`` vetoes
+    completion even when edits landed and ``task_ok`` is True, and a missing
+    verdict (``None``) never declares the goal met on its own -- it only lets a
+    clean, landed ``task_ok`` stand."""
     if not green:
         return False
     if tr is not None and getattr(tr, "unaccepted", None):
         return False
-    if task_ok or verifier_met is True:
+    if verifier_met is False:
+        return False
+    if verifier_met is True:
         return True
-    return (verifier_met is not False and tr is not None
-            and getattr(tr, "ok", None) is not False)
+    # verifier_met is None: skipped or timed out. A timed-out verifier must not
+    # declare the goal met; only a landed task stands on its own here.
+    return bool(task_ok)
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +152,11 @@ _WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 # Harness/plan files that must never satisfy (or fail) a path condition: a
 # `grep` hit in PLAN.md is the task's own prose, not the product.
 _GOAL_HARNESS_BASENAMES = {"plan.md", "todo.md"}
+
+# Hard cap on a single file read during exact-path verification (ARCH-10): a
+# goal that names a huge log/dump is checked for existence + readability, never
+# slurped wholesale into the gate.
+_GOAL_PATH_MAX_BYTES = 4 * 1024 * 1024
 
 
 def _is_goal_harness_path(rel: str) -> bool:
@@ -186,6 +199,9 @@ def verify_goal_paths(root, condition: str) -> tuple[bool, str]:
 
     Returns ``(met, reason)``; ``met`` is True when every named path exists
     and is readable, or when the condition names no path."""
+    import stat as stat_mod
+    from . import security
+
     reasons: list[str] = []
     seen: set[str] = set()
     for token in extract_goal_paths(condition):
@@ -201,8 +217,26 @@ def verify_goal_paths(root, condition: str) -> tuple[bool, str]:
         # their normalised project form.
         shown = token if _is_absolute_goal_path(token) else rel
         p = _goal_target(root, token)
-        if not p.is_file():
+        # Only a regular file can satisfy a file-existence/content goal: refuse
+        # directories, devices, FIFOs and sockets (ARCH-10).
+        try:
+            st = p.stat()
+        except OSError:
             reasons.append(f"{shown}: does not exist")
+            continue
+        if not stat_mod.S_ISREG(st.st_mode):
+            reasons.append(f"{shown}: not a regular file")
+            continue
+        # Never read a secret/credential file while verifying a path goal.
+        try:
+            if security.is_sensitive_path(rel):
+                reasons.append(f"{shown}: is a sensitive file and is never read")
+                continue
+        except Exception:  # pragma: no cover - sensitivity probe is best-effort
+            pass
+        # Bound the read so a huge file cannot be slurped into the gate.
+        if st.st_size > _GOAL_PATH_MAX_BYTES:
+            reasons.append(f"{shown}: too large to verify ({st.st_size} bytes)")
             continue
         try:
             p.read_bytes()
@@ -264,7 +298,7 @@ def _run_deterministic_gates(root, cfg, idx, spec: GoalSpec,
         reasons.append(f"path: {path_reason}")
 
     green = not reasons
-    digest = _fingerprint("\n".join(reasons))
+    digest = "" if green else _fingerprint("\n".join(reasons))
     report = "\n\n".join(reasons)
     return green, ("" if green else report), digest
 
@@ -428,6 +462,20 @@ def run_goal_loop(
         cfg._unattended = True
     except Exception:
         pass
+    # Forward the caller's cancel_event into the task/config so `run_task` and
+    # the underlying client stop promptly between steps (ARCH-10). Restored in
+    # `finally`.
+    _prev_cfg_cancel = getattr(cfg, "_cancel_event", None)
+    _prev_client_cancel = getattr(client, "cancel_event", None)
+    if cancel_event is not None:
+        try:
+            cfg._cancel_event = cancel_event
+        except Exception:
+            pass
+        try:
+            client.cancel_event = cancel_event
+        except Exception:
+            pass
     try:
         for it in range(1, max_iterations + 1):
             if cancel_event is not None and cancel_event.is_set():
@@ -445,10 +493,12 @@ def run_goal_loop(
                 break
 
             # Ratchet snapshot before each attempt.
+            pre_checkpoint_id = ""
             try:
                 cp = checkpoints.create_checkpoint(root, f"goal-iteration-{it}",
                                                    mode="auto")
-                final_checkpoint_id = cp.get("id") or cp.get("checkpoint_id") or ""
+                pre_checkpoint_id = cp.get("id") or cp.get("checkpoint_id") or ""
+                final_checkpoint_id = pre_checkpoint_id
             except Exception:
                 final_checkpoint_id = ""
 
@@ -467,6 +517,16 @@ def run_goal_loop(
             except Exception as exc:
                 tr = None
                 failure_digest = f"task error: {exc}"
+
+            # The task may have refreshed/re-rooted the index: carry it forward
+            # so iterations 2..N never run on a stale index (ARCH-10).
+            if tr is not None:
+                try:
+                    new_idx = getattr(tr, "idx", None)
+                    if new_idx is not None:
+                        idx = new_idx
+                except Exception:
+                    pass
 
             changed = list(getattr(tr, "changed", None) or []) if tr is not None else []
             task_ok = _task_ok(tr)
@@ -543,6 +603,16 @@ def run_goal_loop(
             else:
                 failure_digest = ""
 
+            # ARCH-10: roll the workspace back to the pre-iteration checkpoint
+            # so a failed iteration's broken partial edits never poison the
+            # next attempt. A success path already broke out of the loop above.
+            if pre_checkpoint_id:
+                try:
+                    checkpoints.restore_checkpoint(root, pre_checkpoint_id)
+                    final_checkpoint_id = pre_checkpoint_id
+                except Exception:
+                    pass
+
             if stall_count >= stop_on_stall:
                 stop_reason = "stalled"
                 break
@@ -554,6 +624,15 @@ def run_goal_loop(
             cfg._unattended = _prev_unattended
         except Exception:
             pass
+        if cancel_event is not None:
+            try:
+                cfg._cancel_event = _prev_cfg_cancel
+            except Exception:
+                pass
+            try:
+                client.cancel_event = _prev_client_cancel
+            except Exception:
+                pass
 
     total_elapsed = time.monotonic() - started
     return GoalResult(

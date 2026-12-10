@@ -1295,13 +1295,16 @@ def _advisory_file_lock(path: Path):
         yield
         return
     try:
-        deadline = time.monotonic() + _ADVISORY_LOCK_TIMEOUT
+        deadline = None
         while True:
             try:
                 _try_advisory_lock(fh)
                 break
             except OSError:
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + _ADVISORY_LOCK_TIMEOUT
+                elif now >= deadline:
                     raise TimeoutError(
                         f"timed out waiting for the cross-process lock on "
                         f"{path}") from None

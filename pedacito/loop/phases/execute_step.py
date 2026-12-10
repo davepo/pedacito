@@ -708,6 +708,17 @@ def _interleaved_steps(res) -> list[str]:
     return steps
 
 
+def _attach_post_edit_context(reply: str, post) -> str:
+    """Append a ``post_edit`` hook's non-empty ``context`` to the reply so the
+    hook's feedback reaches the follow-up/repair notes instead of being
+    discarded (ARCH-19)."""
+    ctx = str(getattr(post, "context", "") or "").strip()
+    if not ctx:
+        return reply
+    note = "[post_edit hook output:\n" + ctx + "]"
+    return (reply.rstrip() + "\n\n" + note) if reply else note
+
+
 def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
                           apply: bool = True, review: bool = False,
                           capture=None) -> TaskResult:
@@ -730,7 +741,16 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
     usage0 = _snapshot_stats(client)
     workspace.log_event(root, f"task (interleaved): {_loop_attr('safe_text', safe_text)(task, cfg)}")
     todo_mod.clear(root)          # a fresh checklist per task, like two_phase
-    _loop_attr("_fire", _fire)(cfg, root, "pre_task", task=task[:500])
+    pre = _loop_attr("_fire", _fire)(cfg, root, "pre_task", task=task[:500])
+    if pre.denied:
+        # ARCH-19: a denied pre_task hook must abort the task, never be
+        # discarded -- otherwise an interleaved run silently proceeds.
+        print(f"  [task blocked by a pre_task hook: {pre.message}]",
+              file=sys.stderr)
+        workspace.log_event(
+            root, f"task blocked by a pre_task hook: {pre.message}", "ERROR")
+        return TaskResult([], "", False, [], idx, None, [], ok=False,
+                          settled=False, no_change_needed=False)
     try:
         if getattr(agent, "events", None) is None:
             agent.events = events_mod.get(root, cfg)
@@ -855,6 +875,13 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
               + f", {stats['seconds']:.0f}s]", file=sys.stderr)
     _loop_attr("_fire", _fire)(cfg, root, "post_task", task=task[:300], applied=applied,
           files=changed, ok=ok_n, failed=len(results) - ok_n)
+    # ARCH-17: propagate the interleaved engine's own verdict so a failed run
+    # (gate errors, budget stop, no-progress) is NEVER re-read as succeeded by
+    # campaign.py / goal_loop.py. `settled` = real changes landed;
+    # `no_change_needed` = a clean finish that honestly concluded no change.
+    res_ok = bool(getattr(res, "ok", False))
+    settled = bool(getattr(res, "changed_files", None) or applied)
+    no_change_needed = bool(res_ok and not settled)
     return TaskResult(results, reply, applied, changed, idx, session,
                       steps_log, backup_dir=backup_dir,
                       live_ok=bool(live_kinds) if live_kinds else None,
@@ -865,7 +892,10 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
                           "max_total_model_calls")),
                       budget_reason=str(getattr(res, "stop_reason", "") or ""),
                       schema_rejections=list(
-                          getattr(agent, "schema_rejections", None) or []))
+                          getattr(agent, "schema_rejections", None) or []),
+                      ok=res_ok, settled=settled,
+                      no_change_needed=no_change_needed,
+                      findings=[])
 
 
 def _baseline_index(idx, root: Path):
@@ -1360,7 +1390,16 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
     usage0 = _snapshot_stats(client)
     workspace.log_event(root, f"task: {_loop_attr('safe_text', safe_text)(task, cfg)}")
     todo_mod.clear(root)          # a fresh checklist per task; auto has PLAN.md
-    _loop_attr("_fire", _fire)(cfg, root, "pre_task", task=task[:500])
+    pre = _loop_attr("_fire", _fire)(cfg, root, "pre_task", task=task[:500])
+    if pre.denied:
+        # ARCH-19: honor a denied pre_task hook by aborting the task instead of
+        # discarding the HookResult and running it anyway.
+        print(f"  [task blocked by a pre_task hook: {pre.message}]",
+              file=sys.stderr)
+        workspace.log_event(
+            root, f"task blocked by a pre_task hook: {pre.message}", "ERROR")
+        return TaskResult([], "", False, [], idx, None, [], ok=False,
+                          settled=False, no_change_needed=False)
     print("\n--- looking things up ---", file=sys.stderr)
     cfg._task_refusals = []       # guard refusals of THIS attempt (BUG-03)
     gathered = agent.gather(task, backup_dir=backup_dir, is_repair=is_repair)
@@ -1450,7 +1489,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                 gathered=gathered, backup_dir=None if review else backup_dir)
             if apply and not review and (
                     any(r.ok for r in results) or gather_mut):
-                _loop_attr("_fire", _fire)(cfg, root, "post_edit",
+                _post = _loop_attr("_fire", _fire)(cfg, root, "post_edit",
                       files=sorted({r.file for r in results if r.ok}
                                    | set(gather_mut)))
                 results, reply, tests_ok, tests_preexisting_only = \
@@ -1463,6 +1502,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                             root, cfg,
                             lsp_gate if any(r.ok for r in results) else None,
                             gather_gate))
+                reply = _attach_post_edit_context(reply, _post)
     elif incremental:
         # One symbol hunk at a time, each dry-applied and verified
         # before it is written. The full impacted-test/lint pass runs once,
@@ -1515,7 +1555,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                 workspace.log_event(root, f"verify: {f.render()}",
                                     "WARN" if f.severity == "warn" else "ERROR")
             if any(r.ok for r in results) or gather_mut:
-                _loop_attr("_fire", _fire)(cfg, root, "post_edit",
+                _post = _loop_attr("_fire", _fire)(cfg, root, "post_edit",
                       files=sorted({r.file for r in results if r.ok}
                                    | set(gather_mut)))
                 results, reply, tests_ok, tests_preexisting_only = _loop_attr("_post_edit_tests", _post_edit_tests)(
@@ -1526,6 +1566,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                 results, reply = _loop_attr("_post_edit_lint_incremental", _post_edit_lint_incremental)(
                     root, cfg, agent, task, results, reply, backup_dir,
                     lint_baseline)
+                reply = _attach_post_edit_context(reply, _post)
     else:
         raw_reply = agent.answer(task, gathered, system=answer_system)
         if answer_system is None and parse_edits(raw_reply) \
@@ -1627,7 +1668,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                         set(edit_files) | {r.file for r in results if r.file})
                 if apply and not review and (
                         any(r.ok for r in results) or gather_mut):
-                    _loop_attr("_fire", _fire)(cfg, root, "post_edit",
+                    _post = _loop_attr("_fire", _fire)(cfg, root, "post_edit",
                           files=sorted({r.file for r in results if r.ok}
                                        | set(gather_mut)))
                     results, reply, tests_ok, tests_preexisting_only = _loop_attr("_post_edit_tests", _post_edit_tests)(
@@ -1639,6 +1680,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                             root, cfg,
                             lsp_gate if any(r.ok for r in results) else None,
                             gather_gate))
+                    reply = _attach_post_edit_context(reply, _post)
             if not results and getattr(agent, "noop_discards", None):
                 # The reply's only blocks were null edits (SEARCH == REPLACE)
                 # dropped by parse_edits: the model had concluded no edit was
@@ -1671,13 +1713,14 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                 if apply and not review:
                     # The recovered reply applied edits on its own path; run
                     # the same post-edit test evidence the main apply gets.
-                    _loop_attr("_fire", _fire)(cfg, root, "post_edit",
+                    _post = _loop_attr("_fire", _fire)(cfg, root, "post_edit",
                           files=sorted({r.file for r in results if r.ok}))
                     results, reply, tests_ok, tests_preexisting_only = _loop_attr("_post_edit_tests", _post_edit_tests)(
                         root, cfg, agent, idx, task, results, reply,
                         backup_dir, None,
                         sorted({e.file for e in parse_edits(reply)}),
                         collect=findings)
+                    reply = _attach_post_edit_context(reply, _post)
             else:
                 # The "No changes:" declaration is now the reply (run_loop
                 # keys its refusal path off _is_noop(tr.reply)).

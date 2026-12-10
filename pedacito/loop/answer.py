@@ -10,7 +10,6 @@ from pathlib import Path
 from .. import config as config_mod
 from .. import diagnostics as diagnostics_mod
 from .. import fileio
-from .. import gitinfo
 from .. import imagegen as imagegen_mod
 from .. import instructions as instructions_mod
 from .. import mcp as mcp_mod
@@ -29,6 +28,12 @@ from ..edits import (
     locate,
     malformed_blocks,
     parse_edits,
+)
+from ..edits.guards import (
+    forbidden_target_refusal as _root_forbidden_target_refusal,
+    merge_conflict_refusal,
+    negative_file_scope,
+    negative_scope_refusal,
 )
 from ..llm import (
     IMAGE_TOKENS_ESTIMATE,
@@ -188,23 +193,6 @@ _CREATE_SYMBOL_MARKERS = frozenset({
     "(new file)", "(create)", "(file)", "n/a", "none", "file",
 })
 
-# BUG-007 / WP-8512: negative file constraints in the task prompt. These mirror
-# verify.py's hard-deny parsing but add the "only create new files" phrasing
-# and the "never touch existing files" shape (no any/all/every quantifier),
-# because the incremental edit loop and the ordinary apply path must honor the
-# same forbiddance at apply time, before a file is ever written.
-_NO_EXISTING_FILES_RE = re.compile(
-    r"\b(?:do not|don'?t|never|avoid)\s+"
-    r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
-    r"overwrite|update|write to)\s+"
-    r"(?:any|all|every|each|no|an|the)?\s*"
-    r"(?:existing|current|other|present|pre[- ]existing)\s+files?\b",
-    re.IGNORECASE)
-_ONLY_CREATE_FILES_RE = re.compile(
-    r"\b(?:only|just|merely|solely)\s+(?:create|add|write|make|produce)\s+"
-    r"(?:new|fresh|additional)?\s*files?\b",
-    re.IGNORECASE)
-
 
 def _create_intent(symbol: str) -> bool:
     """True when an intent's `symbol` marks whole-file creation rather than a
@@ -216,72 +204,21 @@ def _create_intent(symbol: str) -> bool:
     return low in _INTERNAL_SYMBOLS or low in _CREATE_SYMBOL_MARKERS
 
 
-def negative_file_scope(task: str):
-    """``(deny_paths, forbids_existing, exempt_paths)`` parsed from the task.
-
-    `deny_paths` are the explicit "do not modify <path>" hard-deny paths
-    (reusing ``verify.deny_paths_from_task``). `forbids_existing` is True when
-    the task forbids modifying ANY existing file ("do not modify any existing
-    file", "never touch existing files", or "only create new files"), so only
-    fresh creations are in scope (BUG-007 / WP-8512). `exempt_paths` are the
-    files a blanket rule explicitly leaves in scope -- an exception tail
-    ("... other than src/main.js") or a positive edit scope ("Modify only
-    src/main.js") -- so a scoped edit request is not misread as a blanket ban
-    (R-102 / F-03a)."""
-    from ..verify import blanket_exempt_paths, deny_paths_from_task
-    deny_paths = deny_paths_from_task(task or "")
-    forbids_existing = bool(_NO_EXISTING_FILES_RE.search(task or "")
-                            or _ONLY_CREATE_FILES_RE.search(task or ""))
-    exempt_paths = blanket_exempt_paths(task or "") if forbids_existing else []
-    return deny_paths, forbids_existing, exempt_paths
+# `negative_file_scope`, `forbidden_target_refusal` and `negative_scope_refusal`
+# are shared with the edits package via `edits.guards` (imported above) so the
+# ordinary/incremental/structured/atomic paths enforce one identical negative
+# file scope (WP-8512 / ARCH-17).
 
 
 def forbidden_target_refusal(agent, rel: str, deny_paths: list[str],
                              forbids_existing: bool,
                              created_keys: set[str],
                              exempt_paths: list[str] | tuple = ()) -> str | None:
-    """The refusal message when editing `rel` is forbidden by the task's
-    negative file scope, or None when it is allowed (BUG-007 / WP-8512).
-
-    A file named by "do not modify <path>" (exact path or bare basename) is
-    always refused; under a "do not modify any existing file" blanket rule an
-    EXISTING file is refused unless this same task created it (`created_keys`)
-    or the rule explicitly exempts it (`exempt_paths`, R-102 / F-03a)."""
-    rel = fileio.normalise_rel(rel or "")
-    if not rel:
-        return None
-    key = fileio.path_key(rel)
-    deny_keys = {fileio.path_key(p) for p in deny_paths}
-    deny_bases = {p.rsplit("/", 1)[-1].lower() for p in deny_paths}
-    if key in deny_keys or rel.rsplit("/", 1)[-1].lower() in deny_bases:
-        return f"refused: task forbids modifying this file ({rel})"
-    if forbids_existing and key not in created_keys \
-            and (agent.index.root / rel).is_file():
-        exempt_keys = {fileio.path_key(p) for p in exempt_paths}
-        exempt_bases = {p.rsplit("/", 1)[-1].lower() for p in exempt_paths}
-        if key in exempt_keys or rel.rsplit("/", 1)[-1].lower() in exempt_bases:
-            return None
-        return f"refused: task forbids modifying existing files ({rel})"
-    return None
-
-
-# M3: refusal messages that mean "a negative file scope / write allowlist said
-# no", not "the model wrote a bad hunk". An OPTIONAL coverage follow-up that
-# hits one of these must never turn an already-successful primary batch red.
-_NEGATIVE_SCOPE_REFUSAL_PREFIXES = (
-    "refused: task forbids modifying",
-    "blocked by the write allowlist",
-)
-
-
-def negative_scope_refusal(result) -> bool:
-    """True when a failed edit result was refused only by a negative file
-    scope: the task's "do not modify ..." rule or the auto allowlist."""
-    if getattr(result, "ok", False):
-        return False
-    message = str(getattr(result, "message", "") or "").strip().lower()
-    return any(message.startswith(prefix)
-               for prefix in _NEGATIVE_SCOPE_REFUSAL_PREFIXES)
+    """Backward-compatible ``agent``-first wrapper around the shared root-based
+    helper in ``edits.guards`` (BUG-007 / WP-8512)."""
+    root = getattr(getattr(agent, "index", None), "root", None)
+    return _root_forbidden_target_refusal(
+        root, rel, deny_paths, forbids_existing, created_keys, exempt_paths)
 
 
 def parse_edit_intents(text: str) -> list[dict]:
@@ -1300,7 +1237,8 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
         # BUG-007 / WP-8512: honor negative file constraints BEFORE prompting
         # or applying anything for this target.
         refusal = forbidden_target_refusal(
-            agent, rel, deny_paths, forbids_existing, created_keys, exempt_paths)
+            agent, rel, deny_paths, forbids_existing,
+            created_keys, exempt_paths)
         if refusal:
             results_all.append(Result(False, rel, refusal))
             receipts.append(agent._incremental_receipt(
@@ -3294,20 +3232,16 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
                 failed.append(Result(False, f, f"malformed edit block: {hint}"))
     if edits and not dry_run:
         # never edit a file that is mid-merge: the conflict markers are
-        # the user's to resolve, and an edit would bury them
-        try:
-            conflicted = set(gitinfo.status(agent.index.root)["conflicts"]) \
-                if gitinfo.is_repo(agent.index.root) else set()
-        except Exception:
-            conflicted = set()
-        if conflicted:
-            blocked = [e for e in edits
-                       if fileio.normalise_rel(e.file) in conflicted]
-            for f in dict.fromkeys(e.file for e in blocked):
-                failed.append(Result(
-                    False, f, "refused: this file has unresolved git merge "
-                              "conflicts; resolve them first"))
-            edits = [e for e in edits if e not in blocked]
+        # the user's to resolve, and an edit would bury them (shared helper).
+        blocked: dict[str, str] = {}
+        for e in edits:
+            refusal = merge_conflict_refusal(agent.index.root, e.file)
+            if refusal and e.file not in blocked:
+                blocked[e.file] = refusal
+        if blocked:
+            for f, refusal in blocked.items():
+                failed.append(Result(False, f, refusal))
+            edits = [e for e in edits if e.file not in blocked]
     # BUG-007 / WP-8512: negative file constraints ("do not modify any existing
     # file" / "do not modify <path>") gate the ordinary answer path too, before
     # `apply_edits`/`apply_edits_atomic` is ever called. A dry run filters the
@@ -3319,7 +3253,8 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
         kept_edits: list = []
         for e in edits:
             refusal = forbidden_target_refusal(
-                agent, e.file, deny_paths, forbids_existing, created, exempt_paths)
+                agent, e.file, deny_paths, forbids_existing,
+                created, exempt_paths)
             if refusal:
                 failed.append(Result(False, e.file, refusal))
             else:
