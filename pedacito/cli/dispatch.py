@@ -36,18 +36,41 @@ def _ask_reply_for_stdout(reply: str, applied: bool) -> str:
 
 
 def _resolve_ask_task(args):
-    """Fill ``args.task`` from ``--task-file`` (or stdin for '-') when given.
+    """Fill ``args.task`` from a positional prompt, ``--task-file`` or stdin.
 
     Returns None on success, or an exit code (2) when neither a task nor a
     readable task file is available. ``-t`` wins when both are given.
+
+    WP-9014 (CLI-04): `pdc ask "fix the bug"` used to treat the prompt as a
+    path and exit 2, and `echo "fix the bug" | pdc ask` ignored stdin. A
+    single positional that does not exist on disk is the task; otherwise a
+    piped stdin is read when no `-t`/`--task-file` was given.
     """
     task = str(getattr(args, "task", "") or "").strip()
+    path = getattr(args, "task_file", None)
+    if not task and not path:
+        paths = getattr(args, "paths", None)
+        if isinstance(paths, str):
+            paths = [paths]
+        paths = list(paths or [])
+        if len(paths) == 1:
+            candidate = str(paths[0]).strip()
+            if candidate and not Path(candidate).expanduser().exists():
+                task = candidate
+                root_arg = getattr(args, "root", None)
+                args.paths = ([str(Path(root_arg).expanduser().resolve())]
+                              if root_arg else ["."])
+        if not task and not sys.stdin.isatty():
+            try:
+                task = sys.stdin.read().strip()
+            except OSError:
+                task = ""
     if task:
         args.task = task
         return None
-    path = getattr(args, "task_file", None)
     if not path:
-        print("ERROR: `ask` needs a task: pass -t TEXT or --task-file PATH.",
+        print("ERROR: `ask` needs a task: pass -t TEXT, --task-file PATH, a "
+              "positional prompt, or pipe the prompt on stdin.",
               file=sys.stderr)
         return 2
     try:
@@ -212,6 +235,17 @@ def _tr_checkpoints(tr) -> tuple[str, str]:
             str(getattr(tr, "pre_checkpoint_id", "") or ""))
 
 
+def _cancel_client(locals_ref) -> None:
+    """Best-effort `client.cancel()` after Ctrl-C so a streamed request stops."""
+    client = (locals_ref or {}).get("client")
+    cancel = getattr(client, "cancel", None)
+    if callable(cancel):
+        try:
+            cancel()
+        except Exception:
+            pass
+
+
 class _SessionMirror:
     """Incremental SessionStore transcript for one CLI run (BUG-5106/5107).
 
@@ -243,13 +277,33 @@ class _SessionMirror:
         try:
             from .. import session_store
             self.store = session_store.SessionStore(self.root)
-            sess = self.store.create_session(title=self._title(), mode=self.mode)
+            sess = self.store.create_session(
+                title=self._title() or (self.mode if self.mode != "ask"
+                                         else "session"),
+                mode=self.mode)
             self.session_id = sess.session_id
-            turn = self.store.append_turn(self.session_id, "user", self.task)
-            self.user_turn_id = turn.turn_id
+            if self.task.strip():
+                turn = self.store.append_turn(self.session_id, "user", self.task)
+                self.user_turn_id = turn.turn_id
         except Exception:
             self.close()
         return self
+
+    def new_user_turn(self, text: str) -> None:
+        """Start the next user turn in the same session (interactive chat).
+
+        `_seen_assistant` is reset so two identical assistant replies on
+        different turns are never de-duplicated away.
+        """
+        self.task = str(text or "")
+        if self.store is None or not self.task.strip():
+            return
+        self._seen_assistant.clear()
+        try:
+            turn = self.store.append_turn(self.session_id, "user", self.task)
+            self.user_turn_id = turn.turn_id
+        except Exception:
+            pass
 
     def __enter__(self) -> "_SessionMirror":
         return self.start()
@@ -542,7 +596,8 @@ def _install_tty_broker(args, cfg) -> None:
     if approval == "never" or bool(getattr(cfg, "_unattended", False)):
         return
     if args.cmd == "ask" and (getattr(args, "json", False)
-                              or getattr(args, "jsonl", False)):
+                              or getattr(args, "jsonl", False)
+                              or getattr(args, "print_mode", False)):
         return
     _cli_broker_prev = security.permission_handler()
     _cli_broker = _CliTtyBroker(cfg, lang=str(getattr(cfg, "language", "en") or "en"))
@@ -582,7 +637,11 @@ def _main(argv=None) -> int:
         args.setup = False
         args.reference = False
         args.upgrade = False
-        args.dry_run = False
+        # Preserve an explicit `pdc doctor --fix --dry-run`; the config
+        # surface's own --dry-run stays False unless the user asked for it.
+        args.dry_run = bool(getattr(args, "dry_run", False))
+        if not hasattr(args, "fix"):
+            args.fix = False
     if getattr(args, "safe_mode", False):
         print(i18n.t("cli.safe_mode.notice"), file=sys.stderr)
     # `pdc recipe list|show` (and any --dry-run) is offline; a real run
@@ -665,6 +724,11 @@ def _main(argv=None) -> int:
         from .. import rpc as rpc_mod
         print(json.dumps(rpc_mod.describe(), indent=2))
         return 0
+
+    # `pdc index scope ...` is pure local scope management: no config, model
+    # or index needed. WP-9013 owns the tree/rules implementation.
+    if getattr(args, "index_scope", False):
+        return _cmd_index_scope(args, _root(args))
 
     # Early offline dispatch (WP-8203b): these commands need no config, model
     # or index. Recovery is a local journal operation (even the preview must
@@ -779,7 +843,7 @@ def _main(argv=None) -> int:
                 f"     with:  pedacito index {root}\n"
                 f"  2. then run: pedacito explain {root} -q \"your question\"\n",
                 file=sys.stderr)
-            return 0
+            return 2
 
     # `config --upgrade` edits one file and needs no model, hardware or even a
     # parseable existing config (it validates and reports that itself). Run it
@@ -875,6 +939,14 @@ def _main(argv=None) -> int:
         code = _resolve_ask_task(args)
         if code is not None:
             return code
+        if getattr(args, "print_mode", False):
+            # -p/--print: clean, script-friendly output. Quiet the telemetry
+            # ribbon and never open the review page or a permission prompt.
+            args.quiet = True
+            args.review = False
+            args.no_review = True
+            if hasattr(args, "review_plan"):
+                args.review_plan = False
 
     # WP-9010 (CLI-03): apply the --allow-shell/--allow-write/--permission-mode/
     # --approval-policy overrides, then install the interactive TTY broker for
@@ -894,6 +966,26 @@ def _main(argv=None) -> int:
         if args.cmd == "tui":
             from .. import tui as tui_mod
             root = _root(args)
+            resume_ref = getattr(args, "resume", None)
+            if resume_ref:
+                from .. import checkpoint as _cp
+                resume_context = _resume_from_session_store(
+                    root, "tui", str(resume_ref or "latest"))
+                if not resume_context:
+                    cp = (_cp.latest(root, "tui") or _cp.latest(root, "chat")
+                          or _cp.latest(root, "ask"))
+                    if cp is not None:
+                        resume_context = _cp.render(cp)
+                if resume_context:
+                    task = str(getattr(args, "task", "") or "")
+                    args.task = (resume_context + "\n\nNEW TASK\n" + task
+                                 if task else resume_context)
+                else:
+                    print("No prior TUI/chat session to resume.",
+                          file=sys.stderr)
+            if getattr(args, "yes", False):
+                cfg.review = False
+                cfg._tui_auto_yes = True
             try:
                 cli_images = _load_cli_images(args)
             except (OSError, ValueError) as e:
@@ -1526,6 +1618,7 @@ def _main(argv=None) -> int:
             try:
                 outcome = run(ask_task)
             except KeyboardInterrupt:
+                _cancel_client(locals_ref)
                 mirror.capture(getattr(agent, "_messages", None) or [])
                 if json_mode:
                     run_summary.update(events_mod.end_run())
@@ -1553,6 +1646,7 @@ def _main(argv=None) -> int:
             except (OSError, ValueError):
                 pass                 # checkpointing must not lose the task
             except KeyboardInterrupt:
+                _cancel_client(locals_ref)
                 mirror.capture(getattr(agent, "_messages", None) or [])
                 print("\nCancelled. Nothing further was applied; "
                       "`pedacito restore` undoes anything already written.",
@@ -1683,6 +1777,10 @@ def _main(argv=None) -> int:
             return code
 
         # chat: interactive loop with the index kept warm between tasks
+        try:
+            import readline  # noqa: F401  (arrow-key history/editing)
+        except ImportError:       # Windows without pyreadline: plain input
+            pass
         def banner():
             """One-line status shown at the start of a chat session."""
             bits = [f"model {cfg.model}"]
@@ -1693,6 +1791,13 @@ def _main(argv=None) -> int:
 
         print(f"Index is warm. {banner()}", file=sys.stderr)
         print("Type a task, or /help for commands.", file=sys.stderr)
+
+        # CORE-05: ONE durable SessionStore session for the whole interactive
+        # chat, instead of `store.create_session()` per turn (which split every
+        # prompt into its own session). `save_checkpoint` flushes each turn's
+        # assistant output into this same session via `locals_ref["mirror"]`.
+        mirror = _SessionMirror(root, "chat", "").start()
+        locals_ref["mirror"] = mirror
 
         while True:
             try:
@@ -1710,6 +1815,7 @@ def _main(argv=None) -> int:
                 cfg, client, agent = locals_ref["cfg"], locals_ref["client"], locals_ref["agent"]
                 continue
             try:
+                mirror.new_user_turn(task)
                 if steering.Steering.available() and cfg.allow_steering:
                     with steering.Steering() as steer:
                         locals_ref["cfg"]._steer = steer.queue
@@ -1734,6 +1840,7 @@ def _main(argv=None) -> int:
                       file=sys.stderr)
             except LLMError as e:
                 print(f"\nERROR: {e}", file=sys.stderr)
+        _close_session_mirror(locals_ref)
         if (sys.stdin.isatty() and sys.stdout.isatty()
                 and bool(getattr(cfg, "show_update_reminder", True))):
             reminder = update_mod.active_dev_reminder(

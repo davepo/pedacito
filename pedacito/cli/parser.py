@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import sys
 
 from .. import __version__, i18n
-from .specs import COMMAND_SPECS, _Marker
+from .specs import COMMAND_GROUPS, COMMAND_SPECS, _Marker
 
 __doc__ = """Command line interface: argument parsing and the pedacito subcommands.
 
@@ -323,14 +324,177 @@ def _add_spec_items(p, items, t, active_lang):
                                for k, v in kw.items()})
         elif kind == "sub":
             _, sub_kw, children = item
+            sub_kw = dict(sub_kw)
+            shadow = bool(sub_kw.pop("shadow", False))
             sub = p.add_subparsers(
                 **{k: _resolve_spec_value(v, t, active_lang)
                    for k, v in sub_kw.items()})
+            built = {}
             for child in children:
-                _build_subcommand(sub, child, t, active_lang)
+                built[child["name"]] = _build_subcommand(
+                    sub, child, t, active_lang)
+            if shadow:
+                # A shadow subparser is registered in `_actions` (so
+                # `--help` and the declarative drift guard see it) but is
+                # excluded from positional parsing. `parse_args` dispatches
+                # `<command> <subcommand> ...` to it explicitly, so a normal
+                # `pdc index .` keeps its historical positional behaviour.
+                sub._pedacito_shadow = True
+                shadows = getattr(p, "_pedacito_shadow_subs", None)
+                if shadows is None:
+                    shadows = {}
+                    p._pedacito_shadow_subs = shadows
+                shadows.update(built)
         else:
             group_kw = item[1] if len(item) > 1 else {}
             globals()[_GROUP_FUNCS[kind]](p, **group_kw)
+
+
+# Root-level options that take no command and may precede it.
+_ROOT_VALUE_OPTS = frozenset({"--lang"})
+_ROOT_FLAGS = frozenset({"--safe-mode", "--attach-daemon"})
+_HELP_FLAGS = frozenset({"-h", "--help", "--version"})
+
+
+def _command_position(argv: list[str]) -> int:
+    """Index of the first non-global token in `argv` (len when none)."""
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token in _ROOT_VALUE_OPTS:
+            i += 2
+            continue
+        if token.startswith("--lang=") or token in _ROOT_FLAGS:
+            i += 1
+            continue
+        break
+    return i
+
+
+def _default_subcommand() -> str:
+    """`tui` when the user has a config, else the guided `setup` wizard."""
+    try:
+        from pathlib import Path
+        from .. import config
+        return "tui" if Path(config.USER_CONFIG).exists() else "setup"
+    except Exception:
+        return "setup"
+
+
+class _GroupedHelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """Render `pdc --help` subcommands as titled sections (CLI-05)."""
+
+    def _format_action(self, action):
+        groups = getattr(action, "_pedacito_groups", None)
+        if not (isinstance(action, argparse._SubParsersAction) and groups):
+            return super()._format_action(action)
+        by_name = {choice.dest: choice for choice in action._choices_actions}
+        used: set[str] = set()
+        out: list[str] = []
+        for title, names in groups:
+            members = [by_name[name] for name in names if name in by_name]
+            if not members:
+                continue
+            out.append(f"\n{title}:\n")
+            for choice in members:
+                used.add(choice.dest)
+                out.append(self._format_action(choice))
+        rest = [choice for choice in action._choices_actions
+                if choice.dest not in used]
+        if rest:
+            out.append("\nOther Commands:\n")
+            out.extend(self._format_action(choice) for choice in rest)
+        return "".join(out)
+
+
+class _PedacitoArgumentParser(argparse.ArgumentParser):
+    """Top-level parser with the daily-driver launch and shadow subcommands."""
+
+    _pedacito_inject_default = False
+
+    def _get_positional_actions(self):
+        return [action for action in self._actions
+                if not action.option_strings
+                and not getattr(action, "_pedacito_shadow", False)]
+
+    def _subparsers_action(self):
+        for action in self._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                return action
+        return None
+
+    def _subcommand_names(self) -> set[str]:
+        sub = self._subparsers_action()
+        return set(getattr(sub, "_name_parser_map", {}) or {})
+
+    def _shadow_invocation(self, argv: list[str]):
+        """Split `<command> <subcommand> ...` for a registered shadow parser."""
+        pos = _command_position(argv)
+        if pos + 1 >= len(argv):
+            return None
+        sub = self._subparsers_action()
+        parser = getattr(sub, "_name_parser_map", {}).get(argv[pos])
+        child = getattr(parser, "_pedacito_shadow_subs", None) or {}
+        target = child.get(argv[pos + 1])
+        if target is None:
+            return None
+        return argv[:pos + 1], target, argv[pos + 2:]
+
+    def _detach_shadows(self):
+        saved = [a for a in self._actions
+                 if getattr(a, "_pedacito_shadow", False)]
+        if saved:
+            self._actions[:] = [a for a in self._actions
+                                if not getattr(a, "_pedacito_shadow", False)]
+            for group in self._action_groups:
+                group._group_actions[:] = [
+                    a for a in group._group_actions
+                    if not getattr(a, "_pedacito_shadow", False)]
+        return saved
+
+    def _reattach_shadows(self, saved) -> None:
+        if saved:
+            self._actions.extend(saved)
+            self._positionals._group_actions.extend(saved)
+
+    def format_help(self):
+        saved = self._detach_shadows()
+        try:
+            return super().format_help()
+        finally:
+            self._reattach_shadows(saved)
+
+    def format_usage(self):
+        saved = self._detach_shadows()
+        try:
+            return super().format_usage()
+        finally:
+            self._reattach_shadows(saved)
+
+    def parse_args(self, args=None, namespace=None):
+        argv = list(sys.argv[1:] if args is None else args)
+        shadow = self._shadow_invocation(argv)
+        if shadow is not None:
+            head, child, tail = shadow
+            # The head command keeps its own required positional (index needs
+            # a target); a harmless "." satisfies it and the scope handler
+            # ignores `paths`.
+            parsed = super().parse_args(head + ["."], namespace)
+            child_args = child.parse_args(tail)
+            vars(parsed).update(vars(child_args))
+            parsed.index_scope = True
+            return parsed
+        if (self._pedacito_inject_default
+                and not any(token in _HELP_FLAGS for token in argv)):
+            pos = _command_position(argv)
+            names = self._subcommand_names()
+            if pos >= len(argv):
+                # Bare `pdc` (or globals only): launch tui/setup instead of
+                # argparse's exit 2 + 85-command dump.
+                argv = argv + [_default_subcommand()]
+            elif argv[pos] not in names and not argv[pos].startswith("-"):
+                pass                 # argparse reports the invalid choice
+        return super().parse_args(argv, namespace)
 
 
 def _build_subcommand(sub, spec, t, active_lang):
@@ -342,6 +506,7 @@ def _build_subcommand(sub, spec, t, active_lang):
     if "aliases" in spec:
         kw["aliases"] = spec["aliases"]
     p = sub.add_parser(spec["name"], **kw)
+    p._pedacito_inject_default = False
     _add_spec_items(p, spec.get("args", []), t, active_lang)
     if "defaults" in spec:
         p.set_defaults(**spec["defaults"])
@@ -356,8 +521,9 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     i18n.set_current_lang(active_lang)
     t = lambda key, **kw: i18n.t(key, lang=active_lang, **kw)  # noqa: E731
     desc = t("cli.description") if active_lang == "es" else __doc__
-    ap = argparse.ArgumentParser(prog="pedacito", description=desc,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = _PedacitoArgumentParser(
+        prog="pedacito", description=desc,
+        formatter_class=_GroupedHelpFormatter)
     ap.add_argument("--version", action="version",
                     version=f"%(prog)s {__version__}",
                     help=t("cli.opt.version"))
@@ -368,11 +534,14 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                          "workspace sessions (off by default)")
     ap.add_argument("--safe-mode", action="store_true",
                     help=t("cli.opt.safe_mode"))
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND",
+                            title="Commands")
+    sub._pedacito_groups = COMMAND_GROUPS
 
     for spec in COMMAND_SPECS:
         _build_subcommand(sub, spec, t, active_lang)
 
+    ap._pedacito_inject_default = True
     return ap
 
 

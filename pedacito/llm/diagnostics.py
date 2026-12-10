@@ -69,10 +69,15 @@ CONNECT_HELP = """\
     only listens on 127.0.0.1 and a remote machine gets refused.
   - Ollama: it binds to 127.0.0.1 by default. Set OLLAMA_HOST=0.0.0.0 (or the
     machine's address) in its environment before starting it, then restart.
+  - Lemonade: the OpenAI-compatible endpoint defaults to port 8000 (some
+    builds use 13305), and it binds to loopback unless started with --host.
+  - llama-server (llama.cpp): its OpenAI-compatible endpoint defaults to
+    port 8080; pass --host 0.0.0.0 to accept connections from another machine.
   - If you're on a different machine from the server, check the URL and port
     in your config match where it's actually listening (LM Studio defaults to
-    port 1234 and Ollama to 11434, but any port works; `pedacito models scan`
-    finds a server wherever it listens)."""
+    port 1234, Ollama to 11434, Lemonade to 8000/13305 and llama-server to
+    8080, but any port works; `pedacito models scan` finds a server wherever
+    it listens)."""
 
 LOAD_HELP = """\
   The server found the model but could not load it. Usual causes, in order:

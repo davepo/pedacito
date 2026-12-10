@@ -653,6 +653,19 @@ that cap (it needs `price_*_per_mtok` set for the model). In the GUI footer,
 **KV Cache Hit %** shows how much of the prompt your local server reused, which
 is the number to watch if a long session starts feeling slow.
 
+### B2a. Onboard an existing repo (`pedacito init`)
+
+```bash
+pedacito init . --dry-run      # preview detections and files
+pedacito init . --yes          # write .pedacitoignore, AGENTS.md, .pedacito.toml
+pedacito doctor --fix          # repair stale pins, cards, locks and git exclude
+```
+
+`pdc init` detects the languages, test runner and linter, verifies the test command,
+registers Pedacito artifacts in `.git/info/exclude` (never `.gitignore`), and drafts a
+concise `AGENTS.md`. It never overwrites an existing `AGENTS.md` or `.pedacito.toml`
+without `--force`.
+
 ### B2b. Generate an image (`pedacito image`)
 
 ```bash

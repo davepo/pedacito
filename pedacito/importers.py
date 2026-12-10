@@ -5,19 +5,25 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from . import fileio, safety, security
 
-IMPORTER_SOURCES = ("claude", "opencode", "pi", "cursor")
+IMPORTER_SOURCES = ("claude", "opencode", "pi", "cursor", "mcp")
 _ALLOWED_PEDACITO_TARGETS = (
     ".pedacito/instructions.md",
     ".pedacito/imported_hooks.toml.example",
+    ".pedacito/mcp_servers.toml.example",
 )
 _ALLOWED_PEDACITO_DIRS = (".pedacito/commands", ".pedacito/rules",
                           ".pedacito/skills")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SECRET_ENV_RE = re.compile(
+    r"(?i)(TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|PRIVATE)")
+_MCP_TARGET = ".pedacito/mcp_servers.toml.example"
+_MCP_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 @dataclass(frozen=True)
@@ -77,6 +83,138 @@ def _files(root: Path, rel_dir: str, suffix: str | None = None
     return found, blocked
 
 
+def _desktop_config_path() -> Path | None:
+    """The Claude Desktop config location for this OS (read-only source)."""
+    home = Path.home()
+    if os.name == "nt":
+        base = os.environ.get("APPDATA")
+        if base:
+            return Path(base) / "Claude" / "claude_desktop_config.json"
+        return home / "AppData" / "Roaming" / "Claude" \
+            / "claude_desktop_config.json"
+    if sys.platform == "darwin":
+        return home / "Library" / "Application Support" / "Claude" \
+            / "claude_desktop_config.json"
+    return home / ".config" / "Claude" / "claude_desktop_config.json"
+
+
+def _mcp_config_candidate(root: Path, source: str) -> str:
+    """First existing MCP config for a source (absolute path when outside)."""
+    names: list[str] = []
+    if source in ("claude", "mcp"):
+        names += [".mcp.json", "claude_desktop_config.json"]
+    if source in ("opencode", "mcp"):
+        names += ["opencode.json"]
+    for name in names:
+        candidate = root / name
+        if candidate.is_file() and not security.is_sensitive_path(candidate):
+            return name
+    if source in ("claude", "mcp"):
+        desktop = _desktop_config_path()
+        if desktop is not None and desktop.is_file():
+            try:
+                return str(desktop.resolve())
+            except OSError:
+                return str(desktop)
+    return ""
+
+
+def _mcp_servers_payload(data) -> dict:
+    """Extract {server_name: body} from the common MCP config shapes."""
+    if not isinstance(data, dict):
+        return {}
+    for key in ("mcpServers", "mcp_servers", "servers"):
+        if isinstance(data.get(key), dict):
+            return data[key]
+    mcp = data.get("mcp")
+    if isinstance(mcp, dict):
+        if isinstance(mcp.get("servers"), dict):
+            return mcp["servers"]
+        return {name: body for name, body in mcp.items()
+                if isinstance(body, dict)}
+    return {}
+
+
+def _normalise_mcp_body(body: dict) -> dict | None:
+    """Normalise Claude/OpenCode MCP entries to command/args/url/env."""
+    if not isinstance(body, dict):
+        return None
+    command = body.get("command")
+    args = body.get("args") or body.get("arguments") or []
+    if isinstance(command, (list, tuple)):
+        parts = [str(part) for part in command]
+        command, args = (parts[0] if parts else ""), (parts[1:] if parts else [])
+    command = str(command or "").strip()
+    if not isinstance(args, (list, tuple)):
+        args = [args] if str(args).strip() else []
+    args = [str(arg) for arg in args]
+    url = str(body.get("url") or body.get("serverUrl")
+              or body.get("server_url") or "").strip()
+    env = body.get("env") or body.get("environment") or {}
+    if not isinstance(env, dict):
+        env = {}
+    if not command and not url:
+        return None
+    return {"command": command, "args": args, "url": url,
+            "env": {str(k): str(v) for k, v in env.items()}}
+
+
+def _toml_str(value) -> str:
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _mcp_servers_toml(text: str, source: str) -> str:
+    """Convert an MCP config into clean [mcp_servers.<name>] tables.
+
+    Inline secret env values are never copied: the key stays with an empty
+    value and a note to set it in the environment. Every imported server is
+    `trusted = false` until the user reviews and trusts it.
+    """
+    data = json.loads(text)
+    servers = _mcp_servers_payload(data)
+    lines = [
+        f"# MCP servers imported from {Path(source).name} by `pdc import`.",
+        "# UNTRUSTED: review every command, then run `pdc trust` (project)",
+        "# before Pedacito will execute them. Secret env values are blanked;",
+        "# supply them through your shell or `pdc config --keys`.",
+        "",
+    ]
+    written = 0
+    seen: set[str] = set()
+    for raw_name, body in servers.items():
+        name = _MCP_NAME_RE.sub("_", str(raw_name).strip()).strip("._-")
+        if not name or name in seen:
+            continue
+        spec = _normalise_mcp_body(body)
+        if spec is None:
+            continue
+        seen.add(name)
+        written += 1
+        lines.append(f"[mcp_servers.{name}]")
+        if spec["command"]:
+            lines.append(f"command = {_toml_str(spec['command'])}")
+        if spec["args"]:
+            lines.append("args = [" + ", ".join(
+                _toml_str(arg) for arg in spec["args"]) + "]")
+        if spec["url"]:
+            lines.append(f"url = {_toml_str(spec['url'])}")
+        lines.append("trusted = false")
+        lines.append("enabled = true")
+        if spec["env"]:
+            lines.append("")
+            lines.append(f"[mcp_servers.{name}.env]")
+            for key, value in spec["env"].items():
+                if not _SECRET_ENV_RE.search(key) and not safety.has_secret(value):
+                    lines.append(f"{key} = {_toml_str(value)}")
+                else:
+                    lines.append(
+                        f"{key} = \"\"  # set {key} in your environment")
+        lines.append("")
+    if not written:
+        raise ValueError("no MCP servers found in the config")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def _map_source(root: Path, source: str
                 ) -> tuple[list[tuple[str, str, str]], list[tuple[str, str]]]:
     """Return (source, target, kind) rows and source paths that are blocked."""
@@ -125,10 +263,20 @@ def _map_source(root: Path, source: str
                                      "hook"))
                 except (OSError, ValueError, TypeError) as exc:
                     blocked.append((rel, f"could not parse hooks: {exc}"))
+        mcp_source = _mcp_config_candidate(root, "claude")
+        if mcp_source:
+            rows.append((mcp_source, _MCP_TARGET, "mcp"))
     elif source == "opencode":
         add_file("AGENTS.md", ".pedacito/instructions.md", "instruction")
         add_tree(".opencode/commands", ".pedacito/commands", "command", ".md")
         add_tree(".opencode/skills", ".pedacito/skills", "skill")
+        mcp_source = _mcp_config_candidate(root, "opencode")
+        if mcp_source:
+            rows.append((mcp_source, _MCP_TARGET, "mcp"))
+    elif source == "mcp":
+        mcp_source = _mcp_config_candidate(root, "mcp")
+        if mcp_source:
+            rows.append((mcp_source, _MCP_TARGET, "mcp"))
     elif source == "pi":
         add_tree(".pi/prompts", ".pedacito/commands", "command", ".md")
         add_tree(".pi/skills", ".pedacito/skills", "skill")
@@ -275,6 +423,29 @@ def _cursor_rule(text: str) -> str:
     return "---\n" + converted + text[end:]
 
 
+def _resolve_source(project: Path, item: ImportItem
+                    ) -> tuple[Path | None, str]:
+    """Resolve an import source, allowing only the Claude Desktop config from
+    outside the project (read-only), everything else stays path-contained."""
+    raw = Path(item.source_path)
+    if item.kind == "mcp" and raw.is_absolute():
+        desktop = _desktop_config_path()
+        allowed = set()
+        if desktop is not None:
+            try:
+                allowed.add(desktop.resolve())
+            except OSError:
+                pass
+        try:
+            resolved = raw.resolve()
+        except OSError as exc:
+            return None, str(exc)
+        if resolved not in allowed:
+            return None, "external MCP source is not an approved location"
+        return resolved, ""
+    return _safe(project, item.source_path)
+
+
 def apply_import(root: Path, plan: ImportPlan, *, overwrite: bool = False) -> dict:
     """Write safe plan items; existing files are preserved unless opted in."""
     project = Path(root).expanduser().resolve()
@@ -305,7 +476,7 @@ def apply_import(root: Path, plan: ImportPlan, *, overwrite: bool = False) -> di
                 f"{item.target_path}: unknown import action {item.action!r}")
             continue
 
-        source, source_error = _safe(project, item.source_path)
+        source, source_error = _resolve_source(project, item)
         target, target_error = _safe(project, item.target_path)
         if source_error or source is None or not source.is_file():
             reason = source_error or "source file is missing"
@@ -344,6 +515,12 @@ def apply_import(root: Path, plan: ImportPlan, *, overwrite: bool = False) -> di
             content = fileio.read_text(source)
             if item.kind == "hook":
                 content = _hook_proposal(content)
+            elif item.kind == "mcp":
+                content = _mcp_servers_toml(content, item.source_path)
+            elif item.kind == "command":
+                # Custom slash prompts are user text; never persist a secret
+                # found inside one.
+                content = safety.scrub(content)
             elif item.kind == "rule" and item.source_path.casefold().endswith(
                     ".mdc"):
                 content = _cursor_rule(content)
