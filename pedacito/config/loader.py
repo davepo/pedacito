@@ -544,6 +544,57 @@ def _drop_user_only(path: Path, settings: dict, root,
     return {k: v for k, v in settings.items() if k not in USER_ONLY_FIELDS}
 
 
+_missing_credential_warned: set[str] = set()
+
+
+def _resolve_named_credential(cfg) -> None:
+    """Resolve ``cfg.api_key_ref`` from the USER-level ``[credentials.<id>]``
+    table into ``api_key_env`` / ``api_key_keyring`` / ``billing_mode``.
+
+    Precedence for the effective key (WP-9012 / F-04): an explicit
+    ``api_key_env`` (a non-default source) beats everything; otherwise
+    ``api_key_ref`` beats a direct ``api_key_keyring`` and the inline
+    ``api_key`` (whose plaintext lint stays active -- this never writes a
+    literal key). The named credential's ``billing_mode`` labels the slot for
+    spend telemetry and the per-credential rate-limit cooldown scope.
+    """
+    ref = str(getattr(cfg, "api_key_ref", "") or "").strip()
+    if not ref:
+        return
+    credentials = getattr(cfg, "credentials", None) or {}
+    spec = credentials.get(ref)
+    if not isinstance(spec, dict):
+        if ref not in _missing_credential_warned:
+            _missing_credential_warned.add(ref)
+            print(
+                f"[config warning] api_key_ref names credential slot {ref!r}, "
+                "but no [credentials." + ref + "] table exists in the user "
+                "config; the inline api_key / api_key_keyring still apply.",
+                file=sys.stderr)
+        return
+    # An explicit api_key_env (config, --config, profile, or PEDACITO_API_KEY_ENV)
+    # wins over the named slot; otherwise the slot resolves it.
+    if cfg.sources.get("api_key_env", "default") == "default":
+        env = str(spec.get("api_key_env") or "").strip()
+        kr = str(spec.get("api_key_keyring") or "").strip()
+        if env:
+            cfg.api_key_env = env
+            cfg.sources["api_key_env"] = f"credential {ref!r}"
+        elif kr:
+            # api_key_ref beats a directly-set api_key_keyring too.
+            cfg.api_key_keyring = kr
+            cfg.sources["api_key_keyring"] = f"credential {ref!r}"
+    billing = str(spec.get("billing_mode") or "").strip().lower()
+    if billing in ("payg", "token_plan", "coding_plan", "free"):
+        cfg.billing_mode = billing
+        cfg.sources["billing_mode"] = f"credential {ref!r}"
+    try:
+        from .. import providers as _providers
+        cfg._rate_limit_scope = _providers.rate_limit_scope(cfg)
+    except Exception:
+        pass
+
+
 def load(root: Path | None = None, explicit: Path | None = None,
          use_env: bool = True, profile: str | None = None,
          require_hardware: bool = True, warn_budgets: bool = True,
@@ -727,6 +778,12 @@ def load(root: Path | None = None, explicit: Path | None = None,
     if cfg.sources.get("thinking_level", "default") != "default":
         if cfg.sources.get("disable_thinking", "default") == "default":
             cfg.disable_thinking = (cfg.thinking_level == "off")
+
+    # WP-9012 (F-04): resolve the named credential slot into api_key_env /
+    # api_key_keyring / billing_mode. Precedence: an explicit api_key_env wins,
+    # then api_key_ref, then api_key_keyring, then inline api_key. Runs after
+    # env vars so PEDACITO_API_KEY_ENV still beats a named slot.
+    _resolve_named_credential(cfg)
 
     # Tiered local MoE servers (Strata/Avalon) reason before they answer:
     # floor their output budgets and pin one stream. Hosted APIs with a

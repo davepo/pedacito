@@ -251,3 +251,76 @@ def resolve_api_key(
     if is_keyring_ref(raw_key):
         return resolve_keyring_ref(raw_key, allow_bare=False)
     return raw_key
+
+
+# ---------------------------------------------------------------- named slots
+# WP-9012 (F-04): labeled, per-provider credential slots. Each lives under the
+# `pedacito` keyring service with an account derived from its id, so a named
+# credential can never collide with an MCP-oauth or profile entry, and is never
+# read from or written to a foreign OS keychain service.
+
+_CREDENTIAL_ACCOUNT_PREFIX = "credential:"
+
+
+def credential_keyring_account(cred_id: str) -> str:
+    """The OS keyring account (under service ``"pedacito"``) for a named slot."""
+    return _CREDENTIAL_ACCOUNT_PREFIX + str(cred_id or "").strip()
+
+
+def store_named_credential(cred_id: str, secret: str) -> str:
+    """Store a named credential's secret in the OS keyring (service
+    ``"pedacito"``). Returns the keyring account used. The secret value is
+    never written to a config file."""
+    account = credential_keyring_account(cred_id)
+    set_secret(DEFAULT_SERVICE, account, str(secret or ""))
+    return account
+
+
+def resolve_named_credential(cred_id: str, spec: dict | None = None) -> str:
+    """Resolve a named credential's secret value (never logged or returned in
+    lists). ``spec`` is the optional ``[credentials.<id>]`` body: an
+    ``api_key_env`` wins, then an explicit ``api_key_keyring`` account, then
+    the canonical ``credential:<id>`` account. Returns ``""`` when unset."""
+    spec = spec if isinstance(spec, dict) else {}
+    env = str(spec.get("api_key_env") or "").strip()
+    if env:
+        return os.environ.get(env, "")
+    kr = str(spec.get("api_key_keyring") or "").strip()
+    if kr:
+        return resolve_keyring_ref(kr, allow_bare=True)
+    return get_secret(DEFAULT_SERVICE, credential_keyring_account(cred_id))
+
+
+def delete_named_credential(cred_id: str) -> None:
+    """Delete a named credential's secret from the OS keyring (missing is ok)."""
+    delete_secret(DEFAULT_SERVICE, credential_keyring_account(cred_id))
+
+
+def list_named_credentials(credentials=None) -> list[dict]:
+    """Status for each named credential slot: ``kind`` is one of ``"keyring"``,
+    ``"env"``, ``"missing"`` (plus ``env`` carries the variable name). Secret
+    values are NEVER included."""
+    credentials = credentials if isinstance(credentials, dict) else {}
+    rows: list[dict] = []
+    for cred_id in sorted(str(k) for k in credentials):
+        spec = credentials[cred_id]
+        spec = spec if isinstance(spec, dict) else {}
+        env = str(spec.get("api_key_env") or "").strip()
+        row = {
+            "id": cred_id,
+            "provider": str(spec.get("provider") or ""),
+            "label": str(spec.get("label") or ""),
+            "billing_mode": str(spec.get("billing_mode") or "payg"),
+            "env": env,
+            "kind": "missing",
+        }
+        if env:
+            row["kind"] = "env" if os.environ.get(env) else "missing_env"
+        else:
+            try:
+                if get_secret(DEFAULT_SERVICE, credential_keyring_account(cred_id)):
+                    row["kind"] = "keyring"
+            except SecretStoreError:
+                row["kind"] = "missing"
+        rows.append(row)
+    return rows

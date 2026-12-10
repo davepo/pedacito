@@ -8,7 +8,9 @@ cloud dependency, no network call at import time.
 
 from __future__ import annotations
 
+import getpass
 import platform
+import re
 import shutil
 import sys
 from dataclasses import asdict, dataclass
@@ -534,6 +536,191 @@ def _write_setup_config(
     return True, profile_name, ""
 
 
+def _hosted_presets() -> tuple[dict, ...]:
+    """The hosted-provider quick-add catalog (one source of truth: the GUI's
+    presets), plus a `custom` entry for any OpenAI-compatible endpoint."""
+    try:
+        from . import providers as providers_mod
+        presets = list(providers_mod.provider_presets())
+    except Exception:
+        presets = []
+    return tuple(presets)
+
+
+def _prompt_hosted_provider(ask_fn) -> dict:
+    """Interactive step-1 Hosted Provider onboarding (CLI-02 / F-04): pick a
+    provider preset (DeepSeek, Gemini, Anthropic, OpenAI, Qwen/DashScope,
+    OpenRouter, or a custom OpenAI-compatible URL), a model, and an
+    `api_key_env` or OS keyring credential slot -- never asking for GPU VRAM."""
+    presets = _hosted_presets()
+    print("Hosted API providers:", file=sys.stdout)
+    for i, p in enumerate(presets, 1):
+        print(f"  {i}) {p['label']}  ({p['base_url']})", file=sys.stdout)
+    custom_idx = len(presets) + 1
+    print(f"  {custom_idx}) Custom OpenAI-compatible endpoint", file=sys.stdout)
+    ans = str(ask_fn(
+        f"Choose a provider [1-{custom_idx}, default 1]: ") or "1").strip()
+    preset: dict = {}
+    if ans.isdigit() and 1 <= int(ans) <= len(presets):
+        preset = presets[int(ans) - 1]
+    elif ans and ans != str(custom_idx):
+        preset = {"id": str(ans).strip().lower(), "label": str(ans).strip(),
+                  "base_url": "", "api_key_env": "", "model": ""}
+
+    base_url = str(preset.get("base_url") or "")
+    if not base_url:
+        base_url = str(ask_fn(
+            "API base URL (e.g. https://api.example.com/v1): ") or "").strip()
+        if not base_url:
+            raise config.ConfigError("A hosted provider needs a base URL.")
+    model_default = str(preset.get("model")
+                        or (preset.get("models") or [""])[0] or "")
+    model_prompt = f"Model name [{model_default}]: " if model_default \
+        else "Model name: "
+    model = str(ask_fn(model_prompt) or "").strip() or model_default
+    if not model:
+        raise config.ConfigError("A hosted provider needs a model id.")
+
+    provider = str(preset.get("provider") or preset.get("id") or "").strip()
+    env_hint = str(preset.get("api_key_env") or "").strip()
+    env_prompt = "Env var holding the API key (blank = store in the OS keyring)"
+    if env_hint:
+        env_prompt += f" [{env_hint}]"
+    env = str(ask_fn(env_prompt + ": ") or "").strip()
+    keyring = ""
+    cred_id = ""
+    credential: dict | None = None
+    if env:
+        pass
+    else:
+        # OS keyring path: prompt for the secret (never echo it) and record a
+        # named credential slot so the key never lands in config.toml.
+        from . import secrets_store
+        try:
+            secret = getpass.getpass("Paste the API key (input hidden): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            secret = ""
+        if not secret:
+            raise config.ConfigError("No API key entered; storage cancelled.")
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", model).strip("_").lower() or "default"
+        cred_id = f"{provider or 'custom'}:{slug}"
+        try:
+            keyring = secrets_store.store_named_credential(cred_id, secret)
+        except secrets_store.SecretStoreError as exc:
+            raise config.ConfigError(
+                f"Could not store the key in the OS keyring: {exc}. "
+                "Install `pedacito[keyring]` or re-run and give an env var.")
+        credential = {
+            "id": cred_id,
+            "spec": {
+                "provider": provider,
+                "label": str(preset.get("label") or provider),
+                "api_key_keyring": keyring,
+                "billing_mode": "payg",
+            },
+        }
+
+    return {
+        "base_url": base_url,
+        "model": model,
+        "provider": provider,
+        "api_key_env": env,
+        "api_key_ref": cred_id or "",
+        "credential": credential,
+    }
+
+
+def _write_hosted_config(
+    target: Path,
+    *,
+    base_url: str,
+    model: str,
+    provider: str,
+    api_key_env: str,
+    api_key_ref: str,
+    credential: dict | None,
+) -> tuple[bool, str, str]:
+    """Write a hosted provider profile (NO ``vram_gb``) and, for the keyring
+    path, a ``[credentials.<id>]`` table plus ``api_key_ref``. Returns
+    (ok, profile_name, error)."""
+    try:
+        existing = (target.read_text(encoding="utf-8-sig")
+                    if target.is_file() else "")
+    except OSError as exc:
+        return False, "", f"Cannot read {target.as_posix()}: {exc}"
+
+    entry = {
+        "base_url": base_url,
+        "model": model,
+        "tier": "hosted",
+    }
+    if provider:
+        entry["provider"] = provider
+    if api_key_env:
+        entry["api_key_env"] = api_key_env
+    elif api_key_ref:
+        entry["api_key_ref"] = api_key_ref
+
+    if not existing.strip():
+        text = config.TEMPLATE
+        sample = (
+            '[profiles.default]\n'
+            '# The fallback profile. Replace these with your server and model.\n'
+            'base_url = "http://localhost:1234/v1"\n'
+            'model    = "google/gemma-3-27b"\n'
+        )
+        lines = [
+            "[profiles.default]",
+            f"base_url = {config_editor.literal(base_url)}",
+            f"model    = {config_editor.literal(model)}",
+            'tier     = "hosted"',
+        ]
+        if provider:
+            lines.append(f"provider = {config_editor.literal(provider)}")
+        if api_key_env:
+            lines.append(f"api_key_env = {config_editor.literal(api_key_env)}")
+        elif api_key_ref:
+            lines.append(f"api_key_ref = {config_editor.literal(api_key_ref)}")
+        if sample in text:
+            text = text.replace(sample, "\n".join(lines) + "\n", 1)
+            text = text.replace('# default_profile = ""', 'default_profile = "default"', 1)
+            profile_name = "default"
+        else:
+            text = config_editor.upsert_profiles(text, [entry])
+            _flat, profiles = config_editor.validate_text(text, target.as_posix())
+            profile_name = next(iter(profiles), "default")
+    else:
+        text = config_editor.upsert_profiles(existing, [entry])
+        _flat, profiles = config_editor.validate_text(text, target.as_posix())
+        profile_name = "default"
+        for pname, body in profiles.items():
+            if str(body.get("model") or "") == model \
+                    and str(body.get("base_url") or "") == base_url:
+                profile_name = pname
+                break
+
+    if credential and isinstance(credential, dict) and credential.get("id"):
+        text = config_editor._set_table_values(
+            text, ("credentials", str(credential["id"])),
+            dict(credential.get("spec") or {}))
+
+    try:
+        config_editor.validate_text(text, target.as_posix())
+    except config.ConfigError as exc:
+        return False, "", f"Generated config invalid: {exc}"
+
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            backup = target.with_name(target.name + ".bak")
+            backup.write_bytes(target.read_bytes())
+        fileio.write_bytes(target, text.encode("utf-8"))
+    except OSError as exc:
+        return False, "", f"Failed to write {target.as_posix()}: {exc}"
+
+    return True, profile_name, ""
+
+
 def _calibrate_and_smoke(
     *,
     base_url: str,
@@ -611,6 +798,37 @@ def _calibrate_and_smoke(
     return cal_info, smoke_info
 
 
+def _announce_interactive(hw: HardwareProbe,
+                          recs: tuple[ModelRecommendation, ...],
+                          running: tuple[dict, ...],
+                          out=None) -> None:
+    """Print detected hardware, runtimes, running servers and the numbered
+    tier/model choices BEFORE any prompt, so an interactive user actually sees
+    the [1-N] options before being asked (CLI-02)."""
+    out = out or sys.stdout
+
+    def say(s=""):
+        print(s, file=out)
+
+    say("Detected hardware:")
+    say(f"  OS      : {hw.os_name} / {hw.arch}")
+    say(f"  RAM     : {hw.ram_gb:.1f} GB")
+    vram = "unknown" if hw.vram_gb is None else f"{hw.vram_gb:.1f} GB"
+    say(f"  VRAM    : {vram} (source: {hw.vram_source})")
+    say(f"  Disk    : {hw.disk_free_gb:.1f} GB free")
+    say(f"  Runtimes: {', '.join(hw.runtimes) or '(none detected on PATH)'}")
+    if running:
+        say("Running local model servers:")
+        for i, srv in enumerate(running, 1):
+            models = ", ".join(srv.get("models") or ()) or "(none listed)"
+            say(f"  {i}) {srv.get('label')}  {srv.get('base_url')}  ({models})")
+    say("\nRecommended local models (offline):")
+    for i, rec in enumerate(recs, 1):
+        say(f"  {i}) [{rec.tier}] {rec.model_id} ({rec.runtime}, {rec.quant}, "
+            f"ctx {rec.context_tokens}, {rec.expected_tok_s}) -- {rec.reason}")
+    say()
+
+
 def _prompt_interactive_choice(
     hw: HardwareProbe,
     recs: tuple[ModelRecommendation, ...],
@@ -630,6 +848,9 @@ def _prompt_interactive_choice(
         chosen_model = str(models[0])
         chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
         if len(models) > 1:
+            print(f"Models on {rt}:", file=sys.stdout)
+            for i, m in enumerate(models, 1):
+                print(f"  {i}) {m}", file=sys.stdout)
             ans = str(ask_fn(f"Select model on {rt} [1-{len(models)}, default 1 ({chosen_model})]: ") or "").strip()
             if ans.isdigit() and 1 <= int(ans) <= len(models):
                 chosen_model = str(models[int(ans) - 1])
@@ -639,6 +860,9 @@ def _prompt_interactive_choice(
                 chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
     else:
         default_idx = len(recs)
+        print("Recommended tiers:", file=sys.stdout)
+        for i, r in enumerate(recs, 1):
+            print(f"  {i}) {r.tier}: {r.model_id}", file=sys.stdout)
         ans = str(
             ask_fn(
                 f"Choose recommended tier [1-{len(recs)}, default {default_idx} ({default_rec.tier}: {default_rec.model_id})]: "
@@ -761,15 +985,32 @@ def run_setup(
         and (input_fn is not None or sys.stdin.isatty())
     )
 
-    if is_interactive and not yes and input_fn is not None:
-        chosen_rt, chosen_model, chosen_tier, base_url = _prompt_interactive_choice(
-            hw, recs, runtime, model, input_fn
-        )
-        running = _find_running_server(hw, chosen_rt)
-    elif is_interactive and not yes:
-        chosen_rt, chosen_model, chosen_tier, base_url = _prompt_interactive_choice(
-            hw, recs, runtime, model, input
-        )
+    hosted_setup: dict | None = None
+    if is_interactive and not yes:
+        ask_fn = input_fn if input_fn is not None else input
+        _announce_interactive(hw, recs, hw.running_servers)
+        ans = str(ask_fn(
+            "Choose setup type: [1] Local model server  "
+            "[2] Hosted API provider (default 1): ") or "1").strip()
+        if ans == "2":
+            try:
+                hosted_setup = _prompt_hosted_provider(ask_fn)
+            except config.ConfigError as exc:
+                return {
+                    "ok": False,
+                    "dry_run": False,
+                    "hardware": _hardware_dict(hw),
+                    "recommendations": [asdict(r) for r in recs],
+                    "error": str(exc),
+                }
+            chosen_rt = str(hosted_setup.get("provider") or "openai")
+            chosen_model = str(hosted_setup["model"])
+            chosen_tier = "hosted"
+            base_url = str(hosted_setup["base_url"])
+        else:
+            chosen_rt, chosen_model, chosen_tier, base_url = _prompt_interactive_choice(
+                hw, recs, runtime, model, ask_fn
+            )
         running = _find_running_server(hw, chosen_rt)
     else:
         if model:
@@ -797,10 +1038,15 @@ def run_setup(
         "model": chosen_model,
         "tier": chosen_tier,
         "base_url": base_url,
-        "vram_gb": _conservative_vram_gb(hw),
-        "vram_source": hw.vram_source,
         "config_path": target_cfg.as_posix(),
     }
+    if hosted_setup is not None:
+        selected["hosted"] = True
+        selected["api_key_env"] = str(hosted_setup.get("api_key_env") or "")
+        selected["api_key_ref"] = str(hosted_setup.get("api_key_ref") or "")
+    else:
+        selected["vram_gb"] = _conservative_vram_gb(hw)
+        selected["vram_source"] = hw.vram_source
 
     if dry_run:
         if offline_dir is not None:
@@ -953,14 +1199,25 @@ def run_setup(
     profile_name = ""
     cfg_err = ""
     if _ask_yes_no(f"Write configuration to {target_cfg.as_posix()}? [Y/n] ", default_yes=True):
-        cfg_written, profile_name, cfg_err = _write_setup_config(
-            target_cfg,
-            base_url=base_url,
-            model=chosen_model,
-            tier=chosen_tier,
-            vram_gb=_conservative_vram_gb(hw),
-            runtime=chosen_rt,
-        )
+        if hosted_setup is not None:
+            cfg_written, profile_name, cfg_err = _write_hosted_config(
+                target_cfg,
+                base_url=base_url,
+                model=chosen_model,
+                provider=str(hosted_setup.get("provider") or ""),
+                api_key_env=str(hosted_setup.get("api_key_env") or ""),
+                api_key_ref=str(hosted_setup.get("api_key_ref") or ""),
+                credential=hosted_setup.get("credential"),
+            )
+        else:
+            cfg_written, profile_name, cfg_err = _write_setup_config(
+                target_cfg,
+                base_url=base_url,
+                model=chosen_model,
+                tier=chosen_tier,
+                vram_gb=_conservative_vram_gb(hw),
+                runtime=chosen_rt,
+            )
     else:
         cfg_err = "user declined config write"
 
@@ -975,6 +1232,44 @@ def run_setup(
             "serve": serve_result,
             "config": {"written": False, "path": target_cfg.as_posix(), "error": cfg_err},
             "error": cfg_err,
+        }
+
+    # Declining the write is an explicit no-op (CLI-02): skip calibration and
+    # smoke, and report a nonzero "declined" status instead of a fake ok.
+    if cfg_err == "user declined config write":
+        return {
+            "ok": False,
+            "declined": True,
+            "dry_run": False,
+            "hardware": _hardware_dict(hw),
+            "recommendations": [asdict(r) for r in recs],
+            "selected": selected,
+            "pull": pull_result,
+            "serve": serve_result,
+            "config": {"written": False, "path": target_cfg.as_posix(),
+                       "error": cfg_err},
+            "error": cfg_err,
+        }
+
+    # A hosted provider has no local server to calibrate or smoke-test.
+    if hosted_setup is not None:
+        return {
+            "ok": True,
+            "dry_run": False,
+            "hardware": _hardware_dict(hw),
+            "recommendations": [asdict(r) for r in recs],
+            "selected": {**selected, "profile": profile_name},
+            "config": {
+                "written": cfg_written,
+                "path": target_cfg.as_posix(),
+                "profile": profile_name,
+                "hosted": True,
+                "error": cfg_err,
+            },
+            "calibration": {"ok": True, "skipped": True,
+                            "reason": "hosted provider"},
+            "smoke": {"ok": True, "skipped": True, "reason": "hosted provider"},
+            "router": router_cache_status(),
         }
 
     cal_info, smoke_info = _calibrate_and_smoke(
@@ -1056,6 +1351,8 @@ def format_setup_report(result: dict) -> str:
             step = result.get(key) or {}
             if step.get("argv"):
                 lines.append(f"  {key}: {' '.join(step['argv'])}  ({step.get('endpoint', '')})")
+    elif result.get("declined"):
+        lines.append("\nSetup declined: no configuration was written.")
     elif result.get("error"):
         lines.append(f"\nError: {result['error']}")
     else:

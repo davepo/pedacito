@@ -2479,11 +2479,96 @@ def _plaintext_key_lint(cfg) -> list[str]:
     return warns
 
 
+def _cmd_config_keys(args, cfg) -> int:
+    """`pdc config --keys` / `pdc config keys`: list, test and delete named
+    credential slots (F-04 / WP-9012). Never prints a secret value -- only
+    ``Keyring``, ``Env: VAR`` or ``Missing`` plus the billing mode."""
+    from .. import secrets_store
+
+    paths = [str(p) for p in (getattr(args, "paths", None) or [])
+             if str(p) not in (".", "")]
+    if paths and paths[0] == "keys":
+        paths = paths[1:]
+    action = paths[0] if paths else "list"
+    cred_id = paths[1] if len(paths) > 1 else ""
+
+    credentials = getattr(cfg, "credentials", None) or {}
+
+    if action in ("list", "ls"):
+        rows = secrets_store.list_named_credentials(credentials)
+        if not rows:
+            print("No named credential slots configured.")
+            print("Add [credentials.<id>] tables to your user config, or store")
+            print("a key in Settings -> Providers & API Keys.")
+            ref = str(getattr(cfg, "api_key_ref", "") or "").strip()
+            if ref:
+                print(f"  (the active profile references {ref!r}, which is "
+                      "not defined in [credentials].)")
+            return 0
+        width = max(len(r["id"]) for r in rows)
+        for r in rows:
+            if r["kind"] == "keyring":
+                status = "Keyring"
+            elif r["kind"] == "env":
+                status = f"Env: {r['env']}"
+            elif r["kind"] == "missing_env":
+                status = f"Env: {r['env']} (unset)"
+            else:
+                status = "Missing"
+            label = f"  ({r['label']})" if r.get("label") else ""
+            print(f"  {r['id']:<{width}}  {status:<22}  "
+                  f"billing={r.get('billing_mode') or 'payg'}{label}")
+        return 0
+
+    if action in ("test", "check"):
+        if not cred_id:
+            print("ERROR: name a credential to test, e.g. "
+                  "`pdc config keys test deepseek:coding_plan`", file=sys.stderr)
+            return 2
+        spec = credentials.get(cred_id)
+        if not isinstance(spec, dict):
+            print(f"ERROR: no credential named {cred_id!r} in the user config.",
+                  file=sys.stderr)
+            return 2
+        try:
+            key = secrets_store.resolve_named_credential(cred_id, spec)
+        except secrets_store.SecretStoreError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        if not key:
+            print(f"{cred_id}: Missing (no keyring value and no env var set).")
+            return 1
+        print(f"{cred_id}: OK -- the credential resolves (value hidden).")
+        return 0
+
+    if action in ("rm", "delete", "remove"):
+        if not cred_id:
+            print("ERROR: name a credential to delete, e.g. "
+                  "`pdc config keys rm deepseek:coding_plan`", file=sys.stderr)
+            return 2
+        try:
+            secrets_store.delete_named_credential(cred_id)
+        except secrets_store.SecretStoreError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(f"Deleted the keyring secret for {cred_id!r} "
+              "(the [credentials.<id>] table, if any, stays in the user config).")
+        return 0
+
+    print(f"ERROR: unknown action {action!r} (list, test, rm)", file=sys.stderr)
+    return 2
+
+
 def _cmd_config(args, cfg) -> int:
     """`pedacito config`: write a starter (--init) or the reference template,
     else show each resolved setting and its origin; --check also tests the
     server connection and model, --doctor additionally probes which
     structured-output modes the server supports."""
+    # `pdc config --keys` / `pdc config keys`: named credential slots.
+    if getattr(args, "keys", False) or (
+            getattr(args, "paths", None)
+            and str(getattr(args, "paths", None)[0]) == "keys"):
+        return _cmd_config_keys(args, cfg)
     if getattr(args, "bundle", None) is not None:
         return _cmd_doctor_bundle(args, cfg)
     if getattr(args, "upgrade", False):

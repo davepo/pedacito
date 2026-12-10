@@ -42,6 +42,22 @@ class Config:
     # defaulting the service to `pedacito`), resolved lazily via the optional
     # `pedacito[keyring]` package. Alternative to `api_key = "keyring:..."`.
     api_key_keyring: str = ""
+    # Named credential slot (F-04 / WP-9012): a credential id defined in the
+    # USER config's [credentials.<id>] table, e.g. "deepseek:coding_plan",
+    # "deepseek:payg", "zai:token_plan" or "gemini:free". load() resolves it
+    # into api_key_env / api_key_keyring and billing_mode (only an explicit
+    # api_key_env beats it; the inline api_key lint stays active).
+    api_key_ref: str = ""
+    # Billing mode of the active credential: "payg" (metered, USD spend),
+    # "token_plan" / "coding_plan" (flat-rate; $0 marginal spend telemetry),
+    # or "free". Feeds cost reporting and the per-credential rate-limit
+    # cooldown scope (deepseek:coding_plan vs deepseek:payg).
+    billing_mode: str = "payg"
+    # Named provider credentials, keyed by credential id -> {provider, label,
+    # api_key_env, api_key_keyring, billing_mode}. Strictly USER-level config:
+    # the loader strips [credentials] from any project .pedacito.toml, and the
+    # GUI refuses to write a credential (or a plaintext api_key) into one.
+    credentials: dict = field(default_factory=dict)
     # Local-only speech-to-text selection. Optional backends are loaded on use.
     auto_resume_rate_limits: bool = False
     voice_backend: str = "auto"
@@ -1502,7 +1518,7 @@ PROFILE_SECTION = "profiles"
 # table when it uses the named [mcp_servers.<name>] format and a tuple when it
 # uses the legacy list-of-command-strings format, so it is coerced specially.
 _TABLE_FIELDS = ("sampler", "roles", "hooks", "lsp_servers", "mcp_servers",
-                 "shell_allowlist_by_project", "role_max_tokens")
+                 "shell_allowlist_by_project", "role_max_tokens", "credentials")
 
 
 _TUPLE_FIELDS = ("extra_extensions", "shell_allowlist",
@@ -1649,6 +1665,7 @@ _ENUM_FIELDS = {
     "voice_backend": ("auto", "faster-whisper", "whisper-cpp", "off"),
     "cost_optimization": ("auto", "aggressive", "off"),
     "service_tier": ("auto", "standard", "flex", "batch"),
+    "billing_mode": ("payg", "token_plan", "coding_plan", "free"),
 }
 
 
@@ -1832,6 +1849,7 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "mcp_codemode", "mcp_codemode_max_calls",
                "mcp_codemode_timeout",
                "base_url", "api_key", "api_key_env", "api_key_keyring",
+               "api_key_ref",
                "load_cmd", "unload_cmd",
                "scrub_env", "env_passthrough",
                "verify_tests", "verify_dom", "dom_entry",
@@ -1865,7 +1883,7 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
 # `.pedacito.toml` can never grant reads or writes of out-of-tree directories,
 # even after `pedacito trust`. The loader strips them from any project config
 # layer unconditionally (see `loader._drop_user_only`).
-USER_ONLY_FIELDS = ("allowed_read_roots", "allowed_write_roots")
+USER_ONLY_FIELDS = ("allowed_read_roots", "allowed_write_roots", "credentials")
 
 
 # Events the notifiers understand (pedacito/notify.py): run finished, run

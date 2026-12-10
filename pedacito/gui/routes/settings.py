@@ -684,6 +684,12 @@ post("/api/settings/setup")(_settings_write(
         str(b.get("base_url", "")).strip(), str(b.get("model", "")).strip(),
         b.get("vram_gb"))))
 
+post("/api/settings/setup-hosted")(_settings_write(
+    lambda b: settings_api.create_hosted_config(
+        str(b.get("base_url", "")).strip(), str(b.get("model", "")).strip(),
+        str(b.get("provider", "")).strip(), str(b.get("api_key_env", "")).strip(),
+        str(b.get("api_key_ref", "")).strip())))
+
 post("/api/settings/trust")(_settings_write(
     lambda b: settings_api.trust_project_config()))
 
@@ -1008,3 +1014,37 @@ def _provider_refresh(q, body):
     """Force-refresh the cached models.dev provider catalog (model_catalog.json)."""
     res = settings_api.refresh_provider_catalog(body or {})
     return (200 if res.get("ok") else 502), res
+
+
+@get("/api/settings/credentials")
+def _credentials_get(q, body=None):
+    """List named credential slots (Keyring / Env / Missing); no secrets."""
+    return 200, settings_api.credentials_payload()
+
+
+@post("/api/settings/credentials")
+def _credentials_save(q, body):
+    """Store or rotate a named credential in the OS keyring (or as api_key_env).
+    A plaintext api_key is never written, and the project target is refused."""
+    try:
+        return 200, settings_api.save_credential(body or {})
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+
+@post("/api/settings/credentials/delete")
+def _credentials_delete(q, body):
+    """Delete a named credential's keyring secret and [credentials.<id>] table."""
+    try:
+        return 200, settings_api.delete_credential(body or {})
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+
+@post("/api/settings/credentials/test")
+def _credentials_test(q, body):
+    """Resolve a credential and, with a base_url, verify it live. No secret."""
+    try:
+        return 200, settings_api.test_credential(body or {})
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}

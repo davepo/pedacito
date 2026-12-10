@@ -60,6 +60,12 @@
   // Named MCP servers tab: the server list and its live tool inventory are
   // loaded on first open and refreshed after every write.
   var MCP = { data: null, loading: false, err: '', test: {}, testing: {} };
+  // Providers & API Keys tab (F-04 / WP-9012): named credential slots stored in
+  // the OS keyring (or as an api_key_env name), with test/rotate/delete.
+  var CRED = { data: null, loaded: false, loading: false, err: '',
+               test: {}, testing: {}, busy: false,
+               form: { id: '', provider: '', label: '', billing: 'payg',
+                       secret: '', env: '', store: 'keyring' } };
   // And for the hosted-provider dialog: the catalog starts as the built-in
   // fallback (always renders instantly) and is replaced once
   // GET /api/providers/presets answers. HC holds the dialog's own state, so
@@ -336,8 +342,14 @@
   }
   function placeholderFor(item) {
     if (item.secret) {
-      var body = (file().profiles || {})[X.profile] || {};
-      return (body._secret_set || []).indexOf(item.name) >= 0 ? '\u2022\u2022\u2022\u2022 set \u2014 leave blank to keep' : '';
+      // A secret lives either in the selected profile or, for the universal
+      // layer, in the file's top-level settings (settings_secret_set).
+      var prof = (X.tab === 'profiles') ? X.profile
+        : (X.tab === 'all' ? X.target : '');
+      var secretSet = prof
+        ? (((file().profiles || {})[prof] || {})._secret_set || [])
+        : (file().settings_secret_set || []);
+      return secretSet.indexOf(item.name) >= 0 ? '\u2022\u2022\u2022\u2022 set \u2014 leave blank to keep' : '';
     }
     var cal = calibratedChoice(item.name);
     if (cal) {
@@ -352,6 +364,14 @@
     else { v = item.default; tag = '  (default)'; }
     if (v === '' || v == null) return 'default';
     return (Array.isArray(v) ? v.join(', ') : String(v)) + tag;
+  }
+  // Whether a secret is currently stored at the given scope: a profile target
+  // reads its _secret_set, the universal layer reads settings_secret_set.
+  function secretSetHere(name, target) {
+    if (target) {
+      return (((file().profiles || {})[target] || {})._secret_set || []).indexOf(name) >= 0;
+    }
+    return (file().settings_secret_set || []).indexOf(name) >= 0;
   }
   // The concrete value that applies when the file's own layer says nothing:
   // the value written in the file, else the effective resolved one (always a
@@ -406,6 +426,7 @@
      ['profiles', t('settings.tab.profiles', null, 'Profiles')],
      ['all', t('settings.tab.all', null, 'All settings')],
      ['autotune', t('settings.tab.autotune', null, 'Auto-Tune')],
+     ['credentials', t('settings.tab.credentials', null, 'API Keys')],
      ['mcp', t('settings.tab.mcp', null, 'MCP Servers')],
      ['updates', t('settings.tab.updates', null, 'Updates')],
      ['raw', t('settings.tab.raw', null, 'Raw file / reset')]].forEach(function (tb) {
@@ -462,6 +483,7 @@
     else if (X.tab === 'profiles') body.appendChild(profilesTab());
     else if (X.tab === 'all') body.appendChild(allTab());
     else if (X.tab === 'autotune') body.appendChild(autotuneTab());
+    else if (X.tab === 'credentials') body.appendChild(credentialsTab());
     else if (X.tab === 'mcp') body.appendChild(mcpTab());
     else if (X.tab === 'updates') body.appendChild(updatesTab());
     else body.appendChild(rawTab());
@@ -487,10 +509,26 @@
   }
 
   // ----- first-run wizard ------------------------------------------------------------
+  // GUI-01: a two-tab wizard so hosted-provider users are never locked out of
+  // first-run onboarding behind a fake local-server form.
+  var WIZ = { tab: 'local' };
   function wizard() {
+    var box = h('div', {});
+    var tabs = h('div', { class: 'stabs' });
+    [['local', t('settings.wizard.local', null, 'Local Model Server')],
+     ['hosted', t('settings.wizard.hosted', null, 'Hosted API Provider')]].forEach(function (tb) {
+      tabs.appendChild(h('button', { class: WIZ.tab === tb[0] ? 'on' : '',
+        text: tb[1], onclick: function () { WIZ.tab = tb[0]; render(); } }));
+    });
+    box.appendChild(tabs);
+    box.appendChild(h('div', { class: 'note-box', text: t('settings.wizard.intro', null, 'No config file yet \u2014 pedacito is running on built-in defaults. Pick how your model is served; everything else has a working default.') }));
+    box.appendChild(WIZ.tab === 'local' ? wizardLocal() : wizardHosted());
+    return box;
+  }
+  function wizardLocal() {
     var url = h('input', { type: 'text', value: 'http://localhost:1234/v1', class: 'grow' });
     var model = h('input', { type: 'text', value: '', class: 'grow', list: 'modelOptions', placeholder: 'model id as the server reports it' });
-    var vram = h('input', { type: 'number', value: '', placeholder: 'GB of GPU VRAM (blank for hosted APIs)' });
+    var vram = h('input', { type: 'number', value: '', placeholder: 'GB of GPU VRAM' });
     var list = h('datalist', { id: 'modelOptions' });
     var found = h('div', { class: 'row', style: 'margin-top:6px' });
     var status = h('div', { class: 'muted small-text', style: 'margin-top:6px' });
@@ -517,17 +555,118 @@
         });
       });
     }
-    var box = h('div', {}, h('div', { class: 'note-box', text: 'No config file yet \u2014 pedacito is running on built-in defaults. Create one: it only needs the server URL and model; everything else has a working default (and can be tuned in the other tabs afterwards).' }),
-      h('div', { class: 'form' },
-        h('label', { text: 'Server URL' }), h('div', { class: 'row' }, url, h('button', { text: 'Test', onclick: probe }), h('button', { text: 'Find servers', onclick: discover })),
-        h('label', { text: '' }), found,
-        h('label', { text: 'Model' }), h('div', { class: 'row' }, model, list),
-        h('label', { text: 'vram_gb' }), vram),
+    return h('div', { class: 'form' },
+      h('label', { text: 'Server URL' }), h('div', { class: 'row' }, url, h('button', { text: 'Test', onclick: probe }), h('button', { text: 'Find servers', onclick: discover })),
+      h('label', { text: '' }), found,
+      h('label', { text: 'Model' }), h('div', { class: 'row' }, model, list),
+      h('label', { text: 'vram_gb' }), vram,
       status,
       h('div', { class: 'row', style: 'margin-top:12px' }, h('button', { class: 'primary',
         text: picardText('Create config'), title: picardTitle('Create config') || null, onclick: function () {
         save({ base_url: url.value, model: model.value, vram_gb: vram.value }, '/api/settings/setup', 'Config created.');
       } })));
+  }
+  // Hosted first-run: preset + model + key (env or OS keyring) + test + create.
+  var WHZ = { preset: '', base: '', model: '', key: '', env: '', busy: false,
+              err: '', tested: false, ok: false };
+  function whzPreset() {
+    var ps = CLOUD.presets || [];
+    for (var i = 0; i < ps.length; i++) if (ps[i].id === WHZ.preset) return ps[i];
+    return null;
+  }
+  function whzApply() {
+    var p = whzPreset();
+    WHZ.key = '';
+    WHZ.base = p ? p.base_url : '';
+    WHZ.env = p ? p.api_key_env : '';
+    WHZ.err = ''; WHZ.tested = false; WHZ.ok = false;
+  }
+  function whzSeed() {
+    if (WHZ.preset) return;
+    loadPresets();
+    var p = (CLOUD.presets || [])[0];
+    WHZ.preset = p ? p.id : 'custom';
+    whzApply();
+  }
+  function whzTest() {
+    if (WHZ.busy) return;
+    WHZ.busy = true; WHZ.err = ''; WHZ.tested = false; WHZ.ok = false; render();
+    PDC.api('/api/providers/probe', {
+      preset_id: WHZ.preset, base_url: WHZ.base, api_key: WHZ.key,
+      api_key_env: WHZ.env, file: 'user'
+    }).then(function (j) {
+      WHZ.busy = false; WHZ.tested = true;
+      WHZ.ok = !!(j && j.ok);
+      WHZ.err = WHZ.ok ? '' : (j && (j.error || j.detail)) || 'the provider rejected the key';
+      render();
+    });
+  }
+  function whzCreate() {
+    if (WHZ.busy) return;
+    WHZ.busy = true; WHZ.err = ''; render();
+    var credId = (WHZ.preset === 'custom' ? 'custom' : WHZ.preset) + ':first_run';
+    var base = { base_url: WHZ.base, model: WHZ.model,
+                 provider: (whzPreset() || {}).provider || '',
+                 api_key_env: WHZ.key ? '' : WHZ.env };
+    function finish(j) {
+      WHZ.busy = false;
+      if (!j || !j.ok) { WHZ.err = (j && j.detail) || 'could not create the config'; render(); return; }
+      X.data = j; X.pending = {}; pickDefaults(); render();
+      PDC.toast('Hosted provider configured.');
+      PDC.refreshState();
+    }
+    function create() { return PDC.api('/api/settings/setup-hosted', base); }
+    if (!WHZ.key) { create().then(finish, function (e) { WHZ.busy = false; WHZ.err = (e && e.message) || 'could not create the config'; render(); }); return; }
+    // Keyring path: store the key under a named slot first, then point the
+    // hosted profile at that slot via api_key_ref.
+    PDC.api('/api/settings/credentials', {
+      id: credId, provider: (whzPreset() || {}).provider || WHZ.preset,
+      label: 'First-run hosted key', billing_mode: 'payg',
+      store: 'keyring', secret: WHZ.key
+    }).then(function (j) {
+      if (!j || !j.ok) { WHZ.busy = false; WHZ.err = (j && j.detail) || 'could not store the key'; render(); return; }
+      base.api_key_ref = credId;
+      create().then(finish, function (e) { WHZ.busy = false; WHZ.err = (e && e.message) || 'could not create the config'; render(); });
+    }, function (e) {
+      WHZ.busy = false; WHZ.err = (e && e.message) || 'could not store the key'; render();
+    });
+  }
+  function wizardHosted() {
+    whzSeed();
+    var ps = CLOUD.presets || [];
+    var psel = h('select', {}, ps.map(function (x) {
+      return h('option', { value: x.id, text: x.label });
+    }).concat([h('option', { value: 'custom', text: 'Custom OpenAI-Compatible\u2026' })]));
+    psel.value = WHZ.preset;
+    psel.addEventListener('change', function () { WHZ.preset = psel.value; whzApply(); render(); });
+    var bIn = h('input', { type: 'text', class: 'mono', value: WHZ.base, autocomplete: 'off',
+      spellcheck: false, placeholder: 'https://api.provider.com/v1' });
+    bIn.addEventListener('input', function () { WHZ.base = bIn.value; });
+    var mIn = h('input', { type: 'text', class: 'mono', value: WHZ.model, autocomplete: 'off',
+      spellcheck: false, placeholder: 'model id' });
+    mIn.addEventListener('input', function () { WHZ.model = mIn.value.trim(); });
+    var kIn = h('input', { type: 'password', class: 'mono', value: WHZ.key, autocomplete: 'off',
+      placeholder: 'paste the API key \u2014 or leave blank to read it from the env var' });
+    kIn.addEventListener('input', function () { WHZ.key = kIn.value; });
+    var eIn = h('input', { type: 'text', class: 'mono', value: WHZ.env, autocomplete: 'off',
+      placeholder: 'env var holding the key, e.g. DEEPSEEK_API_KEY' });
+    eIn.addEventListener('input', function () { WHZ.env = eIn.value.trim(); });
+    var status = h('div', { class: 'muted small-text', style: 'margin-top:6px' });
+    if (WHZ.tested) {
+      status.textContent = WHZ.ok ? '\u2713 Connected \u2014 the key works.'
+        : '\u2717 ' + WHZ.err;
+    }
+    var box = h('div', { class: 'form' },
+      h('label', { text: 'Provider' }), psel,
+      h('label', { text: 'Base URL' }), bIn,
+      h('label', { text: 'Model' }), mIn,
+      h('label', { text: 'API key' }), kIn,
+      h('label', { text: 'or env var' }), eIn,
+      status,
+      h('div', { class: 'row', style: 'margin-top:12px' },
+        h('button', { text: WHZ.busy ? 'Testing\u2026' : 'Test connection', disabled: WHZ.busy, onclick: whzTest }),
+        h('button', { class: 'primary', text: WHZ.busy ? 'Saving\u2026' : picardText('Create config'),
+          title: picardTitle('Create config') || null, disabled: WHZ.busy, onclick: whzCreate })));
     return box;
   }
 
@@ -570,6 +709,8 @@
   }
   function hcApplyPreset() {           // a provider switch starts a fresh connect
     var p = hcPreset();
+    // SEC-01: a provider switch must never carry the previous provider's key.
+    HC.key = '';
     HC.err = ''; HC.probed = false; HC.verified = false; HC.models = [];
     HC.pick = {}; HC.name = {}; HC.def = ''; HC.search = '';
     HC.base = p ? p.base_url : '';     // editable: regional endpoints and proxies
@@ -616,7 +757,7 @@
     HC.busy = true; HC.err = ''; hcRender();
     PDC.api('/api/providers/probe', {
       preset_id: HC.preset, base_url: String(HC.base).trim(),
-      api_key: HC.key, api_key_env: HC.env, file: X ? X.which : 'user'
+      api_key: HC.key, api_key_env: HC.env, file: 'user'
     }).then(function (j) {
       HC.busy = false;
       if (j._status === 400) {        // the server refused the request itself
@@ -674,10 +815,13 @@
     HC.importing = true; hcRenderRows();
     PDC.api('/api/providers/import', {
       preset_id: HC.preset, base_url: String(HC.base).trim(),
-      api_key: HC.key, api_key_env: HC.env, file: X ? X.which : 'user',
+      api_key: HC.key, api_key_env: HC.env, file: 'user',
       models: list
     }).then(function (j) {
       HC.importing = false;
+      // SEC-01: the dialog is finished -- drop the key so a later provider
+      // can never receive this one's credential.
+      HC.key = '';
       if (!j.ok) {
         HC.err = 'Import failed: ' + (j.detail || 'bad response');
         hcRender(); PDC.toast(HC.err, true); return;
@@ -804,6 +948,8 @@
   function openHostedDialog() {
     loadPresets();                            // at most one HTTP attempt; the
     hcSeed();                                 // fallback catalog is live
+    HC.key = '';                              // SEC-01: a reopened dialog starts
+                                              // with no lingering provider key
     HC.body = h('div', { class: 'hp-wrap' });
     HC.modal = PDC.modal(t('settings.hosted.title', null, 'Add Hosted Provider'), HC.body, [{ label: 'Close' }], { wide: true });
     hcRender();
@@ -1919,6 +2065,136 @@
                       body, footer, { wide: true });
     setTimeout(function () { if (isNew) name.focus(); }, 30);
   }
+  function loadCreds() {
+    if (CRED.loading) return;
+    CRED.loading = true; CRED.err = ''; render();
+    PDC.api('/api/settings/credentials').then(function (j) {
+      CRED.loading = false; CRED.loaded = true;
+      if (!j || j.ok === false) { CRED.err = (j && (j.detail || j.error)) || 'could not load credentials'; CRED.data = null; }
+      else CRED.data = j;
+      render();
+    }, function () { CRED.loading = false; CRED.err = 'could not reach the credentials endpoint'; render(); });
+  }
+  function credStatus(r) {
+    if (r.kind === 'keyring') return '\uD83D\uDD11 Keyring';
+    if (r.kind === 'env') return 'Env: ' + r.env;
+    if (r.kind === 'missing_env') return 'Env: ' + r.env + ' (unset)';
+    return 'Missing';
+  }
+  function credSave() {
+    if (CRED.busy) return;
+    var f = CRED.form;
+    if (!String(f.id || '').trim()) { PDC.toast('Give the credential a name (e.g. deepseek:coding_plan).', true); return; }
+    CRED.busy = true; CRED.err = ''; render();
+    var payload = { id: f.id.trim(), provider: f.provider.trim(), label: f.label.trim(),
+                    billing_mode: f.billing, store: f.store, file: 'user' };
+    if (f.store === 'env') payload.api_key_env = f.env.trim();
+    else payload.secret = f.secret;
+    PDC.api('/api/settings/credentials', payload).then(function (j) {
+      CRED.busy = false;
+      if (!j || !j.ok) { CRED.err = (j && j.detail) || 'could not store the credential'; render(); return; }
+      CRED.data = j; CRED.form = { id: '', provider: '', label: '', billing: 'payg', secret: '', env: '', store: 'keyring' };
+      PDC.toast('Credential stored.');
+      render();
+    }, function () { CRED.busy = false; CRED.err = 'could not store the credential'; render(); });
+  }
+  function credTest(id) {
+    if (CRED.testing[id]) return;
+    CRED.testing[id] = true; CRED.test[id] = null; render();
+    PDC.api('/api/settings/credentials/test', { id: id }).then(function (j) {
+      CRED.testing[id] = false;
+      CRED.test[id] = (j && (j.ok === true || j.resolved)) ? 'ok' : ('failed: ' + ((j && j.detail) || 'missing'));
+      render();
+    }, function () { CRED.testing[id] = false; CRED.test[id] = 'failed'; render(); });
+  }
+  function credDelete(id) {
+    PDC.confirm('Delete credential "' + id + '"? Its keyring secret and its [credentials.<id>] table are removed (a .bak copy of the config is kept).', 'Delete', true).then(function (ok) {
+      if (!ok) return;
+      PDC.api('/api/settings/credentials/delete', { id: id }).then(function (j) {
+        if (!j || !j.ok) { PDC.toast((j && j.detail) || 'could not delete', true); return; }
+        CRED.data = j; PDC.toast('Credential deleted.');
+        render();
+      });
+    });
+  }
+  function credRotate(id) {
+    PDC.prompt ? PDC.prompt('New API key for "' + id + '" (stored in the OS keyring):', true).then(function (v) {
+      if (v === null) return;
+      PDC.api('/api/settings/credentials', { id: id, store: 'keyring', secret: v, file: 'user' }).then(function (j) {
+        if (!j || !j.ok) { PDC.toast((j && j.detail) || 'could not rotate', true); return; }
+        CRED.data = j; PDC.toast('Key rotated.');
+        render();
+      });
+    }) : PDC.toast('Rotation needs the prompt helper.', true);
+  }
+  function credentialsTab() {
+    if (!CRED.loaded && !CRED.loading) loadCreds();
+    var box = h('div', {});
+    box.appendChild(h('div', { class: 'note-box' },
+      h('b', { text: t('settings.creds.title', null, 'Providers & API Keys') }),
+      h('div', { class: 'small-text',
+        text: t('settings.creds.help', null, 'Named credential slots (deepseek:coding_plan vs deepseek:payg) stored in the OS keyring or an environment variable. Keys are never written into config.toml; each slot keeps its own rate-limit cooldown and billing mode.') })));
+    if (CRED.err) box.appendChild(h('div', { class: 'note-box err', text: CRED.err }));
+    // Add / store form
+    var f = CRED.form;
+    var storeSel = h('select', {}, [['keyring', 'OS keyring'], ['env', 'Environment variable']].map(function (o) {
+      return h('option', { value: o[0], text: o[1] });
+    }));
+    storeSel.value = f.store;
+    storeSel.addEventListener('change', function () { f.store = storeSel.value; render(); });
+    var billingSel = h('select', {}, (CRED.data && CRED.data.billing_modes || ['payg', 'token_plan', 'coding_plan', 'free']).map(function (b) {
+      return h('option', { value: b, text: b });
+    }));
+    billingSel.value = f.billing;
+    billingSel.addEventListener('change', function () { f.billing = billingSel.value; });
+    function field(label, inp) {
+      return h('div', {}, h('label', { text: label }), inp);
+    }
+    var idIn = h('input', { type: 'text', class: 'mono', value: f.id, autocomplete: 'off', spellcheck: false, placeholder: 'deepseek:coding_plan' });
+    idIn.addEventListener('input', function () { f.id = idIn.value; });
+    var provIn = h('input', { type: 'text', class: 'mono', value: f.provider, autocomplete: 'off', spellcheck: false, placeholder: 'deepseek / zai / gemini\u2026' });
+    provIn.addEventListener('input', function () { f.provider = provIn.value; });
+    var lblIn = h('input', { type: 'text', value: f.label, autocomplete: 'off', spellcheck: false, placeholder: 'Coding plan' });
+    lblIn.addEventListener('input', function () { f.label = lblIn.value; });
+    var secretIn = h('input', { type: 'password', class: 'mono', value: f.secret, autocomplete: 'off', placeholder: 'API key (keyring only)' });
+    secretIn.addEventListener('input', function () { f.secret = secretIn.value; });
+    var envIn = h('input', { type: 'text', class: 'mono', value: f.env, autocomplete: 'off', spellcheck: false, placeholder: 'DEEPSEEK_API_KEY' });
+    envIn.addEventListener('input', function () { f.env = envIn.value; });
+    box.appendChild(h('div', { class: 'form' },
+      h('div', { class: 'row', style: 'gap:8px;flex-wrap:wrap' },
+        field('id', idIn), field('provider', provIn), field('label', lblIn),
+        field('billing mode', billingSel), field('store', storeSel)),
+      f.store === 'env' ? field('env var', envIn) : field('API key', secretIn),
+      h('div', { class: 'row', style: 'margin-top:8px' },
+        h('button', { class: 'primary', text: CRED.busy ? 'Storing\u2026' : 'Store key', disabled: CRED.busy, onclick: credSave }))));
+    // List
+    if (CRED.loading) { box.appendChild(h('div', { class: 'tip', text: 'Loading credentials\u2026' })); return box; }
+    var rows = (CRED.data && CRED.data.credentials) || [];
+    if (!rows.length) {
+      box.appendChild(h('div', { class: 'tip', text: t('settings.creds.empty', null, 'No named credentials yet. Store a key above to keep it out of config.toml.') }));
+      return box;
+    }
+    rows.forEach(function (r) {
+      var test = CRED.testing[r.id] ? 'Testing\u2026' : (CRED.test[r.id] || 'Test');
+      var card = h('div', { class: 'note-box', style: 'margin-bottom:10px' });
+      card.appendChild(h('div', { class: 'row' },
+        h('b', { class: 'mono', text: r.id }),
+        r.label ? h('span', { class: 'tag', text: r.label }) : null,
+        h('span', { class: 'tag' + (r.kind === 'missing' ? ' err' : ''), text: credStatus(r) }),
+        h('span', { class: 'muted small-text', text: 'billing: ' + (r.billing_mode || 'payg') }),
+        h('span', { class: 'grow' })));
+      card.appendChild(h('div', { class: 'row', style: 'margin-top:6px' },
+        h('button', { class: 'small', text: test, disabled: !!CRED.testing[r.id], onclick: function () { credTest(r.id); } }),
+        h('button', { class: 'small', text: 'Rotate', onclick: function () { credRotate(r.id); } }),
+        h('button', { class: 'small danger', text: 'Delete', onclick: function () { credDelete(r.id); } })));
+      if (CRED.test[r.id] && CRED.test[r.id] !== 'ok') {
+        card.appendChild(h('div', { class: 'muted small-text', text: CRED.test[r.id] }));
+      }
+      box.appendChild(card);
+    });
+    return box;
+  }
+
   function mcpTab() {
     if (!MCP.data && !MCP.loading) loadMcp();
     var box = h('div', {});
@@ -2379,6 +2655,16 @@
           // the top of the user config and always shows a concrete value.
           row.appendChild(control(it, shown, function (v) { setPending(it.name, v, row); },
                                   placeholderFor(it), X.target ? inheritLabel(it) : null));
+          // A stored secret gets an explicit Clear button so the user never
+          // has to guess that emptying the masked box removes the key.
+          if (it.secret && secretSetHere(it.name, X.target)) {
+            row.appendChild(h('button', {
+              class: 'small danger', type: 'button',
+              text: t('settings.secret.clear', null, 'Clear'),
+              title: t('settings.secret.clear_title', null, 'Remove this stored key'),
+              onclick: function () { setPending(it.name, null, row); fill(); }
+            }));
+          }
           row.appendChild(h('span', { class: 'src', text: src }));
           if (it.help) row.appendChild(h('div', { class: 'set-help', text: it.help.length > 260 ? it.help.slice(0, 257) + '\u2026' : it.help }));
           det.appendChild(row);

@@ -92,6 +92,34 @@ def _defaults(**over):
     return d
 
 
+# WP-9010 (CLI-03): the interactive permission flags shared by `ask`, `chat`,
+# `auto` and `tui`. `SUPPRESS` keeps "not passed" absent from the parsed
+# namespace (so golden parse snapshots stay byte-identical) and lets dispatch
+# fall back to config when the flag is absent via `getattr(args, name, None)`.
+_PERMISSION_FLAGS = [
+    arg(("--allow-shell",), dest="allow_shell", action="store_true",
+        default=SUPPRESS,
+        help="enable shell commands (`run`/`diagnose`) for this run; "
+             "on an interactive terminal the permission broker still asks "
+             "before each one unless the config already allows it"),
+    arg(("--allow-write",), dest="allow_write", action="store_true",
+        default=SUPPRESS,
+        help="enable file writes (`write`/`append`/`move`/`delete`) for "
+             "this run; the permission broker still asks before each one "
+             "unless the config already allows it"),
+    arg(("--permission-mode",), dest="permission_mode",
+        choices=("plan", "ask", "accept-edits", "workspace-write", "danger"),
+        default=SUPPRESS,
+        help="permission posture for this run: plan (read-only), ask (prompt "
+             "for every mutation), accept-edits, workspace-write or danger"),
+    arg(("--approval-policy",), dest="approval_policy",
+        choices=("ask", "never", "auto-safe", "auto-classified"),
+        default=SUPPRESS,
+        help="how an 'ask' decision is resolved: ask the human, never, "
+             "auto-safe (safe read-only/test commands), or auto-classified"),
+]
+
+
 COMMAND_SPECS = [
     {"name": "index", "help": t_("cli.cmd.index"), "args": [
         grp("common"),
@@ -140,6 +168,9 @@ COMMAND_SPECS = [
             help="show the post-auto-fit token budgets and which "
                  "were set by an explicit config value vs the "
                  "model card (use with --profile NAME)"),
+        arg(("--keys",), action="store_true",
+            help="list, test and delete named credential slots "
+                 "(Keyring / Env: VAR / Missing; alias: `keys` subcommand)"),
         arg(("--root",), default=None),
         arg(("--profile",), metavar="NAME"),
         arg(("paths",), nargs="*", default=["."], help=SUPPRESS),
@@ -516,6 +547,7 @@ COMMAND_SPECS = [
         grp("background"),
         grp("channels"),
         grp("sandbox_mode"),
+        *_PERMISSION_FLAGS,
     ], "defaults": {"paths": ["."]}},
     {"name": "explain", "help": t_("cli.cmd.explain"), "args": [
         grp("common"),
@@ -658,6 +690,7 @@ COMMAND_SPECS = [
         grp("allow_tool"),
         grp("background"),
         grp("sandbox_mode"),
+        *_PERMISSION_FLAGS,
     ]},
     {"name": "goal", "help": t_("cli.cmd.goal"), "description": t_("cli.cmd.goal_desc"),
      "args": [
@@ -683,6 +716,9 @@ COMMAND_SPECS = [
         arg(("--plan",), dest="plan_file", metavar="FILE", default=None,
             help=t_("cli.plan.opt.plan")),
         arg(("--json",), action="store_true", help=t_("cli.plan.opt.json")),
+        arg(("--clear",), action="store_true", help=t_("cli.plan.opt.clear")),
+        arg(("--purge", "--delete"), dest="purge", action="store_true",
+            help=t_("cli.plan.opt.purge")),
     ]},
     {"name": "autopsy", "help": t_("cli.cmd.autopsy"), "args": [
         grp("common", paths_nargs="?"),
@@ -754,6 +790,7 @@ COMMAND_SPECS = [
             help="drive the session over stdin/stdout as "
                  "newline-delimited JSON (see `pedacito rpc`)"),
         grp("persona"),
+        *_PERMISSION_FLAGS,
     ]},
     {"name": "tui", "help": t_("cli.cmd.tui"), "args": [
         grp("common", paths_nargs="?", dest="project", include_no_think=False),
@@ -778,6 +815,7 @@ COMMAND_SPECS = [
         arg(("--screen-reader",), dest="screen_reader", action="store_true",
             default=False, help=t_("cli.opt.screen_reader")),
         grp("sandbox_mode"),
+        *_PERMISSION_FLAGS,
     ]},
     {"name": "rpc", "help": t_("cli.cmd.rpc"), "args": [
         grp("common", paths_nargs="?"),

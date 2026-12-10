@@ -1757,5 +1757,10 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `allow_package_codemods` | `false` | Permite los codemods de paquetes, con las mismas reglas que `allow_package_hooks`. |
 | `package_registries` | `[]` | Índices de registro estáticos que leen `pdc pkg search` y `pdc pkg install`, en orden. Consulta [Registros de paquetes](#registros-de-paquetes-package_registries). |
 | `safe_mode` | `false` | Interruptor de solo lectura solo en tiempo de ejecución, activado con `--safe-mode`. Un archivo de configuración o una variable `PEDACITO_*` no pueden fijarlo. Consulta [Modo seguro](#modo-seguro-safe_mode---safe-mode). |
+| `api_key_ref` | `""` | Ranura de credencial con nombre en `[credentials.<id>]` a nivel de usuario (p. ej. `deepseek:coding_plan` o `deepseek:payg`). Se resuelve a `api_key_env` / `api_key_keyring` y `billing_mode`. |
+| `billing_mode` | `"payg"` | Modo de facturación de la credencial activa: `payg` (gasto medido en USD), `token_plan`, `coding_plan` (telemetría de gasto marginal $0) o `free`. |
+| `credentials` | `{}` | Tabla solo de usuario de credenciales con nombre por proveedor (`[credentials.<id>]` con `provider`, `label`, `api_key_env` o `api_key_keyring` y `billing_mode`). Se descarta de los archivos `.pedacito.toml` de proyecto. |
+| `auto_micro_calibrate` | `true` | Ejecuta automáticamente la microcalibración rápida de nivel 0 (~5-10 s) en el primer uso de un modelo local sin calibrar para medir velocidad de prefill/decode, caché KV y compatibilidad de herramientas/edición. |
+| `max_prefill_seconds` | `0.0` | Latencia máxima objetivo de prefill de prompt (en segundos) para modelos locales; limita `flat_map_token_budget` y `max_gathered_chars` usando los tok/s de prefill medidos en la tarjeta (`0.0` desactiva). |
 
 </details>
