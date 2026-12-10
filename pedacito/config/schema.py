@@ -124,14 +124,22 @@ class Config:
     # here to force one.
     tool_mode: str = "grammar"
     # Which execution engine runs a task:
-    #   "two_phase" -- the classic gather-then-answer ladder. The default,
-    #     and the right engine for tiny/small/medium local models.
+    #   "auto" -- the default: interleaved for hosted APIs, local-MoE servers
+    #     and calibrated large local models whose card chose native tool
+    #     calls; two_phase for tiny/small/medium local models.
+    #   "two_phase" -- the classic gather-then-answer ladder, still the right
+    #     engine for tiny/small/medium local models.
     #   "interleaved" -- the agentic loop: one conversation where the model
     #     reads, edits, runs tests and fixes until the task is done.
-    #   "auto" -- interleaved for hosted APIs, local-MoE servers and
-    #     calibrated large local models whose card chose native tool calls;
-    #     two_phase for everything else.
-    execution_mode: str = "two_phase"
+    execution_mode: str = "auto"
+    # Target maximum prompt-prefill latency in seconds for local models (e.g.
+    # 10.0 caps map/gather budgets using the card's measured prefill tok/s so
+    # interactive turns stay responsive). 0.0 = disabled.
+    max_prefill_seconds: float = 0.0
+    # Run the automatic 8s Tier-0 micro-calibration the first time an unseen
+    # local model is loaded, so prefill/decode speed and native-tool support
+    # are measured instead of guessed.
+    auto_micro_calibrate: bool = True
     # Engine-level constrained JSON. On (the default), every schema
     # request -- the gather tool loop and plan calls -- is sent as
     # response_format {"type": "json_schema", "strict": true} so OpenAI-compatible

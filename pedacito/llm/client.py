@@ -160,6 +160,48 @@ def _format_usd(amount: float) -> str:
     return f"${whole}.{frac}"
 
 
+class _ThreadLocalSession:
+    """A ``requests.Session`` facade that keeps one Session per thread.
+
+    ``requests.Session`` is not thread-safe, and ``LLMClient`` may be driven
+    from several threads (parallel subagents, the GUI stop thread closing the
+    socket pool). Each thread gets its own Session on first use; ``close()``
+    closes every Session this facade ever created, so a per-job client never
+    leaks socket pools. The ``post``/``get`` surface matches what the transport
+    mixins call, so the facade slots in behind the existing ``self._session``
+    attribute unchanged.
+    """
+
+    def __init__(self):
+        self._local = threading.local()
+        self._sessions: list = []
+        self._lock = threading.Lock()
+
+    def _get(self):
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._local.session = sess
+            with self._lock:
+                self._sessions.append(sess)
+        return sess
+
+    def post(self, url, **kw):
+        return self._get().post(url, **kw)
+
+    def get(self, url, **kw):
+        return self._get().get(url, **kw)
+
+    def close(self):
+        with self._lock:
+            sessions, self._sessions = self._sessions, []
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+
 class LLMClient(
     _HttpTransportMixin,
     _BaseTransportMixin,
@@ -229,7 +271,7 @@ class LLMClient(
                       "total_tokens": 0, "reasoning_tokens": 0,
                       "cached_tokens": 0, "cache_write_tokens": 0,
                       "seconds": 0.0, "cost": 0.0, "by_site": {}}
-        self._session = requests.Session()
+        self._session = _ThreadLocalSession()
         self._session_used = False
         self._session_lock = threading.Lock()
         self._stats_lock = threading.Lock()
@@ -265,9 +307,15 @@ class LLMClient(
         # set with `client.site = "answer"` and read by usage accounting.
         self.site = ""
         # Reservation token held against a strict RunBudget for the in-flight
-        # call; set by `_reserve_call` before the request and settled in
-        # `_account` (or released-as-unknown on the next attempt).
-        self._active_reservation: str | None = None
+        # call in THIS thread; set by `_reserve_call` before the request and
+        # settled in `_account` (or released cleanly on a failed attempt). It
+        # lives in `threading.local` so retries, fallback downgrades and
+        # parallel subagents can never clobber or poison one another's budget.
+        self._reservation_local = threading.local()
+        # Per-thread scratch for chat_turn()'s pending tool schemas, so the
+        # OpenAI-compatible transport's downgrade re-sends keep the tool list
+        # without threading it through every recursive call.
+        self._turn_local = threading.local()
         # Text streamed before a cancel or a mid-stream disconnect.
         self.partial_text = ""
         # Temporary sampling temperature (best-of-N candidates); None = config.
@@ -363,6 +411,16 @@ class LLMClient(
         self.last_reasoning_tokens = 0
         self.last_elapsed_s = 0.0
         self.last_tok_per_s = 0.0
+        # Separate TTFT / prefill / decode speed (ARCH-27): the last call's
+        # time-to-first-token, prompt processing speed and generation speed, so
+        # a slow prefill never deflates the reported decode tok/s.
+        self.last_ttft_s = 0.0
+        self.last_prefill_tok_per_s = 0.0
+        self.last_decode_tok_per_s = 0.0
+        # Tool calls the last turn produced (filled by chat_turn / the native
+        # transports), so the interleaved loop can dispatch them without
+        # re-parsing the raw response.
+        self.last_tool_calls: list[dict] = []
         # Hosted cost telemetry (WP-8006): the last observed prompt-cache hit
         # timestamp (wall clock, seconds) and the most recent routing decision.
         # Both are in-memory only, so /api/state never touches disk for them.
@@ -384,6 +442,19 @@ class LLMClient(
         # resolves the level from these plus the config for every call.
         self._call_thinking_level: str | None = None
         self._call_disable_thinking: bool | None = None
+
+    @property
+    def _active_reservation(self):
+        """The current thread's reservation token (or None).
+
+        Backed by ``threading.local``; reads/writes stay per-thread so a
+        parallel subagent's reservation can never clobber this one. The plain
+        attribute spelling is preserved for the few callers that reset it."""
+        return getattr(self._reservation_local, "token", None)
+
+    @_active_reservation.setter
+    def _active_reservation(self, value) -> None:
+        self._reservation_local.token = value
 
     @property
     def context_tokens(self) -> int:
@@ -505,6 +576,11 @@ class LLMClient(
             "last_reasoning_tokens": self.last_reasoning_tokens,
             "last_elapsed_s": round(self.last_elapsed_s, 3),
             "last_tok_per_s": round(self.last_tok_per_s, 1),
+            "ttft_s": round(float(getattr(self, "last_ttft_s", 0.0) or 0.0), 3),
+            "prefill_tok_per_sec": round(
+                float(getattr(self, "last_prefill_tok_per_s", 0.0) or 0.0), 1),
+            "decode_tok_per_sec": round(
+                float(getattr(self, "last_decode_tok_per_s", 0.0) or 0.0), 1),
             "avg_tok_per_s": round(self.avg_tok_per_s, 1),
             "context_tokens": self.context_tokens,
             "context_utilization_pct": self.context_utilization_pct,
@@ -598,6 +674,61 @@ class LLMClient(
             disable_thinking=disable_thinking, thinking_level=thinking_level,
             json_schema=json_schema,
             cancel_event=cancel_event, on_stream=on_stream)
+
+    def chat_turn(self, messages: list[dict], *, tools=None, max_tokens: int = 1024,
+                  stream: bool | None = None, cancel_event=None,
+                  thinking_level: str | None = None, on_stream=None) -> dict:
+        """One native tool-calling turn for the interleaved loop (ARCH-08/16).
+
+        Routes through the SAME transports as :meth:`chat` -- so the strict
+        :class:`RunBudget` reservation/settlement, the pre-send cancellation
+        check, the outbound secret guard, prompt-cache markers, live streaming
+        telemetry and cost accounting all apply -- and returns a normalized
+        dict instead of a bare string: ``{content, tool_calls, usage,
+        finish_reason}``. ``tool_calls`` is the transport's parsed call list
+        (``{id, name, arguments_json}`` plus any provider extras such as Gemini
+        ``thoughtSignature``).
+
+        ``stream`` defaults on when a stream callback / ``on_stream`` is active
+        so the interleaved loop streams live tokens and reasoning (CORE-01).
+        """
+        if stream is None:
+            stream = bool(on_stream or self.on_stream
+                          or getattr(self, "on_stream_event", None)
+                          or self.stream_callback is not None)
+        self._call_thinking_level = thinking_level
+        self._call_disable_thinking = None
+        self.last_tool_calls = []
+        # Stash the tool list in per-thread scratch so the OpenAI-compatible
+        # transport's downgrade re-sends (cache-marker / acceleration
+        # rejection) keep the tools without threading them through every
+        # recursive call.
+        self._turn_local.tools = tools
+        self._turn_local.tool_choice = "auto"
+        try:
+            # _chat_once does the budget check, pre-send cancel check, cost
+            # routing, strict RunBudget reservation and native transport
+            # dispatch itself; we only add the arbitrary tool list.
+            text = self._chat_once(
+                messages, max_tokens, stream=stream,
+                thinking_level=thinking_level, cancel_event=cancel_event,
+                on_stream=on_stream, tools=tools, tool_choice="auto")
+        finally:
+            self._turn_local.tools = None
+            self._turn_local.tool_choice = None
+        usage = {
+            "prompt_tokens": int(self.last_prompt_tokens or 0),
+            "completion_tokens": int(self.last_completion_tokens or 0),
+        }
+        if self.last_reasoning_tokens:
+            usage["completion_tokens_details"] = {
+                "reasoning_tokens": int(self.last_reasoning_tokens)}
+        return {
+            "content": text or "",
+            "tool_calls": list(self.last_tool_calls or []),
+            "usage": usage,
+            "finish_reason": self.last_finish_reason,
+        }
 
     def _context_too_long(self, body: str) -> bool:
         """True when a 400 body says the prompt overflowed the context window.
@@ -1385,9 +1516,10 @@ class LLMClient(
 
         Returns an opaque reservation token, or None when no strict run budget
         is bound (legacy, uncapped behavior). A reservation left over from a
-        prior attempt that never reached ``_account`` (an error before usage
-        was known) is settled as unknown first, which poisons a strict budget
-        and surfaces as ``BudgetExceeded`` -- never an estimate.
+        prior attempt in this thread that never reached ``_account`` (a 429/503
+        retry, a pre-send cancel, a fallback downgrade) is RELEASED cleanly as
+        ``$0`` -- never settled as unknown -- so it cannot poison a strict
+        budget.
         """
         budget = self._run_budget()
         if budget is None or not budget.strict:
@@ -1398,15 +1530,17 @@ class LLMClient(
             leftover = self._active_reservation
             self._active_reservation = None
             try:
-                budget.settle_call(leftover, None)
+                # The earlier attempt never billed anything (it was retried or
+                # cancelled before a usable response): release, never poison.
+                budget.settle_call(leftover, 0.0)
             except RunBudgetError as e:
                 raise self._budget_refusal(str(e), "strict_cost") from e
+        p_in, p_out, p_cached, p_write = self._call_prices()
         prices = {
-            "input": float(getattr(self.cfg, "price_input_per_mtok", 0) or 0),
-            "output": float(getattr(self.cfg, "price_output_per_mtok", 0) or 0),
-            "cached": float(getattr(self.cfg, "price_cached_per_mtok", 0) or 0),
-            "cache_write": float(
-                getattr(self.cfg, "price_cache_write_per_mtok", 0) or 0),
+            "input": p_in,
+            "output": p_out,
+            "cached": p_cached,
+            "cache_write": p_write,
         }
         prompt_est = estimate_messages(messages, self.estimate_tokens)
         try:
@@ -1416,18 +1550,72 @@ class LLMClient(
         self._active_reservation = token
         return token
 
-    def _settle_call(self, actual_usd: float | None) -> None:
-        """Settle the active reservation with ``actual_usd`` (or unknown)."""
+    def _settle_call(self, token, actual_usd=None) -> None:
+        """Settle a reservation.
+
+        Two spellings are accepted:
+          * ``_settle_call(token, actual_usd)`` -- settle a specific
+            reservation token (``actual_usd=None`` means "unknown").
+          * ``_settle_call(actual_usd)`` -- the legacy spelling, settling the
+            current thread's active reservation with that cost.
+
+        On a strict budget an unknown reservation or unknown usage poisons it
+        (refusing to keep running a strict cap on estimates); the caller-facing
+        error is :class:`BudgetExceeded`.
+        """
         budget = self._run_budget()
-        token = self._active_reservation
-        self._active_reservation = None
-        if budget is None or token is None:
-            return
+        if isinstance(token, str):
+            token_id = token
+            usd = actual_usd
+            if self._active_reservation == token_id:
+                self._active_reservation = None
+            if budget is None or token_id is None:
+                return
+        else:
+            # Legacy spelling: `token` is actually the USD amount.
+            token_id = self._active_reservation
+            self._active_reservation = None
+            usd = token
+            if budget is None or token_id is None:
+                return
         from ..session_ctx import RunBudgetError
         try:
-            budget.settle_call(token, actual_usd)
+            budget.settle_call(token_id, usd)
         except RunBudgetError as e:
             raise self._budget_refusal(str(e), "strict_cost") from e
+
+    def _call_prices(self) -> tuple[float, float, float, float]:
+        """Resolve USD-per-million-token prices for the call being accounted.
+
+        Returns ``(input, output, cached, cache_write)``. A ``token_plan``
+        billing mode is $0 marginal spend. A hosted endpoint with no configured
+        ``price_input_per_mtok`` / ``price_output_per_mtok`` falls back to the
+        cached ``models.dev`` catalog (offline-safe: zero network when
+        ``allow_fetch=False``), priced at the actual wire model the cost router
+        chose rather than the session identity.
+        """
+        p_in = float(getattr(self.cfg, "price_input_per_mtok", 0) or 0)
+        p_out = float(getattr(self.cfg, "price_output_per_mtok", 0) or 0)
+        p_cached = float(getattr(self.cfg, "price_cached_per_mtok", 0) or 0)
+        p_write = float(getattr(self.cfg, "price_cache_write_per_mtok", 0) or 0)
+        if str(getattr(self.cfg, "billing_mode", "") or "").strip() == "token_plan":
+            return 0.0, 0.0, 0.0, 0.0
+        if p_in or p_out:
+            return p_in, p_out, p_cached, p_write
+        try:
+            from .. import model_catalog
+            wire_model = self._routed_wire_model(self.last_cost_route)
+            meta = model_catalog.lookup_model_meta(
+                str(getattr(self.cfg, "base_url", "") or ""),
+                str(wire_model or getattr(self.cfg, "model", "") or ""),
+                allow_fetch=False, cfg=self.cfg)
+            p_in = float(meta.get("price_input_per_mtok", 0) or 0)
+            p_out = float(meta.get("price_output_per_mtok", 0) or 0)
+            p_cached = p_cached or float(meta.get("price_cached_per_mtok", 0) or 0)
+            p_write = p_write or float(meta.get("price_cache_write_per_mtok", 0) or 0)
+        except Exception:
+            pass
+        return p_in, p_out, p_cached, p_write
 
     def _recorded_thinking_level(self) -> str:
         """The canonical thinking level the call being accounted for asked for.
@@ -1477,21 +1665,36 @@ class LLMClient(
         cached = cached or (_positive_int((timings or {}).get("cache_n")) or 0)
         written = _usage_tokens(usage, "cache_creation_input_tokens",
                                 "cache_write_tokens")
+        # Spend: token-plan runs bill $0; a hosted endpoint with no configured
+        # pricing falls back to the cached models.dev catalog (offline-safe).
+        p_in, p_out, p_cached, p_write = self._call_prices()
         cost = 0.0
-        p_in = float(getattr(self.cfg, "price_input_per_mtok", 0) or 0)
-        p_out = float(getattr(self.cfg, "price_output_per_mtok", 0) or 0)
-        p_cached = float(getattr(self.cfg, "price_cached_per_mtok", 0) or 0)
-        p_write = float(getattr(self.cfg, "price_cache_write_per_mtok", 0) or 0)
         if p_in or p_out:
             fresh = max(0, pt - cached - written)
             cost = (fresh * p_in + cached * (p_cached or p_in)
                     + written * (p_write or p_in)
                     + ct * p_out) / 1_000_000
         site = self.site or "call"
-        # Generation speed: the server's own measurement when it reports one
-        # (llama.cpp `timings`), else completion tokens over wall time.
-        speed = float((timings or {}).get("predicted_per_second") or 0.0)
+        # Speed: the server's own measurement when it reports one (llama.cpp
+        # `timings`); otherwise decode speed is completion tokens over the time
+        # AFTER first token, so a slow prefill never deflates decode tok/s.
+        reported_prefill = float((timings or {}).get("prompt_per_second") or 0.0)
+        reported_decode = float((timings or {}).get("predicted_per_second") or 0.0)
         self.last_timings = dict(timings or {})
+        ttft = 0.0
+        started = float(getattr(self, "request_started_at", 0.0) or 0.0)
+        first = getattr(self, "first_token_at", None)
+        if first is not None and started:
+            ttft = max(0.0, float(first) - float(started))
+        prefill_speed = reported_prefill
+        if not prefill_speed and ttft > 0 and pt > 0:
+            prefill_speed = pt / ttft
+        decode_seconds = max(float(seconds or 0.0) - ttft, 0.0)
+        decode_speed = reported_decode
+        if not decode_speed and decode_seconds > 0 and ct > 0:
+            decode_speed = ct / decode_seconds
+        elif not decode_speed:
+            decode_speed = ct / float(seconds or 0.0) if seconds else 0.0
         # Speculative-decoding acceptance telemetry: llama.cpp reports how many
         # draft tokens it proposed (draft_n) and how many the target accepted
         # (draft_n_accepted). Fold those into a typed event, best-effort.
@@ -1524,8 +1727,11 @@ class LLMClient(
             self.last_total_tokens = total
             self.last_reasoning_tokens = reasoning
             self.last_elapsed_s = float(seconds or 0.0)
-            self.last_tok_per_s = speed if speed > 0 else (
+            self.last_tok_per_s = decode_speed if decode_speed > 0 else (
                 ct / seconds if seconds > 0 else 0.0)
+            self.last_ttft_s = ttft
+            self.last_prefill_tok_per_s = prefill_speed
+            self.last_decode_tok_per_s = decode_speed
             if cached > 0:
                 # A cache read means the provider's prefix window is warm now.
                 self.last_cache_hit_at = time.time()
@@ -1551,6 +1757,9 @@ class LLMClient(
                   "cached_tokens": cached, "cache_write_tokens": written,
                   "seconds": round(seconds, 3),
                   "tok_per_sec": round(self.last_tok_per_s, 1),
+                  "ttft_s": round(ttft, 3),
+                  "prefill_tok_per_sec": round(prefill_speed, 1),
+                  "decode_tok_per_sec": round(decode_speed, 1),
                   "cost": round(cost, 6), "model": self.cfg.model,
                   "provider": self.provider_label(),
                   "hosted": _hosted_call,
@@ -1590,7 +1799,8 @@ class LLMClient(
                 reported = bool(usage) and bool(
                     int(usage.get("prompt_tokens") or 0)
                     or int(usage.get("completion_tokens") or 0))
-                self._settle_call(cost if reported else None)
+                self._settle_call(self._active_reservation,
+                                  cost if reported else None)
                 try:
                     from .. import events as events_mod
                     events_mod.note_budget(

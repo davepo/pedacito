@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import sys
 import time
@@ -488,6 +489,10 @@ class _LocalTransportMixin:
     def warmup(self) -> None:
         """Load the model with one tiny generation before real work begins, so
         a load failure or model-switch wait surfaces once, up front."""
+        # E-09: hosted APIs never load local VRAM weights -- warmup is pure
+        # latency plus a billed round-trip. Skip it entirely.
+        if not _is_local_server(self.cfg):
+            return
         state = self.loaded_models()
         if state is not None:
             resident = [m for m, st in state.items() if st == "loaded"]
@@ -550,9 +555,41 @@ class _LocalTransportMixin:
         # the switch answer immediately; the rest still have room to finish).
         always = _always_thinks(_model_name(self.cfg))
         warmup_tokens = (2048 if always else 512 if self.local_moe else 32)
-        self.chat([{"role": "system", "content": "You are a terse assistant."},
-                   {"role": "user", "content": "Reply with the single word: ok"}],
-                  max_tokens=warmup_tokens, disable_thinking=True)
+        # B-02: detach all stream/call callbacks + echo during warmup so "ok"
+        # never leaks into chat, terminal, or events.jsonl, and snapshot/restore
+        # stats and last-* telemetry so warmup never pollutes turn metrics.
+        prev_cb = self.stream_callback
+        prev_echo = self.echo_stream
+        prev_on_stream = getattr(self, "on_stream", None)
+        prev_on_stream_ev = getattr(self, "on_stream_event", None)
+        prev_on_call = getattr(self, "on_call", None)
+        prev_stats = copy.deepcopy(dict(self.stats))
+        prev_last = {k: getattr(self, k, None) for k in (
+            "last_prompt_tokens", "last_completion_tokens", "last_total_tokens",
+            "last_reasoning_tokens", "last_elapsed_s", "last_tok_per_s",
+            "last_ttft_s", "last_prefill_tok_per_s", "last_decode_tok_per_s",
+            "last_timings", "last_cache_hit_at")}
+        self.stream_callback = None
+        self.echo_stream = False
+        self.on_stream = None
+        if hasattr(self, "on_stream_event"):
+            self.on_stream_event = None
+        self.on_call = None
+        try:
+            self.chat([{"role": "system", "content": "You are a terse assistant."},
+                       {"role": "user", "content": "Reply with the single word: ok"}],
+                      max_tokens=warmup_tokens, disable_thinking=True)
+        finally:
+            self.stream_callback = prev_cb
+            self.echo_stream = prev_echo
+            self.on_stream = prev_on_stream
+            if hasattr(self, "on_stream_event"):
+                self.on_stream_event = prev_on_stream_ev
+            self.on_call = prev_on_call
+            self.stats.clear()
+            self.stats.update(prev_stats)
+            for k, v in prev_last.items():
+                setattr(self, k, v)
         took = time.time() - t0
         if took > 5:
             print(f"[model ready after {took:.0f}s]", file=sys.stderr)

@@ -65,7 +65,8 @@ class _OpenAICompatMixin:
                    thinking_level: str | None = None,
                    json_schema: dict | None = None, cancel_event=None,
                    on_stream=None, _count_call: bool = True,
-                   trip_circuit: bool = True) -> str:
+                   trip_circuit: bool = True, tools=None,
+                   tool_choice=None) -> str:
         """One HTTP request (no retry logic); returns the response text,
         buffered or streamed (to `stream_callback`, else stdout).
 
@@ -77,19 +78,20 @@ class _OpenAICompatMixin:
         fails over server schema support differences."""
         self._check_budget()
         max_tokens = self._role_max_tokens(max_tokens)
-        self._reserve_call(messages, max_tokens)
-        # Reset the structured-output rung; a schema-less call stays "prompt_only"
-        # (the meaning of the field is the ladder a JSON request actually used).
-        self.last_schema_enforcement = "prompt_only"
+        # Pre-send cancellation check runs BEFORE _reserve_call so an aborted
+        # request never reserves (or later poisons) a strict RunBudget; the
+        # previous stream's `_cancel` flag is cleared first, and a caller-owned
+        # token (GUI job Stop) is still honoured after that reset.
         external_cancel = (cancel_event if cancel_event is not None
                            else getattr(self, "cancel_event", None))
-        # `_cancel` belongs to the PREVIOUS stream (client.cancel() may be
-        # called after a task ends); a new call starts clean. A caller-owned
-        # token (GUI job Stop) is checked after that reset and still aborts.
         self._cancel.clear()
         if self._token_set(external_cancel):
             raise RunCancelledError(
                 "Cancelled before the request left; nothing was sent.")
+        self._reserve_call(messages, max_tokens)
+        # Reset the structured-output rung; a schema-less call stays "prompt_only"
+        # (the meaning of the field is the ladder a JSON request actually used).
+        self.last_schema_enforcement = "prompt_only"
         # Prompt provenance: record the stable prefix and the schema this
         # request actually uses. No message is copied or modified; outside an
         # Agent run the capture is absent and this is a no-op.
@@ -138,7 +140,8 @@ class _OpenAICompatMixin:
                 json_schema=json_schema,
                 cancel_event=cancel_event, on_stream=on_stream,
                 _count_call=_count_call, trip_circuit=trip_circuit,
-                cost_decision=cost_decision)
+                cost_decision=cost_decision, tools=tools,
+                tool_choice=tool_choice)
         if native_transport == "anthropic":
             return self._chat_once_anthropic(
                 messages, max_tokens, schema=schema, stream=stream,
@@ -146,7 +149,8 @@ class _OpenAICompatMixin:
                 json_schema=json_schema,
                 cancel_event=cancel_event, on_stream=on_stream,
                 _count_call=_count_call, trip_circuit=trip_circuit,
-                cost_decision=cost_decision)
+                cost_decision=cost_decision, tools=tools,
+                tool_choice=tool_choice)
         if native_transport == "gemini":
             return self._chat_once_gemini(
                 messages, max_tokens, schema=schema, stream=stream,
@@ -154,7 +158,8 @@ class _OpenAICompatMixin:
                 json_schema=json_schema,
                 cancel_event=cancel_event, on_stream=on_stream,
                 _count_call=_count_call, trip_circuit=trip_circuit,
-                cost_decision=cost_decision)
+                cost_decision=cost_decision, tools=tools,
+                tool_choice=tool_choice)
         fmt_schema = json_schema if json_schema is not None else schema
         msgs = self._attach_cached_reasoning_items(
             [dict(m) for m in messages], transport="openai")
@@ -304,7 +309,19 @@ class _OpenAICompatMixin:
             # no usage at all and its cost/cache-hit data is lost.
             payload["stream_options"] = {"include_usage": True}
         native = self._native_for(schema, stream)
-        if native:
+        # Interleaved native tool turns: an explicit tool list (from
+        # chat_turn) drives the request, threaded through downgrade re-sends
+        # via the per-thread scratch in _turn_local.
+        if tools is None:
+            tools = getattr(self, "_turn_local", None) and getattr(
+                self._turn_local, "tools", None)
+        if tool_choice is None and tools is not None:
+            tool_choice = getattr(self._turn_local, "tool_choice", None)
+        if tools is not None:
+            payload["tools"] = tools
+            payload["tool_choice"] = tool_choice if tool_choice is not None \
+                else "auto"
+        elif native:
             # One function whose parameters ARE the step schema, forced: the
             # model fills it in through its own tool-call training instead of a
             # sampling grammar. A server that ignores tool_choice may answer in
@@ -615,6 +632,7 @@ class _OpenAICompatMixin:
         reasoning_parts: list[str] = []
         pending_reasoning: list[str] = []
         pending_content: list[str] = []
+        tool_call_parts: dict[int, dict] = {}
         reasoning_chars = 0
         counted_chars = 0
         reported_tokens = 0
@@ -734,11 +752,35 @@ class _OpenAICompatMixin:
                     self.stream_truncated = True
                 delta = d.get("content")
                 rc = _reasoning_text(d)
-                if not delta and not rc:
+                # Native tool-call deltas accumulate across SSE chunks so a
+                # streamed interleaved turn can dispatch them (CORE-01).
+                tc_added = 0
+                for tc in (d.get("tool_calls") or []):
+                    if not isinstance(tc, dict):
+                        continue
+                    idx = int(tc.get("index", 0) or 0)
+                    fn = tc.get("function") or {}
+                    entry = tool_call_parts.setdefault(
+                        idx, {"id": "", "name": "", "args": ""})
+                    if tc.get("id"):
+                        entry["id"] = str(tc["id"])
+                    if fn.get("name"):
+                        entry["name"] = str(fn["name"])
+                    args = fn.get("arguments")
+                    if isinstance(args, str) and args:
+                        entry["args"] += args
+                        tc_added += len(args)
+                    elif isinstance(args, dict):
+                        s = json.dumps(args)
+                        entry["args"] += s
+                        tc_added += len(s)
+                if not delta and not rc and not tc_added:
                     continue
                 if first_token_at is None:
                     first_token_at = time.monotonic()
                     self.first_token_at = first_token_at
+                if tc_added:
+                    counted_chars += tc_added
                 if rc:
                     if pending_content:
                         flush_stream()     # keep content before thoughts
@@ -842,7 +884,14 @@ class _OpenAICompatMixin:
         reasoning_text = "".join(reasoning_parts)
         reasoning_items = ([{"type": "reasoning_content", "text": reasoning_text}]
                            if reasoning_text else [])
-        self._record_reasoning(text, "openai", reasoning_items, reasoning_text)
+        if tool_call_parts:
+            self.last_tool_calls = [
+                {"id": e["id"], "name": e["name"], "arguments_json": e["args"]}
+                for e in (tool_call_parts[i] for i in sorted(tool_call_parts))
+                if e["args"] or e["name"]
+            ]
+        self._record_reasoning(text, "openai", reasoning_items, reasoning_text,
+                               tool_calls=self.last_tool_calls)
 
         # A server (or a test double) may answer a streaming request with a
         # standard JSON body instead of SSE. No data frame + a JSON body is
@@ -934,7 +983,11 @@ class _OpenAICompatMixin:
         reasoning_text = _reasoning_text(msg) if isinstance(msg, dict) else ""
         items = ([{"type": "reasoning_content", "text": reasoning_text}]
                  if reasoning_text else [])
-        self._record_reasoning(text, "openai", items, reasoning_text)
+        raw_calls = (msg.get("tool_calls") or []) if isinstance(msg, dict) else []
+        self.last_tool_calls = list(raw_calls)
+        self.last_reasoning_chars = len(reasoning_text)
+        self._record_reasoning(text, "openai", items, reasoning_text,
+                               tool_calls=raw_calls)
         if native and self._native_ok is None:
             self._native_ok = True
         self._account(data.get("usage") or {}, data.get("timings"),
