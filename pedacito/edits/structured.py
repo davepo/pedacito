@@ -498,6 +498,12 @@ def materialize_structured_edits(root, intents: list[StructuredIntent],
                               f"({getattr(d, 'matched_rule', '?')}): "
                               f"{getattr(d, 'reason', '')}")
                 continue
+            # A `taint:quarantined` `"ask"` must never be silently allowed
+            # (ARCH-05 / WP-9001a): prompt the live broker, else fail closed.
+            refusal = security.resolve_quarantine_ask(d, "write", rel)
+            if refusal:
+                errors.append(f"{rel}: {refusal}")
+                continue
         except Exception as exc:                       # fail closed
             errors.append(f"{rel}: denied by policy: policy evaluation error: "
                           f"{exc}")

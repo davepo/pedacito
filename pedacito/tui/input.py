@@ -1180,6 +1180,14 @@ class InputMixin:
         self.input_buf = ""
         self.cursor_pos = 0
         while True:
+            # A cancelled prompt abandons its stdin read immediately, so a
+            # Ctrl+C on the main loop never leaves an orphaned worker competing
+            # with `_run_interactive()` for the tty (SEC-04).
+            cancel = getattr(self, "_perm_cancel", None)
+            if cancel is not None and cancel.is_set():
+                self.input_buf = ""
+                self.cursor_pos = 0
+                return ""
             key = self.read_key_event(0.05)
             if key is None:
                 self._poll_events()
