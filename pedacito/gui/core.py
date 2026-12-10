@@ -1078,6 +1078,9 @@ class State:
         # and therefore invalidates it.
         self._backups_cache: tuple[tuple, list] | None = None
         self.plan_path: Path | None = None
+        # Structured `gate_plan()` blockers from the last Auto/plan run (U-03),
+        # surfaced in the Plan tab banner and the chat result card.
+        self.plan_issues: list[dict] = []
         # Most recent built-in benchmark result (see pedacito.benchmarks and
         # gui.jobs.run_benchmark). Kept in memory so the Benchmarks dialog can
         # show the scorecard and the Open Generated Project button without a
@@ -2354,6 +2357,110 @@ class State:
                 continue
         return tuple(sorted(out.values(), key=lambda p: p.as_posix()))
 
+    # --- External Roots & Grants Manager (F-09) ----------------------------
+
+    def external_roots_and_grants(self) -> dict:
+        """Configured `allowed_read_roots`/`allowed_write_roots` plus the live
+        session/project broker grants, for the Security view (F-09)."""
+        with self.lock:
+            cfg = self.cfg
+            root = self.root
+            session_allow = sorted(self.session_allow)
+            run_allow = sorted(self.run_allow)
+        read_roots = [str(r) for r in (getattr(cfg, "allowed_read_roots", ()) or ())]
+        write_roots = [str(r) for r in (getattr(cfg, "allowed_write_roots", ()) or ())]
+        grants: list[dict] = []
+        session_set = set(session_allow)
+        for cat, key in sorted(set(session_allow) | set(run_allow)):
+            grants.append({
+                "category": cat,
+                "key": key,
+                "scope": "session" if (cat, key) in session_set else "run",
+                "label": security.CATEGORY_LABELS.get(cat, cat),
+            })
+        return {
+            "allowed_read_roots": read_roots,
+            "allowed_write_roots": write_roots,
+            "grants": grants,
+            "project_root": str(root) if root is not None else "",
+        }
+
+    def add_external_root(self, kind: str, value: str) -> tuple[bool, str]:
+        """Append `value` to `allowed_read_roots`/`allowed_write_roots` and
+        persist it strictly to the USER config (never the repo config)."""
+        kind = str(kind or "").strip().lower()
+        if kind not in ("read", "write"):
+            return False, "kind must be 'read' or 'write'"
+        value = str(value or "").strip()
+        if not value:
+            return False, "give a folder path"
+        try:
+            resolved = Path(value).expanduser().resolve()
+        except (OSError, ValueError):
+            return False, f"cannot resolve path: {value}"
+        if not resolved.is_absolute():
+            return False, "the path must be absolute"
+        key = "allowed_read_roots" if kind == "read" else "allowed_write_roots"
+        with self.lock:
+            cfg = self.cfg
+            current = list(getattr(cfg, key, ()) or ())
+        entry = resolved.as_posix()
+        if entry in current:
+            return True, ""
+        new_list = current + [entry]
+        try:
+            from . import settings_api
+            settings_api.apply_changes("user", None, {key: new_list}, [])
+        except Exception as exc:
+            logger.debug("Could not persist %s: %s", key, exc)
+            return False, str(exc)
+        with self.lock:
+            if cfg is not None:
+                setattr(cfg, key, tuple(new_list))
+        self.bus.publish("status")
+        return True, ""
+
+    def revoke_external_grant(self, kind: str, value: str, *,
+                              category: str = "", key: str = "") -> tuple[bool, str]:
+        """Remove one entry: a configured root (read/write) or a live grant."""
+        kind = str(kind or "").strip().lower()
+        value = str(value or "")
+        if kind == "grant":
+            cat = str(category or "")
+            k = str(key or "")
+            with self.lock:
+                self.run_allow.discard((cat, k))
+                self.session_allow.discard((cat, k))
+            self.bus.publish("status")
+            return True, ""
+        if kind in ("read", "write"):
+            key_name = "allowed_read_roots" if kind == "read" else "allowed_write_roots"
+            with self.lock:
+                cfg = self.cfg
+                current = list(getattr(cfg, key_name, ()) or ())
+            new_list = [r for r in current if str(r).rstrip("/") != value.rstrip("/")]
+            if len(new_list) == len(current):
+                return True, ""
+            try:
+                from . import settings_api
+                settings_api.apply_changes("user", None, {key_name: new_list}, [])
+            except Exception as exc:
+                logger.debug("Could not persist %s: %s", key_name, exc)
+                return False, str(exc)
+            with self.lock:
+                if cfg is not None:
+                    setattr(cfg, key_name, tuple(new_list))
+            self.bus.publish("status")
+            return True, ""
+        return False, f"unknown kind: {kind}"
+
+    def clear_plan_state(self) -> None:
+        """Clear the active plan path and cached plan issues (U-05)."""
+        with self.lock:
+            self.plan_path = None
+            self.plan_issues = []
+
+
     def request_permission(self, info: dict) -> tuple[bool, str]:
         """The broker hook (installed into `pedacito.security`). Blocks the
         calling worker thread until the user answers the GUI modal.
@@ -2364,7 +2471,9 @@ class State:
         category = str(info.get("category") or "")
         key = str(info.get("key") or info.get("detail") or "")
         setting_key = str(info.get("setting_key") or "")
-        diff_preview = str(info.get("diff_preview") or "")[:4000]
+        # GUI-05: raise the silent 4,000-char diff clip so the modal's
+        # expandable line-numbered toggle has the full diff to show.
+        diff_preview = str(info.get("diff_preview") or "")[:40_000]
         target_path = str(info.get("target_path") or "")
         always_allow_blocked = bool(info.get("always_allow_blocked"))
         always_allow_block_reason = str(
@@ -2434,9 +2543,19 @@ class State:
         # after its job already ended (job.active is False) must still wait for
         # the browser modal instead of being auto-denied by the leftover
         # `cancelled` flag (B11).
+        # GUI-05: a request queued behind another modal pauses its 120s
+        # deadline until it becomes the active modal (the oldest pending slot).
         while not slot["event"].wait(0.5):
-            if time.time() > deadline \
-                    or (job is not None and job.active and job.cancelled):
+            now = time.time()
+            with self.lock:
+                active = (self.pending_permission is not None
+                          and self.pending_permission.get("id") == pid)
+            if active:
+                if now > deadline:
+                    break
+            else:
+                deadline = now + PERMISSION_TIMEOUT
+            if job is not None and job.active and job.cancelled:
                 break
         decision = slot["decision"]
         with self.lock:
@@ -3444,6 +3563,10 @@ class State:
                                     if cfg else ""),
                 "snapshots": snapshots,
                 "plan_file": (cfg.auto_plan_file if cfg else "PLAN.md"),
+                "plan_issues": list(self.plan_issues),
+                # The live permission queue: how many requests are waiting behind
+                # the oldest modal ("1 of N pending").
+                "pending_permission_count": len(self._perm_slots),
                 "last_auto": dict(self.last_auto),
                 "engine": engine_payload,
             }

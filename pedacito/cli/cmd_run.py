@@ -566,6 +566,22 @@ def _refine_task_text(cfg, client, root: Path, text: str, mode: str) -> str:
     return got["refined"]
 
 
+def _plan_previously_blocked(root: Path, plan_path: Path, idx, cfg) -> bool:
+    """True when the existing plan would fail `gate_plan` (definite errors).
+
+    B-08: a plan with zero completed tasks that previously failed validation is
+    not resumeable. This is a cheap static `check_plan` pass (no model call), so
+    it only runs when there is an existing plan with nothing ticked done.
+    """
+    from .. import plan as plan_mod
+    try:
+        issues, _impact = plan_mod.check_plan(root, plan_path, idx, cfg=cfg)
+    except Exception:
+        return False
+    return bool([i for i in plan_mod.blocking_issues(issues)
+                 if i.code != "invalid_plan"])
+
+
 def _cmd_auto(args, cfg, client, idx, root: Path, *,
               mirror=None) -> int:
     """`pedacito auto`: generate a task list from a goal (or reuse a plan
@@ -609,23 +625,39 @@ def _cmd_auto(args, cfg, client, idx, root: Path, *,
         existing_goal = loop.read_plan_goal(plan_path)
         goal_changed = bool(existing_goal.strip()) and \
             existing_goal.strip() != spec.text.strip()
+        # B-08: a plan that has zero completed tasks AND would fail `gate_plan`
+        # (e.g. blocked on an external path) is not a resumeable run -- it loops
+        # forever on a broken checklist. Regenerate it cleanly instead.
+        zero_done = not any(ln.strip().startswith(("- [x]", "- [X]"))
+                            for ln in existing_plan)
+        previously_blocked = zero_done and _plan_previously_blocked(
+            root, plan_path, idx, cfg)
         regenerate = (args.force
                       or loop.next_task(existing_plan) is None
                       or goal_changed
+                      or previously_blocked
                       or (plan_path.exists() and not existing_goal.strip()))
         if regenerate:
             if plan_path.exists():
-                archived = loop.archive_plan(
-                    plan_path, root,
-                    reason="force" if args.force else "new goal or completed")
+                archive_reason = ("force" if args.force
+                                  else "blocked plan regenerated"
+                                  if previously_blocked
+                                  else "new goal or completed")
+                archived = loop.archive_plan(plan_path, root,
+                                             reason=archive_reason)
                 if archived is not None:
                     print(f"  [archived the previous plan to "
                           f"{archived.relative_to(root)}; generating a new "
                           f"one from the goal]", file=sys.stderr)
                 else:
-                    print("  [existing plan has no open tasks or the goal "
-                          "changed; generating a new one from the goal]",
-                          file=sys.stderr)
+                    if previously_blocked:
+                        print("  [existing plan has 0 completed tasks and is "
+                              "blocked by plan validation; regenerating from "
+                              "the goal]", file=sys.stderr)
+                    else:
+                        print("  [existing plan has no open tasks or the goal "
+                              "changed; generating a new one from the goal]",
+                              file=sys.stderr)
             titles = loop.generate_tasks(
                 spec.text, roles_mod.client_for(cfg, "planner", client), cfg,
                 root=root)
@@ -959,12 +991,52 @@ def _init_plan(args) -> int:
     return 0
 
 
+def _clear_plan(args) -> int:
+    """`pedacito plan --clear [--purge]`: archive (or delete) the active plan."""
+    from .. import plan as plan_mod
+
+    root, plan_arg = _plan_cli_targets(args)
+    if not root.is_dir():
+        print(i18n.t("cli.plan.invalid", message=f"not a directory: {root}"),
+              file=sys.stderr)
+        return 2
+    args.root = str(root)
+    cfg = _light_config(args)
+    plan_path = plan_arg or (root / cfg.auto_plan_file)
+    archive = not bool(getattr(args, "purge", False))
+    try:
+        result = plan_mod.clear_plan(root, plan_path, archive=archive)
+    except Exception as exc:
+        print(i18n.t("cli.plan.invalid", message=str(exc)), file=sys.stderr)
+        return 2
+    try:
+        shown = plan_path.relative_to(root).as_posix() \
+            if plan_path.is_relative_to(root) else str(plan_path)
+    except ValueError:
+        shown = str(plan_path)
+    if not result.get("cleared"):
+        print(i18n.t("cli.plan.clear_missing", plan=shown), file=sys.stderr)
+        return 1
+    if result.get("archived"):
+        try:
+            archive_shown = Path(result["archived"]).relative_to(root).as_posix()
+        except ValueError:
+            archive_shown = str(result["archived"])
+        print(i18n.t("cli.plan.cleared_archived", plan=shown,
+                     archive=archive_shown), file=sys.stderr)
+    else:
+        print(i18n.t("cli.plan.cleared_purged", plan=shown), file=sys.stderr)
+    return 0
+
+
 def _cmd_plan(args) -> int:
     """`pedacito plan --check`: validate a checklist and preview its impact."""
     from dataclasses import asdict
 
     from .. import plan as plan_mod
 
+    if getattr(args, "clear", False) or getattr(args, "purge", False):
+        return _clear_plan(args)
     if getattr(args, "init", False):
         return _init_plan(args)
     if not getattr(args, "check", False) and not getattr(args, "impact", False):
