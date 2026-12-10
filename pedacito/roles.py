@@ -232,7 +232,7 @@ def derive_config(cfg, profile: str):
     if new._hosted_server and "json_mode" not in merged:
         new.json_mode = "object"
     try:
-        config_mod.auto_fit(new, verbose=False)
+        config_mod.auto_fit(new, verbose=False, _probe=False)
     except Exception:
         pass
     return new
@@ -366,7 +366,7 @@ def resolve_model_config(cfg, provider: str, model: str):
     if new._hosted_server:
         new.json_mode = "object"
     try:
-        config_mod.auto_fit(new, verbose=False)
+        config_mod.auto_fit(new, verbose=False, _probe=False)
     except Exception:
         pass
     return new

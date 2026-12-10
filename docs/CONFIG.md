@@ -1767,5 +1767,10 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `allow_package_codemods` | `false` | Allow package codemods, under the same rules as `allow_package_hooks`. |
 | `package_registries` | `[]` | Static registry indexes that `pdc pkg search` and `pdc pkg install` read, in order. See [Package registries](#package-registries-package_registries). |
 | `safe_mode` | `false` | Runtime-only read-only switch set by `--safe-mode`. A config file or a `PEDACITO_*` variable cannot set it. See [Safe mode](#safe-mode-safe_mode---safe-mode). |
+| `api_key_ref` | `""` | Named credential slot in user-level `[credentials.<id>]` (e.g. `deepseek:coding_plan` or `deepseek:payg`). Resolved into `api_key_env` / `api_key_keyring` and `billing_mode`. |
+| `billing_mode` | `"payg"` | Billing mode of the active credential: `payg` (metered USD spend), `token_plan`, `coding_plan` ($0 marginal spend telemetry), or `free`. |
+| `credentials` | `{}` | User-only table of named provider credentials (`[credentials.<id>]` with `provider`, `label`, `api_key_env` or `api_key_keyring`, and `billing_mode`). Stripped from project `.pedacito.toml` files. |
+| `auto_micro_calibrate` | `true` | Automatically run the fast Tier-0 micro-calibration probe (~5-10s) on first use of an uncalibrated local model to measure prefill/decode speed, KV cache, and tool/edit compatibility. |
+| `max_prefill_seconds` | `0.0` | Optional target maximum prompt-prefill latency (in seconds) for local models; caps `flat_map_token_budget` and `max_gathered_chars` using the card's measured prefill tok/s (`0.0` disables). |
 
 </details>

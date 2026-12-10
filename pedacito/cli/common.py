@@ -168,6 +168,18 @@ def _fallback_profile_for_tui(root: Path, explicit: str | None) -> str:
 _OFFLINE_INDEX_COMMANDS = frozenset({"map", "files", "cost"})
 
 
+def _local_endpoint(cfg) -> bool:
+    """Whether `cfg` targets a self-hosted (non-hosted) endpoint, for the
+    Tier-0 auto-micro-calibration guard. Never raises."""
+    try:
+        from ..config import _endpoint_is_local
+        return bool(_endpoint_is_local(
+            str(getattr(cfg, "base_url", "") or ""),
+            str(getattr(cfg, "provider", "") or "")))
+    except Exception:
+        return False
+
+
 def _config(args) -> Config:
     """Load the Config from files/profile, then apply command-line overrides."""
     # `config` must be able to inspect a file that lacks the mandatory vram_gb.
@@ -303,6 +315,27 @@ def _config(args) -> Config:
     # and the resolved display never disagree (ARCH-25).
     if getattr(args, "cmd", "") not in ("config", "calibrate"):
         modelcard.apply(cfg)
+    # WP-9012 (ARCH-25 / Tier-0): automatically micro-calibrate the FIRST time
+    # an unseen LOCAL model is loaded, on interactive model-run commands only.
+    # Best-effort and tightly guarded -- an unreachable or mocked server makes
+    # `auto_micro_calibrate` abstain (it returns None after failing its probes
+    # in milliseconds), and every step is wrapped so it can never break a run.
+    # The card is re-applied afterwards so auto_fit sees the measured speeds.
+    cmd_name = getattr(args, "cmd", "")
+    if (cmd_name in _MODEL_RUN_COMMANDS
+            and not offline_static
+            and bool(getattr(cfg, "auto_micro_calibrate", True))
+            and _local_endpoint(cfg)):
+        try:
+            existing = modelcard.load(cfg)
+        except Exception:
+            existing = None
+        if existing is None or existing.get("_needs_recalibrate"):
+            try:
+                if modelcard.auto_micro_calibrate(cfg):
+                    modelcard.apply(cfg)
+            except Exception:
+                pass
     # Fit token budgets to the server's real context window before any request;
     # `config` skips this so it reports the true sources. `tui` starts before
     # any model connection and fits lazily when its first task runs.

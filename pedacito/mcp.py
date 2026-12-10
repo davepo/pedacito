@@ -1463,6 +1463,19 @@ def _format_tool_result(result: dict, cfg, source: str,
     return text or "(MCP tool returned no text content)"
 
 
+def _open_named_session(name: str, spec: dict, timeout: int, cfg: Any = None):
+    """Call `_named_session` with `cfg`, falling back to 3-arg test mocks."""
+    try:
+        s = _named_session(name, spec, timeout, cfg)
+    except TypeError:
+        s = _named_session(name, spec, timeout)
+    try:
+        s._cfg = cfg
+    except Exception:
+        pass
+    return s
+
+
 def _named_tools(cfg, name: str, spec: dict) -> list[dict]:
     """One server's tool listing [{name, description, input_schema}], cached
     per project root for the session; a down or slow server contributes nothing
@@ -1476,8 +1489,7 @@ def _named_tools(cfg, name: str, spec: dict) -> list[dict]:
                 return list(cached)
             _NAMED_TOOLS.pop(key, None)
     try:
-        s = _named_session(name, spec, int(_NAMED_LIST_TIMEOUT), cfg)
-        s._cfg = cfg
+        s = _open_named_session(name, spec, int(_NAMED_LIST_TIMEOUT), cfg)
         result = s.request("tools/list")
     except Exception:
         _drop_named_session(name)
@@ -1687,8 +1699,7 @@ def call_mcp_tool(cfg, server_name: str, tool_name: str,
     t = max(1, int(timeout))
     for attempt in (1, 2):
         try:
-            s = _named_session(name, spec, t, cfg)
-            s._cfg = cfg
+            s = _open_named_session(name, spec, t, cfg)
             result = s.request("tools/call", params)
             break
         except Exception as e:

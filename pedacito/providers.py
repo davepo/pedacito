@@ -947,6 +947,26 @@ def _auth_identity(base_url: str, provider: Provider, cfg) -> str:
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
+def rate_limit_scope(cfg) -> str:
+    """The per-credential rate-limit cooldown key (WP-9012 / F-04).
+
+    A named credential slot splits one provider host's cooldown into
+    independent lanes, so ``deepseek:coding_plan`` and ``deepseek:payg`` are
+    never throttled together. The scope is ``provider-or-host`` when no named
+    slot is active, else ``provider-or-host:api_key_ref``. It never contains a
+    secret -- only the credential id, which is a non-secret label.
+    """
+    ref = str(getattr(cfg, "api_key_ref", "") or "").strip()
+    provider = str(getattr(cfg, "provider", "") or "").strip()
+    host = ""
+    try:
+        host = _host(str(getattr(cfg, "base_url", "") or ""))
+    except Exception:
+        host = ""
+    base = provider or host or "hosted"
+    return f"{base}:{ref}" if ref else base
+
+
 def _cache_key(base_url: str, model: str, auth_hash: str) -> str:
     payload = "\0".join((normalize_base_url(base_url), str(model or ""),
                          auth_hash))
