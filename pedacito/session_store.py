@@ -26,7 +26,6 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -35,6 +34,7 @@ from typing import Any
 
 from . import config as config_mod
 from .index import state_dir
+from .sqlite_store import SQLiteStore
 
 logger = logging.getLogger(__name__)
 _SESSION_STORE_ERRORS = (
@@ -174,6 +174,7 @@ class GcReport:
     scratch_bytes_freed: int
     archived_session_ids: tuple[str, ...] = ()
     preserved_summaries: int = 0
+    orphan_archives_purged: int = 0
 
 
 @dataclass(frozen=True)
@@ -267,7 +268,7 @@ CREATE INDEX IF NOT EXISTS idx_compaction_archives_session
 """
 
 
-class SessionStore:
+class SessionStore(SQLiteStore):
     """A single SQLite WAL store for sessions, branches and turns.
 
     Use it as a context manager (``with SessionStore(root) as store:``) or
@@ -280,23 +281,13 @@ class SessionStore:
         self.redact = bool(redact)
         if root is None:
             self.root: Path | None = None
-            self._db_path = config_mod.USER_STATE_DIR / GLOBAL_SESSIONS_SUBDIR / DB_NAME
+            db_path = config_mod.USER_STATE_DIR / GLOBAL_SESSIONS_SUBDIR / DB_NAME
         else:
             self.root = Path(root).resolve()
-            self._db_path = state_dir(self.root, DB_NAME)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
-        # `check_same_thread=False`: the connection is never shared across
-        # threads -- every operation is guarded by `self._lock` -- so one
-        # connection serves the whole store without tripping sqlite's thread
-        # ownership check.
-        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self._conn.execute("PRAGMA busy_timeout=5000")
-        self._closed = False
+            db_path = state_dir(self.root, DB_NAME)
+        # WP-9004: shared connection hygiene (busy_timeout BEFORE the WAL
+        # switch, foreign_keys, secure_delete) via SQLiteStore.
+        super().__init__(db_path)
         self._fts5_enabled = True
         with self._lock:
             self._conn.executescript(_SCHEMA_SQL)
@@ -327,19 +318,7 @@ class SessionStore:
             self._conn.commit()
 
     # -- lifecycle ---------------------------------------------------------
-    def close(self) -> None:
-        with self._lock:
-            if not self._closed:
-                try:
-                    self._conn.close()
-                finally:
-                    self._closed = True
-
-    def __enter__(self) -> "SessionStore":
-        return self
-
-    def __exit__(self, *exc) -> None:
-        self.close()
+    # close() / __enter__ / __exit__ are inherited from SQLiteStore.
 
     # -- schema migration (v1 -> v2) --------------------------------------
     def _migrate(self, prev_version: int) -> None:
@@ -972,28 +951,33 @@ class SessionStore:
         sid = str(session_id or "")
         content = str(content or "")
         with self._lock:
-            sess_row = self._conn.execute(
-                "SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
-            if sess_row is None:
-                raise ValueError(f"no such session: {session_id!r}")
-            branch = str(branch_name or "") or str(sess_row["active_branch"]) or _DEFAULT_BRANCH
-            # Ensure the branch row exists (fork may have been recorded out of
-            # band, or the session was created without one).
-            b_row = self._conn.execute(
-                "SELECT * FROM branches WHERE session_id = ? AND branch_name = ?",
-                (sid, branch)).fetchone()
-            now = _now()
-            parent = str(parent_turn_id or "") or None
-            if parent is None:
-                parent = (str(b_row["head_turn_id"]) if b_row is not None
-                          and b_row["head_turn_id"] else str(sess_row["head_turn_id"]) or None)
-            seq_row = self._conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) AS m FROM turns"
-                " WHERE session_id = ? AND branch_name = ?", (sid, branch)).fetchone()
-            seq = int(seq_row["m"]) + 1
-            tid = new_turn_id()
-            redacted = self._redact(content)
-            with self._conn:
+            # WP-9004: the whole read-modify-write (session/branch reads, seq
+            # computation, turn insert, head updates AND the final read-back)
+            # is ONE BEGIN IMMEDIATE transaction under the lock: two
+            # concurrent appends can never compute the same seq or observe a
+            # half-updated head, and the read-back cannot race another writer.
+            with self.write_transaction():
+                sess_row = self._conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+                if sess_row is None:
+                    raise ValueError(f"no such session: {session_id!r}")
+                branch = str(branch_name or "") or str(sess_row["active_branch"]) or _DEFAULT_BRANCH
+                # Ensure the branch row exists (fork may have been recorded out of
+                # band, or the session was created without one).
+                b_row = self._conn.execute(
+                    "SELECT * FROM branches WHERE session_id = ? AND branch_name = ?",
+                    (sid, branch)).fetchone()
+                now = _now()
+                parent = str(parent_turn_id or "") or None
+                if parent is None:
+                    parent = (str(b_row["head_turn_id"]) if b_row is not None
+                              and b_row["head_turn_id"] else str(sess_row["head_turn_id"]) or None)
+                seq_row = self._conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) AS m FROM turns"
+                    " WHERE session_id = ? AND branch_name = ?", (sid, branch)).fetchone()
+                seq = int(seq_row["m"]) + 1
+                tid = new_turn_id()
+                redacted = self._redact(content)
                 self._conn.execute(
                     "INSERT INTO turns"
                     "(turn_id, session_id, branch_name, parent_turn_id, seq,"
@@ -1016,8 +1000,8 @@ class SessionStore:
                     "UPDATE sessions SET head_turn_id = ?, active_branch = ?,"
                     " updated_at = ? WHERE session_id = ?",
                     (tid, branch, now, sid))
-        row = self._conn.execute(
-            "SELECT * FROM turns WHERE turn_id = ?", (tid,)).fetchone()
+                row = self._conn.execute(
+                    "SELECT * FROM turns WHERE turn_id = ?", (tid,)).fetchone()
         return self._turn_from_row(row)  # type: ignore[return-value]
 
     def set_turn_checkpoint(self, turn_id: str, checkpoint_id: str) -> bool:
@@ -1238,7 +1222,11 @@ class SessionStore:
         new_title = (self._redact(str(title or "").strip())
                      or self._redact(f"{src.title} (clone)"))
         with self._lock:
-            with self._conn:
+            # WP-9004: ONE BEGIN IMMEDIATE transaction for the session row,
+            # its branch, every remapped turn and both head updates -- a
+            # failure mid-clone rolls the whole clone back instead of
+            # leaving a session with half its turns committed.
+            with self.write_transaction():
                 self._conn.execute(
                     "INSERT INTO sessions(session_id, project_root, title, mode,"
                     " active_branch, head_turn_id, created_at, updated_at,"
@@ -1252,29 +1240,28 @@ class SessionStore:
                     " worktree_branch, created_at) VALUES (?, ?, NULL, NULL, NULL,"
                     " '', '', '', ?)",
                     (new_sid, _DEFAULT_BRANCH, _now()))
-            # Remap parent links to fresh turn ids so PKs never collide.
-            id_map: dict[str, str] = {}
-            head = None
-            for t in chain:
-                new_tid = new_turn_id()
-                id_map[t.turn_id] = new_tid
-                parent = id_map.get(t.parent_turn_id) if t.parent_turn_id else None
-                head = new_tid
+                # Remap parent links to fresh turn ids so PKs never collide.
+                id_map: dict[str, str] = {}
+                head = None
+                for t in chain:
+                    new_tid = new_turn_id()
+                    id_map[t.turn_id] = new_tid
+                    parent = id_map.get(t.parent_turn_id) if t.parent_turn_id else None
+                    head = new_tid
+                    self._conn.execute(
+                        "INSERT INTO turns(turn_id, session_id, branch_name,"
+                        " parent_turn_id, seq, role, content, model, profile,"
+                        " checkpoint_id, tokens_in, tokens_out, cost_usd, created_at,"
+                        " metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (new_tid, new_sid, _DEFAULT_BRANCH, parent, t.seq, t.role,
+                         t.content, t.model, t.profile, t.checkpoint_id, t.tokens_in,
+                         t.tokens_out, t.cost_usd, t.created_at, self._dumps(t.metadata)))
                 self._conn.execute(
-                    "INSERT INTO turns(turn_id, session_id, branch_name,"
-                    " parent_turn_id, seq, role, content, model, profile,"
-                    " checkpoint_id, tokens_in, tokens_out, cost_usd, created_at,"
-                    " metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (new_tid, new_sid, _DEFAULT_BRANCH, parent, t.seq, t.role,
-                     t.content, t.model, t.profile, t.checkpoint_id, t.tokens_in,
-                     t.tokens_out, t.cost_usd, t.created_at, self._dumps(t.metadata)))
-            self._conn.execute(
-                "UPDATE sessions SET head_turn_id = ? WHERE session_id = ?",
-                (head, new_sid))
-            self._conn.execute(
-                "UPDATE branches SET head_turn_id = ? WHERE session_id = ?"
-                " AND branch_name = ?", (head, new_sid, _DEFAULT_BRANCH))
-            self._conn.commit()
+                    "UPDATE sessions SET head_turn_id = ? WHERE session_id = ?",
+                    (head, new_sid))
+                self._conn.execute(
+                    "UPDATE branches SET head_turn_id = ? WHERE session_id = ?"
+                    " AND branch_name = ?", (head, new_sid, _DEFAULT_BRANCH))
         return self.get_session(new_sid)  # type: ignore[return-value]
 
     # -- legacy checkpoint import (read-only migration adapter) -------------
@@ -1580,8 +1567,46 @@ class SessionStore:
 
     def count_compaction_archives(self, session_id: str,
                                   branch_name: str | None = None) -> int:
-        """Number of archived compaction segments (surfaced by `/tree`)."""
-        return len(self.list_compaction_archives(session_id, branch_name))
+        """Number of archived compaction segments (surfaced by `/tree`).
+
+        WP-9004: a ``SELECT COUNT(*)`` -- the old ``len(list_...)`` materialised
+        every archived message JSON just to count rows."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return 0
+        with self._lock:
+            if branch_name:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM compaction_archives"
+                    " WHERE session_id = ? AND branch_name = ?",
+                    (sid, str(branch_name))).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM compaction_archives"
+                    " WHERE session_id = ?", (sid,)).fetchone()
+        return int(row[0])
+
+    def delete_session(self, session_id: str) -> bool:
+        """Delete a session and everything that belongs to it, atomically.
+
+        Turns and branches cascade through their foreign keys; the
+        ``compaction_archives`` table has no FK (it predates them), so its
+        rows are removed explicitly in the SAME transaction -- a deleted
+        session never leaves archived pre-compaction messages behind.
+        Returns True when a session was deleted, False when none matched.
+        """
+        sid = str(session_id or "").strip()
+        if not sid:
+            return False
+        with self._lock:
+            with self.write_transaction():
+                cur = self._conn.execute(
+                    "DELETE FROM sessions WHERE session_id = ?", (sid,))
+                deleted = bool(cur.rowcount)
+                self._conn.execute(
+                    "DELETE FROM compaction_archives WHERE session_id = ?",
+                    (sid,))
+        return deleted
 
     def gc(self, *, auto_archive_days: int = 30,
            tool_output_gc_days: int = 14,
@@ -1600,6 +1625,8 @@ class SessionStore:
         - `.pedacito/scratch/*.log` files older than `scratch_max_age_days`
           are removed, skipping symlinks/junctions and verifying that each
           resolved path stays inside the scratch directory.
+        - Orphaned `compaction_archives` rows (whose session no longer
+          exists) are purged; `orphan_archives_purged` counts them.
 
         `dry_run=True` performs no DB or filesystem mutation but reports the
         exact counts an apply pass would produce. A value <= 0 disables a rule.
@@ -1663,6 +1690,18 @@ class SessionStore:
                 preserved_summaries = int(self._conn.execute(
                     "SELECT COUNT(*) FROM turns WHERE role = 'summary'"
                 ).fetchone()[0])
+
+            # WP-9004: compaction_archives has no FK to sessions, so a
+            # deleted session can leave archived pre-compaction messages
+            # behind. Purge those orphans (a dry run only counts them).
+            orphan_archives = int(self._conn.execute(
+                "SELECT COUNT(*) FROM compaction_archives"
+                " WHERE session_id NOT IN (SELECT session_id FROM sessions)"
+            ).fetchone()[0])
+            if orphan_archives and not dry_run:
+                self._conn.execute(
+                    "DELETE FROM compaction_archives"
+                    " WHERE session_id NOT IN (SELECT session_id FROM sessions)")
 
             if dry_run:
                 # No commit: a dry run must leave the database byte-identical.
@@ -1728,6 +1767,7 @@ class SessionStore:
             scratch_bytes_freed=scratch_freed,
             archived_session_ids=tuple(archived_ids),
             preserved_summaries=preserved_summaries,
+            orphan_archives_purged=orphan_archives,
         )
 
     # -- handoff & export --------------------------------------------------

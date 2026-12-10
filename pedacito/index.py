@@ -407,25 +407,40 @@ class Index:
         A file whose recorded [mtime_ns, size] still matches is skipped
         without hashing. When only the stat differs (a touch) the file is
         hashed and, if unchanged, its stat entry is refreshed and
-        `stats_refreshed` is set."""
+        `stats_refreshed` is set.
+
+        WP-9004: the exists/stat/hash I/O runs OUTSIDE `self._lock` (a
+        full-repo SHA pass must not block every reader and mutation); the
+        lock guards only the snapshot and the final stat refresh, which is
+        applied only where the entry is unchanged since the snapshot."""
         with self._lock:
-            changed, missing = [], []
+            rels = list(self.files)
+            stats = dict(self.file_stats)
+            hashes = dict(self.file_hashes)
+        changed, missing = [], []
+        refreshed: dict[str, list] = {}
+        for rel in rels:
+            p = self.root / rel
+            if not p.exists():
+                missing.append(rel)
+                continue
+            stat_now = file_stat(p)
+            if stat_now is not None and stats.get(rel) == stat_now:
+                continue                    # untouched since indexing
+            known = hashes.get(rel)
+            if known and file_hash(p) != known:
+                changed.append(rel)
+            elif stat_now is not None and stats.get(rel) != stat_now:
+                refreshed[rel] = stat_now
+        with self._lock:
             self.stats_refreshed = False
-            for rel in self.files:
-                p = self.root / rel
-                if not p.exists():
-                    missing.append(rel)
-                    continue
-                stat_now = file_stat(p)
-                if stat_now is not None and self.file_stats.get(rel) == stat_now:
-                    continue                    # untouched since indexing
-                known = self.file_hashes.get(rel)
-                if known and file_hash(p) != known:
-                    changed.append(rel)
-                elif stat_now is not None and self.file_stats.get(rel) != stat_now:
+            for rel, stat_now in refreshed.items():
+                # Skip entries re-indexed since the snapshot: their fresh
+                # stat must not be overwritten with the older reading.
+                if self.file_stats.get(rel) == stats.get(rel):
                     self.file_stats[rel] = stat_now
                     self.stats_refreshed = True
-            return changed, missing
+        return changed, missing
 
     def is_reference(self, rel: str) -> bool:
         """Whether a file was indexed structurally (reference file) rather
@@ -860,13 +875,18 @@ class Index:
         key = (self.generation, budget, bool(cfg.file_card_line_ranges),
                ranked_on, git_on, git_sig,
                hashlib.sha1((task or "").encode()).hexdigest()[:10])
-        hit = self._map_cache.get(("map",) + key)
+        # WP-9004: `_map_cache` is shared state -- guard the get/set with the
+        # index lock. The (potentially expensive) render runs unlocked; two
+        # concurrent renders of the same key are harmless (last write wins).
+        with self._lock:
+            hit = self._map_cache.get(("map",) + key)
         if hit is not None:
             return hit
         result = self._render_tier(cfg, task, budget, ranked_on)
-        self._map_cache = {k: v for k, v in self._map_cache.items()
-                           if not (isinstance(k, tuple) and k and k[0] == "map")}
-        self._map_cache[("map",) + key] = result
+        with self._lock:
+            self._map_cache = {k: v for k, v in self._map_cache.items()
+                               if not (isinstance(k, tuple) and k and k[0] == "map")}
+            self._map_cache[("map",) + key] = result
         return result
 
     def _render_tier(self, cfg, task: str, budget: int, ranked_on: bool
@@ -922,23 +942,24 @@ class Index:
                 finally:
                     self._store = None
 
+    def _record_for(self, rel: str) -> dict:
+        """One ``IndexStore.upsert_files_batch`` record (call under lock)."""
+        st = self.file_stats.get(rel) or [0, 0]
+        return {
+            "rel": rel,
+            "chunks": self._by_file.get(rel, []),
+            "file_hash": self.file_hashes.get(rel, ""),
+            "mtime_ns": st[0],
+            "size": st[1],
+            "imports": self.file_imports.get(rel, []),
+            "file_summary": self.file_summaries.get(rel, ""),
+            "is_reference": self.is_reference(rel),
+        }
+
     def _store_records(self) -> "list[dict]":
         """One ``IndexStore.upsert_files_batch`` record per indexed file."""
         with self._lock:
-            records: list[dict] = []
-            for rel in self.files:
-                st = self.file_stats.get(rel) or [0, 0]
-                records.append({
-                    "rel": rel,
-                    "chunks": self._by_file.get(rel, []),
-                    "file_hash": self.file_hashes.get(rel, ""),
-                    "mtime_ns": st[0],
-                    "size": st[1],
-                    "imports": self.file_imports.get(rel, []),
-                    "file_summary": self.file_summaries.get(rel, ""),
-                    "is_reference": self.is_reference(rel),
-                })
-            return records
+            return [self._record_for(rel) for rel in self.files]
 
     def save(self) -> Path:
         """Write the index to ``.pedacito/index.db`` (SQLite WAL + FTS5) under
@@ -958,6 +979,36 @@ class Index:
             except OSError:
                 pass
             return self.root / INDEX_DIR / index_store.INDEX_DB_FILE
+
+    def save_files(self, rels) -> Path:
+        """Incremental persistence (WP-9004 / ARCH-20): write ONLY the given
+        files' records to ``.pedacito/index.db`` -- O(changed), not a
+        full-index rewrite per edit. A requested file no longer in the index
+        is deleted from the store. When the requested set covers every
+        indexed file this delegates to :meth:`save` (which also prunes store
+        rows for files dropped from memory)."""
+        wanted = sorted({str(r).replace("\\", "/") for r in rels})
+        with self._lock:
+            present = set(self.files)
+            if present and present <= set(wanted):
+                full = True
+            else:
+                full = False
+                records = [self._record_for(rel) for rel in wanted
+                           if rel in present]
+                removed = [rel for rel in wanted if rel not in present]
+        if full:
+            return self.save()
+        with index_store.IndexStore(self.root) as store:
+            if records:
+                store.upsert_files_batch(records)
+            for rel in removed:
+                store.delete_file(rel)
+        try:
+            (self.root / INDEX_DIR / INDEX_FILE).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return self.root / INDEX_DIR / index_store.INDEX_DB_FILE
 
     @classmethod
     def load(cls, root: Path) -> "Index | None":
@@ -979,9 +1030,13 @@ class Index:
 
     @classmethod
     def _load_store(cls, root: Path) -> "Index | None":
-        """Reconstruct an Index from .pedacito/index.db (lazy source)."""
+        """Reconstruct an Index from .pedacito/index.db (lazy source).
+
+        WP-9004 / ARCH-11: the store opens READ-ONLY -- loading the index
+        runs no DDL, no FTS backfill and no meta/user_version writes, so a
+        dry inspection never dirties the database bytes."""
         try:
-            with index_store.IndexStore(root) as store:
+            with index_store.IndexStore(root, read_only=True) as store:
                 meta = store.get_all_file_meta()
                 chunks = store.get_all_chunks()
         except _BEST_EFFORT_ERRORS as exc:
@@ -1080,24 +1135,27 @@ def close_cache(root: Path) -> None:
 def _load_cache(root: Path) -> dict:
     """Load the persisted summary cache from .pedacito/summaries.json (memoised
     by file stamp). The returned dict is shared: mutate it only through
-    `_put`/`_save_cache`."""
+    `_put`/`_save_cache`.
+
+    WP-9004: stat + read + memoise are ONE critical section -- the old
+    stat-outside/read-outside sequence let two threads both miss the memo,
+    read different file versions and clobber each other's memo entry."""
     p = _cache_path(root)
-    try:
-        st = p.stat()
-    except OSError:
-        return {}
-    stamp = (st.st_mtime_ns, st.st_size)
     with _cache_lock:
+        try:
+            st = p.stat()
+        except OSError:
+            return {}
+        stamp = (st.st_mtime_ns, st.st_size)
         hit = _cache_memo.get(str(p))
         if hit and hit[0] == stamp:
             return hit[1]
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except (json.JSONDecodeError, OSError):
             data = {}
-    except (json.JSONDecodeError, OSError):
-        data = {}
-    with _cache_lock:
         # Bound growth: when the memo is full, evict the first (oldest) entry.
         if len(_cache_memo) >= _CACHE_MEMO_MAX and str(p) not in _cache_memo:
             try:
@@ -1105,24 +1163,31 @@ def _load_cache(root: Path) -> dict:
             except (StopIteration, KeyError):
                 pass
         _cache_memo[str(p)] = (stamp, data)
-    return data
+        return data
 
 
 def _save_cache(root: Path, cache: dict) -> None:
     """Persist the summary cache to .pedacito/summaries.json (atomic, no lost
-    updates across concurrent summarisation workers)."""
+    updates across concurrent summarisation workers).
+
+    WP-9004: the snapshot, the atomic write and the memo refresh run under
+    `_cache_lock`, so a concurrent `_load_cache` can never memoise a stale
+    stamp over the fresh write (the workspace file lock serialises processes;
+    this lock serialises threads -- workspace never calls back into index,
+    so the ordering cannot cycle)."""
     d = root / INDEX_DIR
     d.mkdir(exist_ok=True)
     p = _cache_path(root)
-    snapshot = dict(cache)
     from . import workspace
-    workspace.atomic_update_json(p, lambda _old: snapshot)
-    try:
-        st = p.stat()
-        with _cache_lock:
-            _cache_memo[str(p)] = ((st.st_mtime_ns, st.st_size), snapshot)
-    except OSError:
-        pass
+    with _cache_lock:
+        snapshot = dict(cache)
+        merged = workspace.atomic_update_json(
+            p, lambda old: {**(old if isinstance(old, dict) else {}), **snapshot})
+        try:
+            st = p.stat()
+            _cache_memo[str(p)] = ((st.st_mtime_ns, st.st_size), merged)
+        except OSError:
+            pass
 
 
 def needs_summary(c: Chunk, cfg) -> bool:
@@ -1692,10 +1757,11 @@ def _reindex_file_into(index: Index, rel: str, cfg) -> bool:
 def reindex_file(index: Index, rel: str, cfg, save: bool = True) -> Index:
     """Re-chunk one changed file and update `index` IN PLACE (returned for
     call-site compatibility). Pass save=False when batching several reindexes
-    and saving once (see ``reindex_files``)."""
+    and saving once (see ``reindex_files``). Persistence is incremental
+    (WP-9004): only this file's record is rewritten, not the whole index."""
     ok = _reindex_file_into(index, rel, cfg)
     if ok and save:
-        index.save()
+        index.save_files([rel])
     return index
 
 
@@ -1703,19 +1769,23 @@ def reindex_files(index: Index, rels, cfg, *, save: bool = True) -> Index:
     """Re-chunk several changed files and save ONCE (O(total files), not O(N)
     full-index rewrites). Each file re-indexes in place with ``save=False``;
     files that fail to parse or read are skipped with a warning (their stale
-    entries are left as-is, exactly like ``reindex_file``). Returns the index
-    for call-site compatibility."""
+    entries are left as-is, exactly like ``reindex_file``) and are NOT
+    persisted. The single save is incremental (WP-9004): only the files that
+    actually re-indexed are written. Returns the index for call-site
+    compatibility."""
     rels = list(rels or [])
+    ok_rels: list[str] = []
     for rel in rels:
         try:
-            _reindex_file_into(index, rel, cfg)
+            if _reindex_file_into(index, rel, cfg):
+                ok_rels.append(rel)
         except _BEST_EFFORT_ERRORS as exc:
             # A transient read/parse failure leaves one file stale but must
             # never abort the batch.
             logger.debug("Could not reindex %s: %s", rel, exc)
             continue
-    if save and rels:
-        index.save()
+    if save and ok_rels:
+        index.save_files(ok_rels)
     return index
 
 
@@ -1753,5 +1823,6 @@ def refresh_summaries(index: Index, client, cfg, limit: int = 12,
         return 0
     if n:
         index.generation += 1
-        index.save()
+        # WP-9004: persist only the files whose summaries actually changed.
+        index.save_files({c.file for c in todo})
     return n

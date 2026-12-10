@@ -30,7 +30,8 @@ from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version as _dist_version
 
 from .chunker import (
-    Chunk, _part_signature, _sha, _split_statements, split_lines,
+    Chunk, _attach_lex_and_lineage, _part_signature, _sha, _split_statements,
+    split_lines,
 )
 
 
@@ -2104,20 +2105,28 @@ def chunk_file_ts(rel_path: str, src: str, ext: str,
 
     The cyclic garbage collector is paused by `ts_nodes` while the
     tree-sitter nodes are alive (py-tree-sitter#472); nodes are freed by
-    reference counting when the call returns, so nothing accumulates."""
+    reference counting when the call returns, so nothing accumulates.
+
+    WP-9004: every language path gets the same lexical sidecar and
+    parent/continuation lineage as the Python chunker (shared
+    `_attach_lex_and_lineage`), attached BEFORE index.py's unique-qualname
+    renames so `name#N` fragments still resolve to their base unit."""
     _ensure_ts_loaded()
     lang = LANG_BY_EXT[ext.lower()]
     if lang == "ruby":
-        return chunk_source_ruby(rel_path, src, class_split_lines,
+        chunks = chunk_source_ruby(rel_path, src, class_split_lines,
+                                   max_unit_lines, max_unit_chars,
+                                   max_unit_tokens, unit_overlap_lines)
+    elif lang in GENERIC_SPECS:
+        chunks = chunk_source_generic(rel_path, src, lang, class_split_lines,
+                                      max_unit_lines, max_unit_chars,
+                                      max_unit_tokens, unit_overlap_lines)
+    else:
+        chunks = chunk_source_ts(rel_path, src, lang, class_split_lines,
                                  max_unit_lines, max_unit_chars,
                                  max_unit_tokens, unit_overlap_lines)
-    if lang in GENERIC_SPECS:
-        return chunk_source_generic(rel_path, src, lang, class_split_lines,
-                                    max_unit_lines, max_unit_chars,
-                                    max_unit_tokens, unit_overlap_lines)
-    return chunk_source_ts(rel_path, src, lang, class_split_lines,
-                           max_unit_lines, max_unit_chars,
-                           max_unit_tokens, unit_overlap_lines)
+    _attach_lex_and_lineage(chunks)
+    return chunks
 
 
 @ts_guarded
