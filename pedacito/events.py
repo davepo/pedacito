@@ -250,7 +250,12 @@ class EventLog:
     ) -> None:
         """Write one event directly to listeners/tee/JSONL without re-entering
         a SessionEventBus."""
-        for fn in list(self.listeners):
+        # WP-9004: snapshot the listener list under the log lock (a concurrent
+        # attach/configure must not tear the iteration); listeners run OUTSIDE
+        # the lock so a listener that emits cannot deadlock.
+        with self._lock:
+            listeners = list(self.listeners)
+        for fn in listeners:
             try:
                 fn(kind, fields)
             except Exception:
@@ -280,7 +285,10 @@ class EventLog:
             path = self._open()
             if path is None:
                 return
-        self._write_line(path, line)
+            # WP-9004: the append (with its bounded retry) stays under the
+            # lock -- two threads' lines can no longer interleave or land out
+            # of order when a transient sharing violation forces a retry.
+            self._write_line(path, line)
 
     def _warn_once(self, message: str) -> None:
         """One stderr warning per log, regardless of how many threads/errors
@@ -438,20 +446,29 @@ def _configure_otel(log: EventLog, cfg: Any) -> None:
             except Exception:
                 pass
 
-        log.listeners.append(forward)
+        with log._lock:
+            log.listeners.append(forward)
         log._otel_exporter = exporter
+
+
+def _close_log_exporter(log: EventLog) -> None:
+    """Close one log's opt-in OTel exporter (idempotent). The forward
+    listener stays attached but `enqueue` on a closed exporter is a no-op."""
+    with log._otel_lock:
+        exporter = log._otel_exporter
+        log._otel_exporter = None
+    if exporter is not None:
+        try:
+            exporter.close()
+        except Exception:
+            pass
 
 
 def _close_otel_exporters() -> None:
     with _registry_lock:
         logs = list(_registry.values())
     for log in logs:
-        exporter = getattr(log, "_otel_exporter", None)
-        if exporter is not None:
-            try:
-                exporter.close()
-            except Exception:
-                pass
+        _close_log_exporter(log)
 
 
 atexit.register(_close_otel_exporters)
@@ -463,6 +480,7 @@ def _get_root_log(root, cfg=None) -> EventLog:
     if cfg is not None and not getattr(cfg, "log_events", True):
         return _NULL
     key = str(Path(root).resolve())
+    evicted: EventLog | None = None
     with _registry_lock:
         log = _registry.get(key)
         if log is None:
@@ -476,22 +494,30 @@ def _get_root_log(root, cfg=None) -> EventLog:
             # that opens many projects never leaks one EventLog per project.
             if len(_registry) >= _REGISTRY_MAX:
                 try:
-                    _registry.pop(next(iter(_registry)))
+                    evicted = _registry.pop(next(iter(_registry)))
                 except (StopIteration, KeyError):
                     pass
             _registry[key] = log
+    # WP-9004: an evicted log's OTel exporter (worker thread + socket) must
+    # be closed too, not just dropped from the registry. Closed outside the
+    # registry lock: exporter.close() may join a worker thread.
+    if evicted is not None:
+        _close_log_exporter(evicted)
     return log
 
 
 def close(root) -> None:
     """Release the shared EventLog for `root` (session/project close) so a
     long-running process does not hold every project's log (and its open
-    counters) in memory. Idempotent."""
+    counters) in memory. Idempotent. WP-9004: also closes the log's opt-in
+    OTel exporter."""
     if root is None:
         return
     key = str(Path(root).resolve())
     with _registry_lock:
-        _registry.pop(key, None)
+        log = _registry.pop(key, None)
+    if log is not None:
+        _close_log_exporter(log)
 
 
 def get(root, cfg=None, *, session_id: str | None = None) -> EventLog | _SessionEventAdapter:
@@ -602,17 +628,28 @@ class RunTelemetry:
 _CURRENT_RUN: contextvars.ContextVar[RunTelemetry | None] = (
     contextvars.ContextVar("pedacito_current_run", default=None)
 )
+# WP-9004: nested runs (/btw inside a task, a subagent inside a run) push a
+# (ContextVar token, previous session telemetry, session) frame here so
+# end_run RESTORES the outer collector instead of clearing it. A tuple (not
+# a list) keeps each context's stack independent under copy_context().
+_RUN_STACK: contextvars.ContextVar[tuple] = (
+    contextvars.ContextVar("pedacito_run_stack", default=())
+)
 
 
 def begin_run() -> RunTelemetry:
-    """Open a fresh run collector in the active context/session (replacing any
-    stale one)."""
+    """Open a fresh run collector in the active context/session. A nested
+    begin (a /btw side-question or subagent inside a running task) pushes a
+    frame; the matching end_run restores the outer collector."""
     run = RunTelemetry()
-    _CURRENT_RUN.set(run)
+    token = _CURRENT_RUN.set(run)
     sess = session_ctx.current_session()
+    prev: RunTelemetry | None = None
     if sess is not None:
         with sess._lock:
+            prev = sess.run_telemetry
             sess.run_telemetry = run
+    _RUN_STACK.set(_RUN_STACK.get() + ((token, prev, sess),))
     return run
 
 
@@ -627,9 +664,29 @@ def current_run() -> RunTelemetry | None:
 
 def end_run() -> dict:
     """Close this context/session's collector and return its aggregated summary
-    ({} when no run was open)."""
-    run: RunTelemetry | None = None
+    ({} when no run was open). With a begin_run frame on the stack the outer
+    run is restored (nested /btw and subagents); without one the legacy
+    clear-everything behaviour is preserved."""
     sess = session_ctx.current_session()
+    stack = _RUN_STACK.get()
+    if stack:
+        token, prev, _begun_sess = stack[-1]
+        _RUN_STACK.set(stack[:-1])
+        run = _CURRENT_RUN.get()
+        try:
+            _CURRENT_RUN.reset(token)
+        except ValueError:
+            # Token minted in a different Context (copy_context boundary):
+            # fall back to clearing, never crash a finished run.
+            _CURRENT_RUN.set(None)
+        if sess is not None:
+            with sess._lock:
+                # Restore only when the session still carries THIS run --
+                # a newer run opened out of band must not be clobbered.
+                if sess.run_telemetry is run:
+                    sess.run_telemetry = prev
+        return run.summary() if run is not None else {}
+    run: RunTelemetry | None = None
     if sess is not None:
         with sess._lock:
             run = sess.run_telemetry

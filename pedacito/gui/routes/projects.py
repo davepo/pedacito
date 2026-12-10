@@ -158,8 +158,10 @@ def _project_reset(q, body):
     # A scratchpad has no project index to rebuild; `build_index` would refuse
     # the job anyway because STATE.root is still None.
     if body.get("reindex") and project_open:
+        # WP-9004 (E-04): a reset rebuilds the STRUCTURAL index by default
+        # (seconds, no model calls); AI summaries stay an explicit opt-in.
         job = jobs.spawn("index", "rebuilding index after reset",
-                         lambda j: jobs.build_index(j, True))
+                         lambda j: jobs.build_index(j, False))
         out["reindex_started"] = job is not None
         if job is not None:
             out["job"] = job.id

@@ -171,16 +171,37 @@ def new_backup_dir(root: Path, when: str | None = None,
     within the same second) is never reused: the new one gets a `-2`, `-3`
     suffix, so one run's originals cannot merge into another's. Without it the
     stamp's directory is shared on purpose -- every write of one run snapshots
-    into the same place, first copy wins."""
+    into the same place, first copy wins.
+
+    The unique claim is ATOMIC (``mkdir(exist_ok=False)``) rather than a
+    check-then-create: two processes racing for the same stamp can never both
+    reuse (or both skip) one directory, closing the TOCTOU at the old
+    ``exists()``-then-``mkdir`` pair (WP-9003 / ARCH-02).
+    """
     base = when or stamp()
     d = state_dir(root, BACKUP_DIR, base)
-    if unique:
-        n = 2
-        while d.exists() and any(d.iterdir()):
-            d = state_dir(root, BACKUP_DIR, f"{base}-{n}")
-            n += 1
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    if not unique:
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    n = 2
+    while True:
+        try:
+            d.mkdir(parents=True, exist_ok=False)
+            return d
+        except FileExistsError:
+            pass
+        # Already exists.  Reuse it only when it is a real, empty directory;
+        # otherwise advance to the next suffix.  The atomic mkdir above is the
+        # sole claim on the name -- never a pre-check that another process can
+        # slip past.
+        try:
+            empty = d.is_dir() and not any(d.iterdir())
+        except OSError:
+            empty = False
+        if empty:
+            return d
+        d = state_dir(root, BACKUP_DIR, f"{base}-{n}")
+        n += 1
 
 
 def list_backups(root: Path) -> list[Path]:
@@ -677,6 +698,12 @@ def _process_start_time(pid: int) -> float:
 # An empty/corrupt lockfile younger than this many seconds is a writer caught
 # mid-create (the atomic-link fallback), so it is treated as BUSY, not stale.
 _LOCK_GRACE_SECONDS = 2.0
+# WP-9004: bounded takeover attempts for the run.lock write loop. The loop
+# retries only when the lockfile changes between its two reads; under heavy
+# cross-process churn that could spin forever WHILE HOLDING `_cond`, starving
+# every in-process acquirer. After this many changed-under-us rounds, fail
+# honestly with ProjectBusy instead.
+_LOCKFILE_WRITE_ATTEMPTS = 8
 
 # In-process owners, keyed by the canonical identity of the lock's parent
 # directory. Every `ProjectLockManager` instance registers here so two
@@ -721,12 +748,18 @@ def _norm_path_key(path: Path) -> str:
 def _lock_key(path: Path) -> str:
     """Canonical identity of a lock's parent directory, shared across all
     `ProjectLockManager` instances in this process (computed after the parent
-    exists; falls back to the normalized resolved path when it cannot)."""
+    exists; falls back to the normalized resolved path when it cannot).
+
+    WP-9004: some filesystems (Windows shares, certain FUSE mounts) report
+    ``st_ino == 0`` for every directory -- a dev:0 key would alias EVERY
+    project into one lock. Fall back to the normalized path in that case."""
     try:
         st = path.parent.stat()
-        return f"{st.st_dev}:{st.st_ino}"
+        if st.st_ino:
+            return f"{st.st_dev}:{st.st_ino}"
     except OSError:
-        return _norm_path_key(path)
+        pass
+    return _norm_path_key(path)
 
 
 def _register_in_process(key: str, token: str) -> None:
@@ -953,7 +986,13 @@ class ProjectLockManager:
         data = payload.encode("utf-8")
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.parent / f"run.lock.{pid}.{token}.tmp"
+        attempts = 0
         while True:
+            attempts += 1
+            if attempts > _LOCKFILE_WRITE_ATTEMPTS:
+                raise ProjectBusy(
+                    f"run lock {path} keeps changing under concurrent writers; "
+                    f"wait for them, or delete it if it is stale")
             try:
                 with open(tmp, "wb") as fh:
                     fh.write(data)
@@ -1136,7 +1175,10 @@ def acquire_lock(root, *, mode: str = "exclusive", session_id: str = "",
     if held is None:
         held = {}
         _LOCK_TLS.owners = held
-    key = str(path.resolve())
+    # WP-9004: the same normalized key as the manager -- a raw resolve() can
+    # carry the Windows \\?\ prefix (or differ in case) and split one lock
+    # into two TLS entries, leaking the release.
+    key = _norm_path_key(path)
     held.setdefault(key, []).append(owner)
     return path
 
@@ -1144,7 +1186,7 @@ def acquire_lock(root, *, mode: str = "exclusive", session_id: str = "",
 def release_lock(root) -> None:
     """Release this thread's most recent `acquire_lock` on `root`."""
     path = _lock_path(root)
-    key = str(path.resolve())
+    key = _norm_path_key(path)
     held = getattr(_LOCK_TLS, "owners", {})
     owners = held.get(key, [])
     if not owners:
@@ -1180,6 +1222,12 @@ def recovery_lock(root: Path | str):
 # earlier). `atomic_update_json` / `atomic_update_text` serialise the whole
 # read-modify-write under one lock and commit through `fileio.write_bytes`
 # (temp file + rename), so no update is lost and no inode is ever truncated.
+#
+# WP-9004: the per-path `threading.Lock` only serialises THIS process. Two
+# pedacito processes (CLI + GUI daemon, two tabs' jobs) still raced the same
+# summaries.json / state file. Each read-modify-write now also holds a
+# cross-process advisory lock on `<path>.lock` (fcntl.flock on POSIX,
+# msvcrt.locking on Windows) for its whole duration.
 
 _FILE_LOCKS_GUARD = threading.Lock()
 _FILE_LOCKS: dict[str, threading.Lock] = {}
@@ -1199,6 +1247,74 @@ def _file_lock(path: Path) -> threading.Lock:
             lock = threading.Lock()
             _FILE_LOCKS[key] = lock
         return lock
+
+
+# Cross-process advisory locking (WP-9004). Pure stdlib, both platforms:
+# POSIX flock on an open descriptor; Windows msvcrt.locking on byte 0.
+if os.name == "nt":
+    import msvcrt
+
+    def _try_advisory_lock(fh) -> None:
+        if os.fstat(fh.fileno()).st_size == 0:
+            fh.write(b"\0")
+            fh.flush()
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+
+    def _advisory_unlock(fh) -> None:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _try_advisory_lock(fh) -> None:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _advisory_unlock(fh) -> None:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+_ADVISORY_LOCK_TIMEOUT = 5.0
+_ADVISORY_LOCK_POLL = 0.02
+
+
+@contextmanager
+def _advisory_file_lock(path: Path):
+    """Hold a cross-process advisory lock on ``<path>.lock`` for the block.
+
+    The lock file is created next to the target and deliberately left behind
+    (unlinking an advisory lock file races the next locker). Waits up to
+    `_ADVISORY_LOCK_TIMEOUT` for a contended lock, then raises TimeoutError
+    rather than proceeding into a lost update. When the lock file cannot be
+    created/opened at all (exotic filesystem), degrades to the in-process
+    lock only -- the write itself would fail on such a filesystem anyway."""
+    lock_path = Path(str(path) + ".lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+b")
+    except OSError:
+        yield
+        return
+    try:
+        deadline = time.monotonic() + _ADVISORY_LOCK_TIMEOUT
+        while True:
+            try:
+                _try_advisory_lock(fh)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"timed out waiting for the cross-process lock on "
+                        f"{path}") from None
+                time.sleep(_ADVISORY_LOCK_POLL)
+        try:
+            yield
+        finally:
+            try:
+                _advisory_unlock(fh)
+            except OSError:
+                pass
+    finally:
+        fh.close()
 
 
 def _read_text_retry(p: Path) -> str:
@@ -1229,9 +1345,12 @@ def atomic_update_json(
     root: Path | None = None,
     compact: bool = False,
 ) -> dict[str, Any]:
-    """Atomically read-modify-write a JSON file, returning the new dict."""
+    """Atomically read-modify-write a JSON file, returning the new dict.
+
+    Serialised against sibling threads (per-path lock) AND other processes
+    (advisory lock on ``<path>.lock``) for the whole read-modify-write."""
     p = Path(path)
-    with _file_lock(p):
+    with _file_lock(p), _advisory_file_lock(p):
         try:
             text = _read_text_retry(p)
         except FileNotFoundError:
@@ -1261,9 +1380,12 @@ def atomic_update_text(
     *,
     root: Path | None = None,
 ) -> str:
-    """Atomically read-modify-write a text file, returning the new text."""
+    """Atomically read-modify-write a text file, returning the new text.
+
+    Serialised against sibling threads (per-path lock) AND other processes
+    (advisory lock on ``<path>.lock``) for the whole read-modify-write."""
     p = Path(path)
-    with _file_lock(p):
+    with _file_lock(p), _advisory_file_lock(p):
         try:
             text = _read_text_retry(p)
         except FileNotFoundError:

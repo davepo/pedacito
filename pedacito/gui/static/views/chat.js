@@ -362,9 +362,27 @@ function SystemMsg(props) {
     <div>${m.text}</div>
     ${m.kind === 'opened' && m.needs_index && !S.status.has_index ? html`
       <div class="row" style="justify-content:center;margin-top:6px">
-        <button class="small primary" disabled=${!!j} onClick=${() => buildIndex(true)}>Build index (with summaries)</button>
-        <button class="small" disabled=${!!j} onClick=${() => buildIndex(false)}>Quick index (no summaries)</button>
+        <button class="small primary" disabled=${!!j} onClick=${() => buildIndex(false)}>${PDC.t('gui.menu.quick_index', null, 'Quick index (no summaries)')}</button>
+        <button class="small" disabled=${!!j} onClick=${() => confirmAiSummaries()}>${PDC.t('gui.composer.ai_summaries', null, 'AI summaries\u2026')}</button>
       </div>` : null}`;
+}
+
+
+// WP-9004 (E-04): AI summaries are an explicit opt-in. Before spending one
+// model call per eligible unit + per file, show the count/cost preview and
+// ask for confirmation; the primary buttons build the structural index only.
+function confirmAiSummaries() {
+  const s = S.status || {};
+  const files = Number(s.index_files || 0);
+  const units = Number(s.index_chunks || 0);
+  const msg = (files > 0 || units > 0)
+    ? PDC.t('gui.composer.ai_summaries_confirm',
+        { units: units, files: files, calls: units + files },
+        'Generate AI summaries for about {units} units across {files} files?\n\nThis costs up to about {calls} model calls (cached summaries are reused) and can take a while on a local model. The quick index alone is enough to start working.')
+    : PDC.t('gui.composer.ai_summaries_confirm_unknown', null,
+        'Generate AI summaries while building the index?\n\nThis costs one model call per eligible unit and per file, so it can take a while and spend tokens. The quick index alone is enough to start working.');
+  PDC.confirm(msg, PDC.t('gui.composer.ai_summaries_ok', null, 'Build with summaries'))
+    .then((ok) => { if (ok) buildIndex(true); });
 }
 
 
@@ -1092,8 +1110,8 @@ function Composer() {
         ${!s.root && S.mode === 'new' ? PDC.t('gui.composer.new_becomes_ws', null, 'The new project becomes your workspace when it is created. ') : null}
         ${needIndex
           ? html`${PDC.t('gui.composer.no_index_yet', null, 'No index yet \u2014 build one to start:')}
-              <button class="small primary" disabled=${!!j} onClick=${() => buildIndex(true)}>${PDC.t('gui.composer.build_index', null, 'Build index')}</button>
-              <button class="small" disabled=${!!j} onClick=${() => buildIndex(false)}>${PDC.t('gui.composer.quick_index', null, 'Quick (no summaries)')}</button>`
+              <button class="small primary" disabled=${!!j} onClick=${() => buildIndex(false)}>${PDC.t('gui.composer.quick_index', null, 'Quick (no summaries)')}</button>
+              <button class="small" disabled=${!!j} onClick=${() => confirmAiSummaries()}>${PDC.t('gui.composer.ai_summaries', null, 'AI summaries\u2026')}</button>`
           : PDC.t('gui.mode.' + S.mode + '.hint', null, m.hint)}
       </p>
       ${planning ? html`<p id="planHint" title=${PDC.t('gui.plan_hint', null, PLAN_HINT)}>${PDC.t('gui.plan_hint', null, PLAN_HINT)}</p>` : null}

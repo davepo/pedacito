@@ -1787,13 +1787,80 @@ def empty_workspace_index() -> "dict | None":
 
 def build_index(job: Job, summarise: bool = True) -> None:
     """Build the index, like `pedacito index` (summaries cost one model call
-    per unit, so it is an explicit action)."""
+    per unit, so it is an explicit action).
+
+    WP-9004 (B-01): while summaries generate, the chat token stream is
+    DETACHED and `llm_stream` telemetry is suppressed -- thousands of
+    per-token deltas used to flood the chat transcript (megabytes of stream
+    bubbles) and the JSONL event trace (tens of megabytes). Progress is
+    reported as short system status notes plus the Terminal tab instead.
+    The structural build (`summarise=False`, the Quick Index default) never
+    touches the model and finishes in seconds."""
     p = _project(need_index=False)
-    with session(p, job, interactive=False, lock=False):
-        idx = index_mod.build(
-            p.args.paths, p.cfg, client=p.client if summarise else None,
-            root=p.root, summarise=summarise,
-            matcher=cli_mod._matcher(p.args, p.root))
+    with session(p, job, interactive=False, lock=False) as feed:
+        client = p.client
+        # (obj, name, original_value, was_instance_attr). Class-method shadows
+        # (emit/_emit_direct/event) are removed on restore, not re-set, so the
+        # log/feed objects are left exactly as they were found.
+        restore: list[tuple] = []
+
+        def _patch(obj, name, value):
+            restore.append((obj, name, getattr(obj, name),
+                            name in obj.__dict__))
+            setattr(obj, name, value)
+
+        if summarise:
+            STATE.add_message(
+                "system",
+                "Building index with AI summaries: one model call per "
+                "eligible unit and per file. Live progress is in the "
+                "Terminal tab; the chat stays quiet until it finishes.")
+            if client is not None:
+                # Detach the chat stream + terminal echo for the build
+                # (session() restores the originals when the job ends).
+                _patch(client, "stream_callback", None)
+                _patch(client, "echo_stream", False)
+            # Drop `llm_stream` at the root EventLog: covers the JSONL sink,
+            # the direct listeners and the session-bus sink (all funnel into
+            # these two methods on the one registry instance).
+            elog = events_mod.get(p.root, p.cfg)
+            log = getattr(elog, "_log", elog)
+            orig_emit, orig_direct = log.emit, log._emit_direct
+
+            def _quiet_emit(kind, _full=False, session_id="", seq=0, **fields):
+                if kind == "llm_stream":
+                    return None
+                return orig_emit(kind, _full=_full, session_id=session_id,
+                                 seq=seq, **fields)
+
+            def _quiet_direct(kind, _full=False, session_id="", seq=0, **fields):
+                if kind == "llm_stream":
+                    return None
+                return orig_direct(kind, _full=_full, session_id=session_id,
+                                   seq=seq, **fields)
+
+            _patch(log, "emit", _quiet_emit)
+            _patch(log, "_emit_direct", _quiet_direct)
+            # The session-bus listener calls `feed.event` by attribute at
+            # event time, so an instance-level filter covers that path too.
+            orig_feed_event = feed.event
+
+            def _quiet_event(kind, f):
+                if kind != "llm_stream":
+                    orig_feed_event(kind, f)
+
+            _patch(feed, "event", _quiet_event)
+        try:
+            idx = index_mod.build(
+                p.args.paths, p.cfg, client=p.client if summarise else None,
+                root=p.root, summarise=summarise,
+                matcher=cli_mod._matcher(p.args, p.root))
+        finally:
+            for obj, name, value, was_own in reversed(restore):
+                if was_own:
+                    setattr(obj, name, value)
+                else:
+                    obj.__dict__.pop(name, None)
     with STATE.lock:
         STATE.idx = idx
         STATE.agent = Agent(idx, p.client, p.cfg)

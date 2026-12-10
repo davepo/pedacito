@@ -625,7 +625,10 @@ def _profile_switch(q, body):
 
 @post("/api/index")
 def _index(q, body):
-    summarise = bool(body.get("summarise", True))
+    # WP-9004 (E-04): Quick Index (structural, no model calls) is the DEFAULT.
+    # AI summaries cost one model call per eligible unit + per file, so they
+    # are an explicit opt-in (`summarise: true`), never the silent default.
+    summarise = bool(body.get("summarise", False))
     # A workspace with 0 indexable files is indexed synchronously: a valid
     # empty index is written and the project marked indexed, answered 200 with
     # a clear status. The old background job died silently on the empty case
