@@ -690,6 +690,23 @@ def _backup_one(src: Path, rel: str, backup_dir: Path | None) -> None:
                            keep_existing=False)
 
 
+def _sha256_text(data: bytes) -> str:
+    """The SHA-256 of ``data`` as LF-normalised, BOM-stripped UTF-8 text.
+
+    This is the exact normalisation ``apply_edits`` records in ``Result.sha``
+    (``sha256(moved_original.encode())``), so an on-disk CRLF/BOM file hashes to
+    the same digest its preview carried. Used to verify a preview/preimage
+    against raw bytes without ever mistaking a Windows CRLF/BOM file for a
+    stale one (ARCH-02).
+    """
+    text = data.decode("utf-8", "replace")
+    if text.startswith(fileio.BOM):
+        text = text[1:]
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
                        backup_dir: Path | None = None, cfg=None,
                        allowlist: set[str] | None = None,
@@ -726,6 +743,24 @@ def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
     root = Path(root)
     root_resolved = root.resolve()
 
+    # WP-9003 (ARCH-02): hold the per-root cross-process atomic lock across the
+    # entire recover -> validate -> prepare -> commit -> finish sequence so two
+    # concurrent threads or processes can never roll back each other's in-flight
+    # transaction mid-commit.
+    with journal_mod._atomic_lock(root_resolved):
+        return _apply_edits_atomic_locked(
+            root, root_resolved, edits, backup=backup, backup_dir=backup_dir,
+            cfg=cfg, allowlist=allowlist, expected_sha256=expected_sha256,
+            allow_whole_file=allow_whole_file, journal_mod=journal_mod)
+
+
+def _apply_edits_atomic_locked(
+        root: Path, root_resolved: Path, edits: list[Edit], *,
+        backup: bool, backup_dir: Path | None, cfg,
+        allowlist: set[str] | None,
+        expected_sha256: dict[str, str] | None,
+        allow_whole_file: bool,
+        journal_mod) -> list[Result]:
     # A crashed previous run may have left a "prepared" transaction mid-commit:
     # roll it back before staging anything new.
     try:
@@ -788,16 +823,46 @@ def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
         elif rel in write_rels:
             created.append(rel)
 
+    dry_by_key = {fileio.path_key(r.file): r for r in dry}
+
     # A caller that previewed bytes can pin them: refuse a stale apply before
-    # the durable transaction record is even created.
+    # the durable transaction record is even created.  Accept a match against
+    # EITHER the raw on-disk bytes SHA-256 OR the LF-normalised, BOM-stripped
+    # text SHA-256 (the digest `apply_edits` recorded in `Result.sha`), so a
+    # Windows CRLF/BOM file never deterministically aborts as "stale"
+    # (ARCH-02).
     if expected_sha256:
         for rel, wanted in expected_sha256.items():
             data = preimages.get(rel)
-            got = hashlib.sha256(data).hexdigest() if data is not None else ""
-            if data is None or got != str(wanted):
+            wanted = str(wanted)
+            if data is None:
                 return [Result(False, rel,
                                "atomic batch aborted: this file changed after "
                                "the preview; nothing was written")]
+            if hashlib.sha256(data).hexdigest() != wanted \
+                    and _sha256_text(data) != wanted:
+                return [Result(False, rel,
+                               "atomic batch aborted: this file changed after "
+                               "the preview; nothing was written")]
+
+    # Close the TOCTOU gap between the dry-run preview and the preimage capture:
+    # a non-rename file whose bytes drifted between the two must abort before
+    # the durable transaction record is even created. Renames fold source text
+    # into `Result.before`, so their target's raw preimage never matches the
+    # preview and is skipped here.
+    for rel in sorted(set(write_rels) | delete_rels):
+        dr = dry_by_key.get(fileio.path_key(rel))
+        if dr is None or (getattr(dr, "renames_from", None) or ()):
+            continue
+        data = preimages.get(rel)
+        want = getattr(dr, "sha", "") or ""
+        if data is None or not want:
+            continue
+        if _sha256_text(data) != want \
+                and hashlib.sha256(data).hexdigest() != want:
+            return [Result(False, rel,
+                           "atomic batch aborted: this file changed after the "
+                           "preview; nothing was written")]
 
     # Snapshot + WAL durable before writes; a snapshot failure stops the batch.
     try:
@@ -864,8 +929,15 @@ def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
                 undone += 1
             except (OSError, security.SecurityError):
                 pass
-        journal_mod.finish_atomic(root_resolved, txn.tx_id, "rolled_back")
-        journal_mod.remove_atomic(root_resolved, txn.tx_id)
+        if undone == len(undo):
+            journal_mod.finish_atomic(root_resolved, txn.tx_id, "rolled_back")
+            journal_mod.remove_atomic(root_resolved, txn.tx_id)
+        else:
+            # WP-9003 (ARCH-02): a partial rollback must KEEP the WAL record and
+            # its preimages on disk (do NOT remove_atomic), so the exact bytes
+            # that could not be restored stay recoverable.
+            journal_mod.finish_atomic(root_resolved, txn.tx_id,
+                                      "recovery_failed")
         msg = (f"write batch failed: {exc}; rolled back {undone} of "
                f"{len(undo)} file mutation(s) to their pre-batch state")
         if undone != len(undo):

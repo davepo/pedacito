@@ -1130,6 +1130,8 @@ class AtomicTxn:
     tx_id: str
     status: str
     files: tuple[AtomicFile, ...]
+    pid: int = 0              # owner process id, so recovery never rolls back a
+                              # live concurrent writer (0 = unknown/legacy)
 
 
 def _atomic_root(root: Path | str) -> Path:
@@ -1142,6 +1144,58 @@ def _atomic_txn_path(root: Path | str, tx_id: str) -> Path:
 
 def _atomic_preimage_dir(root: Path | str, tx_id: str) -> Path:
     return _atomic_root(root) / tx_id
+
+
+def _atomic_lock(root: Path | str):
+    """The per-root cross-process FileLock guarding the atomic-edit WAL.
+
+    Lives at ``.pedacito/atomic/.lock`` and serializes ``begin_atomic`` /
+    ``finish_atomic`` / ``remove_atomic`` / ``recover_atomic`` both across
+    threads of one process and across separate processes (WP-9003 / ARCH-02).
+    Re-entrant, so a caller may also hold it across the whole
+    begin -> commit -> finish sequence without deadlocking.
+    """
+    from . import recovery_store
+    store = _atomic_root(root)
+    store.mkdir(parents=True, exist_ok=True)
+    return recovery_store.FileLock(store / ".lock")
+
+
+def _pid_alive(pid: int) -> bool:
+    """True when a process with `pid` is still running (best effort).
+
+    Used by :func:`recover_atomic` to refuse to roll back a transaction owned by
+    a live concurrent writer.  ``pid <= 0`` (unknown/legacy) is treated as dead
+    so pre-pid WAL records still recover.  PID reuse is a theoretical limitation
+    of any pid-only liveness check; the cross-process ``.lock`` narrows the
+    window so a concurrent writer and a recoverer can never interleave.
+    """
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":  # pragma: no cover - Windows-only
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
+                                      False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong(0)
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return bool(ok) and code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -1198,6 +1252,7 @@ def _write_txn(root: Path, txn: AtomicTxn) -> None:
         "version": ATOMIC_VERSION,
         "tx_id": str(txn.tx_id),
         "status": str(txn.status),
+        "pid": int(txn.pid or 0),
         "files": files,
     }
     _durable_write_text(
@@ -1247,7 +1302,10 @@ def _read_txn(path: Path) -> AtomicTxn | None:
         if not existed and sha != "":
             return None
         files.append(AtomicFile(rel=str(rel), sha256=str(sha), existed=bool(existed)))
-    return AtomicTxn(tx_id=tx_id, status=status, files=tuple(files))
+    pid = obj.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid < 0:
+        pid = 0
+    return AtomicTxn(tx_id=tx_id, status=status, files=tuple(files), pid=pid)
 
 
 def _safe_atomic_rel(rel: str) -> bool:
@@ -1276,7 +1334,7 @@ def begin_atomic(root: Path | str, preimages: dict[str, bytes],
     root = Path(root)
     tx_id = uuid.uuid4().hex
     files: list[AtomicFile] = []
-    with _ATOMIC_LOCK:
+    with _ATOMIC_LOCK, _atomic_lock(root):
         preimage_dir = _atomic_preimage_dir(root, tx_id)
         for rel in sorted(preimages):
             data = bytes(preimages[rel])
@@ -1285,7 +1343,7 @@ def begin_atomic(root: Path | str, preimages: dict[str, bytes],
         for rel in sorted(created):
             files.append(AtomicFile(str(rel), "", False))
         txn = AtomicTxn(tx_id=tx_id, status=ATOMIC_STATUS_PREPARED,
-                        files=tuple(files))
+                        files=tuple(files), pid=os.getpid())
         _write_txn(root, txn)
     return txn
 
@@ -1293,18 +1351,18 @@ def begin_atomic(root: Path | str, preimages: dict[str, bytes],
 def finish_atomic(root: Path | str, tx_id: str, status: str) -> None:
     """Durably mark a transaction terminal (``committed`` / ``rolled_back`` /
     ``recovery_failed``)."""
-    with _ATOMIC_LOCK:
+    with _ATOMIC_LOCK, _atomic_lock(root):
         txn = _read_txn(_atomic_txn_path(root, tx_id))
         if txn is None:
             return
         _write_txn(root, AtomicTxn(tx_id=str(tx_id), status=str(status),
-                                   files=txn.files))
+                                   files=txn.files, pid=txn.pid))
 
 
 def remove_atomic(root: Path | str, tx_id: str) -> None:
     """Delete a finished transaction's record and preimage snapshot."""
     import shutil
-    with _ATOMIC_LOCK:
+    with _ATOMIC_LOCK, _atomic_lock(root):
         try:
             _atomic_txn_path(root, tx_id).unlink()
         except OSError:
@@ -1340,56 +1398,63 @@ def recover_atomic(root: Path | str) -> list[str]:
     """
     from . import fileio, security
     root = Path(root)
-    store = _atomic_store_safe(root)
     restored: list[str] = []
-    if store is None:
-        return restored
-    for path in sorted(store.glob("*.json")):
-        if path.is_symlink() or security.is_junction_or_reparse(path):
-            continue
-        txn = _read_txn(path)
-        if txn is None:
-            continue
-        if txn.status in (ATOMIC_STATUS_COMMITTED, ATOMIC_STATUS_ROLLED_BACK,
-                          ATOMIC_STATUS_RECOVERY_FAILED):
-            continue
-        if txn.status != ATOMIC_STATUS_PREPARED:
-            continue                       # unknown status: refuse to guess
-        failed: list[str] = []
-        touched: list[str] = []
-        for f in txn.files:
-            rel = str(f.rel)
-            try:
-                dest = security.resolve_safe_path(root, rel)
-            except security.SecurityError:
-                failed.append(rel)
+    with _atomic_lock(root):
+        store = _atomic_store_safe(root)
+        if store is None:
+            return restored
+        for path in sorted(store.glob("*.json")):
+            if path.is_symlink() or security.is_junction_or_reparse(path):
                 continue
-            if f.existed:
-                pre = _atomic_preimage_dir(root, txn.tx_id) / rel
+            txn = _read_txn(path)
+            if txn is None:
+                continue
+            if txn.status in (ATOMIC_STATUS_COMMITTED, ATOMIC_STATUS_ROLLED_BACK,
+                              ATOMIC_STATUS_RECOVERY_FAILED):
+                continue
+            if txn.status != ATOMIC_STATUS_PREPARED:
+                continue                       # unknown status: refuse to guess
+            # WP-9003 (ARCH-02): a "prepared" transaction whose owner is a DIFFERENT
+            # live process is a concurrent writer mid-commit, never a crash --
+            # leave it alone. Our own process's leftover is recovered here (a
+            # crashed commit in this process, or a record left by an earlier run).
+            if txn.pid and txn.pid != os.getpid() and _pid_alive(txn.pid):
+                continue
+            failed: list[str] = []
+            touched: list[str] = []
+            for f in txn.files:
+                rel = str(f.rel)
                 try:
-                    data = pre.read_bytes()
-                except OSError:
+                    dest = security.resolve_safe_path(root, rel)
+                except security.SecurityError:
                     failed.append(rel)
                     continue
-                if _sha256_bytes(data) != f.sha256:
-                    failed.append(rel)
-                    continue
-                try:
-                    fileio.write_bytes(dest, data)
-                    touched.append(rel)
-                except OSError:
-                    failed.append(rel)
+                if f.existed:
+                    pre = _atomic_preimage_dir(root, txn.tx_id) / rel
+                    try:
+                        data = pre.read_bytes()
+                    except OSError:
+                        failed.append(rel)
+                        continue
+                    if _sha256_bytes(data) != f.sha256:
+                        failed.append(rel)
+                        continue
+                    try:
+                        fileio.write_bytes(dest, data)
+                        touched.append(rel)
+                    except OSError:
+                        failed.append(rel)
+                else:
+                    try:
+                        if dest.is_symlink() or dest.is_file():
+                            dest.unlink()
+                        touched.append(rel)
+                    except OSError:
+                        failed.append(rel)
+            if failed:
+                finish_atomic(root, txn.tx_id, ATOMIC_STATUS_RECOVERY_FAILED)
             else:
-                try:
-                    if dest.is_symlink() or dest.is_file():
-                        dest.unlink()
-                    touched.append(rel)
-                except OSError:
-                    failed.append(rel)
-        if failed:
-            finish_atomic(root, txn.tx_id, ATOMIC_STATUS_RECOVERY_FAILED)
-        else:
-            finish_atomic(root, txn.tx_id, ATOMIC_STATUS_ROLLED_BACK)
-            remove_atomic(root, txn.tx_id)
-        restored.extend(touched)
+                finish_atomic(root, txn.tx_id, ATOMIC_STATUS_ROLLED_BACK)
+                remove_atomic(root, txn.tx_id)
+            restored.extend(touched)
     return restored

@@ -31,13 +31,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import fileio, security
+from . import fileio, recovery_store, security
 from .index import state_dir
 
 _REAL_COPY_FILE_ATOMIC = fileio.copy_file_atomic
@@ -90,68 +89,24 @@ MAX_LABEL = 200
 
 MODES = ("task", "auto", "new", "manual", "restore")
 
-_LOCK = threading.RLock()
-_ckpt_lock_tls = threading.local()
-
 
 @contextmanager
 def _ckpt_index_lock(root):
-    """WP-8102 (F2): a dedicated cross-process advisory file lock guarding the
-    checkpoint ``index.json`` read-modify-write.
+    """A per-root cross-process advisory file lock guarding the checkpoint
+    ``index.json`` read-modify-write (WP-8102 F2 / WP-9003).
 
-    The project ``run.lock`` is held *exclusively* for the whole of an active
-    GUI job, so contending on it made `POST /api/checkpoints/create` raise
-    ``ProjectBusy`` mid-job. This lock lives on its own file inside
-    ``.pedacito/checkpoints/`` (``flock`` on POSIX, ``msvcrt.locking`` on
-    Windows) and only serialises checkpoint-metadata writers. Combined with
-    ``_LOCK`` (the in-process RLock), two processes -- and two threads -- can
-    never both read the old ``next_seq`` and mint the same checkpoint id, while
-    an unrelated live run proceeds unaffected.
-
-    Reentrant per thread: ``restore_checkpoint`` nests ``create_checkpoint``
-    and ``_set_head`` on the same root, and a second ``msvcrt.locking`` on the
-    already-held region would raise ``EDEADLK``; a thread-local counter makes
-    the nested acquisitions no-ops.
+    Keyed by the canonical resolved root, so unrelated projects never serialize
+    on each other, and re-entrant (backed by :class:`recovery_store.FileLock`),
+    so ``restore_checkpoint`` can nest ``create_checkpoint`` and ``_set_head``
+    on the same root.  The lock file is ``.pedacito/checkpoints/index.lock``;
+    it is separate from the project ``run.lock`` (which an active GUI job holds
+    exclusively for its whole life), so a checkpoint-metadata write never
+    contends with an unrelated live run.
     """
-    key = str(Path(root).resolve())
-    if getattr(_ckpt_lock_tls, "key", None) == key \
-            and getattr(_ckpt_lock_tls, "count", 0) > 0:
-        _ckpt_lock_tls.count += 1
-        try:
-            yield
-        finally:
-            _ckpt_lock_tls.count -= 1
-        return
     d = checkpoint_root(root)
     d.mkdir(parents=True, exist_ok=True)
-    path = d / "index.lock"
-    fh = path.open("a+b")
-    try:
-        if os.name == "nt":
-            import msvcrt
-            fh.seek(0, os.SEEK_END)
-            if fh.tell() == 0:
-                fh.write(b"\0")
-                fh.flush()
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        _ckpt_lock_tls.key = key
-        _ckpt_lock_tls.count = 1
-        try:
-            yield
-        finally:
-            _ckpt_lock_tls.count = 0
-            _ckpt_lock_tls.key = None
-            if os.name == "nt":
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-    finally:
-        fh.close()
+    with recovery_store.FileLock(d / "index.lock"):
+        yield
 
 
 class CheckpointError(ValueError):
@@ -265,10 +220,39 @@ def head_id(root) -> str:
 
 
 def _set_head(root, checkpoint_id: str) -> None:
-    with _LOCK, _ckpt_index_lock(root):
+    with _ckpt_index_lock(root):
         data = _load_index(root)
         data["head_id"] = checkpoint_id
         _save_index(root, data)
+
+
+def remove_checkpoint_entries(root, checkpoint_ids) -> list[str]:
+    """Atomically drop checkpoint entries (and their snapshots' index rows).
+
+    Called by checkpoint GC after it has deleted the snapshot trees, so a GC'd
+    checkpoint never lingers in ``index.json`` as a dangling entry whose missing
+    snapshot would later be mistaken for an empty file map (ARCH-01).  Rewrites
+    ``index.json`` under the index lock, removes every entry whose id is in
+    ``checkpoint_ids``, and re-points ``head_id`` at the newest remaining
+    checkpoint (or ``None``).  Returns the ids actually removed.
+    """
+    root = Path(root).resolve()
+    remove = {str(c) for c in checkpoint_ids}
+    removed: list[str] = []
+    with _ckpt_index_lock(root):
+        data = _load_index(root)
+        kept = [c for c in data["checkpoints"]
+                if str(c.get("id")) not in remove]
+        removed = [str(c["id"]) for c in data["checkpoints"]
+                   if str(c.get("id")) in remove]
+        if not removed:
+            return removed
+        head = str(data.get("head_id") or "")
+        data["checkpoints"] = kept
+        if head in remove:
+            data["head_id"] = str(kept[-1].get("id")) if kept else None
+        _save_index(root, data)
+    return removed
 
 
 # --- workspace files ----------------------------------------------------------
@@ -384,13 +368,20 @@ _MANIFEST_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _write_snapshot_manifest(root, checkpoint_id: str, wal_id: str,
-                             hashes: dict[str, str]) -> Path:
-    """Write the versioned, WAL-bound integrity manifest for a snapshot."""
+                             hashes: dict[str, str],
+                             storage: str = "directory") -> Path:
+    """Write the versioned, WAL-bound integrity manifest for a snapshot.
+
+    ``storage`` is ``"directory"`` (the legacy tree snapshot) or
+    ``"content_addressed"`` (the bytes live in the recovery store's object
+    tree, keyed by their full SHA-256).
+    """
     path = snapshot_manifest_path(root, checkpoint_id)
     files = {str(rel): str(hashes[rel]) for rel in sorted(hashes)}
     payload = {
         "version": SNAPSHOT_MANIFEST_VERSION,
         "complete": True,
+        "storage": str(storage or "directory"),
         "checkpoint_id": str(checkpoint_id),
         "wal_id": str(wal_id or ""),
         "created_at": _now_iso(),
@@ -553,6 +544,74 @@ def _snapshot_map(path: Path) -> dict[str, Path]:
     return out
 
 
+def _recovery_store(root) -> "recovery_store.RecoveryStore":
+    """The content-addressed recovery store shared by every rollback store.
+
+    Blobs live under ``.pedacito/recovery/objects/<sha[:2]>/<sha>``, so a
+    checkpoint snapshot, a pre-edit backup, a ratchet step, an atomic preimage
+    and an external-file preimage that hold identical bytes share one blob.
+    """
+    return recovery_store.RecoveryStore(state_dir(Path(root), "recovery"))
+
+
+def _checkpoint_snapshot_map(root: Path, checkpoint_id: str) -> dict[str, Path]:
+    """Files in one checkpoint snapshot, keyed by project-relative path.
+
+    Reads both storage formats transparently:
+
+    * the legacy directory snapshot (``snapshots/<cp_id>/<rel>``), and
+    * a content-addressed snapshot (a manifest whose ``storage`` field is
+      ``"content_addressed"``, with the bytes deduplicated in the recovery
+      store's ``objects/<sha[:2]>/<sha>`` tree).
+
+    A content-addressed file is resolved to its verified blob in the recovery
+    store, so every returned path is a real, readable file and the existing
+    copy/diff/undo code is unchanged.
+
+    Fails loudly with :class:`CheckpointError` when a checkpoint is present in
+    ``index.json`` but has no snapshot at all -- neither a directory tree nor a
+    content-addressed manifest -- so a missing snapshot can never be mistaken
+    for an empty file map that deletes every tracked workspace file (ARCH-01).
+    """
+    sdir = snapshot_dir(root, checkpoint_id)
+    if sdir.is_dir():
+        return _snapshot_map(sdir)
+    # No directory tree: the checkpoint is content-addressed, or broken.
+    try:
+        raw = snapshot_manifest_path(root, checkpoint_id).read_text(
+            encoding="utf-8")
+    except OSError:
+        raw = None
+    if raw is not None:
+        try:
+            manifest = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            manifest = None
+        if isinstance(manifest, dict) \
+                and manifest.get("storage") == "content_addressed" \
+                and isinstance(manifest.get("files"), dict):
+            store = _recovery_store(root)
+            out: dict[str, Path] = {}
+            for rel, digest in manifest["files"].items():
+                if not isinstance(rel, str) or not isinstance(digest, str) \
+                        or not _MANIFEST_HASH_RE.fullmatch(digest):
+                    raise CheckpointError(
+                        f"checkpoint {checkpoint_id!r} has a malformed "
+                        "content-addressed manifest")
+                blob = store.object_path(digest)
+                if not blob.is_file():
+                    raise CheckpointError(
+                        f"checkpoint {checkpoint_id!r} is missing its "
+                        f"content-addressed blob for {rel!r} ({digest})")
+                out[rel] = blob
+            return out
+    raise CheckpointError(
+        f"checkpoint {checkpoint_id!r} is missing its snapshot: neither the "
+        "snapshot directory nor a content-addressed manifest exists. Refusing "
+        "to restore an empty file map (this would delete every tracked "
+        "workspace file).")
+
+
 def _hash_map(files: dict[str, Path]) -> dict[str, str]:
     return {rel: _file_hash(p) for rel, p in files.items()}
 
@@ -687,7 +746,8 @@ def _short_sha(sha: str) -> str:
 def create_checkpoint(root, label: str, mode: str = "task",
                       parent_id: str | None = None,
                       wal_id: str = "",
-                      require_complete: bool = False) -> dict:
+                      require_complete: bool = False,
+                      content_addressed: bool = False) -> dict:
     """Snapshot the tracked workspace and append one checkpoint.
 
     `parent_id` defaults to the active head, which makes the normal case a
@@ -705,6 +765,12 @@ def create_checkpoint(root, label: str, mode: str = "task",
     incomplete safety net. The default preserves legacy non-recovery behavior
     (an incomplete checkpoint remains usable by ``checkout``/``undo`` but is
     explicitly refused by recovery because it has no verified manifest).
+
+    ``content_addressed`` stores the snapshot bytes in the shared recovery
+    store (``.pedacito/recovery/objects/...``) instead of a per-checkpoint
+    directory tree, and records a manifest whose ``storage`` is
+    ``"content_addressed"``. :func:`restore_checkpoint` reads both formats
+    transparently; the default keeps the legacy directory snapshot.
     """
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -713,7 +779,7 @@ def create_checkpoint(root, label: str, mode: str = "task",
             f"Unknown checkpoint mode {mode!r}; choose from {', '.join(MODES)}.")
     label = _clean_label(label)
 
-    with _LOCK, _ckpt_index_lock(root):
+    with _ckpt_index_lock(root):
         data = _load_index(root)
         parent = str(parent_id) if parent_id else None
         if parent is not None and _find_entry(data, parent) is None:
@@ -736,51 +802,79 @@ def create_checkpoint(root, label: str, mode: str = "task",
         copied: dict[str, Path] = {}
         hashes: dict[str, str] = {}
         failed: list[str] = []
-        use_fast_copy = (fileio.copy_file_atomic is _REAL_COPY_FILE_ATOMIC)
-        for rel, src in current.items():
-            dest = tmp / rel
-            try:
-                if use_fast_copy:
-                    digest = _copy_and_hash_atomic(src, dest)
-                else:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    digest = _file_sha256(src)
-                    fileio.copy_file_atomic(src, dest)
-            except OSError:
-                failed.append(rel)
+        if content_addressed:
+            # Store each tracked file once in the shared recovery store, keyed
+            # by its full SHA-256; the snapshot manifest then names digests
+            # instead of a directory tree.
+            store = _recovery_store(root)
+            for rel, src in current.items():
                 try:
-                    dest.unlink()
+                    blob = src.read_bytes()
                 except OSError:
-                    pass
-                continue
-            if require_complete and _file_sha256(dest) != digest:
-                failed.append(rel)
+                    failed.append(rel)
+                    continue
+                digest = hashlib.sha256(blob).hexdigest()
                 try:
-                    dest.unlink()
+                    store.put(blob)
                 except OSError:
-                    pass
-                continue
-            copied[rel] = dest
-            hashes[rel] = digest
-        if failed and require_complete:
-            shutil.rmtree(tmp, ignore_errors=True)
-            sample = ", ".join(sorted(failed)[:5])
-            raise CheckpointError(
-                f"snapshot incomplete: {len(failed)} file(s) could not be "
-                f"copied and verified ({sample})")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.rmtree(target, ignore_errors=True)
-        os.replace(tmp, target)
-        # The temporary directory no longer exists under its old name; point
-        # every record at the final snapshot so the hash comparison reads the
-        # copied bytes instead of empty paths.
-        copied = {rel: target / rel for rel in copied}
+                    failed.append(rel)
+                    continue
+                copied[rel] = store.object_path(digest)
+                hashes[rel] = digest
+            if failed and require_complete:
+                sample = ", ".join(sorted(failed)[:5])
+                raise CheckpointError(
+                    f"snapshot incomplete: {len(failed)} file(s) could not be "
+                    f"copied and verified ({sample})")
+        else:
+            use_fast_copy = (fileio.copy_file_atomic is _REAL_COPY_FILE_ATOMIC)
+            for rel, src in current.items():
+                dest = tmp / rel
+                try:
+                    if use_fast_copy:
+                        digest = _copy_and_hash_atomic(src, dest)
+                    else:
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        digest = _file_sha256(src)
+                        fileio.copy_file_atomic(src, dest)
+                except OSError:
+                    failed.append(rel)
+                    try:
+                        dest.unlink()
+                    except OSError:
+                        pass
+                    continue
+                if require_complete and _file_sha256(dest) != digest:
+                    failed.append(rel)
+                    try:
+                        dest.unlink()
+                    except OSError:
+                        pass
+                    continue
+                copied[rel] = dest
+                hashes[rel] = digest
+            if failed and require_complete:
+                shutil.rmtree(tmp, ignore_errors=True)
+                sample = ", ".join(sorted(failed)[:5])
+                raise CheckpointError(
+                    f"snapshot incomplete: {len(failed)} file(s) could not be "
+                    f"copied and verified ({sample})")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(target, ignore_errors=True)
+            os.replace(tmp, target)
+            # The temporary directory no longer exists under its old name;
+            # point every record at the final snapshot so the hash comparison
+            # reads the copied bytes instead of empty paths.
+            copied = {rel: target / rel for rel in copied}
 
         # Only a complete copy gets a manifest. A failed copy remains a legacy
         # checkpoint (normal undo/checkout still work) but recovery refuses it.
         if not failed:
             try:
-                _write_snapshot_manifest(root, cp_id, str(wal_id or ""), hashes)
+                _write_snapshot_manifest(
+                    root, cp_id, str(wal_id or ""), hashes,
+                    storage="content_addressed" if content_addressed
+                    else "directory")
             except (OSError, CheckpointError) as exc:
                 if require_complete:
                     shutil.rmtree(target, ignore_errors=True)
@@ -839,7 +933,7 @@ def ensure_baseline(root, label: str = "baseline",
     workspace cannot be snapshotted.
     """
     try:
-        with _LOCK:
+        with _ckpt_index_lock(root):
             data = _load_index(root)
             if data["checkpoints"]:
                 entry = _find_entry(data, data.get("head_id") or "")
@@ -870,7 +964,7 @@ def ensure_pre_run_checkpoint(root, label: str = "pre-run",
     Returns None when the workspace cannot be snapshotted.
     """
     try:
-        with _LOCK:
+        with _ckpt_index_lock(root):
             if not wal_id:
                 data = _load_index(root)
                 if data["checkpoints"]:
@@ -1004,11 +1098,11 @@ def diff_checkpoint(root, checkpoint_id: str,
             "against must be 'parent' or 'workspace'.")
     data, entry = _checkpoint_entry(root, checkpoint_id)
     cp_id = str(entry["id"])
-    snap = _snapshot_map(snapshot_dir(root, cp_id))
+    snap = _checkpoint_snapshot_map(root, cp_id)
 
     if against == "parent":
         parent_id = str(entry.get("parent_id") or "")
-        base = (_snapshot_map(snapshot_dir(root, parent_id))
+        base = (_checkpoint_snapshot_map(root, parent_id)
                 if parent_id else {})
         # Parent -> checkpoint: files present now were added, files only in
         # the parent were deleted.
@@ -1107,15 +1201,16 @@ def restore_checkpoint(root, checkpoint_id: str, files=None) -> dict:
     active head: the next run branches from it.
     """
     root = Path(root).resolve()
-    # `_LOCK` is held across the whole operation (read snapshot, capture the
-    # safety checkpoint, restore files, set the head) so a concurrent
-    # checkpoint create/restore cannot interleave a snapshot write with this
-    # restore's read-modify-write of the index. `_LOCK` is reentrant, so the
-    # nested `create_checkpoint`/`_set_head` acquisitions are safe.
-    with _LOCK, _ckpt_index_lock(root):
+    # `_ckpt_index_lock` (a per-root re-entrant cross-process lock) is held
+    # across the whole operation (read snapshot, capture the safety checkpoint,
+    # restore files, set the head) so a concurrent checkpoint create/restore
+    # cannot interleave a snapshot write with this restore's read-modify-write
+    # of the index.  It is re-entrant, so the nested
+    # `create_checkpoint`/`_set_head` acquisitions are safe.
+    with _ckpt_index_lock(root):
         data, entry = _checkpoint_entry(root, checkpoint_id)
         cp_id = str(entry["id"])
-        snap = _snapshot_map(snapshot_dir(root, cp_id))
+        snap = _checkpoint_snapshot_map(root, cp_id)
 
         if files is not None:
             if isinstance(files, (str, Path)):
