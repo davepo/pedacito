@@ -111,11 +111,85 @@ def _is_hosted(cfg) -> bool:
 
 
 def cheap_subagent_model(cfg) -> str:
-    """The provider's configured cheap helper model, or ""."""
+    """The provider's VERIFIED cheap helper model, or "" (ARCH-15: never an
+    unvalidated hardcoded id)."""
     try:
-        return str(_provider_for(cfg).economics.cheap_subagent_model or "")
+        provider = _provider_for(cfg)
+        return _cheap_helper_model(cfg, provider, provider.economics)
     except Exception:
         return ""
+
+
+def _always_reasoning_model(model_id: str) -> bool:
+    """Reasoner-family models (DeepSeek reasoner / R1 distills) think on every
+    turn, whatever the config's disable_thinking flag says."""
+    m = str(model_id or "").lower()
+    return "reasoner" in m or "-r1" in m or m.startswith("r1")
+
+
+def _known_provider_model(provider, base_url: str, model_id: str) -> bool:
+    """Whether ``model_id`` is verifiably a real model for this provider.
+
+    Zero-network evidence, in order: the provider preset's published model
+    list, the on-disk models.dev catalog, or the built-in price table. A
+    hardcoded id with no evidence anywhere is NOT swappable (ARCH-15)."""
+    from . import providers
+
+    mid = str(model_id or "").strip()
+    if not mid:
+        return False
+    pid = str(getattr(provider, "id", "") or "")
+    try:
+        for preset in providers.provider_presets():
+            if str(preset.get("id") or "") == pid \
+                    and mid in (preset.get("models") or []):
+                return True
+    except Exception:
+        pass
+    try:
+        from . import model_catalog
+        if model_catalog.lookup_model_meta(base_url, mid, allow_fetch=False):
+            return True
+    except Exception:
+        pass
+    lowered = mid.lower()
+    for needle, *_rest in getattr(providers, "_MODEL_PRICES", ()):
+        if needle in lowered:
+            return True
+    return False
+
+
+def _cheap_helper_model(cfg, provider, econ) -> str:
+    """The cheap helper model to actually route to, or "".
+
+    An explicit user override (``cfg.cheap_subagent_model``) is trusted as
+    configured. The provider's economics candidate is used only when it is a
+    verified real model AND -- when both prices are known -- actually cheaper
+    than the active model, so a stale or hallucinated id can never silently
+    replace the session model."""
+    override = str(getattr(cfg, "cheap_subagent_model", "") or "").strip()
+    if override:
+        return override
+    candidate = str(getattr(econ, "cheap_subagent_model", "") or "").strip()
+    if not candidate:
+        return ""
+    base_url = str(getattr(cfg, "base_url", "") or "")
+    if not _known_provider_model(provider, base_url, candidate):
+        return ""
+    try:
+        from . import providers
+        cand_prices, cand_src = providers.default_prices_with_source(
+            base_url, candidate)
+        cur_prices, cur_src = providers.default_prices_with_source(
+            base_url, str(getattr(cfg, "model", "") or ""))
+        if cand_src and cur_src:
+            cand_out = float(cand_prices.get("price_output_per_mtok") or 0)
+            cur_out = float(cur_prices.get("price_output_per_mtok") or 0)
+            if cand_out > 0 and cur_out > 0 and cand_out >= cur_out:
+                return ""
+    except Exception:
+        pass
+    return candidate
 
 
 def cache_status_for(cfg, last_hit_at: float,
@@ -204,7 +278,9 @@ def select_cost_route(
 
     Ladder (never applied to local servers or flat-rate plans):
     0. Flat-rate plans keep the active model and effort untouched.
-    1. Fresh subagents/scouts go to the provider's cheap helper model first.
+    1. Fresh subagents/scouts go to the provider's cheap helper model first,
+       but only when it is explicitly configured or verified real and cheaper
+       (never a hardcoded unvalidated id).
     2. A budget-pressured active session steps effort down before switching
        its model, protecting the warm 90-95% prompt-prefix cache.
     3. Latency-tolerant work may use flex/batch, with the Qwen non-stacking
@@ -270,10 +346,14 @@ def select_cost_route(
     elif optimization == "off":
         reasons.append("cost optimization off")
     else:
-        # 1. Cheap helpers first: zero parent-cache loss.
-        if role in _CHEAP_ROLES and econ.cheap_subagent_model:
-            selected_model = str(econ.cheap_subagent_model)
-            reasons.append(f"{role}: cheap helper model")
+        # 1. Cheap helpers first: zero parent-cache loss. The candidate must
+        # be explicitly configured or verified real (ARCH-15) -- never a
+        # hardcoded unvalidated id.
+        if role in _CHEAP_ROLES:
+            helper = _cheap_helper_model(cfg, provider, econ)
+            if helper:
+                selected_model = helper
+                reasons.append(f"{role}: cheap helper model")
         # Kimi's 2x highspeed variants are pointless on background work.
         if background and econ.avoid_background_suffixes:
             stripped = _strip_background_suffixes(
@@ -293,8 +373,21 @@ def select_cost_route(
         explicit_tier = str(getattr(cfg, "service_tier", "auto")
                             or "auto").strip().lower()
         if explicit_tier in ("standard", "flex", "batch"):
-            service_tier = explicit_tier
-            reasons.append(f"explicit service_tier={explicit_tier}")
+            # An explicit tier is honoured only where the provider actually
+            # supports it (flex on OpenAI/Gemini, batch on Anthropic/Qwen/
+            # Gemini); an unsupported request falls back to standard instead
+            # of sending a tier the API would reject or silently ignore.
+            tier_supported = (
+                explicit_tier == "standard"
+                or (explicit_tier == "flex" and econ.flex_discount_pct > 0)
+                or (explicit_tier == "batch" and econ.batch_discount_pct > 0))
+            if tier_supported:
+                service_tier = explicit_tier
+                reasons.append(f"explicit service_tier={explicit_tier}")
+            else:
+                reasons.append(
+                    f"service_tier={explicit_tier} unsupported by provider; "
+                    "kept standard")
         elif latency_tolerant:
             # Qwen/DashScope: cache and batch do not stack, so a warm cache
             # (60% read discount) can beat the 50% batch discount.
@@ -315,8 +408,14 @@ def select_cost_route(
                 service_tier = "batch"
                 reasons.append("latency-tolerant: batch tier")
         # 4. DeepSeek non-reasoning turns save the hidden-thinking spend.
+        # The caller's ``is_reasoning_turn`` derives from cfg.disable_thinking,
+        # which this router itself influences -- circular. Reasoner-family
+        # models ALWAYS think, so their reasoning state comes from the model
+        # id, never from the flag (ARCH-15).
+        reasoning_turn = bool(is_reasoning_turn) \
+            or _always_reasoning_model(selected_model)
         if provider_id == "deepseek" and econ.supports_thinking_toggle \
-                and not is_reasoning_turn:
+                and not reasoning_turn:
             disable_thinking = True
             reasons.append("DeepSeek non-reasoning turn: thinking disabled")
 

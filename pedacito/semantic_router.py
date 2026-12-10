@@ -28,6 +28,7 @@ import importlib.util
 import inspect
 import math
 import os
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -164,16 +165,12 @@ _CHAT_PROTOTYPES: dict[str, tuple[str, ...]] = {
         # prototypes keep a new floor, enemy, level or component above the
         # 0.65 routing threshold instead of falling back to the heuristic.
         "add a third floor with dart traps and pressure plates",
-        "add another floor with traps and two pressure plates",
         "add a new enemy type and weapon pickup",
         "add a new level with moving platforms",
-        "implement a new level with moving platforms",
         "add a new component to the existing feature",
         "agrega un tercer piso con trampas de dardos y placas de presión",
-        "agrega otro piso con trampas y dos placas de presión",
         "agrega un nuevo tipo de enemigo y objeto",
         "agrega un nuevo nivel con plataformas móviles",
-        "implementa un nuevo nivel con plataformas móviles",
         "agrega un nuevo componente a la función existente",
         # BUG-001: single-feature HUD/key/button edits ("Add a mute toggle
         # key to the HUD" / "Agrega una tecla de silencio en el HUD") are
@@ -265,6 +262,16 @@ _CHAT_PROTOTYPES: dict[str, tuple[str, ...]] = {
         "crea un plan de trabajo",
         "divide esto en tareas",
         "elabora una propuesta",
+        # WP-9007 rebalance: planning phrasings beyond the bare imperative,
+        # bilingual, so plan/how are not dwarfed by the task vocabulary.
+        "outline a plan before coding",
+        "propose an approach before implementing",
+        "what steps should we take",
+        "draft a design document",
+        "plan the migration before starting",
+        "esboza un plan antes de programar",
+        "propón un enfoque antes de implementar",
+        "qué pasos deberíamos seguir",
     ),
     "how": (
         "how do I do this",
@@ -283,6 +290,13 @@ _CHAT_PROTOTYPES: dict[str, tuple[str, ...]] = {
         "guide me through the configuration",
         "guíame para configurarlo",
         "guíame para configurar la base de datos",
+        # WP-9007 rebalance: setup/installation walkthroughs, bilingual.
+        "how do I set this up",
+        "show me the steps to configure it",
+        "walk me through the installation",
+        "cómo configuro esto",
+        "muéstrame los pasos para instalarlo",
+        "enséñame a usarlo",
     ),
 }
 
@@ -515,6 +529,11 @@ class Model2VecSemanticRouter(SemanticRouter):
         self._model = None
         self._prototype_vectors: dict[str, dict[str, list[list[float]]]] = {}
         self._load_error: str | None = None
+        # ARCH-15: serialize lazy loading so two concurrent first turns never
+        # race the model load, and classify failures for retry-on-env-change.
+        self._load_lock = threading.Lock()
+        self._deps_missing = False
+        self._offline_miss = False
 
     # -- loading ------------------------------------------------------------ #
 
@@ -549,19 +568,66 @@ class Model2VecSemanticRouter(SemanticRouter):
             all_vectors[domain] = domain_vectors
         return all_vectors
 
+    def _cached_snapshot_dir(self, name: str) -> str:
+        """Best-effort direct read of the HF cache snapshot directory.
+
+        ``snapshot_download(local_files_only=True)`` raises on an *incomplete*
+        snapshot (e.g. missing eval artifacts) even when every file needed to
+        load the model is present. Scan the cache directly and accept a
+        snapshot whose core model files exist, so an offline router still
+        works from a partially cached repo -- with zero network access.
+        """
+        try:
+            from huggingface_hub.constants import HF_HUB_CACHE  # noqa: PLC0415
+        except Exception:  # noqa: BLE001 - hub absent: no cache to scan
+            return ""
+        repo_dir = os.path.join(HF_HUB_CACHE,
+                                "models--" + str(name).replace("/", "--"))
+        snapshots = os.path.join(repo_dir, "snapshots")
+        if not os.path.isdir(snapshots):
+            return ""
+        preferred = ""
+        try:
+            with open(os.path.join(repo_dir, "refs", "main"),
+                      encoding="utf-8") as fh:
+                preferred = fh.read().strip()
+        except OSError:
+            preferred = ""
+        try:
+            candidates = sorted(os.listdir(snapshots))
+        except OSError:
+            return ""
+        if preferred and preferred in candidates:
+            candidates = [preferred] + [c for c in candidates
+                                        if c != preferred]
+        for rev in candidates:
+            snap = os.path.join(snapshots, rev)
+            if not os.path.isdir(snap):
+                continue
+            has_config = os.path.isfile(os.path.join(snap, "config.json"))
+            has_weights = any(
+                os.path.isfile(os.path.join(snap, fname))
+                for fname in ("model.safetensors", "pytorch_model.bin"))
+            if has_config and has_weights:
+                return snap
+        return ""
+
     def _resolve_model_path(self) -> str:
-        """Resolve the model id to a loadable source for ``from_pretrained``.
+        """Resolve the model id to a loadable LOCAL source for
+        ``from_pretrained``, or "" when offline resolution fails.
 
         Real ``model2vec`` (0.3.x-0.12.x) accepts a local directory or a Hub id
         but has no ``local_files_only`` parameter, so offline/local-cache support
         is handled here rather than forwarded. A model id that already names an
         existing directory is used as-is. Otherwise, when ``local_files_only`` is
         set, the Hub snapshot is resolved from the local Hugging Face cache only
-        (``snapshot_download(..., local_files_only=True)``) and its directory
-        path is returned, so ``from_pretrained`` never needs to download. When the
-        model is not cached (or ``huggingface_hub`` is unavailable) the original
-        id is returned; any download or failure there still degrades gracefully
-        through the loader's try/except.
+        (``snapshot_download(..., local_files_only=True)``, then a direct scan
+        of the cached snapshot for the core model files). When nothing loadable
+        exists locally, "" is returned and the loader fails with an offline
+        reason: ``from_pretrained`` is NEVER handed the bare Hub id in offline
+        mode, so no unconsented download can happen (ARCH-15). With
+        ``local_files_only=False`` the original id is returned and any download
+        or failure degrades gracefully through the loader's try/except.
         """
         name = self.model_name
         if name and os.path.isdir(os.path.expanduser(name)):
@@ -573,37 +639,80 @@ class Model2VecSemanticRouter(SemanticRouter):
                 local = snapshot_download(name, local_files_only=True)
                 if local and os.path.isdir(local):
                     return str(local)
-            except Exception:  # noqa: BLE001 - not cached / no hub; fall through
+            except Exception:  # noqa: BLE001 - not cached / incomplete / no hub
                 pass
+            snap = self._cached_snapshot_dir(name)
+            if snap:
+                return snap
+            return ""
         return name
+
+    def reset(self) -> None:
+        """Drop the loaded model and any sticky load error so the next routed
+        turn retries loading (after installing deps, caching weights, or an
+        explicit reset)."""
+        with self._load_lock:
+            self._model = None
+            self._prototype_vectors = {}
+            self._load_error = None
+            self._deps_missing = False
+            self._offline_miss = False
 
     def _ensure_loaded(self) -> bool:
         if self._model is not None:
             return True
-        if self._load_error is not None:
-            return False
-        if not router_available():
-            self._load_error = ("model2vec and/or numpy are not installed; "
-                                "install with: pip install 'pedacito[router]'")
-            return False
-        try:
-            from model2vec import StaticModel  # noqa: PLC0415 - lazy import
+        with self._load_lock:
+            # Double-check under the lock: a concurrent first turn may have
+            # finished loading while we waited (ARCH-15 lock-free load race).
+            if self._model is not None:
+                return True
+            if self._load_error is not None:
+                # Retry when the environment changed: deps were installed, or
+                # the offline cache may have been populated since the miss.
+                # Other failures (broken weights) stay sticky until reset().
+                retryable = ((self._deps_missing and router_available())
+                             or self._offline_miss)
+                if not retryable:
+                    return False
+                self._load_error = None
+                self._deps_missing = False
+                self._offline_miss = False
+            if not router_available():
+                self._deps_missing = True
+                self._load_error = ("model2vec and/or numpy are not installed; "
+                                    "install with: pip install 'pedacito[router]'")
+                return False
+            try:
+                from model2vec import StaticModel  # noqa: PLC0415 - lazy import
 
-            # Never forward ``local_files_only`` to a model2vec that does not
-            # accept it (0.3.x-0.12.x raise TypeError). Offline resolution is
-            # handled by :meth:`_resolve_model_path` instead.
-            kwargs: dict[str, object] = {}
-            if "local_files_only" in inspect.signature(
-                    StaticModel.from_pretrained).parameters:
-                kwargs["local_files_only"] = self.local_files_only
-            model = StaticModel.from_pretrained(self._resolve_model_path(), **kwargs)
-            self._model = model
-            self._prototype_vectors = self._build_prototype_vectors(model)
-            return True
-        except Exception as exc:  # noqa: BLE001 - graceful fallback
-            self._load_error = f"{type(exc).__name__}: {exc}"
-            self._model = None
-            return False
+                path = self._resolve_model_path()
+                if not path:
+                    self._offline_miss = True
+                    self._load_error = (
+                        f"offline: {self.model_name} is not in the local "
+                        "Hugging Face cache and local_files_only=True forbids "
+                        "downloading it; pre-cache the model or pass "
+                        "local_files_only=False to consent to a download")
+                    return False
+                # Never forward ``local_files_only`` to a model2vec that does
+                # not accept it (0.3.x-0.12.x raise TypeError). Offline
+                # resolution is handled by :meth:`_resolve_model_path`.
+                kwargs: dict[str, object] = {}
+                if "local_files_only" in inspect.signature(
+                        StaticModel.from_pretrained).parameters:
+                    kwargs["local_files_only"] = self.local_files_only
+                model = StaticModel.from_pretrained(path, **kwargs)
+                vectors = self._build_prototype_vectors(model)
+                # Publish only when BOTH are ready, vectors first: a
+                # concurrent reader must never see a loaded model with empty
+                # prototype vectors (the ARCH-15 ``KeyError: 'chat'`` race).
+                self._prototype_vectors = vectors
+                self._model = model
+                return True
+            except Exception as exc:  # noqa: BLE001 - graceful fallback
+                self._load_error = f"{type(exc).__name__}: {exc}"
+                self._model = None
+                return False
 
     # -- scoring ------------------------------------------------------------ #
 
@@ -655,7 +764,12 @@ class Model2VecSemanticRouter(SemanticRouter):
 _RouterFactory = Callable[..., SemanticRouter]
 
 _router_backends: dict[str, _RouterFactory] = {"model2vec": Model2VecSemanticRouter}
-_router_cache: dict[tuple[str, str], SemanticRouter] = {}
+# ARCH-15: the cache is touched from concurrent routing threads; the lock
+# guards lookup/insert, and the key includes ``local_files_only`` so an
+# offline router is never served to a caller that consented to downloads
+# (or vice versa).
+_router_cache: dict[tuple, SemanticRouter] = {}
+_router_cache_lock = threading.Lock()
 
 
 def router_available() -> bool:
@@ -673,7 +787,8 @@ def register_router_backend(name: str, factory: _RouterFactory) -> None:
 
 def reset_router_cache() -> None:
     """Clear the process-level router cache (for tests and long-lived hosts)."""
-    _router_cache.clear()
+    with _router_cache_lock:
+        _router_cache.clear()
 
 
 def get_semantic_router(
@@ -681,19 +796,31 @@ def get_semantic_router(
     backend: str = "model2vec",
     **kwargs,
 ) -> SemanticRouter:
-    """Return a cached :class:`SemanticRouter`, keyed by ``(backend, model_name)``.
+    """Return a cached :class:`SemanticRouter`, keyed by
+    ``(backend, model_name, local_files_only, other kwargs)``.
 
     Raises :class:`RouterUnavailableError` for an unknown backend; a backend's
     own constructor may raise the same error when its model cannot be built.
+    Thread-safe: concurrent first calls may both construct a router, but only
+    one instance per key is ever cached and returned.
     """
-    key = (backend, model_name)
-    if key in _router_cache:
-        return _router_cache[key]
+    local_only = bool(kwargs.get("local_files_only", True))
+    extra = tuple(sorted((str(k), str(v)) for k, v in kwargs.items()
+                         if k != "local_files_only"))
+    key = (backend, model_name, local_only, extra)
+    with _router_cache_lock:
+        cached = _router_cache.get(key)
+    if cached is not None:
+        return cached
     factory = _router_backends.get(backend)
     if factory is None:
         raise RouterUnavailableError(f"unknown router backend {backend!r}")
     router = factory(model_name=model_name, **kwargs)
-    _router_cache[key] = router
+    with _router_cache_lock:
+        existing = _router_cache.get(key)
+        if existing is not None:
+            return existing
+        _router_cache[key] = router
     return router
 
 

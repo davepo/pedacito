@@ -212,6 +212,107 @@ _ARCHITECTURE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# --- U-01/B-07: quoted/code sanitization & directive scoping -----------------
+# Quoted test cases, inline CLI examples, fenced code and blockquoted spec
+# prose are material the user is talking ABOUT, not directives TO the
+# assistant. The interrogative/negation/thinking guards run on sanitized text.
+_FENCED_CODE_RE = re.compile(r"(```|~~~).*?\1", re.DOTALL)
+_UNTERMINATED_FENCE_RE = re.compile(r"(```|~~~).*", re.DOTALL)
+_BLOCKQUOTE_LINE_RE = re.compile(r"^[ \t]*>[^\n]*", re.MULTILINE)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_DOUBLE_QUOTED_RE = re.compile(r'"[^"\n]*"|\u201c[^\u201d\n]*\u201d|«[^»\n]*»')
+# Single quotes only as paired quotation marks: the opening quote must follow
+# start/whitespace/punctuation (never a letter, so "don't" keeps its apostrophe)
+# and the closing quote must precede whitespace/punctuation/end.
+_SINGLE_QUOTED_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s(\[{,;:!?]))'[^'\n]+'(?=[\s)\]},;:.!?]|$)")
+
+# On long prompts the interrogative/negation guards only scan the leading
+# directive window: a question quoted 14 KB deep inside an execution sprint is
+# not the user's question (U-01).
+_LONG_PROMPT_CHARS = 1200
+_LEADING_WINDOW = 400
+_CLAUSE_BOUNDARY_RE = re.compile(
+    r"[;.!?\n]|(?<!\w)(?:and|y)(?!\w)", re.IGNORECASE)
+_LEADING_NEGATION_RE = re.compile(
+    r"(?<!\w)(?:nothing|anything|nada)(?!\w)", re.IGNORECASE)
+# B-07: in long specifications only clauses with explicit top-level directive
+# framing may set thinking policy ("use low thinking for ...", "sin
+# pensamiento"); meta-prose ("6): direct the campaign prompt to use ...") and
+# CLI examples ("--think off", "/think low") never qualify.
+_DIRECTIVE_FRAMING_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:use|usa|utiliza|turn|set|enable|disable|activa|"
+    r"desactiva|no|sin|think|piensa|pensamiento|thinking)\b",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_for_guards(text: str) -> str:
+    """Strip fenced/inline code, blockquotes and quoted spans (U-01/B-07).
+
+    Used ONLY for the read-only question/negation guards and thinking-directive
+    extraction; mutation detection and the semantic router still see the full
+    original prompt (a quoted file name may be the edit target).
+    """
+    out = _FENCED_CODE_RE.sub(" ", str(text or ""))
+    out = _UNTERMINATED_FENCE_RE.sub(" ", out)
+    out = _BLOCKQUOTE_LINE_RE.sub(" ", out)
+    out = _INLINE_CODE_RE.sub(" ", out)
+    out = _DOUBLE_QUOTED_RE.sub(" ", out)
+    out = _SINGLE_QUOTED_RE.sub(" ", out)
+    return out
+
+
+def _leading_clause_end(low: str) -> int:
+    """End of the first directive clause (sentence/clause boundary)."""
+    match = _CLAUSE_BOUNDARY_RE.search(low)
+    return match.start() if match else len(low)
+
+
+def _dominant_imperative(low: str) -> bool:
+    """A concrete leading edit/run command is the prompt's primary directive.
+
+    Incidental interrogatives or scoped negative constraints in later clauses
+    ("Fix the bug in auth.py and explain what caused it", "Execute phase 0 ...
+    NEVER edit game source code directly") must not downgrade it to read-only
+    ``ask`` (U-01). A leading imperative whose own clause is negated ("Update
+    nothing; just explain the config") is NOT dominant.
+    """
+    if not (_IMPERATIVE_EDIT_RE.match(low) or _IMPERATIVE_RUN_RE.match(low)):
+        return False
+    clause = low[:_leading_clause_end(low)]
+    return not (_NEGATED_RE.search(clause)
+                or _LEADING_NEGATION_RE.search(clause))
+
+
+def _guard_window(low: str) -> str:
+    """The text the interrogative/negation guards may scan (U-01 scoping)."""
+    return low[:_LEADING_WINDOW] if len(low) > _LONG_PROMPT_CHARS else low
+
+
+def _top_level_thinking_directive(prompt: str):
+    """Parse a thinking directive only from the user's own top-level words.
+
+    B-07: quoted CLI/TUI examples (``--think off``, ``/think low``) and spec
+    prose ABOUT thinking settings are not directives for this turn. Short
+    prompts are parsed whole (after quoted/code sanitization); long
+    specifications only contribute clauses with explicit directive framing.
+    An empty :class:`~pedacito.thinking.ThinkingDirective` suppresses scraping.
+    """
+    from . import thinking as thinking_mod
+
+    cleaned = " ".join(_sanitize_for_guards(str(prompt or "")).split())
+    if not cleaned:
+        return thinking_mod.ThinkingDirective()
+    if len(cleaned) <= _LONG_PROMPT_CHARS:
+        return thinking_mod.parse_thinking_directive(cleaned)
+    clauses = [c.strip() for c in re.split(r"[;\n]|(?<=[.!?])\s+", cleaned)
+               if c.strip()]
+    kept = [c for c in clauses if _DIRECTIVE_FRAMING_RE.match(c)]
+    if not kept:
+        return thinking_mod.ThinkingDirective()
+    return thinking_mod.parse_thinking_directive("; ".join(kept))
+
 
 @dataclass(frozen=True)
 class IntentRouteDecision:
@@ -310,6 +411,12 @@ def _decision(
         band=band,
         routing_strictness=strictness,
         escalation_required=(
+            # NOTE: pinned task/auto after an ask turn KEEPS the escalation
+            # flag: the orchestrator/TUI enforcement seams re-route with an
+            # internal pinned_mode and use this flag to consult
+            # PolicyEngine.evaluate_escalation (plan mode must still deny).
+            # Permissive permission modes return "allow" there, so an explicit
+            # user pin never produces a spurious prompt.
             str(previous_route or "").strip().lower() == "ask"
             and route in _MUTATING_ROUTES
             and not _explicit_multi_file_edit(prompt)
@@ -372,18 +479,34 @@ def _scoped_create_intent(low: str) -> bool:
 
 
 def _question_only(low: str) -> bool:
-    if _HYPOTHETICAL_RE.search(low):
+    """Read-only question detection on SANITIZED text (U-01).
+
+    ``low`` must already have quoted/code material stripped. On long prompts
+    the interrogative guards only scan the leading directive window, and a
+    dominant leading imperative defeats incidental hypothetical markers in
+    later clauses ("Fix X and explain what caused it" is an edit, not a
+    question).
+    """
+    long_prompt = len(low) > _LONG_PROMPT_CHARS
+    window = _guard_window(low)
+    dominant = _dominant_imperative(low)
+    clause_end = _leading_clause_end(low)
+    hyp = _HYPOTHETICAL_RE.search(window)
+    if hyp and not (dominant and hyp.start() >= clause_end):
         return True
     # A prompt that ends in "?" and does not START with an imperative
     # edit/run command — or is a question-form planning request — is a
-    # question, never a silent mutation or plan write.
-    if low.rstrip().endswith("?"):
+    # question, never a silent mutation or plan write. On long prompts a
+    # trailing "?" alone is not evidence (the leading window decides).
+    if not long_prompt and low.rstrip().endswith("?"):
         if _PLAN_RE.search(low):
             return True
         if not (_IMPERATIVE_EDIT_RE.match(low) or _IMPERATIVE_RUN_RE.match(low)):
             return True
-    if _COULD_WE_RE.search(low) and not _could_we_with_imperative(low):
-        return True
+    could = _COULD_WE_RE.search(window)
+    if could and not _could_we_with_imperative(window):
+        if not (dominant and could.start() >= clause_end):
+            return True
     return False
 
 
@@ -396,7 +519,7 @@ def _explicit_multi_file_edit(prompt: str) -> bool:
     touch, so the ask -> task mode escalation is unnecessary. Questions,
     hypotheticals, prose without a leading directive and single-target edits
     ("Edit app.py") all keep the normal escalation guard."""
-    low = " ".join(str(prompt or "").split()).lower()
+    low = " ".join(_sanitize_for_guards(str(prompt or "")).split()).lower()
     if not low or _question_only(low):
         return False
     if not _LEADING_EDIT_DIRECTIVE_RE.match(low):
@@ -446,6 +569,11 @@ def _apply_semantic_route(semantic_route: str, *, has_mutation: bool,
       English mutation regexes missed a phrasing (e.g. a Spanish imperative):
       the Tier-1 guards have already caught questions, hypotheticals and
       explicitly read-only prompts, so the semantic verdict is trusted here.
+      This is the mutation floor for the hybrid/autonomous bands (WP-9007):
+      a confident semantic ``task``/``auto`` keeps ``requires_mutation=True``
+      and is never demoted below ``task`` by a regex miss. Only the ``<=14b``
+      deterministic band narrows an unsupported ``auto`` (to ``task`` when
+      mutation intent exists, else ``ask``).
     """
     route = semantic_route
     adjusted = False
@@ -504,6 +632,9 @@ def route_intent(
         tdec = thinking_mod.resolve_orchestrator_thinking(
             cfg, prompt, spec=spec, route=decision.resolved_route,
             complexity=complexity,
+            # B-07: only the user's own top-level directive words may set
+            # thinking policy -- never quoted CLI examples or spec prose.
+            directive=_top_level_thinking_directive(prompt),
         )
         decision = replace(
             decision,
@@ -597,6 +728,12 @@ def _resolve_intent(
             router_backend="deterministic",
         )
     low = text.lower()
+    # U-01: the interrogative/negation guards run on sanitized text (quoted
+    # test cases, inline CLI examples and fenced code are material, not
+    # directives) and, on long prompts, only on the leading directive window.
+    # Mutation detection, planning asks and the semantic router still see the
+    # full original prompt.
+    guard_low = " ".join(_sanitize_for_guards(str(prompt or "")).split()).lower()
 
     # 0. Explicit leading slash commands (Tier 1, 0 ms). The user already named
     # the route, so never consult the semantic router. ``/how`` is a read-only
@@ -618,11 +755,12 @@ def _resolve_intent(
 
     # 1. Read-only hypothetical/interrogative guard: never mutate or write
     # PLAN.md on a question.
-    if _question_only(low):
+    if _question_only(guard_low):
         reason = "hypothetical/interrogative prompt resolves to read-only Q&A"
-        if _COULD_WE_RE.search(low):
+        window = _guard_window(guard_low)
+        if _COULD_WE_RE.search(window):
             reason = "could-we question without an imperative edit command"
-        elif _HYPOTHETICAL_RE.search(low):
+        elif _HYPOTHETICAL_RE.search(window):
             reason = "hypothetical/interrogative prompt"
         return _decision(
             pinned_mode=pinned,
@@ -655,18 +793,27 @@ def _resolve_intent(
     # create src/foo.js") must not swallow the explicit create intent: fall
     # through to the edit heuristics when the prompt names a creation target.
     # A pure read-only prompt has no create target and still resolves to ask.
-    if _NEGATED_RE.search(low) and not _scoped_create_intent(low):
-        return _decision(
-            pinned_mode=pinned,
-            resolved_route="ask",
-            confidence=0.9,
-            band=band,
-            strictness=strictness,
-            reason="explicitly read-only request",
-            previous_route=previous_route,
-            router_backend="deterministic",
-            prompt=text,
-        )
+    # U-01: an incidental negative constraint deep in a specification ("NEVER
+    # edit game source code or README.md directly ...") never overrides a
+    # dominant imperative execution directive.
+    negated = _NEGATED_RE.search(_guard_window(guard_low))
+    if negated and not _scoped_create_intent(low):
+        dominant = _dominant_imperative(guard_low)
+        incidental = dominant and (
+            negated.start() >= _leading_clause_end(guard_low)
+            or bool(_NEGATED_EXISTING_RE.search(guard_low)))
+        if not incidental:
+            return _decision(
+                pinned_mode=pinned,
+                resolved_route="ask",
+                confidence=0.9,
+                band=band,
+                strictness=strictness,
+                reason="explicitly read-only request",
+                previous_route=previous_route,
+                router_backend="deterministic",
+                prompt=text,
+            )
 
     files = _mentions_files(text)
     has_edit = bool(_EDIT_CMD_RE.search(low))
