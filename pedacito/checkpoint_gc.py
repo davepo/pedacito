@@ -24,7 +24,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from . import checkpoints, fileio, ratchet, security, workspace
+from . import checkpoints, fileio, ratchet, security
 from .index import BACKUP_DIR, state_dir
 
 # Where the last applied GC plan/result is journaled (observability and
@@ -52,6 +52,40 @@ def quota_bytes_from_cfg(cfg) -> int:
 # ``checkpoints.count_regular_bytes`` sums a store's bytes without following
 # symlinks/junctions/reparse points; aliased here for readability.
 _count_regular_bytes = checkpoints.count_regular_bytes
+
+
+def external_store_bytes(root: Path) -> int:
+    """The bytes held by the project's external-file preimage store.
+
+    The external backup store lives under ``USER_STATE_DIR`` (outside the
+    project), so it is invisible to the in-project ``plan_checkpoint_gc`` walk.
+    This helper lets a caller account for it cleanly (WP-9003).
+    """
+    from . import external_backups
+    try:
+        return external_backups.count_backup_bytes(root)
+    except Exception:
+        return 0
+
+
+def atomic_store_bytes(root: Path) -> int:
+    """The bytes held by the project's atomic-edit preimage WAL
+    (``.pedacito/atomic/``), which ``plan_checkpoint_gc`` does not walk."""
+    base = Path(root) / ".pedacito" / "atomic"
+    try:
+        return _count_regular_bytes(base) if base.is_dir() else 0
+    except OSError:
+        return 0
+
+
+def recovery_store_bytes(root: Path) -> int:
+    """The bytes held by the content-addressed recovery blob store
+    (``.pedacito/recovery/objects/``), which ``plan_checkpoint_gc`` does not
+    walk."""
+    try:
+        return checkpoints._recovery_store(root).total_bytes()
+    except Exception:
+        return 0
 
 
 def _protected_snapshot_ids(root: Path) -> dict[str, str]:
@@ -366,52 +400,62 @@ def apply_checkpoint_gc(root: Path, plan: dict) -> dict[str, Any]:
     a target that became protected (or changed identity) since planning is
     skipped, never force-deleted. ``already-absent`` targets are idempotent
     no-ops. Returns ``{deleted, skipped, error}`` and journals the result.
+
+    WP-9003 (ARCH-01): the whole deletion runs under ``checkpoints._ckpt_index_lock``
+    (the canonical per-root cross-process ``index.lock``), NOT just ``run.lock``,
+    and every deleted tree snapshot is *atomically* removed from
+    ``index.json`` (its manifest goes with it), so a later ``restore_checkpoint``
+    can never resolve a GC'd checkpoint entry and mistake its missing snapshot
+    for an empty file map that deletes every tracked workspace file.
     """
     root = Path(root).resolve()
     result: dict[str, Any] = {"deleted": [], "skipped": [], "error": None}
     targets = list((plan or {}).get("to_delete") or [])
     if not targets:
         return result
-    try:
-        with workspace.recovery_lock(root):
-            protected_ids = _protected_snapshot_ids(root)
-            frontier = ratchet.frontier(root)
-            for t in targets:
-                ok, reason = _validate_target(root, t, protected_ids, frontier)
-                if not ok:
-                    if reason == "already-absent":
-                        continue               # idempotent re-run
-                    result["skipped"].append(dict(t, reason=reason))
+    with checkpoints._ckpt_index_lock(root):
+        protected_ids = _protected_snapshot_ids(root)
+        frontier = ratchet.frontier(root)
+        deleted_snapshot_ids: set[str] = set()
+        for t in targets:
+            ok, reason = _validate_target(root, t, protected_ids, frontier)
+            if not ok:
+                if reason == "already-absent":
+                    continue               # idempotent re-run
+                result["skipped"].append(dict(t, reason=reason))
+                continue
+            path = root / str(t["rel"])
+            try:
+                if path.is_dir():
+                    shutil.rmtree(path)
+                elif path.is_file():
+                    path.unlink()
+                else:
                     continue
-                path = root / str(t["rel"])
+                result["deleted"].append(dict(t))
+            except OSError as exc:
+                result["skipped"].append(
+                    dict(t, reason=f"could not remove: {exc}"))
+                continue
+            # A deleted snapshot's integrity manifest goes with it (the pair is
+            # one logical checkpoint); best-effort, and the manifest's own
+            # target re-validates as already-absent.  Its index entry is pruned
+            # atomically below, once every deletion has succeeded.
+            if t.get("kind") == KIND_SNAPSHOT and t.get("id"):
+                deleted_snapshot_ids.add(str(t["id"]))
                 try:
-                    if path.is_dir():
-                        shutil.rmtree(path)
-                    elif path.is_file():
-                        path.unlink()
-                    else:
-                        continue
-                    result["deleted"].append(dict(t))
-                except OSError as exc:
-                    result["skipped"].append(
-                        dict(t, reason=f"could not remove: {exc}"))
-                    continue
-                # A deleted snapshot's integrity manifest goes with it (the
-                # pair is one logical checkpoint); best-effort, and the
-                # manifest's own target re-validates as already-absent.
-                if t.get("kind") == KIND_SNAPSHOT and t.get("id"):
-                    try:
-                        mpath = checkpoints.snapshot_manifest_path(
-                            root, str(t["id"]))
-                        if mpath.is_file() and not mpath.is_symlink() \
-                                and not security.is_junction_or_reparse(mpath):
-                            mpath.unlink()
-                    except (OSError, ValueError):
-                        pass
-    except workspace.ProjectBusy as exc:
-        # Another live run/thread holds the project: refuse, never force.
-        result["error"] = f"project busy: {exc}"
-        return result
+                    mpath = checkpoints.snapshot_manifest_path(
+                        root, str(t["id"]))
+                    if mpath.is_file() and not mpath.is_symlink() \
+                            and not security.is_junction_or_reparse(mpath):
+                        mpath.unlink()
+                except (OSError, ValueError):
+                    pass
+        # ARCH-01: prune the deleted snapshots from index.json atomically (and
+        # under the same index lock), so a GC'd checkpoint never survives as a
+        # dangling entry.
+        if deleted_snapshot_ids:
+            checkpoints.remove_checkpoint_entries(root, deleted_snapshot_ids)
     _journal(root, result)
     return result
 

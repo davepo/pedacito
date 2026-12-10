@@ -2885,18 +2885,60 @@ class State:
                                  kind="review_rejected", review_id=rv.id)
                 return True, rv.detail
             hmap = accepted_hunks if isinstance(accepted_hunks, dict) else {}
+            # DAT-01: capture the staged diffs and hunk bookkeeping BEFORE any
+            # mutation, so a failed writer can always restore them (a partial
+            # accept, a hand edit, or an external write must never leave the
+            # unchecked files or hunk selections destroyed).
+            with self.lock:
+                snapshot = list(rv.diffs)
+                fd_snap = [(d, d.after_text,
+                            getattr(d, "added", None),
+                            getattr(d, "removed", None),
+                            getattr(d, "hunk_selection", None))
+                           for d in rv.diffs]
+                unaccepted_snap = list(getattr(rv, "unaccepted", None) or [])
+                accepted_hunks_snap = dict(
+                    getattr(rv, "accepted_hunks", None) or {})
+
+            def _restore_review():
+                with self.lock:
+                    rv.diffs[:] = snapshot
+                    for d, after, added, removed, sel in fd_snap:
+                        d.after_text = after
+                        if added is not None:
+                            d.added = added
+                        if removed is not None:
+                            d.removed = removed
+                        if hasattr(d, "hunk_selection"):
+                            d.hunk_selection = sel
+                    rv.unaccepted = list(unaccepted_snap)
+                    rv.accepted_hunks = dict(accepted_hunks_snap)
+
+            def _rollback_external_writes(count: int) -> None:
+                # DAT-02: revert the external files just written (their exact
+                # preimages are held in external_backups), best effort.
+                if count <= 0:
+                    return
+                try:
+                    from .. import external_backups
+                except ImportError:
+                    return
+                with self.lock:
+                    root = self.root
+                if root is None:
+                    return
+                for _ in range(count):
+                    try:
+                        external_backups.undo_last_external_write(root)
+                    except Exception:
+                        break
+
             if rv.partial_ok and (files is not None or hmap):
                 keep = (set(files) if files is not None
                         else {d.rel for d in rv.diffs if not d.removed_source}) | set(hmap)
                 with self.lock:
                     all_clauses = {c for d in rv.diffs if not d.removed_source
                                    for c in getattr(d, "clauses", ())}
-                    snapshot = list(rv.diffs)
-                    fd_snap = [(d, d.after_text,
-                                getattr(d, "added", None),
-                                getattr(d, "removed", None),
-                                getattr(d, "hunk_selection", None))
-                               for d in rv.diffs]
                     kept = [d for d in rv.diffs
                             if d.removed_source or d.rel in keep]
                     if not any(not d.removed_source for d in kept):
@@ -2911,17 +2953,7 @@ class State:
                         ok, detail = review_mod.apply_hunk_selection(
                             rv.diffs, hmap)
                         if not ok:
-                            rv.diffs[:] = snapshot
-                            for d, after, added, removed, sel in fd_snap:
-                                d.after_text = after
-                                if added is not None:
-                                    d.added = added
-                                if removed is not None:
-                                    d.removed = removed
-                                if hasattr(d, "hunk_selection"):
-                                    d.hunk_selection = sel
-                            rv.unaccepted = []
-                            rv.accepted_hunks = {}
+                            _restore_review()
                             return False, detail
                     kept_clauses: set[str] = set()
                     for d in rv.diffs:
@@ -2963,13 +2995,19 @@ class State:
                         and self._is_external_review_path(d.rel)]
             if external:
                 internal = [d for d in rv.diffs if d not in external]
-                # Authorize and write external files FIRST: a denial rejects
-                # the whole sign-off before any in-root file is touched.
+                # Authorize and write external files first, so a denial rejects
+                # the whole sign-off before any in-root file is touched. Their
+                # preimages are captured in external_backups, so a later in-root
+                # failure can roll them back (DAT-02).
                 ext_notes: list[str] = []
+                ext_written = 0
                 for d in external:
                     ok_ext, note_ext = self._write_external_review_diff(d)
                     if not ok_ext:
+                        _rollback_external_writes(ext_written)
+                        _restore_review()
                         return False, note_ext
+                    ext_written += 1
                     if note_ext:
                         ext_notes.append(note_ext)
                 detail = ""
@@ -2977,7 +3015,12 @@ class State:
                     rv.diffs[:] = internal
                     ok, detail = rv.writer()
                     if not ok:
-                        rv.diffs[:] = external + internal
+                        # DAT-02: an in-root file changed on disk (rv.writer
+                        # validates its SHAs before writing); roll back the
+                        # external files already written and restore the staged
+                        # diffs so the review stays retryable, never half-applied.
+                        _rollback_external_writes(ext_written)
+                        _restore_review()
                         return False, detail
                 rv.diffs[:] = external + internal
                 if ext_notes:
@@ -2987,6 +3030,7 @@ class State:
             else:
                 ok, detail = rv.writer()
                 if not ok:
+                    _restore_review()
                     return False, detail
             if rv.unaccepted:
                 detail += ("; clause(s) left unaccepted: "
