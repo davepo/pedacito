@@ -22,11 +22,13 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
-from . import security
-from ._lazy import LazyModule
+from . import net, security
 
 # `requests` is deferred to first use so importing this module never loads it.
-requests = LazyModule("requests")
+# The pinning adapter and helper live in `net` (shared with `mcp` / `mcp_oauth`);
+# these aliases keep the long-standing `webfetch.*` surface intact for the other
+# callers (`notify`, `channels`, `websearch`, `registry`) without duplicating it.
+requests = net.requests
 
 _MAX_BYTES = 600_000
 _TTL = 3600
@@ -100,78 +102,17 @@ def _is_private(host: str) -> bool:
     return security.is_private_host(host)
 
 
-_PinnedAdapterClass = None
-
-
-def _pinned_adapter_class():
-    """The SSRF-pinning adapter class, built once on first use so importing
-    `webfetch` never loads `requests`. `webfetch._PinnedAdapter` resolves to
-    this through the module `__getattr__` below."""
-    global _PinnedAdapterClass
-    if _PinnedAdapterClass is not None:
-        return _PinnedAdapterClass
-
-    class _Adapter(requests.adapters.HTTPAdapter):
-        """Connect to the SSRF-validated IP; Host, SNI and the certificate
-        check keep the original name.
-
-        The connection pool is keyed by the pinned IP, so urllib3's
-        connect-time resolution can only ever use the address
-        `security.resolve_checked` approved -- a second DNS answer (rebinding)
-        never enters the request."""
-
-        def __init__(self, name: str, ip: str):
-            super().__init__()
-            self._pin_name = name
-            self._pin_ip = ip
-
-        def send(self, request, **kwargs):
-            u = urlparse(request.url)
-            name = u.hostname or ""
-            if ":" in name:                     # an IPv6 literal keeps []
-                name = f"[{name}]"
-            if u.port:
-                name = f"{name}:{u.port}"
-            request.headers["Host"] = name
-            return super().send(request, **kwargs)
-
-        def get_connection_with_tls_context(self, request, verify, proxies=None,
-                                            cert=None):
-            host_params, pool_kwargs = \
-                self.build_connection_pool_key_attributes(request, verify, cert)
-            host_params["host"] = self._pin_ip
-            if host_params.get("scheme") == "https":
-                # TLS identity stays the NAME even though TCP goes to the IP.
-                pool_kwargs["assert_hostname"] = self._pin_name
-                pool_kwargs["server_hostname"] = self._pin_name
-            return self.poolmanager.connection_from_host(
-                **host_params, pool_kwargs=pool_kwargs)
-
-    _PinnedAdapterClass = _Adapter
-    return _PinnedAdapterClass
+# The SSRF-pinning surface is delegated to `net` (shared with `mcp` /
+# `mcp_oauth`); these aliases keep the long-standing `webfetch.*` names intact.
+_pinned_adapter_class = net.pinned_adapter_class
+_pinned_get = net.pinned_get
 
 
 def __getattr__(name: str):
     """Resolve `_PinnedAdapter` lazily (notify.py reads it as an attribute)."""
     if name == "_PinnedAdapter":
-        return _pinned_adapter_class()
+        return net.pinned_adapter_class()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def _pinned_get(url: str, host: str, ip: str):
-    """One GET pinned to `ip` (the validated address for `host`). Direct
-    connections only: `trust_env = False` ignores ambient proxy settings,
-    because a proxy would resolve the name again on its own."""
-    session = requests.Session()
-    session.trust_env = False
-    adapter = _pinned_adapter_class()(host, ip)
-    session.mount("http://", adapter)
-    session.mount("https://", adapter)
-    try:
-        return session.get(url, timeout=15, stream=True, allow_redirects=False,
-                           headers={"User-Agent": "pedacito-fetch/1.0"})
-    finally:
-        session.close()
 
 
 def tool_fetch(index, cfg, url: str) -> str:

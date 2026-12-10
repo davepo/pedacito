@@ -1036,6 +1036,8 @@ def _validate_mcp_host(host: str, allow: tuple[str, ...]) -> list[str]:
             raise MCPError(
                 f"{host} resolves to link-local/metadata address {ip_str} "
                 "(SSRF refused)")
+    if not ips:
+        raise MCPError(f"could not resolve {host}")
     return ips
 
 
@@ -1108,11 +1110,19 @@ class _HttpSession:
         port = u.port or (443 if scheme == "https" else 80)
         return scheme, host, port
 
-    def _open(self, req):
+    def _open(self, req, *, pin_host: str = "", pin_ip: str = "",
+              pin_header: str = ""):
         if urllib.request.urlopen is not _REAL_URLOPEN:
             return urllib.request.urlopen(req, timeout=self.timeout)
-        opener = urllib.request.build_opener(
-            _NoAutoRedirect, urllib.request.ProxyHandler({}))
+        if pin_ip:
+            # ARCH-07: pin the connection to the SSRF-validated IP (Host/SNI
+            # keep the original name) instead of re-resolving the hostname,
+            # which is the DNS-rebinding TOCTOU window.
+            from . import net
+            opener = net.urllib_opener(pin_host, pin_ip, pin_header)
+        else:
+            opener = urllib.request.build_opener(
+                _NoAutoRedirect, urllib.request.ProxyHandler({}))
         return opener.open(req, timeout=self.timeout)
 
     def _post(self, obj: dict, want_reply: bool):
@@ -1148,7 +1158,10 @@ class _HttpSession:
             # server, never link-local/metadata and never via cross-host
             # redirect.
             allow = (initial_host,) if hop_host == initial_host else ()
-            _validate_mcp_host(hop_host, allow)
+            # ARCH-07: keep the validated IP(s) and PIN the connection to them;
+            # discarding them and re-resolving would re-open the DNS-rebinding
+            # TOCTOU window `resolve_checked` just closed.
+            ips = _validate_mcp_host(hop_host, allow)
             if hop_origin != initial_origin:
                 headers = {
                     k: v for k, v in headers.items()
@@ -1156,8 +1169,11 @@ class _HttpSession:
                         "authorization", "x-api-key", "mcp-session-id")}
             req = urllib.request.Request(current_url, data=data,
                                          headers=headers, method="POST")
+            from . import net
+            pin_header = net.pin_host_header(urlparse(current_url))
             try:
-                with self._open(req) as r:
+                with self._open(req, pin_host=hop_host, pin_ip=ips[0],
+                                pin_header=pin_header) as r:
                     status = getattr(r, "status", 200)
                     if status in (301, 302, 303, 307, 308):
                         loc = (r.headers.get("Location") or "").strip()

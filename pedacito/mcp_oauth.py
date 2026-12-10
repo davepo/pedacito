@@ -147,11 +147,6 @@ class TokenStore:
         secrets_store.delete_secret(SERVICE, account)
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def _post_form(url: str, data: dict, allow_hosts: tuple[str, ...] = ()) -> dict:
     """One SSRF-checked HTTPS form POST with `allow_redirects=False`.
 
@@ -182,12 +177,11 @@ def _post_form(url: str, data: dict, allow_hosts: tuple[str, ...] = ()) -> dict:
         def _open(request, timeout=30):
             return urllib.request.urlopen(request, timeout=timeout)
     else:
-        from . import tools as tools_mod
-        host_header = tools_mod._pin_host_header(u)
-        opener = urllib.request.build_opener(
-            _NoRedirect, urllib.request.ProxyHandler({}),
-            tools_mod._PinnedHTTPHandler(ips[0], host_header),
-            tools_mod._PinnedHTTPSHandler(host, ips[0], host_header))
+        # ARCH-07: pin the connection to the SSRF-validated IP (Host/SNI keep
+        # the name) via the shared stdlib helper in `net`.
+        from . import net
+        host_header = net.pin_host_header(u)
+        opener = net.urllib_opener(host, ips[0], host_header)
 
         def _open(request, timeout=30):
             return opener.open(request, timeout=timeout)

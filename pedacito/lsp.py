@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote, urlparse
 
-from . import env_resolve, proc, security
+from . import env_resolve, proc, safety, security
 
 GATE_BUDGET_SECONDS = 2.9
 _REAP_GRACE = 0.3
@@ -369,6 +369,10 @@ class LSPClient:
             path = security.resolve_safe_path(self.root, rel)
         except security.SecurityError as e:
             raise LSPError(f"could not open {rel}: {e}") from e
+        # ARCH-07: a resolved (symlink-followed) sensitive file must never be
+        # sent to the language server via textDocument/didOpen.
+        if security.is_sensitive_path(path):
+            raise LSPError(f"refusing to use LSP on sensitive file: {rel}")
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError as e:
@@ -707,7 +711,7 @@ def _gate_diagnostic(rel: str, d, version: int | None) -> Diagnostic | None:
     except (TypeError, ValueError):
         return None
     code = "" if d.get("code") is None else str(d.get("code"))[:80]
-    message = security.redact_secrets_in_text(str(d.get("message") or ""))
+    message = safety.scrub(str(d.get("message") or ""))
     return Diagnostic(rel, line, end_line, code, message[:300], sev, version)
 
 
@@ -773,6 +777,11 @@ def collect_gate_diagnostics(root: Path, files: list[str], *, cfg,
         except security.SecurityError:
             status = _worse(status, "denied")
             continue
+        # ARCH-07: refuse resolved sensitive files before a language server is
+        # ever asked to open them (an in-repo symlink to .env/secrets included).
+        if security.is_sensitive_path(path):
+            status = _worse(status, "denied")
+            continue
         rel = path.relative_to(root).as_posix()
         if rel in seen or not path.is_file():
             continue
@@ -802,18 +811,21 @@ def _fmt_location(root: Path, loc: dict) -> str:
 def _fmt_hover(result) -> str:
     contents = (result or {}).get("contents") if isinstance(result, dict) else None
     if isinstance(contents, str):
-        return contents
-    if isinstance(contents, dict):
-        return str(contents.get("value") or contents.get("text") or "")
-    if isinstance(contents, list):
+        text = contents
+    elif isinstance(contents, dict):
+        text = str(contents.get("value") or contents.get("text") or "")
+    elif isinstance(contents, list):
         bits = []
         for c in contents:
             if isinstance(c, str):
                 bits.append(c)
             elif isinstance(c, dict):
                 bits.append(str(c.get("value") or c.get("text") or ""))
-        return "\n".join(b for b in bits if b)
-    return ""
+        text = "\n".join(b for b in bits if b)
+    else:
+        text = ""
+    # ARCH-07: a language server is untrusted text; scrub any reflected secret.
+    return safety.scrub(text)
 
 
 def _fmt_diagnostics(root: Path, rel: str, diags) -> str:
@@ -827,9 +839,10 @@ def _fmt_diagnostics(root: Path, rel: str, diags) -> str:
         start = r.get("start") or {}
         sev = {1: "error", 2: "warning", 3: "info", 4: "hint"}.get(
             d.get("severity"), "diagnostic")
+        message = safety.scrub(str(d.get("message") or "")[:300])
         lines.append(f"  {rel}:{int(start.get('line', 0)) + 1}:"
                      f"{int(start.get('character', 0)) + 1}: {sev}: "
-                     f"{str(d.get('message') or '')[:300]}")
+                     f"{message}")
     return "\n".join(lines)
 
 

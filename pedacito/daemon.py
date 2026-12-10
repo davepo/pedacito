@@ -976,12 +976,12 @@ class DaemonServer:
                 return 200, {"ok": True, "packages": [
                     {"name": item.name, "version": item.version,
                      "kind": item.kind,
-                     "path": safety.redact(item.path.as_posix()),
+                     "path": safety.scrub(item.path.as_posix()),
                      "trusted": item.trusted}
                     for item in items]}
             except (OSError, ValueError) as exc:
                 return 400, {"ok": False,
-                             "error": safety.redact(str(exc))}
+                             "error": safety.scrub(str(exc))}
         if path == "/v1/quiesce" and method == "POST":
             root = body.get("root")
             try:
@@ -1200,8 +1200,8 @@ class DaemonServer:
         from . import safety
         from .channels import RelayPrompt
         capability = str(payload.get("category") or "shell")
-        target = safety.redact(str(payload.get("detail") or ""))[:240]
-        reason = safety.redact(
+        target = safety.scrub(str(payload.get("detail") or ""))[:240]
+        reason = safety.scrub(
             str(payload.get("action_summary") or payload.get("reason") or ""))[:300]
         timeout = float(getattr(ws.ctx.cfg, "permission_relay_timeout_s", 120.0)
                         or 120.0)
@@ -1329,7 +1329,7 @@ class DaemonServer:
             "ok": True,
             "session_id": ws.session_id,
             "changed_files": list(ws.changed_files),
-            "diff": safety.redact(diff),
+            "diff": safety.scrub(diff),
         }
 
     def _create_or_attach(self, body: dict[str, Any]) -> tuple[int, Any]:

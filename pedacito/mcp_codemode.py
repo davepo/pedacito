@@ -198,7 +198,7 @@ def _clean_error(text: Any) -> str:
     """Redact and truncate an error string so a snippet's secrets can never
     leak through a reflected exception message."""
     from . import safety
-    return safety.redact(str(text or ""))[:500]
+    return safety.scrub(str(text or ""))[:500]
 
 
 # ---------------------------------------------------------------------------
@@ -612,7 +612,7 @@ class _Interp:
         out = self._out
         if not out.strip() and "result" in self.env:
             out = self._str(self.env["result"])
-        text = safety.redact(out or "")
+        text = safety.scrub(out or "")
         if len(text) > MAX_OUTPUT_CHARS:
             text = text[:MAX_OUTPUT_CHARS] + "\n[... codemode output truncated]"
         return text
@@ -1230,7 +1230,7 @@ def _gated_call(cfg, root, server, tool, args, timeout):
             taint.mark_from_text("mcp_call", f"{sname}.{tname}", result)
         except Exception:
             pass
-    return safety.redact(result)
+    return safety.scrub(result)
 
 
 def _default_call_fn(cfg, root):

@@ -46,7 +46,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import threading
@@ -3119,27 +3118,75 @@ class CampaignRunner:
             wp.micro_facts = {}
         if not wp.micro_facts.get("_test_command_explicit"):
             return True, ""
+        from . import policy, proc, safety, sandbox, security
+        cfg = self.cfg
+        # Cross-platform command tokenizer (Windows path backslashes survive),
+        # never a raw POSIX `shlex.split` + `subprocess.run`.
         try:
-            argv = shlex.split(command)
+            argv = proc.split_command(command)
         except ValueError as exc:
             detail = f"test command {command!r} could not be parsed: {exc}"
             wp.micro_facts["_test_output"] = detail
             return False, detail
+        if not argv:
+            detail = f"test command {command!r} parsed to no argv"
+            wp.micro_facts["_test_output"] = detail
+            return False, detail
+        # Read-only safe mode never runs a test command (ARCH-04).
+        if getattr(cfg, "safe_mode", False):
+            detail = ("test command refused: safe mode is on (read-only); no "
+                      "shell or test execution")
+            wp.micro_facts["_test_output"] = detail
+            return False, detail
+        # Unified policy gate, fail closed (deny + quarantine "ask" both refuse).
         try:
-            proc = subprocess.run(
-                argv, cwd=str(work_root), shell=False, capture_output=True,
-                text=True, encoding="utf-8", errors="replace", timeout=600,
-                stdin=subprocess.DEVNULL)
-        except (OSError, subprocess.SubprocessError) as exc:
+            decision = policy.enforce(cfg, "run", command, root=work_root)
+        except Exception as exc:
+            detail = (f"test command {command!r} denied by policy: policy "
+                      f"evaluation error: {exc}")
+            wp.micro_facts["_test_output"] = detail
+            return False, detail
+        if decision is not None and getattr(decision, "decision", "") == "deny":
+            detail = (f"test command {command!r} denied by policy "
+                      f"({getattr(decision, 'matched_rule', '')}): "
+                      f"{getattr(decision, 'reason', '')}")
+            wp.micro_facts["_test_output"] = detail
+            return False, detail
+        if decision is not None and getattr(decision, "decision", "") == "ask":
+            refusal = security.resolve_quarantine_ask(decision, "run", command)
+            if refusal:
+                detail = f"test command {command!r} refused: {refusal}"
+                wp.micro_facts["_test_output"] = detail
+                return False, detail
+        # Sanitized child env: never leak raw `os.environ` API keys (ARCH-04).
+        env = safety.child_env(cfg)
+        # OS sandbox wrap, honouring `sandbox_mode` (and win_restricted, which
+        # is applied inside `proc.run`).
+        try:
+            run_argv, _note = sandbox.wrap(argv, cfg, work_root)
+        except sandbox.SandboxRefused as exc:
+            detail = f"test command {command!r} sandbox refused: {exc}"
+            wp.micro_facts["_test_output"] = detail
+            return False, detail
+        try:
+            rc, out, stopped, _elapsed = proc.run(
+                run_argv, cwd=work_root, timeout=600, max_output=8000, env=env,
+                windows_sandbox=sandbox.windows_sandbox_active(cfg, root=work_root),
+                sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=work_root))
+        except (OSError, ValueError) as exc:
             detail = (f"test command {command!r} could not run: "
                       f"{type(exc).__name__}: {exc}")
             wp.micro_facts["_test_output"] = detail
             return False, detail
-        output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        if stopped == "error":
+            detail = f"test command {command!r} could not run: {out}"
+            wp.micro_facts["_test_output"] = detail
+            return False, detail
+        output = (out or "").strip()
         wp.micro_facts["_test_output"] = output
-        if proc.returncode != 0:
+        if rc != 0:
             return False, (f"test command {command!r} failed "
-                           f"(exit {proc.returncode})")
+                           f"(exit {rc})")
         return True, output
 
     def _execute(self, wp: WorkPackage, work_root: Path,
