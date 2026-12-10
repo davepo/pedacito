@@ -669,11 +669,13 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(code, obj)
                 return
             if url.path == "/api/sessions" or url.path.startswith("/api/sessions/"):
-                code, obj = _sessions_route("GET", url.path, query, None)  # noqa: F821
+                code, obj = self._scoped_route(
+                    query, _sessions_route, "GET", url.path, query, None)  # noqa: F821
                 self._json(code, obj)
                 return
             if url.path == "/api/worktrees" or url.path.startswith("/api/worktrees/"):
-                code, obj = _worktrees_route("GET", url.path, query, None)  # noqa: F821
+                code, obj = self._scoped_route(
+                    query, _worktrees_route, "GET", url.path, query, None)  # noqa: F821
                 self._json(code, obj)
                 return
             if url.path == "/favicon.ico":
@@ -711,6 +713,7 @@ class _Handler(BaseHTTPRequestHandler):
                                  "detail": "Origin/Referer is not loopback"})
                 return
             url = urlparse(self.path)
+            query = parse_qs(url.query)
             if url.path == "/api/agents" or url.path.startswith("/api/agents/"):
                 self._discard_request_body()
                 body = {}
@@ -744,8 +747,8 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 if not isinstance(body, dict):
                     body = {}
-                code, obj = _worktrees_route(  # noqa: F821
-                    "POST", url.path, parse_qs(url.query), body)
+                code, obj = self._scoped_route(
+                    query, _worktrees_route, "POST", url.path, query, body)  # noqa: F821
                 self._json(code, obj)
                 return
             if url.path.startswith("/api/sessions/"):
@@ -759,8 +762,8 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 except ValueError:
                     body = {}
-                code, obj = _sessions_route(  # noqa: F821
-                    "POST", url.path, parse_qs(url.query), body)
+                code, obj = self._scoped_route(
+                    query, _sessions_route, "POST", url.path, query, body)  # noqa: F821
                 self._json(code, obj)
                 return
             route = POST_ROUTES.get(url.path)
@@ -796,6 +799,16 @@ class _Handler(BaseHTTPRequestHandler):
         if not sid:
             sid = str(self.headers.get("X-Pedacito-Session") or "").strip()
         return sid
+
+    def _scoped_route(self, query, fn, *args):
+        """Run `fn(*args)` under the `X-Pedacito-Session` scope the request
+        names, so a non-default tab acts on ITS project root (SEC-06)."""
+        sid = self._resolve_request_session(query)
+        if sid and REGISTRY.get(sid, create=False) is None:
+            return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
+        scope = gui_core.use_session_scope(sid)
+        with scope:
+            return fn(*args)
 
     def _call(self, route, query, body) -> None:
         sid = self._resolve_request_session(query)

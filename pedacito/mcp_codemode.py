@@ -954,11 +954,11 @@ class _Interp:
         if name in ("zfill", "center", "ljust", "rjust") and args:
             self._check_width(args[0])
         elif name == "join" and args:
-            self._guard_join(obj, args[0])
+            args = (self._guard_join(obj, args[0]),) + args[1:]
         elif name == "replace" and len(args) >= 2 and isinstance(obj, str):
             self._guard_replace(obj, args)
         elif name in ("extend", "update") and args:
-            self._guard_extend(obj, args[0])
+            args = (self._guard_extend(obj, args[0]),) + args[1:]
         elif name == "sort":
             self._graph_budget(obj)
             key = kwargs.get("key")
@@ -975,20 +975,36 @@ class _Interp:
             raise CodemodeSecurityError(f"string width {width} is too large")
 
     def _guard_join(self, sep, items):
+        sep_len = len(sep) if isinstance(sep, str) else 0
         try:
             n = len(items)
         except TypeError:
-            return
-        total = 0
-        for it in items:
-            if isinstance(it, str):
-                total += len(it)
+            n = None
+        if n is not None:
+            total = sum(len(it) for it in items if isinstance(it, str))
+            if isinstance(sep, str):
+                total += sep_len * max(0, n - 1)
             if total > _MAX_STR_LEN:
                 raise CodemodeSecurityError("join result too large")
-        if isinstance(sep, str):
-            total += len(sep) * max(0, n - 1)
-        if total > _MAX_STR_LEN:
-            raise CodemodeSecurityError("join result too large")
+            return items
+        # WP-9009: an unsized iterable (zip/enumerate/generator) is materialized
+        # and measured incrementally, so an oversized stream is refused BEFORE
+        # `str.join` allocates the whole result in RAM.
+        materialized: list = []
+        total = 0
+        count = 0
+        for it in items:
+            materialized.append(it)
+            count += 1
+            if count > _MAX_SEQ_LEN:
+                raise CodemodeSecurityError("join result too large")
+            if isinstance(it, str):
+                total += len(it)
+            if count > 1:
+                total += sep_len
+            if total > _MAX_STR_LEN:
+                raise CodemodeSecurityError("join result too large")
+        return materialized
 
     def _guard_replace(self, s, args):
         old, new = args[0], args[1]
@@ -1010,9 +1026,21 @@ class _Interp:
         try:
             n = len(rhs)
         except TypeError:
-            return
-        if len(obj) + n > _MAX_SEQ_LEN:
-            raise CodemodeSecurityError("container would grow too large")
+            n = None
+        if n is not None:
+            if len(obj) + n > _MAX_SEQ_LEN:
+                raise CodemodeSecurityError("container would grow too large")
+            return rhs
+        # WP-9009: an unsized iterable is materialized and counted incrementally
+        # so an oversized stream is refused BEFORE `list.extend`/`dict.update`
+        # allocates it all; the materialized list is what the method then sees.
+        materialized: list = []
+        base = len(obj)
+        for it in rhs:
+            materialized.append(it)
+            if base + len(materialized) > _MAX_SEQ_LEN:
+                raise CodemodeSecurityError("container would grow too large")
+        return materialized
 
     # -- comprehension ---------------------------------------------------------
 

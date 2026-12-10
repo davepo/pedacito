@@ -60,6 +60,17 @@ def _dir(root) -> Path:
     return state_dir(Path(root), PROC_DIR)
 
 
+def _root_lock(root: Path) -> "threading.RLock":
+    """The per-root lock guarding `.pedacito/procs/*.json` record RMW."""
+    key = str(Path(root).resolve())
+    with _PROC_LOCKS_GUARD:
+        lock = _PROC_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PROC_LOCKS[key] = lock
+        return lock
+
+
 def _safe_name(name: str) -> str:
     name = _NAME_RE.sub("-", (name or "").strip()).strip("-._")
     return name[:60] or "serve"
@@ -105,6 +116,13 @@ def _write_record(root: Path, rec: dict) -> None:
 _CHILDREN_LOCK = threading.Lock()
 _CHILDREN: dict[int, subprocess.Popen] = {}
 _START_LOCK = threading.Lock()
+# WP-9009: a per-root lock serializing the read-modify-write of
+# `.pedacito/procs/*.json` records, so `list_procs` (mark exited + rewrite),
+# `stop` (mark stopped + rewrite) and `start` (reserve + rewrite) can never
+# interleave a lost update. RLock so a `stop` -> `_find` -> `list_procs` chain
+# re-enters cleanly.
+_PROC_LOCKS_GUARD = threading.Lock()
+_PROC_LOCKS: dict[str, threading.RLock] = {}
 # Live kernel handles to the job objects THIS process created, keyed by job
 # name. A named kernel object's name is removed from the namespace the moment
 # its last handle is closed -- even while member processes still run -- so
@@ -285,7 +303,7 @@ def start(root, command, *, name: str = "", cfg=None,
         except sandbox.SandboxRefused as exc:
             raise ValueError(f"sandbox refused: {exc}") from exc
     base = name or _default_name(command_text)
-    with _START_LOCK:
+    with _START_LOCK, _root_lock(root):
         name = _unique_name(root, base)
         log = _log_path(root, name)
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -348,7 +366,8 @@ def start(root, command, *, name: str = "", cfg=None,
                "cwd": str(root), "log": str(log), "url": "", "job": "",
                "started": time.time(), "status": "error",
                "error": str(e)[:400]}
-        _write_record(root, rec)
+        with _root_lock(root):
+            _write_record(root, rec)
         return rec
     rec = {"name": name, "command": command_text, "pid": p.pid,
            "cwd": str(root), "log": str(log), "url": "", "job": job,
@@ -360,7 +379,8 @@ def start(root, command, *, name: str = "", cfg=None,
     # Windows fallback: retain descendant identities while the launcher chain
     # is still alive, so `stop` can reach them after the intermediates exit.
     win_desc: list[list[int, int]] = _merge_descendants([], p.pid, born_ft)
-    _write_record(root, rec)
+    with _root_lock(root):
+        _write_record(root, rec)
     resource_id = _register_dev_server(root, name)
     if resource_id:
         rec["resource_id"] = resource_id
@@ -383,7 +403,8 @@ def start(root, command, *, name: str = "", cfg=None,
     win_desc = _merge_descendants(win_desc, p.pid, born_ft)
     if win_desc:
         rec["descendants"] = win_desc
-    _write_record(root, rec)
+    with _root_lock(root):
+        _write_record(root, rec)
     return rec
 
 
@@ -434,31 +455,32 @@ def _refresh_url(rec: dict, root=None) -> bool:
 def list_procs(root) -> list[dict]:
     """Registry records, newest first, with dead pids marked `exited`."""
     root = Path(root).resolve()
-    out: list[dict] = []
-    for path in _dir(root).glob("*.json"):
-        rec = _read_record(path)
-        if not rec:
-            continue
-        stale = False
-        pid = int(rec.get("pid") or 0)
-        born = float(rec.get("born") or 0.0)
-        if rec.get("status") == "running" and not (
-                _pid_matches_born(pid, born) and _alive(pid)):
-            rec["status"] = "exited"
-            stale = True
-            # The leader exiting is exactly when orphans may still be members:
-            # release the job handle only once the job is provably empty, so a
-            # later `stop` can still terminate the survivors through it.
-            job = str(rec.get("job") or "")
-            if _job_active_count(job) == 0:
-                _forget_job(job)
-        if _refresh_url(rec, root):
-            stale = True
-        if stale:
-            _write_record(root, rec)
-        out.append(rec)
-    out.sort(key=lambda r: float(r.get("started") or 0), reverse=True)
-    return out
+    with _root_lock(root):
+        out: list[dict] = []
+        for path in _dir(root).glob("*.json"):
+            rec = _read_record(path)
+            if not rec:
+                continue
+            stale = False
+            pid = int(rec.get("pid") or 0)
+            born = float(rec.get("born") or 0.0)
+            if rec.get("status") == "running" and not (
+                    _pid_matches_born(pid, born) and _alive(pid)):
+                rec["status"] = "exited"
+                stale = True
+                # The leader exiting is exactly when orphans may still be members:
+                # release the job handle only once the job is provably empty, so a
+                # later `stop` can still terminate the survivors through it.
+                job = str(rec.get("job") or "")
+                if _job_active_count(job) == 0:
+                    _forget_job(job)
+            if _refresh_url(rec, root):
+                stale = True
+            if stale:
+                _write_record(root, rec)
+            out.append(rec)
+        out.sort(key=lambda r: float(r.get("started") or 0), reverse=True)
+        return out
 
 
 def _find(root: Path, name: str) -> dict | None:
@@ -1177,41 +1199,42 @@ def stop(root, name: str) -> str:
     `stop_incomplete` plus `stop_note`, never a clean `stopped`.
     """
     root = Path(root).resolve()
-    rec = _find(root, name)
-    if rec is None:
-        known = ", ".join(str(r.get("name")) for r in list_procs(root)) or "(none)"
-        return f"ERROR: no background process named '{name}'. Known: {known}"
-    pid = int(rec.get("pid") or 0)
-    kw: dict = {}
-    if rec.get("born_ft"):
-        kw["born_ft"] = int(rec["born_ft"])
-    if rec.get("descendants"):
-        kw["win_descendants"] = rec["descendants"]
-    note = _terminate_pid(pid, str(rec.get("job") or ""),
-                          started=float(rec.get("started") or 0.0),
-                          born=float(rec.get("born") or 0.0), **kw)
-    name = str(rec.get("name"))
-    if note:
-        # Partial/unverified: the tree was not provably reaped. Keep the
-        # cleanup registration (resource_id) and child tracking so a retry can
-        # re-attempt, and record a distinct incomplete status + note instead of
-        # a clean `stopped` (no `stopped` timestamp either).
-        rec["status"] = "stop_incomplete"
-        rec["stop_note"] = note
+    with _root_lock(root):
+        rec = _find(root, name)
+        if rec is None:
+            known = ", ".join(str(r.get("name")) for r in list_procs(root)) or "(none)"
+            return f"ERROR: no background process named '{name}'. Known: {known}"
+        pid = int(rec.get("pid") or 0)
+        kw: dict = {}
+        if rec.get("born_ft"):
+            kw["born_ft"] = int(rec["born_ft"])
+        if rec.get("descendants"):
+            kw["win_descendants"] = rec["descendants"]
+        note = _terminate_pid(pid, str(rec.get("job") or ""),
+                              started=float(rec.get("started") or 0.0),
+                              born=float(rec.get("born") or 0.0), **kw)
+        name = str(rec.get("name"))
+        if note:
+            # Partial/unverified: the tree was not provably reaped. Keep the
+            # cleanup registration (resource_id) and child tracking so a retry can
+            # re-attempt, and record a distinct incomplete status + note instead of
+            # a clean `stopped` (no `stopped` timestamp either).
+            rec["status"] = "stop_incomplete"
+            rec["stop_note"] = note
+            _write_record(root, rec)
+            return f"stopped {name} (pid {pid}) [incomplete: {note}]"
+        _unregister_dev_server(rec.get("resource_id"))
+        child = _get_child(pid)
+        if child is not None:
+            try:
+                child.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        _forget_child(pid)
+        rec["status"] = "stopped"
+        rec["stopped"] = time.time()
         _write_record(root, rec)
-        return f"stopped {name} (pid {pid}) [incomplete: {note}]"
-    _unregister_dev_server(rec.get("resource_id"))
-    child = _get_child(pid)
-    if child is not None:
-        try:
-            child.wait(timeout=2)
-        except (OSError, subprocess.SubprocessError):
-            pass
-    _forget_child(pid)
-    rec["status"] = "stopped"
-    rec["stopped"] = time.time()
-    _write_record(root, rec)
-    return f"stopped {name} (pid {pid})"
+        return f"stopped {name} (pid {pid})"
 
 
 # --------------------------------------------------------------------------- #
@@ -1393,10 +1416,12 @@ def start_async_job(root, command, *, cfg, timeout_s: int = 300,
         raise ValueError(f"sandbox refused: {exc}") from exc
     env = safety.child_env(cfg)
     log = _async_log_path(root, job_id)
+    started_at = time.time()
     rec = {
         "job_id": job_id, "command": command_text, "pid": 0,
         "cwd": str(root), "log": str(log), "job": "", "job_note": "",
-        "born": 0.0, "started": time.time(), "status": "starting",
+        "born": 0.0, "started": started_at, "started_at": started_at,
+        "timeout_s": max(0, int(timeout_s or 0)), "status": "starting",
         "exit_code": None, "session_id": _current_session_id(),
     }
     _write_async_record(root, rec)
@@ -1404,6 +1429,7 @@ def start_async_job(root, command, *, cfg, timeout_s: int = 300,
     job = job_note = ""
     born = 0.0
     born_ft = 0
+    win_desc: list[list[int, int]] = []
     try:
         with log.open("ab") as fh:
             p = proc.spawn(run_argv, cwd=root, env=env,
@@ -1433,7 +1459,20 @@ def start_async_job(root, command, *, cfg, timeout_s: int = 300,
                                stdout=fh, stderr=subprocess.STDOUT)
             with _CHILDREN_LOCK:
                 _CHILDREN[p.pid] = p
+            # WP-9009: on Windows the respawn is a fresh child, so recapture its
+            # creation time (`born_ft`/`born`) and descendant identities, exactly
+            # like `start()` does, or `stop`/`poll` would target the stale pid.
+            if os.name == "nt":
+                k = _kernel32()
+                if k is not None:
+                    ft = _process_created(k, p.pid)
+                    if ft:
+                        born_ft = ft
+                        born = _ft_to_unix(ft)
+            elif sys.platform == "linux":
+                born = _linux_proc_start_ticks(p.pid)
             job, job_note = _job_wrap(p.pid, f"async-{job_id}")
+            win_desc = _merge_descendants([], p.pid, born_ft)
     except (OSError, ValueError) as exc:
         rec.update(status="error", error=str(exc)[:400])
         _write_async_record(root, rec)
@@ -1445,6 +1484,12 @@ def start_async_job(root, command, *, cfg, timeout_s: int = 300,
                status="running")
     if born_ft:
         rec["born_ft"] = born_ft
+    # WP-9009: capture the (respawned) child's descendant identities so a later
+    # `stop_async_job` can reach survivors through the retained handle, exactly
+    # like `start()` does for dev servers.
+    win_desc = _merge_descendants(win_desc, p.pid, born_ft)
+    if win_desc:
+        rec["descendants"] = win_desc
     _write_async_record(root, rec)
     resource_id = _register_async_job(root, job_id)
     if resource_id:
@@ -1468,8 +1513,29 @@ def poll_async_job(root, job_id, *, tail_lines: int = 40) -> AsyncJobInfo:
     born = float(rec.get("born") or 0.0)
     status = str(rec.get("status") or "running")
     exit_code = rec.get("exit_code")
+    started_at = float(rec.get("started_at") or rec.get("started") or 0.0)
+    timeout_s = int(rec.get("timeout_s") or 0)
     if status == "running" and pid:
-        if not (_pid_matches_born(pid, born) and _alive(pid)):
+        timed_out = bool(
+            timeout_s > 0 and started_at > 0.0
+            and time.time() - started_at >= timeout_s)
+        if timed_out:
+            # WP-9009: reap a job that overstayed its `timeout_s` ceiling cleanly
+            # (terminate the tree, record `timed_out`, never report it "running").
+            kw: dict = {}
+            if rec.get("born_ft"):
+                kw["born_ft"] = int(rec["born_ft"])
+            if rec.get("descendants"):
+                kw["win_descendants"] = rec["descendants"]
+            _terminate_pid(pid, str(rec.get("job") or ""),
+                           started=float(rec.get("started") or 0.0),
+                           born=born, **kw)
+            exit_code = _child_exit_code(pid)
+            status = "timed_out"
+            rec["status"] = status
+            rec["exit_code"] = exit_code
+            _write_async_record(root, rec)
+        elif not (_pid_matches_born(pid, born) and _alive(pid)):
             exit_code = _child_exit_code(pid)
             status = "exited"
             rec["status"] = status
@@ -1495,6 +1561,8 @@ def stop_async_job(root, job_id) -> AsyncJobInfo:
     kw: dict = {}
     if rec.get("born_ft"):
         kw["born_ft"] = int(rec["born_ft"])
+    if rec.get("descendants"):
+        kw["win_descendants"] = rec["descendants"]
     note = _terminate_pid(pid, str(rec.get("job") or ""),
                           started=float(rec.get("started") or 0.0),
                           born=float(rec.get("born") or 0.0), **kw)

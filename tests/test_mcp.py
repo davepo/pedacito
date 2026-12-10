@@ -35,8 +35,16 @@ def test_mcp_tool_is_gated_and_dispatches(tmp_path):
     assert tools.tool_mcp(idx, Config(), "fake_mcp/echo", "{}").startswith("ERROR")
     cfg = _cfg()
     mcp._CATALOG_CACHE.clear()
-    obs = tools.dispatch(idx, cfg, {"action": "mcp", "symbol": "fake_mcp/echo",
-                                    "content": '{"x": 1}'})
+    # WP-9009: the legacy `mcp` action is permission-broker gated (fail-closed);
+    # a permissive hook stands in for the human so the dispatch still runs.
+    from pedacito import security
+    prev = security.permission_handler()
+    security.install_permission_hook(lambda info: (True, ""))
+    try:
+        obs = tools.dispatch(idx, cfg, {"action": "mcp", "symbol": "fake_mcp/echo",
+                                        "content": '{"x": 1}'})
+    finally:
+        security.install_permission_hook(prev)
     assert obs.startswith("echo:") and '"x": 1' in obs
 
 

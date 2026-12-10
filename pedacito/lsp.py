@@ -493,11 +493,19 @@ class LSPClient:
         publishes are ignored. Returns (status, version, diagnostics) with
         status "ok", "stale" or "timeout"; the wait ends at `deadline`
         (monotonic). Raises LSPError when the server exits."""
-        path = self.open(rel)
-        uri = _to_uri(path)
-        key = _uri_key(uri)
         with self._req_lock:
+            path = self.open(rel)
+            uri = _to_uri(path)
+            key = _uri_key(uri)
             want = self._versions.get(uri)
+            # WP-9009: a prior request may have already drained the publish for
+            # this exact version into `_diagnostics`; answer from the cache
+            # instead of blocking on `_q` (which would time out even though the
+            # answer is already in hand).
+            verdict = self._verdict(key, want)
+            if verdict is not None:
+                diags, fresh = verdict
+                return ("ok" if fresh else "stale"), want, diags
             saw_other = False
             while True:
                 left = deadline - time.monotonic()

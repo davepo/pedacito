@@ -69,7 +69,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional, TextIO
 
-from . import llm, security
+from . import llm, security, session_ctx
 
 # Default cap on a single stdin line - one JSON object per line; a longer
 # line is refused rather than trusted to fit memory.
@@ -228,6 +228,16 @@ def _flag(value: Any, *, default: bool = True) -> bool:
     if isinstance(value, str):
         return value.strip().lower() not in ("", "0", "false", "off", "no")
     return bool(value)
+
+
+def _bounded_readline(stream) -> str:
+    """Read one line with a hard size bound (``readline(MAX_LINE + 1)``), so an
+    oversized frame is refused before it is buffered whole. Queue-backed test
+    inputs (no ``size`` argument) fall back to an unbounded ``readline()``."""
+    try:
+        return stream.readline(MAX_LINE + 1)
+    except TypeError:
+        return stream.readline()
 
 
 def _turn_id(value: Any) -> Optional[int]:
@@ -428,6 +438,9 @@ class RpcServer:
         self._perm: dict[str, dict] = {}
         self._perm_seq = 0
         self._allowed: set = set()          # (category, key) -> session-allowed
+        # WP-9009: run-scoped grants (`allow_run`) live apart from session-scoped
+        # ones so a new run clears only the run grants, never `allow_session`.
+        self._run_allowed: set = set()       # (category, key) -> run-allowed
         self._local_service_ports: set[int] = set()
         # glue callback: (category, key, setting_key) -> flip live cfg knobs
         self._always_apply = always_apply
@@ -439,7 +452,7 @@ class RpcServer:
     def active_external_write_roots(self) -> tuple[Path, ...]:
         out: dict[str, Path] = {}
         with self._mu:
-            allowed = list(self._allowed)
+            allowed = list(self._allowed | self._run_allowed)
         for cat, k in allowed:
             if cat != security.CAT_EXTERNAL_WRITE:
                 continue
@@ -671,22 +684,25 @@ class RpcServer:
         self._cancel.clear()
         with self._mu:
             self._steer_q = queue.Queue()
+            # WP-9009: a new run clears only the run-scoped `allow_run` grants;
+            # `allow_session`/`allow_always` grants survive across turns.
+            self._run_allowed = set()
         # Per-request `events` lets a client ask for a quiet turn (only the
         # terminal frames); the server-wide `--events off` is the floor.
         if hasattr(self.out, "events"):
             self.out.events = (self._events
                                and _flag(params.get("events"), default=True))
         self._set_active(str(req_id), raw=req_id)
-        worker = threading.Thread(
-            target=self._task_worker,
+        # WP-9009 (ARCH-21): spawn the worker through the session-context
+        # propagator so the bound `SessionContext` (ACP/daemon/GUI) follows the
+        # task into its thread; `threading.Thread` alone dropped the contextvars
+        # and left `set_mode`/policy/taint scoping a no-op.
+        worker = session_ctx.spawn_thread_with_context(
+            self._task_worker,
             args=(req_id, method, str(task), apply_, refine, plan),
-            daemon=True, name="pedacito-rpc")
-        self._worker_start(worker)
-        return None
-
-    def _worker_start(self, worker: threading.Thread) -> None:
+            name="pedacito-rpc")
         self._worker = worker
-        worker.start()
+        return None
 
     def _task_worker(self, req_id: Any, method: str, task: str,
                      apply_: bool, refine: Any, plan: Any) -> None:
@@ -863,21 +879,22 @@ class RpcServer:
             and 1 <= int(p) <= 65535
         )
         with self._mu:
+            granted = self._allowed | self._run_allowed
             if category == security.CAT_EXTERNAL_WRITE:
                 check_target = target_path or key
                 if not self._taint_quarantined("external_write", check_target):
                     if (not always_allow_blocked
-                            and ((category, key) in self._allowed
+                            and ((category, key) in granted
                                  or _external_write_covered(
-                                     self._allowed, check_target))):
+                                     granted, check_target))):
                         return True, ""
             elif category == security.CAT_LOCAL_SERVICE:
-                if (category, key) in self._allowed:
+                if (category, key) in granted:
                     if not self._taint_quarantined("local_service", key):
                         self._record_local_service_ports(service_ports)
                         return True, ""
             else:
-                if (category, key) in self._allowed:
+                if (category, key) in granted:
                     # A cached mutating grant (shell/test/mcp/web/install/…) is
                     # refused while the turn is taint-quarantined: a prior allow
                     # must never silently auto-approve a later quarantined
@@ -887,7 +904,7 @@ class RpcServer:
                             capability, key):
                         return True, ""
                 if category == security.CAT_EXTERNAL_READ and _external_read_covered(
-                        self._allowed, key):
+                        granted, key):
                     return True, ""
             self._perm_seq += 1
             rid = f"perm-{self._perm_seq}"
@@ -927,12 +944,16 @@ class RpcServer:
             return True, ""
         if decision in ("allow_run", "allow_session",
                         "allow_always", "always_allow"):
+            # `allow_run` grants are run-scoped and cleared between runs;
+            # `allow_session`/`allow_always` persist for the session.
+            run_scope = decision == "allow_run"
             if category == security.CAT_EXTERNAL_WRITE:
                 blocked = self._is_external_write_blocked(
                     key, target_path, always_allow_blocked)
                 if not blocked:
                     with self._mu:
-                        self._allowed.add((category, key))
+                        (self._run_allowed if run_scope
+                         else self._allowed).add((category, key))
                     if decision in ("allow_always", "always_allow"):
                         try:
                             security.save_trusted_external_write_root(
@@ -942,11 +963,13 @@ class RpcServer:
                 return True, ""
             if category == security.CAT_LOCAL_SERVICE:
                 with self._mu:
-                    self._allowed.add((category, key))
+                    (self._run_allowed if run_scope
+                     else self._allowed).add((category, key))
                 self._record_local_service_ports(service_ports)
                 return True, ""
             with self._mu:
-                self._allowed.add((category, key))
+                (self._run_allowed if run_scope
+                 else self._allowed).add((category, key))
             if decision not in ("allow_run", "allow_session") \
                     and self._always_apply is not None:
                 try:
@@ -966,9 +989,10 @@ class RpcServer:
         return False, security.DENIED_MESSAGE
 
     def was_allowed(self, category: str, key: str) -> bool:
-        """True when this (category, key) is in the session allow cache."""
+        """True when this (category, key) is in the session/run allow cache."""
         with self._mu:
-            return (category, key) in self._allowed
+            return (category, key) in self._allowed \
+                or (category, key) in self._run_allowed
 
     def set_client(self, client) -> None:
         """The live LLMClient, so `cancel` can interrupt a streamed call (and
@@ -1000,7 +1024,7 @@ class RpcServer:
         try:
             while True:
                 try:
-                    line = self._in.readline()
+                    line = _bounded_readline(self._in)
                 except (EOFError, KeyboardInterrupt, ValueError):
                     break
                 if line == "":
