@@ -2107,19 +2107,19 @@ def _cmd_rpc(args, cfg, client, idx, root, locals_ref, run, save_checkpoint,
     sys.stdout = sys.stderr   # anything that forgets to say stderr still
                               # cannot corrupt the JSONL stream
 
-    locked = {"done": False}
-
     def _ensure_lock():
-        """Take the run lock the first time a request asks for writes, and
-        keep it until the process exits (same lock `ask --apply` uses)."""
-        if locked["done"]:
-            return
+        """Busy-check the project run lock for a mutating request: acquire and
+        release immediately so a conflict surfaces as a clean refusal on the
+        dispatch thread. The real hold is in `_rpc_run`, scoped to the request
+        (WP-9009: an idle RPC/ACP session must not squat `run.lock` forever)."""
         try:
             workspace.acquire_lock(root)
         except workspace.ProjectBusy as e:
             raise SystemExit(str(e)) from e
-        locked["done"] = True
-        _LOCKED.append(root)
+        try:
+            workspace.release_lock(root)
+        except (OSError, ValueError, RuntimeError):
+            pass
 
     def _rpc_run(task, apply=False, refine=False, plan=None):
         s = server_box["s"]
@@ -2128,10 +2128,24 @@ def _cmd_rpc(args, cfg, client, idx, root, locals_ref, run, save_checkpoint,
         # steer() pushes into the queue; the agent drains it at a step
         # boundary, which never rewrites sent history -> prompt cache safe
         cur._steer = s.steer_queue()
+        locked = False
         try:
+            if apply:
+                try:
+                    workspace.acquire_lock(root)
+                    locked = True
+                except workspace.ProjectBusy as e:
+                    # A cross-process race between the busy-check and the hold
+                    # (another pedacito grabbed the lock): fail this request.
+                    raise RuntimeError(str(e)) from e
             return run(task, apply=apply, refine=refine, plan=plan)
         finally:
             cur.__dict__.pop("_steer", None)
+            if locked:
+                try:
+                    workspace.release_lock(root)
+                except (OSError, ValueError, RuntimeError):
+                    pass
 
     def _rpc_explain(question):
         server_box["s"].set_client(locals_ref["client"])
