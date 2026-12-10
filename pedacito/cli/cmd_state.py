@@ -864,6 +864,120 @@ def _cmd_recover(args) -> int:
 
 
 
-__all__ = ['_cmd_prune', '_reset_worktrees', '_reset_reindex', '_cmd_reset', '_cmd_checkpoints', '_cmd_export', '_context_task_paths', '_context_nested_instructions', '_cmd_context', '_cmd_history', '_cmd_checkout', '_cmd_undo', '_recover_root', '_recover_status_text', '_recover_candidate_reason', '_recover_code_reason', '_recover_journal_display', '_cmd_recover_list', '_cmd_recover']
+def _cmd_index_scope(args, root: Path) -> int:
+    """`pdc index scope list|add|remove|init-defaults` (WP-9013).
+
+    Manages `.pedacitoignore` and previews the index scope. `list` renders the
+    folder tree with per-folder file counts, ignored status/reason and token
+    weight estimates (built-in defaults apply even with no ignore file);
+    `add`/`remove` edit rules; `init-defaults` writes the sane default
+    exclusion preset. `--json` prints the structured payload. Offline: no
+    model, config or index is needed.
+    """
+    from .. import select as select_mod
+    root = Path(root).expanduser().resolve()
+    if not root.is_dir():
+        print(f"index scope: no such project directory: {root}",
+              file=sys.stderr)
+        return 2
+    action = str(getattr(args, "scope_action", "")
+                 or getattr(args, "action", "") or "list").strip().lower()
+    as_json = bool(getattr(args, "json", False))
+    patterns = list(getattr(args, "patterns", None) or [])
+
+    if action == "list":
+        depth = int(getattr(args, "depth", 3) or 3)
+        try:
+            data = select_mod.index_scope_tree(root, max_depth=depth)
+        except (OSError, ValueError) as e:
+            print(f"index scope: {e}", file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return 0
+        rules = data["rules"][".pedacitoignore"]
+        rule_lines = [ln.strip() for ln in rules
+                      if ln.strip() and not ln.strip().startswith("#")]
+        print(f"Index scope for {root}")
+        if rule_lines:
+            print("\n.pedacitoignore rules:")
+            for ln in rule_lines:
+                print(f"  {ln}")
+        else:
+            print("\n(no .pedacitoignore rules -- built-in defaults apply: "
+                  ".git, .github, .gitlab, .venv, venv, node_modules, "
+                  "__pycache__, dist, build, .pedacito, ...)")
+        totals = data["totals"]
+        print(f"\nFolder tree (depth {data['max_depth']}; "
+              f"{totals['included_files']}/{totals['files']} file(s) "
+              f"indexable, ~{totals['tokens']:,} tokens):")
+
+        def render(node, indent):
+            mark = " " if not node["ignored"] else "x"
+            reason = ("" if node["reason"] == "included"
+                      else f"  [{node['reason']}]")
+            counts = (f"{node['included_files']}/{node['files']} files, "
+                      f"~{node['tokens']:,} tok")
+            name = node["path"] or "."
+            print(f"{indent}[{mark}] {name}/  ({counts}){reason}")
+            for child in node["children"]:
+                render(child, indent + "  ")
+            if node.get("truncated"):
+                print(f"{indent}  ... (deeper folders counted, not shown)")
+        render(data["tree"], "  ")
+        print("\nLegend: [ ] included, [x] ignored. Opt back in with "
+              "`pdc index scope add '!.github/workflows/'` or the GUI's "
+              "Index Scope picker.")
+        return 0
+
+    if action in ("add", "remove"):
+        if not patterns:
+            print(f"index scope {action}: give at least one pattern "
+                  "(gitignore syntax, e.g. 'dist/' or '!.github/').",
+                  file=sys.stderr)
+            return 2
+        try:
+            result = select_mod.update_pedacitoignore(
+                root,
+                add_ignores=patterns if action == "add" else (),
+                remove_ignores=patterns if action == "remove" else ())
+        except (OSError, ValueError) as e:
+            print(f"index scope {action}: {e}", file=sys.stderr)
+            return 2
+        if as_json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        verb = "added" if action == "add" else "removed"
+        changed = result["added"] if action == "add" else result["removed"]
+        if changed:
+            print(f"{verb}: {', '.join(changed)} -> {result['path']}")
+        else:
+            print("nothing to do (rules already in the desired state).")
+        print("Run `pdc index PROJ` to apply the new scope to the index.")
+        return 0
+
+    if action in ("init-defaults", "init_defaults"):
+        try:
+            result = select_mod.update_pedacitoignore(root, preset="defaults")
+        except (OSError, ValueError) as e:
+            print(f"index scope init-defaults: {e}", file=sys.stderr)
+            return 2
+        if as_json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        if result["added"]:
+            print(f"added default exclusions: {', '.join(result['added'])} "
+                  f"-> {result['path']}")
+        else:
+            print("default exclusions already present "
+                  "(built-in defaults apply regardless).")
+        return 0
+
+    print(f"index scope: unknown action {action!r}; "
+          "use list, add, remove or init-defaults.", file=sys.stderr)
+    return 2
+
+
+__all__ = ['_cmd_prune', '_reset_worktrees', '_reset_reindex', '_cmd_reset', '_cmd_checkpoints', '_cmd_export', '_context_task_paths', '_context_nested_instructions', '_cmd_context', '_cmd_history', '_cmd_checkout', '_cmd_undo', '_recover_root', '_recover_status_text', '_recover_candidate_reason', '_recover_code_reason', '_recover_journal_display', '_cmd_recover_list', '_cmd_recover', '_cmd_index_scope']
 
 _common.forward_handlers(globals(), __all__)
