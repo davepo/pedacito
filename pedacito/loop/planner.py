@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy as _copy
+import os
 import re
 import shutil
 import sys
@@ -989,6 +990,104 @@ def grant_auto_test_command(root: Path, cfg) -> str:
     return detected
 
 
+_SPEC_PATH_RE = re.compile(
+    r"(?<![\w@])[\w@./\\-]*[/\\]?[\w@.-]+\.(?:md|markdown|txt)", re.IGNORECASE)
+
+_SPEC_EXCERPT_BYTES = 12_000
+
+
+def _discover_referenced_spec(root: Path | None, cfg, spec_text: str) -> str:
+    """Read a bounded excerpt of an explicitly referenced spec file (E-02).
+
+    Auto used to hallucinate `PLAN.md` from a filename alone. When the goal
+    text names a readable `.md`/`.txt`/spec path inside the project or under a
+    user `allowed_read_roots` entry, read a bounded excerpt (up to ~12 KB,
+    strictly read-only, checking `is_sensitive_path` and containment) so the
+    planner grounds its checklist in the real spec. Returns a context block or
+    "" (never blocks planning).
+    """
+    if root is None or not spec_text:
+        return ""
+    from .. import security
+
+    text = str(spec_text or "")
+    candidates: list[str] = []
+    for m in _SPEC_PATH_RE.finditer(text):
+        raw = m.group(0).strip().strip("`\"'")
+        if not raw:
+            continue
+        lower = raw.lower()
+        if not lower.endswith((".md", ".markdown", ".txt")):
+            continue
+        if raw not in candidates:
+            candidates.append(raw)
+    if not candidates:
+        return ""
+    try:
+        base = Path(root).expanduser().resolve()
+    except OSError:
+        base = Path(root).expanduser()
+    blocks: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates[:4]:
+        try:
+            path = Path(raw).expanduser()
+        except (TypeError, ValueError):
+            continue
+        resolved: Path | None = None
+        if path.is_absolute():
+            try:
+                rr = Path(os.path.realpath(path)).resolve()
+            except OSError:
+                continue
+            if security.is_sensitive_path(str(rr)):
+                continue
+            # External references require an explicit allowed read root.
+            for entry in (getattr(cfg, "allowed_read_roots", ()) or ()):
+                try:
+                    er = Path(str(entry or "")).expanduser()
+                    if not er.is_absolute():
+                        er = base / er
+                    if rr == er.resolve() or rr.is_relative_to(er.resolve()):
+                        resolved = rr
+                        break
+                except (OSError, ValueError, RuntimeError):
+                    continue
+        else:
+            try:
+                rr = (base / path).resolve()
+            except OSError:
+                continue
+            if security.is_sensitive_path(str(rr)):
+                continue
+            try:
+                security.resolve_safe_path(base, str(path))
+            except security.SecurityError:
+                continue
+            resolved = rr
+        if resolved is None or not resolved.is_file():
+            continue
+        key = str(resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            content = fileio.read_text(resolved, errors="replace")
+        except OSError:
+            continue
+        if not content.strip():
+            continue
+        content = content[:_SPEC_EXCERPT_BYTES]
+        try:
+            rel = resolved.relative_to(base).as_posix()
+        except ValueError:
+            rel = str(resolved)
+        blocks.append(f"REFERENCED SPEC EXCERPT ({rel}):\n{content}")
+    if not blocks:
+        return ""
+    return "\n\n".join(blocks)
+
+
 def generate_tasks(spec_text: str, client, cfg,
                    root: Path | None = None, with_deps: bool = False):
     """Ask the model to break `spec_text` into an ordered task list.
@@ -1040,8 +1139,12 @@ def generate_tasks(spec_text: str, client, cfg,
     rules = prompts_mod.project_rules_block(cfg, root=root)
     if rules:
         plan_system += "\n\n" + rules
+    # E-02: read a bounded excerpt of an explicitly referenced spec file before
+    # planning, so the planner grounds its checklist instead of hallucinating.
+    discovered = _discover_referenced_spec(root, cfg, spec_text)
     base_user = (f"GOAL\n\n{body}\n\n"
-                 "Break this into an ordered task list. Each task title must be "
+                 + (f"{discovered}\n\n" if discovered else "")
+                 + "Break this into an ordered task list. Each task title must be "
                  "a single imperative sentence a coding agent can implement and "
                  "verify in isolation.")
     from .. import roles as roles_mod

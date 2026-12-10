@@ -68,6 +68,7 @@ Pedacito TUI commands
   /goal <condition>         continuous /goal loop: iterate until the condition
                             holds, with deterministic gates and a bounded budget
   /plan [GOAL|execute]      review a diffable plan, or execute the reviewed plan
+  /plan clear               archive and remove the active plan (U-05)
   /ask QUESTION             read-only Q&A about the code (no edits)
   /chat-mode [MODE]         unified composer mode: auto-route (default), ask,
                             task, auto or plan; shown as the status-bar pill
@@ -272,6 +273,7 @@ Comandos de Pedacito TUI
   /goal <condición>         ciclo continuo /goal: iterar hasta que la condición
                             se cumpla, con puertas deterministas y presupuesto
   /plan [OBJETIVO|execute]  revisar el diff del plan o ejecutar el plan revisado
+  /plan clear               archivar y eliminar el plan activo (U-05)
   /consolidate /compact     compactar el contexto y guardar un traspaso
   /profile [NOMBRE]         listar perfiles o cambiar a NOMBRE
   /profiles                 listar todos los perfiles configurados
@@ -1803,6 +1805,30 @@ class CommandsMixin:
                       or "ask").lower() != "plan"
         self._set_plan_mode(enabled)
 
+    def _clear_plan(self) -> None:
+        """`/plan clear`: archive and remove the active plan (U-05)."""
+        path = self._plan_path()
+        try:
+            result = plan_mod.clear_plan(self.root, path, archive=True)
+        except Exception as exc:
+            self._append(i18n.t("tui.plan.clear_failed", lang=self.lang,
+                                error=exc), "error")
+            return
+        self._active_plan_path = None
+        if not result.get("cleared"):
+            self._append(i18n.t("tui.plan.clear_missing", lang=self.lang,
+                                path=path), "system")
+            return
+        if result.get("archived"):
+            self._append(i18n.t("tui.plan.cleared_archived", lang=self.lang,
+                                path=path, archive=result["archived"]),
+                         "receipt")
+        else:
+            self._append(i18n.t("tui.plan.cleared", lang=self.lang,
+                                path=path), "receipt")
+        self._dirty = True
+        self._redraw(force=True)
+
     def _execute_plan(self) -> None:
         path = self._plan_path()
         if not path.is_file():
@@ -2044,6 +2070,8 @@ class CommandsMixin:
         if cmd == "plan":
             if arg.strip().lower() == "execute":
                 self._execute_plan()
+            elif arg.strip().lower() == "clear":
+                self._clear_plan()
             else:
                 self.show_plan(arg)
             return

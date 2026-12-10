@@ -106,6 +106,7 @@ _TAB_PREFIX = {
 
 _SLASH_COMMANDS = [
     "/help", "/keys", "/status", "/telemetry", "/new", "/auto", "/auto!", "/plan",
+    "/plan clear", "/plan execute",
     "/goal", "/consolidate", "/compact", "/profile", "/profiles", "/model",
     "/auto-delegate", "/auto-route", "/think", "/effort", "/mode", "/exec-mode",
     "/creative", "/servers", "/unload",

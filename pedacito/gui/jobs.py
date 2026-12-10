@@ -2319,6 +2319,28 @@ def auto_plan_only(opts: dict) -> bool:
     return run in ("plan", "plan-only", "plan_only")
 
 
+def _plan_issue_dict(issue) -> dict:
+    """A `plan.PlanIssue` (or duck-typed struct) as a JSON-safe dict."""
+    return {
+        "code": getattr(issue, "code", ""),
+        "severity": getattr(issue, "severity", ""),
+        "task_index": getattr(issue, "task_index", 0),
+        "file": getattr(issue, "file", ""),
+        "symbol": getattr(issue, "symbol", ""),
+        "message": getattr(issue, "message", ""),
+    }
+
+
+def _plan_issue_line(issue) -> str:
+    """One human-readable blocker line for the chat result card."""
+    where = getattr(issue, "file", "") or ""
+    if where and getattr(issue, "symbol", ""):
+        where += ":" + getattr(issue, "symbol", "")
+    prefix = f"task {issue.task_index}: " if getattr(issue, "task_index", 0) else ""
+    middle = f"{where}: " if where else ""
+    return f"- {prefix}{middle}{getattr(issue, 'message', '')}"
+
+
 def _files_in_backups(dirs) -> list[str]:
     """Relative paths a set of backup snapshots recorded as written/created."""
     names: set[str] = set()
@@ -2340,18 +2362,24 @@ def _files_in_backups(dirs) -> list[str]:
 
 
 def _auto_changed_files(root: Path, before_backups: set,
-                        git_status: dict) -> list[str]:
-    """The files this auto run wrote, from its task backups (falling back to
-    git's dirty/untracked list when the project has no backup snapshots)."""
+                        before_git: dict, after_git: dict) -> list[str]:
+    """The files this auto run wrote.
+
+    Names come from the task backup snapshots created this run; when the run
+    took no snapshots (a custom runner, or a gate-blocked run that executed
+    nothing), fall back to the *diff* of the repository's dirty/untracked sets
+    before vs after -- never the whole pre-existing dirty list, so a stale
+    `.gitignore` edit is not blamed on a run that changed nothing (B-03)."""
     new_dirs = [d for d in workspace.list_backups(root)
                 if d not in before_backups]
     names = _files_in_backups(new_dirs)
-    if not names and not new_dirs:
-        # No task snapshot was taken (e.g. a custom runner): fall back to the
-        # repository's post-run dirty/untracked files.
-        names = sorted(set(git_status.get("dirty") or [])
-                       | set(git_status.get("untracked") or []))
-    return names
+    if names:
+        return sorted(names)
+    before_dirty = (set(before_git.get("dirty") or [])
+                    | set(before_git.get("untracked") or []))
+    after_dirty = (set(after_git.get("dirty") or [])
+                   | set(after_git.get("untracked") or []))
+    return sorted(after_dirty - before_dirty)
 
 
 def run_auto(job: Job, opts: dict) -> None:
@@ -2426,6 +2454,9 @@ def run_auto(job: Job, opts: dict) -> None:
     # even if the user normally turns backups off -- otherwise Restore would
     # have nothing to roll back to.
     before_backups = set(workspace.list_backups(root)) if apply else set()
+    # B-03: snapshot git status BEFORE the run so a gate-blocked run (0 tasks,
+    # 0 backups) never blames pre-existing dirty files.
+    before_git = gitinfo.status(root) if apply else {}
     saved_backup = getattr(cfg, "backup", True)
     saved_creative = cfg.creative_mode
     if "creative" in opts:
@@ -2464,8 +2495,13 @@ def run_auto(job: Job, opts: dict) -> None:
     if apply:
         _refresh_index(p)
         git_status = gitinfo.status(root)
-        changed = _auto_changed_files(root, before_backups, git_status)
+        changed = _auto_changed_files(root, before_backups, before_git, git_status)
     done, total = plan_progress(plan_path)
+    # U-03: surface the exact `gate_plan()` blockers in the result card (and
+    # the Plan tab banner) instead of a bare "see the Plan tab and terminal".
+    gate_issues = list(getattr(cfg, "_last_gate_issues", None) or [])
+    with STATE.lock:
+        STATE.plan_issues = [_plan_issue_dict(i) for i in gate_issues]
     if not apply and code == 0:
         STATE.add_message(
             "assistant", f"Plan ready: {total} task(s). Review or edit it in "
@@ -2476,6 +2512,15 @@ def run_auto(job: Job, opts: dict) -> None:
                 if code == 0 else
                 f"Auto stopped: {done}/{total} task(s) done; see the Plan "
                 "tab and terminal.")
+        if gate_issues and code != 0:
+            shown_issues = gate_issues[:6]
+            lines = []
+            for i in shown_issues:
+                lines.append(_plan_issue_line(i))
+            text += ("\n\nPlan check blocked execution:\n"
+                     + "\n".join(lines))
+            if len(gate_issues) > len(shown_issues):
+                text += f"\n- ... and {len(gate_issues) - len(shown_issues)} more"
         if changed:
             shown = changed[:40]
             text += (f"\n\nApplied changes to {len(changed)} file(s):\n"

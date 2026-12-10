@@ -820,6 +820,31 @@ def _plan_revise(q, body):
         "plan": plan_payload(),
     }
 
+@post("/api/plan/clear")
+def _plan_clear(q, body):
+    with STATE.lock:
+        root = STATE.root
+        busy = STATE.job is not None and STATE.job.active
+        if root is not None and STATE.cfg is not None:
+            path = STATE.plan_path or (root / STATE.cfg.auto_plan_file)
+        else:
+            path = None
+    if root is None:
+        return 409, {"ok": False, "detail": _plan_message("no_project")}
+    if busy:
+        return 409, {"ok": False, "detail": _plan_message("busy")}
+    from .. import plan as plan_mod
+    purge = bool(body.get("purge"))
+    try:
+        result = plan_mod.clear_plan(root, path, archive=not purge)
+    except Exception as exc:
+        return 500, {"ok": False, "detail": safety.redact(str(exc))}
+    STATE.clear_plan_state()
+    STATE.bus.publish("plan", path="", reason="cleared")
+    return 200, {"ok": True, "cleared": bool(result.get("cleared")),
+                 "archived": result.get("archived"),
+                 "plan": plan_payload()}
+
 @post("/api/plan/execute")
 def _plan_execute(q, body):
     with STATE.lock:
@@ -849,6 +874,9 @@ def _plan_execute(q, body):
         "apply": True, "run": "apply", "write": "apply",
         "verify": "", "repair": "", "creative": bool(
             getattr(cfg, "creative_mode", False)),
+        # B-04: the echo already happened in `jobs.echo_submission` below, so
+        # `run_auto` must not double-echo a second user bubble.
+        "_echoed": True,
     }
     job = jobs.spawn(
         "auto", "executing reviewed plan",
@@ -865,6 +893,30 @@ def _plan_execute(q, body):
     return 200, {"ok": True, "job": job.id,
                  "permission_mode": str(getattr(cfg, "permission_mode", "ask")
                                         or "ask")}
+
+@get("/api/external/roots")
+def _external_roots_get(q, body=None):
+    return 200, {"ok": True, **STATE.external_roots_and_grants()}
+
+@post("/api/external/roots")
+def _external_roots_post(q, body):
+    action = str(body.get("action") or "").strip().lower()
+    if action == "add":
+        ok, detail = STATE.add_external_root(
+            str(body.get("kind") or ""), str(body.get("value") or ""))
+        if not ok:
+            return 400, {"ok": False, "detail": detail}
+        return 200, {"ok": True, **STATE.external_roots_and_grants()}
+    if action == "revoke":
+        ok, detail = STATE.revoke_external_grant(
+            str(body.get("kind") or ""), str(body.get("value") or ""),
+            category=str(body.get("category") or ""),
+            key=str(body.get("key") or ""))
+        if not ok:
+            return 400, {"ok": False, "detail": detail}
+        return 200, {"ok": True, **STATE.external_roots_and_grants()}
+    return 400, {"ok": False, "detail": "action must be 'add' or 'revoke'"}
+
 
 @post("/api/spec/refine")
 def _spec_refine(q, body):

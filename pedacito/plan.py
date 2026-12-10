@@ -41,7 +41,8 @@ import os
 import re
 import sys
 import difflib
-from dataclasses import dataclass
+import shutil
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from . import fileio, loop, rank, safety, security, testlinks, verify, workspace
@@ -655,7 +656,78 @@ def _prose_glued_slash(title: str, start: int) -> bool:
     return prev.isalnum() or prev in "_)]}"
 
 
-def _mentions_in(root: Path, title: str
+_BIN_DIR_RE = re.compile(r"(?:^|/)(?:bin|Scripts)(?:/|$)")
+
+
+def _is_shell_binary_path(clean: str) -> bool:
+    """True for a shell command's executable path, never a project edit target.
+
+    `/usr/bin/python3`, `/mnt/.../venv/pdc_venv/bin/pdc` and `/opt/.../Scripts/x`
+    name the program a `run`/`diagnose` command executes; they must never be
+    validated as file edits (U-04). A `/bin/` or `/Scripts/` segment plus a
+    basename carrying no known source/reference extension is an executable."""
+    text = _norm_rel(clean)
+    if "/" not in text or not _BIN_DIR_RE.search(text):
+        return False
+    name = text.rsplit("/", 1)[-1]
+    if Path(name).suffix.lower() in _FILE_EXTS:
+        return False
+    if name.lower() in _EXTENSIONLESS_FILES:
+        return False
+    return True
+
+
+def _path_under_any(resolved: Path, entries, base: Path) -> bool:
+    """True when `resolved` is (or sits under) one of the approved roots in
+    `entries`; relative entries anchor to `base`."""
+    for entry in (entries or ()):
+        text = str(entry or "").strip()
+        if not text:
+            continue
+        try:
+            rr = Path(text).expanduser()
+        except (TypeError, ValueError):
+            continue
+        if not rr.is_absolute():
+            rr = base / rr
+        try:
+            rr = rr.resolve()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        try:
+            if resolved == rr or resolved.is_relative_to(rr):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _external_path_allowed(root: Path, cfg, clean: str,
+                           write_intent: bool) -> bool:
+    """True when an escaping external path is pre-approved by the user's
+    `allowed_write_roots` (read/write) or `allowed_read_roots` (read only)."""
+    if cfg is None:
+        return False
+    try:
+        cand = Path(clean).expanduser()
+        if not cand.is_absolute():
+            return False
+        resolved = Path(os.path.realpath(cand)).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return False
+    try:
+        base = Path(root).expanduser().resolve()
+    except OSError:
+        base = Path(root).expanduser()
+    if _path_under_any(resolved, getattr(cfg, "allowed_write_roots", ()), base):
+        return True
+    if not write_intent and _path_under_any(
+            resolved, getattr(cfg, "allowed_read_roots", ()), base):
+        return True
+    return False
+
+
+def _mentions_in(root: Path, title: str, *, cfg=None
                  ) -> tuple[list[_Mention], list[PlanIssue]]:
     """Every contained file mention in one task title."""
     mentions: list[_Mention] = []
@@ -687,6 +759,33 @@ def _mentions_in(root: Path, title: str
         try:
             resolved = security.resolve_safe_path(root, clean)
         except security.SecurityError as exc:
+            # U-04: an escaping path is not always an edit target. A shell
+            # executable (`/.../bin/...`, `/Scripts/...`) is a command's
+            # program, never a file to edit. A user-approved external root is
+            # a valid reference. A live broker can approve a non-sensitive
+            # external path at runtime, so it is a WARNING, not a hard block.
+            if _is_shell_binary_path(clean):
+                continue
+            if ".." in clean.replace("\\", "/").split("/"):
+                escapes.append(_issue(
+                    "path_escape", ERROR, 0, file=raw,
+                    message=f"the plan names a path that is not contained in "
+                            f"the project: {exc}"))
+                continue
+            write_intent = (_creation_marked(title, start, end)
+                            or _edit_marker(title, start))
+            if _external_path_allowed(root, cfg, clean, write_intent):
+                continue
+            blocked_host, _reason = security.is_host_denylisted(clean)
+            sensitive = security.is_sensitive_path(clean) or blocked_host
+            if (security.permission_broker_active()
+                    and not bool(getattr(cfg, "safe_mode", False))
+                    and not sensitive):
+                escapes.append(_issue(
+                    "path_escape", WARNING, 0, file=raw,
+                    message=f"the plan names an external path that requires "
+                            f"approval at runtime: {raw}"))
+                continue
             escapes.append(_issue(
                 "path_escape", ERROR, 0, file=raw,
                 message=f"the plan names a path that is not contained in the "
@@ -959,7 +1058,7 @@ def _dependency_cycles(deps: dict[int, tuple[int, ...]]
     return sorted(found, key=lambda c: (c[0], len(c), c))
 
 
-def _structured_errors(root: Path, text: str
+def _structured_errors(root: Path, text: str, *, cfg=None
                        ) -> tuple[list[PlanIssue],
                                   list[tuple[int, str, list[_Mention]]],
                                   list[int]]:
@@ -1004,7 +1103,7 @@ def _structured_errors(root: Path, text: str
         if box != " ":
             continue
         checked.append(number)
-        got, escapes = _mentions_in(root, title)
+        got, escapes = _mentions_in(root, title, cfg=cfg)
         for issue in escapes:
             issues.append(PlanIssue(
                 code=issue.code, severity=issue.severity,
@@ -1039,7 +1138,7 @@ def _cap(values: set[str]) -> tuple[tuple[str, ...], bool]:
     return tuple(ordered[:_MAX_IMPACT_ITEMS]), len(ordered) > _MAX_IMPACT_ITEMS
 
 
-def check_plan(root: Path, plan_path: Path, index
+def check_plan(root: Path, plan_path: Path, index, *, cfg=None
                ) -> tuple[list[PlanIssue], PlanImpact]:
     """Validate a checklist against `index` and preview its conservative impact.
 
@@ -1089,7 +1188,8 @@ def check_plan(root: Path, plan_path: Path, index
         return issues, _empty_impact()
 
     index_files = _index_files(index)
-    structural, mention_tasks, _checked = _structured_errors(root_path, text)
+    structural, mention_tasks, _checked = _structured_errors(root_path, text,
+                                                             cfg=cfg)
     issues.extend(structural)
 
     existing: set[str] = set()
@@ -1401,16 +1501,22 @@ def render_impact(impact: PlanImpact, limit: int = 12) -> list[str]:
 
 
 def gate_plan(root: Path, plan_path: Path, index, *, cfg=None,
-              stream=None) -> int | None:
+              stream=None, issues_out: list | None = None) -> int | None:
     """Run `check_plan` at an execution boundary.
 
     Returns None when execution may proceed (clean or warnings), otherwise the
     exit code (1 definite errors, 2 invalid). A validator crash is logged as a
     warning and never blocks a run: validation must not become a new failure
     mode for an otherwise valid plan.
+
+    When execution is blocked, every blocking issue line is logged to
+    `.pedacito/log.txt` (U-03), the structured blockers are appended to
+    `issues_out` (when given), stored as `cfg._last_gate_issues` (when `cfg` is
+    a live config), and a `plan_check_failed` event is emitted so callers can
+    surface the exact blocker text instead of a bare count.
     """
     try:
-        issues, _impact = check_plan(root, plan_path, index)
+        issues, _impact = check_plan(root, plan_path, index, cfg=cfg)
     except Exception as exc:  # pragma: no cover - defensive boundary
         try:
             workspace.log_event(Path(root),
@@ -1443,9 +1549,81 @@ def gate_plan(root: Path, plan_path: Path, index, *, cfg=None,
               else f"{len(blockers)} definite plan error(s)")
     print(f"  [plan check] execution stopped: {reason}. Run "
           f"`pedacito plan --check` for the full report.", file=out)
+    # U-03: log EVERY blocking issue line, not just the count, so the exact
+    # blocker text is inspectable in `.pedacito/log.txt` after the run.
+    for issue in blockers:
+        try:
+            workspace.log_event(
+                Path(root), f"plan issue: {render_issue(issue).strip()}", "ERROR")
+        except Exception:
+            pass
     try:
         workspace.log_event(Path(root),
                             f"plan check blocked execution: {reason}", "ERROR")
     except Exception:
         pass
+    if issues_out is not None:
+        try:
+            issues_out.extend(blockers)
+        except Exception:
+            pass
+    if cfg is not None:
+        try:
+            cfg._last_gate_issues = list(blockers)
+        except Exception:
+            pass
+    try:
+        from . import events as events_mod
+        events_mod.get(Path(root), cfg).emit(
+            "plan_check_failed",
+            issues=[asdict(i) for i in blockers[:20]],
+            count=len(blockers),
+            reason=reason)
+    except Exception:
+        pass
     return code
+
+
+def clear_plan(root: Path, plan_path=None, *, archive: bool = True) -> dict:
+    """Remove the active plan file, archiving it first by default (U-05).
+
+    With `archive=True` the existing plan is copied to
+    `.pedacito/plans/archive/<stamp>-<name>.md` before it is removed; the
+    copy is best-effort (a missing archive must never stop a clear). Emits a
+    `plan_cleared` event and returns `{"cleared", "archived", "path"}` so the
+    GUI/CLI/TUI can report exactly what happened.
+    """
+    root = Path(root)
+    path = Path(plan_path) if plan_path is not None else (root / "PLAN.md")
+    if not path.is_absolute():
+        path = root / path
+    result: dict = {"cleared": False, "archived": None, "path": str(path)}
+    existed = path.exists()
+    if existed and archive:
+        dest_dir = root / ".pedacito" / "plans" / "archive"
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            stamp = workspace.stamp()
+            dest = dest_dir / f"{stamp}-{path.name}"
+            n = 1
+            while dest.exists():
+                dest = dest_dir / f"{stamp}-{n}-{path.name}"
+                n += 1
+            shutil.copy2(path, dest)
+            result["archived"] = str(dest)
+        except OSError:
+            pass
+    if existed:
+        try:
+            path.unlink()
+            result["cleared"] = True
+        except OSError:
+            pass
+    try:
+        from . import events as events_mod
+        events_mod.get(root).emit(
+            "plan_cleared", path=str(path),
+            archived=str(result["archived"] or ""))
+    except Exception:
+        pass
+    return result

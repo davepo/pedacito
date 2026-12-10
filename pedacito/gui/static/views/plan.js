@@ -108,6 +108,23 @@ function togglePlanMode() {
 }
 
 
+function clearPlan() {
+  PDC.api('/api/plan/clear', {}).then((j) => {
+    if (j.ok) {
+      planDiff = '';
+      S.plan = { path: '', exists: false, text: '', tasks: [], mtime: 0 };
+      if (S.status) S.status.plan_issues = [];
+      S.ui.planEditing = false;
+      PDC.toast(PDC.t('gui.plan.cleared', null, 'Plan cleared.'));
+      emit();
+      loadPlan();
+    } else {
+      PDC.toast(j.detail || PDC.t('gui.plan.clear_error', null, 'Could not clear the plan.'), true);
+    }
+  });
+}
+
+
 function calChoicesTip(ch) {
   if (!ch) return '';
   const keys = ['arch_family', 'prompt_pack', 'answer_mode', 'best_of',
@@ -434,6 +451,24 @@ function ActivityPane() {
 }
 
 
+function planIssuesBanner() {
+  const issues = (S.status && S.status.plan_issues) || [];
+  if (!issues.length) return null;
+  return html`
+    <div class="plan-issues">
+      <b>${PDC.t('gui.plan.issues_banner', { count: issues.length },
+        'Plan check blocked execution (' + issues.length + ' error(s)):')}</b>
+      <ul>
+        ${issues.map((i, idx) => {
+          const where = i.file ? (i.file + (i.symbol ? ':' + i.symbol : '')) : '';
+          const prefix = i.task_index ? 'task ' + i.task_index + ': ' : '';
+          return html`<li key=${idx}>${prefix}${where ? where + ': ' : ''}${i.message}</li>`;
+        })}
+      </ul>
+    </div>`;
+}
+
+
 function PlanPane() {
   const p = S.plan;
   const tasks = p.tasks || [];
@@ -462,10 +497,13 @@ function PlanPane() {
             ${S.ui.planEditing ? PDC.t('common.cancel', null, 'Cancel') : PDC.t('gui.edit', null, 'Edit')}</button>
           ${S.ui.planEditing ? html`<button class="small primary" onClick=${() => savePlan()}>${PDC.t('common.save', null, 'Save')}</button>` : null}
           <button class="small primary" disabled=${running || !openN} title=${PDC.t('gui.plan.run_title', null, 'run this plan now')}
-                  onClick=${() => PDC.runPlan()}>${PDC.t('gui.run', null, 'Run')}</button>` : null}
+                  onClick=${() => PDC.runPlan()}>${PDC.t('gui.run', null, 'Run')}</button>
+          <button class="small" disabled=${running} title=${PDC.t('gui.plan.clear_title', null, 'Archive and remove the active plan')}
+                  onClick=${() => clearPlan()}>${PDC.t('gui.plan.clear', null, 'Clear Plan')}</button>` : null}
       </div>
       <div id="planBody" hidden=${S.ui.planEditing}>
         ${planDiff ? html`<details class="plan-diff"><summary>${PDC.t('gui.plan.diff', null, 'Plan revision diff')}</summary><pre>${planDiff}</pre></details>` : null}
+        ${planIssuesBanner()}
         ${S.ui.planGenerating ? html`
           <div class="tip"><b>${PDC.t('gui.plan.generating', null, 'Generating new plan\u2026')}</b><br>${PDC.t('gui.plan.generating_desc', null, 'The previous checklist is complete; the planner is replacing it for this goal.')}</div>`
         : !p.exists ? html`

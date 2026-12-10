@@ -339,6 +339,225 @@ def main(argv=None) -> int:
             workspace.release_lock(_LOCKED.pop())
 
 
+# ---------------------------------------------------------------------------
+# Interactive TTY permission broker (CLI-03 / U-02)
+# ---------------------------------------------------------------------------
+# Plain `ask`/`chat`/`auto` on a terminal previously failed closed on gated
+# tools with no way to approve. This installs a clean prompt-bar broker:
+# `[y] once / [s] session / [p] project / [n] deny`, mirroring the GUI/TUI
+# tiers. Session grants, project shell patterns and Always-Allow external roots
+# persist exactly like the TUI broker's (taint quarantine still applies).
+
+_cli_broker = None
+_cli_broker_prev = None
+
+
+class _CliTtyBroker:
+    """Minimal interactive terminal broker (no terminal UI library needed)."""
+
+    def __init__(self, cfg, lang: str = "en"):
+        self.cfg = cfg
+        self.lang = lang
+        self._session_allows: set[str] = set()
+        self._external_write_allows: set[str] = set()
+        self._local_service_allows: set[str] = set()
+
+    @staticmethod
+    def _tainted(capability, key) -> bool:
+        try:
+            from .. import taint
+            quarantined, _reason = taint.quarantine_gate(capability, key)
+            return bool(quarantined)
+        except Exception:
+            return False
+
+    def __call__(self, info: dict):
+        category = str(info.get("category") or security.CAT_SHELL)
+        label = security.CATEGORY_LABELS.get(category, category)
+        detail = (str(info.get("detail") or "")
+                  or str(info.get("action_summary") or "")).strip()
+        key = str(info.get("key") or category)
+        target_path = str(info.get("target_path") or "")
+        diff_preview = str(info.get("diff_preview") or "")
+        always_allow_blocked = bool(info.get("always_allow_blocked"))
+        always_allow_block_reason = str(info.get("always_allow_block_reason") or "")
+
+        # Cached session grants, refused while taint-quarantined (SEC-03).
+        if category == security.CAT_EXTERNAL_WRITE:
+            if not always_allow_blocked and not self._tainted(
+                    "external_write", target_path or key):
+                check_target = target_path or key
+                if any(security._external_write_grant_matches(check_target, g)
+                       for g in self._external_write_allows):
+                    return True, f"Allowed for this session ({label})."
+        elif category == security.CAT_LOCAL_SERVICE:
+            if not self._tainted("local_service", key) \
+                    and key in self._local_service_allows:
+                return True, f"Allowed for this session ({label})."
+        elif key in self._session_allows or f"{category}:*" in self._session_allows:
+            capability = security._CATEGORY_CAPABILITY.get(category)
+            if capability is None or not self._tainted(capability, key):
+                return True, f"Allowed for this session ({label})."
+
+        pattern = str(info.get("suggested_pattern") or "")
+        if not pattern and category in (security.CAT_SHELL,
+                                        security.CAT_TEST_EXECUTION):
+            pattern = security.suggest_shell_pattern(detail)
+        root = (str(info.get("project_root") or "")
+                or str(getattr(self.cfg, "_root", "") or ""))
+
+        print(f"\n[Permission required: {category} ({label})]", file=sys.stderr)
+        if detail:
+            print(f"  {detail[:400]}", file=sys.stderr)
+        if diff_preview:
+            print(diff_preview[:2000], file=sys.stderr)
+        if category == security.CAT_EXTERNAL_WRITE:
+            target_shown = target_path or key or detail
+            print(f"  target: {target_shown}", file=sys.stderr)
+            if always_allow_blocked:
+                print(f"  (Always Allow blocked: "
+                      f"{always_allow_block_reason or 'protected host path'})",
+                      file=sys.stderr)
+                opts = "[y] allow this edit / [n] deny"
+            else:
+                opts = ("[y] allow this edit / [s] allow folder for session / "
+                        "[p] always allow folder for project / [n] deny")
+        elif category == security.CAT_LOCAL_SERVICE:
+            opts = "[y] allow once / [s] allow for session / [n] deny"
+        else:
+            opts = "[y] once / [s] session"
+            if pattern:
+                opts += f" / [p] project ({pattern})"
+            opts += " / [n] deny"
+        try:
+            raw = input(f"  Approve? {opts}: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            raw = "n"
+        first = (raw.split() or ["n"])[0]
+        if first in ("y", "yes", "once"):
+            first = "y"
+        elif first in ("s", "session", "a", "all"):
+            first = "s"
+        elif first in ("p", "project", "w", "always"):
+            first = "p"
+        else:
+            first = "n"
+
+        if category == security.CAT_EXTERNAL_WRITE:
+            if first == "y":
+                return True, f"Allowed once ({label})."
+            if first == "s":
+                if always_allow_blocked:
+                    return False, security.DENIED_MESSAGE
+                self._external_write_allows.add(key)
+                return True, f"Allowed for this session ({label})."
+            if first == "p":
+                if always_allow_blocked:
+                    return False, security.DENIED_MESSAGE
+                self._external_write_allows.add(key)
+                try:
+                    security.save_trusted_external_write_root(root, Path(key))
+                except (OSError, ValueError):
+                    pass
+                return True, f"Always allowed folder for this project ({label})."
+            return False, security.DENIED_MESSAGE
+        if category == security.CAT_LOCAL_SERVICE:
+            if first == "y":
+                return True, f"Allowed once ({label})."
+            if first == "s":
+                self._local_service_allows.add(key)
+                return True, f"Allowed for this session ({label})."
+            return False, security.DENIED_MESSAGE
+        if category == security.CAT_EXTERNAL_READ:
+            if first == "y":
+                return True, f"Allowed once ({label})."
+            if first == "s":
+                self._session_allows.add(key)
+                return True, f"Allowed for this session ({label})."
+            if first == "p":
+                try:
+                    security.save_trusted_external_root(root, Path(key))
+                except (OSError, ValueError):
+                    pass
+                self._session_allows.add(key)
+                return True, f"Always allowed folder for this project ({label})."
+            return False, security.DENIED_MESSAGE
+        if first == "y":
+            return True, f"Allowed once ({label})."
+        if first == "s":
+            self._session_allows.add(key)
+            if category != security.CAT_EXTERNAL_READ:
+                self._session_allows.add(f"{category}:*")
+            return True, f"Allowed for this session ({label})."
+        if first == "p" and pattern:
+            norm = security.normalize_project_root(root)
+            if norm and self.cfg is not None:
+                mapping = dict(getattr(self.cfg, "shell_allowlist_by_project",
+                                       None) or {})
+                pats = tuple(mapping.get(norm, ()) or ())
+                if pattern not in pats:
+                    mapping[norm] = pats + (pattern,)
+                self.cfg.shell_allowlist_by_project = mapping
+            try:
+                config.add_project_shell_pattern(root, pattern)
+            except Exception:
+                pass
+            self._session_allows.add(key)
+            return True, f"Allowed in this project ({pattern})."
+        return False, security.DENIED_MESSAGE
+
+
+def _apply_permission_flags(args, cfg) -> None:
+    """Apply the `--allow-shell`/`--allow-write`/`--permission-mode`/
+    `--approval-policy` overrides (None = not passed = leave config)."""
+    if getattr(args, "allow_shell", None):
+        cfg.allow_shell = True
+    if getattr(args, "allow_write", None):
+        cfg.allow_write = True
+    if getattr(args, "permission_mode", None):
+        cfg.permission_mode = args.permission_mode
+    if getattr(args, "approval_policy", None):
+        cfg.approval_policy = args.approval_policy
+
+
+def _install_tty_broker(args, cfg) -> None:
+    """Install the CLI TTY broker for interactive `ask`/`chat`/`auto` runs.
+
+    Fail-closed everywhere else: no broker on a pipe/redirect, `safe_mode`,
+    `--non-interactive`, `approval_policy == "never"`, an unattended run, or the
+    `--json`/`--jsonl` machine modes (which own stdout).
+    """
+    global _cli_broker, _cli_broker_prev
+    if _cli_broker is not None:
+        return
+    if args.cmd not in ("ask", "chat", "auto"):
+        return
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+    if bool(getattr(cfg, "safe_mode", False)):
+        return
+    if bool(getattr(args, "non_interactive", False)):
+        return
+    approval = str(getattr(cfg, "approval_policy", "ask") or "ask").strip().lower()
+    if approval == "never" or bool(getattr(cfg, "_unattended", False)):
+        return
+    if args.cmd == "ask" and (getattr(args, "json", False)
+                              or getattr(args, "jsonl", False)):
+        return
+    _cli_broker_prev = security.permission_handler()
+    _cli_broker = _CliTtyBroker(cfg, lang=str(getattr(cfg, "language", "en") or "en"))
+    security.set_permission_handler(_cli_broker)
+
+
+def _restore_tty_broker() -> None:
+    global _cli_broker, _cli_broker_prev
+    if _cli_broker is None:
+        return
+    security.set_permission_handler(_cli_broker_prev)
+    _cli_broker = None
+    _cli_broker_prev = None
+
+
 def _main(argv=None) -> int:
     _load_runtime()
     _configure_stdio()
@@ -656,6 +875,12 @@ def _main(argv=None) -> int:
         code = _resolve_ask_task(args)
         if code is not None:
             return code
+
+    # WP-9010 (CLI-03): apply the --allow-shell/--allow-write/--permission-mode/
+    # --approval-policy overrides, then install the interactive TTY broker for
+    # plain ask/chat/auto on a terminal.
+    _apply_permission_flags(args, cfg)
+    _install_tty_broker(args, cfg)
 
     # `ask`/`auto`/`new --background` submit to the daemon and print the
     # session id immediately: no client, index build or model load here.
@@ -1528,4 +1753,6 @@ def _main(argv=None) -> int:
         except Exception:
             pass                       # no project root yet; nothing to log to
         return 1
+    finally:
+        _restore_tty_broker()
 
