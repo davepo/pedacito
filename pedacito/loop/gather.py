@@ -1484,6 +1484,14 @@ def run_gather(agent, task: str, verbose: bool = True,
         + f"PROJECT MAP\n\n{repo_map}\n\n" \
         + (examples + "\n\n" if examples else "") \
         + nested_section + f"TASK\n{task}"
+    # E-03: a follow-up turn in the same thread carries the prior turn's
+    # failure ledger as a compact `[Prior turn outcome]` note. It is redacted
+    # upstream and capped at ~800 chars, so it never bloats small-model
+    # prefixes (it only appears on a follow-up after a failed turn).
+    prior_failure = str(getattr(agent.cfg, "_prior_turn_failure", "") or "").strip()
+    if prior_failure:
+        prior_failure = prior_failure[:800]
+        user0 += "\n\n[Prior turn outcome]\n" + prior_failure
     if lead:
         prompt_inspect_mod.note_section(
             "user0:lead", lead + "\n\n", reason="git/index orientation")
@@ -1514,6 +1522,13 @@ def run_gather(agent, task: str, verbose: bool = True,
             "user0:nested-instructions", "no nested instruction files")
     prompt_inspect_mod.note_section("user0:task", f"TASK\n{task}",
                                      reason="user task text")
+    if prior_failure:
+        prompt_inspect_mod.note_section(
+            "user0:prior-outcome", "[Prior turn outcome]\n" + prior_failure,
+            reason="prior turn failure ledger (follow-up context)")
+    else:
+        prompt_inspect_mod.note_disabled(
+            "user0:prior-outcome", "no prior turn failure")
     if safety.has_secret(task) and is_hosted(agent.cfg) \
             and getattr(agent.cfg, "redact_secrets", True):
         print("  [warning: the task text looks like it contains a secret "

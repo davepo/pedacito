@@ -395,6 +395,104 @@ def _sessions_import_summary(sid: str, body: dict):
         "truncated": res["truncated"],
     }
 
+def _sessions_open(sid: str, body: dict):
+    """`POST /api/sessions/<id>/open`: load a session's turns into the active
+    GUI thread so the user can resume it (CORE-05 / F-02)."""
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    result = STATE.import_session_turns(sid)
+    if not result.get("ok"):
+        code = 404 if "no such session" in str(result.get("detail") or "") \
+            else 400
+        return code, result
+    return 200, result
+
+def _sessions_fork(sid: str, body: dict):
+    """`POST /api/sessions/<id>/fork`: fork a branch from a turn (or head)."""
+    from .. import session_store
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    from_turn = str((body or {}).get("from_turn") or "").strip()
+    branch = str((body or {}).get("branch") or "").strip()
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "Open a project first."}
+    try:
+        with session_store.SessionStore(root) as store:
+            rec = store.get_session(sid)
+            if rec is None:
+                return 404, {"ok": False, "detail": f"no such session {sid!r}"}
+            if not branch:
+                branch = f"fork-{int(time.time())}"
+            branch = store.fork_branch(
+                rec.session_id, branch, from_turn_id=from_turn or None)
+            store.switch_branch(rec.session_id, branch.branch_name)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+    return 200, {"ok": True, "session_id": rec.session_id,
+                 "branch": branch.branch_name,
+                 "head_turn_id": branch.head_turn_id}
+
+def _sessions_delete(sid: str, body: dict):
+    """`POST /api/sessions/<id>/delete`: delete via `SessionStore.delete_session`."""
+    from .. import session_store
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            deleted = store.delete_session(sid)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+    if not deleted:
+        return 404, {"ok": False, "detail": f"no such session {sid!r}"}
+    return 200, {"ok": True, "deleted": sid}
+
+def _render_export(sess, turns, fmt: str) -> str:
+    """Redacted Markdown or JSON transcript for `_sessions_export`.
+
+    Turns are already redacted by `SessionStore`, so this is a faithful copy."""
+    if fmt == "json":
+        rows = [{"role": t.role, "content": t.content, "turn_id": t.turn_id,
+                 "model": t.model, "profile": t.profile,
+                 "created_at": t.created_at, "checkpoint_id": t.checkpoint_id}
+                for t in turns]
+        data = {"session_id": sess.session_id, "title": sess.title,
+                "mode": sess.mode, "git_branch": sess.git_branch,
+                "active_branch": sess.active_branch, "turns": rows}
+        return json.dumps(data, ensure_ascii=False, indent=2)
+    lines = [f"# {sess.title or '(untitled)'}", "",
+             f"session: {sess.session_id}  mode: {sess.mode}", ""]
+    for t in turns:
+        label = {"user": "User", "assistant": "Assistant", "system": "System",
+                 "tool": "Tool", "summary": "Summary"}.get(t.role, t.role)
+        lines.append(f"## {label}")
+        lines.append("")
+        lines.append(t.content)
+        lines.append("")
+    return "\n".join(lines)
+
+def _sessions_export(sid: str, query):
+    """`GET /api/sessions/<id>/export?format=md|json`: redacted transcript."""
+    from .. import session_store
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    fmt = _q1(query, "format", "md").strip().lower() or "md"
+    if fmt not in ("md", "json"):
+        fmt = "md"
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            sess = store.get_session(sid)
+            if sess is None:
+                return 404, {"ok": False, "detail": f"no such session {sid!r}"}
+            turns = store.lineage(sess.session_id)
+            content = _render_export(sess, turns, fmt)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+    return 200, {"ok": True, "session_id": sess.session_id, "format": fmt,
+                 "filename": f"session-{sid}.{fmt}", "content": content}
+
 def _sessions_route(method: str, path: str, query, body):
     """Dispatch `/api/sessions` (tree) and `/api/sessions/<id>/{...}`."""
     parts = [p for p in path.split("/") if p]
@@ -405,6 +503,8 @@ def _sessions_route(method: str, path: str, query, body):
             return _sessions_search(query, body)
         if len(parts) == 4 and parts[3] == "queue":
             return _sessions_queue_get(parts[2])
+        if len(parts) == 4 and parts[3] == "export":
+            return _sessions_export(parts[2], query)
         return 404, {"ok": False, "detail": "not found"}
     if method == "POST":
         if len(parts) == 3 and parts[2] == "handoff":
@@ -426,6 +526,12 @@ def _sessions_route(method: str, path: str, query, body):
                 return _sessions_queue_post(sid, body or {})
             if sub == "import-summary":
                 return _sessions_import_summary(sid, body or {})
+            if sub == "open":
+                return _sessions_open(sid, body or {})
+            if sub == "fork":
+                return _sessions_fork(sid, body or {})
+            if sub == "delete":
+                return _sessions_delete(sid, body or {})
         return 404, {"ok": False, "detail": "not found"}
     return 404, {"ok": False, "detail": "not found"}
 
