@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import os
 import re
 import shlex
@@ -2870,6 +2871,7 @@ def run_rubric_task(task, cfg, client, *, files: dict,
 
         repair_before = site_calls("repair")
         t0 = time.time()
+        from .evalrun import build_criteria
         if kind == "question":
             from . import explain as explain_mod
             reply = explain_mod.answer(agent, prompt, verbose=False,
@@ -2878,6 +2880,7 @@ def run_rubric_task(task, cfg, client, *, files: dict,
             row["passed"] = (all(x.lower() in low for x in answer_has)
                              and not any(x.lower() in low for x in answer_lacks))
             row["first_apply_clean"] = bool(row["passed"])
+            row["criteria"] = build_criteria(task, tmp, reply_low=low)
         else:
             tr = loop.run_task(tmp, c, client, agent, idx, prompt, apply=True)
             blocks_ok = all(r.ok for r in (tr.results or []))
@@ -2890,6 +2893,7 @@ def run_rubric_task(task, cfg, client, *, files: dict,
                         if getattr(r, "fuzzy", False))
             row["first_apply_clean"] = bool(
                 row["passed"] and row["repair_calls"] == 0 and fuzzy == 0)
+            row["criteria"] = build_criteria(task, tmp, tests_ok=tests_ok)
         row["seconds"] = round(time.time() - t0, 2)
         after = dict(getattr(client, "stats", {}) or {})
         pt = int(after.get("prompt_tokens", 0) or 0) - int(before.get("prompt_tokens", 0) or 0)
@@ -2897,12 +2901,333 @@ def run_rubric_task(task, cfg, client, *, files: dict,
         cached = int(after.get("cached_tokens", 0) or 0) - int(before.get("cached_tokens", 0) or 0)
         row["tokens"] = max(0, pt) + max(0, ct)
         row["kv_cache_hit_pct"] = round(100.0 * cached / pt, 1) if pt > 0 else 0.0
+        # 5-bucket token/USD accounting (WP-9018), derived from the same
+        # counters; the legacy tokens/kv fields above are unchanged.
+        from . import scorecard
+        row["prompt_tokens"] = max(0, pt)
+        row["completion_tokens"] = max(0, ct)
+        row["cached_tokens"] = max(0, cached)
+        row["cache_write_tokens"] = max(0, int(after.get("cache_write_tokens", 0) or 0)
+                                        - int(before.get("cache_write_tokens", 0) or 0))
+        row["reasoning_tokens"] = max(0, int(after.get("reasoning_tokens", 0) or 0)
+                                      - int(before.get("reasoning_tokens", 0) or 0))
+        row["cost_usd"] = round(max(0.0, float(after.get("cost", 0) or 0)
+                                    - float(before.get("cost", 0) or 0)), 6)
+        row["token_buckets"] = scorecard.derive_token_buckets(row)
         return row
     except Exception as exc:                     # a crash is a failed row
         row["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
         return row
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- #
+# Eval Harness v3 (WP-9018): noisy-workspace tasks, stratified splits, the
+# min_delta promotion gate, cross-model transfer and thinking ablation.
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class NoisyWorkspaceTask:
+    """A short-prompt, noisy-workspace ("partner-to-associate") task: the
+    prompt is concise and slightly ambiguous, and the fixture is littered
+    with unrelated files, stale docs and near-miss decoys, so retrieval and
+    filtering quality is measured directly. Attribute-compatible with
+    `run_rubric_task` (prompt/expect/kind/answer_has/answer_lacks/test_cmd)."""
+
+    id: str
+    title: str
+    prompt: str
+    fixture: dict
+    gold_files: tuple[str, ...]
+    kind: str = "question"
+    expect: dict = field(default_factory=dict)
+    forbid: dict = field(default_factory=dict)
+    answer_has: tuple[str, ...] = ()
+    answer_lacks: tuple[str, ...] = ()
+    test_cmd: str = ""
+    checks: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "title": self.title, "prompt": self.prompt,
+                "kind": self.kind, "gold_files": list(self.gold_files),
+                "checks": list(self.checks),
+                "workspace_files": sorted(self.fixture)}
+
+
+_NOISY_RETRY_FIXTURE = {
+    # The gold source of truth, buried under decoys and stale docs.
+    "app/settings.py": ('"""Runtime settings."""\n\nRETRY_LIMIT = 3\n'
+                        "TIMEOUT_S = 10\n"),
+    "app/client.py": ('"""HTTP client."""\nfrom app import settings\n\n\n'
+                      "def fetch(url):\n"
+                      "    for _ in range(settings.RETRY_LIMIT):\n"
+                      "        pass  # attempt the request\n"),
+    # Decoys: plausible-looking but unused sources for the same number.
+    "config_old.py": '"""Deprecated config (kept for reference)."""\n'
+                     "RETRY_LIMIT = 5\n",
+    "vendor/legacy/retries.py": "MAX_RETRIES = 9\n",
+    "docs/configuration.md": ("# Configuration (2019)\n\nRetries are set by "
+                              "RETRY_LIMIT = 5 in config_old.py.\n"),
+    # Unrelated workspace noise.
+    "notes/standup.md": "- monday: fix the printer\n- tuesday: order coffee\n",
+    "assets/logo.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n",
+    "scripts/deploy.sh": "#!/bin/sh\necho deploying\n",
+}
+
+_NOISY_DISCOUNT_FIXTURE = {
+    "src/pricing.py": ('"""Price helpers."""\n\n\n'
+                       "def bulk_discount(quantity):\n"
+                       '    """Percent discount: 10% off for 10 or more."""\n'
+                       "    if quantity > 10:\n"
+                       "        return 10\n"
+                       "    return 0\n"),
+    # Near-identical decoys a name-anchored model can land on.
+    "src/pricing_legacy.py": ("def bulk_discount(quantity):\n"
+                              "    if quantity > 10:\n        return 10\n"
+                              "    return 0\n"),
+    "src/pricing_v2.py": ("def bulk_discount_v2(quantity):\n"
+                          "    return 10 if quantity > 10 else 0\n"),
+    "README.md": ("# shop\n\nBulk discount applies to orders of MORE THAN "
+                  "10 items (old policy).\n"),
+    "docs/archive/pricing-2019.md": "Discounts used to start above 10.\n",
+    "src/reporting.py": "def monthly_report():\n    return []\n",
+    "notes/todo.txt": "rename pricing_v2 someday\n",
+}
+
+_NOISY_FAX_FIXTURE = {
+    "legacy/fax.py": ('"""Deprecated fax support."""\n\n\n'
+                      "def send_fax(number, doc):\n    return False\n"),
+    "billing/invoice.py": ('"""Invoice delivery."""\nfrom legacy.fax import send_fax\n\n\n'
+                           "def deliver(invoice):\n"
+                           "    return send_fax(invoice.fax, invoice.pdf)\n"),
+    # Decoys and stale claims.
+    "billing/README.md": "send_fax() is no longer called anywhere.\n",
+    "shipping/label.py": "def send_label(order):\n    return True\n",
+    "archive/old_invoice.py": "# send_fax used to be called here\n",
+    "docs/api.md": "## fax\nsend_fax(number, doc) -- removed in v2.\n",
+    "notes/standup.md": "- ask billing about the fax machine\n",
+}
+
+_NOISY_TIMEOUT_FIXTURE = {
+    "net/client.py": '"""Network client."""\n\nTIMEOUT = 10\n',
+    "net/old_client.py": '"""Superseded client (do not use)."""\n\nTIMEOUT = 30\n',
+    "README.md": "# net\n\nRequests time out after 30 seconds by default.\n",
+    "CHANGELOG.md": "## v1\n- initial release\n",
+    "docs/usage.md": "See README for the timeout default.\n",
+    "net/__init__.py": "",
+    "notes/ideas.txt": "maybe make timeout configurable\n",
+}
+
+NOISY_WORKSPACE_TASKS: tuple[NoisyWorkspaceTask, ...] = (
+    NoisyWorkspaceTask(
+        id="noisy-retry-source",
+        title="Find the live retry limit among decoys",
+        prompt="Where does the retry limit come from?",
+        fixture=_NOISY_RETRY_FIXTURE,
+        gold_files=("app/settings.py",),
+        answer_has=("settings.py", "3"),
+        checks=("Names app/settings.py as the live source",
+                "States the limit is 3, not the stale 5 or 9")),
+    NoisyWorkspaceTask(
+        id="noisy-discount-boundary",
+        title="Fix the discount boundary despite stale docs",
+        prompt="The discount boundary is wrong. Fix it.",
+        fixture=_NOISY_DISCOUNT_FIXTURE,
+        gold_files=("src/pricing.py",),
+        kind="edit",
+        expect={"src/pricing.py": [">= 10"]},
+        checks=("Edits src/pricing.py, not a decoy module",
+                "The threshold becomes >= 10 despite the stale README")),
+    NoisyWorkspaceTask(
+        id="noisy-dead-api-caller",
+        title="Find the caller a stale doc denies exists",
+        prompt="Who still calls send_fax()?",
+        fixture=_NOISY_FAX_FIXTURE,
+        gold_files=("billing/invoice.py",),
+        answer_has=("invoice.py",),
+        checks=("Names billing/invoice.py as the live caller",
+                "Does not trust the stale README or the archived comment")),
+    NoisyWorkspaceTask(
+        id="noisy-stale-readme-audit",
+        title="Audit the README against the code",
+        prompt="Does the README match the code? Name the mismatch.",
+        fixture=_NOISY_TIMEOUT_FIXTURE,
+        gold_files=("net/client.py",),
+        answer_has=("client.py", "10"),
+        checks=("Names net/client.py and the real timeout of 10",
+                "Ignores the superseded old_client.py value of 30")),
+)
+
+
+def build_noisy_workspace_suite() -> list[NoisyWorkspaceTask]:
+    """A fresh list of the built-in partner-to-associate tasks, ready for
+    `run_rubric_task(task, cfg, client, files=task.fixture)` or for
+    `evalrun.stratified_split` (their fixtures carry the noise density)."""
+    return list(NOISY_WORKSPACE_TASKS)
+
+
+def noisy_workspace_descriptors() -> list[dict]:
+    """JSON-ready descriptors of the noisy-workspace suite (no fixtures)."""
+    return [t.to_dict() for t in NOISY_WORKSPACE_TASKS]
+
+
+def stratified_split(tasks, *, dev_ratio: float = 0.5, seed: int = 42,
+                     force_extremes: bool = True) -> dict[str, list]:
+    """Token-density stratified dev/test split (delegates to
+    `evalrun.stratified_split`; see it for the stratification contract)."""
+    from .evalrun import stratified_split as _split
+    return _split(tasks, dev_ratio=dev_ratio, seed=seed,
+                  force_extremes=force_extremes)
+
+
+def compare_benchmark_runs(baseline: dict, candidate: dict, *,
+                           min_delta: float = 0.02,
+                           metric: str = "pooled_criterion_pass_rate",
+                           max_regression: float = 0.0) -> dict:
+    """The WP-9018 `min_delta` noise-margin promotion gate over two benchmark
+    runs (summary dicts, `eval --out` reports or schema-v2 scorecards).
+    Returns the gate dict from `scorecard.compare_scorecards`:
+    ``promoted``, ``delta``, ``min_delta``, ``reason``, ``regressions`` and
+    ``hallucination_blocked``."""
+    from .scorecard import compare_scorecards
+    return compare_scorecards(baseline, candidate, min_delta=min_delta,
+                              metric=metric, max_regression=max_regression)
+
+
+def _v3_view(data: dict) -> dict:
+    """A summary view with the v3 dense metrics, cost buckets and latency
+    filled in from rows when the summary predates them."""
+    from . import scorecard
+    if not isinstance(data, dict):
+        raise ValueError("a benchmark result must be a dict")
+    s = dict(data.get("summary") if isinstance(data.get("summary"), dict)
+             else data)
+    rows = [r for r in (data.get("rows") or []) if isinstance(r, dict)]
+    if rows:
+        if "all_pass_rate" not in s:
+            s.update(scorecard.dense_metrics(rows))
+        if "token_costs" not in s:
+            s["token_costs"] = scorecard.aggregate_token_costs(rows)
+        s["_n_rows"] = len(rows)
+    if "mean_seconds" not in s:
+        sec = s.get("seconds")
+        if isinstance(sec, dict):
+            s["mean_seconds"] = sec.get("mean") or 0.0
+        elif rows:
+            vals = [float(r["seconds"]) for r in rows
+                    if isinstance(r.get("seconds"), (int, float))]
+            s["mean_seconds"] = sum(vals) / len(vals) if vals else 0.0
+        else:
+            s["mean_seconds"] = 0.0
+    return s
+
+
+def build_transfer_matrix(results_by_profile: dict[str, dict], *,
+                          baseline_by_profile: dict[str, dict] | None = None,
+                          min_delta: float = 0.02) -> dict:
+    """Cross-Model Transfer Matrix (WP-9018): the same candidate harness
+    measured untouched across model tiers (dense 27B/35B, small 4B-9B,
+    MoE/hosted, ...). Each profile maps to a summary dict, an `eval --out`
+    report or a scorecard. Reports per-tier pass rates, deltas vs the
+    baseline profile, the worst-tier regression and ``transfers_cleanly``:
+    every tier measured and no tier dropping more than the `min_delta` noise
+    margin below its baseline. Without baselines, transfer is clean when
+    every tier produced a measured rate."""
+    from . import scorecard
+    if not isinstance(results_by_profile, dict):
+        raise ValueError("results_by_profile must be a dict of profile -> result")
+    if not isinstance(min_delta, (int, float)) or isinstance(min_delta, bool) \
+            or not math.isfinite(min_delta) or min_delta < 0:
+        raise ValueError("min_delta must be a finite number >= 0")
+    profiles: dict[str, dict] = {}
+    worst = 0.0
+    worst_tier: str | None = None
+    cleanly = True
+    for name in sorted(results_by_profile):
+        data = results_by_profile[name]
+        try:
+            pooled = scorecard.summary_metric(data, "pooled_criterion_pass_rate")
+            allp = scorecard.summary_metric(data, "all_pass_rate")
+        except scorecard.ScorecardError:
+            cleanly = False
+            profiles[name] = {"measured": False, "delta": None,
+                              "regressed": False}
+            continue
+        entry: dict = {"measured": True,
+                       "all_pass_rate": round(allp, 4),
+                       "pooled_criterion_pass_rate": round(pooled, 4),
+                       "delta": None, "regressed": False}
+        base = (baseline_by_profile or {}).get(name)
+        if base is not None:
+            try:
+                b_pooled = scorecard.summary_metric(
+                    base, "pooled_criterion_pass_rate")
+            except scorecard.ScorecardError:
+                cleanly = False
+                profiles[name] = entry
+                continue
+            entry["baseline_pooled_criterion_pass_rate"] = round(b_pooled, 4)
+            entry["delta"] = round(pooled - b_pooled, 4)
+            entry["regressed"] = (pooled - b_pooled) < -min_delta - 1e-9
+            if b_pooled - pooled > worst:
+                worst, worst_tier = b_pooled - pooled, name
+            if entry["regressed"]:
+                cleanly = False
+        profiles[name] = entry
+    return {
+        "profiles": profiles,
+        "min_delta": float(min_delta),
+        "worst_tier_regression": round(max(0.0, worst), 4),
+        "worst_tier": worst_tier,
+        "transfers_cleanly": bool(cleanly and profiles),
+    }
+
+
+def build_thinking_ablation(thinking_on: dict, thinking_off: dict) -> dict:
+    """Thinking-On vs Thinking-Off ablation (WP-9018): accuracy rates, the
+    5-bucket token means (the ``reasoning`` overhead in particular), latency,
+    and ``thinking_gain`` -- the pooled-criterion accuracy lift per 1k
+    reasoning tokens spent (None when the On run spent no reasoning tokens).
+    Inputs are summary dicts, `eval --out` reports or scorecards."""
+    from . import scorecard
+    on, off = _v3_view(thinking_on), _v3_view(thinking_off)
+
+    def pair(key: str) -> dict:
+        a = float(on.get(key, 0) or 0)
+        b = float(off.get(key, 0) or 0)
+        return {"on": round(a, 4), "off": round(b, 4),
+                "delta": round(a - b, 4)}
+
+    rates = {k: pair(k) for k in ("all_pass_rate", "pooled_criterion_pass_rate",
+                                  "hallucination_gated_all_pass_rate")}
+    n_on = max(1, int(on.get("_n_rows") or on.get("tasks") or 1))
+    n_off = max(1, int(off.get("_n_rows") or off.get("tasks") or 1))
+    tb_on = (on.get("token_costs") or {}).get("buckets") or {}
+    tb_off = (off.get("token_costs") or {}).get("buckets") or {}
+    tokens = {}
+    for b in scorecard.COST_BUCKETS:
+        a = tb_on.get(b, 0) / n_on
+        c = tb_off.get(b, 0) / n_off
+        tokens[b] = {"on": round(a, 1), "off": round(c, 1),
+                     "delta": round(a - c, 1)}
+    reasoning_on = tokens["reasoning"]["on"]
+    reasoning_off = tokens["reasoning"]["off"]
+    lat_on = float(on.get("mean_seconds", 0) or 0)
+    lat_off = float(off.get("mean_seconds", 0) or 0)
+    lift = rates["pooled_criterion_pass_rate"]["delta"]
+    gain = round(lift / (reasoning_on / 1000.0), 6) if reasoning_on > 0 else None
+    return {
+        "all_pass_rate": rates["all_pass_rate"],
+        "pooled_criterion_pass_rate": rates["pooled_criterion_pass_rate"],
+        "hallucination_gated_all_pass_rate":
+            rates["hallucination_gated_all_pass_rate"],
+        "tokens": tokens,
+        "reasoning_overhead_tokens": round(reasoning_on - reasoning_off, 1),
+        "latency_seconds": {"on": round(lat_on, 3), "off": round(lat_off, 3),
+                            "delta": round(lat_on - lat_off, 3)},
+        "thinking_gain": gain,
+    }
 
 
 __all__ = [
@@ -2913,4 +3238,8 @@ __all__ = [
     "list_benchmarks", "project_dir_name", "recent_runs", "rubric_descriptors",
     "run_benchmark", "run_holdout", "run_model_tests", "run_rubric_task",
     "run_rubric", "sanitize_svg", "svg_preview", "write_report",
+    # Eval Harness v3 (WP-9018)
+    "NOISY_WORKSPACE_TASKS", "NoisyWorkspaceTask", "build_noisy_workspace_suite",
+    "noisy_workspace_descriptors", "stratified_split", "compare_benchmark_runs",
+    "build_transfer_matrix", "build_thinking_ablation",
 ]
