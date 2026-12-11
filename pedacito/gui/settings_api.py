@@ -249,17 +249,26 @@ def payload() -> dict:
             cfg = STATE.global_config()
         except Exception:
             cfg = None
+    from .. import personas as personas_mod
+
+    eff_cfg = cfg if cfg is not None else config_mod.Config()
+    lang = i18n.detect_lang(None, eff_cfg)
+    pack_id = personas_mod.effective_pack_id(eff_cfg)
+    persona_packs = personas_mod.list_persona_packs(lang=lang)
+    persona_labels = personas_mod.persona_labels_map(eff_cfg, lang=lang)
     out = {
         "schema": settings.schema(),
         # Universal settings must always carry a concrete effective value:
         # the open project's resolved one when there is a config, else the
         # built-in `Config()` defaults (a GUI session can start without a
         # project open, and the user file may not exist yet).
-        "resolved": settings.resolved(cfg if cfg is not None
-                                      else config_mod.Config()),
+        "resolved": settings.resolved(eff_cfg),
         "active_profile": cfg.active_profile if cfg is not None else "",
-        "picard_mode": (bool(getattr(cfg, "picard_mode", False))
-                        if cfg is not None else False),
+        "persona_pack": pack_id,
+        "persona_packs": persona_packs,
+        "persona_labels": persona_labels,
+        "picard_mode": bool(getattr(eff_cfg, "picard_mode", False)
+                            or pack_id == "the_captain"),
         "show_update_reminder": (bool(getattr(cfg, "show_update_reminder", True))
                                  if cfg is not None else True),
         "tiers": list(config_mod.PRESET_TIERS),
@@ -308,26 +317,55 @@ def _changes_clean(changes: dict) -> dict:
 
 def apply_changes(which: str, profile: str | None, changes: dict,
                   removes: list[str]) -> dict:
+    from .. import personas as personas_mod
+
     path = config_path(which)
     text = _read_text(path)
     if not text and not path.exists() and which == "user":
         raise ConfigError("No user config file yet. Use \u201cCreate config\u201d "
                           "first.")
-    new = settings.set_values(text, _changes_clean(changes), removes,
+    cleaned = _changes_clean(changes)
+    if not profile:
+        if "persona_pack" in cleaned:
+            try:
+                pack_val = personas_mod.validate_persona_pack_id(
+                    cleaned["persona_pack"], allow_default=True)
+                if pack_val != personas_mod.DEFAULT_PACK_ID:
+                    personas_mod.load_persona_pack(pack_val)
+            except personas_mod.PersonaPackError as exc:
+                raise ConfigError(str(exc)) from exc
+            cleaned["persona_pack"] = pack_val
+            if "picard_mode" not in cleaned:
+                cleaned["picard_mode"] = (pack_val == "the_captain")
+        elif "picard_mode" in cleaned:
+            cleaned["persona_pack"] = (
+                "the_captain" if bool(cleaned["picard_mode"]) else "default"
+            )
+    new = settings.set_values(text, cleaned, removes,
                               profile=profile or None)
     write_config(path, new)
-    if which == "user" and not profile and "gui_high_contrast" in changes:
-        themes_mod.set_high_contrast(bool(changes["gui_high_contrast"]))
+    if which == "user" and not profile and "gui_high_contrast" in cleaned:
+        themes_mod.set_high_contrast(bool(cleaned["gui_high_contrast"]))
     with STATE.lock:
         STATE._user_cfg_stamp = None
         STATE._user_raw_prefs = None
         STATE._global_cfg_stamp = None
         if STATE.cfg is not None and not profile:
             for k in ("picard_mode", "show_update_reminder", "gui_high_contrast"):
-                if k in changes:
-                    setattr(STATE.cfg, k, bool(changes[k]))
+                if k in cleaned:
+                    setattr(STATE.cfg, k, bool(cleaned[k]))
                 elif k in removes:
                     setattr(STATE.cfg, k, getattr(config_mod.Config(), k))
+            if "persona_pack" in cleaned:
+                STATE.cfg.persona_pack = str(cleaned["persona_pack"])
+                STATE.cfg.sources = dict(getattr(STATE.cfg, "sources", {}) or {})
+                STATE.cfg.sources["persona_pack"] = "user config"
+                if "picard_mode" not in cleaned:
+                    STATE.cfg.picard_mode = (STATE.cfg.persona_pack == "the_captain")
+            elif "persona_pack" in removes:
+                STATE.cfg.persona_pack = config_mod.Config().persona_pack
+                if "picard_mode" not in cleaned:
+                    STATE.cfg.picard_mode = False
     return payload()
 
 

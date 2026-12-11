@@ -14,6 +14,7 @@ from .. import events as events_mod
 from .. import i18n
 from .. import index as index_mod
 from .. import loop
+from .. import personas as personas_mod
 from .. import security
 from .. import themes as themes_mod
 from .. import update as update_mod
@@ -989,9 +990,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                                         security.CAT_TEST_EXECUTION):
             pattern = security.suggest_shell_pattern(detail)
         root = str(info.get("project_root") or "") or str(self.root)
-        allow_cue = (i18n.t("picard.confirm", lang=self.lang)
-                     if bool(getattr(self.cfg, "picard_mode", False))
-                     else "Allow?")
+        allow_cue = personas_mod.persona_label(
+            self.cfg, "permission_cue", "Allow?", lang=self.lang)
         ext_blocked = False
         if category == security.CAT_EXTERNAL_WRITE:
             ext_blocked = always_allow_blocked

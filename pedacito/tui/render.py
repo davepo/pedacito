@@ -8,6 +8,7 @@ from pathlib import Path
 from .. import gitinfo
 from .. import i18n
 from .. import modelcard
+from .. import personas as personas_mod
 from .. import roles as roles_mod
 from .. import servers as servers_mod
 from .common import MAX_PROMPT_ROWS, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _compact_tokens, _fit, _headless_rows, _meter, _truncate_visible, _untrusted_text, sr_encode, sr_rows, sr_tag
@@ -352,9 +353,11 @@ class RenderMixin:
                                lang=self.lang,
                                n=len(self.pending_images))
             img_badge = f" {sep} {self._style(img_label, 'accent')}"
-        picard_badge = ""
-        if bool(getattr(self.cfg, "picard_mode", False)):
-            picard_badge = f" {sep} {self._style('[Picard]', 'accent', bold=True)}"
+        persona_badge = ""
+        badge_label = personas_mod.persona_label(
+            self.cfg, "badge", "", lang=self.lang)
+        if badge_label:
+            persona_badge = f" {sep} {self._style('[' + badge_label + ']', 'accent', bold=True)}"
         lease_badge = self._lease_wait_badge()
         queue_badge = self._queue_badge()
         btw_badge = ""
@@ -373,7 +376,7 @@ class RenderMixin:
                  f"{self._style('[' + str(getattr(self, 'chat_mode', 'auto-route')) + ']', 'accent')} "
                  f"{sep} {self._style(lang_label + ':', 'muted')} "
                  f"{self._style(lang_pill, 'accent')}"
-                 f"{img_badge}{picard_badge}{lease_badge}{queue_badge}"
+                 f"{img_badge}{persona_badge}{lease_badge}{queue_badge}"
                  f"{btw_badge}")
         return [line1, line2]
 
@@ -1011,10 +1014,10 @@ class RenderMixin:
 
         header = self.header_lines(width)
         footer = self.telemetry_lines(width)
-        hint_key = ("tui.hint_bar_picard"
-                    if bool(getattr(self.cfg, "picard_mode", False))
-                    else "tui.hint_bar")
-        hint = i18n.t(hint_key, lang=self.lang)
+        hint = personas_mod.persona_label(
+            self.cfg, "hint_bar", "", lang=self.lang)
+        if not hint:
+            hint = i18n.t("tui.hint_bar", lang=self.lang)
         transcript_heading = i18n.t("tui.transcript", lang=self.lang)
         if self.diff_pane_open and not show_diff:
             transcript_heading += "  [/diff pane needs width >= 100]"

@@ -1871,5 +1871,17 @@
   "gui.tool.timeline": "Chamadas de ferramentas",
   "settings.mcp.recipe_add": "Adicionar receita",
   "settings.mcp.recipe_pick": "+ Adicionar de receita…",
-  "settings.mcp.recipe_title": "Receitas MCP offline selecionadas (trusted = false)"
+  "settings.mcp.recipe_title": "Receitas MCP offline selecionadas (trusted = false)",
+  "settings.persona_pack": "Persona",
+  "settings.persona_pack_hint": "Pacote de Persona estilístico: ajusta rótulos de ação da UI, dicas na TUI, resumos e um tom conciso sem enfraquecer segurança ou permissões.",
+  "settings.persona_pack.default": "Padrão",
+  "settings.persona_pack.set": "Persona: {name}",
+  "settings.persona_pack.off": "Persona: Padrão",
+  "tui.persona.header": "Pacotes de Persona (* = ativo):",
+  "tui.persona.set": "Pacote de Persona: {name} ({id}) — {action}",
+  "tui.persona.off": "Pacote de Persona: Padrão",
+  "tui.persona.unknown": "Pacote de Persona desconhecido '{id}'. Disponíveis: {available}",
+  "tui.persona.usage": "Uso: /persona [id|list|default]",
+  "cli.opt.persona_pack": "pacote de persona estilístico (default, the_captain, the_maverick, the_fixer, the_atelier, the_alchemist ou id do usuário)",
+  "cli.opt.agent_role": "papel funcional AgentPersona (planner, builder, reviewer, tester, documenter, creator); alias para --persona"
 }

@@ -1871,5 +1871,17 @@
   "gui.tool.timeline": "Tool-Aufrufe",
   "settings.mcp.recipe_add": "Vorlage hinzufügen",
   "settings.mcp.recipe_pick": "+ Aus Vorlage hinzufügen…",
-  "settings.mcp.recipe_title": "Kuratierte Offline-MCP-Vorlagen (trusted = false)"
+  "settings.mcp.recipe_title": "Kuratierte Offline-MCP-Vorlagen (trusted = false)",
+  "settings.persona_pack": "Persona",
+  "settings.persona_pack_hint": "Stilistisches Persona-Paket: gestaltet UI-Schaltflächen, TUI-Hinweise, Briefings, Debriefs und einen knappen Prompt-Ton ohne Sicherheit oder Berechtigungen abzuschwächen.",
+  "settings.persona_pack.default": "Standard",
+  "settings.persona_pack.set": "Persona: {name}",
+  "settings.persona_pack.off": "Persona: Standard",
+  "tui.persona.header": "Persona-Pakete (* = aktiv):",
+  "tui.persona.set": "Persona-Paket: {name} ({id}) — {action}",
+  "tui.persona.off": "Persona-Paket: Standard",
+  "tui.persona.unknown": "Unbekanntes Persona-Paket '{id}'. Verfügbar: {available}",
+  "tui.persona.usage": "Verwendung: /persona [id|list|default]",
+  "cli.opt.persona_pack": "stilistisches Persona-Paket (default, the_captain, the_maverick, the_fixer, the_atelier, the_alchemist oder Benutzerpaket-ID)",
+  "cli.opt.agent_role": "funktionale AgentPersona-Rolle (planner, builder, reviewer, tester, documenter, creator); Alias für --persona"
 }

@@ -4116,9 +4116,7 @@ class State:
                 "show_update_reminder": (
                     bool(getattr(cfg, "show_update_reminder", True))
                     if cfg else True),
-                "picard_mode": (
-                    bool(getattr(cfg, "picard_mode", False))
-                    if cfg else False),
+                **self._persona_state_fields(cfg, lang),
                 # specialist routing (#50): the topbar toggle's state
                 "auto_route_specialties": (bool(cfg.auto_route_specialties)
                                            if cfg else False),
@@ -4163,6 +4161,22 @@ class State:
                                        if self.last_turn_failure else None),
                 "engine": engine_payload,
             }
+
+    def _persona_state_fields(self, cfg, lang: str) -> dict:
+        from .. import personas as personas_mod
+
+        pack_id = personas_mod.effective_pack_id(cfg) if cfg else "default"
+        return {
+            "persona_pack": pack_id,
+            "persona_packs": personas_mod.list_persona_packs(lang=lang),
+            "persona_labels": (
+                personas_mod.persona_labels_map(cfg, lang=lang) if cfg else {}
+            ),
+            "picard_mode": (
+                bool(getattr(cfg, "picard_mode", False) or pack_id == "the_captain")
+                if cfg else False
+            ),
+        }
 
     def review_meta_brief(self) -> dict | None:
         """The staged review as `/api/state` reports it: enough for the page

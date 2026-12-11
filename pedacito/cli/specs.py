@@ -120,6 +120,24 @@ _PERMISSION_FLAGS = [
              "auto-safe (safe read-only/test commands), or auto-classified"),
 ]
 
+_PERSONA_PACK_FLAG = arg(
+    ("--persona-pack",), dest="persona_pack", metavar="ID", default=SUPPRESS,
+    help=ot_(
+        "cli.opt.persona_pack",
+        "stylistic persona pack (default, the_captain, the_maverick, "
+        "the_fixer, the_atelier, the_alchemist, or user pack id)",
+    ),
+)
+
+_AGENT_ROLE_FLAG = arg(
+    ("--agent-role",), dest="agent_role", metavar="NAME", default=SUPPRESS,
+    help=ot_(
+        "cli.opt.agent_role",
+        "functional AgentPersona role (planner, builder, reviewer, "
+        "tester, documenter, creator); alias for --persona",
+    ),
+)
+
 
 # WP-9014 (CLI-05): the grouped `pdc --help` surface. Every top-level
 # command is listed here (or appended to "Other Commands" by the formatter),
@@ -626,6 +644,8 @@ COMMAND_SPECS = [
         grp("execution_mode"),
         grp("allow_tool"),
         grp("persona"),
+        _AGENT_ROLE_FLAG,
+        _PERSONA_PACK_FLAG,
         grp("background"),
         grp("channels"),
         grp("sandbox_mode"),
@@ -638,6 +658,8 @@ COMMAND_SPECS = [
         grp("common"),
         arg(("-q", "--question"), dest="question_opt", metavar="TEXT",
             help="your question; omit for an interactive prompt"),
+        _AGENT_ROLE_FLAG,
+        _PERSONA_PACK_FLAG,
     ]},
     {"name": "new", "help": t_("cli.cmd.new"), "args": [
         arg(("project",), help="directory for the new project "
@@ -773,6 +795,8 @@ COMMAND_SPECS = [
                  "including the Task-vs-Auto nudge"),
         grp("execution_mode"),
         grp("allow_tool"),
+        _AGENT_ROLE_FLAG,
+        _PERSONA_PACK_FLAG,
         grp("background"),
         grp("sandbox_mode"),
         *_PERMISSION_FLAGS,
@@ -804,6 +828,8 @@ COMMAND_SPECS = [
         arg(("--clear",), action="store_true", help=t_("cli.plan.opt.clear")),
         arg(("--purge", "--delete"), dest="purge", action="store_true",
             help=t_("cli.plan.opt.purge")),
+        _AGENT_ROLE_FLAG,
+        _PERSONA_PACK_FLAG,
     ]},
     {"name": "autopsy", "help": t_("cli.cmd.autopsy"), "args": [
         grp("common", paths_nargs="?"),
@@ -875,6 +901,8 @@ COMMAND_SPECS = [
             help="drive the session over stdin/stdout as "
                  "newline-delimited JSON (see `pedacito rpc`)"),
         grp("persona"),
+        _AGENT_ROLE_FLAG,
+        _PERSONA_PACK_FLAG,
         *_PERMISSION_FLAGS,
     ]},
     {"name": "tui", "help": t_("cli.cmd.tui"), "args": [
@@ -908,6 +936,7 @@ COMMAND_SPECS = [
         arg(("--execution-mode",), dest="execution_mode",
             choices=("two_phase", "interleaved", "auto"), default=SUPPRESS,
             help=t_("cli.opt.execution_mode")),
+        _PERSONA_PACK_FLAG,
         grp("sandbox_mode"),
         *_PERMISSION_FLAGS,
     ]},
@@ -1122,6 +1151,7 @@ COMMAND_SPECS = [
                     help="use this config file as well"),
                 arg(("--profile",), metavar="NAME",
                     help="apply a [profiles.NAME] block from your config"),
+                _PERSONA_PACK_FLAG,
                 arg(("--json",), action="store_true"),
             ]},
             {"name": "approve", "help": "approve a saved campaign plan",
@@ -1142,6 +1172,7 @@ COMMAND_SPECS = [
                     help="use this config file as well"),
                 arg(("--profile",), metavar="NAME",
                     help="apply a [profiles.NAME] block from your config"),
+                _PERSONA_PACK_FLAG,
                 arg(("--json",), action="store_true"),
             ]},
             {"name": "resume", "help": "resume an interrupted campaign",
@@ -1156,6 +1187,7 @@ COMMAND_SPECS = [
                     help="use this config file as well"),
                 arg(("--profile",), metavar="NAME",
                     help="apply a [profiles.NAME] block from your config"),
+                _PERSONA_PACK_FLAG,
                 arg(("--json",), action="store_true"),
             ]},
             {"name": "status", "help": "show one campaign, or list them",
@@ -1174,6 +1206,7 @@ COMMAND_SPECS = [
              "args": [
                 arg(("campaign_id",), help="the campaign id (camp_...)"),
                 arg(("--root",), default=None),
+                _PERSONA_PACK_FLAG,
                 arg(("--json",), action="store_true"),
             ]},
             {"name": "self-check", "help": "check self-hosting safety",
@@ -1936,6 +1969,7 @@ COMMAND_SPECS = [
             help="request the native PySide6 desktop shell "
                  "(falls back to the standard browser GUI if unavailable)"),
         arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+        _PERSONA_PACK_FLAG,
     ]},
     {"name": "image", "help": t_("cli.cmd.image"), "args": [
         arg(("prompt",), help=t_("cli.image.opt.prompt")),

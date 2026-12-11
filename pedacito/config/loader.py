@@ -146,6 +146,15 @@ def _coerce(name: str, value, path: Path | None = None):
                           f"got {value!r}")
     if name == "model_quant":
         return str(value or "").strip().lower()
+    if name == "persona_pack":
+        if not isinstance(value, str):
+            raise ConfigError(
+                f"{where}{name} must be a persona pack id string, got {value!r}")
+        from ..personas import PersonaPackError, validate_persona_pack_id
+        try:
+            return validate_persona_pack_id(value, allow_default=True)
+        except PersonaPackError as exc:
+            raise ConfigError(f"{where}{name}: {exc}") from exc
     if name == "kv_cache_bytes_per_token":
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ConfigError(
@@ -779,6 +788,19 @@ def load(root: Path | None = None, explicit: Path | None = None,
         if cfg.sources.get("disable_thinking", "default") == "default":
             cfg.disable_thinking = (cfg.thinking_level == "off")
 
+    # WP-9017 (ARCH-28): unify persona_pack and legacy picard_mode alias.
+    # Explicit persona_pack wins; otherwise picard_mode = true maps to
+    # "the_captain". Keep cfg.picard_mode synchronized cleanly for legacy callers.
+    if cfg.sources.get("persona_pack", "default") != "default":
+        if cfg.sources.get("picard_mode", "").startswith("env ") and not cfg.sources.get("persona_pack", "").startswith("env "):
+            cfg.persona_pack = "the_captain" if cfg.picard_mode else "default"
+            cfg.sources["persona_pack"] = cfg.sources["picard_mode"]
+        else:
+            cfg.picard_mode = (cfg.persona_pack == "the_captain")
+    elif bool(getattr(cfg, "picard_mode", False)):
+        cfg.persona_pack = "the_captain"
+        cfg.sources["persona_pack"] = f"picard_mode ({cfg.sources.get('picard_mode', 'config')})"
+
     # WP-9012 (F-04): resolve the named credential slot into api_key_env /
     # api_key_keyring / billing_mode. Precedence: an explicit api_key_env wins,
     # then api_key_ref, then api_key_keyring, then inline api_key. Runs after
@@ -963,7 +985,7 @@ def _parse_env(name: str, raw: str):
         return tuple(x.strip() for x in raw.split(",") if x.strip())
     if name in ("k_cache_quant", "v_cache_quant"):
         return _normalise_kv_quant(raw)
-    if name in ("model_arch", "model_quant"):
+    if name in ("model_arch", "model_quant", "persona_pack"):
         return _coerce(name, raw)
     if name in _ENUM_FIELDS:
         return _coerce(name, raw)

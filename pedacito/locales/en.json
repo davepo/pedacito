@@ -1871,5 +1871,17 @@
   "gui.tool.timeline": "Tool calls",
   "settings.mcp.recipe_add": "Add Recipe",
   "settings.mcp.recipe_pick": "+ Add from Recipe…",
-  "settings.mcp.recipe_title": "Curated offline MCP recipes (trusted = false)"
+  "settings.mcp.recipe_title": "Curated offline MCP recipes (trusted = false)",
+  "settings.persona_pack": "Persona",
+  "settings.persona_pack_hint": "Stylistic Persona Pack: frames UI action labels, TUI cues, briefings, debriefs, and a concise prompt tone without weakening safety or permissions.",
+  "settings.persona_pack.default": "Default (Standard)",
+  "settings.persona_pack.set": "Persona: {name}",
+  "settings.persona_pack.off": "Persona: Default (Standard)",
+  "tui.persona.header": "Persona Packs (* = active):",
+  "tui.persona.set": "Persona Pack: {name} ({id}) — {action}",
+  "tui.persona.off": "Persona Pack: Default (Standard)",
+  "tui.persona.unknown": "Unknown Persona Pack '{id}'. Available: {available}",
+  "tui.persona.usage": "Usage: /persona [id|list|default]",
+  "cli.opt.persona_pack": "stylistic persona pack (default, the_captain, the_maverick, the_fixer, the_atelier, the_alchemist, or user pack id)",
+  "cli.opt.agent_role": "functional AgentPersona role (planner, builder, reviewer, tester, documenter, creator); alias for --persona"
 }

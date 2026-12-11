@@ -169,6 +169,10 @@
       if (!j.ok) { PDC.toast(j.detail || 'could not save', true); return j; }
       X.data = j; X.pending = {};
       if (PDC.S && PDC.S.status) {
+        if (typeof j.persona_pack === 'string') PDC.S.status.persona_pack = j.persona_pack;
+        else if (j.resolved && j.resolved.persona_pack) PDC.S.status.persona_pack = j.resolved.persona_pack.value || 'default';
+        if (Array.isArray(j.persona_packs)) PDC.S.status.persona_packs = j.persona_packs;
+        if (j.persona_labels && typeof j.persona_labels === 'object') PDC.S.status.persona_labels = j.persona_labels;
         if (typeof j.picard_mode === 'boolean') PDC.S.status.picard_mode = j.picard_mode;
         else if (j.resolved && j.resolved.picard_mode) PDC.S.status.picard_mode = !!j.resolved.picard_mode.value;
         if (typeof j.show_update_reminder === 'boolean') PDC.S.status.show_update_reminder = j.show_update_reminder;
@@ -459,14 +463,40 @@
     replySel.addEventListener('change', function () {
       save({ file: 'user', profile: null, changes: { llm_reply_language: replySel.value }, removes: [] }, '/api/settings/set');
     });
-    var picardVal = !!((d.resolved && d.resolved.picard_mode && d.resolved.picard_mode.value) || d.picard_mode);
-    var picardChk = h('input', { type: 'checkbox', checked: picardVal,
-      onchange: function (e) {
-        var on = !!e.target.checked;
-        if (PDC.S && PDC.S.status) PDC.S.status.picard_mode = on;
-        save({ file: 'user', profile: null, changes: { picard_mode: on }, removes: [] }, '/api/settings/set',
-          on ? t('settings.picard_on', null, 'Captain Picard Mode: Make it so.') : t('settings.picard_off', null, 'Captain Picard Mode: OFF'));
-      } });
+    var personaPacks = Array.isArray(d.persona_packs) ? d.persona_packs : [];
+    var personaVal = (d.resolved && d.resolved.persona_pack && d.resolved.persona_pack.value) || d.persona_pack || 'default';
+    if (personaVal === 'default' && ((d.resolved && d.resolved.picard_mode && d.resolved.picard_mode.value) || d.picard_mode)) {
+      personaVal = 'the_captain';
+    }
+    var personaOpts = [h('option', { value: 'default', text: t('settings.persona_pack.default', null, 'Default (Standard)') })];
+    var knownPackIds = { 'default': true };
+    personaPacks.forEach(function (p) {
+      if (!p || !p.id) return;
+      knownPackIds[p.id] = true;
+      var label = p.name || p.id;
+      if (p.source === 'user') label += ' (user)';
+      personaOpts.push(h('option', { value: p.id, text: label, title: p.tagline || '' }));
+    });
+    if (personaVal && !knownPackIds[personaVal]) {
+      personaOpts.push(h('option', { value: personaVal, text: personaVal }));
+    }
+    var personaSel = h('select', { class: 'small', 'data-setting': 'persona_pack',
+      title: t('settings.persona_pack_hint', null, 'Stylistic Persona Pack: frames UI action labels, TUI cues, briefings, debriefs, and a concise prompt tone without weakening safety or permissions.') },
+      personaOpts);
+    personaSel.value = personaVal;
+    personaSel.addEventListener('change', function () {
+      var val = personaSel.value || 'default';
+      var chosen = personaPacks.filter(function (p) { return p && p.id === val; })[0] || null;
+      if (PDC.S && PDC.S.status) {
+        PDC.S.status.persona_pack = val;
+        PDC.S.status.picard_mode = (val === 'the_captain');
+        PDC.S.status.persona_labels = (chosen && chosen.labels) ? chosen.labels : {};
+      }
+      var msg = val === 'default'
+        ? t('settings.persona_pack.off', null, 'Persona: Default (Standard)')
+        : t('settings.persona_pack.set', { name: (chosen && chosen.name) || val }, 'Persona: ' + ((chosen && chosen.name) || val));
+      save({ file: 'user', profile: null, changes: { persona_pack: val, picard_mode: val === 'the_captain' }, removes: [] }, '/api/settings/set', msg);
+    });
     var hcVal = !!((d.resolved && d.resolved.gui_high_contrast && d.resolved.gui_high_contrast.value) || (PDC.S && PDC.S.status && PDC.S.status.gui_high_contrast));
     var hcChk = h('input', { type: 'checkbox', checked: hcVal,
       onchange: function (e) {
@@ -480,8 +510,7 @@
     body.appendChild(h('div', { class: 'row small-text', style: 'margin:0 0 10px;gap:8px;flex-wrap:wrap' },
       h('span', { class: 'muted', text: t('settings.language', null, 'Interface language') + ':' }), langSel,
       h('span', { class: 'muted', text: t('settings.llm_reply_language', null, 'Model reply language') + ':' }), replySel,
-      h('label', { class: 'chk', title: t('settings.picard_mode_hint', null, "Cosmetic Captain Picard Mode: relabels GUI/TUI submit, OK, Save, Apply, Run, and Commit buttons to 'Make it so.'") },
-        picardChk, ' ', t('settings.picard_mode', null, 'Captain Picard Mode')),
+      h('span', { class: 'muted', text: t('settings.persona_pack', null, 'Persona') + ':' }), personaSel,
       h('label', { class: 'chk', title: t('settings.high_contrast_hint', null, 'WCAG AAA contrast for any theme: text 7:1, borders 3:1, crisp focus rings. Also applies in the TUI.') },
         hcChk, ' ', t('settings.high_contrast', null, 'High contrast (WCAG AAA)')),
       h('span', { class: 'muted', style: 'margin-left:auto', text: t('settings.quick_links', null, 'Quick links:') }),

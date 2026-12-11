@@ -180,6 +180,45 @@ def _local_endpoint(cfg) -> bool:
         return False
 
 
+def _apply_cli_persona_overrides(cfg: Config, args, root_dir: Path | None = None) -> Config:
+    """Apply --persona-pack and --agent-role/--persona CLI overrides cleanly."""
+    from .. import personas as personas_mod
+
+    pack_arg = getattr(args, "persona_pack", None)
+    if pack_arg is not None:
+        try:
+            pack_id = personas_mod.validate_persona_pack_id(
+                pack_arg, allow_default=True)
+            if pack_id != personas_mod.DEFAULT_PACK_ID:
+                personas_mod.load_persona_pack(pack_id)
+        except personas_mod.PersonaPackError as exc:
+            raise ConfigError(str(exc)) from exc
+        cfg.persona_pack = pack_id
+        cfg.picard_mode = (pack_id == "the_captain")
+        cfg.sources = dict(getattr(cfg, "sources", {}) or {})
+        cfg.sources["persona_pack"] = "--persona-pack"
+
+    cmd_name = getattr(args, "cmd", "")
+    explicit_role = str(
+        getattr(args, "agent_role", None)
+        or getattr(args, "persona", None)
+        or ""
+    ).strip()
+    role_name = explicit_role or (
+        str(getattr(cfg, "default_persona", "") or "").strip()
+        if cmd_name in ("ask", "chat", "auto") else ""
+    )
+    allowed_cmds = ("ask", "chat", "auto", "explain", "plan")
+    if role_name and (cmd_name in allowed_cmds or explicit_role):
+        try:
+            persona = personas_mod.load_persona(role_name, root_dir)
+            cfg = personas_mod.apply_persona_to_config(
+                cfg, persona, root=root_dir)
+        except personas_mod.PersonaError as exc:
+            raise ConfigError(str(exc)) from exc
+    return cfg
+
+
 def _config(args) -> Config:
     """Load the Config from files/profile, then apply command-line overrides."""
     # `config` must be able to inspect a file that lacks the mandatory vram_gb.
@@ -345,16 +384,7 @@ def _config(args) -> Config:
         # every new non-run command has to remember to join) keeps `diagnose`,
         # `how`, `checkpoints`, `codemod`, `plan --check` and friends quiet.
         auto_fit(cfg, verbose=getattr(args, "cmd", "") in _MODEL_RUN_COMMANDS)
-    persona_name = str(getattr(args, "persona", None)
-                       or getattr(cfg, "default_persona", "") or "").strip()
-    if persona_name and getattr(args, "cmd", "") in ("ask", "chat", "auto"):
-        from .. import personas as personas_mod
-        try:
-            persona = personas_mod.load_persona(persona_name, _root(args))
-            cfg = personas_mod.apply_persona_to_config(
-                cfg, persona, root=_root(args))
-        except personas_mod.PersonaError as exc:
-            raise ConfigError(str(exc)) from exc
+    cfg = _apply_cli_persona_overrides(cfg, args, _root(args))
     cfg._root = str(_root(args)) \
         if (getattr(args, "paths", None) or getattr(args, "project", None)) \
         else ""
@@ -369,6 +399,7 @@ def _light_config(args) -> Config:
                       require_hardware=False, warn_budgets=False)
     if getattr(args, "safe_mode", False):
         apply_safe_mode(cfg)
+    cfg = _apply_cli_persona_overrides(cfg, args, _root(args))
     return cfg
 
 

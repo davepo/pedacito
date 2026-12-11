@@ -1349,6 +1349,17 @@ def _call_model(client, cfg, packet: DebugPacket,
         return client.chat(messages, max_tokens=budget)
 
 
+def debrief_header(cfg: Any = None, default: str = "Autopsy Debrief") -> str:
+    """Resolve the autopsy/debrief header via the active Persona Pack."""
+    if cfg is None:
+        return default
+    try:
+        from .personas import persona_label
+        return persona_label(cfg, "debrief_header", default)
+    except Exception:
+        return default
+
+
 def synthesize_debug_report(packet: DebugPacket, *, client=None, cfg=None,
                             use_model: bool = True) -> DebugReport:
     """Turn a packet into findings + fixed-section Markdown.
@@ -1391,7 +1402,8 @@ def synthesize_debug_report(packet: DebugPacket, *, client=None, cfg=None,
     markdown = render_debug_report_md(
         packet, findings, suspected_cause_bucket=bucket,
         next_actions=actions, model_used=model_used, model_status=status,
-        model_fallback_reason=fallback_reason)
+        model_fallback_reason=fallback_reason,
+        persona_header=debrief_header(cfg, ""))
     markdown = redact_debug_text(markdown, stats=stats)
     return DebugReport(
         schema=DEBUG_REPORT_SCHEMA,
@@ -1423,6 +1435,7 @@ def render_debug_report_md(
     model_used: str = "",
     model_status: str = "skipped",
     model_fallback_reason: str = "",
+    persona_header: str = "",
 ) -> str:
     """The fixed, GitHub-issue/email-ready Markdown for one packet."""
     env = packet.environment
@@ -1432,6 +1445,7 @@ def render_debug_report_md(
     lines: list[str] = [
         "# Pedacito Debug Report",
         "",
+        *([f"- Debrief: {_md_escape_line(persona_header)}"] if persona_header else []),
         f"- Schema: `{packet.schema}`",
         f"- Generated: `{packet.generated_at}`",
         f"- Pedacito: `{packet.pedacito_version or 'unknown'}`",

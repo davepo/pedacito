@@ -183,14 +183,35 @@ def project_rules_block(cfg=None, root=None) -> str:
             f"for every task):\n{text}")
 
 
+def persona_nudge_block(cfg=None) -> str:
+    """Razor-thin (<40-token) stylistic Persona Pack nudge, or '' for default."""
+    if cfg is None:
+        return ""
+    try:
+        from .personas import persona_nudge
+        return persona_nudge(cfg)
+    except Exception:
+        return ""
+
+
+def with_persona_nudge(text: str, cfg=None) -> str:
+    """Append the active Persona Pack's <=40-token nudge when non-default."""
+    nudge = persona_nudge_block(cfg)
+    if not nudge:
+        return text
+    base = text or ""
+    if nudge in base:
+        return base
+    return base.rstrip() + "\n\n" + nudge
+
+
 def with_project_rules(text: str, cfg=None, root=None) -> str:
-    """`text` plus the project-rules block, never duplicated."""
+    """`text` plus the project-rules block (and persona nudge if non-default), never duplicated."""
+    out = text or ""
     block = project_rules_block(cfg, root)
-    if not block:
-        return text
-    if block in (text or ""):
-        return text
-    return (text or "").rstrip() + "\n\n" + block
+    if block and block not in out:
+        out = out.rstrip() + "\n\n" + block
+    return with_persona_nudge(out, cfg)
 
 
 def tool_help(cfg, full_help: str) -> str:
@@ -324,13 +345,13 @@ def lean_gather_system(cfg) -> str:
     plus a one-line listing of the 4-tool core (read/write/run/done, filtered
     by allow_write / allow_shell). No skill catalog, no auto-injected skills,
     no web/browser/MCP/LSP boilerplate."""
-    return _LEAN_GATHER.format(help=_compact_tool_help(cfg))
+    return with_persona_nudge(_LEAN_GATHER.format(help=_compact_tool_help(cfg)), cfg)
 
 
 def lean_interleaved_system(cfg) -> str:
     """The stripped-down interleaved system prompt. No skill catalog, no
     auto-injected skills, no web/browser/MCP/LSP boilerplate."""
-    return _LEAN_INTERLEAVED
+    return with_persona_nudge(_LEAN_INTERLEAVED, cfg)
 
 
 # --------------------------------------------------------------------------

@@ -88,12 +88,22 @@ PDC.fmtTokens = (n) => {
   return n >= 10000 ? (n / 1000).toFixed(1) + 'k' : String(n);
 };
 
-// Captain Picard Mode: relabels primary action buttons to 'Make it so.' while
-// preserving the original semantic label in the button's title tooltip.
-PDC.isPicardMode = () => !!(S && S.status && S.status.picard_mode);
-PDC.picardText = (normalText) => PDC.isPicardMode() ? PDC.t('picard.action', null, 'Make it so.') : normalText;
+// Stylistic Persona Pack labels: routes UI action buttons, confirm/cancel cues,
+// and tooltips through S.status.persona_labels while keeping PDC.isPicardMode
+// and PDC.picardText as thin backwards-compatible wrappers.
+PDC.personaLabel = (slot, fallback) => {
+  const labels = (S && S.status && S.status.persona_labels) || null;
+  if (labels && typeof labels[slot] === 'string' && labels[slot]) return labels[slot];
+  return fallback !== undefined ? fallback : '';
+};
+PDC.isPicardMode = () => !!(S && S.status && (S.status.picard_mode || (S.status.persona_pack && S.status.persona_pack !== 'default')));
+PDC.picardText = (normalText) => {
+  const lbl = PDC.personaLabel('action', '');
+  if (lbl) return lbl;
+  return (S && S.status && S.status.picard_mode) ? PDC.t('picard.action', null, 'Make It So') : normalText;
+};
 PDC.picardTitle = (normalText, baseTitle) => {
-  if (!PDC.isPicardMode()) return baseTitle || '';
+  if (!PDC.isPicardMode() && !PDC.personaLabel('action', '')) return baseTitle || '';
   const sem = String(normalText || '').trim();
   const base = String(baseTitle || '').trim();
   if (!sem) return base;
@@ -223,9 +233,9 @@ PDC.modal = (title, body, buttons, opts) => {
   const onKey = (e) => { if (e.key === 'Escape' && !opts.locked) close(); };
   const foot = h('div', { class: 'modal-foot' });
   (buttons || []).forEach((b) => {
-    const usePicard = !!(b.primary && !b.danger && !b.noPicard);
-    const shownLabel = usePicard ? PDC.picardText(b.label) : b.label;
-    const shownTitle = usePicard ? PDC.picardTitle(b.label, b.title) : (b.title || '');
+    const usePersona = !!(b.primary && !b.danger && !b.noPicard);
+    const shownLabel = usePersona ? (b.personaSlot ? (PDC.personaLabel(b.personaSlot, '') || PDC.picardText(b.label)) : PDC.picardText(b.label)) : b.label;
+    const shownTitle = usePersona ? PDC.picardTitle(b.label, b.title) : (b.title || '');
     foot.appendChild(h('button', {
       class: b.primary ? 'primary' : (b.danger ? 'danger' : ''), text: shownLabel,
       title: shownTitle || null,
@@ -257,7 +267,7 @@ PDC.confirm = (text, okLabel, danger) => new Promise((resolve) => {
   let done = false;
   const semLabel = okLabel || 'OK';
   PDC.modal('Please confirm', h('p', { text: text, style: 'white-space:pre-wrap;margin:0' }), [
-    { label: 'Cancel', onclick: () => { done = true; resolve(false); } },
+    { label: PDC.personaLabel('cancel', 'Cancel'), title: PDC.picardTitle('Cancel') || null, onclick: () => { done = true; resolve(false); } },
     { label: PDC.picardText(semLabel), title: PDC.picardTitle(semLabel), primary: !danger, danger: !!danger, onclick: () => { done = true; resolve(true); } }
   ], { narrow: true, onClose: () => { if (!done) resolve(false); } });
 });
@@ -267,7 +277,7 @@ PDC.prompt = (title, initial, okLabel, placeholder) => new Promise((resolve) => 
   const semLabel = okLabel || 'OK';
   const inp = h('input', { type: 'text', value: initial || '', class: 'grow', placeholder: placeholder || '' });
   const m = PDC.modal(title || 'Prompt', h('div', { class: 'row' }, inp), [
-    { label: 'Cancel', onclick: () => { done = true; resolve(null); } },
+    { label: PDC.personaLabel('cancel', 'Cancel'), title: PDC.picardTitle('Cancel') || null, onclick: () => { done = true; resolve(null); } },
     { label: PDC.picardText(semLabel), title: PDC.picardTitle(semLabel), primary: true, onclick: () => { done = true; resolve(inp.value.trim()); } }
   ], { narrow: true, onClose: () => { if (!done) resolve(null); } });
   inp.addEventListener('keydown', (e) => {

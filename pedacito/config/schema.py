@@ -1391,8 +1391,12 @@ class Config:
     # `benchmarks/` folder beside the currently open project (or ./benchmarks
     # when no project is open). Each run gets its own generated subfolder.
     benchmarks_dir: str = ""
-    # Cosmetic Captain Picard Mode: relabels GUI/TUI submit, OK, Save, Apply,
-    # Run, and Commit buttons to 'Make it so.'
+    # Stylistic Persona Pack: "default" (standard unstyled UI/prompts), or a
+    # built-in pack ("the_captain", "the_maverick", "the_fixer", "the_atelier",
+    # "the_alchemist") or user pack id from ~/.config/pedacito/personas/.
+    persona_pack: str = "default"
+    # Backwards-compatible alias for persona_pack = "the_captain": relabels
+    # GUI/TUI primary action buttons and prompts cleanly.
     picard_mode: bool = False
     # Screen-reader TUI: linear plain-text output ([STATUS], [TOOL], [DIFF],
     # [PERMISSION] lines), no cursor movement, box drawing or spinners. Also
