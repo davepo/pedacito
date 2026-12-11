@@ -17,7 +17,7 @@ from .. import instructions as instructions_mod
 from .. import prompts as prompts_mod
 from .. import workspace
 from ..llm import LLMError
-from .types import TaskResult, _loop_attr, _snapshot_stats, _task_stats
+from .types import TaskResult, _snapshot_stats, _task_stats, LoopServices
 
 
 _TASK_LINE = re.compile(
@@ -76,8 +76,8 @@ def _lint_plan_titles(root: Path, plan_path: Path) -> None:
         raw = ""
     if PLANNER_GENERATED_MARKER in raw:
         return
-    for ln in _loop_attr("read_plan", read_plan)(plan_path):
-        m = _loop_attr("_is_unchecked", _is_unchecked)(ln)
+    for ln in _svc.read_plan(plan_path):
+        m = _svc._is_unchecked(ln)
         if not m:
             continue
         title = m.group(3).strip()
@@ -220,12 +220,12 @@ def detect_complex_scaffold(text: str) -> bool:
         return False
     if _COMPLEX_PHRASE_RE.search(low):
         return True
-    names = {t.rsplit("/", 1)[-1] for t in _loop_attr("_mode_file_mentions", _mode_file_mentions)(low)
+    names = {t.rsplit("/", 1)[-1] for t in _svc._mode_file_mentions(low)
              if "." + t.rsplit(".", 1)[-1] in _MODE_SOURCE_EXTS}
     if len(names) >= 3:
         return True
     return bool(_MODE_BUILD_VERBS_RE.search(low)) \
-        and len(_loop_attr("_mode_module_hits", _mode_module_hits)(low)) >= 3
+        and len(_svc._mode_module_hits(low)) >= 3
 
 
 def evaluate_mode_suitability(
@@ -252,13 +252,13 @@ def evaluate_mode_suitability(
     if requested != "auto" or not text:
         return verdict
     low = text.lower()
-    files = _loop_attr("_mode_check_files", _mode_check_files)(root)
+    files = _svc._mode_check_files(root)
     basenames = {f.rsplit("/", 1)[-1] for f in files}
-    mentions = _loop_attr("_mode_file_mentions", _mode_file_mentions)(text)
+    mentions = _svc._mode_file_mentions(text)
     existing = [t for t in mentions
                 if t in files or t.rsplit("/", 1)[-1] in basenames]
     new_files = [t for t in mentions if t not in existing]
-    modules = _loop_attr("_mode_module_hits", _mode_module_hits)(low)
+    modules = _svc._mode_module_hits(low)
     builds = bool(_MODE_BUILD_VERBS_RE.search(low))
     # Explicit overrides: the user asked for planning or a big new build.
     if any(p in low for p in _MODE_OVERRIDE_PHRASES):
@@ -266,7 +266,7 @@ def evaluate_mode_suitability(
     # A multi-module architecture ask keeps Auto -- but naming >=3 files
     # that ALL already exist is a multi-file edit, not a new scaffold: the
     # upgrade needs new files, architecture phrasing or a build verb.
-    if _loop_attr("detect_complex_scaffold", detect_complex_scaffold)(text) and (
+    if _svc.detect_complex_scaffold(text) and (
             new_files or not existing
             or _COMPLEX_PHRASE_RE.search(low) or builds):
         return verdict
@@ -310,7 +310,7 @@ def _is_unchecked(line: str) -> re.Match[str] | None:
 def _find_unchecked(lines: list[str], task: str) -> int | None:
     """Index of the first unchecked line whose task text is `task`."""
     for i, ln in enumerate(lines):
-        m = _loop_attr("_is_unchecked", _is_unchecked)(ln)
+        m = _svc._is_unchecked(ln)
         if m and m.group(3).strip() == task:
             return i
     return None
@@ -320,7 +320,7 @@ def next_task(lines: list[str]) -> tuple[int, str] | None:
     """Return (line_index, task_text) of the first unchecked task, or None.
     File order is priority order (the plan is written dependencies-first)."""
     for i, ln in enumerate(lines):
-        m = _loop_attr("_is_unchecked", _is_unchecked)(ln)
+        m = _svc._is_unchecked(ln)
         if m:
             return i, m.group(3).strip()
     return None
@@ -336,7 +336,7 @@ def _set_box(path: Path, task: str, box: str, notify=None) -> bool:
 
     def updater(text: str) -> str:
         lines = text.split("\n") if text else []
-        i = _loop_attr("_find_unchecked", _find_unchecked)(lines, task)
+        i = _svc._find_unchecked(lines, task)
         if i is None:
             return text
         m = _TASK_LINE.match(lines[i])
@@ -358,7 +358,7 @@ def _set_box(path: Path, task: str, box: str, notify=None) -> bool:
 
 def mark_done(path: Path, task: str, notify=None) -> bool:
     """Tick the first unchecked task whose text matches `task` as done."""
-    return _loop_attr("_set_box", _set_box)(path, task, "x", notify=notify)
+    return _svc._set_box(path, task, "x", notify=notify)
 
 
 def mark_failed(path: Path, task: str, notify=None) -> bool:
@@ -366,7 +366,7 @@ def mark_failed(path: Path, task: str, notify=None) -> bool:
 
     A failed box is neither unchecked (so the loop never re-picks it and
     spins) nor done (so a human can see what to revisit)."""
-    return _loop_attr("_set_box", _set_box)(path, task, "!", notify=notify)
+    return _svc._set_box(path, task, "!", notify=notify)
 
 
 def mark_unverified(path: Path, task: str, notify=None) -> bool:
@@ -375,7 +375,7 @@ def mark_unverified(path: Path, task: str, notify=None) -> bool:
     tests never ran (infrastructure stop). Like `[!]`, the box is terminal
     (never re-picked) and is NOT a done tick: a human (or a rerun) can see
     exactly which tasks still owe verification."""
-    return _loop_attr("_set_box", _set_box)(path, task, "?", notify=notify)
+    return _svc._set_box(path, task, "?", notify=notify)
 
 
 def reopen_failed(path: Path, notify=None) -> int:
@@ -413,7 +413,7 @@ def insert_task_before(path: Path, task: str, new_title: str,
 
     def updater(text: str) -> str:
         lines = text.split("\n") if text else []
-        i = _loop_attr("_find_unchecked", _find_unchecked)(lines, task)
+        i = _svc._find_unchecked(lines, task)
         if i is None:
             return text
         lines.insert(i, f"- [ ] {new_title}")
@@ -814,7 +814,7 @@ def replace_unchecked(path: Path, titles: list[str]) -> None:
         out: list[str] = []
         inserted = False
         for ln in lines:
-            if _loop_attr("_is_unchecked", _is_unchecked)(ln):
+            if _svc._is_unchecked(ln):
                 if not inserted:
                     out += [f"- [ ] {t}" for t in titles]
                     inserted = True
@@ -894,7 +894,7 @@ def _redundant_create_task(title: str, spec_text: str, root: Path) -> bool:
     low = (title or "").strip().lower()
     if not _CREATE_VERB_RE.match(low):
         return False
-    mentions = _loop_attr("_mode_file_mentions", _mode_file_mentions)(low)
+    mentions = _svc._mode_file_mentions(low)
     if not mentions:
         return False
     goal = (spec_text or "").lower()
@@ -902,7 +902,7 @@ def _redundant_create_task(title: str, spec_text: str, root: Path) -> bool:
         base = rel.rsplit("/", 1)[-1].lower()
         if base not in _REDUNDANT_CREATE_FILES:
             continue
-        if not _loop_attr("_file_is_non_stub", _file_is_non_stub)(root, rel):
+        if not _svc._file_is_non_stub(root, rel):
             continue
         if base in goal:
             return False            # the goal explicitly asks to touch it
@@ -929,7 +929,7 @@ def _trivial_append_goal(text: str) -> bool:
         return False
     if not _TRIVIAL_APPEND_QUOTE_RE.search(text or ""):
         return False
-    files = _loop_attr("_mode_file_mentions", _mode_file_mentions)(text)
+    files = _svc._mode_file_mentions(text)
     return len(files) == 1
 
 
@@ -943,14 +943,12 @@ def _filter_fresh_plan_titles(titles: list[str], spec_text: str,
     returns an empty list: the caller's fallback fills a genuinely empty plan."""
     if root is not None:
         titles = [t for t in titles
-                  if not _loop_attr("_redundant_create_task",
-                                    _redundant_create_task)(t, spec_text, root)]
+                  if not _svc._redundant_create_task(t, spec_text, root)]
     # C5-M9: a trivial single-file append is one edit -- drop every extra
     # verification sub-task the planner invented after it.
-    if _loop_attr("_trivial_append_goal", _trivial_append_goal)(spec_text):
+    if _svc._trivial_append_goal(spec_text):
         impl = [t for t in titles
-                if not _loop_attr("_is_verify_only_filler",
-                                  _is_verify_only_filler)(t)]
+                if not _svc._is_verify_only_filler(t)]
         # The append itself carries the append/add verb; prefer it over any
         # remaining re-check prose the filler filter did not drop.
         verb = next((t for t in impl
@@ -958,8 +956,7 @@ def _filter_fresh_plan_titles(titles: list[str], spec_text: str,
                     None)
         return [verb] if verb is not None else (impl or titles)[:1]
     implementation = [t for t in titles
-                      if not _loop_attr("_is_verify_only_filler",
-                                        _is_verify_only_filler)(t)]
+                      if not _svc._is_verify_only_filler(t)]
     return implementation or titles
 
 
@@ -1102,9 +1099,9 @@ def generate_tasks(spec_text: str, client, cfg,
     body = spec_text.strip()[:budget]
     max_tokens = getattr(cfg, "max_tokens_plan", 2000)
     plan_system = PLAN_SYSTEM
-    if _loop_attr("_simple_web_goal", _simple_web_goal)(body):
+    if _svc._simple_web_goal(body):
         plan_system += "\n\n" + WEB_PLAN_NOTE
-    if root is not None and not _loop_attr("_mode_check_files", _mode_check_files)(root):
+    if root is not None and not _svc._mode_check_files(root):
         plan_system += "\n\n" + GREENFIELD_PLAN_NOTE
     if not (getattr(cfg, "allow_shell", False)
             or getattr(cfg, "allow_browser", False)
@@ -1155,7 +1152,7 @@ def generate_tasks(spec_text: str, client, cfg,
         [{"role": "system", "content": plan_system},
          {"role": "user", "content": base_user}],
         schema, max_tokens=max_tokens, disable_thinking=True)
-    titles = _loop_attr("_titles_from", _titles_from)(raw)
+    titles = _svc._titles_from(raw)
     cap = TASK_SCHEMA["properties"]["tasks"]["items"]["properties"][
         "title"]["maxLength"]
     cut = [t for t in titles if len(t) >= cap]
@@ -1178,7 +1175,7 @@ def generate_tasks(spec_text: str, client, cfg,
             [{"role": "system", "content": plan_system},
              {"role": "user", "content": retry}],
             schema, max_tokens=max_tokens, disable_thinking=True)
-        retried = _loop_attr("_titles_from", _titles_from)(raw)
+        retried = _svc._titles_from(raw)
         if retried:
             titles = retried
         if any(len(t) >= cap for t in titles):
@@ -1193,17 +1190,17 @@ def generate_tasks(spec_text: str, client, cfg,
             [{"role": "system", "content": plan_system},
              {"role": "user", "content": nudge}],
             schema, max_tokens=max_tokens, disable_thinking=True)
-        titles = _loop_attr("_titles_from", _titles_from)(raw)
+        titles = _svc._titles_from(raw)
     if not titles:
         first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
         only = [f"Address: {first[:200] or 'the requested change'}"]
         return (only, [[]]) if with_deps else only
     if with_deps:
-        return titles, _loop_attr("deps_from", deps_from)(raw, len(titles))
+        return titles, _svc.deps_from(raw, len(titles))
     # TUI-02/TUI-05: prune filler and redundant tasks from a fresh plan. The
     # dependency-carrying path (`make_plan`) skips this to keep its 1-based
     # `depends_on` indexes aligned with the returned titles.
-    return _loop_attr("_filter_fresh_plan_titles", _filter_fresh_plan_titles)(
+    return _svc._filter_fresh_plan_titles(
         titles, body, root)
 
 _HYBRID_SYSTEM = """\
@@ -1305,7 +1302,7 @@ def _hybrid_stage1(root, cfg, client, agent, idx, task):
     blueprint text, the architect client and its per-stage usage, or None
     when the architect is unavailable/empty -- the caller then runs the
     ordinary single-model path."""
-    arch = _loop_attr("_architect_client", _architect_client)(cfg, client)
+    arch = _svc._architect_client(cfg, client)
     if arch is None:
         return None
     # The architect is built and cached raw; wrap only this run's use so its
@@ -1315,7 +1312,7 @@ def _hybrid_stage1(root, cfg, client, agent, idx, task):
     if capture is not None:
         arch = capture.wrap(arch)
     acfg = arch.cfg
-    _loop_attr("_hybrid_evict", _hybrid_evict)(cfg, str(getattr(cfg, "base_url", "") or ""),
+    _svc._hybrid_evict(cfg, str(getattr(cfg, "base_url", "") or ""),
                   str(getattr(acfg, "base_url", "") or ""))
     label = f"Hybrid Stage 1 (Architect): {acfg.model}"
     print(f"\n[{label}]", file=sys.stderr)
@@ -1337,7 +1334,7 @@ def _hybrid_stage1(root, cfg, client, agent, idx, task):
     user = (f"TASK:\n{task}\n\nPROJECT MAP:\n{map_text}\n\n"
             "Write the HYBRID_BLUEPRINT for this task now.")
     arch.site = "plan"
-    before = _loop_attr("_snapshot_stats", _snapshot_stats)(arch)      # after warmup: only the plan counts
+    before = _svc._snapshot_stats(arch)      # after warmup: only the plan counts
     started = time.time()
     try:
         reply = arch.chat(
@@ -1350,13 +1347,13 @@ def _hybrid_stage1(root, cfg, client, agent, idx, task):
               f"({str(e).splitlines()[0][:100]}); the editor runs alone",
               file=sys.stderr)
         return None
-    blueprint = _loop_attr("_extract_blueprint", _extract_blueprint)(reply)
+    blueprint = _svc._extract_blueprint(reply)
     if not blueprint:
         print("[hybrid] architect returned an empty blueprint; the editor "
               "runs alone", file=sys.stderr)
         return None
     return {"blueprint": blueprint, "client": arch,
-            "stats": _loop_attr("_task_stats", _task_stats)(arch, before, started),
+            "stats": _svc._task_stats(arch, before, started),
             "model": str(acfg.model),
             "provider": str(getattr(cfg, "architect_provider", "") or "")}
 
@@ -1394,3 +1391,29 @@ def _hybrid_finish(root, cfg, client, hybrid: dict, tr: TaskResult) -> None:
                                        cost=merged.get("cost", 0.0))
     except Exception:
         pass
+
+
+# ARCH-24: explicit LoopServices DI (replaces the scattered
+# _loop_attr/_agent_attr sys.modules lookups).
+_svc = LoopServices()
+_svc.register("_architect_client", _architect_client)
+_svc.register("_extract_blueprint", _extract_blueprint)
+_svc.register("_file_is_non_stub", _file_is_non_stub)
+_svc.register("_filter_fresh_plan_titles", _filter_fresh_plan_titles)
+_svc.register("_find_unchecked", _find_unchecked)
+_svc.register("_hybrid_evict", _hybrid_evict)
+_svc.register("_is_unchecked", _is_unchecked)
+_svc.register("_is_verify_only_filler", _is_verify_only_filler)
+_svc.register("_mode_check_files", _mode_check_files)
+_svc.register("_mode_file_mentions", _mode_file_mentions)
+_svc.register("_mode_module_hits", _mode_module_hits)
+_svc.register("_redundant_create_task", _redundant_create_task)
+_svc.register("_set_box", _set_box)
+_svc.register("_simple_web_goal", _simple_web_goal)
+_svc.register("_snapshot_stats", _snapshot_stats)
+_svc.register("_task_stats", _task_stats)
+_svc.register("_titles_from", _titles_from)
+_svc.register("_trivial_append_goal", _trivial_append_goal)
+_svc.register("deps_from", deps_from)
+_svc.register("detect_complex_scaffold", detect_complex_scaffold)
+_svc.register("read_plan", read_plan)

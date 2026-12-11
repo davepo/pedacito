@@ -48,7 +48,6 @@ from ..types import (
     _journal_append,
     _journal_close,
     _journal_open,
-    _loop_attr,
     _recover_atomic,
     _snapshot_stats,
     _suggest_escalation,
@@ -56,6 +55,7 @@ from ..types import (
     _task_title,
     fileio_norm,
     safe_text,
+    LoopServices,
 )
 from ..verify import (
     _capture_contract_baseline,
@@ -334,7 +334,7 @@ def _recover_no_edit_reply(root: Path, agent, task: str, gathered: str,
                                        gathered=src, backup_dir=backup_dir)
         if results2:
             return results2, reply2
-        if _loop_attr("_is_noop", _is_noop)(reply2):
+        if _svc._is_noop(reply2):
             # The re-ask took the "No changes: <reason>" escape hatch; hand
             # the declaration back so run_task/run_loop treat it as a
             # decision rather than pressing the model again.
@@ -353,7 +353,7 @@ def _review(root: Path, results, task: str, cfg, backup_dir, stamp: str,
                                           clause_texts=clause_texts)
     if not diffs:
         print("\n  No review page: no edit block applied cleanly.", file=sys.stderr)
-        _loop_attr("_report", _report)(results, dry_run=True)
+        _svc._report(results, dry_run=True)
         return results
     nonce = review_mod.new_nonce()
     page = review_mod.build_page(diffs, task, cfg.model, cfg.active_profile,
@@ -466,13 +466,13 @@ def run_investigation_task(root: Path, cfg, agent, idx, task: str, *,
     and then replaced by a stand-in built from the steps log and gathered
     evidence."""
     when = workspace.stamp()
-    workspace.log_event(root, f"investigate: {_loop_attr('safe_text', safe_text)(task, cfg)}")
+    workspace.log_event(root, f"investigate: {_svc.safe_text(task, cfg)}")
     todo_mod.clear(root)
     print("\n--- looking things up ---", file=sys.stderr)
     gathered = agent.gather(task)
     print("--- reporting ---\n", file=sys.stderr)
     system = answer_system or INVESTIGATE_SYSTEM
-    if answer_system is None and _loop_attr("_is_verification_task", _is_verification_task)(_loop_attr("_task_title", _task_title)(task)):
+    if answer_system is None and _svc._is_verification_task(_svc._task_title(task)):
         # Keyed off the clean title: the goal block quotes the spec, whose
         # verify words would otherwise put the brief on every investigation.
         system += _VERDICT_BRIEF
@@ -513,8 +513,8 @@ def run_investigation_task(root: Path, cfg, agent, idx, task: str, *,
                             "stand-in", "ERROR")
     session = None
     if cfg.log_sessions:
-        session = workspace.write_session(root, _loop_attr("safe_text", safe_text)(task, cfg),
-                                          steps_log, _loop_attr("safe_text", safe_text)(reply, cfg),
+        session = workspace.write_session(root, _svc.safe_text(task, cfg),
+                                          steps_log, _svc.safe_text(reply, cfg),
                                           [], None, when)
         print(f"[session: {session.relative_to(root)}]", file=sys.stderr)
     return TaskResult([], reply, True, [], idx, session, steps_log,
@@ -553,7 +553,7 @@ def _specialist_route(root, cfg, client, agent, idx, task, is_repair=False):
             # when a previous specialist still holds it.
             swap = roles_mod.restore_worker_client(cfg, client)
             if swap:
-                _loop_attr("_emit_model_swap", _emit_model_swap)(root, cfg, swap)
+                _svc._emit_model_swap(root, cfg, swap)
             return client, agent
         new_client = roles_mod.switch_specialist_client(cfg, client, name)
         if new_client is client:
@@ -574,7 +574,7 @@ def _specialist_route(root, cfg, client, agent, idx, task, is_repair=False):
         swap = getattr(new_client, "_swap_info", None)
         if swap:
             new_client._swap_info = None
-            _loop_attr("_emit_model_swap", _emit_model_swap)(root, cfg, swap)
+            _svc._emit_model_swap(root, cfg, swap)
         if agent is not None:
             import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
             fresh = Agent(idx, new_client, cfg)
@@ -611,11 +611,11 @@ def _specialist_zero_edit_fallback(root, cfg, client, idx, task, tr, kw):
                 and not kw.get("is_repair")
                 and kw.get("answer_system") is None):
             return tr
-        if _loop_attr("_policy_denied", _policy_denied)(tr):
+        if _svc._policy_denied(tr):
             return tr
         if any(r.ok for r in tr.results) or tr.changed:
             return tr
-        if _loop_attr("_is_noop", _is_noop)(tr.reply) or task.strip() == _REMEDIATION_TITLE:
+        if _svc._is_noop(tr.reply) or task.strip() == _REMEDIATION_TITLE:
             # A coherent "nothing to change" and a repair's sanctioned
             # conflict report are not stalls: the loop's own no-op paths judge
             # their evidence, and overriding a deliberate refusal would be
@@ -646,9 +646,9 @@ def _specialist_zero_edit_fallback(root, cfg, client, idx, task, tr, kw):
         swap = getattr(fb, "_swap_info", None)
         if swap:
             fb._swap_info = None
-            _loop_attr("_emit_model_swap", _emit_model_swap)(root, cfg, swap)
+            _svc._emit_model_swap(root, cfg, swap)
         import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
-        tr2 = _loop_attr("_run_ladder", _run_ladder)(root, cfg, fb, Agent(idx, fb, cfg), idx, task, **kw)
+        tr2 = _svc._run_ladder(root, cfg, fb, Agent(idx, fb, cfg), idx, task, **kw)
         if any(r.ok for r in tr2.results) or tr2.changed:
             return tr2
         print(f"  [coding-specialist fallback '{fallback}' produced no "
@@ -739,9 +739,9 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
                   if wants_write and cfg.backup else None)
     t_started = time.time()
     usage0 = _snapshot_stats(client)
-    workspace.log_event(root, f"task (interleaved): {_loop_attr('safe_text', safe_text)(task, cfg)}")
+    workspace.log_event(root, f"task (interleaved): {_svc.safe_text(task, cfg)}")
     todo_mod.clear(root)          # a fresh checklist per task, like two_phase
-    pre = _loop_attr("_fire", _fire)(cfg, root, "pre_task", task=task[:500])
+    pre = _svc._fire(cfg, root, "pre_task", task=task[:500])
     if pre.denied:
         # ARCH-19: a denied pre_task hook must abort the task, never be
         # discarded -- otherwise an interleaved run silently proceeds.
@@ -811,10 +811,10 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
         reply = (reply + "\n\n" if reply else "") + f"[{res.error}]"
     applied = False
     if review:
-        results = _loop_attr("_review", _review)(root, results, task, cfg, backup_dir, when)
+        results = _svc._review(root, results, task, cfg, backup_dir, when)
         applied = any(r.ok and "applied" in r.message for r in results)
     else:
-        _loop_attr("_report", _report)(results, dry_run=not apply)
+        _svc._report(results, dry_run=not apply)
         applied = bool(apply and any(r.ok for r in results))
         if apply and results and not applied:
             print(f"\n[NOTHING APPLIED: all {len(results)} edit target(s) "
@@ -846,8 +846,8 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
     steps_log = _interleaved_steps(res)
     session = None
     if cfg.log_sessions:
-        session = workspace.write_session(root, _loop_attr("safe_text", safe_text)(task, cfg),
-                                          steps_log, _loop_attr("safe_text", safe_text)(reply, cfg),
+        session = workspace.write_session(root, _svc.safe_text(task, cfg),
+                                          steps_log, _svc.safe_text(reply, cfg),
                                           results, backup_dir, when)
         print(f"[session: {session.relative_to(root)}]", file=sys.stderr)
     stats = _task_stats(client, usage0, t_started)
@@ -873,7 +873,7 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
                  if stats.get("cache_write_tokens") else "")
               + (f", ${stats['cost']:.4f}" if stats.get("cost") else "")
               + f", {stats['seconds']:.0f}s]", file=sys.stderr)
-    _loop_attr("_fire", _fire)(cfg, root, "post_task", task=task[:300], applied=applied,
+    _svc._fire(cfg, root, "post_task", task=task[:300], applied=applied,
           files=changed, ok=ok_n, failed=len(results) - ok_n)
     # ARCH-17: propagate the interleaved engine's own verdict so a failed run
     # (gate errors, budget stop, no-progress) is NEVER re-read as succeeded by
@@ -962,14 +962,14 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
         if bool(apply) and not review:
             # A dry run / review leaves the tree byte-identical, so it must not
             # create `.pedacito/journal/...` either.
-            journal = _loop_attr("_journal_open", _journal_open)(root, cfg, task)
+            journal = _svc._journal_open(root, cfg, task)
             if journal is not None:
                 try:
                     cfg._task_journal = journal
                 except Exception:
                     pass
-        if _loop_attr("_cancel_requested", _cancel_requested)(cfg, client):
-            _loop_attr("_emit_run_cancelled", _emit_run_cancelled)(root, cfg, "task", task=(task or "")[:200])
+        if _svc._cancel_requested(cfg, client):
+            _svc._emit_run_cancelled(root, cfg, "task", task=(task or "")[:200])
             raise CancelledError("Stopped by user; no further work was done.")
         writes = bool(apply) and not review
         pre_entry = None
@@ -978,8 +978,8 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             # before the proposal is exactly what an undo must restore, so the
             # baseline is recorded here and the accepted review adds its child.
             if writes:
-                _loop_attr("_recover_atomic", _recover_atomic)(root, cfg)
-            pre_entry = _loop_attr("_checkpoint_task", _checkpoint_task)(
+                _svc._recover_atomic(root, cfg)
+            pre_entry = _svc._checkpoint_task(
                 root, cfg, task, "pre")
         if not getattr(cfg, "_auto_step", 0):
             # Standalone task (ask/chat/eval): no outer loop owns the static or
@@ -991,7 +991,7 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             cfg._frontend_baseline = None
             # Standalone tasks route here; run_loop routes before it builds the
             # agent (its _auto_step marker is set), so there is no double switch.
-            client, agent = _loop_attr("_specialist_route", _specialist_route)(root, cfg, client, agent, idx,
+            client, agent = _svc._specialist_route(root, cfg, client, agent, idx,
                                               task, is_repair)
         # Opt-in trajectory export: wrap the client the task will actually use
         # (and the agent that owns it) so every gather/answer/repair call is the
@@ -1020,14 +1020,14 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
                        and config_mod.resolve_execution_mode(cfg) == "interleaved")
         hybrid = None
         if ((apply or review) and not is_repair and answer_system is None
-                and not interleaved and _loop_attr("hybrid_active", hybrid_active)(cfg)):
-            hybrid = _loop_attr("_hybrid_stage1", _hybrid_stage1)(root, cfg, client, agent, idx, task)
+                and not interleaved and _svc.hybrid_active(cfg)):
+            hybrid = _svc._hybrid_stage1(root, cfg, client, agent, idx, task)
         saved_mode = getattr(cfg, "answer_mode", "")
         if hybrid is not None:
             # Stage 1 -> 2 handoff: give the editor's server the VRAM, then
             # inject the blueprint. Continue mode reuses only the gather
             # conversation, so Stage 2 must rebuild its context to see the plan.
-            _loop_attr("_hybrid_evict", _hybrid_evict)(cfg, str(getattr(hybrid["client"].cfg, "base_url", "") or ""),
+            _svc._hybrid_evict(cfg, str(getattr(hybrid["client"].cfg, "base_url", "") or ""),
                           str(getattr(cfg, "base_url", "") or ""))
             label = f"Hybrid Stage 2 (Editor): {cfg.model}"
             print(f"\n[{label}]", file=sys.stderr)
@@ -1044,11 +1044,11 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             cfg.answer_mode = "rebuild"
         try:
             if interleaved:
-                tr = _loop_attr("_run_interleaved_task", _run_interleaved_task)(root, cfg, client, agent, idx, task,
+                tr = _svc._run_interleaved_task(root, cfg, client, agent, idx, task,
                                            apply=apply, review=review,
                                            capture=capture)
             else:
-                tr = _loop_attr("_run_ladder", _run_ladder)(root, cfg, client, agent, idx, task, apply=apply,
+                tr = _svc._run_ladder(root, cfg, client, agent, idx, task, apply=apply,
                                  review=review, answer_system=answer_system,
                                  is_repair=is_repair)
         except BaseException:
@@ -1061,23 +1061,23 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
                 cfg.answer_mode = saved_mode
                 cfg._hybrid_blueprint = ""
         if hybrid is not None:
-            _loop_attr("_hybrid_finish", _hybrid_finish)(root, cfg, client, hybrid, tr)
+            _svc._hybrid_finish(root, cfg, client, hybrid, tr)
         if not interleaved:
             # The zero-edit fallback re-runs _run_ladder on another model; the
             # interleaved engine already owns its own retries and escalation.
-            tr = _loop_attr("_specialist_zero_edit_fallback", _specialist_zero_edit_fallback)(
+            tr = _svc._specialist_zero_edit_fallback(
                 root, cfg, client, idx, task, tr,
                 dict(apply=apply, review=review, answer_system=answer_system,
                      is_repair=is_repair))
         if answer_system is not None or review or not getattr(cfg, "use_memory", True):
             if writes:
-                post_entry = _loop_attr("_checkpoint_task", _checkpoint_task)(
+                post_entry = _svc._checkpoint_task(
                     root, cfg, task, "post")
                 _bind_task_checkpoints(tr, pre_entry, post_entry)
             _finish_capture(tr)
             return tr
         try:
-            if any(r.ok for r in tr.results) or tr.changed or _loop_attr("_is_noop", _is_noop)(tr.reply):
+            if any(r.ok for r in tr.results) or tr.changed or _svc._is_noop(tr.reply):
                 memory_mod.clear_attempts(root, task)
                 memory_mod.clear_zero_edit(root, cfg)
                 # The profile un-stuck itself: drop this task's lease strikes and
@@ -1098,7 +1098,7 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
                     n = memory_mod.note_zero_edit(root, cfg)
                     if n >= threshold:
                         profile = getattr(cfg, "active_profile", "") or "(default)"
-                        _loop_attr("_suggest_escalation", _suggest_escalation)(
+                        _svc._suggest_escalation(
                             root, cfg,
                             f"{n} consecutive zero-edit runs on profile "
                             f"'{profile}'; a stronger model may succeed where "
@@ -1107,7 +1107,7 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
         except Exception:
             pass
         if writes:
-            post_entry = _loop_attr("_checkpoint_task", _checkpoint_task)(
+            post_entry = _svc._checkpoint_task(
                 root, cfg, task, "post")
             _bind_task_checkpoints(tr, pre_entry, post_entry)
         _finish_capture(tr)
@@ -1125,7 +1125,7 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             status = "cancelled"
         else:
             status = "failed"
-        _loop_attr("_journal_close", _journal_close)(cfg, status=status)
+        _svc._journal_close(cfg, status=status)
         # The task's wall-clock budget is over: clear the deadline so the next
         # task's (or a post-task summary refresh's) requests are not clamped
         # by a stale deadline.
@@ -1159,14 +1159,12 @@ def _run_ladder(root: Path, cfg, client, agent, idx, task: str, *,
     saved_checks: dict[str, bool] | None = None
     try:
         if apply and not review and not is_repair:
-            saved_checks = _loop_attr(
-                "_infer_task_checks", _infer_task_checks)(root, cfg, task)
+            saved_checks = _svc._infer_task_checks(root, cfg, task)
         return _run_ladder_inner(
             root, cfg, client, agent, idx, task, apply=apply, review=review,
             answer_system=answer_system, is_repair=is_repair)
     finally:
-        _loop_attr(
-            "_restore_task_checks", _restore_task_checks)(cfg, saved_checks)
+        _svc._restore_task_checks(cfg, saved_checks)
 
 
 def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
@@ -1214,7 +1212,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
             import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
             cfg._task_mutations = []
             try:
-                return _loop_attr("_run_task_once", _run_task_once)(root, cfg, esc, Agent(idx, esc, cfg), idx,
+                return _svc._run_task_once(root, cfg, esc, Agent(idx, esc, cfg), idx,
                                       task, **kw)
             except LLMError as e:
                 # The escalate model is unreachable mid-run: fall back to the
@@ -1225,7 +1223,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
             # A dry run / review still records the suggestion for telemetry.
             cfg._task_escalation_reason = reason
     try:
-        tr = _loop_attr("_run_task_once", _run_task_once)(root, cfg, client, agent, idx, task, **kw)
+        tr = _svc._run_task_once(root, cfg, client, agent, idx, task, **kw)
     except (BudgetExceeded, CancelledError):
         raise
     except LLMError as e:
@@ -1236,9 +1234,9 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
               f"back to the `fallback` role's model]", file=sys.stderr)
         workspace.log_event(root, f"fallback to role model after: {e}", "WARN")
         import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
-        return _loop_attr("_run_task_once", _run_task_once)(root, cfg, fb, Agent(idx, fb, cfg), idx, task,
+        return _svc._run_task_once(root, cfg, fb, Agent(idx, fb, cfg), idx, task,
                               **kw)
-    if _loop_attr("_policy_denied", _policy_denied)(tr):
+    if _svc._policy_denied(tr):
         # Policy refusals are terminal; another model or edit style cannot
         # legitimately turn a denied operation into an allowed one.
         return tr
@@ -1259,13 +1257,13 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
                   or bool(getattr(cfg, "_task_mutations", None)))
         base_idx = tr.idx
         if apply and wrote1 and getattr(tr, "tests_ok", None) is not True:
-            base_idx = _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr, base_idx)
+            base_idx = _svc._rollback_attempt(root, cfg, tr, base_idx)
         cfg._task_mutations = []
-        tr2 = _loop_attr("_run_task_once", _run_task_once)(root, cfg, esc, Agent(base_idx, esc, cfg),
+        tr2 = _svc._run_task_once(root, cfg, esc, Agent(base_idx, esc, cfg),
                              base_idx, task, **kw)
         landed2 = any(r.ok for r in tr2.results) or bool(getattr(tr2, "changed", None))
         if not landed2:
-            _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr2)
+            _svc._rollback_attempt(root, cfg, tr2)
             return tr
         landed1 = getattr(tr, "settled", tr.applied) and (any(r.ok for r in tr.results) or bool(getattr(tr, "changed", None)))
         # Keep the first attempt only when it landed a GREEN result and the
@@ -1273,7 +1271,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
         # wins (it was asked precisely because the first verdict was broken).
         if landed1 and getattr(tr, "tests_ok", None) is True \
                 and getattr(tr2, "tests_ok", None) is False:
-            _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr2)
+            _svc._rollback_attempt(root, cfg, tr2)
             return tr
         return tr2
     if reason and apply and esc is client:
@@ -1287,7 +1285,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
             return tr                     # green: nothing to recover
         if landed1 and getattr(tr, "tests_ok", None) is not False:
             return tr                     # landed, no red verdict: leave it
-        if not landed1 and _loop_attr("_is_noop", _is_noop)(tr.reply):
+        if not landed1 and _svc._is_noop(tr.reply):
             return tr                     # a coherent "nothing to change"
         style = getattr(cfg, "edit_style", None)
         flipped = "quote" if style == "anchor" else "anchor"
@@ -1302,21 +1300,21 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
                   or bool(getattr(cfg, "_task_mutations", None)))
         base_idx = tr.idx
         if apply and wrote1:
-            base_idx = _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr, base_idx)
+            base_idx = _svc._rollback_attempt(root, cfg, tr, base_idx)
         cfg._task_mutations = []
         cfg.edit_style = flipped
         try:
-            tr2 = _loop_attr("_run_task_once", _run_task_once)(root, cfg, client, Agent(base_idx, client, cfg),
+            tr2 = _svc._run_task_once(root, cfg, client, Agent(base_idx, client, cfg),
                                  base_idx, task, **kw)
         finally:
             cfg.edit_style = style
         landed2 = getattr(tr2, "settled", tr2.applied) and (any(r.ok for r in tr2.results) or bool(getattr(tr2, "changed", None)))
         if not landed2:
-            _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr2)
+            _svc._rollback_attempt(root, cfg, tr2)
             return tr                     # the retry landed nothing: keep first
         if getattr(tr, "tests_ok", None) is False \
                 and getattr(tr2, "tests_ok", None) is False:
-            _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr2)
+            _svc._rollback_attempt(root, cfg, tr2)
             return tr                     # both proven red: keep the first
         return tr2
     if esc is client or bool(getattr(tr, "settled", False)
@@ -1326,7 +1324,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
         return tr
     if any(r.ok for r in tr.results) and not apply:
         return tr                      # a dry run that produced a valid diff
-    if _loop_attr("_is_noop", _is_noop)(tr.reply):
+    if _svc._is_noop(tr.reply):
         return tr                      # a coherent "nothing to change"
     print("\n[no edit landed; one more attempt on the `escalate` role's "
           "model]", file=sys.stderr)
@@ -1338,14 +1336,14 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
               or bool(getattr(cfg, "_task_mutations", None)))
     base_idx = tr.idx
     if apply and wrote1:
-        base_idx = _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr, base_idx)
+        base_idx = _svc._rollback_attempt(root, cfg, tr, base_idx)
     cfg._task_mutations = []
-    tr2 = _loop_attr("_run_task_once", _run_task_once)(root, cfg, esc, Agent(base_idx, esc, cfg), base_idx,
+    tr2 = _svc._run_task_once(root, cfg, esc, Agent(base_idx, esc, cfg), base_idx,
                          task, **kw)
     landed2 = any(r.ok for r in tr2.results) or (
         not tr2.results and bool(getattr(tr2, "changed", None)))
     if not landed2:
-        _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr2)
+        _svc._rollback_attempt(root, cfg, tr2)
         return tr
     return tr2
 
@@ -1367,30 +1365,30 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
     if hasattr(client, "_disable_thinking_after_empty"):
         client._disable_thinking_after_empty = False
     wants_write = apply or review
-    if (_loop_attr("_static_enabled", _static_enabled)(cfg) and not getattr(cfg, "_auto_step", 0)
+    if (_svc._static_enabled(cfg) and not getattr(cfg, "_auto_step", 0)
             and getattr(cfg, "_static_baseline", None) is None):
         # Standalone ask/chat/eval run: diff the gate against the project as
         # it stands, so pre-existing undefined names are not blamed on this
         # task (the `auto` loop records this per step instead).
-        _loop_attr("_capture_static_baseline", _capture_static_baseline)(root, cfg)
-    if (_loop_attr("_frontend_enabled", _frontend_enabled)(cfg) and not getattr(cfg, "_auto_step", 0)
+        _svc._capture_static_baseline(root, cfg)
+    if (_svc._frontend_enabled(cfg) and not getattr(cfg, "_auto_step", 0)
             and getattr(cfg, "_frontend_baseline", None) is None):
-        _loop_attr("_capture_frontend_baseline", _capture_frontend_baseline)(root, cfg)
+        _svc._capture_frontend_baseline(root, cfg)
     if (getattr(cfg, "interface_lock", True)
             and not getattr(cfg, "_auto_step", 0)
             and getattr(cfg, "_contract_baseline", None) is None):
-        _loop_attr("_capture_contract_baseline", _capture_contract_baseline)(root, cfg)
-    if (_loop_attr("_lang_gates_enabled", _lang_gates_enabled)(cfg)
+        _svc._capture_contract_baseline(root, cfg)
+    if (_svc._lang_gates_enabled(cfg)
             and not getattr(cfg, "_auto_step", 0)
             and getattr(cfg, "_lang_baseline", None) is None):
-        _loop_attr("_capture_lang_baseline", _capture_lang_baseline)(root, cfg)
+        _svc._capture_lang_baseline(root, cfg)
     backup_dir = (workspace.new_backup_dir(root, when, unique=True)
                   if wants_write and cfg.backup else None)
     t_started = time.time()
     usage0 = _snapshot_stats(client)
-    workspace.log_event(root, f"task: {_loop_attr('safe_text', safe_text)(task, cfg)}")
+    workspace.log_event(root, f"task: {_svc.safe_text(task, cfg)}")
     todo_mod.clear(root)          # a fresh checklist per task; auto has PLAN.md
-    pre = _loop_attr("_fire", _fire)(cfg, root, "pre_task", task=task[:500])
+    pre = _svc._fire(cfg, root, "pre_task", task=task[:500])
     if pre.denied:
         # ARCH-19: honor a denied pre_task hook by aborting the task instead of
         # discarding the HookResult and running it anyway.
@@ -1417,7 +1415,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
     # its mutations used to bypass post-edit verification entirely.
     gather_mut = list(getattr(cfg, "_task_mutations", None) or ())
     gather_refused = list(getattr(cfg, "_task_refusals", None) or ())
-    gather_gate = (_loop_attr("_lsp_gate_begin", _lsp_gate_begin)(root, cfg, gather_mut, written=True)
+    gather_gate = (_svc._lsp_gate_begin(root, cfg, gather_mut, written=True)
                    if gather_mut else None)
     tests_ok = None
     tests_preexisting_only = False
@@ -1450,7 +1448,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
         reply itself was not already an honest "no changes" declaration."""
         nonlocal fabricated, fabricated_only
         fabricated = True
-        if _loop_attr("_is_noop", _is_noop)(text):
+        if _svc._is_noop(text):
             return text
         fabricated_only = True
         return (text.rstrip() + "\n\n[No changes: every edit block in the "
@@ -1465,16 +1463,16 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
         # half-written batch.
         raw_reply = agent.answer(task, gathered, system=answer_system)
         edit_files = _structured_files(raw_reply)
-        pre = _loop_attr("_fire", _fire)(cfg, root, "pre_edit", files=edit_files, task=task[:300])
+        pre = _svc._fire(cfg, root, "pre_edit", files=edit_files, task=task[:300])
         baseline_tests = None
         if apply and not review and edit_files and getattr(
                 cfg, "verify_tests", False) \
                 and (getattr(cfg, "allow_shell", False)
-                     or _loop_attr("_test_run_consent", _test_run_consent)(cfg)):
-            baseline_tests = _loop_attr("_run_tests", _run_tests)(_baseline_index(idx, root), cfg, edit_files)
-            _loop_attr("_note_baseline_lesson_run", _note_baseline_lesson_run)(root, cfg, baseline_tests)
+                     or _svc._test_run_consent(cfg)):
+            baseline_tests = _svc._run_tests(_baseline_index(idx, root), cfg, edit_files)
+            _svc._note_baseline_lesson_run(root, cfg, baseline_tests)
         if apply and not review:
-            _loop_attr("_capture_dom_baseline", _capture_dom_baseline)(root, cfg, edit_files)
+            _svc._capture_dom_baseline(root, cfg, edit_files)
         if pre.denied:
             print(f"  [edits blocked by a pre_edit hook: {pre.message}]",
                   file=sys.stderr)
@@ -1482,23 +1480,23 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                                         f"{pre.message}") for f in edit_files]
             reply = raw_reply
         else:
-            lsp_gate = (_loop_attr("_lsp_gate_begin", _lsp_gate_begin)(root, cfg, edit_files)
+            lsp_gate = (_svc._lsp_gate_begin(root, cfg, edit_files)
                         if apply and not review and edit_files else None)
             results, reply = agent.apply(
                 raw_reply, dry_run=review or not apply, task=task,
                 gathered=gathered, backup_dir=None if review else backup_dir)
             if apply and not review and (
                     any(r.ok for r in results) or gather_mut):
-                _post = _loop_attr("_fire", _fire)(cfg, root, "post_edit",
+                _post = _svc._fire(cfg, root, "post_edit",
                       files=sorted({r.file for r in results if r.ok}
                                    | set(gather_mut)))
                 results, reply, tests_ok, tests_preexisting_only = \
-                    _loop_attr("_post_edit_tests", _post_edit_tests)(
+                    _svc._post_edit_tests(
                         root, cfg, agent, idx, task, results, reply,
                         backup_dir, baseline_tests,
                         sorted(set(edit_files) | set(gather_mut)),
                         collect=findings,
-                        lsp=_loop_attr("_lsp_gate_settle", _lsp_gate_settle)(
+                        lsp=_svc._lsp_gate_settle(
                             root, cfg,
                             lsp_gate if any(r.ok for r in results) else None,
                             gather_gate))
@@ -1509,14 +1507,14 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
         # after the last hunk, exactly like the ordinary apply path.
         edit_files = sorted({
             fileio_norm(i.get("file", "")) for i in intents if i.get("file")})
-        pre = _loop_attr("_fire", _fire)(cfg, root, "pre_edit", files=edit_files, task=task[:300])
+        pre = _svc._fire(cfg, root, "pre_edit", files=edit_files, task=task[:300])
         baseline_tests = None
         if edit_files and getattr(cfg, "verify_tests", False) \
                 and (getattr(cfg, "allow_shell", False)
-                     or _loop_attr("_test_run_consent", _test_run_consent)(cfg)):
-            baseline_tests = _loop_attr("_run_tests", _run_tests)(_baseline_index(idx, root), cfg, edit_files)
-            _loop_attr("_note_baseline_lesson_run", _note_baseline_lesson_run)(root, cfg, baseline_tests)
-        _loop_attr("_capture_dom_baseline", _capture_dom_baseline)(root, cfg, edit_files)
+                     or _svc._test_run_consent(cfg)):
+            baseline_tests = _svc._run_tests(_baseline_index(idx, root), cfg, edit_files)
+            _svc._note_baseline_lesson_run(root, cfg, baseline_tests)
+        _svc._capture_dom_baseline(root, cfg, edit_files)
         lint_baseline: dict = {}
         if getattr(cfg, "post_edit_check", True):
             try:
@@ -1531,7 +1529,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                                         f"{pre.message}") for f in edit_files]
             reply = raw_reply = ""
         else:
-            lsp_gate = _loop_attr("_lsp_gate_begin", _lsp_gate_begin)(root, cfg, edit_files)
+            lsp_gate = _svc._lsp_gate_begin(root, cfg, edit_files)
             results, reply, findings = agent.apply_edit_intents(
                 task, gathered, intents, backup_dir=backup_dir,
                 verbose=True)
@@ -1547,7 +1545,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                     root, f"incremental batch PARTIALLY applied: {landed} of "
                           f"{len(results)} block(s) landed; not applied: "
                           f"{missing}", "WARN")
-            lsp_items = _loop_attr("_lsp_gate_settle", _lsp_gate_settle)(
+            lsp_items = _svc._lsp_gate_settle(
                 root, cfg, lsp_gate if any(r.ok for r in results) else None,
                 gather_gate)
             findings = verify_mod.dedupe_findings(list(findings))
@@ -1555,15 +1553,15 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                 workspace.log_event(root, f"verify: {f.render()}",
                                     "WARN" if f.severity == "warn" else "ERROR")
             if any(r.ok for r in results) or gather_mut:
-                _post = _loop_attr("_fire", _fire)(cfg, root, "post_edit",
+                _post = _svc._fire(cfg, root, "post_edit",
                       files=sorted({r.file for r in results if r.ok}
                                    | set(gather_mut)))
-                results, reply, tests_ok, tests_preexisting_only = _loop_attr("_post_edit_tests", _post_edit_tests)(
+                results, reply, tests_ok, tests_preexisting_only = _svc._post_edit_tests(
                     root, cfg, agent, idx, task, results, reply,
                     backup_dir, baseline_tests,
                     sorted(set(edit_files) | set(gather_mut)),
                     collect=findings, lsp=lsp_items)
-                results, reply = _loop_attr("_post_edit_lint_incremental", _post_edit_lint_incremental)(
+                results, reply = _svc._post_edit_lint_incremental(
                     root, cfg, agent, task, results, reply, backup_dir,
                     lint_baseline)
                 reply = _attach_post_edit_context(reply, _post)
@@ -1617,16 +1615,16 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
             results, reply = [], raw_reply
         else:
             edit_files = sorted({e.file for e in parse_edits(raw_reply)})
-            pre = _loop_attr("_fire", _fire)(cfg, root, "pre_edit", files=edit_files, task=task[:300])
+            pre = _svc._fire(cfg, root, "pre_edit", files=edit_files, task=task[:300])
             baseline_tests = None
             if apply and not review and edit_files and getattr(
                     cfg, "verify_tests", False) \
                     and (getattr(cfg, "allow_shell", False)
-                         or _loop_attr("_test_run_consent", _test_run_consent)(cfg)):
-                baseline_tests = _loop_attr("_run_tests", _run_tests)(_baseline_index(idx, root), cfg, edit_files)
-                _loop_attr("_note_baseline_lesson_run", _note_baseline_lesson_run)(root, cfg, baseline_tests)
+                         or _svc._test_run_consent(cfg)):
+                baseline_tests = _svc._run_tests(_baseline_index(idx, root), cfg, edit_files)
+                _svc._note_baseline_lesson_run(root, cfg, baseline_tests)
             if apply and not review:
-                _loop_attr("_capture_dom_baseline", _capture_dom_baseline)(root, cfg, edit_files)
+                _svc._capture_dom_baseline(root, cfg, edit_files)
             if pre.denied:
                 print(f"  [edits blocked by a pre_edit hook: {pre.message}]",
                       file=sys.stderr)
@@ -1635,7 +1633,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                            for f in edit_files]
                 reply = raw_reply
             else:
-                lsp_gate = (_loop_attr("_lsp_gate_begin", _lsp_gate_begin)(root, cfg, edit_files)
+                lsp_gate = (_svc._lsp_gate_begin(root, cfg, edit_files)
                             if apply and not review and edit_files else None)
                 results, reply = agent.apply(
                     raw_reply, dry_run=review or not apply, task=task,
@@ -1668,15 +1666,15 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                         set(edit_files) | {r.file for r in results if r.file})
                 if apply and not review and (
                         any(r.ok for r in results) or gather_mut):
-                    _post = _loop_attr("_fire", _fire)(cfg, root, "post_edit",
+                    _post = _svc._fire(cfg, root, "post_edit",
                           files=sorted({r.file for r in results if r.ok}
                                        | set(gather_mut)))
-                    results, reply, tests_ok, tests_preexisting_only = _loop_attr("_post_edit_tests", _post_edit_tests)(
+                    results, reply, tests_ok, tests_preexisting_only = _svc._post_edit_tests(
                         root, cfg, agent, idx, task, results, reply,
                         backup_dir, baseline_tests,
                         sorted(set(edit_files) | set(gather_mut)),
                         collect=findings,
-                        lsp=_loop_attr("_lsp_gate_settle", _lsp_gate_settle)(
+                        lsp=_svc._lsp_gate_settle(
                             root, cfg,
                             lsp_gate if any(r.ok for r in results) else None,
                             gather_gate))
@@ -1692,7 +1690,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                                           f"refusal to edit", "WARN")
                 reply = _mark_fabricated(reply)
     if not incremental and not structured and not results \
-            and not _loop_attr("_is_noop", _is_noop)(reply) \
+            and not _svc._is_noop(reply) \
             and not contradicted and not gather_mut:
         # Zero edit blocks: one bounded recovery (honour read tool-calls or
         # re-ask with the edit protocol). Skipped for no-op replies ("already
@@ -1700,7 +1698,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
         # and for gather-only runs: the mutation ledger proves the work
         # landed during the lookup phase, so pressing the reply for "real"
         # blocks would only invite fabricated no-ops.
-        rec = _loop_attr("_recover_no_edit_reply", _recover_no_edit_reply)(
+        rec = _svc._recover_no_edit_reply(
             root, agent, task, gathered, reply,
             dry_run=review or not apply,
             backup_dir=None if review else backup_dir,
@@ -1713,9 +1711,9 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                 if apply and not review:
                     # The recovered reply applied edits on its own path; run
                     # the same post-edit test evidence the main apply gets.
-                    _post = _loop_attr("_fire", _fire)(cfg, root, "post_edit",
+                    _post = _svc._fire(cfg, root, "post_edit",
                           files=sorted({r.file for r in results if r.ok}))
-                    results, reply, tests_ok, tests_preexisting_only = _loop_attr("_post_edit_tests", _post_edit_tests)(
+                    results, reply, tests_ok, tests_preexisting_only = _svc._post_edit_tests(
                         root, cfg, agent, idx, task, results, reply,
                         backup_dir, None,
                         sorted({e.file for e in parse_edits(reply)}),
@@ -1736,7 +1734,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
             reply = _mark_fabricated(reply)
     if (not incremental and not structured and not results
             and not contradicted and not fabricated
-            and not _loop_attr("_is_noop", _is_noop)(reply) and not gather_mut):
+            and not _svc._is_noop(reply) and not gather_mut):
         # A "no changes" declaration is a decision, not a parse failure, and
         # a gather-only run wrote its changes with tool actions instead of
         # blocks -- neither belongs in the log as an ERROR.
@@ -1771,7 +1769,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                   f"guard: {', '.join(gather_refused[:8])}", "ERROR")
         if atomic_edits_enabled(cfg):
             if backup_dir is not None:
-                idx = _loop_attr("_restore_backups", _restore_backups)(root, cfg, backup_dir, idx)
+                idx = _svc._restore_backups(root, cfg, backup_dir, idx)
                 results = [Result(False, r.file, "rolled back: a write in this "
                                   "task was refused (atomic_edits)")
                            for r in results]
@@ -1790,12 +1788,12 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
     if review:
         if not parse_edits(reply):
             print("\n  The model proposed no edits.", file=sys.stderr)
-        results = _loop_attr("_review", _review)(root, results, task, cfg, backup_dir, when,
+        results = _svc._review(root, results, task, cfg, backup_dir, when,
                           clauses=clauses, clause_texts=clause_texts)
         applied = any(r.ok and "applied" in r.message for r in results)
         settled = applied
     else:
-        _loop_attr("_report", _report)(results, dry_run=not apply)
+        _svc._report(results, dry_run=not apply)
         # WP-8103: `applied` is strictly "at least one edit Result.ok" --
         # NOT "apply mode was on" and NOT "a gather-phase write landed". A
         # run whose every block failed wrote nothing (BUG-212); a run whose
@@ -1807,7 +1805,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
         settled = bool(apply and (any(r.ok for r in results) or gather_mut))
         no_change_needed = bool(
             apply and not settled
-            and _loop_attr("_is_noop", _is_noop)(reply))
+            and _svc._is_noop(reply))
         if apply and results and not settled:
             print(f"\n[NOTHING APPLIED: all {len(results)} edit target(s) "
                   "failed; zero files were changed]", file=sys.stderr)
@@ -1856,11 +1854,11 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
     steps_log = list(getattr(agent, "steps_log", []) or [])
     session = None
     if cfg.log_sessions:
-        session = workspace.write_session(root, _loop_attr("safe_text", safe_text)(task, cfg),
+        session = workspace.write_session(root, _svc.safe_text(task, cfg),
                                           steps_log,
-                                          _loop_attr("safe_text", safe_text)(reply, cfg), results,
+                                          _svc.safe_text(reply, cfg), results,
                                           backup_dir, when,
-                                          raw_reply=_loop_attr("safe_text", safe_text)(raw_reply, cfg)
+                                          raw_reply=_svc.safe_text(raw_reply, cfg)
                                           if truncated else None)
         print(f"[session: {session.relative_to(root)}]", file=sys.stderr)
     stats = _task_stats(client, usage0, t_started)
@@ -1893,13 +1891,13 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                  if stats.get("cache_write_tokens") else "")
               + (f", ${stats['cost']:.4f}" if stats.get("cost") else "")
               + f", {stats['seconds']:.0f}s]", file=sys.stderr)
-    _loop_attr("_fire", _fire)(cfg, root, "post_task", task=task[:300], applied=applied,
+    _svc._fire(cfg, root, "post_task", task=task[:300], applied=applied,
           files=changed, ok=ok_n, failed=len(results) - ok_n)
-    _loop_attr("_journal_append", _journal_append)(cfg, "step", steps=len(steps_log),
-                    title=_loop_attr("_task_title", _task_title)(task)[:200])
+    _svc._journal_append(cfg, "step", steps=len(steps_log),
+                    title=_svc._task_title(task)[:200])
     if changed:
-        _loop_attr("_journal_append", _journal_append)(cfg, "edit", files=changed[:200])
-    _loop_attr("_journal_append", _journal_append)(cfg, "model_call", calls=int(stats.get("calls") or 0))
+        _svc._journal_append(cfg, "edit", files=changed[:200])
+    _svc._journal_append(cfg, "model_call", calls=int(stats.get("calls") or 0))
     return TaskResult(results, reply, applied, changed, idx, session,
                       steps_log, fabricated=fabricated_only,
                       backup_dir=backup_dir,
@@ -1933,3 +1931,54 @@ __all__ = [
     "_INFORMATIONAL_TASK_RE", "_EDIT_INTENT_RE", "_INTERLEAVED_CALL_FLOOR",
     "_INTERLEAVED_LIVE_TOOLS",
 ]
+
+
+# ARCH-24: explicit LoopServices DI (replaces the scattered
+# _loop_attr/_agent_attr sys.modules lookups).
+_svc = LoopServices()
+_svc.register("_cancel_requested", _cancel_requested)
+_svc.register("_capture_contract_baseline", _capture_contract_baseline)
+_svc.register("_capture_dom_baseline", _capture_dom_baseline)
+_svc.register("_capture_frontend_baseline", _capture_frontend_baseline)
+_svc.register("_capture_lang_baseline", _capture_lang_baseline)
+_svc.register("_capture_static_baseline", _capture_static_baseline)
+_svc.register("_checkpoint_task", _checkpoint_task)
+_svc.register("_emit_model_swap", _emit_model_swap)
+_svc.register("_emit_run_cancelled", _emit_run_cancelled)
+_svc.register("_fire", _fire)
+_svc.register("_frontend_enabled", _frontend_enabled)
+_svc.register("_hybrid_evict", _hybrid_evict)
+_svc.register("_hybrid_finish", _hybrid_finish)
+_svc.register("_hybrid_stage1", _hybrid_stage1)
+_svc.register("_infer_task_checks", _infer_task_checks)
+_svc.register("_is_noop", _is_noop)
+_svc.register("_is_verification_task", _is_verification_task)
+_svc.register("_journal_append", _journal_append)
+_svc.register("_journal_close", _journal_close)
+_svc.register("_journal_open", _journal_open)
+_svc.register("_lang_gates_enabled", _lang_gates_enabled)
+_svc.register("_lsp_gate_begin", _lsp_gate_begin)
+_svc.register("_lsp_gate_settle", _lsp_gate_settle)
+_svc.register("_note_baseline_lesson_run", _note_baseline_lesson_run)
+_svc.register("_policy_denied", _policy_denied)
+_svc.register("_post_edit_lint_incremental", _post_edit_lint_incremental)
+_svc.register("_post_edit_tests", _post_edit_tests)
+_svc.register("_recover_atomic", _recover_atomic)
+_svc.register("_recover_no_edit_reply", _recover_no_edit_reply)
+_svc.register("_report", _report)
+_svc.register("_restore_backups", _restore_backups)
+_svc.register("_restore_task_checks", _restore_task_checks)
+_svc.register("_review", _review)
+_svc.register("_rollback_attempt", _rollback_attempt)
+_svc.register("_run_interleaved_task", _run_interleaved_task)
+_svc.register("_run_ladder", _run_ladder)
+_svc.register("_run_task_once", _run_task_once)
+_svc.register("_run_tests", _run_tests)
+_svc.register("_specialist_route", _specialist_route)
+_svc.register("_specialist_zero_edit_fallback", _specialist_zero_edit_fallback)
+_svc.register("_static_enabled", _static_enabled)
+_svc.register("_suggest_escalation", _suggest_escalation)
+_svc.register("_task_title", _task_title)
+_svc.register("_test_run_consent", _test_run_consent)
+_svc.register("hybrid_active", hybrid_active)
+_svc.register("safe_text", safe_text)

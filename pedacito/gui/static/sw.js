@@ -10,6 +10,9 @@ const SHELL = [
   '/',
   '/index.html',
   '/app.css',
+  '/styles/components.css',
+  '/styles/themes.css',
+  '/styles/workspace.css',
   '/app.js',
   '/settings.js',
   '/theme.js',
@@ -20,6 +23,7 @@ const SHELL = [
   '/views/benchmarks.js',
   '/views/campaign.js',
   '/views/chat.js',
+  '/views/dialogs.js',
   '/views/file_viewer.js',
   '/views/help.js',
   '/views/index_scope.js',
@@ -31,7 +35,11 @@ const SHELL = [
   '/views/runner_drawer.js',
   '/views/security.js',
   '/views/sessions.js',
+  '/views/settings_mcp.js',
+  '/views/settings_providers.js',
+  '/views/themes.js',
   '/views/trace.js',
+  '/views/workspace.js',
 ];
 
 self.addEventListener('install', (event) => {

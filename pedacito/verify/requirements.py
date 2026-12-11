@@ -1,0 +1,2192 @@
+from __future__ import annotations
+
+import copy
+
+import re
+
+from dataclasses import dataclass
+
+from pathlib import Path
+
+from .. import fileio
+
+from .common import (Finding, _edit_evidence_text, _prose, _same_file, _spans_overlap)
+from dataclasses import field
+# ----------------------------------------------------- requirement ledger
+_REQ_SPLIT_RE = re.compile(
+    r"(?:\n\s*(?:[-*]|\d+[.)])\s+|;\s+|\.\s+(?=[A-Z])|,?\s+and then\s+|"
+    r",?\s+and\s+(?=(?:also\s+)?(?:add|make|fix|update|change|remove|rename|"
+    r"create|write|ensure|check|handle|support|use|return|move|delete|"
+    r"implement|show|print|log|replace|restyle|redesign|style|insert|"
+    r"position|reorder|align|center|swap|convert|keep|preserve)\b)|"
+    r",?\s+then\s+)", re.IGNORECASE)
+
+# A comma-separated list of visual edits ("remove X, move Y, add Z") is
+# several requirements even without "and" before each verb. This split only
+# applies to a brief that already looks like page/layout work or quotes the
+# exact copy; without that signal a compound code sentence ("..., pass
+# onPlay to buildTransport, add presets, and drop...") is ONE requirement.
+_REQ_COMMA_SPLIT_RE = re.compile(
+    r",\s+(?=(?:also\s+)?(?:add|move|remove|replace|restyle|redesign|style|"
+    r"insert|position|reorder|align|center|swap|convert|keep|preserve|"
+    r"make|update|change|edit|modify|create)\b)", re.IGNORECASE)
+_WEB_LAYOUT_TEXT_RE = re.compile(
+    r"\b(?:html|css|stylesheet|website|webpage|web page|landing page|"
+    r"personal site|bio|portfolio|layout|hero|card|theme|styling|restyle|"
+    r"redesign|sub\s*heading|subheading|heading|links?|navbar|footer)\b",
+    re.IGNORECASE)
+
+# A lead-in preamble introduces the list of requirements; it is not R1. The
+# colon-terminated forms were already dropped, but "please implement the
+# following" / "you need to update the app so that" without a colon still ate
+# the first slot and shifted every R-number (consolidated follow-up, item 2).
+# Both a lead-in head AND an introduction tail are required so a real clause
+# ("Fix the button below") is never mistaken for a preamble.
+_PREAMBLE_HEAD_RE = re.compile(
+    r"^(?:in this (?:repository|repo|project|codebase)\b[,:-]?\s*"
+    r"|(?:please|kindly)\b\s*"
+    r"|you (?:need|have|must|should|want) to\b\s*"
+    r"|your task is to\b\s*"
+    r"|(?:we|i) (?:need|want) you to\b\s*)", re.IGNORECASE)
+_PREAMBLE_TAIL_RE = re.compile(
+    r"\b(?:the following|as follows|so that|"
+    r"these (?:changes|requirements|items|steps|tasks))\s*:?\s*$",
+    re.IGNORECASE)
+_PREAMBLE_BARE_RE = re.compile(
+    r"^(?:please\s+|kindly\s+)?(?:implement|do|perform|complete|carry out|"
+    r"make|apply)\s+(?:the following|all of the following|these)\b",
+    re.IGNORECASE)
+
+
+def _strip_lead_preamble(clauses: list[str]) -> list[str]:
+    """Drop leading list-introduction clauses before R-numbering. Only when
+    concrete clauses follow: a lone introduction IS the task."""
+    out = list(clauses)
+    while len(out) > 1:
+        head = out[0].strip()
+        intro = (_PREAMBLE_HEAD_RE.match(head)
+                 and _PREAMBLE_TAIL_RE.search(head)) \
+            or _PREAMBLE_BARE_RE.match(head)
+        if not intro:
+            break
+        out.pop(0)
+    return out
+# A sentence-boundary dot that actually belongs to an abbreviation ("e.g.",
+# "i.e.", "etc.") is not a clause boundary: "handle errors, i.e. Check the
+# inputs" used to split into "...i.e" + "Check the inputs" (consolidated
+# sweep, BUG-204/212). The trailing dot is part of the match, so the prefix
+# up to and including it must end in one of these.
+_REQ_ABBREV_RE = re.compile(
+    r"\b(?:e\.g|i\.e|etc|vs|cf|viz|ibid|Mr|Mrs|Ms|Dr|Prof|approx|No)\.$",
+    re.IGNORECASE)
+
+
+def _split_clauses(text: str) -> list[tuple[str, bool]]:
+    """Split task text at clause boundaries that sit at bracket depth zero,
+    returning ``(clause, hard)`` pairs.
+
+    The old `_REQ_SPLIT_RE.split` cut at every `;` -- including one inside a
+    parenthetical ("(sharps allowed; return null for bad input)"), which
+    became two plan tasks and a phantom coverage clause (BUG-202). Track
+    ()/[]/{} depth and double/back quotes so a boundary inside them is text,
+    not a split point. Single quotes are left alone: apostrophes in prose
+    ("the model's output") are far commoner than single-quoted strings.
+
+    `hard` marks a clause that begins at an explicit bullet/numbered marker
+    (or the very first clause). A bulleted list is the author saying "these
+    are separate requirements", so a hard clause is never merged into the one
+    before it even when its verb is not in our list ("document it in the
+    README"). Only soft-boundary fragments (a `;`, a `.`, an `and then`) are
+    candidates for the verbless-continuation merge."""
+    parts: list[tuple[str, bool]] = []
+    depth = 0
+    quote = ""
+    start = i = 0
+    n = len(text)
+    hard = True                       # the first clause stands on its own
+    # Only a visual/page brief (or one that quotes the exact copy) gets the
+    # comma-separated-imperative split. A code sentence that happens to list
+    # arguments with commas must stay one requirement.
+    allow_comma = bool(_quoted_literals(text)
+                       or _WEB_LAYOUT_TEXT_RE.search(text))
+    while i < n:
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in "\"`":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            m = _REQ_SPLIT_RE.match(text, i)
+            if m is None and allow_comma:
+                m = _REQ_COMMA_SPLIT_RE.match(text, i)
+            if m is not None and m.end() > i:
+                if m.group(0).startswith(".") and \
+                        _REQ_ABBREV_RE.search(text[:m.start() + 1]):
+                    i += 1          # "e.g." / "i.e." -- text, not a boundary
+                    continue
+                parts.append((text[start:m.start()], hard))
+                hard = bool(re.match(r"\n\s*(?:[-*]|\d+[.)])\s+", m.group(0)))
+                i = start = m.end()
+                continue
+        i += 1
+    parts.append((text[start:], hard))
+    return parts
+_VERBS = {"add", "make", "fix", "update", "change", "remove", "rename", "create",
+          "write", "ensure", "check", "handle", "support", "use", "return",
+          "move", "delete", "implement", "show", "print", "log", "should",
+          "must", "also", "please", "when", "with", "that", "this", "into",
+          "from", "have", "make", "need", "the", "and", "for", "all", "any",
+          "each", "every", "not", "does", "will", "would", "then", "than",
+          "your", "our", "its", "are", "can", "get", "set", "new", "old"}
+_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{3,}")
+# An identifier-like term (snake_case, dotted/path, a digit, or camelCase) is
+# the distinctive evidence a clause is about; plain prose words are not. Used
+# to keep the tail of a long compound clause in the ledger (BUG-328) and to
+# attribute a hunk to the clause it actually serves (BUG-305/330).
+_IDENT_TERM_RE = re.compile(r"[_./]|\d|[a-z][A-Z]")
+# Generic words that match almost any edit and must not, on their own, tie a
+# hunk to a clause (the all-to-all provenance of BUG-305/330).
+_GENERIC_TERMS = frozenset({
+    "test", "tests", "testing", "public", "private", "code", "file", "files",
+    "function", "functions", "method", "methods", "class", "classes", "module",
+    "modules", "import", "imports", "export", "exports", "return", "returns",
+    "value", "values", "data", "node", "nodes", "name", "names", "type",
+    "types", "line", "lines", "page", "app", "application", "project",
+    "signature", "signatures", "unit", "units", "npm", "pass", "fail",
+    # Common edit verbs and failure nouns match almost any hunk; on their own
+    # they are not provenance evidence (consolidated sweep, BUG-203/223).
+    "update", "updates", "error", "errors", "fix", "fixes", "change",
+    "changes", "ensure", "ensures", "handle", "handles", "support",
+    "supports", "using", "work", "works", "working",
+})
+
+# Requirement evidence state machine. An edit requirement has to
+# travel UNLOCATED -> LOCATED -> READ -> EDITED -> VERIFIED; an investigation /
+# explain requirement travels UNLOCATED -> (LOCATED) -> READ -> REPORTED. A
+# search/find/outline result supplies LOCATED evidence, a displayed read span
+# supplies READ, a clean patch supplies EDITED/VERIFIED, and prose supplies
+# REPORTED. The tracker is cheap (no model calls) and monotonic.
+REQ_UNLOCATED = "UNLOCATED"
+REQ_LOCATED = "LOCATED"
+REQ_READ = "READ"
+REQ_EDITED = "EDITED"
+REQ_VERIFIED = "VERIFIED"
+REQ_REPORTED = "REPORTED"
+
+# Short aliases so callers can spell a state the way the plan does.
+UNLOCATED = REQ_UNLOCATED
+LOCATED = REQ_LOCATED
+READ = REQ_READ
+EDITED = REQ_EDITED
+VERIFIED = REQ_VERIFIED
+REPORTED = REQ_REPORTED
+
+_REQ_ORDER = {
+    REQ_UNLOCATED: 0, REQ_LOCATED: 1, REQ_READ: 2,
+    REQ_EDITED: 3, REQ_REPORTED: 3, REQ_VERIFIED: 4,
+}
+_REQ_EDIT_RE = re.compile(
+    r"\b(?:add|make|fix|update|change|remove|rename|create|write|ensure|"
+    r"handle|support|use|return|move|delete|implement|refactor|replace|"
+    r"edit|modify|adjust|correct|bump|upgrade|migrate|introduce|apply|"
+    r"keep|allow|accept|raise|lower|increase|decrease|reduce|extend|"
+    r"prevent|avoid|guard|validate|normalize|normalise|convert|switch|"
+    r"wire|hook|register|append|insert|set)\b", re.IGNORECASE)
+_REQ_REPORT_RE = re.compile(
+    r"\b(?:explain|describe|summari[sz]e|investigate|trace|find|locate|"
+    r"identify|report|why|how|what|where|which|who|tell|show|list|answer|"
+    r"determine|clarify|review|audit)\b|\?", re.IGNORECASE)
+_REQ_LOCATION_RE = re.compile(
+    r"(?<![\w/.-])([A-Za-z0-9_./\\-]+\.[A-Za-z0-9_]{1,8}):(\d+)"
+    r"(?:-(\d+))?")
+
+# Literal text the task asks to insert, remove or replace. Double quotes and
+# backticks are unambiguous; single quotes are only a literal when they wrap
+# a phrase (so an apostrophe in "Here's" is never mistaken for a delimiter).
+_QUOTED_LITERAL_RES = (
+    re.compile(r'"([^"\n]{2,300})"'),
+    re.compile(r"`([^`\n]{2,300})`"),
+    re.compile(r"(?<![\w])'([^'\n]{3,300})'(?![\w])"),
+)
+_REMOVE_LITERAL_RE = re.compile(
+    # "replace X with \"Y\"" INSERTS Y; only a genuine removal verb makes the
+    # quoted copy something that must be GONE from the final page.
+    r"\b(?:remove|delete|drop|erase|omit|take out|get rid of)\b",
+    re.IGNORECASE)
+
+
+def _quoted_literals(text: str) -> list[str]:
+    """Every literal quoted in `text`, in order, without duplicates.
+
+    A multi-clause layout brief carries its exact copy in quotes ("Here's a
+    bit about me...", "Our Mission"). Those are the only parts of the request
+    that can be checked verbatim against the edited file, so they are kept
+    whole instead of being lost in the generic word bag.
+    """
+    out: list[str] = []
+    for rx in _QUOTED_LITERAL_RES:
+        for m in rx.finditer(text or ""):
+            lit = m.group(1).strip()
+            if len(lit) >= 2 and lit not in out:
+                out.append(lit)
+    return out
+
+
+_REPLACE_VERB_RE = re.compile(r"\breplace\b", re.IGNORECASE)
+_REPLACE_GAP_RE = re.compile(r"^[\s,]*(?:with|by)\b", re.IGNORECASE)
+
+
+def _replace_pairs(text: str) -> tuple[list[str], list[str]]:
+    """The (from, to) quoted copy of every `replace "X" with "Y"` pair.
+
+    Only the explicit "replace" verb qualifies: "change"/"rename" do not
+    say which side is the old copy. The verb must sit OUTSIDE quoted copy,
+    the from-side is the first quote after it and the to-side the next,
+    joined by a short "with"/"by" gap -- so `replace the bio text with
+    "new"` (an unquoted from-side) stays a plain insertion (BUG-009)."""
+    spans: list[tuple[int, int, str]] = []
+    for rx in _QUOTED_LITERAL_RES:
+        for m in rx.finditer(text or ""):
+            lit = m.group(1).strip()
+            if len(lit) >= 2:
+                spans.append((m.start(), m.end(), lit))
+    spans.sort(key=lambda s: (s[0], s[0] - s[1]))
+    ordered: list[tuple[int, int, str]] = []
+    end = -1
+    for s, e, lit in spans:
+        if s >= end:            # a quote inside a wider quoted run is copy
+            ordered.append((s, e, lit))
+            end = e
+    froms: list[str] = []
+    tos: list[str] = []
+    for vm in _REPLACE_VERB_RE.finditer(text or ""):
+        if any(s <= vm.start() < e for s, e, _lit in ordered):
+            continue
+        after = [sp for sp in ordered if sp[0] >= vm.end()]
+        if len(after) < 2:
+            continue
+        (_s1, e1, lit1), (s2, _e2, lit2) = after[0], after[1]
+        gap = text[e1:s2]
+        if lit1 != lit2 and len(gap) <= 40 and _REPLACE_GAP_RE.match(gap):
+            if lit1 not in froms:
+                froms.append(lit1)
+            if lit2 not in tos:
+                tos.append(lit2)
+    return froms, tos
+
+
+def _norm_copy(text: str) -> str:
+    """Quote/whitespace-normalised copy for literal comparison (BUG-002): curly
+    quotes/dashes fold to their ASCII forms and runs of whitespace collapse, so
+    a page carrying ``Here’s`` or a double space still satisfies a clause that
+    quotes ``Here's``. Content words are untouched -- an insertion stays exact
+    (fuzzy stem tolerance remains removal-only)."""
+    folded = (text or "")
+    for a, b in (("\u2018", "'"), ("\u2019", "'"), ("\u201c", '"'),
+                 ("\u201d", '"'), ("\u2013", "-"), ("\u2014", "-"),
+                 ("\u00a0", " ")):
+        folded = folded.replace(a, b)
+    return " ".join(folded.split())
+
+
+def _literal_in(text: str, literal: str) -> bool:
+    """True when `literal` appears in `text` (HTML entities normalised, and
+    quote/whitespace variants folded -- BUG-002)."""
+    if not literal:
+        return False
+    if literal in (text or ""):
+        return True
+    try:
+        import html
+        if literal in html.unescape(text or ""):
+            return True
+    except Exception:
+        pass
+    norm = _norm_copy(literal)
+    return bool(norm) and norm in _norm_copy(text)
+
+
+# A removal clause quotes the copy from memory ("remove the 'lifelong tinker'
+# tagline") while the page carries an inflected, punctuation-shifted form
+# ("Consultant, builder, and lifelong tinkerer."). Exact substring matching
+# declared that removal done with the text still on the page. Token matching
+# tolerates inserted stopwords and a bounded stem difference -- for REMOVAL
+# checks only: an insertion stays exact, so a missing quote is never excused
+# by a near neighbour.
+_COPY_STOPWORDS = frozenset({
+    "a", "an", "and", "the", "of", "or", "to", "in", "on", "at", "by",
+    "for", "with", "as", "is", "it", "its", "be", "been", "am", "are",
+})
+
+
+def _copy_tokens(text: str) -> list[str]:
+    """Lowercased word tokens of `text`, punctuation dropped."""
+    return re.findall(r"[a-z0-9]+", (text or "").lower())
+
+
+def _copy_token_match(a: str, b: str) -> bool:
+    """One literal token against one file token: exact, or a bounded prefix
+    (stem tolerance: "tinker" ~ "tinkerer"). Both must be at least 4 chars
+    and differ by at most 3, so "and" never matches "android"."""
+    if a == b:
+        return True
+    if len(a) < 4 or len(b) < 4 or abs(len(a) - len(b)) > 3:
+        return False
+    return a.startswith(b) or b.startswith(a)
+
+
+def _literal_fuzzy_in(text: str, literal: str) -> bool:
+    """True when `literal`'s content tokens occur in `text` as one contiguous
+    run, tolerating stopwords between them and bounded stem differences.
+    Needs at least two non-stopword literal tokens: a single common word is
+    too weak to call a removal unfinished."""
+    content = [t for t in _copy_tokens(literal) if t not in _COPY_STOPWORDS]
+    if len(content) < 2:
+        return False
+    hay = _copy_tokens(text)
+    width = len(content) + 4
+    for i in range(len(hay)):
+        if not _copy_token_match(content[0], hay[i]):
+            continue
+        j, k = i + 1, 1
+        end = min(i + width, len(hay))
+        while k < len(content) and j < end:
+            if hay[j] in _COPY_STOPWORDS:
+                j += 1
+                continue
+            if _copy_token_match(content[k], hay[j]):
+                k += 1
+                j += 1
+            else:
+                break
+        if k == len(content):
+            return True
+    return False
+
+
+@dataclass
+class Requirement:
+    """One task clause plus the evidence the harness has gathered for it."""
+    text: str
+    terms: list[str]
+    kind: str = "edit"                 # edit | report | constraint
+    state: str = REQ_UNLOCATED
+    anchors: list[tuple] = field(default_factory=list)    # (file, start, end)
+    read_spans: list[tuple] = field(default_factory=list)
+    edit_spans: list[tuple] = field(default_factory=list)
+    # Stable clause id ("R1", "R2", ...) assigned by the task splitter; the
+    # review page uses it to show which clause each file serves (R8).
+    req_id: str = ""
+    # Transient verdict of the last coverage pass: the reply's PROSE addresses
+    # this edit clause but no edit implements it (description is not
+    # implementation). The repair prompt names the gap explicitly.
+    prose_only: bool = False
+    # Exact quoted copy the clause inserts (or asks to remove). Coverage
+    # checks these against the FINAL edited text: ordinary key terms can match
+    # an unrelated neighbor, while the user's literal copy cannot.
+    literals: list[str] = field(default_factory=list)
+    literal_remove: bool = False
+    # The quoted copy a `replace "X" with "Y"` clause swaps OUT (X) and IN
+    # (Y). X must be absent from the final text like a removal; Y must be
+    # present like an insertion. Without this split the coverage pass
+    # demanded the replaced-away copy back and seeded a follow-up that
+    # undid a successful edit (BUG-009).
+    replace_from: list[str] = field(default_factory=list)
+    replace_to: list[str] = field(default_factory=list)
+    # Literals the last coverage pass found missing/present when they should
+    # be the opposite; rendered by check_coverage and the repair prompt.
+    missing_literals: list[str] = field(default_factory=list)
+    # Disk evidence for an unfinished REMOVAL: (rel, line, line_text) for
+    # every line still carrying the quoted copy, so the follow-up names the
+    # exact line to delete instead of re-guessing where it lives.
+    literal_hits: list[tuple] = field(default_factory=list)
+
+    def __post_init__(self):
+        if self.kind not in ("edit", "report", "constraint"):
+            self.kind = "edit"
+        if self.kind == "constraint":
+            # A prohibition has nothing to locate, read or implement; it is
+            # satisfied by not violating it. Park it in a final state so the
+            # gather gate and next_action never chase it (BUG-306).
+            self.state = REQ_REPORTED
+        elif self.state not in _REQ_ORDER:
+            self.state = REQ_UNLOCATED
+        self.terms = list(dict.fromkeys(self.terms))
+
+    @property
+    def is_edit(self) -> bool:
+        return self.kind == "edit"
+
+    @property
+    def final(self) -> bool:
+        if self.kind == "constraint":
+            return True
+        return self.state == (REQ_VERIFIED if self.is_edit else REQ_REPORTED)
+
+    @property
+    def open(self) -> bool:
+        return not self.final
+
+    def add_anchor(self, rel: str, start: int, end: int) -> None:
+        span = (fileio.normalise_rel(rel or ""), int(start or 1),
+                int(end or 0))
+        if span[0] and span not in self.anchors:
+            self.anchors.append(span)
+
+    def add_read(self, rel: str, start: int, end: int) -> None:
+        span = (fileio.normalise_rel(rel or ""), int(start or 1),
+                int(end or 0))
+        if span[0] and span not in self.read_spans:
+            self.read_spans.append(span)
+
+    def add_edit(self, rel: str) -> None:
+        rel = fileio.normalise_rel(rel or "")
+        if rel:
+            span = (rel, 0, 0)
+            if span not in self.edit_spans:
+                self.edit_spans.append(span)
+
+    def literal_must_go(self, lit: str) -> bool:
+        """True when this quoted copy must be ABSENT from the final text:
+        a removal clause's copy, or the from-side of a replace pair. The
+        to-side of a replace stays an insertion even when the same clause
+        also carries a removal verb."""
+        return lit in self.replace_from or (
+            self.literal_remove and lit not in self.replace_to)
+
+    def search_term(self) -> str:
+        """The most specific term to grep/find when this requirement has no
+        located anchor yet (identifiers and file names win over prose)."""
+        generic = {
+            "explain", "describe", "summarize", "summarise", "investigate",
+            "trace", "find", "locate", "identify", "report", "works", "work",
+            "logic", "thing", "things", "stuff", "code", "file", "files",
+            "update", "change", "make", "fix", "add", "new", "old", "the",
+            "and", "for", "with", "that", "this", "into", "from",
+        }
+
+        def rank(t: str):
+            score = len(t)
+            if "_" in t:
+                score += 8
+            if "." in t or "/" in t:
+                score += 6
+            if any(c.isdigit() for c in t):
+                score += 3
+            if t.isupper():
+                score += 2
+            if t.isdigit():
+                score -= 4
+            if t.lower() in generic:
+                score -= 10
+            return score
+        terms = [t for t in self.terms if len(t) >= 3]
+        return max(terms, key=rank) if terms else ""
+
+
+def _term_in(term: str, text: str) -> bool:
+    """Whether `term` appears as a word (or a simple plural stem) in `text`."""
+    term = (term or "").strip().lower()
+    if not term or not text:
+        return False
+    low = text.lower()
+    if re.search(r"(?<![\w])" + re.escape(term) + r"(?![\w])", low):
+        return True
+    stem = term.rstrip("s")
+    return stem != term and bool(
+        re.search(r"(?<![\w])" + re.escape(stem) + r"(?![\w])", low))
+
+
+def _match_score(terms, text: str) -> int:
+    return sum(1 for t in terms or () if _term_in(t, text))
+
+
+def _specific_terms(terms) -> list[str]:
+    """The distinctive terms of a clause: identifier-like or long words, minus
+    generic vocabulary that matches almost any edit. Provenance must rest on
+    these, not on words like `tests`/`public`/`npm` (BUG-305/330).
+
+    A bare number ("4", "16") is NOT distinctive even though `_IDENT_TERM_RE`
+    matches its digit: almost every hunk body contains some number, so letting
+    one tie a hunk to a clause re-created the all-to-all provenance of
+    BUG-204/223 (a theory.js patch claimed the pattern clauses because both
+    mentioned `16`). A term must carry at least one letter to be evidence."""
+    out = []
+    for t in terms or ():
+        low = t.lower()
+        if low in _GENERIC_TERMS:
+            continue
+        if not re.search(r"[A-Za-z]", t):
+            continue
+        if _IDENT_TERM_RE.search(t) or len(t) >= 6:
+            out.append(t)
+    return out
+
+
+def _clause_names_file(text: str, rel: str) -> bool:
+    """Whether the clause explicitly names this file (path or base name)."""
+    if not rel:
+        return False
+    base = rel.rsplit("/", 1)[-1]
+    for name in {rel, base}:
+        if name and re.search(r"(?<![\w])" + re.escape(name) + r"(?![\w])",
+                              text or ""):
+            return True
+    return False
+
+
+# A file-like token ("src/ui.js", "package.json"): the clause scopes itself to
+# named files. The extension must start with a letter so version numbers
+# ("Qwen3.5") are not mistaken for paths.
+_FILE_TOKEN_RE = re.compile(
+    r"(?<![\w])(?:[\w.-]+/)*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7}(?![\w])")
+
+
+# Prose/reference documents are indexed for grep, but a generic term matching
+# one must not pull it into the gather context as an auto-read (BUG-329).
+_REFERENCE_DOC_EXTS = frozenset({".md", ".rst", ".txt", ".adoc", ".org"})
+
+
+def _is_reference_doc(rel: str) -> bool:
+    return "." in (rel or "") and \
+        rel[rel.rfind("."):].lower() in _REFERENCE_DOC_EXTS
+
+
+def _resolve_rel(name: str, index=None) -> str:
+    name = (name or "").strip().strip("`'\"")
+    if not name:
+        return ""
+    if index is not None:
+        try:
+            rel = index.resolve_file(name)
+            if rel:
+                return rel
+        except Exception:
+            pass
+    return fileio.normalise_rel(name)
+
+
+def _anchors_from_text(text: str, index=None) -> list[tuple]:
+    """Exact `file:line` / `file:start-end` anchors in a tool observation."""
+    out: list[tuple] = []
+    seen: set[tuple] = set()
+    for m in _REQ_LOCATION_RE.finditer(text or ""):
+        name = m.group(1)
+        if name.lower().startswith("http"):
+            continue
+        start = int(m.group(2))
+        end = int(m.group(3) or start)
+        if start <= 0 or end < start:
+            continue
+        rel = _resolve_rel(name, index)
+        if not rel:
+            continue
+        span = (rel, start, end)
+        if span not in seen:
+            seen.add(span)
+            out.append(span)
+        if len(out) >= 40:
+            break
+    return out
+
+
+def _clause_kind(clause: str, default: str) -> str:
+    if _REQ_EDIT_RE.search(clause or ""):
+        return "edit"
+    if _REQ_REPORT_RE.search(clause or ""):
+        return "report"
+    return default
+
+
+# A prohibition / preservation clause ("Change nothing else", "do not weaken
+# unrelated tests", "Keep every public signature ...") binds the model but can
+# never produce positive edit evidence. Treating it as an edit requirement made
+# coverage warn that it was "unaddressed" and let R4 seed a pointless follow-up
+# from it (BUG-306). Such clauses are tracked as `constraint`: always final,
+# never a plan step, never a coverage seed, never a provenance badge.
+_CONSTRAINT_HEAD_RE = re.compile(
+    r"^\s*(?:do not|don't|dont|never|avoid|change nothing|no other|"
+    r"without\s+(?:changing|modifying|touching|altering|breaking))\b",
+    re.IGNORECASE)
+_CONSTRAINT_PHRASE_RE = re.compile(
+    r"\b(?:change nothing else|nothing else|leave (?:everything|it|them|the "
+    r"rest) (?:unchanged|alone|untouched|as-is|as is))\b", re.IGNORECASE)
+_CONSTRAINT_KEEP_RE = re.compile(
+    r"^\s*(?:keep|preserve|maintain|leave)\b", re.IGNORECASE)
+_CONSTRAINT_KEEP_MARK_RE = re.compile(
+    r"\b(?:do not|don't|unchanged|untouched|intact|as-is|as is|the same|"
+    r"unmodified|not weaken|no weaker|without (?:changing|weakening))\b",
+    re.IGNORECASE)
+
+
+def _is_constraint_clause(clause: str) -> bool:
+    t = clause or ""
+    if _CONSTRAINT_HEAD_RE.search(t) or _CONSTRAINT_PHRASE_RE.search(t):
+        return True
+    if _CONSTRAINT_KEEP_RE.search(t):
+        rest = _CONSTRAINT_KEEP_RE.sub("", t, count=1)
+        if _CONSTRAINT_KEEP_MARK_RE.search(rest):
+            return True
+    return False
+
+
+# Imperative meta-instructions a model brief or harness prepends are
+# instructions TO the model, not user requirements. They must never become
+# coverage clauses (WP-8103): "use the write action" / "keep all other lines
+# identical" / "ASCII only" used to surface as phantom edit requirements and
+# seed follow-up edits that did nothing but churn the diff.
+_META_INSTRUCTION_RE = re.compile(
+    r"\b(?:"
+    r"use the (?:write|append|move|delete|rename|edit) action"
+    r"|keep all other lines identical"
+    r"|keep (?:everything|all) else (?:unchanged|the same|as-?is)"
+    r"|ascii[ -]?only"
+    r"|plain[ -]?text[ -]?only"
+    r"|no (?:unicode|emoji|emojis|smart[ -]?quotes|non[ -]?ascii)"
+    r"|search/replace"
+    r"|search\s+section|replace\s+section|empty[- ]?search"
+    r"|lines?\s+\d+\s*[-–—]\s*\d+"
+    r"|edit\s+block|emit\s+(?:an?\s+)?edit"
+    r"|anchored\s+search"
+    # B2: how-to-answer / formatting instructions are instructions TO the
+    # model, never required code content. "Write the entire file in one
+    # reply", "around 300 lines", "keep under N lines", "with brief section
+    # comments" used to be mined as content clauses (and seed phantom edits).
+    r"|write the (?:entire|whole|full|complete) file"
+    r"|(?:reply|respond|answer|output|emit) (?:with )?(?:only )?(?:the )?(?:entire|whole|full|complete) file"
+    r"|in (?:one|a single) (?:reply|response|message)"
+    r"|(?:around|about|roughly|approximately)\s*\d+\s*lines?"
+    r"|(?:keep\s+(?:it\s+)?|stay\s+)?(?:under|below|fewer than|less than|at most|no more than)\s*\d+\s*lines?"
+    r"|\d+\s*lines? or (?:fewer|less)"
+    r"|(?:with\s+)?brief (?:section )?comments"
+    # "add comments explaining the algorithm" is CONTENT; only the bare
+    # formatting guidance ("add brief comments", "add section comments") is meta.
+    r"|(?:add|include|use)\s+(?:brief\s+(?:section\s+)?|section\s+)comments"
+    # B2: consume the WHOLE prohibition including its object, so stripping it
+    # leaves no verbless "any other file" fragment to merge into the previous
+    # clause. These lead the shorter `do not modify` / `never modify` forms
+    # below so the full phrase is removed, not just the verb.
+    r"|do\s+not\s+(?:modify|change|touch|edit)\s+(?:any\s+other\s+files?|any\s+existing\s+files?|anything\s+else|everything\s+else|any\s+other\s+file)"
+    r"|never\s+(?:modify|change|touch|edit)\s+(?:any\s+other\s+files?|any\s+existing\s+files?|anything\s+else|everything\s+else)"
+    r"|do\s+not\s+(?:modify|change|touch|edit)"
+    r"|never\s+(?:modify|change|touch|edit)"
+    r")\b", re.IGNORECASE)
+
+
+def strip_meta_instructions(text: str) -> str:
+    """Remove imperative meta-instructions from a task/clause before coverage
+    mining. Returns the text with the instruction phrases gone and any
+    leftover connective punctuation collapsed. A real sentence-final period
+    is PRESERVED, so a task whose clauses carry no meta-instruction comes
+    back byte-identical (the requirement tracker's task identity must not
+    drift from the raw task)."""
+    src = text or ""
+    t = _META_INSTRUCTION_RE.sub("", src)
+    removed = t != src
+    t = re.sub(r"\s{2,}", " ", t)
+    t = re.sub(r"\s*([,;])\s*(?:[,;]\s*)+", r"\1 ", t)
+    t = re.sub(r"\s+([,.;:!?])", r"\1", t)
+    t = re.sub(r"\s*\(\s*\)", " ", t)
+    # A trailing ",." / ";." left by removing a trailing meta-phrase
+    # collapses to just the connector; a real sentence period (not preceded
+    # by a comma/semicolon) is left untouched.
+    t = re.sub(r"([,;])\s*\.\s*$", r"\1", t)
+    if removed:
+        # B2: a removed phrase can orphan its surrounding punctuation
+        # ("Snake. , , . ." / ". Add a score counter."). Collapse the orphan
+        # runs and strip leading/trailing connectors. Guarded by `removed` so
+        # a task with no meta-instruction stays byte-identical.
+        t = re.sub(r"[,;]\s*(?=\.)", "", t)     # ",." / ";." -> "."
+        t = re.sub(r"\.{2,}", ".", t)           # ".." / "..." -> "."
+        t = re.sub(r"^[\s.,;:]+", "", t)        # leading orphan connectors
+        t = re.sub(r"[\s,;]+$", "", t)          # trailing orphan connectors
+    return t.strip(" \t,;")
+
+
+def _is_meta_instruction_clause(clause: str) -> bool:
+    """True when a clause carries ONLY how-to-answer / formatting guidance
+    (B2): once the meta phrases are removed, no content word remains. A
+    prohibition is never meta here -- it stays tracked as a constraint
+    (BUG-306) -- and a clause with real content beside its meta phrases
+    ("Implement the board, around 300 lines") is not pure meta either."""
+    p = str(clause or "").strip()
+    if not p or _is_constraint_clause(p):
+        return False
+    rest = strip_meta_instructions(p)
+    return not re.search(r"[A-Za-z]", rest)
+
+
+# "do not modify game.js" / "never touch styles.css" / "don't change x.md"
+# name files the task forbids changing. These are HARD DENY rules, not
+# allowlist entries: a write to any of them is refused outright (WP-8103).
+# A single deny-path token: a leading alnum/underscore, path chars, an
+# extension. The list form below repeats it across `,` / `and` / `or` so
+# "do not modify src/game.js or package.json" denies BOTH files (CLI-07).
+_DENY_PATH_TOKEN = r"[A-Za-z0-9_][A-Za-z0-9_./\\-]*\.\w{1,8}"
+_DENY_PATH_RE = re.compile(
+    r"\b(?:do not|don'?t|never|avoid)\s+"
+    r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
+    r"overwrite|update|write to)\s+"
+    r"(?P<paths>" + _DENY_PATH_TOKEN +
+    r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*)",
+    re.IGNORECASE)
+
+# "do not modify any existing file" / "never touch an existing file": a
+# stronger blanket rule. Under it, ONLY new files may be written, so every
+# existing file is out of scope for a coverage follow-up, not just the named
+# ones (CLI-07).
+_NO_EXISTING_FILES_RE = re.compile(
+    r"\b(?:do not|don'?t|never|avoid)\s+"
+    r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
+    r"overwrite|update|write to)\s+"
+    r"(?:any|all|every|each|no)\s+"
+    r"(?:existing|current|other|present|pre[- ]existing)\s+files?\b",
+    re.IGNORECASE)
+
+# B10 / R-206: the relative tail can also hang off an explicit deny list --
+# "do not touch src/b.js OR ANY OTHER FILE". The quantifier+adjective shape
+# above cannot see past the named paths, so match the list form separately:
+# the named files stay hard-deny targets, every OTHER existing file is still
+# forbidden, and the task's positive targets are exempt (blanket_exempt_paths).
+_NO_EXISTING_FILES_LIST_TAIL_RE = re.compile(
+    r"\b(?:do not|don'?t|never|avoid)\s+"
+    r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
+    r"overwrite|update|write to)\s+"
+    + _DENY_PATH_TOKEN +
+    r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*"
+    r"\s*(?:,|or|and)\s+"
+    r"(?:(?:any|no|the)?\s*other\s+files?\b|"
+    r"(?:anything|nothing|everything)\s+else\b)",
+    re.IGNORECASE)
+
+
+def deny_paths_from_task(task: str) -> list[str]:
+    """Hard-deny file paths a task forbids modifying. Returns normalised
+    project-relative paths, in first-mention order, deduplicated. A comma/
+    `and`/`or` list ("do not modify src/game.js or package.json") denies every
+    listed file, not just the first (CLI-07)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _DENY_PATH_RE.finditer(task or ""):
+        for fm in _FILE_TOKEN_RE.finditer(m.group("paths")):
+            rel = fileio.normalise_rel(fm.group(0))
+            key = fileio.path_key(rel)
+            if rel and key not in seen:
+                seen.add(key)
+                out.append(rel)
+    return out
+
+
+def _forbids_any_existing_file(task: str) -> bool:
+    """True when the task forbids modifying ANY existing file (a blanket rule),
+    so only fresh creations are in scope for a follow-up (CLI-07). A relative
+    tail on a deny list ("do not touch src/b.js or any other file") counts too
+    (B10 / R-206): the named files are hard-deny targets and every other
+    existing file is forbidden, minus the task's explicit exemptions."""
+    t = task or ""
+    return bool(_NO_EXISTING_FILES_RE.search(t)
+                or _NO_EXISTING_FILES_LIST_TAIL_RE.search(t))
+
+
+# R-102 / F-03a: a blanket "no existing files" rule is often SCOPED, not absolute.
+# Two shapes name the files that stay in scope, and must not be refused:
+#   1. an exception tail on the rule itself -- "do not modify any existing file
+#      OTHER THAN / EXCEPT / APART FROM / BESIDES / EXCLUDING src/main.js";
+#   2. a positive edit scope -- "MODIFY ONLY src/main.js" / "only edit src/x.js".
+# The blanket regex also matches the relative phrase "do not touch any OTHER
+# files" (the adjective list includes `other`), which is a preservation clause
+# meaning "other than the file I am editing", NOT a ban on every existing file.
+# The positive edit scope is what tells the two apart: when the task names the
+# file it wants edited, that file is exempt from the blanket rule.
+_BLANKET_EXCEPTION_RE = re.compile(
+    r"\b(?:other than|except(?:\s+for)?|apart from|besides|excluding|"
+    r"save(?:\s+for)?|with the exception of)\s+"
+    r"(?P<paths>" + _DENY_PATH_TOKEN +
+    r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*)",
+    re.IGNORECASE)
+_POSITIVE_EDIT_SCOPE_RE = re.compile(
+    r"\b(?:(?:modify|edit|change|update|rewrite|alter|touch|work on)\s+only|"
+    r"only\s+(?:modify|edit|change|update|rewrite|alter|touch))\s+"
+    r"(?P<paths>" + _DENY_PATH_TOKEN +
+    r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*)",
+    re.IGNORECASE)
+
+# B10 / R-206: "Do not modify any OTHER file" is a RELATIVE exclusion -- it
+# forbids every existing file EXCEPT the ones the task names as its edit
+# targets, even when those targets sit in an earlier positive sentence
+# ("Update src/sonar.js and tests/sonar.test.js ... Do not modify any other
+# file."). The exception-tail / positive-scope shapes above cannot see that,
+# so under relative wording every explicitly named path outside a hard-deny
+# or preservation clause is exempt. An ABSOLUTE ban ("do not modify any
+# existing file", "only create new files") keeps forbidding ALL existing
+# files and never gains these implicit exemptions.
+_RELATIVE_EXCLUSION_RE = re.compile(
+    r"\b(?:(?:any|no|the)\s+)?other\s+files?\b"
+    r"|\b(?:anything|nothing|everything)\s+else\b",
+    re.IGNORECASE)
+_ABSOLUTE_BAN_RE = re.compile(
+    r"\b(?:do not|don'?t|never|avoid)\s+"
+    r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
+    r"overwrite|update|write to)\s+"
+    r"(?:any|all|every|each|no|an|the)?\s*"
+    r"(?:existing|current|present|pre[- ]existing)\s+files?\b"
+    r"|\b(?:only|just|merely|solely)\s+(?:create|add|write|make|produce)\s+"
+    r"(?:new|fresh|additional)?\s*files?\b",
+    re.IGNORECASE)
+# "leave src/b.js untouched" / "keep src/b.js unchanged": preservation clauses
+# name files that must NOT be edited, so their paths never become exemptions.
+_LEAVE_UNTOUCHED_RE = re.compile(
+    r"\b(?:leave|keep)\s+"
+    r"(?P<paths>" + _DENY_PATH_TOKEN +
+    r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*)\s+"
+    r"(?:untouched|unchanged|alone|as[- ]is|intact|unmodified)\b",
+    re.IGNORECASE)
+
+
+def blanket_exempt_paths(task: str) -> list[str]:
+    """Normalised project-relative paths a blanket "no existing files" rule
+    explicitly leaves in scope (R-102 / F-03a): exception tails ("... other than
+    src/main.js") and positive edit scopes ("Modify only src/main.js"). Under
+    RELATIVE exclusion wording ("any other file", "other files", "anything
+    else") every explicitly named path outside a hard-deny / preservation
+    clause is exempt too (B10 / R-206), so "Update src/a.js. Do not modify any
+    other file." allows src/a.js while still refusing every other existing
+    file. An absolute ban ("any existing file", "only create new files") never
+    gains implicit exemptions. Only meaningful when a blanket rule is present;
+    the caller applies the exemption to the blanket branch alone, so a
+    hard-deny path ("do not modify <path>") is never overridden by it."""
+    task = task or ""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(token: str) -> None:
+        rel = fileio.normalise_rel(token)
+        key = fileio.path_key(rel)
+        if rel and key not in seen:
+            seen.add(key)
+            out.append(rel)
+
+    for rx in (_BLANKET_EXCEPTION_RE, _POSITIVE_EDIT_SCOPE_RE):
+        for m in rx.finditer(task):
+            for fm in _FILE_TOKEN_RE.finditer(m.group("paths")):
+                add(fm.group(0))
+    if _RELATIVE_EXCLUSION_RE.search(task) and not _ABSOLUTE_BAN_RE.search(task):
+        protected = [m.span()
+                     for rx in (_DENY_PATH_RE, _LEAVE_UNTOUCHED_RE)
+                     for m in rx.finditer(task)]
+        for fm in _FILE_TOKEN_RE.finditer(task):
+            if any(fm.start() < b and a < fm.end() for a, b in protected):
+                continue
+            add(fm.group(0))
+    return out
+
+
+def _deny_seed_filter(task: str, root=None):
+    """A `denied(rel)` predicate for coverage follow-up seeding (CLI-07): True
+    for a file matched by "do not modify <path>" (by exact path or bare
+    basename) or, under a blanket rule, any existing file -- so that file is
+    hard-excluded from the follow-up targets. A file the blanket rule explicitly
+    exempts (R-102 / F-03a) stays in scope."""
+    deny_paths = deny_paths_from_task(task)
+    forbid_existing = _forbids_any_existing_file(task)
+    deny_keys = {fileio.path_key(p) for p in deny_paths}
+    deny_bases = {p.rsplit("/", 1)[-1] for p in deny_paths}
+    exempt_keys = {fileio.path_key(p) for p in blanket_exempt_paths(task)}
+    exempt_bases = {p.rsplit("/", 1)[-1].lower()
+                    for p in blanket_exempt_paths(task)}
+
+    def denied(rel: str) -> bool:
+        rel = fileio.normalise_rel(rel or "")
+        if not rel:
+            return False
+        if fileio.path_key(rel) in deny_keys:
+            return True
+        if rel.rsplit("/", 1)[-1] in deny_bases:
+            return True
+        if forbid_existing and root is not None and (Path(root) / rel).is_file():
+            base = rel.rsplit("/", 1)[-1].lower()
+            if fileio.path_key(rel) in exempt_keys or base in exempt_bases:
+                return False
+            return True
+        return False
+
+    return denied
+
+
+def exclude_denied_seeds(seeds, task: str, root=None) -> list:
+    """CLI-07: strip every file reference in coverage seeds that points at a
+    hard-deny path ("do not modify <path>") or, under a "do not modify any
+    existing file" blanket rule, at any existing file. The requirement objects
+    are deep copies (see `_unaddressed`), so mutating their anchor/span/term/
+    hit lists never touches the run's authoritative tracker, and a follow-up
+    target the task forbade editing is never handed to the model."""
+    if not seeds:
+        return list(seeds)
+    deny_paths = deny_paths_from_task(task)
+    if not deny_paths and not _forbids_any_existing_file(task):
+        return list(seeds)
+    denied = _deny_seed_filter(task, root=root)
+    out: list = []
+    for req in seeds:
+        req.anchors = [s for s in req.anchors if not denied(s[0])]
+        req.read_spans = [s for s in req.read_spans if not denied(s[0])]
+        req.edit_spans = [s for s in req.edit_spans if not denied(s[0])]
+        req.literal_hits = [h for h in req.literal_hits if not denied(h[0])]
+        req.terms = [t for t in req.terms if not denied(t)]
+        out.append(req)
+    return out
+
+
+def _clip_clause(p: str, limit: int = 140) -> str:
+    """A requirement line a step can actually read: clipped on a word
+    boundary, never mid-token.
+
+    The old `p[:140]` cut wherever the count landed, so a plan step inherited
+    a title ending "...the restart button must ma" and one 27B run concluded
+    from it that the contract was already satisfied. A clause longer than the
+    limit is a clause the splitter should have opened: keep whole words and
+    mark the cut, so what remains is still a sentence."""
+    if len(p) <= limit:
+        return p
+    head = p[:limit]
+    if " " in head[40:]:                    # only clip when there is a word
+        cut = head.rfind(" ", 40, limit)    # boundary to fall back on
+    else:
+        cut = len(head)
+    clipped = head[:cut].rstrip(" ,;:.-\t")
+    if not clipped:
+        return p[:limit]
+    return clipped + " ..."
+
+
+# Inline-code fragments a task quotes are NOT copy that must appear verbatim
+# in the edited file (CLI-05): a backticked file path (`src/input.js`), an
+# ellipsis snippet (`window.addEventListener("keydown",...)`,
+# `Math.atan2(..., ...)`), or a slash-abbreviated property expression
+# (`event.clientX/clientY`) is code, not a required/forbidden literal
+# substring. Treating it as one produced false coverage warnings and an extra
+# follow-up pass.
+_ELLIPSIS_CODE_RE = re.compile(r"[(),;{}\[\]]|=>")
+_SLASH_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*")
+
+# Prompt edit-format meta-instructions a harness or model brief quotes are
+# instructions TO the model, not copy that must appear in the file (CLI-14):
+# "SEARCH/REPLACE", "LINES N-M", "emit edit block", "do not modify", and the
+# edit-block fence markers. Treated like a code fragment so they never become
+# coverage literals and fire a false "missing copy" warning after `[ok] applied`.
+_EDIT_FORMAT_META_RE = re.compile(
+    r"(?i)(?:search/replace|search\s+section|replace\s+section|"
+    r"empty[- ]?search|lines?\s+\d+\s*[-–—]\s*\d+|edit\s+block|"
+    r"emit\s+(?:an?\s+)?edit|anchored\s+search|"
+    r"do\s+not\s+(?:modify|change|touch|edit)\b|"
+    r"never\s+(?:modify|change|touch|edit)\b|<<<<<<<|=======|>>>>>>>)")
+
+
+def _literal_is_code_fragment(lit: str) -> bool:
+    """True when a quoted literal is inline CODE (or an edit-format meta-
+    instruction) rather than copy to check verbatim. Never used for prose
+    copy: an ellipsis only marks a snippet when code punctuation is present,
+    and a slash only abbreviates a property pair when at least one side is
+    dotted or camelCase (so "and/or" stays)."""
+    lit = (lit or "").strip()
+    if not lit:
+        return True
+    if _EDIT_FORMAT_META_RE.search(lit):
+        return True
+    if ("..." in lit or "\u2026" in lit) and _ELLIPSIS_CODE_RE.search(lit):
+        return True
+    if _FILE_TOKEN_RE.search(lit):
+        return True
+    if "/" in lit:
+        left, _, right = lit.partition("/")
+        left, right = left.strip(), right.strip()
+        if (_SLASH_IDENT_RE.fullmatch(left)
+                and _SLASH_IDENT_RE.fullmatch(right)
+                and any("." in p or re.search(r"[A-Z]", p)
+                        for p in (left, right))):
+            return True
+    return False
+
+
+_CREATE_VERB_RE = re.compile(
+    r"\b(?:create|write|scaffold|generate|add new|make new)\b", re.IGNORECASE)
+
+
+def create_targets(task: str) -> list[str]:
+    """File paths a task explicitly asks to CREATE, not merely edit (TUI-03).
+
+    A plain ``"Create src/levels.js ..."`` brief must frame the new file as a
+    creation (empty SEARCH / ``write`` tool); treating it as a SEARCH/REPLACE
+    against a path that does not exist yet fails with "no edit matched". The
+    helper mines a create-verb within a short window before a file token, so
+    the loop can inject empty-SEARCH guidance and a targeted repair nudge.
+    """
+    out: list[str] = []
+    text = task or ""
+    for m in _FILE_TOKEN_RE.finditer(text):
+        rel = fileio.normalise_rel(m.group(0))
+        if not rel:
+            continue
+        before = text[max(0, m.start() - 48):m.start()]
+        if _CREATE_VERB_RE.search(before):
+            out.append(rel)
+    return list(dict.fromkeys(out))
+
+
+# BUG-002: WP-8511 wraps injected prior-WP handoff summaries in delimited
+# blocks (and a `### Prior Work Package Context` heading). They are HISTORY,
+# not requirements of the current task: mining them produced phantom coverage
+# clauses ("WP-1 created src/old.js ...") and pointless [coverage follow-up]
+# rounds. Strip them BEFORE any coverage clause extraction.
+_HANDOFF_BLOCK_RE = re.compile(
+    r"<!--\s*pedacito:handoff:start\s*-->.*?<!--\s*pedacito:handoff:end\s*-->",
+    re.DOTALL | re.IGNORECASE)
+_PRIOR_WP_HEADING_RE = re.compile(
+    r"(?m)^(#{1,6})[ \t]+Prior Work Package Context[ \t]*$")
+_TASK_MARKER_RE = re.compile(r"\n(?:NEW TASK|CURRENT TASK|TASK)\n")
+
+
+def strip_handoff_context(text: str) -> str:
+    """Remove campaign handoff history from a task before coverage mining
+    (BUG-002): every delimited ``<!-- pedacito:handoff:start --> ...
+    <!-- pedacito:handoff:end -->`` block, plus any bare
+    ``### Prior Work Package Context`` heading section (cut up to the next
+    heading of the same or higher level, the next NEW/CURRENT TASK marker, or
+    the end of the text). The user's own clauses are never touched."""
+    t = _HANDOFF_BLOCK_RE.sub("", text or "")
+    while True:
+        m = _PRIOR_WP_HEADING_RE.search(t)
+        if not m:
+            break
+        level = len(m.group(1))
+        rest = t[m.end():]
+        nxt = re.search(r"(?m)^#{1,%d}[ \t]+\S" % level, rest)
+        marker = _TASK_MARKER_RE.search(rest)
+        cuts = [x.start() for x in (nxt, marker) if x is not None]
+        end = m.end() + min(cuts) if cuts else len(t)
+        t = t[:m.start()] + t[end:]
+    return t
+
+
+# R-102 / F-03c / F-11: the campaign repair loop feeds gate / review-packet /
+# autopsy prose back into the executor's task ("Repair instructions (fix these
+# before anything else):" + the gate's reasons, or a full REVIEW PACKET
+# rendering). That prose is verification FAILURE output, not the user's brief:
+# its section headings (CHECKPOINT DIFF, AUTOPSY, VERIFY FINDINGS, ...) and JSON
+# telemetry ("schema_rejection", "incomplete": true) can never appear in the
+# edited source file, so mining them as coverage clauses produced impossible
+# "required literal" warnings and a repair loop that could never go green.
+# These markers start a gate-context region; everything from the earliest one
+# to the next user-task marker (or the end) is harness prose, stripped before
+# any coverage clause extraction. A standalone section heading must occupy its
+# own line so a user clause that merely mentions the words ("add a TEST OUTPUT
+# panel") is never cut.
+_GATE_SECTION_HEADINGS = (
+    "CHANGED FILES", "CHECKPOINT DIFF", "GIT DIFF", "VERIFY FINDINGS",
+    "LANG GATES", "LSP DIAGNOSTICS", "TEST OUTPUT", "AUTOPSY", "TELEMETRY",
+    "PERF BUDGET DELTA",
+)
+_GATE_CONTEXT_RES = (
+    re.compile(r"(?m)^REVIEW PACKET\b"),
+    re.compile(r"(?m)^TRACEBACK REPAIR PACKET\b"),
+    re.compile(r"(?m)^Repair instructions \(fix these before anything else\):"),
+    re.compile(r"(?m)^Gate reasons:[ \t]*$"),
+    re.compile(r"(?m)^Required fixes:[ \t]*$"),
+    re.compile(r"(?m)^(?:" + "|".join(_GATE_SECTION_HEADINGS) + r")[ \t]*$"),
+    re.compile(r"(?m)^[ \t]*[-*][ \t]+(?:" + "|".join(_GATE_SECTION_HEADINGS)
+               + r")\b"),
+)
+
+
+# R-406: a rejected review gate stashes its decision on the WP's micro-facts
+# and the campaign renders it into the task as a "- gate_decision: {...}"
+# bullet (str(dict) repr or JSON, sometimes pretty-printed across lines); the
+# fail-closed reason ("Review gate returned unparseable verdict; ...") and
+# bare "profile_used:" / "token_usage:" telemetry lines can ride along too.
+# That telemetry sits MID-task, between user clauses: the section markers
+# above never match it, and a region cut from it would swallow the user's
+# trailing clauses. So it is removed line-by-line instead -- a gate_decision /
+# profile_used / token_usage line takes its whole balanced {...} payload with
+# it, a "Review gate returned ..." reason line goes whole. Keys are anchored
+# to the start of their line (after an optional bullet / quote) so user prose
+# that merely mentions the words stays byte-identical.
+_GATE_TELEMETRY_LINE_RE = re.compile(
+    r"(?m)^[ \t]*(?:[-*][ \t]+)?[\"']?"
+    r"(?:gate_decision|profile_used|token_usage)[\"']?[ \t]*:")
+_REVIEW_GATE_PROSE_RE = re.compile(
+    r"(?m)^[ \t]*(?:[-*][ \t]+)?Review gate returned\b[^\n]*")
+# The campaign's "Micro-facts:" header is scaffolding for the telemetry
+# bullets. Once stripping empties the section the orphaned header must go
+# too: it is a verb-less soft clause, so the fragment merger would glue it
+# onto the user's last clause and the colon filter would then eat that whole
+# clause. Only matched after a telemetry removal (never on a clean task).
+_ORPHAN_MICRO_FACTS_RE = re.compile(
+    r"(?m)^Micro-facts:[ \t]*(?:\n(?:[ \t]*\n)*(?![ \t]*[-*][ \t])|\Z)")
+
+
+def _gate_payload_end(text: str, start: int) -> int:
+    """The index just past the balanced ``{...}`` payload at ``text[start]``.
+
+    Quote-aware (JSON double quotes / repr single quotes, backslash escapes)
+    so a brace inside a string value never closes the block early. A payload
+    truncated by the packet budget (no closing brace) is consumed up to the
+    next NEW/CURRENT/TASK marker or the end of the text -- never into the
+    user's next task."""
+    depth = 0
+    quote = ""
+    esc = False
+    i = start
+    while i < len(text):
+        c = text[i]
+        if quote:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == quote:
+                quote = ""
+        elif c in "\"'":
+            quote = c
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        elif c == "\n" and _TASK_MARKER_RE.match(text, i):
+            return i
+        i += 1
+    return len(text)
+
+
+def _gate_line_end(text: str, pos: int) -> int:
+    """The end of the line at ``pos`` including its newline -- except a
+    newline that opens a NEW/CURRENT/TASK marker, which stays intact."""
+    nl = text.find("\n", pos)
+    if nl == -1:
+        return len(text)
+    if _TASK_MARKER_RE.match(text, nl):
+        return nl
+    return nl + 1
+
+
+def _strip_gate_telemetry(text: str) -> str:
+    """R-406: remove gate-decision / telemetry lines (with their balanced
+    JSON payloads) and bare "Review gate returned ..." reason prose, line by
+    line. Text carrying no gate telemetry comes back byte-identical."""
+    t = text or ""
+    removed = False
+    while True:
+        m = _GATE_TELEMETRY_LINE_RE.search(t)
+        if m is None:
+            break
+        removed = True
+        after = t[m.end():]
+        payload = after.lstrip(" \t")
+        if payload.startswith("{"):
+            off = m.end() + (len(after) - len(payload))
+            end = _gate_line_end(t, _gate_payload_end(t, off))
+        else:
+            end = _gate_line_end(t, m.end())
+        t = t[:m.start()] + t[end:]
+    while True:
+        m = _REVIEW_GATE_PROSE_RE.search(t)
+        if m is None:
+            break
+        removed = True
+        t = t[:m.start()] + t[_gate_line_end(t, m.end()):]
+    if removed:
+        # An emptied "Micro-facts:" header is scaffolding for the telemetry
+        # we just removed -- drop it before it can eat the user's last clause.
+        t = _ORPHAN_MICRO_FACTS_RE.sub("", t)
+        # A removed line can orphan a blank run; collapse it and trim the
+        # seam, guarded so a clean task never drifts.
+        t = re.sub(r"\n{3,}", "\n\n", t).rstrip()
+    return t
+
+
+def strip_review_packet_context(text: str) -> str:
+    """Remove gate / review-packet / autopsy prose from a task before coverage
+    mining (R-102 / F-03c / F-11). Cuts from the earliest gate-context marker
+    (a REVIEW PACKET / TRACEBACK REPAIR PACKET rendering, the campaign repair
+    lead-in, a "Gate reasons:" / "Required fixes:" block, or a standalone gate
+    section heading / telemetry bullet) to the next NEW/CURRENT/TASK marker or
+    the end of the text. R-406: gate_decision JSON blocks and "Review gate
+    returned ..." / profile_used / token_usage telemetry lines are removed
+    line-by-line first -- they sit mid-task, so the surrounding user clauses
+    survive. The user's own clauses above the gate context are never touched,
+    and a clean task comes back byte-identical."""
+    t = _strip_gate_telemetry(text or "")
+    cut = len(t)
+    for rx in _GATE_CONTEXT_RES:
+        m = rx.search(t)
+        if m is not None:
+            cut = min(cut, m.start())
+    if cut == len(t):
+        return t
+    rest = t[cut:]
+    marker = _TASK_MARKER_RE.search(rest)
+    end = cut + marker.start() if marker is not None else len(t)
+    return (t[:cut] + t[end:]).rstrip()
+
+
+# BUG-008: nested markdown briefs -- numbered section headers with leaf
+# bullets under them ("- 1.1 ..." or an indented "- ..."). The generic clause
+# splitter treated a section header as a clause and split a leaf's
+# continuation sentences into extra clauses, so the colon filter, the
+# planner's umbrella drop and the cap slice silently discarded real leaves.
+_NESTED_NUM_RE = re.compile(r"^[ \t]*\d+[.)][ \t]+(.*)$")
+_NESTED_BULLET_RE = re.compile(r"^[ \t]*[-*][ \t]+(.*)$")
+_NESTED_CHECKBOX_RE = re.compile(
+    r"^(\d+\.\d+[.)]?[ \t]+)?\[([ xX])\][ \t]*(.*)$")
+
+
+def _nested_markdown_task(text: str) -> bool:
+    """True for a brief that combines numbered section headers with
+    hierarchical leaf bullets: a decimal-numbered sub-bullet ("- 1.1 ...")
+    or an indented bullet under a numbered item. A flat numbered list or a
+    flat bullet list is NOT nested -- those keep the generic mining."""
+    if not re.search(r"(?m)^[ \t]*\d+[.)][ \t]+\S", text):
+        return False
+    return bool(re.search(r"(?m)^[ \t]*[-*][ \t]+\d+\.\d+", text)
+                or re.search(r"(?m)^[ \t]+[-*][ \t]+\S", text))
+
+
+def _nested_markdown_clauses(text: str) -> list[str]:
+    """The leaf requirements of a nested-markdown brief, each kept WHOLE.
+
+    Every leaf bullet becomes one clause: its continuation sentences merge
+    back in, never split into extra clauses. Section headers are structure,
+    not requirements -- except the FIRST one, which rides along as the
+    leading umbrella so the planner's introduction-drop eats the header
+    instead of a verb-less first leaf (BUG-008). A numbered item with no
+    bullets under it is itself a leaf. Completed checklist leaves are
+    history, exactly as in the generic path."""
+    sections: list[dict] = []
+    preamble: list[str] = []
+    cur: dict | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        mnum = _NESTED_NUM_RE.match(raw)
+        mbul = _NESTED_BULLET_RE.match(raw)
+        if mnum:
+            cur = {"header": line, "leaves": []}
+            sections.append(cur)
+        elif mbul:
+            if cur is None:
+                cur = {"header": "", "leaves": []}
+                sections.append(cur)
+            cur["leaves"].append(mbul.group(1).strip())
+        elif cur is not None and cur["leaves"]:
+            cur["leaves"][-1] += " " + line
+        elif cur is not None:
+            cur["header"] += " " + line
+        else:
+            preamble.append(line)
+
+    def _unbox(leaf: str) -> str | None:
+        box = _NESTED_CHECKBOX_RE.match(leaf)
+        if box:
+            if box.group(2) in "xX":
+                return None             # completed history, not a requirement
+            return (box.group(1) or "") + box.group(3)
+        return leaf
+
+    leaves: list[str] = []
+    for sec in sections:
+        if sec["leaves"]:
+            for leaf in sec["leaves"]:
+                leaf = _unbox(leaf)
+                if leaf:
+                    leaves.append(leaf)
+        elif sec["header"]:
+            # A numbered item with no sub-bullets is a requirement itself.
+            leaf = _unbox(re.sub(r"^\d+[.)][ \t]+", "", sec["header"]))
+            if leaf:
+                leaves.append(leaf)
+    umbrella = " ".join(preamble)
+    if not umbrella:
+        umbrella = next((s["header"] for s in sections
+                         if s["header"] and s["leaves"]), "")
+    if umbrella:
+        # A colon marks it as the list introduction the planner drops; the
+        # concrete leaves keep their slots.
+        if not umbrella.rstrip().endswith(":"):
+            umbrella += ":"
+        leaves.insert(0, umbrella)
+    return leaves
+
+
+def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
+    # Only the CURRENT task is mined. An injected handoff/checkpoint carries
+    # earlier session notes above a `NEW TASK` / `CURRENT TASK` / `TASK`
+    # marker; mining the whole blob turned stale, already-finished work into
+    # mandatory requirements of a standalone Ask run (D3).
+    # BUG-002: delimited campaign handoff blocks are stripped first, so a
+    # prior-WP summary injected BELOW the task marker is never mined either.
+    task = strip_handoff_context(task)
+    # R-102 / F-03c / F-11: gate / review-packet / autopsy prose is verification
+    # failure output, never a requirement of the current task.
+    task = strip_review_packet_context(task)
+    text = re.split(r"\n(?:NEW TASK|CURRENT TASK|TASK)\n", task or "")[-1].strip()
+    if not text:
+        return []
+    # BUG-008: a nested-markdown brief (numbered sections + leaf bullets)
+    # mines its leaves structurally -- each leaf stays whole, and the first
+    # section header rides along as the umbrella the planner drops.
+    nested = _nested_markdown_task(text)
+    if nested:
+        merged = _nested_markdown_clauses(text)
+    else:
+        parts = [(p.strip(" \t\n.,;"), hard)
+                 for p, hard in _split_clauses(text) if p.strip(" \t\n.,;")]
+        # A fragment with no verb of its own is a continuation of the clause
+        # before it ("... with sharps allowed"), not a requirement of its own:
+        # merge it back instead of letting it become a nonsense plan step. A
+        # hard clause (an explicit bullet/numbered item) is never merged: the
+        # author listed it as a separate requirement even if its verb ("document")
+        # is not one we recognise.
+        merged = []
+        for p, hard in parts:
+            p = re.sub(r"^(?:[-*]|\d+[.)])\s+", "", p)   # drop the bullet marker
+            # A COMPLETED checklist item ("[x] ..." from a stale PLAN.md or
+            # handoff) is history, not a requirement of the current task: it
+            # must never seed plan steps, coverage seeds or follow-ups (D3).
+            if re.match(r"^\[[xX]\]", p):
+                continue
+            p = re.sub(r"^\[ \]\s*", "", p)              # unchecked box: keep text
+            if not p:
+                continue
+            if merged and not hard and not (
+                    _REQ_EDIT_RE.search(p) or _REQ_REPORT_RE.search(p)):
+                merged[-1] = merged[-1] + " " + p
+            else:
+                merged.append(p)
+        # A clause that ends in ":" is a list introduction ("Required final public
+        # API and behavior:"), not a requirement of its own: it became R1 and ate a
+        # slot the concrete clauses needed (BUG-203/205). Drop it when concrete
+        # clauses follow; the full goal still rides along as the task background.
+        if len(merged) > 1:
+            merged = [p for p in merged if not p.rstrip().endswith(":")]
+            # The same introduction without its colon ("In this repository,
+            # please implement the following", "You need to update the app so
+            # that") is still a preamble, not R1 (consolidated sweep, item 2).
+            merged = _strip_lead_preamble(merged)
+    # B2: a clause that is ONLY how-to-answer / formatting guidance ("Write
+    # the entire file in one reply", "around 300 lines", "with brief section
+    # comments") is an instruction TO the model, never required code content:
+    # drop it so it cannot become a phantom coverage clause, plan step or
+    # follow-up seed. Prohibitions stay (they are tracked as constraints,
+    # BUG-306) and a clause with real content beside its meta phrases keeps
+    # its full text. Filtering AFTER mining preserves the clause structure
+    # (indentation, prohibition tails, the >=2-clause coverage gate).
+    merged = [p for p in merged if not _is_meta_instruction_clause(p)]
+    task_kind = "edit" if _REQ_EDIT_RE.search(text) else (
+        "report" if _REQ_REPORT_RE.search(text) else "edit")
+    reqs: list[Requirement] = []
+    for p in merged:
+        if len(p) < 8 and not nested:
+            continue
+        words = [w for w in _WORD_RE.findall(p) if w.lower() not in _VERBS]
+        words += re.findall(r"\b\d+\b", p)
+        literals = [lit for lit in _quoted_literals(p)
+                    if not _literal_is_code_fragment(lit)]
+        # Quoted copy leads the terms: it is the exact thing the user asked to
+        # see (or stop seeing) on the page.
+        words = literals + words
+        # BUG-328: the clause used to be clipped to 140 chars and its terms
+        # capped at the first 8 in occurrence order, so the tail of a long
+        # compound clause (handler names, the `presets:` argument, the
+        # preset-change behaviour) vanished from the ledger and coverage could
+        # never see it. Keep the FULL clause text and rank identifier-like
+        # terms first so the distinctive tail survives the cap.
+        ident = [w for w in words if _IDENT_TERM_RE.search(w) or w in literals]
+        plain = [w for w in words if not _IDENT_TERM_RE.search(w)
+                 and w not in literals]
+        terms = list(dict.fromkeys(ident + plain))[:16]
+        if terms:
+            # BUG-809: a protective tail merged into its edit clause by the
+            # fragment merger ("Change index.html. Touch nothing else." ->
+            # one clause) still carries the edit verb and the file name: that
+            # clause IS the task, and classifying it as a pure constraint
+            # silently dropped the whole requirement — an edit task then had
+            # zero tracked edit clauses, so the review provenance map, the
+            # coverage seeds and the unaccepted-change guard all went blind.
+            # A prohibition that LEADS its clause ("Do not modify game.js.",
+            # "Keep index.html unchanged.") is still a pure constraint and
+            # outranks the edit words it contains (BUG-306); only a trailing
+            # phrase absorbed by the merger is overruled.
+            edit_outranks = bool(
+                _REQ_EDIT_RE.search(p) and _FILE_TOKEN_RE.search(p)
+                and not _CONSTRAINT_HEAD_RE.search(p)
+                and not _CONSTRAINT_KEEP_RE.search(p))
+            constraint = _is_constraint_clause(p) and not edit_outranks
+            kind = ("constraint" if constraint
+                    else _clause_kind(p, task_kind))
+            rep_from, rep_to = _replace_pairs(p)
+            reqs.append(Requirement(
+                p, terms, kind, req_id=f"R{len(reqs) + 1}",
+                literals=literals,
+                literal_remove=bool(_REMOVE_LITERAL_RE.search(p)),
+                replace_from=rep_from, replace_to=rep_to))
+    # BUG-203/212/223: the old default cap of five silently truncated a six-
+    # bullet repair (and a three-clause task the splitter expanded to eleven
+    # sentences), so the tail clauses never existed for coverage or provenance
+    # to see and the run exited 0 after addressing only the head. Sixteen slots
+    # hold a realistic multi-file brief (R6+ survived hunts #8-#12's twelve);
+    # the cap still bounds a runaway split.
+    # BUG-008: the cap used to SLICE the overflow away silently -- the tail
+    # bullets of a long nested brief simply ceased to exist. Group the
+    # overflow into ONE final requirement instead, so every clause still
+    # rides along (the planner's limit+1 ledger and its own slice can then
+    # never drop a grouped tail). Constraints stay separate: they bind the
+    # model but are not steps, and must not be merged into an edit step.
+    if limit >= 3 and len(reqs) >= limit:
+        keep = reqs[:limit - 2]
+        overflow = reqs[limit - 2:]
+        edits = [r for r in overflow if r.kind != "constraint"]
+        constraints = [r for r in overflow if r.kind == "constraint"]
+        if edits:
+            text = "; ".join(r.text for r in edits)
+            terms = list(dict.fromkeys(
+                t for r in edits for t in r.terms))[:16]
+            literals = list(dict.fromkeys(
+                lit for r in edits for lit in r.literals))
+            kind = ("edit" if any(r.kind == "edit" for r in edits)
+                    else edits[0].kind)
+            keep.append(Requirement(
+                text, terms, kind, req_id=f"R{len(keep) + 1}",
+                literals=literals,
+                literal_remove=any(r.literal_remove for r in edits),
+                replace_from=next(
+                    (r.replace_from for r in edits if r.replace_from), []),
+                replace_to=next(
+                    (r.replace_to for r in edits if r.replace_to), [])))
+        reqs = keep + constraints
+    return reqs[:limit]
+
+
+def requirement_ledger(task: str, limit: int = 16) -> list[tuple[str, list[str]]]:
+    """[(requirement text, key terms)] for up to `limit` clauses of the task.
+    Heuristic and free: split on sentence/bullet/`and add ...` boundaries, keep
+    each clause's distinctive words (identifiers, file names, numbers,
+    quoted text). Constraint clauses ("change nothing else") are excluded: they
+    bind the model but are not steps to implement (BUG-306)."""
+    return [(r.text, r.terms) for r in _requirements_from_task(task, limit)
+            if r.kind != "constraint"]
+
+
+class RequirementTracker:
+    """Run-scoped requirement evidence state machine.
+
+    The tracker is deliberately deterministic: every transition comes from a
+    tool result or a proposed patch the harness already has, never from another
+    model call. It powers both the gather completion gate (oldest unmet
+    requirement) and the answer-phase source packer (pinned located spans).
+    """
+
+    def __init__(self, task: str = "", limit: int = 16):
+        self.task = task or ""
+        self.items = _requirements_from_task(self.task, limit)
+
+    # ---- container conveniences
+    def __iter__(self):
+        return iter(self.items)
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, i):
+        return self.items[i]
+
+    @property
+    def requirements(self) -> list[Requirement]:
+        return self.items
+
+    def states(self) -> list[tuple[str, str]]:
+        return [(r.text, r.state) for r in self.items]
+
+    def unmet(self, states=(REQ_UNLOCATED, REQ_LOCATED)) -> list[Requirement]:
+        return [r for r in self.items if r.state in states]
+
+    def next_unmet(self, states=(REQ_UNLOCATED, REQ_LOCATED)):
+        found = self.unmet(states)
+        return found[0] if found else None
+
+    # Alias kept explicit: the gather gate asks for the OLDEST requirement.
+    oldest_unmet = next_unmet
+
+    def _advance(self, req: Requirement, target: str) -> bool:
+        """Promote `req` monotonically to `target`, filling in the states a
+        stronger piece of evidence implies (a verified patch also proves the
+        span was read). Returns True when the state changed."""
+        if _REQ_ORDER.get(req.state, 0) >= _REQ_ORDER.get(target, 0):
+            return False
+        req.state = target
+        return True
+
+    def _locate(self, req: Requirement, anchors=(), files=()) -> None:
+        for rel, a, b in anchors:
+            req.add_anchor(rel, a, b)
+        for rel in files:
+            req.add_anchor(rel, 1, 0)
+        self._advance(req, REQ_LOCATED)
+
+    # ---- evidence transitions
+    def observe_search(self, action: str, step: dict | None = None,
+                       observation: str = "", index=None) -> list[Requirement]:
+        """A grep/find/outline/callers/context result that names a requirement
+        term (or a file/line anchor) advances it to LOCATED."""
+        step = step or {}
+        obs = observation or ""
+        if obs.startswith("ERROR"):
+            return []
+        query = " ".join(str(step.get(k) or "") for k in
+                         ("pattern", "symbol", "file", "content", "command"))
+        anchors = _anchors_from_text(obs, index)
+        changed = []
+        for req in self.items:
+            if req.state not in (REQ_UNLOCATED, REQ_LOCATED):
+                continue
+            q_hit = _match_score(req.terms, query)
+            o_hit = _match_score(req.terms, obs)
+            # A grep only locates when its RESULT mentions the term; find /
+            # outline / callers may locate from the query itself because their
+            # output is a definition list for exactly that query. Anchors alone
+            # are generic to the observation, so they do not locate every
+            # requirement in the task.
+            evidence = o_hit or (
+                q_hit and action in ("find", "outline", "callers", "usages",
+                                     "context"))
+            if not evidence:
+                continue
+            files = []
+            for key in ("file", "pattern", "symbol"):
+                val = step.get(key)
+                if not isinstance(val, str) or not _match_score(req.terms, val):
+                    continue
+                rel = _resolve_rel(val, index)
+                if rel and "." in val:
+                    files.append(rel)
+            self._locate(req, anchors, files)
+            changed.append(req)
+        return changed
+
+    def observe_read(self, file: str, start: int, end: int, text: str = "",
+                     index=None) -> list[Requirement]:
+        """A displayed read/context span that touches requirement terms or a
+        previously located anchor advances the requirement to READ."""
+        rel = _resolve_rel(file, index)
+        if not rel or (text or "").startswith("ERROR"):
+            return []
+        changed = []
+        for req in self.items:
+            if req.final:
+                continue
+            hit = _match_score(req.terms, rel + "\n" + (text or ""))
+            overlap = any(
+                _same_file(rel, a_rel) and _spans_overlap(start, end, a, b)
+                for a_rel, a, b in req.anchors)
+            if not (hit or overlap):
+                continue
+            req.add_read(rel, start, end)
+            if req.state != REQ_READ and self._advance(req, REQ_READ):
+                changed.append(req)
+        return changed
+
+    def observe_edit(self, edits=None, *, file: str = "", search: str = "",
+                     replace: str = "", ok: bool = True) -> list[Requirement]:
+        """A clean patch whose file/text touches a requirement advances it to
+        EDITED (passing through the earlier states, which the patch proves)."""
+        if edits is None:
+            edits = [{"file": file, "search": search,
+                      "replace": replace, "ok": ok}]
+        elif isinstance(edits, (str, dict)) or hasattr(edits, "file"):
+            edits = [edits]
+        changed = []
+        for e in edits or ():
+            if isinstance(e, str):
+                e = {"file": e, "search": "", "replace": "", "ok": True}
+            if isinstance(e, dict):
+                rel = e.get("file", "")
+                before = e.get("search", "")
+                after = e.get("replace", "")
+                good = e.get("ok", True)
+            else:
+                rel = getattr(e, "file", "")
+                before = getattr(e, "search", "") or getattr(e, "before", "")
+                after = getattr(e, "replace", "") or getattr(e, "after", "")
+                good = getattr(e, "ok", True)
+            if not good or not rel:
+                continue
+            rel = _resolve_rel(rel)
+            # BUG-305/330: a hunk used to be evidence for EVERY clause whose
+            # generic terms matched the file path, or whose anchors/read spans
+            # merely touched the file -- so each file was tagged with every
+            # clause in the run. Attribute a hunk only to a clause that names
+            # the file, or whose DISTINCTIVE terms appear in the hunk's own
+            # search/replace text (not the path, not a read overlap).
+            body = f"{before}\n{after}"
+            for req in self.items:
+                if not req.is_edit or req.final:
+                    continue
+                if _is_test_author_clause(req.text) \
+                        and not _TEST_DECL_RE.search(after or ""):
+                    # "Add unit tests for X" is not evidenced by an
+                    # import-only hunk to a test file (BUG-205): only a
+                    # declaration-bearing edit promotes it.
+                    continue
+                names_file = _clause_names_file(req.text, rel)
+                if not names_file:
+                    specific = _specific_terms(req.terms)
+                    if _FILE_TOKEN_RE.search(req.text):
+                        # The clause scopes itself to named file(s): a hunk
+                        # in ANOTHER file serves it only through an
+                        # identifier the clause names. A shared prose word
+                        # ("pattern", "preset") is not evidence -- that was
+                        # the residual all-to-all of BUG-305/330.
+                        specific = [t for t in specific
+                                    if _IDENT_TERM_RE.search(t)]
+                    if not _match_score(specific, body):
+                        continue
+                req.add_edit(rel)
+                if self._advance(req, REQ_EDITED):
+                    changed.append(req)
+        return changed
+
+    def observe_patch(self, file: str, text: str = "", ok: bool = True
+                      ) -> list[Requirement]:
+        """A `write`/`append`/`move` tool result is an edit too."""
+        return self.observe_edit(file=file, replace=text, ok=ok)
+
+    def observe_verified(self, files=None) -> list[Requirement]:
+        """Promote EDITED edit requirements to VERIFIED after the checks and
+        tests accept the patch. `files` narrows it to the touched files."""
+        changed = []
+        wanted = {_resolve_rel(f) for f in files} if files else None
+        for req in self.items:
+            if not req.is_edit or req.state != REQ_EDITED:
+                continue
+            if wanted is not None and not any(
+                    _same_file(f, rel) for rel in wanted
+                    for f, _a, _b in req.edit_spans):
+                continue
+            if self._advance(req, REQ_VERIFIED):
+                changed.append(req)
+        return changed
+
+    def observe_report(self, reply: str) -> list[Requirement]:
+        """Prose that answers a READ investigation requirement reports it."""
+        changed = []
+        for req in self.items:
+            if req.kind != "report" or req.state != REQ_READ:
+                continue
+            if _match_score(req.terms, _prose(reply)):
+                self._advance(req, REQ_REPORTED)
+                changed.append(req)
+        return changed
+
+    def observe_answer(self, reply: str, edits=None, results=None
+                       ) -> list[Requirement]:
+        changed = []
+        if results is not None:
+            changed += self.observe_edit(results)
+        elif edits is not None:
+            changed += self.observe_edit(edits)
+        changed += self.observe_report(reply)
+        return changed
+
+    # ---- review provenance (R8)
+    def clause_map(self) -> dict[str, list[str]]:
+        """file -> [clause ids] for the edit clauses whose patches touched it.
+        The review page attaches these to each FileDiff so a partial accept
+        can show which clause a file serves."""
+        out: dict[str, list[str]] = {}
+        for req in self.items:
+            if not req.is_edit or not req.req_id:
+                continue
+            for rel, _a, _b in req.edit_spans:
+                ids = out.setdefault(rel, [])
+                if req.req_id not in ids:
+                    ids.append(req.req_id)
+        return out
+
+    def clause_texts(self) -> dict[str, str]:
+        """clause id -> the clause text, for the review page's legend."""
+        return {req.req_id: req.text for req in self.items if req.req_id}
+
+    # ---- gather completion / packing helpers
+    def next_action(self, index=None) -> tuple[dict | None, Requirement | None]:
+        """The cheapest deterministic action for the oldest requirement that
+        is still UNLOCATED or LOCATED, or (None, None). A located anchor is
+        read directly; otherwise a specific term is searched."""
+        for req in self.items:
+            if req.state not in (REQ_UNLOCATED, REQ_LOCATED):
+                continue
+            if req.state == REQ_LOCATED:
+                for rel, a, b in req.anchors:
+                    if any(_same_file(rel, r) and _spans_overlap(a, b or a, x, y)
+                           for r, x, y in req.read_spans):
+                        continue
+                    # BUG-329: a generic term can locate a clause in an
+                    # unrelated prose/reference doc (a bug log, a README).
+                    # Never auto-read such a file unless the task names it.
+                    if _is_reference_doc(rel) \
+                            and not _clause_names_file(self.task, rel):
+                        continue
+                    start, end = max(1, a), max(0, b)
+                    # A grep hit names a line; when it lands inside an indexed
+                    # definition, read that whole definition so the eventual
+                    # SEARCH block can quote real body lines.
+                    if index is not None:
+                        try:
+                            units = [c for c in index.in_file(rel)
+                                     if c.kind not in ("module", "reference")
+                                     and c.start <= start <= c.end]
+                            if units:
+                                unit = min(units, key=lambda c: c.nlines)
+                                start = max(1, unit.start)
+                                end = max(start, unit.scope_end or unit.end)
+                        except Exception:
+                            pass
+                    return {"action": "read", "file": rel,
+                            "start": start, "end": end}, req
+            term = req.search_term()
+            if term:
+                return {"action": "grep", "pattern": term}, req
+        return None, None
+
+    # Explicit alias for callers that describe the choice, not the ordering.
+    cheapest_action = next_action
+
+    def prompt(self, req: Requirement | None = None) -> str:
+        """A specific harness nudge naming the oldest unmet requirement."""
+        req = req or self.next_unmet()
+        if req is None:
+            return ""
+        if req.state == REQ_LOCATED and req.anchors:
+            rel, a, b = req.anchors[0]
+            span = f"{rel}:{a}-{b}" if b else f"{rel}:{a}"
+            return (f"[Harness: requirement still {req.state}: '{req.text}'. "
+                    f"You located it at {span} but have not read it; `read` "
+                    f"that exact span before answering.]")
+        term = req.search_term()
+        how = f"`grep`/`find` for '{term}'" if term else "locate the code"
+        return (f"[Harness: requirement still {req.state}: '{req.text}'. "
+                f"Use {how} and then `read` the matching span before "
+                f"answering.]")
+
+    def pinned_spans(self) -> list[tuple]:
+        """Exact spans the answer packer must never evict: located anchors and
+        displayed reads for every requirement that got past UNLOCATED."""
+        out: list[tuple] = []
+        for req in self.items:
+            if req.state == REQ_UNLOCATED:
+                continue
+            for span in req.anchors + req.read_spans:
+                if span not in out:
+                    out.append(span)
+        return out
+
+    def packing_terms(self) -> list[tuple[list[str], int]]:
+        """(terms, weight) for the source packer; unread requirements weigh
+        most because their evidence is what the answer still needs."""
+        out = []
+        for req in self.items:
+            if req.final:
+                continue
+            weight = 3 if req.state in (REQ_UNLOCATED, REQ_LOCATED) else (
+                2 if req.state == REQ_READ else 1)
+            out.append((req.terms, weight))
+        return out
+
+
+_TEST_DECL_RE = re.compile(
+    r"\b(?:test|it|describe)\s*\(\s*['\"`]|\bdef\s+test_|\bassert\b|"
+    r"\b(?:pytest|unittest)\b|node:test|\b(?:expect|should)\s*\(",
+    re.IGNORECASE)
+# A clause that asks for tests to be WRITTEN ("Add unit tests for ..."), as
+# opposed to made to pass ("make node --test ... pass"): only the former
+# demands declaration-bearing test edits as evidence.
+_TEST_AUTHOR_RE = re.compile(
+    r"\b(?:add|write|create|append|implement|include|new)\b[^.\n]{0,60}?"
+    r"\btests?\b", re.IGNORECASE)
+
+
+def _is_test_author_clause(text: str) -> bool:
+    low = (text or "").lower()
+    return "test" in low and bool(_TEST_AUTHOR_RE.search(low))
+
+
+# Markers that begin harness-injected prose appended to the raw task text by
+# run_loop / run_task. Coverage extraction must stop at the FIRST of these, so
+# backticked tool names in the evidence hint / retry notes and signatures in
+# the contract map never become "required literal" clauses.
+_HARNESS_MARKERS = (
+    "\n\nEVIDENCE:",
+    "\n\nCONTEXT FROM PRIOR INVESTIGATION",
+    "\n\n[PROJECT INTERFACE CONTRACTS",
+    "\n\n### RETRY --",
+)
+
+_CONTRACT_BLOCK_RE = re.compile(
+    r"\[PROJECT INTERFACE CONTRACTS[^\]]*\].*?\[END INTERFACE CONTRACTS\]",
+    re.DOTALL)
+
+
+def clean_task_for_coverage(task: str) -> str:
+    """The user's task text with harness-injected prose removed.
+
+    `run_loop` appends an evidence hint (with backticked `run`/`screenshot`/
+    `browser` tool names), prior-investigation context notes, an interface-
+    contract map, and one-shot retry notes to the raw task before the worker
+    sees it. Those are harness prose, not the user's brief, so they must not
+    be mined for coverage requirements; strip everything from the first
+    harness marker (and the goal block's ``ORIGINAL USER GOAL`` prefix).
+    """
+    text = strip_handoff_context(task or "")
+    # R-102 / F-03c / F-11: gate / review-packet / autopsy prose the campaign
+    # repair loop injected is never a coverage requirement. Strip it before the
+    # meta-instruction pass collapses the blank line that anchors its lead-in.
+    text = strip_review_packet_context(text)
+    marker = "\nCURRENT TASK\n"
+    if marker in text:
+        text = text.split(marker, 1)[1]
+    cut = len(text)
+    for m in _HARNESS_MARKERS:
+        i = text.find(m)
+        if i != -1:
+            cut = min(cut, i)
+    if cut != len(text):
+        text = text[:cut]
+    text = _CONTRACT_BLOCK_RE.sub("", text)
+    text = strip_meta_instructions(text)
+    return text.strip()
+
+
+def _clause_candidate_files(root: Path, req: Requirement) -> list[str]:
+    """Existing on-disk files a clause names or anchors (BUG-002): its located
+    anchors/read/edit spans plus any file token in its text that exists."""
+    root = Path(root)
+    cands: list[str] = []
+    seen: set[str] = set()
+    for rel, _a, _b in req.anchors + req.read_spans + req.edit_spans:
+        rel = fileio.normalise_rel(rel or "")
+        if rel and rel not in seen and (root / rel).is_file():
+            seen.add(rel)
+            cands.append(rel)
+    for m in _FILE_TOKEN_RE.finditer(req.text):
+        rel = fileio.normalise_rel(m.group(0))
+        if rel and rel not in seen and (root / rel).is_file():
+            seen.add(rel)
+            cands.append(rel)
+    return cands
+
+
+def _insertion_literal_on_disk(root: Path, req: Requirement, lit: str) -> bool:
+    """Whether an insertion literal already exists in a file the clause names
+    (BUG-002). A clause whose quoted copy is already on disk needed no edit and
+    must not seed a wasted repair round."""
+    for rel in _clause_candidate_files(root, req):
+        try:
+            text, _sty = fileio.read(Path(root) / rel, errors="replace")
+        except OSError:
+            continue
+        if _literal_in(text, lit):
+            return True
+    return False
+
+
+def _test_clause_on_disk(root: Path, req: Requirement) -> bool:
+    """Whether a test-author clause names an existing test file that already
+    carries test declarations (BUG-002): the tests are implemented, so the
+    clause is addressed even though no edit touched the file this batch."""
+    for m in _FILE_TOKEN_RE.finditer(req.text):
+        rel = fileio.normalise_rel(m.group(0))
+        if not rel or "test" not in rel.lower():
+            continue
+        p = Path(root) / rel
+        if not p.is_file():
+            continue
+        try:
+            text, _sty = fileio.read(p, errors="replace")
+        except OSError:
+            continue
+        if _TEST_DECL_RE.search(text):
+            return True
+    return False
+
+
+def _unaddressed(task: str, reply: str, edits,
+                 tracker: RequirementTracker | None = None,
+                 root: Path | None = None) -> list[Requirement]:
+    """The requirement clauses no edit or sentence addresses: their key terms
+    appear nowhere in the edits, the edits' file names, or (for report
+    clauses) the reply's prose, and the evidence state machine has not
+    promoted them past READ. Shared by `check_coverage` (which renders them
+    as findings) and `coverage_seeds` (which turns the edit ones into
+    follow-up intents). Runs for prose-only replies too (P1a), not only when
+    edit blocks are present."""
+    if tracker is None or tracker.task != task:
+        tracker = RequirementTracker(task)
+    else:
+        # A dry-run or candidate-scoring pass must not advance the run's
+        # authoritative evidence: only an applied edit does that (the agent
+        # calls observe_edit itself once the blocks land).
+        tracker = copy.deepcopy(tracker)
+    reqs = tracker.items
+    if len(reqs) < 2:
+        return []
+    tracker.observe_edit(edits)
+    tracker.observe_report(reply)
+    # Only APPLIED edits are evidence. A rejected hunk (ok=False) still carries
+    # the model's attempted `replace` text, which mentions every symbol the
+    # clause names; counting it let a failed edit satisfy the clause and defeat
+    # the R4 coverage follow-up in exactly the case it exists for (BUG-308).
+    edit_hay = "\n".join(_edit_evidence_text(e) for e in edits
+                         if getattr(e, "ok", True)).lower()
+    # Only content-bearing test edits can address a test clause: an
+    # import-only hunk to a test file mentions the symbol but adds no tests
+    # (BUG-205), so its text is not evidence for one.
+    test_hay = "\n".join(
+        _edit_evidence_text(e) for e in edits
+        if getattr(e, "ok", True) and _TEST_DECL_RE.search(
+            getattr(e, "replace", "") or getattr(e, "after", "") or "")
+    ).lower()
+    prose_hay = _prose(reply).lower()
+    out = []
+    for req in reqs:
+        if req.kind == "constraint":
+            # A prohibition has no positive evidence to find; it is never
+            # "unaddressed" and never seeds a follow-up (BUG-306).
+            continue
+        text, terms = req.text, req.terms
+        is_test_clause = "test" in text.lower()
+        # An EDIT clause is addressed by edit evidence only: prose that
+        # merely describes the feature is not implementation (BUG-214).
+        # Report clauses keep the prose haystack.
+        if req.is_edit:
+            hay = test_hay if _is_test_author_clause(text) else edit_hay
+        else:
+            hay = prose_hay + "\n" + edit_hay
+        hit = sum(1 for t in terms if t.lower() in hay
+                  or t.lower().rstrip("s") in hay)
+        # Quoted copy is checked against the FINAL edited text, not just the
+        # replacement hunk. A clause that inserts "Here's a bit about me..."
+        # is satisfied only when that string exists on the page; a clause that
+        # removes "Our Mission" -- or replaces it with "About Us" -- is
+        # satisfied only when the old copy is gone AND the new copy landed.
+        # Generic terms can match a neighbor, which is exactly how a
+        # multi-clause layout brief ended after its first edit.
+        req.missing_literals = []
+        if req.literals:
+            after_text = "\n".join(
+                (getattr(r, "after", "") or "")
+                for r in edits
+                if getattr(r, "ok", True) and getattr(r, "file", ""))
+            if not after_text:
+                # Candidate scoring/dry runs may carry parsed Edit blocks, not
+                # applied Result objects: judge the replacement text we have.
+                after_text = "\n".join(
+                    (getattr(e, "replace", "") or "") for e in edits)
+            missing: list[str] = []
+            for lit in req.literals:
+                if req.literal_must_go(lit):
+                    # The copy being removed/replaced must be GONE; judge it
+                    # with the same stem tolerance as a removal ("lifelong
+                    # tinker" ~ "lifelong tinkerer"). With no after-text the
+                    # disk re-check (unmet_requirements) owns it: absence
+                    # cannot be proven from an empty hunk (BUG-009).
+                    if after_text and (_literal_in(after_text, lit)
+                                       or _literal_fuzzy_in(after_text, lit)):
+                        missing.append(lit)
+                elif not after_text:
+                    missing.append(lit)
+                elif not _literal_in(after_text, lit):
+                    missing.append(lit)
+            # BUG-002: an insertion literal already present on disk in a file
+            # the clause names needed no edit -- do not flag it missing (or seed
+            # a repair round) just because no hunk carried it. Removal literals
+            # stay owed here; `unmet_requirements` owns their disk re-check.
+            insertion_on_disk = False
+            if missing and root is not None:
+                owed: list[str] = []
+                for lit in missing:
+                    if req.literal_must_go(lit):
+                        owed.append(lit)
+                    elif _insertion_literal_on_disk(root, req, lit):
+                        insertion_on_disk = True
+                    else:
+                        owed.append(lit)
+                missing = owed
+            if missing:
+                req.missing_literals = missing
+                hit = 0
+            elif insertion_on_disk:
+                # Every insertion literal the clause owes is already on disk:
+                # the clause is satisfied even though no edit touched it.
+                continue
+        if is_test_clause and any(
+                getattr(e, "ok", True)
+                and "test" in (getattr(e, "file", "") or "").lower()
+                and _TEST_DECL_RE.search(
+                    getattr(e, "replace", "") or getattr(e, "after", "")
+                    or "")
+                for e in edits):
+            continue
+        # BUG-002: the tests are already implemented on disk in a test file the
+        # clause names -- an already-satisfied clause is not unaddressed.
+        if is_test_clause and root is not None \
+                and _test_clause_on_disk(root, req):
+            continue
+        if req.state in (REQ_EDITED, REQ_VERIFIED, REQ_REPORTED) \
+                and not req.missing_literals:
+            continue
+        if hit == 0:
+            # Name the prose-vs-edit gap: a clause whose terms appear in the
+            # answer's prose but in no edit was DESCRIBED, not implemented.
+            # The repair prompt and the follow-up intents say so explicitly
+            # instead of a generic "unaddressed".
+            req.prose_only = bool(req.is_edit) and any(
+                t.lower() in prose_hay or t.lower().rstrip("s") in prose_hay
+                for t in terms)
+            out.append(req)
+    # Do not stop at the first three: a four-part layout brief (remove a
+    # heading, move two links, add a heading, replace the bio) left its last
+    # clause unseen by both the warning and the R4 follow-up.
+    return out[:16]
+
+
+def check_coverage(task: str, reply: str, edits,
+                   tracker: RequirementTracker | None = None, *,
+                   gather_edits=(), root: Path | None = None) -> list[Finding]:
+    """Requirements whose key terms appear nowhere in the edits, their file
+    names, or the reply's prose. When a live RequirementTracker is supplied,
+    its states are authoritative for what counts as addressed. `gather_edits`
+    adds Result-shaped evidence for files a gather action already mutated
+    (`gather_edit_evidence`), so those writes count like answer-phase edits.
+    `root` (BUG-002) lets the matcher confirm required literals / test symbols
+    already on disk, so an already-satisfied clause never raises a warning."""
+    out: list[Finding] = []
+    evidence = list(edits or ()) + list(gather_edits or ())
+    for req in _unaddressed(task, reply, evidence, tracker, root=root):
+        if getattr(req, "missing_literals", None):
+            # One verb per literal: the from-side of a replace (or a removal)
+            # is "still present", an insertion that never landed is "missing"
+            # -- a mixed clause names both groups honestly (BUG-009).
+            gone = [l for l in req.missing_literals if req.literal_must_go(l)]
+            owed = [l for l in req.missing_literals
+                    if not req.literal_must_go(l)]
+            for verb, group in (("missing", owed), ("still present", gone)):
+                if group:
+                    out.append(Finding(
+                        "coverage", "warn", "",
+                        f"required literal text is {verb} in the edited file: "
+                        + ", ".join(f'"{lit}"' for lit in group)
+                        + f" -- the clause '{req.text}' is not finished"))
+        elif getattr(req, "prose_only", False):
+            out.append(Finding(
+                "coverage", "warn", "",
+                f"you described '{req.text}' in prose but no edit implements "
+                f"it (still {req.state}); description is not implementation "
+                "-- emit the edit for it"))
+        else:
+            out.append(Finding(
+                "coverage", "warn", "",
+                f"no edit or sentence addresses: '{req.text}' "
+                f"(still {req.state})"))
+    return out
+
+
+def coverage_seeds(task: str, reply: str, edits,
+                   tracker: RequirementTracker | None = None, *,
+                   gather_edits=(), root: Path | None = None) -> list[Requirement]:
+    """The unaddressed EDIT clauses of `task` after a batch: the deterministic
+    trigger for one coverage-seeded follow-up pass. Report clauses are left to
+    the answer prose; only edit clauses can seed another edit intent.
+    `gather_edits` carries gather-phase write evidence, exactly as in
+    `check_coverage`. `root` (BUG-002) suppresses seeds for clauses whose
+    literals / tests are already satisfied on disk."""
+    evidence = list(edits or ()) + list(gather_edits or ())
+    seeds = [req for req in _unaddressed(task, reply, evidence, tracker,
+                                          root=root) if req.is_edit]
+    return exclude_denied_seeds(seeds, task, root=root)
+
+
+def unmet_requirements(root, task: str, edits,
+                       tracker: RequirementTracker | None = None
+                       ) -> list[Requirement]:
+    """Removal and replace clauses whose quoted copy is still ON DISK after
+    the batch.
+
+    `_unaddressed` judges literals against the edits' after-text only: a
+    removal whose file was never touched looks satisfied because no
+    replacement text carries the copy. This re-checks the real files -- every
+    file the batch touched plus every existing file the clause names -- and
+    returns deep-copied requirements annotated with `literal_hits`
+    ((rel, line, line_text)) naming each line still carrying the copy, so the
+    follow-up can point at the exact line instead of re-guessing. For a
+    replace clause only the from-side is re-checked: the to-side is an
+    insertion the after-text check already owns (BUG-009)."""
+    if tracker is None or tracker.task != task:
+        tracker = RequirementTracker(task)
+    else:
+        tracker = copy.deepcopy(tracker)
+    root = Path(root)
+    touched = [fileio.normalise_rel(getattr(e, "file", "") or "")
+               for e in edits if getattr(e, "ok", True)]
+    # CLI-07: a removal whose copy still sits in a "do not modify" file (or,
+    # under a blanket rule, any existing file) must not seed a follow-up that
+    # targets it. Drop those candidates before re-checking the disk.
+    denied = _deny_seed_filter(task, root=root)
+    out: list[Requirement] = []
+    for req in tracker.items:
+        gone_lits = [l for l in req.literals if req.literal_must_go(l)]
+        if not gone_lits:
+            continue
+        cands = [rel for rel in dict.fromkeys(touched) if not denied(rel)]
+        for m in _FILE_TOKEN_RE.finditer(req.text):
+            rel = fileio.normalise_rel(m.group(0))
+            if rel and not denied(rel) and (root / rel).is_file() \
+                    and rel not in cands:
+                cands.append(rel)
+        hits: list[tuple] = []
+        missing: list[str] = []
+        for lit in gone_lits:
+            found = False
+            for rel in cands:
+                p = root / rel
+                if not p.is_file():
+                    continue
+                try:
+                    text, _sty = fileio.read(p, errors="replace")
+                except OSError:
+                    continue
+                if not (_literal_in(text, lit)
+                        or _literal_fuzzy_in(text, lit)):
+                    continue
+                found = True
+                for ln, line in enumerate(text.splitlines(), 1):
+                    if _literal_in(line, lit) or _literal_fuzzy_in(line, lit):
+                        hit = (rel, ln, line.strip())
+                        if hit not in hits:
+                            hits.append(hit)
+            if found:
+                missing.append(lit)
+        if missing:
+            req.missing_literals = missing
+            req.literal_hits = hits[:8]
+            out.append(req)
+    return out[:16]
