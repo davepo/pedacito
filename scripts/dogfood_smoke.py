@@ -551,9 +551,13 @@ def _dj10_gui_playwright_browser_journeys(sandbox: Path) -> str:
                 page.wait_for_selector("#input", state="attached", timeout=15000)
                 page.wait_for_timeout(400)
 
-                # Open Command Palette with Ctrl+K and close with Escape
+                # Open Command Palette with Ctrl+K, fast-type "Index Scope", open modal & close
                 page.keyboard.press("Control+k")
                 page.wait_for_selector("#cmdPaletteInput", state="visible", timeout=8000)
+                page.fill("#cmdPaletteInput", "Index Scope")
+                page.wait_for_timeout(150)
+                page.keyboard.press("Enter")
+                page.wait_for_selector(".index-scope", state="visible", timeout=8000)
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(150)
 

@@ -100,9 +100,11 @@ function CommandPalette() {
   const listRef = useRef(null);
 
   useEffect(() => {
-    if (!open) return;
-    setQuery('');
-    setActiveIdx(0);
+    if (!open) {
+      setQuery('');
+      setActiveIdx(0);
+      return;
+    }
     if (S.status.root) {
       PDC.api('/api/sessions').then((j) => {
         if (j && j.ok) setSessions(j.sessions || []);
@@ -244,7 +246,9 @@ function CommandPalette() {
   const executeItem = (it) => {
     if (!it || it.disabled) return;
     closePalette();
-    try { it.run(); } catch (e) {}
+    try { it.run(); } catch (e) {
+      PDC.toast((e && e.message) || 'Action failed.', true);
+    }
   };
 
   const onKeyDown = (e) => {
