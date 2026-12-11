@@ -14,8 +14,32 @@
       "params_b": 32.0, "num_layers": 64, "num_kv_heads": 8, "head_dim": 128
     },
     {
+      "family": "qwen4",
+      "patterns": ["qwen4", "qwen-4"],
+      "thinking_spec": {"mode": "levels", "levels": ["off", "low", "high", "xhigh"], "default": "high", "wire_hint": "reasoning_effort"},
+      "temperature": 0.3, "temperature_answer": 0.3,
+      "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
+      "sampler": {"top_p": 0.95, "top_k": 20},
+      "context_tokens": 32768,
+      "specialties": ["general", "coding"],
+      "native_tool_format": "hermes",
+      "params_b": 35.0, "num_layers": 40, "num_kv_heads": 4, "head_dim": 128
+    },
+    {
+      "family": "qwen3.8",
+      "patterns": ["qwen3.8", "qwen-3.8"],
+      "thinking_spec": {"mode": "levels", "levels": ["off", "low", "medium", "xhigh"], "default": "medium", "wire_hint": "reasoning_effort"},
+      "temperature": 0.3, "temperature_answer": 0.3,
+      "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,
+      "sampler": {"top_p": 0.95, "top_k": 20},
+      "context_tokens": 32768,
+      "specialties": ["general", "coding"],
+      "native_tool_format": "hermes",
+      "params_b": 27.0, "num_layers": 64, "num_kv_heads": 8, "head_dim": 128
+    },
+    {
       "family": "qwen3.5",
-      "patterns": ["qwen3.5", "qwen3.8", "qwen4"],
+      "patterns": ["qwen3.5"],
       "thinking_spec": {"mode": "toggle", "levels": ["off", "on"], "default": "on", "wire_hint": "chat_template_kwargs"},
       "temperature": 0.3, "temperature_answer": 0.3,
       "thinking_temperature": 0.6, "thinking_temperature_answer": 0.6,

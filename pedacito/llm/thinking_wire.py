@@ -352,6 +352,22 @@ def _suffix_for(cfg, effective: str) -> str:
 # Local server adapters
 # --------------------------------------------------------------------------
 
+def _effort_for_spec(effective: str, spec) -> str:
+    """Map canonical level to wire `reasoning_effort`, preserving literal
+    `xhigh` when the model's `reasoning_effort` chat template explicitly
+    advertises it (e.g. Qwen4 `low/high/xhigh`, Qwen3.8/DaisyRose
+    `low/medium/xhigh`, or a live-verified card)."""
+    levels = tuple(getattr(spec, "levels", ()) or ())
+    if (effective == "xhigh"
+            and "xhigh" in levels
+            and str(getattr(spec, "wire_hint", "") or "") == "reasoning_effort"
+            and (bool(getattr(spec, "verified", False))
+                 or "medium" not in levels
+                 or "high" not in levels)):
+        return "xhigh"
+    return _EFFORT_WIRE.get(effective, "medium")
+
+
 def _lemonade_wire(cfg, effective: str, spec) -> ThinkingWirePayload:
     strip = ("think", "thinkingConfig", "generationConfig", "thinking_budget",
              "thinking", "preserve_thinking")
@@ -364,15 +380,17 @@ def _lemonade_wire(cfg, effective: str, spec) -> ThinkingWirePayload:
         else:
             top["enable_thinking"] = False
             kwargs["enable_thinking"] = False
+            if mode == "levels" or str(getattr(spec, "wire_hint", "")) == "reasoning_effort":
+                top["reasoning_effort"] = "none"
     elif mode == "always_on_levels":
-        top["reasoning_effort"] = _EFFORT_WIRE.get(effective, "medium")
+        top["reasoning_effort"] = _effort_for_spec(effective, spec)
     elif mode == "toggle":
         top["enable_thinking"] = True
         kwargs["enable_thinking"] = True
     else:  # "levels"
         top["enable_thinking"] = True
         kwargs["enable_thinking"] = True
-        top["reasoning_effort"] = _EFFORT_WIRE.get(effective, "medium")
+        top["reasoning_effort"] = _effort_for_spec(effective, spec)
     return _payload(effective, "lemonade_reasoning", strip, top=top, kwargs=kwargs)
 
 
@@ -403,7 +421,7 @@ def _ollama_wire(cfg, effective: str, spec,
     elif effective in ("low", "medium", "high"):
         top["reasoning_effort"] = effective
     elif effective == "xhigh":
-        top["reasoning_effort"] = "high"
+        top["reasoning_effort"] = _effort_for_spec(effective, spec)
     # "on" for a toggle model sends no field on the OpenAI-compat surface:
     # Ollama toggles thinking server-side / via the native `think` param, and
     # reasoning_effort="medium" would be a foreign dial (pinned contract).
@@ -418,12 +436,14 @@ def _llamacpp_wire(cfg, effective: str, spec) -> ThinkingWirePayload:
     hint = ""
     if effective == "off":
         kwargs["enable_thinking"] = False
+        if spec.mode == "levels" or str(getattr(spec, "wire_hint", "")) == "reasoning_effort":
+            top["reasoning_effort"] = "none"
         hint = "llama-server also supports --reasoning off at startup"
     elif effective == "on":
         kwargs["enable_thinking"] = True
         hint = "llama-server also supports --reasoning on at startup"
     elif effective in ("low", "medium", "high", "xhigh"):
-        top["reasoning_effort"] = _EFFORT_WIRE.get(effective, "medium")
+        top["reasoning_effort"] = _effort_for_spec(effective, spec)
     return _payload(effective, "llamacpp_template_kwargs", strip, hint,
                     top=top, kwargs=kwargs)
 
@@ -447,7 +467,7 @@ def _lmstudio_wire(cfg, effective: str, spec) -> ThinkingWirePayload:
     elif effective == "on":
         kwargs["enable_thinking"] = True
     elif effective in ("low", "medium", "high", "xhigh"):
-        top["reasoning_effort"] = _EFFORT_WIRE.get(effective, "medium")
+        top["reasoning_effort"] = _effort_for_spec(effective, spec)
     return _payload(effective, "lmstudio_reasoning", strip, top=top, kwargs=kwargs)
 
 

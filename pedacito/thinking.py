@@ -534,9 +534,19 @@ def resolve_thinking_spec(model_id: str = "", *, base_url: str = "",
     spec = _spec_from_model_card(card)
     if spec is not None:
         return spec
-    spec = _spec_from_unverified_card(card)
-    if spec is not None:
-        return spec
+    unverified_spec = _spec_from_unverified_card(card)
+    if unverified_spec is not None:
+        # When an old unverified card recorded a coarse toggle ("off"/"on")
+        # before the family DB or live probe knew multi-level effort support
+        # (e.g. Qwen4 / Qwen3.8), let a richer multi-level family/provider
+        # spec upgrade it so the GUI exposes all real thinking levels.
+        if unverified_spec.mode == "toggle":
+            richer = _spec_from_family_and_provider(
+                model_id, base_url, provider, arch_info,
+                family_spec=family_spec)
+            if richer is not None and richer.mode in ("levels", "always_on_levels"):
+                return richer
+        return unverified_spec
 
     meta = server_metadata
     if meta is None and fetch_server_metadata and base_url and model_id \

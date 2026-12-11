@@ -257,6 +257,18 @@ def parse_ollama_show_thinking(payload: dict) -> dict | None:
         if caps_thinking:
             return {"mode": "toggle", "levels": ["off", "on"], "default": "on",
                     "wire_hint": "ollama_think"}
+        # Ollama-compatible proxies in front of llama-server (e.g. Lemonade /
+        # llama-swap) emit a synthetic `capabilities: ["completion", "tools",
+        # "vision"]` stub with `details.family == "llamacpp"` and an empty
+        # template for every GGUF without inspecting thinking capability.
+        # Returning None lets Layer 3 (arch_library.json) and live calibration
+        # discover the model's real thinking levels instead of clamping to none.
+        details = payload.get("details")
+        fam = (str(details.get("family") or "").strip().lower()
+               if isinstance(details, dict) else "")
+        tpl = str(payload.get("template") or "").strip()
+        if fam == "llamacpp" and not tpl:
+            return None
         return {"mode": "none", "levels": [], "default": "none",
                 "wire_hint": "none"}
     return None
