@@ -109,6 +109,164 @@ def _cmd_debug_report(args) -> int:
     return 0
 
 
+def _cmd_evolve(args) -> int:
+    """`pedacito evolve run|status|frontier|inspect|promote` (WP-9021).
+
+    Offline-safe harness evolution: archive every candidate to
+    `.pedacito/evolve/<run_id>/`, promote only on a `min_delta` clearance, and
+    track a Pareto frontier of accuracy vs. context/token footprint.
+    Security-locked files (sandbox/policy/secret/taint/recovery/auth) can never
+    be mutated."""
+    from .. import evolve as evolve_mod
+
+    root = _root(args)
+    action = getattr(args, "evolve_action", "status") or "status"
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "run":
+        cfg = evolve_mod.EvolutionConfig(
+            track=str(getattr(args, "track", "retrieval") or "retrieval"),
+            max_iterations=int(getattr(args, "iterations", 5) or 5),
+            population_size=int(getattr(args, "population", 1) or 1),
+            min_delta=float(getattr(args, "min_delta", 0.02) or 0.02),
+        )
+        try:
+            result = evolve_mod.run_evolution(
+                root, cfg=cfg, dry_run=bool(getattr(args, "dry_run", False)))
+        except evolve_mod.EvolutionError as exc:
+            print(f"evolve: {exc}", file=sys.stderr)
+            return 2
+        if as_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2,
+                             default=str))
+        else:
+            print(evolve_mod.render_run_summary(result))
+        return 0
+
+    # Every read/inspect action is offline and needs no model or config.
+    archive = evolve_mod.EvolutionArchive(root, run_id=getattr(args, "run_id", None))
+    if archive.run_id is None:
+        archive.run_id = archive.latest_run_id()
+
+    def _need_run() -> bool:
+        if archive.run_id is not None:
+            return True
+        detail = "no evolution run yet; run `pdc evolve run` first"
+        if as_json:
+            print(json.dumps({"ok": False, "detail": detail}))
+        else:
+            print(detail, file=sys.stderr)
+        return False
+
+    if action == "status":
+        if not _need_run():
+            return 1
+        candidates = archive.list_candidates()
+        if as_json:
+            print(json.dumps({"ok": True, "run_id": archive.run_id,
+                              "candidates": candidates},
+                             ensure_ascii=False, indent=2))
+        else:
+            print(f"evolve run {archive.run_id}")
+            for meta in candidates:
+                print(f"  {meta['candidate_id']:<22} "
+                      f"{meta.get('mechanism', ''):<16} {meta.get('status')}")
+        return 0
+
+    if action == "frontier":
+        if not _need_run():
+            return 1
+        frontier = archive.frontier()
+        if as_json:
+            print(json.dumps({"ok": True, "run_id": archive.run_id,
+                              "frontier": frontier},
+                             ensure_ascii=False, indent=2, default=str))
+        else:
+            print(f"evolve frontier {archive.run_id}")
+            for c in frontier:
+                acc = c.get("accuracy")
+                acc_txt = f"{acc:.3f}" if isinstance(acc, (int, float)) else "n/a"
+                cost = c.get("cost")
+                cost_txt = f"{cost:.1f}" if isinstance(cost, (int, float)) else "n/a"
+                print(f"  {c.get('candidate_id'):<22} "
+                      f"{c.get('mechanism', ''):<16} acc={acc_txt} "
+                      f"tokens={cost_txt}")
+        return 0
+
+    if action == "inspect":
+        if not _need_run():
+            return 1
+        candidate_id = getattr(args, "candidate_id", None)
+        if not candidate_id:
+            print("evolve inspect needs a candidate id", file=sys.stderr)
+            return 2
+        try:
+            cand = archive.load_candidate(candidate_id)
+        except evolve_mod.EvolutionError as exc:
+            print(f"evolve: {exc}", file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(cand, ensure_ascii=False, indent=2, default=str))
+        else:
+            meta = cand["meta"]
+            print(f"candidate {candidate_id}  ({meta.get('status')})")
+            print(f"  parent:    {meta.get('parent_id')}")
+            print(f"  track:     {meta.get('track')}")
+            print(f"  mechanism: {meta.get('mechanism')}")
+            print(f"  changed:   {', '.join(meta.get('changed_files') or [])}")
+            scores = cand.get("scores") or {}
+            if scores:
+                print(f"  accuracy:  {_evolve_score(scores, 'pooled_criterion_pass_rate')}")
+                print(f"  llm_calls: {scores.get('llm_calls', 0)}")
+            if cand.get("diff"):
+                print("  diff:")
+                print("\n".join("    " + ln for ln in
+                                cand["diff"].rstrip("\n").splitlines()))
+        return 0
+
+    if action == "promote":
+        if not _need_run():
+            return 1
+        candidate_id = getattr(args, "candidate_id", None)
+        if not candidate_id:
+            print("evolve promote needs a candidate id", file=sys.stderr)
+            return 2
+        result = evolve_mod.promote_candidate(
+            root, archive.run_id, candidate_id,
+            dry_run=not bool(getattr(args, "apply", False)))
+        if as_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2,
+                             default=str))
+            return 0 if result.get("ok") else 1
+        if not result.get("ok"):
+            print(f"evolve promote refused: {result.get('reason')}",
+                  file=sys.stderr)
+            return 1
+        if result.get("dry_run"):
+            print(f"would promote {candidate_id} (dry run):")
+            for rel in result.get("changed_files") or []:
+                print(f"  {rel}")
+            if result.get("diff"):
+                print(result["diff"], end="")
+        else:
+            print(f"promoted {candidate_id}:")
+            for rel in result.get("changed_files") or []:
+                print(f"  {rel}")
+        return 0
+
+    print(f"unknown evolve action: {action}", file=sys.stderr)
+    return 2
+
+
+def _evolve_score(scores, key):
+    value = scores.get(key)
+    if isinstance(value, dict):
+        value = value.get("rate", value.get("score"))
+    if isinstance(value, (int, float)):
+        return f"{value:.3f}"
+    return "n/a"
+
+
 def _cmd_redteam(args) -> int:
     """`pedacito redteam`: run the prompt-injection corpus (deterministic by
     default, fully offline) and report a score. Exit 0 pass, 1 failure."""
