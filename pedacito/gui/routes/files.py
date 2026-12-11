@@ -394,16 +394,45 @@ def _scan_commands_dir(base_dir: Path, scope: str, seen: dict[str, dict]) -> Non
         }
 
 
+def _scan_package_commands(packages_root: Path, scope: str,
+                           seen: dict[str, dict]) -> None:
+    """Scan `<packages_root>/*/commands/*.md` safely into `seen`."""
+    if not packages_root.is_dir():
+        return
+    try:
+        resolved_pkg_root = packages_root.resolve()
+        children = sorted(resolved_pkg_root.iterdir())
+    except OSError:
+        return
+    for pkg_dir in children:
+        if len(seen) >= 100:
+            break
+        if pkg_dir.name.startswith("."):
+            continue
+        try:
+            safe_pkg = security.resolve_safe_path(resolved_pkg_root, pkg_dir)
+        except (security.SecurityError, OSError, ValueError):
+            continue
+        if not safe_pkg.is_dir() or security.is_sensitive_path(safe_pkg):
+            continue
+        _scan_commands_dir(safe_pkg / "commands", scope, seen)
+
+
 @get("/api/commands")
 def _commands_list(q, body=None):
-    """Custom slash command templates from `~/.config/pedacito/commands/*.md`
-    and `<root>/.pedacito/commands/*.md` (project overrides user)."""
+    """Custom slash command templates from `~/.config/pedacito/commands/*.md`,
+    `<USER_STATE_DIR>/packages/*/commands/*.md`, `<root>/.pedacito/commands/*.md`,
+    and `<root>/.pedacito/packages/*/commands/*.md` (project overrides user)."""
     root, _idx = _active_context()
     seen: dict[str, dict] = {}
+    _scan_package_commands(config_mod.USER_STATE_DIR / "packages", "user", seen)
     user_dir = config_mod.USER_CONFIG.parent / "commands"
     _scan_commands_dir(user_dir, "user", seen)
     if root is not None:
-        _scan_commands_dir(Path(root) / ".pedacito" / "commands", "project", seen)
+        _scan_package_commands(
+            Path(root) / ".pedacito" / "packages", "project", seen)
+        _scan_commands_dir(
+            Path(root) / ".pedacito" / "commands", "project", seen)
     items = sorted(seen.values(), key=lambda c: c["name"].lower())[:100]
     return 200, {"ok": True, "commands": items}
 

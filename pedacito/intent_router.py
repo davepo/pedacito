@@ -57,11 +57,12 @@ _COULD_WE_RE = re.compile(r"(?<!\w)could\s+we(?![\w-])", re.IGNORECASE)
 _IMPERATIVE_EDIT_RE = re.compile(
     r"^\s*(?:please\s+)?(?:add|create|implement|fix|update|edit|change|"
     r"write|remove|delete|rename|move|refactor|build|apply|patch|modify|"
-    r"replace|wire|integrate|migrate|install|"
+    r"replace|wire|integrate|migrate|install|insert|append|prepend|"
+    r"annotate|format|"
     # Spanish imperative edit verbs.
     r"arregla|corrige|agrega|a[ñn]ade|crea|implementa|actualiza|edita|"
     r"cambia|escribe|elimina|borra|renombra|mueve|refactoriza|construye|"
-    r"aplica|modifica|reemplaza|integra|migra|instala|"
+    r"aplica|modifica|reemplaza|integra|migra|instala|inserta|formatea|"
     # BUG-001: UI/CSS polish verbs ("Mejora el estilo CSS...", "Ajusta el
     # diseño de la interfaz", "Rediseña el layout") are plain edit commands.
     r"mejora|mejorar|ajusta|ajustar|estiliza|estilizar|redise[ñn]a|"
@@ -98,12 +99,13 @@ _EDIT_CMD_RE = re.compile(
     r"delete|rename|move|refactor|build|apply|patch|modify|replace|wire|"
     r"integrate|migrate|install|scaffold|restyle|tweak|convert|organize|"
     r"improve|enhance|optimize|adjust|enable|disable|support|handle|"
+    r"insert|append|prepend|annotate|format|"
     r"set\s+up|clean\s+up|style|"
     # Spanish edit verbs.
     r"arregla|corrige|agrega|agregar|a[ñn]ade|a[ñn]adir|crea|crear|"
     r"implementa|actualiza|actualizar|edita|cambia|escribe|escribir|elimina|"
     r"borra|renombra|mueve|refactoriza|construye|aplica|modifica|reemplaza|"
-    r"integra|migra|instala|genera|generar|"
+    r"integra|migra|instala|genera|generar|inserta|formatea|"
     # BUG-001: Spanish polish/optimise verbs were missing from the mutation
     # vocabulary, so "Mejora el estilo CSS..." fell through to read-only ask.
     r"mejora|mejorar|ajusta|ajustar|estiliza|estilizar|redise[ñn]a|"
@@ -492,7 +494,14 @@ def _question_only(low: str) -> bool:
     dominant = _dominant_imperative(low)
     clause_end = _leading_clause_end(low)
     hyp = _HYPOTHETICAL_RE.search(window)
-    if hyp and not (dominant and hyp.start() >= clause_end):
+    if hyp and not (
+        dominant and (
+            hyp.start() >= clause_end
+            or (hyp.start() > 0
+                and not low.rstrip().endswith("?")
+                and bool(_CONCRETE_FILE_RE.search(low)))
+        )
+    ):
         return True
     # A prompt that ends in "?" and does not START with an imperative
     # edit/run command — or is a question-form planning request — is a
@@ -553,7 +562,8 @@ def _complex_scaffold(prompt: str) -> bool:
 
 
 def _apply_semantic_route(semantic_route: str, *, has_mutation: bool,
-                          strictness: str, text: str, low: str) -> tuple[str, bool]:
+                          strictness: str, text: str, low: str,
+                          concrete_edit: bool = False) -> tuple[str, bool]:
     """Map a confident semantic chat route onto a safe resolved route.
 
     Returns ``(resolved_route, adjusted)``. ``adjusted`` is True when a safety
@@ -563,6 +573,9 @@ def _apply_semantic_route(semantic_route: str, *, has_mutation: bool,
 
     * ``how`` is a read-only side channel (handled by the existing ``/how``
       overlay), not a resolved route -- map it to ``ask``.
+    * B-28: a clear non-interrogative imperative edit directive naming a
+      concrete edit target is never downgraded to ``ask`` by an advisory
+      semantic ``ask``/``how`` prediction.
     * The ``<=14b`` deterministic band never promotes an ambiguous prompt to
       ``auto`` without explicit multi-file/architecture intent.
     * A confident ``task``/``auto`` is NOT demoted to ``ask`` merely because the
@@ -579,6 +592,8 @@ def _apply_semantic_route(semantic_route: str, *, has_mutation: bool,
     adjusted = False
     if route == "how":
         route, adjusted = "ask", True
+    if route == "ask" and concrete_edit:
+        route, adjusted = "task", True
     if route == "auto" and strictness == "deterministic":
         strong_multi = _complex_scaffold(text) or bool(_MULTI_STEP_RE.search(low))
         architecture = strong_multi or (
@@ -816,9 +831,14 @@ def _resolve_intent(
             )
 
     files = _mentions_files(text)
+    has_concrete_file = bool(files) or bool(_CONCRETE_FILE_RE.search(low))
     has_edit = bool(_EDIT_CMD_RE.search(low))
     has_run = bool(_RUN_CMD_RE.search(low))
-    has_mutation = has_edit or has_run or bool(files)
+    has_mutation = has_edit or has_run or has_concrete_file
+    concrete_edit = bool(
+        (has_edit and has_concrete_file)
+        or (_dominant_imperative(guard_low) and (has_edit or has_concrete_file))
+    )
 
     # Optional CPU semantic router (advisory, Tier 2). Consulted only after the
     # Tier-1 deterministic guards above, so pins/questions/plan/negated requests
@@ -832,7 +852,7 @@ def _resolve_intent(
     if semantic_route is not None:
         resolved, adjusted = _apply_semantic_route(
             semantic_route, has_mutation=has_mutation, strictness=strictness,
-            text=text, low=low)
+            text=text, low=low, concrete_edit=concrete_edit)
         confidence = float(telemetry["router_confidence"] or 0.0)
         reason = f"semantic router route '{semantic_route}'"
         if adjusted:

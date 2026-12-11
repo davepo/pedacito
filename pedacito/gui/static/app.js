@@ -211,6 +211,7 @@ PDC.FALLBACK_PROVIDER_CATALOG = [
 ];
 
 // ------------------------------------------------------------------- modal ---
+const GENERIC_PERSONA_LABELS = new Set(['ok', 'submit', 'confirm']);
 let modalSeq = 0;
 PDC.modal = (title, body, buttons, opts) => {
   opts = opts || {};
@@ -219,7 +220,9 @@ PDC.modal = (title, body, buttons, opts) => {
   const onKey = (e) => { if (e.key === 'Escape' && !opts.locked) close(); };
   const foot = h('div', { class: 'modal-foot' });
   (buttons || []).forEach((b) => {
-    const usePersona = !!(b.primary && !b.danger && !b.noPicard);
+    const rawLabel = String(b.label || '').trim().toLowerCase();
+    const isGeneric = GENERIC_PERSONA_LABELS.has(rawLabel);
+    const usePersona = !!(b.primary && !b.danger && !b.noPicard && !b.noPersona && (b.personaSlot || isGeneric));
     const shownLabel = usePersona ? (b.personaSlot ? (PDC.personaLabel(b.personaSlot, '') || PDC.picardText(b.label)) : PDC.picardText(b.label)) : b.label;
     const shownTitle = usePersona ? PDC.picardTitle(b.label, b.title) : (b.title || '');
     foot.appendChild(h('button', {
@@ -914,7 +917,7 @@ function closeGuiSession(sid) {
   });
 }
 
-const ATTN_LABELS = { running: 'running', waiting_permission: 'perm', done: 'done', failed: 'failed' };
+const ATTN_LABELS = { running: 'running', waiting_permission: 'perm', waiting_review: 'review', done: 'done', failed: 'failed' };
 function attentionBadge(state) {
   const label = ATTN_LABELS[state];
   return label ? html`<span class=${'attn attn-' + state} title=${state}>${label}</span>` : null;

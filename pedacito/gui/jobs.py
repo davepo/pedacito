@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import json
 import logging
 import re
 import threading
@@ -958,8 +959,136 @@ def _job_inline_meta(job: Job | None) -> dict:
     return out
 
 
+_TOOL_PROTOCOL_ACTIONS = frozenset({
+    "read", "write", "edit", "edit_file", "write_file", "delete", "delete_file",
+    "move", "rename", "run", "shell", "command", "bash", "grep", "glob", "find",
+    "list", "search", "fetch", "finish", "done", "ask", "question", "patch",
+    "create", "remove", "inspect", "verify", "test", "tests",
+})
+_TOOL_WATCH_KEYS = frozenset({
+    "tool_calls", "tool", "tool_name", "action", "name",
+    "arguments", "parameters", "args", "function",
+})
+_TOOL_XML_RE = re.compile(r"<tool_call\b[^>]*>.*?</tool_call>", re.DOTALL | re.IGNORECASE)
+_FIRST_JSON_KEY_RE = re.compile(r'^\{\s*"([^"\\]{1,40})"\s*:')
+
+
+def _is_tool_protocol_obj(obj) -> bool:
+    if isinstance(obj, list):
+        return bool(obj) and all(_is_tool_protocol_obj(item) for item in obj)
+    if not isinstance(obj, dict):
+        return False
+    if "tool_calls" in obj and isinstance(obj["tool_calls"], list):
+        return True
+    tool = obj.get("tool") or obj.get("tool_name")
+    if isinstance(tool, str) and tool.strip():
+        return True
+    action = obj.get("action")
+    if isinstance(action, str) and action.strip():
+        low_act = action.strip().lower()
+        if low_act in _TOOL_PROTOCOL_ACTIONS or any(
+            k in obj for k in (
+                "file", "path", "rel", "command", "cmd", "args", "arguments",
+                "pattern", "query", "summary", "text", "content", "target",
+            )
+        ):
+            return True
+    if isinstance(obj.get("name"), str) and obj.get("name").strip() and (
+        "arguments" in obj or "parameters" in obj or "args" in obj
+    ):
+        return True
+    if isinstance(obj.get("function"), dict) and "name" in obj["function"]:
+        return True
+    return False
+
+
+def _is_tool_protocol_json(raw: str) -> bool:
+    s = (raw or "").strip()
+    if not s or s[0] not in "{[":
+        return False
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return False
+    return _is_tool_protocol_obj(obj)
+
+
+def _find_json_end(text: str, start: int) -> int:
+    n = len(text)
+    if start >= n:
+        return -1
+    opener = text[start]
+    closer = "}" if opener == "{" else "]" if opener == "[" else ""
+    if not closer:
+        return -2
+    depth = 0
+    in_str = False
+    escape = False
+    i = start
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == opener:
+                depth += 1
+            elif ch == closer:
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+        i += 1
+    return -1
+
+
+def strip_tool_protocol_json(text: str) -> str:
+    """Remove raw protocol tool-call JSON / XML envelopes from assistant prose."""
+    if not text:
+        return ""
+    s = _TOOL_XML_RE.sub("", str(text))
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s.startswith("```", i):
+            nl = s.find("\n", i + 3)
+            if nl != -1:
+                lang = s[i + 3:nl].strip().lower()
+                if lang in ("", "json", "tool", "tool_call"):
+                    close = s.find("\n```", nl)
+                    if close != -1:
+                        inner = s[nl + 1:close].strip()
+                        if _is_tool_protocol_json(inner):
+                            end_idx = close + 4
+                            while end_idx < n and s[end_idx] in " \t\r\n":
+                                end_idx += 1
+                            i = end_idx
+                            continue
+        if s[i] == "{":
+            m = _FIRST_JSON_KEY_RE.match(s[i:i + 80])
+            if m and m.group(1) in _TOOL_WATCH_KEYS:
+                end = _find_json_end(s, i)
+                if end > i and _is_tool_protocol_json(s[i:end]):
+                    while end < n and s[end] in " \t\r\n":
+                        end += 1
+                    i = end
+                    continue
+        out.append(s[i])
+        i += 1
+    cleaned = "".join(out)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
 class _Feed:
     """Routes one job's streamed tokens and lookup steps into the chat."""
+
+    _MAX_BUF = 65_536
 
     def __init__(self, client, job: Job):
         self.client = client
@@ -967,16 +1096,131 @@ class _Feed:
         self.stream_mid = 0
         self.stream_site = None
         self.activity_mid = 0
+        self._buf = ""
 
-    def token(self, delta: str) -> None:
+    def _emit_clean(self, text: str) -> None:
+        if not text:
+            return
         site = getattr(self.client, "site", "") or "answer"
         if not self.stream_mid or site != self.stream_site:
             msg = STATE.add_message("stream", "", site=site, job=self.job.id)
             self.stream_mid, self.stream_site = msg["id"], site
-        STATE.append_message(self.stream_mid, delta)
-        STATE.term_write(delta)
+        STATE.append_message(self.stream_mid, text)
+        STATE.term_write(text)
+
+    def _drain(self, *, final: bool = False) -> None:
+        while self._buf:
+            idx_brace = self._buf.find("{")
+            idx_fence = self._buf.find("```")
+            idx_xml = self._buf.lower().find("<tool_call")
+            candidates = [i for i in (idx_brace, idx_fence, idx_xml) if i >= 0]
+            if not candidates:
+                self._emit_clean(self._buf)
+                self._buf = ""
+                return
+            pos = min(candidates)
+            if pos > 0:
+                self._emit_clean(self._buf[:pos])
+                self._buf = self._buf[pos:]
+            # Now self._buf starts with '{', '```', or '<tool_call'.
+            if self._buf.lower().startswith("<tool_call"):
+                end_xml = self._buf.lower().find("</tool_call>")
+                if end_xml != -1:
+                    self._buf = self._buf[end_xml + len("</tool_call>"):].lstrip("\r\n")
+                    continue
+                if not final and len(self._buf) < self._MAX_BUF:
+                    return
+                self._emit_clean(self._buf)
+                self._buf = ""
+                return
+            if self._buf.startswith("```"):
+                nl = self._buf.find("\n")
+                if nl == -1:
+                    if not final and len(self._buf) < 64:
+                        return
+                    self._emit_clean(self._buf)
+                    self._buf = ""
+                    return
+                lang = self._buf[3:nl].strip().lower()
+                if lang not in ("", "json", "tool", "tool_call"):
+                    self._emit_clean(self._buf[:nl + 1])
+                    self._buf = self._buf[nl + 1:]
+                    continue
+                after_nl = self._buf[nl + 1:].lstrip()
+                if not after_nl:
+                    if not final and len(self._buf) < 256:
+                        return
+                    self._emit_clean(self._buf)
+                    self._buf = ""
+                    return
+                if after_nl[0] not in "{[":
+                    self._emit_clean(self._buf[:nl + 1])
+                    self._buf = self._buf[nl + 1:]
+                    continue
+                close = self._buf.find("\n```", nl)
+                if close == -1:
+                    if not final and len(self._buf) < self._MAX_BUF:
+                        return
+                    # Final flush: strip if the fenced body is a tool JSON.
+                    if _is_tool_protocol_json(after_nl.rstrip("` \r\n")):
+                        self._buf = ""
+                        return
+                    self._emit_clean(self._buf)
+                    self._buf = ""
+                    return
+                inner = self._buf[nl + 1:close].strip()
+                if _is_tool_protocol_json(inner):
+                    self._buf = self._buf[close + 4:].lstrip("\r\n")
+                    continue
+                self._emit_clean(self._buf[:close + 4])
+                self._buf = self._buf[close + 4:]
+                continue
+            # Starts with '{'. Wait briefly until first key or non-JSON syntax appears.
+            after_brace = self._buf[1:].lstrip()
+            if not after_brace:
+                if not final and len(self._buf) < 64:
+                    return
+                self._emit_clean(self._buf)
+                self._buf = ""
+                return
+            if after_brace[0] != '"':
+                self._emit_clean(self._buf[0])
+                self._buf = self._buf[1:]
+                continue
+            key_match = _FIRST_JSON_KEY_RE.match(self._buf[:120])
+            if key_match is None:
+                # Key not yet finished (no ':' yet).
+                if not final and ":" not in self._buf[:120] and len(self._buf) < 120:
+                    return
+                self._emit_clean(self._buf[0])
+                self._buf = self._buf[1:]
+                continue
+            if key_match.group(1) not in _TOOL_WATCH_KEYS:
+                self._emit_clean(self._buf[:key_match.end()])
+                self._buf = self._buf[key_match.end():]
+                continue
+            end = _find_json_end(self._buf, 0)
+            if end == -1:
+                if not final and len(self._buf) < self._MAX_BUF:
+                    return
+                self._emit_clean(self._buf)
+                self._buf = ""
+                return
+            if end > 0 and _is_tool_protocol_json(self._buf[:end]):
+                self._buf = self._buf[end:].lstrip("\r\n")
+                continue
+            step = end if end > 0 else 1
+            self._emit_clean(self._buf[:step])
+            self._buf = self._buf[step:]
+
+    def token(self, delta: str) -> None:
+        if not delta:
+            return
+        self._buf += str(delta)
+        self._drain(final=False)
 
     def end_stream(self) -> int:
+        self._drain(final=True)
         mid, self.stream_mid, self.stream_site = self.stream_mid, 0, None
         return mid
 
@@ -994,10 +1238,10 @@ class _Feed:
         for k, v in meta.items():
             fields.setdefault(k, v)
         mid = self.end_stream()
-        text = (text or "").strip()
+        text = strip_tool_protocol_json(text or "")
         if mid:
             if not text:
-                text = STATE.message_text(mid).strip()
+                text = strip_tool_protocol_json(STATE.message_text(mid))
             if text:
                 fields["text"] = text
             STATE.set_message(mid, role="assistant", **fields)
@@ -1411,8 +1655,9 @@ def _ensure_index(job: Job) -> None:
 
 
 def _prose(reply: str) -> str:
-    """The model's reply without its search/replace blocks."""
+    """The model's reply without its search/replace blocks or tool JSON."""
     text = _EDIT_BLOCK_RE.sub("", reply or "")
+    text = strip_tool_protocol_json(text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
@@ -2232,6 +2477,30 @@ def restore_snapshot(name: str = "") -> tuple[bool, str]:
     if name:
         found = [s for s in snaps if s.name == name]
         if not found:
+            from .. import checkpoints as checkpoints_mod
+            try:
+                cp_id = checkpoints_mod.resolve_id(root, name)
+            except checkpoints_mod.CheckpointError:
+                cp_id = ""
+            if cp_id:
+                out = checkpoints_mod.restore_checkpoint(root, cp_id)
+                restored_cp = out.get("restored") or []
+                deleted_cp = out.get("deleted") or []
+                if idx is not None and cfg is not None:
+                    for rel in restored_cp:
+                        idx = index_mod.reindex_file(idx, rel, cfg)
+                    for rel in deleted_cp:
+                        idx.forget(rel)
+                    _swap_index(idx)
+                detail = f"Restored {out['files']} file(s) from {out['checkpoint']}."
+                if deleted_cp:
+                    detail += f" Removed {len(deleted_cp)} created file(s)."
+                external_restored = _undo_external_writes(root)
+                if external_restored:
+                    detail += (f" Reverted {len(external_restored)} external file(s): "
+                               + ", ".join(external_restored) + ".")
+                STATE.add_message("system", detail, kind="restored")
+                return True, detail
             return False, f"Snapshot {name!r} no longer exists."
         snap = found[0]
     restored = workspace.restore(root, snap)

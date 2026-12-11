@@ -488,14 +488,101 @@ function LiveInlineActivity() {
     </div>`;
 }
 
+const TOOL_PROTOCOL_ACTIONS = new Set([
+  'read', 'write', 'edit', 'edit_file', 'write_file', 'delete', 'delete_file',
+  'move', 'rename', 'run', 'shell', 'command', 'bash', 'grep', 'glob', 'find',
+  'list', 'search', 'fetch', 'finish', 'done', 'ask', 'question', 'patch',
+  'create', 'remove', 'inspect', 'verify', 'test', 'tests',
+]);
+
+function isToolProtocolObj(obj) {
+  if (Array.isArray(obj)) return obj.length > 0 && obj.every(isToolProtocolObj);
+  if (!obj || typeof obj !== 'object') return false;
+  if (Array.isArray(obj.tool_calls)) return true;
+  if (typeof (obj.tool || obj.tool_name) === 'string' && (obj.tool || obj.tool_name).trim()) return true;
+  if (typeof obj.action === 'string' && obj.action.trim()) {
+    const act = obj.action.trim().toLowerCase();
+    if (TOOL_PROTOCOL_ACTIONS.has(act)) return true;
+    for (const k of ['file', 'path', 'rel', 'command', 'cmd', 'args', 'arguments', 'pattern', 'query', 'summary', 'text', 'content', 'target']) {
+      if (Object.prototype.hasOwnProperty.call(obj, k)) return true;
+    }
+  }
+  if (typeof obj.name === 'string' && obj.name.trim()
+      && ('arguments' in obj || 'parameters' in obj || 'args' in obj)) return true;
+  if (obj.function && typeof obj.function === 'object' && 'name' in obj.function) return true;
+  return false;
+}
+
+function stripToolProtocolJson(text) {
+  let s = String(text || '');
+  if (!s) return '';
+  s = s.replace(/<tool_call\b[^>]*>[\s\S]*?<\/tool_call>/gi, '');
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    if (s.startsWith('```', i)) {
+      const nl = s.indexOf('\n', i + 3);
+      if (nl !== -1) {
+        const lang = s.slice(i + 3, nl).trim().toLowerCase();
+        if (lang === '' || lang === 'json' || lang === 'tool' || lang === 'tool_call') {
+          const close = s.indexOf('\n```', nl);
+          if (close !== -1) {
+            const inner = s.slice(nl + 1, close).trim();
+            if (inner.startsWith('{') || inner.startsWith('[')) {
+              try {
+                if (isToolProtocolObj(JSON.parse(inner))) {
+                  i = close + 4;
+                  while (i < s.length && (s[i] === ' ' || s[i] === '\t' || s[i] === '\r' || s[i] === '\n')) i += 1;
+                  continue;
+                }
+              } catch (e) {}
+            }
+          }
+        }
+      }
+    }
+    if (s[i] === '{') {
+      const head = s.slice(i, i + 80);
+      if (/^\{\s*"(?:tool_calls|tool|tool_name|action|name|arguments|parameters|args|function)"\s*:/.test(head)) {
+        let depth = 0, inStr = false, esc = false, end = -1;
+        for (let j = i; j < s.length; j += 1) {
+          const ch = s[j];
+          if (inStr) {
+            if (esc) esc = false;
+            else if (ch === '\\') esc = true;
+            else if (ch === '"') inStr = false;
+          } else {
+            if (ch === '"') inStr = true;
+            else if (ch === '{') depth += 1;
+            else if (ch === '}' && --depth === 0) { end = j + 1; break; }
+          }
+        }
+        if (end > i) {
+          try {
+            if (isToolProtocolObj(JSON.parse(s.slice(i, end)))) {
+              i = end;
+              while (i < s.length && (s[i] === ' ' || s[i] === '\t' || s[i] === '\r' || s[i] === '\n')) i += 1;
+              continue;
+            }
+          } catch (e) {}
+        }
+      }
+    }
+    out += s[i];
+    i += 1;
+  }
+  return out.replace(/\n{3,}/g, '\n\n').trim();
+}
+
 function AssistantMsg(props) {
   const m = props.m;
-  const parsed = useMemo(() => md(m.text), [m.rev]);
+  const visibleText = useMemo(() => stripToolProtocolJson(m.text), [m.text, m.rev]);
+  const parsed = useMemo(() => md(visibleText), [visibleText]);
   const [expanded, setExpanded] = useState(false);
-  const long = useMemo(() => isLongMsgText(m.text), [m.text]);
+  const long = useMemo(() => isLongMsgText(visibleText), [visibleText]);
   const s = S.status || {};
   const handoffSid = m.session_store_id || s.active_thread_store_id || '';
-  const showHandoff = !!(handoffSid && m.text && (
+  const showHandoff = !!(handoffSid && visibleText && (
     m.kind === 'explain' || m.resolved_route === 'ask' || !s.root
   ));
   return html`
@@ -509,14 +596,14 @@ function AssistantMsg(props) {
               onClick=${() => setExpanded(!expanded)}>${expanded
                 ? PDC.t('gui.msg.collapse', null, 'Show less')
                 : PDC.t('gui.msg.expand', null, 'Show full')}</button>` : null}
-            <${MsgCopyButton} text=${m.text} />
+            <${MsgCopyButton} text=${visibleText} />
           </div>
         </div>
         ${m.reasoning_text ? html`<${ReasoningBlock} text=${m.reasoning_text} ms=${m.reasoning_ms} live=${false} />` : null}
         ${(m.tool_timeline && m.tool_timeline.length) ? html`<${ToolTimelineList} items=${m.tool_timeline} />` : null}
         ${(m.subagents && m.subagents.length) ? html`<${SubagentTree} items=${m.subagents} liveAgents=${[]} />` : null}
         ${m.head ? html`<div class=${'head ' + (m.level || '')}>${m.head}</div>` : null}
-        ${m.text ? html`<div class=${'md' + (long && !expanded ? ' msg-collapsed' : '')}>${parsed}</div>` : null}
+        ${visibleText ? html`<div class=${'md' + (long && !expanded ? ' msg-collapsed' : '')}>${parsed}</div>` : null}
         ${(m.results && m.results.length) ? html`
           <ul class="results">
             ${m.results.map((x, i) => html`
@@ -556,15 +643,20 @@ function FoldMsg(props) {                 // stream / activity transcripts
     if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
     scrollRafRef.current = 0;
   }, []);
-  const lineCount = useMemo(() => (m.text ? m.text.split('\n').length : 0), [m.rev]);
+  const shownText = useMemo(
+    () => (m.role === 'stream' ? stripToolProtocolJson(m.text) : (m.text || '')),
+    [m.role, m.text, m.rev]
+  );
+  const lineCount = useMemo(() => (shownText ? shownText.split('\n').length : 0), [shownText]);
   const summary = m.role === 'stream'
     ? 'Model output \u00B7 ' + (m.site || 'answer')
     : 'Lookups \u00B7 ' + lineCount;
+  if (m.role === 'stream' && !shownText) return null;
   return html`
     <div class=${'msg ' + m.role}>
       <details class=${m.role} open=${open} ontoggle=${(e) => { m.uiOpen = e.target.open; }}>
         <summary>${summary}</summary>
-        <pre ref=${preRef}>${m.text}</pre>
+        <pre ref=${preRef}>${shownText}</pre>
       </details>
     </div>`;
 }
@@ -1331,17 +1423,19 @@ function Composer() {
   const slashMenu = (!sl || !sl.items.length || (sg && sg.items.length)) ? null : html`
     <div id="slashMenu" class="slash-menu" role="listbox" aria-label=${PDC.t('gui.slash.aria', null, 'Custom slash commands')} style=${placeInputMenu()}>
       <div class="ctx-head">${PDC.t('gui.slash.head', null, 'Slash templates')} \u00B7 /${sl.query || ''}</div>
-      ${sl.items.map((c, i) => html`
-        <button key=${'sl' + c.name} type="button" role="option"
+      ${sl.items.map((c, i) => {
+        const cleanName = String(c.name || '').replace(/^\/+/, '');
+        return html`
+        <button key=${'sl' + cleanName} type="button" role="option"
                 aria-selected=${i === sl.index ? 'true' : 'false'}
                 class=${'ctx-item' + (i === sl.index ? ' on' : '')}
                 onMouseDown=${(ev) => ev.preventDefault()}
                 onClick=${() => insertSlashCommand(c)}>
-          <span class="ctx-kind">/</span>
-          <span class="ctx-label">/${c.name}</span>
+          <span class="ctx-label">${'/' + cleanName}</span>
           <span class="tag">${c.scope}</span>
           <span class="ctx-detail">${c.description || ''}</span>
-        </button>`)}
+        </button>`;
+      })}
       <div class="ctx-foot">\u2191\u2193 move \u00B7 Enter/Tab expand \u00B7 Esc dismiss</div>
     </div>`;
   const optsBox = !S.ui.optsOpen ? null : (() => {
