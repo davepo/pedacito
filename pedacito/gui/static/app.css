@@ -70,7 +70,8 @@ textarea { resize: none; background: var(--surface); }
 #tbRow2 button, #tbRow2 select { height: 24px; flex: none; }
 .brand { display: inline-flex; align-items: center; gap: 6px; flex: none; font-size: 16px; font-weight: 700; letter-spacing: .5px; }
 .brand-icon { width: 20px; height: 20px; flex: none; display: block; }
-.brand span { color: var(--accent); font-weight: 800; }
+.brand-word { display: inline; }
+.brand-word span { color: var(--accent); font-weight: 800; }
 #projectBar { display: flex; align-items: center; gap: 8px; flex: 1 1 320px; min-width: 0; flex-wrap: wrap; max-width: 100%; }
 #projectBar input, #projectBar select { border-color: var(--border); background: var(--surface-alt); }
 #path { flex: 0 1 280px; min-width: 140px; max-width: 360px; font-family: var(--mono); font-size: 12px; }
@@ -199,7 +200,7 @@ textarea { resize: none; background: var(--surface); }
 
 .panel-head { display: flex; align-items: center; gap: 7px; padding: 7px 10px;
   background: var(--surface-alt); border-bottom: 1px solid var(--border); min-height: 34px;
-  flex-wrap: wrap; min-width: 0; max-width: 100%; }
+  flex: none; flex-wrap: wrap; min-width: 0; max-width: 100%; }
 .panel-head h2 { margin: 0; font-size: 12.5px; text-transform: uppercase;
   letter-spacing: .8px; color: var(--muted); flex: none; }
 .badge { font-size: 11px; background: var(--accent-soft); color: var(--accent);
