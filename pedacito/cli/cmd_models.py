@@ -144,6 +144,125 @@ def _cmd_models_refresh(args) -> int:
     return 1
 
 
+def _recommend_vram_gb(args) -> float:
+    """The VRAM budget for `models recommend`: --vram-gb > config > probe."""
+    vram = getattr(args, "vram_gb", None)
+    if vram:
+        try:
+            return float(vram)
+        except (TypeError, ValueError):
+            pass
+    try:
+        cfg = _light_config(args)
+        v = getattr(cfg, "vram_gb", 0)
+        if v:
+            return float(v)
+    except ConfigError:
+        pass
+    try:
+        from .. import profiler
+        snap = profiler.snapshot()
+        vram_block = snap.get("vram") if isinstance(snap, dict) else {}
+        v = (vram_block or {}).get("total_gb")
+        if v:
+            return float(v)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _cmd_models_recommend(args) -> int:
+    """`pedacito models recommend`: offline local-model recommendations for a
+    VRAM budget (ARCH-25), each with its family KV geometry, plus a suggested
+    local team from the already-configured profiles. Pure: no network, no
+    server probes."""
+    from .. import arch_defaults, roles
+
+    vram = _recommend_vram_gb(args)
+    as_json = bool(getattr(args, "json", False))
+    if vram <= 0:
+        if as_json:
+            print(json.dumps({"ok": False, "vram_gb": 0.0,
+                              "detail": "no VRAM budget (pass --vram-gb)"},
+                             indent=1))
+        else:
+            print("No VRAM budget: pass --vram-gb GB (or configure vram_gb).",
+                  file=sys.stderr)
+        return 2
+    recs = arch_defaults.recommend_local_models(vram)
+    # Enrich each family recommendation with its representative KV geometry /
+    # native tool format (representative numbers; a calibrated card outranks).
+    for rec in recs:
+        rec["geometry"] = arch_defaults.arch_kv_geometry(
+            rec["family"], info={"model": rec["family"]})
+
+    team: dict = {}
+    try:
+        cfg = _light_config(args)
+        profiles = getattr(cfg, "profiles", None) or {}
+        if profiles:
+            team = roles.suggest_local_team(profiles)
+    except ConfigError:
+        team = {}
+
+    if as_json:
+        print(json.dumps({
+            "ok": True, "vram_gb": vram,
+            "recommendations": recs,
+            "suggested_team": team,
+        }, indent=1, default=str))
+        return 0
+
+    print(f"Local model recommendations for {vram:g} GB VRAM "
+          f"({len([r for r in recs if r['fits']])} fit):")
+    for rec in recs:
+        mark = "fits" if rec["fits"] else "needs more"
+        geom = rec.get("geometry") or {}
+        bits = [f"{mark:<9} {rec['family']}"]
+        if geom.get("native_tool_format"):
+            bits.append(f"tool={geom['native_tool_format']}")
+        print("  " + "  ".join(bits))
+        print(f"    {rec['reason']}")
+    if team:
+        print("\nSuggested local team (from your configured profiles):")
+        for role in sorted(team):
+            print(f"  {role:<12} {team[role]}")
+        print("  Apply with `pdc profiles --apply-roles`, or edit roles in "
+              "your config.")
+    return 0
+
+
+def _cmd_models_update_catalog(args) -> int:
+    """`pedacito models update-catalog`: offline-safe hosted-model catalog
+    update (live refresh, then disk cache, then the bundled fallback)."""
+    from .. import model_catalog
+    try:
+        cfg = _light_config(args)
+    except ConfigError:
+        cfg = None
+    res = model_catalog.update_catalog(cfg)
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=1, default=str))
+        return 0 if res.get("ok") else 1
+    if not res.get("ok"):
+        print("Failed to update the model catalog: "
+              f"{res.get('error') or res.get('detail') or 'unknown error'}",
+              file=sys.stderr)
+        return 1
+    source = res.get("source") or "models.dev"
+    if res.get("fallback"):
+        print(f"Wrote the bundled offline catalog fallback "
+              f"({res.get('count', 0)} models, source={source}) -> "
+              f"{res.get('path', '')}")
+    elif res.get("cached"):
+        print(f"Using the existing catalog cache "
+              f"({res.get('count', 0)} models, offline) -> {res.get('path', '')}")
+    else:
+        print(f"Refreshed model catalog ({res.get('count', 0)} models, "
+              f"source={source}) -> {res.get('path', '')}")
+    return 0
+
+
 def _cmd_models_show(args) -> int:
     """`pedacito models list` / `show`: tuned numbers for the active profile.
     `list` is an accepted alias (BUG-001): the command surface uses the
@@ -1247,6 +1366,6 @@ def _cmd_distill(args) -> int:
     return 0
 
 
-__all__ = ['_cmd_profile', '_cmd_profile_advise', '_disable_auto_tune_opt_in', '_cmd_models_refresh', '_cmd_models_show', '_cmd_models_pull', '_cmd_models_serve', '_cmd_models_pack', '_cmd_image', '_cmd_calibrate', '_calibrate_all', '_profile_base_urls', '_scan_auth', '_ask_vram', '_scan_filter', '_interactive_pick', '_read_config_text', '_write_config_backup', '_scan_cfg', '_scan_calibrate', '_is_hosted_url', '_host_label', '_scan_hosted', '_to_scan_entry', '_cmd_models_scan', '_profiles_empty_note', '_cmd_profiles', '_cmd_profiles_apply', '_cmd_tune', '_cmd_scorecard', '_cmd_dataset', '_cmd_train', '_cmd_distill']
+__all__ = ['_cmd_profile', '_cmd_profile_advise', '_disable_auto_tune_opt_in', '_cmd_models_refresh', '_cmd_models_show', '_cmd_models_pull', '_cmd_models_serve', '_cmd_models_pack', '_cmd_models_recommend', '_cmd_models_update_catalog', '_recommend_vram_gb', '_cmd_image', '_cmd_calibrate', '_calibrate_all', '_profile_base_urls', '_scan_auth', '_ask_vram', '_scan_filter', '_interactive_pick', '_read_config_text', '_write_config_backup', '_scan_cfg', '_scan_calibrate', '_is_hosted_url', '_host_label', '_scan_hosted', '_to_scan_entry', '_cmd_models_scan', '_profiles_empty_note', '_cmd_profiles', '_cmd_profiles_apply', '_cmd_tune', '_cmd_scorecard', '_cmd_dataset', '_cmd_train', '_cmd_distill']
 
 _common.forward_handlers(globals(), __all__)

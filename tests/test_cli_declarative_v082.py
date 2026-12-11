@@ -711,7 +711,8 @@ def test_phase_sets_are_consistent_with_the_registry():
         assert cmd in registry.COMMAND_HANDLERS
     assert registry.COMMAND_HANDLERS["models"][1] == "_cmd_models_show"
     assert set(registry.MODELS_ACTION_HANDLERS) == {
-        "scan", "refresh", "pull", "serve", "pack", "show"}
+        "scan", "refresh", "pull", "serve", "pack", "show",
+        "recommend", "update-catalog"}
 
 
 def test_every_command_has_an_explicit_handler():

@@ -52,6 +52,7 @@ from .types import (
     _fire,
     _transport_outage,
     LoopServices,
+    task_context,
 )
 from .verify import (
     _capture_contract_baseline,
@@ -342,6 +343,10 @@ class RunCoordinator:
         partial_tasks: list[tuple[str, int, int]] = []
         red_tasks: list[str] = []   # WP-8104: marked [?] unverified (gate RED / tests not run)
         started_at = time.monotonic()
+        # Attach the run's explicit TaskRunContext (ARCH-23) before any model
+        # work, so the legacy cfg._* blackboard and its isolated per-run home
+        # agree for the whole run.
+        task_context(cfg)
         # Establish the run's deadline + strict cost budget from the same anchor
         # the loop already uses, before any model load or lease, so gates, tests,
         # backoff and child launches are all clamped to it.

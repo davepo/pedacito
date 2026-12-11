@@ -582,7 +582,7 @@ def _isolated_workspace(root: Path, use_worktree: bool):
         def cleanup() -> None:
             try:
                 worktree.remove(root, name, force=True)
-            except Exception:
+            except (OSError, ValueError):
                 pass
         return path, cleanup
 

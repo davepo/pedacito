@@ -757,7 +757,7 @@ def _process_start_time_ps(pid: int) -> float:
             return 0.0
         dt = _dt.datetime.strptime(text, "%a %b %d %H:%M:%S %Y")
         return dt.timestamp()
-    except Exception:
+    except (OSError, ValueError, subprocess.SubprocessError):
         return 0.0
 
 

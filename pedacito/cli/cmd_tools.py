@@ -3405,6 +3405,45 @@ def _cmd_doctor_fix(args, cfg) -> int:
     return 0
 
 
+def _print_arch_library_status() -> None:
+    """`config --doctor`: the data-driven architecture library status (entry
+    count, source path, and any load-time degradation)."""
+    from .. import arch_defaults
+    try:
+        status = arch_defaults.library_status()
+    except Exception:
+        return
+    entries = int(status.get("entries") or 0)
+    path = str(status.get("path") or "")
+    error = str(status.get("error") or "").strip()
+    line = f"Model architecture library: {entries} entries ({path})"
+    if error:
+        line += f"; degraded: {error}"
+    print(line)
+
+
+def _print_model_drift(root, cfg, card=None) -> None:
+    """`config --doctor`: passive model-drift scan over recent call telemetry.
+
+    Surfaces repeated truncated/empty replies or a sustained prefill/decode
+    slowdown against the calibrated card, without sending a single probe."""
+    from .. import events as events_mod
+    try:
+        calls = events_mod.load(root)
+        if card is None:
+            card = modelcard.load(cfg)
+        signals = modelcard.detect_card_drift(calls, card)
+    except Exception:
+        return
+    if not signals:
+        print("Model drift: none detected in recent call telemetry.")
+        return
+    print(f"Model drift: {len(signals)} signal(s) in recent telemetry:")
+    for sig in signals:
+        print(f"  - {sig.get('signal')}: {sig.get('detail')} "
+              f"[suggest: {sig.get('suggest', 'recalibrate')}]")
+
+
 def _cmd_config(args, cfg) -> int:
     """`pedacito config`: write a starter (--init) or the reference template,
     else show each resolved setting and its origin; --check also tests the
@@ -3629,6 +3668,8 @@ def _cmd_config(args, cfg) -> int:
 
     if doctor:
         print("\n" + _environment_report(root, cfg))
+        _print_arch_library_status()
+        _print_model_drift(root, cfg, card)
 
     # WP-8106: security-hygiene lint -- flag plaintext inline api_key values
     # and recommend api_key_env / keyring so a secret never sits in the file.

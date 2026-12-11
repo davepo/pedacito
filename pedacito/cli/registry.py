@@ -158,4 +158,6 @@ MODELS_ACTION_HANDLERS = {
     "serve": "_cmd_models_serve",
     "pack": "_cmd_models_pack",
     "show": "_cmd_models_show",
+    "recommend": "_cmd_models_recommend",
+    "update-catalog": "_cmd_models_update_catalog",
 }

@@ -374,7 +374,7 @@ class _Ground:
                     self._add(path.relative_to(self.root).as_posix())
                 except ValueError:
                     continue
-        except Exception:
+        except (OSError, ValueError, security.SecurityError):
             pass
 
     def resolve(self, rel: str) -> list[str]:

@@ -302,6 +302,14 @@ def plan_checkpoint_gc(root: Path, quota_bytes: int) -> dict[str, Any]:
         "to_delete": [],
         "satisfiable": True,
         "reason": "",
+        # WP-9003: the external-file preimage store (under USER_STATE_DIR), the
+        # atomic-edit preimage WAL and the content-addressed recovery blob store
+        # live outside the in-project walk above. They are reported here so a
+        # caller (the loop's quota enforcement, `pdc prune`, the GUI state poll)
+        # can account for them without a second measurement.
+        "external_store_bytes": external_store_bytes(root),
+        "atomic_store_bytes": atomic_store_bytes(root),
+        "recovery_store_bytes": recovery_store_bytes(root),
     }
     if quota == 0:
         plan["reason"] = "quota is 0 (unlimited); nothing to delete"
@@ -476,6 +484,20 @@ def _journal(root: Path, result: dict[str, Any]) -> None:
         pass
 
 
+def prune_external_backup_store(root: Path) -> int:
+    """Best-effort retention trim of the external-file preimage ledger (WP-9003).
+
+    Returns the number of ledger entries dropped (0 when already under budget).
+    The ledger already self-trims on write; this forces the same trim during a
+    quota-enforcement pass so the external store cannot grow past its caps
+    without a new backup write. Never raises."""
+    try:
+        from . import external_backups
+        return int(external_backups.prune_external_backups(root) or 0)
+    except Exception:
+        return 0
+
+
 def enforce_quota(root: Path, cfg) -> tuple[bool, str]:
     """Free eligible checkpoint bytes under the configured quota, then report.
 
@@ -496,4 +518,7 @@ def enforce_quota(root: Path, cfg) -> tuple[bool, str]:
         if result.get("error"):
             return False, f"checkpoint GC could not run: {result['error']}"
         plan = plan_checkpoint_gc(root, quota)
+    # WP-9003: trim the external-file preimage ledger under its own retention
+    # caps alongside the in-project quota enforcement (best effort).
+    prune_external_backup_store(root)
     return plan["satisfiable"], plan["reason"]
