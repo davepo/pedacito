@@ -106,6 +106,13 @@ _FORBIDDEN_BUILTINS = frozenset({
     "input", "memoryview", "object", "super",
 })
 
+# Names the interpreter owns: injecting an extra global that shadows one of
+# these would break the sandbox's safety-critical `mcp` object, its bounded
+# builtins, or the `result`/`print` output contract.
+_RESERVED_GLOBALS = frozenset({
+    "mcp", "json_loads", "json_dumps", "print", "result",
+})
+
 # Explicit per-type method allowlists. No `.format` / `.format_map` (attribute
 # traversal gadgets), no `encode`/`decode`, nothing that touches the OS.
 _STR_METHODS = frozenset({
@@ -271,6 +278,36 @@ def _validate_node(root: ast.AST) -> None:
         stack.extend(ast.iter_child_nodes(node))
 
 
+def _validate_extra_globals(extra: dict[str, Any] | None) -> dict[str, Any]:
+    """Validate an optional ``extra_globals`` map of read-only callables.
+
+    Extra globals are an extension point for *read-only* callables (RLM's
+    ``sub_query`` / ``map_chunks`` / ``chunk_text``): each name must be a plain
+    identifier, non-dunder, not a forbidden builtin, not a reserved sandbox
+    name, and each value must be callable. Nothing here weakens the AST
+    allowlist, import/dunder/attribute guards, loop budget, timeout or output
+    cap -- it only adds names to the interpreter's environment.
+    """
+    if not extra:
+        return {}
+    if not isinstance(extra, dict):
+        raise CodemodeSecurityError("extra_globals must be a dict")
+    out: dict[str, Any] = {}
+    for name, value in extra.items():
+        if not isinstance(name, str) or not name.isidentifier():
+            raise CodemodeSecurityError(f"invalid extra global name {name!r}")
+        if name.startswith("__") or name in _FORBIDDEN_BUILTINS:
+            raise CodemodeSecurityError(f"forbidden extra global name `{name}`")
+        if name in _RESERVED_GLOBALS:
+            raise CodemodeSecurityError(
+                f"extra global `{name}` shadows a reserved sandbox name")
+        if not callable(value):
+            raise CodemodeSecurityError(
+                f"extra global `{name}` must be callable")
+        out[name] = value
+    return out
+
+
 def validate_snippet(code: str) -> ast.Module:
     """Parse and validate `code` against the whitelist, returning the AST.
 
@@ -398,7 +435,8 @@ class _MCP:
 
 
 class _Interp:
-    def __init__(self, cfg, root, max_calls, timeout_s, call_fn, search_fn):
+    def __init__(self, cfg, root, max_calls, timeout_s, call_fn, search_fn,
+                 extra_globals=None):
         self.cfg = cfg
         self.root = root
         self.max_calls = max_calls
@@ -437,6 +475,8 @@ class _Interp:
             "json_dumps": self._json_dumps,
             "print": self._capture_print,
         }
+        if extra_globals:
+            self.env.update(extra_globals)
 
     # -- budget / safety guards ------------------------------------------------
 
@@ -1279,6 +1319,8 @@ def run_mcp_codemode(
     timeout_s: float | None = None,
     call_fn=None,
     search_fn=None,
+    extra_globals: dict[str, Any] | None = None,
+    rlm_ctx=None,
 ) -> CodemodeResult:
     """Validate and run one codemode snippet, returning a :class:`CodemodeResult`.
 
@@ -1287,6 +1329,13 @@ def run_mcp_codemode(
     and wall-clock time. ``call_fn`` (default: policy + broker + taint + redact
     gated ``mcp.call_mcp_tool``) receives ``(server, tool, args, timeout)``;
     ``search_fn`` (default: ``mcp.tool_search``) receives ``(cfg, query, limit)``.
+
+    ``extra_globals`` (or the shorthand ``rlm_ctx``, which contributes its
+    ``sub_query`` / ``map_chunks`` / ``chunk_text`` methods) adds read-only
+    callables to the interpreter environment. Every name is validated by
+    :func:`_validate_extra_globals`; nothing about the existing AST allowlist,
+    import/dunder/attribute guards, loop budget, timeout or output cap is
+    weakened when these are absent.
     """
     start = time.monotonic()
     try:
@@ -1308,7 +1357,16 @@ def run_mcp_codemode(
         from . import mcp
         search_fn = mcp.tool_search
 
-    interp = _Interp(cfg, root, max_calls, timeout_s, call_fn, search_fn)
+    merged: dict[str, Any] = dict(extra_globals) if extra_globals else {}
+    if rlm_ctx is not None:
+        for name in ("sub_query", "map_chunks", "chunk_text"):
+            fn = getattr(rlm_ctx, name, None)
+            if callable(fn):
+                merged.setdefault(name, fn)
+    validated_globals = _validate_extra_globals(merged)
+
+    interp = _Interp(cfg, root, max_calls, timeout_s, call_fn, search_fn,
+                     validated_globals)
     try:
         interp.run_module(tree)
     except CodemodeSecurityError as exc:
