@@ -245,6 +245,52 @@ def verify_goal_paths(root, condition: str) -> tuple[bool, str]:
     return (not reasons, "; ".join(reasons))
 
 
+_PATH_GOAL_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "at", "be", "been", "created", "do", "does",
+    "exist", "exists", "file", "files", "for", "found", "has", "have", "in",
+    "is", "must", "no", "not", "of", "on", "or", "present", "should",
+    "that", "the", "there", "to", "with", "written",
+})
+
+
+def _is_pure_path_goal(condition: str) -> bool:
+    """True when a `/goal` condition is decided entirely by its named paths
+    (e.g. ``README.md exists``): after removing every extracted path token,
+    only trivial connective/filler words remain, so a green deterministic
+    filesystem check conclusively decides the goal with no scout verifier."""
+    paths = extract_goal_paths(condition)
+    if not paths:
+        return False
+    text = str(condition or "")
+    for tok in paths:
+        text = text.replace(tok, " ")
+    words = re.findall(r"[A-Za-z]+", text)
+    return all(w.lower() in _PATH_GOAL_STOPWORDS for w in words)
+
+
+def _deterministic_precheck(root, cfg, spec: GoalSpec) -> tuple[bool, str]:
+    """B-40 / H5-38: the deterministic-only pre-iteration check for a goal
+    whose condition carries a deterministic predicate (an explicit
+    ``verify_cmd`` or named file paths). Runs ONLY that predicate -- never the
+    impacted-test suite, which needs changed files and would otherwise pay a
+    full test run before the first model turn. Returns ``(green, report)``."""
+    from . import testsel
+
+    reasons: list[str] = []
+    if spec.verify_cmd:
+        try:
+            ok, out = testsel.run_command(root, cfg, spec.verify_cmd)
+        except Exception as exc:  # pragma: no cover - defensive
+            ok, out = False, f"verify command error: {exc}"
+        if not ok:
+            reasons.append(f"verify (`{spec.verify_cmd}`):\n{out[:800]}")
+    if extract_goal_paths(spec.condition):
+        path_ok, path_reason = verify_goal_paths(root, spec.condition)
+        if not path_ok:
+            reasons.append(f"path: {path_reason}")
+    return (not reasons, "\n\n".join(reasons))
+
+
 def _iteration_cost(tr, client) -> float:
     """Per-iteration cost from the task stats, else the client's cumulative
     cost delta is unavailable — the RunBudget still enforces the strict cap."""
@@ -477,6 +523,22 @@ def run_goal_loop(
         except Exception:
             pass
     try:
+        # B-40 / H5-38: evaluate the deterministic gates BEFORE the first LLM
+        # turn. A condition with a deterministic predicate (an explicit
+        # `verify_cmd`, or a named file path) that is ALREADY green short-
+        # circuits with zero model calls -- there is nothing for the model to
+        # do, and a scout verifier cannot overturn a filesystem/command verdict.
+        has_predicate = bool(spec.verify_cmd) or bool(
+            extract_goal_paths(spec.condition))
+        if has_predicate:
+            pre_green, _pre_report = _deterministic_precheck(root, cfg, spec)
+            if pre_green and (not spec.use_scout_verifier
+                              or bool(spec.verify_cmd)
+                              or _is_pure_path_goal(spec.condition)):
+                return GoalResult(
+                    met=True, stop_reason="goal_met", iterations=(),
+                    total_elapsed_s=time.monotonic() - started,
+                    final_checkpoint_id="")
         for it in range(1, max_iterations + 1):
             if cancel_event is not None and cancel_event.is_set():
                 stop_reason = "cancelled"

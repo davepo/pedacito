@@ -788,6 +788,68 @@ def frontend_error_location(error: str) -> tuple[str, int]:
     return (m.group(1).replace("\\", "/"), int(m.group(2))) if m else ("", 0)
 
 
+# H5-08: a unit-test file (node:test / vitest / jest) is not a browser entry
+# point, so the frontend/DOM contract gate must never reject it. Detection is
+# by naming convention first, then by the file actually importing a test runner.
+_TEST_RUNNER_IMPORT_RE = re.compile(
+    r"""['"](?:node:test|node:assert(?::strict)?|vitest|jest|"""
+    r"""@jest/globals|mocha|chai)['"]""")
+
+
+def is_frontend_test_file(rel: str, text: str | None = None) -> bool:
+    """True when `rel` is a unit-test file the frontend contract gate skips:
+    a ``*.test.*`` / ``*.spec.*`` name, a ``test``/``tests``/``__tests__``
+    directory, or a JS/TS file that imports a test runner (`node:test`,
+    `vitest`, `jest`). `text` (the file's content) enables the import probe
+    for files that do not follow the naming convention."""
+    low = str(rel or "").replace("\\", "/").lower()
+    if not low.endswith(_JS_TEST_EXTS):
+        return False
+    base = low.rsplit("/", 1)[-1]
+    stem = base.rsplit(".", 1)[0]
+    if stem.endswith((".test", ".spec")):
+        return True
+    if any(p in ("test", "tests", "__tests__") for p in low.split("/")[:-1]):
+        return True
+    return bool(text) and bool(_TEST_RUNNER_IMPORT_RE.search(text))
+
+
+def _filter_test_file_errors(root, errors, results=None) -> list[str]:
+    """Drop frontend-contract errors that belong to unit-test files (H5-08):
+    the DOM/contract gate runs on browser entry points, never on a plain
+    test file, whose `document`/arity findings are false positives or static
+    concerns the separate static gate owns. The file's content is taken from
+    `results` (already-applied buffers) or read from disk (bounded), so a
+    test file that does not follow the naming convention is still skipped
+    when it imports a test runner."""
+    if not errors:
+        return list(errors or ())
+    by_rel: dict[str, str] = {}
+    for r in results or ():
+        rel = str(getattr(r, "file", "") or "").replace("\\", "/")
+        text = getattr(r, "after", None)
+        if rel and isinstance(text, str):
+            by_rel.setdefault(rel, text)
+    out: list[str] = []
+    for e in errors:
+        rel, _line = frontend_error_location(str(e))
+        if not rel or not is_frontend_test_file(rel):
+            out.append(str(e))
+            continue
+        text = by_rel.get(rel)
+        if text is None:
+            try:
+                p = Path(root) / rel
+                if p.is_file() and p.stat().st_size <= 2_000_000:
+                    text = fileio.read_text(p)
+            except (OSError, ValueError):
+                text = None
+        if is_frontend_test_file(rel, text=text):
+            continue            # unit-test file: not a browser contract target
+        out.append(str(e))
+    return out
+
+
 def format_frontend_violations(errors, limit: int = 5) -> list[str]:
     """Concrete `file:line: message` lines for CLI/GUI output -- never the
     opaque 'N violation(s)' count alone."""
@@ -1323,6 +1385,9 @@ def creation_aware_frontend_errors(root, errors, results=None,
     blocking: list[str] = []
     notes: list[str] = []
     try:
+        # H5-08: a unit-test file (node:test / vitest / jest) is never a
+        # browser contract target -- drop its errors before any classification.
+        errors = _filter_test_file_errors(root, errors, results)
         parse_rels = {frontend_error_location(str(e))[0]
                       for e in (errors or ()) if "does not parse" in str(e)}
         parse_rels.discard("")

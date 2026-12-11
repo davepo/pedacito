@@ -57,6 +57,7 @@ GIT_EXCLUDE_ENTRIES = (
     ".pedacito/",
     "*.pedacito-tmp",
     "PLAN.md",
+    "PLAN.md.lock",
     "pytest-of-*/",
 )
 

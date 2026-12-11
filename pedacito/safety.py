@@ -232,7 +232,13 @@ def strip_control(text: str) -> str:
 
 def looks_like_injection(text: str) -> bool:
     """Heuristic: does `text` contain instruction-like wording aimed at an
-    assistant? A hint only -- false positives cost one extra sentence."""
+    assistant? A hint only -- false positives cost one extra sentence.
+
+    B-27: this detector is for UNTRUSTED observations only (file contents,
+    tool output, git diffs, MCP replies). It must NEVER be applied to trusted
+    user prompt/composer text -- a legitimate negative scope such as
+    "Never edit package.json and explain after" is an instruction from the
+    user, not an injection, and must not be filtered or ignored."""
     return bool(text) and bool(_INJECTION_RE.search(text))
 
 

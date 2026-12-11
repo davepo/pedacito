@@ -3286,6 +3286,16 @@ def _doctor_fix_entries(root: Path, cfg) -> list[dict]:
         card_ctx = int(((card or {}).get("choices") or {}).get(
             "context_tokens") or 0)
         pin = int(getattr(cfg, "context_tokens", 0) or 0)
+        # B-05: compare against the active profile's OWN effective
+        # context_tokens (the profile pin), not the global fallback (8192)
+        # when the profile overrides it to e.g. 131072.
+        active = getattr(cfg, "active_profile", "") or ""
+        profile_body = (getattr(cfg, "profiles", None) or {}).get(active) or {}
+        if isinstance(profile_body, dict) and profile_body.get("context_tokens"):
+            try:
+                pin = int(profile_body["context_tokens"])
+            except (TypeError, ValueError):
+                pass
         src = (getattr(cfg, "sources", None) or {}).get(
             "context_tokens", "default")
         from ..config import _is_explicit_limit
@@ -3612,6 +3622,22 @@ def _cmd_config(args, cfg) -> int:
         print(f"  supported_thinking_levels  {levels}")
         print(f"  source                     {spec.source}")
         print(f"  verified                   {'yes' if spec.verified else 'no'}")
+
+        # H5-02: `--resolved` must surface the resolved execution engine and
+        # endpoint routing -- which engine actually runs, where the endpoint
+        # lives, and whether auto-route may pick hosted profiles.
+        from ..config import resolve_execution_mode
+        mode = resolve_execution_mode(cfg)
+        try:
+            hosted = bool(roles_mod.profile_is_hosted(cfg, name))
+        except Exception:
+            hosted = False
+        locality = "hosted" if hosted else "local"
+        print(f"\nEngine & routing (resolved) for profile '{name}':")
+        print(f"  execution_mode             {mode}")
+        print(f"  endpoint_locality          {locality}")
+        print(f"  auto_route_allow_hosted    "
+              f"{bool(getattr(cfg, 'auto_route_allow_hosted', False))}")
         return 0
 
     root = _root(args)

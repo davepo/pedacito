@@ -1080,9 +1080,27 @@ class _Gates:
     # C. soft: frontend contracts (asset links, DOM ids, module imports).
     def _frontend_errors(self, files) -> list[str]:
         from . import spec as spec_mod
+        from .verify import frontend as _fe_mod
         with self.ws.exec_root() as root:
-            return [self.ws.scrub_paths(e) for e in
-                    spec_mod.verify_frontend_contracts(root, files)]
+            errors = spec_mod.verify_frontend_contracts(root, files)
+        # H5-08: a unit-test file (node:test / vitest / jest) is never a
+        # browser DOM/contract target -- drop its errors so a plain test is
+        # not rejected with false DOM contract violations.
+        out = []
+        for e in errors:
+            rel, _line = _fe_mod.frontend_error_location(e)
+            if not rel or not _fe_mod.is_frontend_test_file(rel):
+                out.append(self.ws.scrub_paths(e))
+                continue
+            text = None
+            try:
+                text = self.ws.read(rel)
+            except (WorkspaceError, OSError):
+                text = None
+            if _fe_mod.is_frontend_test_file(rel, text=text):
+                continue
+            out.append(self.ws.scrub_paths(e))
+        return out
 
     def prepare_frontend(self, rel: str) -> None:
         """Record the contract errors the project ALREADY has, before the
@@ -1459,6 +1477,87 @@ class _ToolRunner:
             return (f"ERROR: denied by policy ({d.matched_rule}): {d.reason}")
         return ""
 
+    def _external_edit_target(self, file: str) -> bool:
+        """True when `file` is an explicit absolute path OUTSIDE the project
+        root (an external edit target, B-35). A relative path -- including a
+        relative `..` traversal -- is NOT external: it stays on the workspace's
+        own containment refusal. An absolute path that resolves INSIDE the root
+        (the model spelled a project file with its full path) is also an
+        ordinary in-root edit."""
+        raw = str(file or "").strip().strip("`\"'")
+        try:
+            p = Path(raw).expanduser()
+        except (TypeError, ValueError):
+            return False
+        if not p.is_absolute():
+            return False
+        try:
+            p.resolve().relative_to(Path(self.ws.root).resolve())
+            return False
+        except (OSError, ValueError):
+            return True
+
+    def _t_external_edit(self, file: str, search: str, replace: str, *,
+                         symbol: str = "", start_line=None, end_line=None
+                         ) -> ToolOutcome:
+        """Apply an edit to a path OUTSIDE the project root through the
+        CAT_EXTERNAL_WRITE pipeline (B-35/B-36). The search/replace (or
+        symbol/line anchor) is applied against the external file's current
+        content, then the computed whole-file content is authorized, diffed,
+        backed up and written -- never coerced into the project and never
+        bypassing external security. In dry-run mode the validation still runs
+        but the disk is untouched and the verdict says so explicitly."""
+        from ..edits import apply_group, Edit
+        from ..tools.write import apply_external_edit
+
+        raw = str(file or "").strip().strip("`\"'")
+        target = Path(raw).expanduser()
+        existed = target.is_file() and not target.is_symlink()
+        original = ""
+        style = None
+        if existed:
+            try:
+                original, style = fileio.read(target, errors="replace")
+            except OSError as exc:
+                return ToolOutcome(f"ERROR: could not read {raw} before "
+                                   f"editing: {exc}", ok=False)
+        edit = Edit(raw, search or "", replace or "")
+        anchored = bool(symbol) or start_line not in (None, "", 0)
+        if anchored:
+            if symbol:
+                edit.symbol = symbol
+            else:
+                first = _as_int(start_line, 0) or 1
+                last = _as_int(end_line, 0) or first
+                edit.lines = (first, last)
+        if existed:
+            outcome = apply_group(
+                raw, target, [edit], original, style, self.cfg,
+                str(getattr(self.cfg, "_task_text", "") or ""))
+            if outcome.result is not None:
+                return ToolOutcome(f"ERROR: {outcome.result.message}",
+                                   ok=False, file=raw)
+            final = outcome.final
+        else:
+            if search.strip() or anchored:
+                return ToolOutcome(
+                    f"ERROR: no edit matched: the external file {raw} does "
+                    "not exist yet; to create it, use write_file.",
+                    ok=False, file=raw)
+            final = replace
+        if final is None:
+            return ToolOutcome(f"ERROR: could not compute the external file "
+                               f"content for {raw}.", ok=False, file=raw)
+        info = apply_external_edit(self.index, self.cfg, raw, final,
+                                   dry_run=not self.ws.apply)
+        message = str(info.get("message") or "")
+        if not info.get("ok"):
+            return ToolOutcome(message, ok=False, file=raw)
+        if not self.ws.apply:
+            message = ("NOT WRITTEN (dry-run preview only — external file on "
+                       "disk was NOT modified).")
+        return ToolOutcome(message, ok=True, file=raw)
+
     def _t_edit_file(self, args: dict) -> ToolOutcome:
         file = _as_text(_arg(args, "file", "path", "filename")).strip()
         search = _as_text(_arg(args, "search", "old", "old_string"))
@@ -1488,6 +1587,13 @@ class _ToolRunner:
         if not symbol and anchored:
             first = _as_int(start, 0) or None
             last = (_as_int(end, 0) or first) if first else None
+        # External-path support (B-35): an absolute path OUTSIDE the root
+        # routes through the CAT_EXTERNAL_WRITE authorization + diff flow
+        # instead of being hard-refused as a path escape. A relative `..`
+        # traversal stays with the workspace's own containment refusal.
+        if self._external_edit_target(file):
+            return self._t_external_edit(file, search, replace, symbol=symbol,
+                                         start_line=first, end_line=last)
         self.gates.prepare_frontend(file)
         snap = self.ws.snapshot()
         res = self.ws.edit(file, search, replace, start_line=first,
@@ -1508,6 +1614,13 @@ class _ToolRunner:
             obs = tools_mod._external_write(
                 self.index, self.cfg, file, _as_text(args.get("content")),
                 verb="write", dry_run=not self.ws.apply)
+            if not self.ws.apply and not obs.startswith("ERROR"):
+                # B-36: a dry-run external write must never read as a success.
+                # The full validation ran, but the disk was NOT touched.
+                obs = ("NOT WRITTEN (dry-run preview only — external file on "
+                       "disk was NOT modified). The proposed content passed "
+                       "the external-write checks; re-run with --apply to "
+                       "actually write it.")
             return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
         blocked = self._allowlist_error(file)
         if blocked:
