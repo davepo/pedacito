@@ -14,11 +14,11 @@
   border-radius: 8px; background: #fff; }
 .diffwrap { display: flex; flex-direction: column; gap: 8px; padding: 8px;
   flex: 1 1 auto; min-height: 0; min-width: 0; overflow: hidden; background: var(--bg); }
-#reviewBar { display: flex; align-items: center; gap: 8px; flex: none;
+#reviewBar { display: flex; align-items: center; gap: 8px; flex: none; flex-wrap: wrap;
   background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 9px; }
-#reviewTitle { flex: 1 1 auto; min-width: 0; font-size: 12.5px;
+#reviewTitle { flex: 1 1 140px; min-width: 0; font-size: 12.5px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#reviewActions { display: flex; gap: 7px; flex: none; align-items: center; }
+#reviewActions { display: flex; gap: 6px; flex: 1 1 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; }
 .badge-out { font-size: 11px; padding: 2px 9px; border-radius: 999px;
   text-transform: uppercase; letter-spacing: .5px; font-weight: 700; }
 .badge-out.applied { background: var(--add-bg); color: #fff; }
