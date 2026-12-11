@@ -56,7 +56,7 @@ from ..llm import (
 from ..tools import mcp_injection
 from .context import _trim_gathered
 from .gather import _NEED_HINT
-from .types import _agent_attr, _clause_names_file, _is_prose_doc, _norm_key, _same_rel
+from .types import _clause_names_file, _is_prose_doc, _norm_key, _same_rel, LoopServices
 
 
 # Structured-mode (WP-4101B) re-asks after a reply fails strict JSON parsing or
@@ -823,7 +823,7 @@ def shell_satisfied(agent, rel: str, reply: str) -> bool:
     if not any(_same_rel(m, rel) for m in muts):
         return False
     discards: list = []
-    if _agent_attr("parse_edits", parse_edits)(reply, discards=discards):
+    if _svc.parse_edits(reply, discards=discards):
         return False
     return any(_same_rel(d, rel) for d in discards)
 
@@ -859,7 +859,7 @@ def check_incremental_hunk(agent, task: str, gathered: str, rel: str,
     # B8: a confirmation block for an image this run already generated is not
     # part of this hunk's edit set (it would otherwise read as another file).
     check_reply = _without_generated_asset_blocks(agent, reply)
-    parsed = _agent_attr("parse_edits", parse_edits)(check_reply)
+    parsed = _svc.parse_edits(check_reply)
     mine = [b for b in parsed if _same_rel(b.file, rel)]
     others = [b for b in parsed if not _same_rel(b.file, rel)]
     if not mine:
@@ -1841,7 +1841,7 @@ def preflight(agent, task: str, reply: str, gathered: str = "",
     verifier call is made too. Returns (reply, findings)."""
     from .. import verify as verify_mod
     mode = (getattr(agent.cfg, "verify_answer", "deterministic") or "off")
-    if mode == "off" or not _agent_attr("parse_edits", parse_edits)(reply):
+    if mode == "off" or not _svc.parse_edits(reply):
         return reply, []
     agent._set_site("verify")
     findings: list = []
@@ -1923,7 +1923,7 @@ def model_verify(agent, task: str, reply: str, gathered: str):
         diagnostics=getattr(agent, "active_diagnostics", None),
         index=agent.index)
     blocks = agent._failed_block_texts(
-        reply, [type("F", (), {"file": e.file})() for e in _agent_attr("parse_edits", parse_edits)(reply)])
+        reply, [type("F", (), {"file": e.file})() for e in _svc.parse_edits(reply)])
     client = agent._role_client("verifier")
     try:
         # The verifier may also ask: a `NEED file:120-168` line gets that
@@ -1951,7 +1951,7 @@ def best_of(agent, task: str, first_reply: str, gathered: str = "",
     never touched), and keep the best. N = cfg.best_of."""
     from .. import verify as verify_mod
     n = int(getattr(agent.cfg, "best_of", 1) or 1)
-    if n <= 1 or not _agent_attr("parse_edits", parse_edits)(first_reply):
+    if n <= 1 or not _svc.parse_edits(first_reply):
         return first_reply
     candidates = [first_reply]
     base = getattr(agent.cfg, "temperature_answer", None)
@@ -1971,7 +1971,7 @@ def best_of(agent, task: str, first_reply: str, gathered: str = "",
             raise
         except LLMError:
             break
-        if cand and _agent_attr("parse_edits", parse_edits)(cand):
+        if cand and _svc.parse_edits(cand):
             candidates.append(cand)
     if len(candidates) == 1:
         return first_reply
@@ -2003,7 +2003,7 @@ def shadow_score(agent, cand: str, task: str, gathered: str) -> float | None:
     None when the overlay cannot run (the caller falls back to dry-apply)."""
     from .. import verify as verify_mod
     from ..workspace_overlay import VirtualWorkspace
-    edits = _agent_attr("parse_edits", parse_edits)(cand)
+    edits = _svc.parse_edits(cand)
     if not edits:
         return 0.0 if cand.strip() else -5.0
     _failed, resolved = agent._resolve_symbol_anchors(edits)
@@ -2252,7 +2252,7 @@ def answer_rebuild(agent, task: str, gathered: str, stream: bool,
         notes_prefix += todo_notes + "\n\n"
     mcp_notes = (mcp_mod.render(agent.cfg)
                  if getattr(agent.cfg, "allow_mcp", False) else "")
-    named_notes = _agent_attr("mcp_injection", mcp_injection)(agent.cfg)
+    named_notes = _svc.mcp_injection(agent.cfg)
     mcp_notes = "\n\n".join(x for x in (mcp_notes, named_notes) if x)
     if mcp_notes:
         notes_prefix += mcp_notes + "\n\n"
@@ -2469,11 +2469,11 @@ def apply_structured(agent, reply: str, dry_run: bool, task: str = "",
         return list(mat.results), reply
     edits_legacy = list(mat.edits)
     if atomic_edits_enabled(agent.cfg):
-        results = _agent_attr("apply_edits_atomic", apply_edits_atomic)(
+        results = _svc.apply_edits_atomic(
             agent.index.root, edits_legacy, backup=agent.cfg.backup,
             backup_dir=backup_dir, cfg=agent.cfg, allowlist=allowlist)
     else:
-        results = _agent_attr("apply_edits", apply_edits)(
+        results = _svc.apply_edits(
             agent.index.root, edits_legacy, backup=agent.cfg.backup,
             dry_run=False, backup_dir=backup_dir, cfg=agent.cfg,
             allowlist=allowlist)
@@ -2553,7 +2553,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
     # dropped by parse_edits; loop.run_task reads this to treat fabricated
     # null edits as a refusal. Reset on every call.
     agent.noop_discards: list[str] = []
-    _agent_attr("parse_edits", parse_edits)(reply, discards=agent.noop_discards)
+    _svc.parse_edits(reply, discards=agent.noop_discards)
     # Truncation continuation: when the streamed reply was cut off at the
     # output cap (`stream_truncated`; `last_finish_reason` is not set for
     # streams), keep the complete blocks, name the files still to do, and
@@ -2587,7 +2587,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             print(f"\n[continuation loop reached its {cont_cap}"
                   "-round cap; stopping]", file=sys.stderr)
             break
-        parsed = _agent_attr("parse_edits", parse_edits)(reply)
+        parsed = _svc.parse_edits(reply)
         done_files = {_norm_key(b.file) for b in parsed}
         # Drop the unfinished block at the cut-off point; the model is
         # about to re-emit it, and it would poison later repair rounds.
@@ -2668,7 +2668,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             stream=True,
             **edit_generation_thinking_off(agent),
         )
-        more_has_edits = bool(_agent_attr("parse_edits", parse_edits)(more))
+        more_has_edits = bool(_svc.parse_edits(more))
         if "NOTHING MORE" in more and not more_has_edits:
             break
         if not more_has_edits:
@@ -2707,14 +2707,14 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                                               True))
     baseline: dict[str, list[str]] = {}
     if post_check:
-        agent._baseline_findings(baseline, _agent_attr("parse_edits", parse_edits)(reply))
+        agent._baseline_findings(baseline, _svc.parse_edits(reply))
     # A first reply cut off before any block completed is re-asked for a whole
     # file; the re-emitted empty-SEARCH whole-file form is deliberate.
     results = agent._apply_counted(reply, dry_run, backup_dir,
                                    allow_whole_file=cont_rounds > 0)
     # Captured before the repair loop reassigns `reply`; used by the
     # completion loop below.
-    delivered = {_norm_key(b.file) for b in _agent_attr("parse_edits", parse_edits)(reply)}
+    delivered = {_norm_key(b.file) for b in _svc.parse_edits(reply)}
     deferred = bool(_MORE_TO_DO_RE.search(reply))
 
     # A rejected draft already spent the full answer budget once; each
@@ -2891,7 +2891,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
         )
         if getattr(agent.client, "stream_truncated", False):
             reply = agent._trim_dangling_block(reply)
-        if not _agent_attr("parse_edits", parse_edits)(reply) \
+        if not _svc.parse_edits(reply) \
                 and getattr(agent.client, "stream_truncated", False):
             # Cut off before the first block closed: one smaller re-ask
             # (empty-SEARCH whole-file form) can fit under the cap.
@@ -2921,7 +2921,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             )
             if getattr(agent.client, "stream_truncated", False):
                 reply = agent._trim_dangling_block(reply)
-        if not _agent_attr("parse_edits", parse_edits)(reply):
+        if not _svc.parse_edits(reply):
             # Prose instead of blocks (e.g. "I need a read first"): the
             # same prompt will not end differently, so stop repairing.
             print("[repair produced no edit blocks; stopping]",
@@ -2929,7 +2929,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             break
         good = [r for r in results if r.ok]
         if post_check:
-            agent._baseline_findings(baseline, _agent_attr("parse_edits", parse_edits)(reply))
+            agent._baseline_findings(baseline, _svc.parse_edits(reply))
         results = good + agent._apply_counted(reply, dry_run, backup_dir,
                                               allow_whole_file=allow_whole)
 
@@ -2969,7 +2969,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                 stream=True,
                 **edit_generation_thinking_off(agent),
             )
-            more_edits = _agent_attr("parse_edits", parse_edits)(more)
+            more_edits = _svc.parse_edits(more)
             if not more_edits:
                 break                      # NOTHING MORE, or no blocks
             completion_budget -= len(more)
@@ -3040,12 +3040,12 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             )
             if getattr(agent.client, "stream_truncated", False):
                 fix = agent._trim_dangling_block(fix)
-            if not _agent_attr("parse_edits", parse_edits)(fix):
+            if not _svc.parse_edits(fix):
                 break                      # NOTHING MORE, or no blocks
             # A file the fix touches for the first time gets its current
             # findings as baseline; files already baselined keep the
             # findings captured before this apply() call touched them.
-            agent._baseline_findings(baseline, _agent_attr("parse_edits", parse_edits)(fix))
+            agent._baseline_findings(baseline, _svc.parse_edits(fix))
             reply = (reply.rstrip() + "\n\n" + fix) if reply.strip() else fix
             results += agent._apply_counted(fix, dry_run, backup_dir)
     if not dry_run and getattr(agent.cfg, "auto_heal_imports", True):
@@ -3105,7 +3105,7 @@ def failed_block_texts(reply: str, failures) -> str:
     see which search text missed. Anchored headers keep their suffix."""
     wanted = {_norm_key(r.file) for r in failures}
     out = []
-    for e in _agent_attr("parse_edits", parse_edits)(reply):
+    for e in _svc.parse_edits(reply):
         low = _norm_key(e.file)
         if any(low == w or low.endswith("/" + w) or
                (w and low.endswith(w)) for w in wanted if w):
@@ -3159,7 +3159,7 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
     and zero-anchor SYMBOL/AFTER_SYMBOL blocks skip SEARCH quoting
     entirely."""
     discards: list = []
-    parsed = _agent_attr("parse_edits", parse_edits)(reply, discards=discards)
+    parsed = _svc.parse_edits(reply, discards=discards)
     failed, edits = agent._resolve_symbol_anchors(parsed)
     # Repair test-lock (TECHNIQUES.md #46): a gate-repair reply may not
     # rewrite pre-existing test files unless the task asks for test
@@ -3214,7 +3214,7 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
     # collapses into ONE diagnostic naming the count -- never thousands of
     # separate failures exploding the repair prompt.
     if not getattr(agent.client, "stream_truncated", False):
-        bad_blocks = _agent_attr("malformed_blocks", malformed_blocks)(
+        bad_blocks = _svc.malformed_blocks(
             reply, len(parsed) + len(discards))
         if len(bad_blocks) > MALFORMED_BLOCK_CAP:
             names = sorted({f for f, _hint in bad_blocks})
@@ -3274,13 +3274,13 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
                            "resend ALL the blocks")
                     for e in edits]
             return failed + held
-        return failed + _agent_attr("apply_edits_atomic", apply_edits_atomic)(
+        return failed + _svc.apply_edits_atomic(
             agent.index.root, edits, backup=agent.cfg.backup,
             backup_dir=backup_dir, cfg=agent.cfg,
             allowlist=agent._write_allowlist(),
             allow_whole_file=allow_whole_file)
     if edits:
-        failed += _agent_attr("apply_edits", apply_edits)(agent.index.root, edits,
+        failed += _svc.apply_edits(agent.index.root, edits,
                               backup=agent.cfg.backup, dry_run=dry_run,
                               backup_dir=backup_dir, cfg=agent.cfg,
                               allowlist=None if dry_run
@@ -3383,3 +3383,13 @@ def resolve_symbol_anchors(agent, edits: list) -> tuple[list, list]:
     if bad:
         edits = [e for e in edits if _norm_key(e.file) not in bad]
     return results, edits
+
+
+# ARCH-24: explicit LoopServices DI (replaces the scattered
+# _loop_attr/_agent_attr sys.modules lookups).
+_svc = LoopServices()
+_svc.register("apply_edits", apply_edits, agent=True)
+_svc.register("apply_edits_atomic", apply_edits_atomic, agent=True)
+_svc.register("malformed_blocks", malformed_blocks, agent=True)
+_svc.register("mcp_injection", mcp_injection, agent=True)
+_svc.register("parse_edits", parse_edits, agent=True)

@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -1331,7 +1332,48 @@ def recovery_lock(root: Path | str):
 # msvcrt.locking on Windows) for its whole duration.
 
 _FILE_LOCKS_GUARD = threading.Lock()
-_FILE_LOCKS: dict[str, threading.Lock] = {}
+
+
+class _FileLockObj:
+    """A weak-referenceable wrapper around a `threading.Lock`.
+
+    Raw `threading.Lock` (and its `_thread.lock` core) is not weak-referenceable
+    in CPython, so `_FILE_LOCKS` cannot be a `WeakValueDictionary` over raw
+    locks. This tiny wrapper exposes the same `acquire`/`release`/`__enter__`/
+    `__exit__`/`locked` surface the atomic read-modify-write helpers need, while
+    remaining weak-referenceable so an unused temp path's lock is garbage
+    collected instead of living for the process lifetime (ARCH-23)."""
+
+    __slots__ = ("_lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def acquire(self, *args, **kwargs):
+        return self._lock.acquire(*args, **kwargs)
+
+    def release(self):
+        return self._lock.release()
+
+    def __enter__(self):
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._lock.release()
+        return False
+
+    @property
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+
+# Per-path threading.Lock, weak-valued so locks for paths no longer in use are
+# reclaimed. While a lock is held, the holder keeps a strong reference (the
+# `with` statement's manager), so the weak entry stays alive and concurrent
+# callers still resolve the SAME lock for the SAME path.
+_FILE_LOCKS: "weakref.WeakValueDictionary[str, _FileLockObj]" = \
+    weakref.WeakValueDictionary()
 
 # Transient PermissionError (Windows sharing violation) retry budget for the
 # atomic read-modify-write helpers: retry with bounded backoff rather than
@@ -1340,12 +1382,12 @@ _ATOMIC_RETRIES = 5
 _ATOMIC_RETRY_BASE = 0.02
 
 
-def _file_lock(path: Path) -> threading.Lock:
+def _file_lock(path: Path) -> _FileLockObj:
     key = _norm_path_key(path)
     with _FILE_LOCKS_GUARD:
         lock = _FILE_LOCKS.get(key)
         if lock is None:
-            lock = threading.Lock()
+            lock = _FileLockObj()
             _FILE_LOCKS[key] = lock
         return lock
 

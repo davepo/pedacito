@@ -56,6 +56,7 @@ import re
 import socket
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
@@ -3494,8 +3495,19 @@ def _session_ack_key(root) -> tuple[str, str] | str:
     return root_key
 
 
-_SESSION_ACK: dict[tuple[str, str] | str, set[str]] = {}
+_SESSION_ACK: OrderedDict = OrderedDict()
 _ACK_LOCK = threading.RLock()
+# Hard cap on the in-memory session-acknowledgment ledger (ARCH-23): a long-
+# running daemon that touches many sessions/roots must not accumulate an
+# unbounded set of acknowledgment sets. Least-recently-used entries evict first.
+_SESSION_ACK_MAX = 512
+
+
+def _ack_touch(key) -> None:
+    """Mark `key` most-recently-used and evict the oldest past the cap."""
+    _SESSION_ACK.move_to_end(key)
+    while len(_SESSION_ACK) > _SESSION_ACK_MAX:
+        _SESSION_ACK.popitem(last=False)
 
 
 def _normalise_fingerprints(values) -> set[str]:
@@ -3534,6 +3546,8 @@ def load_acknowledged_fingerprints(root) -> set[str]:
     key = _session_ack_key(root)
     with _ACK_LOCK:
         session = set(_SESSION_ACK.get(key, set()))
+        if key in _SESSION_ACK:
+            _ack_touch(key)
     disk = _read_ack_file(root) if root is not None else set()
     return disk | session
 
@@ -3552,6 +3566,7 @@ def acknowledge_findings(root, fingerprints) -> set[str]:
     with _ACK_LOCK:
         session = _SESSION_ACK.setdefault(key, set())
         session.update(wanted)
+        _ack_touch(key)
         clear_security_cache(root)
         if root is None or not wanted:
             return load_acknowledged_fingerprints(root)
@@ -3852,9 +3867,30 @@ def ensure_gitignore_entries(root, patterns=None) -> list[str]:
 
 # --- status, notifications and outbound policy --------------------------
 
-_STATUS_CACHE: dict[str, tuple[float, dict]] = {}
+_STATUS_CACHE: OrderedDict = OrderedDict()
 _STATUS_LOCK = threading.Lock()
 _STATUS_TTL = 20.0
+# Hard cap on the GUI status payload cache (ARCH-23): a daemon polling many
+# roots must not grow an unbounded entry list. Least-recently-used entries
+# evict first, in addition to the per-entry TTL.
+_STATUS_CACHE_MAX = 256
+
+
+def _status_touch(key) -> None:
+    """Mark `key` most-recently-used and evict the oldest past the cap."""
+    _STATUS_CACHE.move_to_end(key)
+    while len(_STATUS_CACHE) > _STATUS_CACHE_MAX:
+        _STATUS_CACHE.popitem(last=False)
+
+
+def _status_prune() -> None:
+    """Drop TTL-expired entries, oldest first (an OrderedDict preserves the
+    insertion order, so the earliest entries are the oldest)."""
+    now = time.monotonic()
+    expired = [k for k, (stamp, _) in _STATUS_CACHE.items()
+               if now - stamp > _STATUS_TTL]
+    for k in expired:
+        _STATUS_CACHE.pop(k, None)
 
 
 def outbound_mode(cfg) -> str:
@@ -3896,6 +3932,7 @@ def security_status(root, cfg=None, files=None, use_cache: bool = False) -> dict
         with _STATUS_LOCK:
             entry = _STATUS_CACHE.get(key)
             if entry and time.monotonic() - entry[0] <= _STATUS_TTL:
+                _status_touch(key)
                 return entry[1]
     findings = unacknowledged_findings(
         scan_workspace_secrets(root, files=files), root)
@@ -3904,6 +3941,8 @@ def security_status(root, cfg=None, files=None, use_cache: bool = False) -> dict
     if files is None and root is not None:
         with _STATUS_LOCK:
             _STATUS_CACHE[key] = (time.monotonic(), payload)
+            _status_touch(key)
+            _status_prune()
     return payload
 
 

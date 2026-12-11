@@ -86,6 +86,14 @@ def _shared_prefix_eligible(cfg) -> bool:
 def child_config(cfg):
     """A read-only copy of `cfg` for a child agent."""
     child = copy.copy(cfg)
+    # ARCH-23: `copy.copy(cfg)` aliases the parent's mutable runtime blackboard
+    # (`cfg._*` dict/list/set attrs). Give the child a fresh, isolated
+    # `TaskRunContext` so it never mutates the parent's in-flight state.
+    try:
+        from .loop.types import detach_task_context
+        child._task_context = detach_task_context(cfg)
+    except Exception:
+        pass
     depth = int(getattr(cfg, "_depth", 0) or 0) + 1
     child._depth = depth
     for flag in ("allow_write", "allow_shell", "allow_browser",

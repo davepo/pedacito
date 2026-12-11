@@ -1,0 +1,891 @@
+// pedacito gui view -- Workspace panel tabs, live stream drawer, SSE transport,
+// layout splitters, dropdown menus & workspace/thread/mode actions (extracted from app.js).
+import { html, useEffect, useRef, useState } from '../vendor.js';
+import {
+  $, MODES, OPTS, PDC, RT, S, applyStatus, emit, eventsUrl, fireWebNotification,
+  inputEl, job, loadPlan, loadPromptReport, loadReview, openPreviewTab, opt,
+  refreshState, send, setTitleAttention, switchGuiSession, writeDraft,
+} from '../app.js';
+import { loadRunnerTargets } from './runner_drawer.js';
+import { loadCheckpoints } from './review.js';
+
+const MAX_LIVE_DISPLAY = 32768;
+
+// ---- live stream drawer -----------------------------------------------------
+function LiveStreamDrawer() {
+  const j = job();
+  const [open, setOpen] = useState(true);
+  const [tab, setTab] = useState('reasoning');
+  const paneRef = useRef(null);
+  const scrollRafRef = useRef(0);
+  const reasoning = (j && j.live_reasoning) || '';
+  const content = (j && j.live_content) || '';
+  const text = tab === 'reasoning' ? reasoning : content;
+  useEffect(() => {
+    if (!open || scrollRafRef.current) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = 0;
+      const el = paneRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+  }, [text, tab, open, j && j.id]);
+  useEffect(() => () => {
+    if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+    scrollRafRef.current = 0;
+  }, []);
+  if (!j) return null;
+  const phase = j.stream_phase || '';
+  const stopped = !!j.cancelled;
+  const label = stopped ? 'Stopped by user'
+    : phase === 'reasoning' ? 'Thinking...'
+    : phase === 'content' ? 'Writing code...'
+    : 'Waiting for the model...';
+  const tokens = Number(j.live_tokens || 0);
+  const speed = Number(j.live_tok_per_sec || 0);
+  return html`
+    <div class=${'live-drawer' + (open ? ' open' : '') + (stopped ? ' stopped' : '')}
+         id="liveStreamDrawer">
+      <div class="live-head">
+        <button class="live-toggle" title=${open ? 'collapse live stream' : 'expand live stream'}
+                onClick=${() => setOpen(!open)}>${open ? '\u25BE' : '\u25B8'}</button>
+        <span class=${'live-phase ' + (stopped ? 'stopped' : phase || 'waiting')}>
+          <i class="live-dot"></i>${label}</span>
+        <span class="live-stat"><b>${PDC.fmtInt(tokens)}</b> tok</span>
+        <span class="live-stat"><b>${speed.toFixed(1)}</b> tok/s</span>
+        <span class="grow"></span>
+        ${stopped ? null : html`<button class="ghost small live-stop"
+          onClick=${() => stop()}>Stop</button>`}
+      </div>
+      ${open ? html`
+        <div class="live-tabs">
+          <button class=${'live-tab' + (tab === 'reasoning' ? ' on' : '')}
+                  onClick=${() => setTab('reasoning')}>Reasoning ${'<think>'}</button>
+          <button class=${'live-tab' + (tab === 'content' ? ' on' : '')}
+                  onClick=${() => setTab('content')}>Live Output</button>
+          <span class="muted small-text grow">${stopped ? 'Stopped by user' : 'auto-scrolling'}</span>
+        </div>
+        <pre class=${'live-pane ' + (tab === 'reasoning' ? 'reason-text' : 'output-text')}
+             ref=${paneRef}>${text || (tab === 'reasoning'
+               ? 'No reasoning yet. Models that expose hidden thinking stream it here.'
+               : 'Output starts as the model writes.')}</pre>` : null}
+    </div>`;
+}
+
+// ---- job / collapse / run helpers -------------------------------------------
+function collapseDone() {
+  S.msgs.forEach((m) => {
+    if ((m.role === 'stream' || m.role === 'activity') && m.job && !jobActive(m.job)) m.uiOpen = false;
+  });
+  S.msgTick++;
+}
+function jobActive(id) { return !!(job() && job().id === id); }
+
+function planIsComplete() {
+  const p = S.plan || {};
+  const tasks = p.tasks || [];
+  return !!p.exists && tasks.length > 0 && tasks.every((t) => t.status !== 'todo');
+}
+function markPlanGenerating(payload) {
+  if (!payload || payload.mode !== 'auto' || !planIsComplete()) return;
+  S.ui.planGenerating = true;
+  S.ui.planGenFrom = { path: S.plan.path || '', text: S.plan.text || '', mtime: S.plan.mtime || 0 };
+  emit();
+}
+function startRun(payload, path) {
+  markPlanGenerating(payload);
+  return PDC.api(path || '/api/run', payload).then((j) => {
+    if (!j.ok) {
+      PDC.toast(j.detail || 'could not start', true);
+      if (!job()) { S.ui.planGenerating = false; S.ui.planGenFrom = null; }
+    }
+    refreshState();
+    return j;
+  }, (e) => {
+    if (!job()) { S.ui.planGenerating = false; S.ui.planGenFrom = null; }
+    throw e;
+  });
+}
+function stop() {
+  const j = S.status.job;
+  if (j && !j.cancelled) { j.cancelled = true; emit(); }
+  PDC.api('/api/stop', {}).then(refreshState);
+}
+
+// ---- snapshot + SSE stream --------------------------------------------------
+function addMsg(m) {
+  if (!m || m.id == null) return;
+  const i = S.msgs.findIndex((x) => x.id === m.id);
+  if (i >= 0) {
+    const prev = S.msgs[i];
+    const merged = { ...prev, ...m, rev: (prev.rev || 0) + 1 };
+    if (m.role === 'stream' && prev.role !== 'stream') {
+      merged.role = prev.role;
+      merged.text = prev.text;
+    }
+    S.msgs = S.msgs.slice();
+    S.msgs[i] = merged;
+  } else {
+    m.rev = 0;
+    if (m.role === 'stream' || m.role === 'activity') m.uiOpen = jobActive(m.job);
+    S.msgs = S.msgs.concat([m]);
+  }
+  S.msgTick++;
+}
+
+function reconcileMessages(incoming) {
+  if (!Array.isArray(incoming)) return;
+  if (!incoming.length) {
+    if (S.msgs.length) { S.msgs = []; S.msgTick++; }
+    return;
+  }
+  const old = new Map(S.msgs.map((m) => [m.id, m]));
+  const seen = new Set();
+  let changed = incoming.length !== S.msgs.length;
+  const merged = incoming.map((m) => {
+    seen.add(m.id);
+    const prev = old.get(m.id);
+    if (!prev) { changed = true; return { ...m, rev: 0 }; }
+    const staleStream = m.role === 'stream' && prev.role !== 'stream';
+    let text = staleStream ? (prev.text || '')
+      : (typeof m.text === 'string' ? m.text : (prev.text || ''));
+    if (m.role === 'stream' && prev.role === 'stream'
+        && (prev.text || '').length > text.length) text = prev.text;
+    const role = staleStream ? prev.role : (m.role || prev.role);
+    const dirty = text !== prev.text || role !== prev.role
+      || Object.keys(m).some((k) => k !== 'text' && k !== 'role'
+        && k !== 'rev' && k !== 'uiOpen'
+        && JSON.stringify(m[k]) !== JSON.stringify(prev[k]));
+    if (dirty) changed = true;
+    return { ...prev, ...m, text, role, rev: (prev.rev || 0) + (dirty ? 1 : 0) };
+  });
+  const newest = incoming.length ? incoming[incoming.length - 1].id : 0;
+  S.msgs.forEach((m) => {
+    if (!seen.has(m.id) && m.id > newest) { merged.push(m); changed = true; }
+  });
+  if (!changed) return;
+  merged.sort((a, b) => a.id - b.id);
+  S.msgs = merged;
+  S.msgTick++;
+}
+
+function refreshLiveAgents() {
+  return PDC.api('/api/agents').then((j) => {
+    if (j && j.ok && Array.isArray(j.agents)) {
+      S.liveAgents = j.agents.filter((a) => ['running', 'waiting_permission'].indexOf(a.state) >= 0);
+      emit();
+    }
+  }, () => {});
+}
+
+function loadSnapshot() {
+  const epoch = RT.sessionEpoch;
+  return PDC.api('/api/snapshot').then((snap) => {
+    if (snap._status === 404 && S.activeSessionId !== RT.GUI_DEFAULT_SESSION) {
+      PDC.toast('That tab was closed.', true);
+      switchGuiSession(RT.GUI_DEFAULT_SESSION, { keep: false });
+      return;
+    }
+    if (snap._status !== 200 || epoch !== RT.sessionEpoch) return;
+    S.msgs = (snap.messages || []).map((m) => ({ ...m, rev: 0 }));
+    S.msgTick++;
+    const status = snap.status || {};
+    RT.lastJobId = status.job ? status.job.id : 0;
+    RT.lastReviewKey = status.review ? status.review.id + ':' + status.review.outcome : '';
+    RT.lastFilesSig = status.files_sig || '';
+    applyStatus(status);
+    if (RT.term) RT.term.reset(snap.term || '');
+    else RT.pendingTermText = snap.term || '';
+    connect(snap.seq || 0);
+    loadReview();
+    loadPlan();
+    if (S.status.root && S.ws.tab === 'files') loadFiles(true);
+    loadPreview();
+    refreshLiveAgents();
+    emit();
+  });
+}
+
+function connect(seq) {
+  if (RT.es) { RT.es.close(); RT.es = null; }
+  const stream = new EventSource(eventsUrl(seq));
+  RT.es = stream;
+  const on = (type, fn) => stream.addEventListener(type, (e) => fn(JSON.parse(e.data)));
+  on('msg_new', (e) => { addMsg(e.msg); emit(); });
+  on('msg_append', (e) => {
+    const m = S.msgs.find((x) => x.id === e.id);
+    if (!m) { refreshState(); return; }
+    m.text += e.text; m.rev = (m.rev || 0) + 1; S.msgTick++;
+    emit();
+  });
+  on('msg_set', (e) => {
+    const i = S.msgs.findIndex((x) => x.id === e.id);
+    if (i < 0) { refreshState(); return; }
+    const prev = S.msgs[i];
+    const fields = { ...e.fields };
+    if (prev.role === 'assistant' && fields.role === 'stream') delete fields.role;
+    S.msgs = S.msgs.slice();
+    S.msgs[i] = { ...prev, ...fields, rev: (prev.rev || 0) + 1 };
+    S.msgTick++; emit();
+  });
+  on('msgs_clear', () => { S.msgs = []; S.msgTick++; emit(); });
+  on('term', (e) => RT.termFeed(e.text));
+  on('term_clear', () => { if (RT.term) RT.term.reset(''); });
+  on('usage', () => refreshState());
+  if (RT.bindCoreSseHandlers) RT.bindCoreSseHandlers(on);
+  on('stream', (e) => {
+    const j = S.status.job;
+    if (!j || (e && e.job != null && e.job !== j.id)) return;
+    if (e.delta_reasoning) {
+      j.live_reasoning = ((j.live_reasoning || '') + e.delta_reasoning).slice(-MAX_LIVE_DISPLAY);
+      j.reasoning_text = ((j.reasoning_text || '') + e.delta_reasoning).slice(-MAX_LIVE_DISPLAY);
+    }
+    if (e.delta_content) j.live_content = ((j.live_content || '') + e.delta_content).slice(-MAX_LIVE_DISPLAY);
+    if (e.phase) j.stream_phase = e.phase;
+    if (e.tokens != null) j.live_tokens = e.tokens;
+    if (e.tok_per_sec != null) j.live_tok_per_sec = e.tok_per_sec;
+    if (e.reasoning_ms != null) j.reasoning_ms = e.reasoning_ms;
+    j.live_updated = e.updated || Date.now() / 1000;
+    emit();
+  });
+  on('tool_timeline', (e) => {
+    const j = S.status.job;
+    if (!j || !e || !e.item || (e.job != null && e.job !== j.id)) return;
+    const tl = Array.isArray(j.tool_timeline) ? j.tool_timeline.slice() : [];
+    const idx = tl.findIndex((x) => x.id === e.item.id);
+    if (idx >= 0) tl[idx] = e.item;
+    else tl.push(e.item);
+    j.tool_timeline = tl.slice(-80);
+    emit();
+  });
+  on('subagent', (e) => {
+    const j = S.status.job;
+    if (!j || !e || !Array.isArray(e.subagents) || (e.job != null && e.job !== j.id)) return;
+    j.subagents = e.subagents.slice(-32);
+    emit();
+  });
+  on('security', (e) => {
+    if (e && e.message) PDC.toast(e.message);
+    refreshState();
+  });
+  on('notify', (e) => {
+    if (!e || !e.title) return;
+    const isErr = e.event === 'failed' || e.event === 'budget';
+    PDC.toast(e.body ? e.title + ' \u2014 ' + e.body : e.title, isErr);
+    if (document.hidden) {
+      setTitleAttention(isErr || e.event === 'permission' ? '\u26A0' : '\u25CF');
+      fireWebNotification(e.title, e.body || '');
+    }
+  });
+  on('interleaved', (e) => {
+    const eng = S.status && S.status.engine;
+    if (eng && e && e.kind) {
+      eng.interleaved = (eng.interleaved || []).concat([e]).slice(-120);
+      emit();
+    }
+  });
+  on('update', () => refreshState());
+  on('update_run', (e) => {
+    if (e && e.running) S.ui.updateRunHidden = false;
+    refreshState();
+  });
+  on('update_output', (e) => {
+    const r = S.status.update_run;
+    if (r && e && typeof e.line === 'string') {
+      r.output = ((r.output || '') + e.line + '\n').slice(-100000);
+      emit();
+    }
+  });
+  on('permission', () => refreshState());
+  on('permission_decided', () => refreshState());
+  on('queue_updated', () => refreshState());
+  on('plan', () => loadPlan());
+  ['step', 'call', 'fold', 'verify', 'gate_error', 'rate_limit_pause', 'finish'].forEach((t) => on(t, (e) => {
+    if (PDC.traceEvent) PDC.traceEvent(t, e);
+  }));
+  on('rate_limit_pause', (e) => {
+    const resetAt = Number(e.reset_at) || (Date.now() / 1000 + Number(e.retry_after_s || 0));
+    S.rateLimit = {
+      provider: String(e.provider || ''), reset_at: resetAt,
+      auto_resume: !!e.auto_resume, jobId: S.status && S.status.job ? S.status.job.id : 0,
+    };
+    emit();
+  });
+  on('rate_limit_resume', () => { S.rateLimit = null; emit(); });
+  ['status', 'review', 'review_done'].forEach((t) => on(t, () => refreshState()));
+  stream.addEventListener('resync', () => { stream.close(); RT.es = null; loadSnapshot(); });
+  stream.onopen = () => { if (S.connLost) { S.connLost = false; emit(); } };
+  stream.onerror = () => { if (!S.connLost) { S.connLost = true; emit(); } };
+}
+
+// ---- project, threads, how & mode-check actions -----------------------------
+function openProject(path, profile) {
+  if (!path) { PDC.toast('Enter a project folder (or use Browse).', true); return; }
+  PDC.api('/api/project', { path, profile: profile || '' }).then((j) => {
+    if (!j.ok) PDC.toast(j.detail || 'busy', true);
+    refreshState();
+  });
+}
+
+let peekTimer = 0;
+function peek(path) {
+  clearTimeout(peekTimer);
+  peekTimer = setTimeout(() => {
+    if (!path || path === RT.peeked || path === S.status.root) return;
+    PDC.api('/api/peek', { path }).then((j) => {
+      if (!j.ok) return;
+      RT.peeked = path;
+      S.peek = j;
+      emit();
+    });
+  }, 450);
+}
+
+function startNewProject() {
+  const text = inputEl ? inputEl.value : (S.drafts[S.mode] || '');
+  S.drafts.new = text;
+  writeDraft(text);
+  S.mode = 'new';
+  if (!opt('new', 'project')) {
+    const s = S.status;
+    S.opts.new.project = s.suggested_new_project || '';
+  }
+  try { localStorage.setItem('pedacito_mode', 'new'); } catch (e) {}
+  S.ui.optsOpen = false;
+  emit();
+  setTimeout(() => { const el = $('input'); if (el) el.focus(); }, 30);
+}
+
+function switchSessionProfile(name) {
+  const sid = S.activeSessionId;
+  PDC.api('/api/sessions/' + encodeURIComponent(sid) + '/profile',
+          { profile: name || '' }).then((j) => {
+    if (!j.ok) PDC.toast(j.detail || 'Could not switch this tab\u2019s profile.', true);
+    refreshState();
+  });
+}
+
+function buildIndex(summarise) {
+  PDC.api('/api/index', { summarise }).then((j) => {
+    if (!j.ok) PDC.toast(j.detail || 'busy', true);
+    else if (j.detail) PDC.toast(j.detail);
+    refreshState();
+  }).catch(() => PDC.toast('Could not reach the GUI server to build the index.', true));
+}
+
+function setAutoRoute(on) {
+  PDC.api('/api/settings/set', { file: 'user', changes: { auto_route_specialties: !!on } })
+    .then((j) => {
+      if (!j.ok) { PDC.toast(j.detail || 'could not change Auto-delegate (specialist delegation)', true); return; }
+      PDC.toast(on ? 'Auto-delegate on: specialist delegation sends each task to the profile whose specialty fits.'
+                   : 'Auto-delegate off: specialist delegation is off; every task stays on the active profile.');
+      refreshState();
+    });
+}
+
+function setPostEditVerify(on) {
+  const s = S.status || {};
+  let cmd = String(s.auto_verify || '').trim();
+  if (on && !cmd) cmd = String(s.detected_test_command || '').trim();
+  if (on && !cmd) {
+    emit();
+    PDC.toast('No test command detected, so auto_verify stays empty. Set test_command or auto_verify in config.toml; the syntax, static and contract gates and scoped impacted tests still run.', true);
+    return;
+  }
+  PDC.api('/api/settings/set', { file: 'user', changes: { auto_verify: on ? cmd : '' } })
+    .then((j) => {
+      if (!j.ok) { PDC.toast(j.detail || 'could not change post-edit verification', true); return; }
+      S.status.auto_verify = on ? cmd : '';
+      emit();
+      if (!on) PDC.toast('Post-edit verify off: auto_verify cleared. The syntax, static and contract gates still run on every edit.');
+      else PDC.toast('Post-edit verify on: ' + cmd + ' runs after each Auto task; failures feed the repair rounds.');
+      refreshState();
+    });
+}
+
+function setReasoningEffort(level) {
+  PDC.api('/api/effort', { level }).then((j) => {
+    if (!j.ok) { PDC.toast(j.detail || 'could not set reasoning effort', true); return; }
+    S.status.reasoning_effort = j.reasoning_effort || level;
+    emit();
+    PDC.toast(level === 'default'
+      ? 'Reasoning effort: default (no reasoning_effort field is sent)'
+      : 'Reasoning effort: ' + level + ' (sent as reasoning_effort to local-moe and reasoning APIs)');
+  });
+}
+
+function swapTranscript() { S.msgs = []; S.msgTick++; emit(); refreshState(); }
+function newThread() {
+  PDC.api('/api/threads/new', { profile: S.status.profile || '' }).then((j) => {
+    if (!j.ok) { PDC.toast(j.detail || 'could not start a new chat', true); return; }
+    swapTranscript();
+  });
+}
+function selectThread(id) {
+  if (!id || id === S.status.active_thread_id) return;
+  PDC.api('/api/threads/select', { id }).then((j) => {
+    if (!j.ok) { PDC.toast(j.detail || 'could not open that chat', true); return; }
+    swapTranscript();
+  });
+}
+
+function askHow(query) {
+  query = (query || '').trim();
+  if (!query) return;
+  S.how.query = query;
+  S.how.loading = true;
+  S.how.error = '';
+  S.how.answer = null;
+  emit();
+  PDC.api('/api/how', { query, use_model: !!S.how.useModel }).then((j) => {
+    S.how.loading = false;
+    if (j._status !== 200 || !j.ok) S.how.error = j.detail || 'Could not build a help answer.';
+    else S.how.answer = j;
+    emit();
+  }, () => {
+    S.how.loading = false;
+    S.how.error = 'The GUI server did not answer.';
+    emit();
+  });
+}
+function helpOpen() { S.howDrawer.open = true; emit(); }
+function helpClose() { S.howDrawer.open = false; emit(); }
+function helpToggle() { if (S.howDrawer.open) helpClose(); else helpOpen(); }
+
+let modeCheckTimer = 0;
+function scheduleModeCheck(text) {
+  clearTimeout(modeCheckTimer);
+  const trimmed = (text || '').trim();
+  if (S.ui.modeConfirm && S.ui.modeConfirm.text !== trimmed) {
+    S.ui.modeConfirm = null;
+    emit();
+  }
+  if (S.mode !== 'auto' || !trimmed) {
+    if (S.ui.modeCheck) { S.ui.modeCheck = null; emit(); }
+    return;
+  }
+  modeCheckTimer = setTimeout(() => {
+    PDC.api('/api/mode-check', { text: trimmed, mode: 'auto' }).then((j) => {
+      if (S.mode !== 'auto' || (S.drafts.auto || '').trim() !== trimmed) return;
+      S.ui.modeCheck = { text: trimmed, mismatch: !!j.mismatch, reason: j.reason || '' };
+      if (!j.mismatch) S.ui.autoAck = null;
+      emit();
+    }, () => {});
+  }, 350);
+}
+function carryDraftToTask() {
+  const text = S.drafts.auto || '';
+  S.drafts.task = text;
+  S.drafts.auto = '';
+  S.ui.modeCheck = null; S.ui.modeConfirm = null; S.ui.autoAck = null;
+  S.mode = 'task';
+  try { localStorage.setItem('pedacito_mode', 'task'); } catch (e) {}
+  writeDraft(text);
+  if (inputEl) inputEl.value = text;
+  emit();
+}
+function switchToTaskMode() { carryDraftToTask(); }
+function runAsTaskFromConfirm() {
+  const text = S.ui.modeConfirm ? S.ui.modeConfirm.text : (S.drafts.auto || '');
+  S.drafts.auto = text;
+  carryDraftToTask();
+  send();
+}
+function runAutoAnyway() {
+  S.ui.autoAck = S.ui.modeConfirm ? S.ui.modeConfirm.text : (S.drafts.auto || '').trim();
+  S.ui.modeConfirm = null;
+  emit();
+  send(true);
+}
+
+// ---- workspace panel loaders & tabs -----------------------------------------
+function loadFiles(force) {
+  if (!S.status.root) { S.ws.files = []; S.ws.indexed = []; return Promise.resolve(); }
+  if (!force && S.ws.sig === (S.status.files_sig || '')) { emit(); return Promise.resolve(); }
+  S.ws.loading = true; emit();
+  return PDC.api('/api/files').then((j) => {
+    S.ws.loading = false;
+    if (j._status !== 200 || !Array.isArray(j.files)) { emit(); return; }
+    S.ws.files = j.files;
+    S.ws.indexed = j.indexed || [];
+    S.ws.indexedSet = new Set(S.ws.indexed);
+    S.ws.sig = j.sig || '';
+    S.ws.truncated = !!j.truncated;
+    emit();
+  }, () => { S.ws.loading = false; emit(); });
+}
+
+function loadBackups(force) {
+  if (!S.status.root) { S.ws.backups = []; emit(); return Promise.resolve(); }
+  if (!force && S.ws.backups.length && Date.now() - S.ws.backupsAt < 4000) return Promise.resolve();
+  return PDC.api('/api/backups').then((j) => {
+    if (j._status === 200) { S.ws.backups = j.backups || []; S.ws.backupsAt = Date.now(); }
+    emit();
+  }, () => {});
+}
+
+function previewSrc(page, rev) {
+  return '/preview/' + String(page).split('/').map(encodeURIComponent).join('/') + '?v=' + rev;
+}
+
+function loadPreview(force) {
+  if (!S.status.root) {
+    if (S.ws.pages.length || S.ws.page) { S.ws.pages = []; S.ws.page = ''; emit(); }
+    return Promise.resolve();
+  }
+  return PDC.api('/api/preview').then((j) => {
+    if (j._status !== 200 || !Array.isArray(j.files)) return;
+    S.ws.pages = j.files;
+    if (!j.files.length) { S.ws.page = ''; emit(); return; }
+    let page = S.ws.page;
+    if (!page || j.files.indexOf(page) < 0) {
+      let saved = '';
+      try { saved = localStorage.getItem('pedacito_preview_page') || ''; } catch (e) {}
+      page = j.files.indexOf(saved) >= 0 ? saved
+        : (j.files.indexOf('index.html') >= 0 ? 'index.html' : j.files[0]);
+    }
+    const changed = page !== S.ws.page;
+    S.ws.page = page;
+    if (force || changed) S.ws.previewRev++;
+    emit();
+  }, () => {});
+}
+
+function setPreviewPage(p) {
+  S.ws.page = p;
+  try { localStorage.setItem('pedacito_preview_page', p); } catch (e) {}
+  emit();
+}
+
+function setPromptDraft(text, mode) {
+  if (mode) S.mode = mode;
+  S.drafts[S.mode] = text;
+  writeDraft(text);
+  try { localStorage.setItem('pedacito_mode', S.mode); } catch (e) {}
+  emit();
+  setTimeout(() => {
+    if (inputEl) {
+      inputEl.value = text;
+      inputEl.focus();
+      inputEl.selectionStart = inputEl.selectionEnd = text.length;
+    }
+  }, 30);
+}
+
+function setWsTab(t) {
+  if (S.ws.tab === t && !S.ui.wsCollapsed) {
+    if (t === 'files') loadFiles(true);
+    else if (t === 'backups') loadBackups(true);
+    else if (t === 'preview') loadPreview(true);
+    else if (t === 'runner') { loadRunnerTargets(true); S.ws.runRev++; emit(); }
+    else if (t === 'prompt') loadPromptReport(true);
+    else if (t === 'trace') { if (RT.loadTraceView) RT.loadTraceView(); if (PDC.traceRefresh) PDC.traceRefresh(); }
+    return;
+  }
+  S.ws.tab = t;
+  S.ui.wsCollapsed = false;
+  try { localStorage.setItem('pedacito_ws_tab', t); } catch (e) {}
+  if (t === 'files') loadFiles();
+  if (t === 'backups') loadBackups();
+  if (t === 'preview') loadPreview();
+  if (t === 'runner') loadRunnerTargets(true);
+  if (t === 'prompt') loadPromptReport();
+  if (t === 'trace' && RT.loadTraceView) RT.loadTraceView();
+  if (t === 'logs' && RT.term) { RT.term.follow = S.ui.termFollow; RT.term.schedule(); }
+  emit();
+}
+
+function fmtTime(t) { return t ? new Date(t * 1000).toLocaleString() : ''; }
+
+function restoreBackup(name) {
+  if (!name) { PDC.toast('There is no backup snapshot to restore.', true); return; }
+  PDC.confirm('Restore \u201c' + name + '\u201d?\n\nCopies the snapshot back over the working tree. Files changed since then are overwritten; files created since stay on disk.',
+    'Restore', true).then((ok) => {
+      if (!ok) return;
+      PDC.api('/api/restore', { snapshot: name }).then((j) => {
+        PDC.toast(j.detail || (j.ok ? 'restored' : 'failed'), !j.ok);
+        refreshState(); loadFiles(true); loadBackups(true);
+      });
+    });
+}
+
+function WorkspacePreviewTab() {
+  return html`
+    <div class="ws-tools">
+      <select class="grow" title="page to preview" value=${S.ws.page}
+              onchange=${(e) => setPreviewPage(e.target.value)}>
+        ${S.ws.pages.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
+      </select>
+      <button class="small" title="reload the page"
+              onClick=${() => loadPreview(true)}>\u27F3 Refresh</button>
+      <button class="small" title="open this page in a new browser tab"
+              onClick=${openPreviewTab}>\u2197 New tab</button>
+    </div>
+    ${S.ws.page
+      ? html`<iframe id="live-preview-frame" sandbox="allow-scripts"
+                     title=${'Live preview of ' + S.ws.page}
+                     src=${previewSrc(S.ws.page, S.ws.previewRev)}></iframe>`
+      : html`<div class="tip">No HTML pages in this project yet \u2014 create one and it shows up here.</div>`}`;
+}
+
+function WorkspacePromptTab() {
+  const s = S.status;
+  return html`
+    <div class="ws-tools">
+      <select class="grow" title="report run" value=${S.prompt.runId}
+              onchange=${(e) => { S.prompt.runId = e.target.value; loadPromptReport(true); }}>
+        <option value="">${PDC.t('gui.prompt.latest', null, 'latest report')}</option>
+        ${S.prompt.reports.map((id) => html`<option key=${id} value=${id}>${id}</option>`)}
+      </select>
+      <select title="compare with" value=${S.prompt.compare}
+              onchange=${(e) => { S.prompt.compare = e.target.value; loadPromptReport(true); }}>
+        <option value="">${PDC.t('gui.prompt.no_compare', null, 'no comparison')}</option>
+        ${S.prompt.reports.filter((id) => id !== (S.prompt.report && S.prompt.report.run_id))
+          .map((id) => html`<option key=${id} value=${id}>${id}</option>`)}
+      </select>
+      <button class="small" disabled=${S.prompt.loading}
+              onClick=${() => loadPromptReport(true)}>\u27F3 ${PDC.t('gui.prompt.refresh', null, 'Refresh')}</button>
+    </div>
+    ${!s.root ? html`<div class="tip">${PDC.t('gui.prompt.no_project', null, 'Open a project to inspect its prompt reports.')}</div>`
+    : S.prompt.loading && !S.prompt.report ? html`<div class="tip">${PDC.t('gui.prompt.loading', null, 'Loading the prompt report\u2026')}</div>`
+    : !S.prompt.report ? html`<div class="tip">${S.prompt.error || PDC.t('gui.prompt.empty', null, 'No prompt report yet \u2014 run a Task or Auto job; the report stores hashes and counts only.')}</div>`
+    : (() => {
+        const r = S.prompt.report;
+        const sections = r.sections || [];
+        const total = sections.reduce((n, x) => n + (x.token_count || 0), 0);
+        const diff = S.prompt.diff;
+        return html`
+          <div class="prompt-summary">
+            <span class="prompt-model">${r.model || '-'}</span>
+            <span class="muted small-text">${r.run_id}</span>
+            <span class="grow"></span>
+            <span class="muted small-text">${PDC.t('gui.prompt.prefix', { count: r.prefix_message_count }, 'prefix ' + r.prefix_message_count + ' msg')} \u00B7 #${String(r.prefix_hash || '').slice(0, 12)}</span>
+            <span class="prompt-total">${PDC.fmtInt(total)} ${PDC.t('gui.prompt.tokens', null, 'tokens')}</span>
+          </div>
+          <div class="prompt-actions">
+            <span class="muted small-text">${(r.schema_actions || []).length + ' ' + PDC.t('gui.prompt.schema', null, 'actions') + ' \u00B7 ' + ((r.pruned && Object.keys(r.pruned).length) || 0) + ' ' + PDC.t('gui.prompt.pruned', null, 'pruned')}</span>
+          </div>
+          <div class="prompt-list">
+            <div class="prompt-head">
+              <span>#</span><span>${PDC.t('gui.prompt.section', null, 'section')}</span><span>${PDC.t('gui.prompt.tokens', null, 'tokens')}</span><span>${PDC.t('gui.prompt.method', null, 'method')}</span><span>${PDC.t('gui.prompt.disposition', null, 'state')}</span><span>hash</span>
+            </div>
+            ${sections.map((x) => html`
+              <div key=${x.name} class="prompt-row" title=${x.reason || ''}>
+                <span class="prompt-ord">${x.ordinal}</span>
+                <span class="prompt-name">${x.name}${x.reason ? html`<span class="prompt-reason">${x.reason}</span>` : null}</span>
+                <span class="prompt-num">${x.token_count == null ? '-' : PDC.fmtInt(x.token_count)}</span>
+                <span class="prompt-method">${x.count_method}</span>
+                <span class=${'prompt-disp ' + (x.disposition || '')}>${x.disposition}</span>
+                <span class="prompt-hash mono">${'#' + String(x.content_hash || '').slice(0, 10)}</span>
+              </div>`)}
+          </div>
+          ${r.pruned && Object.keys(r.pruned).length ? html`
+            <div class="prompt-pruned">
+              <b>${PDC.t('gui.prompt.pruned', null, 'pruned / dropped')}</b>
+              ${Object.keys(r.pruned).map((k) => html`<div key=${k} class="prompt-pruned-row"><code>${k}</code><span>${r.pruned[k]}</span></div>`)}
+            </div>` : null}
+          ${diff ? html`
+            <div class="prompt-diff">
+              <b>${PDC.t('gui.prompt.compare', null, 'Compared with') + ' ' + diff.compare_run_id}</b>
+              <span class="muted small-text">${(diff.sections.added || []).length + ' ' + PDC.t('gui.prompt.added', null, 'added') + ' \u00B7 ' + (diff.sections.removed || []).length + ' ' + PDC.t('gui.prompt.removed', null, 'removed') + ' \u00B7 ' + (diff.sections.changed || []).length + ' ' + PDC.t('gui.prompt.changed', null, 'changed') + ' \u00B7 ' + (diff.totals.delta >= 0 ? '+' : '') + diff.totals.delta + ' ' + PDC.t('gui.prompt.tokens', null, 'tokens')}</span>
+              ${(diff.sections.changed || []).slice(0, 40).map((c) => html`
+                <div key=${c.name} class="prompt-pruned-row"><code>${c.name}</code><span>${c.fields.join(', ')} \u00B7 ${c.before.token_count} \u2192 ${c.after.token_count}</span></div>`)}
+            </div>` : null}
+        `;
+      })()}`;
+}
+
+function WorkspaceBackupsTab() {
+  const s = S.status, j = s.job;
+  const snap = S.ws.backups[0] || (s.snapshots || [])[0] || null;
+  const snapName = snap ? (snap.name || snap) : '';
+  return html`
+    <div class="ws-tools">
+      <button class="small danger" disabled=${!!j || !snapName}
+              title=${snapName ? 'restore ' + snapName : 'no snapshot yet'}
+              onClick=${() => restoreBackup(snapName)}>\u21BA Restore last backup</button>
+      <button class="small" onClick=${() => loadBackups(true)} title="relist snapshots">\u27F3</button>
+      <span class="muted small-text grow">${'backups taken before writes (' + PDC.fmtInt(S.ws.backups.length) + ')'}</span>
+    </div>
+    ${!S.ws.backups.length ? html`<div class="tip">No snapshots yet \u2014 direct writes and reviewed accepts back up the originals first.</div>`
+    : html`<div class="ws-list">${S.ws.backups.map((b, i) => html`
+      <div key=${b.name} class="wsrow" title=${b.name}>
+        <span class="ws-base mono">${b.name}</span>
+        ${i === 0 ? html`<span class="tag idx" title="newest snapshot">newest</span>` : null}
+        <span class="muted small-text">${PDC.fmtInt(b.files)} file(s) \u00B7 ${fmtTime(b.time)}</span>
+        <span class="grow"></span>
+        <button class="small" disabled=${!!j} title="copy this snapshot back over the working tree"
+                onClick=${() => restoreBackup(b.name)}>Restore</button>
+      </div>`)}</div>`}`;
+}
+
+// ---- layout splitters & composer resizer ------------------------------------
+function setVar(name, px) { document.documentElement.style.setProperty(name, px + 'px'); }
+function startDrag(e, onMove) {
+  e.preventDefault();
+  const move = (ev) => onMove(ev);
+  const up = () => {
+    document.body.style.userSelect = '';
+    document.removeEventListener('mousemove', move);
+    document.removeEventListener('mouseup', up);
+    saveLayout();
+  };
+  document.body.style.userSelect = 'none';
+  document.addEventListener('mousemove', move);
+  document.addEventListener('mouseup', up);
+}
+function saveLayout() {
+  const cs = getComputedStyle(document.documentElement);
+  try {
+    localStorage.setItem('pedacito_layout', JSON.stringify({
+      left: parseInt(cs.getPropertyValue('--left')) || 460,
+      right: parseInt(cs.getPropertyValue('--right')) || 340,
+      term: parseInt(cs.getPropertyValue('--term-h')) || 220,
+    }));
+  } catch (e) {}
+}
+function dragChat(appRef) {
+  return (e) => startDrag(e, (ev) => {
+    const r = appRef.current.getBoundingClientRect();
+    setVar('--left', Math.max(300, Math.min(ev.clientX - r.left, r.width - 340)));
+  });
+}
+function dragRight(appRef) {
+  return (e) => startDrag(e, (ev) => {
+    const r = appRef.current.getBoundingClientRect();
+    setVar('--right', Math.max(240, Math.min(r.right - ev.clientX, 620)));
+  });
+}
+function dragTerm(paneRef) {
+  return (e) => startDrag(e, (ev) => {
+    const r = paneRef.current.getBoundingClientRect();
+    setVar('--term-h', Math.max(60, Math.min(r.bottom - ev.clientY, r.height - 120)));
+  });
+}
+
+let composerH = 110;
+try {
+  const stored = parseInt(localStorage.getItem('pedacito_composer_height') || '', 10);
+  if (stored) composerH = stored;
+} catch (e) {}
+function clampComposerH(px) {
+  return Math.max(64, Math.min(Math.round(px), Math.round(window.innerHeight * 0.65)));
+}
+function setComposerH(px, save) {
+  composerH = clampComposerH(px);
+  setVar('--composer-h', composerH);
+  const el = $('input');
+  if (el) el.style.height = '';
+  if (save) {
+    try { localStorage.setItem('pedacito_composer_height', String(composerH)); } catch (e) {}
+  }
+}
+function composerHeightNow() {
+  const el = $('input');
+  return (el && el.offsetHeight) || composerH;
+}
+function dragComposer(e) {
+  e.preventDefault();
+  const el = e.currentTarget;
+  const start = composerHeightNow(), y0 = e.clientY;
+  const move = (ev) => {
+    el.classList.add('dragging');
+    setComposerH(start + (y0 - ev.clientY));
+  };
+  const up = () => {
+    el.classList.remove('dragging');
+    document.body.style.userSelect = '';
+    document.removeEventListener('mousemove', move);
+    document.removeEventListener('mouseup', up);
+    setComposerH(composerHeightNow(), true);
+  };
+  document.body.style.userSelect = 'none';
+  document.addEventListener('mousemove', move);
+  document.addEventListener('mouseup', up);
+}
+function toggleComposer() { setComposerH(composerHeightNow() >= 200 ? 96 : 320, true); }
+function setView(v) {
+  S.ui.view = v;
+  document.body.dataset.view = v;
+  emit();
+}
+
+// ---- dropdown menus ---------------------------------------------------------
+function placeDropdown(wrap, menu) {
+  const btn = wrap ? (wrap.querySelector('.menubtn') || wrap.querySelector('button') || wrap) : null;
+  if (!btn || !menu) return;
+  const r = btn.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const pad = 8, gap = 4;
+  const mw = menu.offsetWidth || 230;
+  let left = r.right - mw;
+  left = Math.max(pad, Math.min(left, vw - mw - pad));
+  menu.style.left = Math.round(left) + 'px';
+  menu.style.right = 'auto';
+  menu.style.bottom = 'auto';
+  const top = r.bottom + gap;
+  menu.style.top = Math.round(top) + 'px';
+  menu.style.setProperty('--menu-top', Math.round(top) + 'px');
+}
+
+function Menu(props) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef(null);
+  const dropRef = useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    const closeOn = (e) => { if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false); };
+    const onKey = (e) => { if (e.key === 'Escape') setOpen(false); };
+    const t = setTimeout(() => document.addEventListener('mousedown', closeOn), 0);
+    document.addEventListener('keydown', onKey);
+    return () => { clearTimeout(t); document.removeEventListener('mousedown', closeOn); document.removeEventListener('keydown', onKey); };
+  }, [open]);
+  useEffect(() => {
+    if (open) placeDropdown(wrapRef.current, dropRef.current);
+  }, [open, props.children]);
+  return html`
+    <span class="menuwrap" ref=${wrapRef}>
+      <span class="menubtn" onClick=${() => setOpen(!open)}>${props.button}</span>
+      ${open ? html`<div class="dropdown" role="menu" ref=${dropRef} onClick=${() => setOpen(false)}>${props.children}</div>` : null}
+    </span>`;
+}
+function MenuItem(props) {
+  return html`<button class="menuitem" disabled=${!!props.disabled} title=${props.title || ''}
+                       onClick=${() => { if (!props.disabled) props.action(); }}>${props.label}</button>`;
+}
+
+// ---- @session:<id> context suggest helper -----------------------------------
+const SESSION_PICK_TTL_MS = 15000;
+let sessionPickCache = { at: 0, root: '', rows: [] };
+
+function sessionPickItems(query) {
+  const want = String(query || '').trim().toLowerCase();
+  const root = String((S.status && S.status.root) || '');
+  const fresh = Date.now() - sessionPickCache.at < SESSION_PICK_TTL_MS
+    && sessionPickCache.root === root;
+  const load = fresh ? Promise.resolve(sessionPickCache.rows)
+    : PDC.api('/api/sessions').then((j) => {
+      const rows = ((j && j.sessions) || []).filter((s) => !s.archived).map((s) => ({
+        kind: 'session',
+        label: s.title || s.session_id,
+        insert: '@session:' + s.session_id,
+        detail: (s.mode || 'chat') + ' \u00B7 ' + s.session_id,
+      }));
+      sessionPickCache = { at: Date.now(), root, rows };
+      return rows;
+    }, () => []);
+  return load.then((rows) => rows.filter((x) => (
+    String(x.label) + ' ' + String(x.detail)).toLowerCase().indexOf(want) >= 0).slice(0, 8));
+}
+
+export {
+  LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab,
+  WorkspacePromptTab, addMsg, askHow, buildIndex, collapseDone, composerHeightNow,
+  connect, dragChat, dragComposer, dragRight, dragTerm, fmtTime, helpClose,
+  helpOpen, helpToggle, jobActive, loadBackups, loadFiles, loadPreview,
+  loadSnapshot, markPlanGenerating, newThread, openProject, peek, placeDropdown,
+  planIsComplete, previewSrc, reconcileMessages, refreshLiveAgents, restoreBackup,
+  runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread,
+  sessionPickItems, setAutoRoute, setComposerH, setPostEditVerify, setPreviewPage,
+  setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun,
+  stop, swapTranscript, switchSessionProfile, switchToTaskMode, toggleComposer,
+};

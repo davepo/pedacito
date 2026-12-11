@@ -60,9 +60,10 @@ from .types import (
     _READ_STEP_REFETCH,
     EvidenceSpan,
     EvidenceStore,
-    _agent_attr,
     _norm_key,
     sha256_text,
+    LoopServices,
+    _agent_attr,
 )
 
 
@@ -1249,10 +1250,13 @@ def run_gather(agent, task: str, verbose: bool = True,
         print(f"  [scout: gather runs on profile "
               f"'{getattr(agent.cfg, 'scout_profile', '')}']",
               file=sys.stderr)
-    # B-05: ALWAYS refresh the event log at the start of a gather (not only
-    # when it is None) and re-attach the client, so a reused GUI `STATE.agent`
-    # never logs Turn 2+ events under Turn 1's stale session_id.
-    agent.events = events_mod.get(root, agent.cfg)
+    # B-05: refresh any framework EventLog / _SessionEventAdapter at the start
+    # of a gather and re-attach the client, so a reused GUI `STATE.agent` never
+    # logs Turn 2+ events under Turn 1's stale session_id — while preserving
+    # custom collector/spy objects injected directly by tests.
+    if agent.events is None or isinstance(
+            agent.events, (events_mod.EventLog, events_mod._SessionEventAdapter)):
+        agent.events = events_mod.get(root, agent.cfg)
     events_mod.attach(agent.client, agent.events)
     if gclient is not agent.client:
         events_mod.attach(gclient, agent.events)
@@ -1393,7 +1397,7 @@ def run_gather(agent, task: str, verbose: bool = True,
                 "system:memory-lessons", "\n\n" + lesson_notes,
                 reason="anti-pattern lessons",
                 matched=prompt_inspect_mod.memory_ids(lesson_notes))
-        if "skill" in _agent_attr("schema_for", schema_for)(agent.cfg)["properties"]["action"]["enum"]:
+        if "skill" in _svc.schema_for(agent.cfg)["properties"]["action"]["enum"]:
             skill_notes = skills_mod.catalog(root, agent.cfg, task=task)
             if skill_notes:
                 system += "\n\n" + skill_notes
@@ -1417,7 +1421,7 @@ def run_gather(agent, task: str, verbose: bool = True,
                      if getattr(agent.cfg, "allow_mcp", False) else "")
         # Named-server path: only the handful of the servers'
         # tools that match THIS task, each a compact one-line signature.
-        named_notes = _agent_attr("mcp_injection", mcp_injection)(agent.cfg)
+        named_notes = _svc.mcp_injection(agent.cfg)
         mcp_notes = "\n\n".join(x for x in (mcp_notes, named_notes) if x)
         if mcp_notes:
             system += "\n\n" + mcp_notes
@@ -1441,7 +1445,7 @@ def run_gather(agent, task: str, verbose: bool = True,
         prompt_inspect_mod.note_disabled("system:mcp", "lean prompt profile")
         prompt_inspect_mod.note_disabled("system:api", "lean prompt profile")
     if verbose:
-        print(f"  [map: {tier}, ~{_agent_attr('estimate_tokens', estimate_tokens)(repo_map)} tokens, "
+        print(f"  [map: {tier}, ~{_svc.estimate_tokens(repo_map)} tokens, "
               f"{len(agent.index.files)} files]", file=sys.stderr)
     # Orientation that changes per task (git state) or per index (the
     # brief) rides in the first user turn, not the system prompt, so the
@@ -1466,7 +1470,7 @@ def run_gather(agent, task: str, verbose: bool = True,
         # prefix of every step.
         examples = fewshot_block(
             agent._fewshot_shots(FEWSHOT_USER0_READ_LINES),
-            _agent_attr("schema_for", schema_for)(agent.cfg))
+            _svc.schema_for(agent.cfg))
     pinned_section = ""
     if agent.pinned_context:
         pinned_section = ("### Explicitly Pinned Context\n\n"
@@ -1647,7 +1651,7 @@ def run_gather(agent, task: str, verbose: bool = True,
                                       budget, nudge, verbose, gclient)
 
     step = 0
-    step_schema = _agent_attr("schema_for", schema_for)(agent.cfg)
+    step_schema = _svc.schema_for(agent.cfg)
     done_confirmed = False   # one-shot "are you really done?" after a truncated reply
     step_recoveries = 0      # re-asks after a step died at the output cap
     duplicate_reads = 0      # consecutive reads that added no new lines
@@ -1758,7 +1762,7 @@ def run_gather(agent, task: str, verbose: bool = True,
             payload["pattern"] = plan.get("pattern", "")
             detail = str(payload["pattern"])
         try:
-            obs = _agent_attr("dispatch", dispatch)(agent.index, agent.cfg, payload,
+            obs = _svc.dispatch(agent.index, agent.cfg, payload,
                            client=agent.client)
         except Exception as e:
             obs = (f"ERROR: {act} failed ({type(e).__name__}): "
@@ -2478,7 +2482,7 @@ def run_gather(agent, task: str, verbose: bool = True,
                     obs = (f"ERROR: `{action}` was blocked by a pre_tool "
                            f"hook: {hk.message}")
                 else:
-                    obs = _agent_attr("dispatch", dispatch)(agent.index, agent.cfg, stepjson,
+                    obs = _svc.dispatch(agent.index, agent.cfg, stepjson,
                                    client=agent.client)
                     post = agent._hook("post_run"
                                        if action in ("run", "run_test")
@@ -2971,7 +2975,7 @@ def post_gather_prefetch(agent, task, messages, gathered, spans, nudge,
     stepjson = {"action": "read", "file": rel, "start": start,
                 "end": end, "reasoning": "prefetch"}
     try:
-        obs = _agent_attr("dispatch", dispatch)(agent.index, agent.cfg, stepjson, client=agent.client)
+        obs = _svc.dispatch(agent.index, agent.cfg, stepjson, client=agent.client)
     except Exception:
         return False
     obs = safety.frame("read", obs, agent.cfg)
@@ -3056,7 +3060,7 @@ def prefetch_step0(agent, task: str, messages: list, gathered: list,
         stepjson = {"action": "read", "file": rel, "start": start,
                     "end": end, "reasoning": "prefetch"}
         try:
-            obs = _agent_attr("dispatch", dispatch)(agent.index, agent.cfg, stepjson,
+            obs = _svc.dispatch(agent.index, agent.cfg, stepjson,
                            client=agent.client)
         except Exception:
             continue
@@ -3083,3 +3087,13 @@ def prefetch_step0(agent, task: str, messages: list, gathered: list,
         prefetched += 1
     agent._unread_files = agent._compute_unread(agent._targets_text)
     return budget
+
+
+# ARCH-24: explicit LoopServices DI (replaces the scattered
+# _loop_attr/_agent_attr sys.modules lookups).
+_svc = LoopServices()
+_svc.register("dispatch", dispatch, agent=True)
+_svc.register("estimate_tokens", estimate_tokens, agent=True)
+_svc.register("mcp_injection", mcp_injection, agent=True)
+_svc.register("schema_for", schema_for, agent=True)
+

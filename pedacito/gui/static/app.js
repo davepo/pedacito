@@ -22,6 +22,9 @@ import { md } from './views/markdown.js';
 import { CommandPalette, closePalette, openPalette } from './views/palette.js';
 import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
+import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal } from './views/themes.js';
+import { askBtw, browseDialog, btwClear, btwClose, btwToggle, checksDialog, consolidateSession, deleteCurrentThread, openMemoryDialog, openPruneDialog, openRenameSymbolDialog, openResetDialog, renameThread, restoreDialog, securityPreflight } from './views/dialogs.js';
+import { LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, helpClose, helpOpen, helpToggle, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, switchSessionProfile, switchToTaskMode, toggleComposer } from './views/workspace.js';
 
 // ------------------------------------------------------------------ helpers ---
 const $ = (id) => document.getElementById(id);
@@ -57,13 +60,9 @@ PDC.h = h; PDC.$ = $; PDC.clear = clear;
 PDC.api = (path, body, method) => {
   const headers = {};
   if (body !== undefined || method) headers['Content-Type'] = 'application/json';
-  // The GUI tab this page is showing. The default tab stays header-free, so
-  // a single-session page sends exactly the requests it always did.
   if (S.activeSessionId && S.activeSessionId !== GUI_DEFAULT_SESSION) {
     headers['X-Pedacito-Session'] = S.activeSessionId;
   }
-  // A paired remote/PWA session attaches its short-lived bearer + CSRF token
-  // to every request (kept in memory only, never persisted or cached).
   if (PDC.remote && PDC.remote.token) {
     headers['Authorization'] = 'Bearer ' + PDC.remote.token;
     if (PDC.remote.csrf) headers['X-Pedacito-CSRF'] = PDC.remote.csrf;
@@ -88,9 +87,7 @@ PDC.fmtTokens = (n) => {
   return n >= 10000 ? (n / 1000).toFixed(1) + 'k' : String(n);
 };
 
-// Stylistic Persona Pack labels: routes UI action buttons, confirm/cancel cues,
-// and tooltips through S.status.persona_labels while keeping PDC.isPicardMode
-// and PDC.picardText as thin backwards-compatible wrappers.
+// Stylistic Persona Pack labels
 PDC.personaLabel = (slot, fallback) => {
   const labels = (S && S.status && S.status.persona_labels) || null;
   if (labels && typeof labels[slot] === 'string' && labels[slot]) return labels[slot];
@@ -112,8 +109,6 @@ PDC.picardTitle = (normalText, baseTitle) => {
 };
 
 // ------------------------------------------------------------------- i18n ----
-// All seven UI catalogs the server ships (/api/i18n -> i18n.SUPPORTED_LANGUAGES).
-// The switcher and PDC.setLang accept every one of them, not just EN/ES.
 const SUPPORTED_LANGS = ['en', 'es', 'fr', 'de', 'pt-br', 'ja', 'zh'];
 const LANG_LABELS = {
   en: 'English', es: 'Espa\u00f1ol', fr: 'Fran\u00e7ais', de: 'Deutsch',
@@ -184,16 +179,7 @@ function loadI18n() {
   }, () => {});
 }
 
-// Built-in hosted-provider catalog. settings.js seeds its "Add Hosted
-// Provider" dialog from this immediately, so the provider selector renders
-// even before (or if) GET /api/providers/presets ever answers; the server's
-// reply replaces it when it arrives. Mirrors providers.provider_presets() --
-// the registry is the one source of truth, and settings_api.CLOUD_PROVIDERS is
-// exactly that tuple -- so if a preset is added or renamed there, change it
-// here too.
-// The dialog probes the chosen provider live (POST /api/providers/probe) and
-// imports each ticked model as a profile NAMED AFTER THE MODEL, not the
-// vendor (POST /api/providers/import).
+// Built-in hosted-provider catalog.
 PDC.FALLBACK_PROVIDER_CATALOG = [
   { id: 'anthropic', label: 'Claude (Anthropic)', provider: 'anthropic',
     base_url: 'https://api.anthropic.com/v1', api_key_env: 'ANTHROPIC_API_KEY',
@@ -286,57 +272,15 @@ PDC.prompt = (title, initial, okLabel, placeholder) => new Promise((resolve) => 
   setTimeout(() => { inp.focus(); }, 30);
 });
 
-// Folder browser (used by the header, settings and the New-project option).
-PDC.browse = (opts) => {
-  const st = { path: opts.start || '', hidden: false, picked: '' };
-  const pathIn = h('input', { type: 'text', class: 'grow mono', spellcheck: false });
-  const list = h('div', { class: 'fb-list' });
-  const info = h('div', { class: 'muted small-text', style: 'margin-top:6px' });
-  let m;
-  const go = (path) => {
-    PDC.api('/api/fs?path=' + encodeURIComponent(path || '') + '&files=' + (opts.files ? 1 : 0) + '&hidden=' + (st.hidden ? 1 : 0)).then((j) => {
-      st.path = j.path; pathIn.value = j.path; st.picked = '';
-      clear(list);
-      if (j.parent) list.appendChild(item('\u21B0', '..', () => go(j.parent)));
-      j.entries.forEach((e) => {
-        const full = j.path.replace(/[\\/]$/, '') + (j.path.indexOf('\\') >= 0 && j.path.indexOf('/') < 0 ? '\\' : '/') + e.name;
-        if (e.dir) list.appendChild(item('\uD83D\uDCC1', e.name, () => go(full), e.project ? 'project' : ''));
-        else list.appendChild(item('\uD83D\uDCC4', e.name, (el) => pick(el, full), ''));
-      });
-      info.textContent = j.error || (j.truncated ? 'List truncated.' : (j.entries.length + ' entries'));
-    });
-  };
-  const pick = (el, full) => {
-    Array.prototype.forEach.call(list.children, (c) => c.classList.remove('sel'));
-    el.classList.add('sel'); st.picked = full;
-    if (opts.files) { opts.onPick(full); m.close(); }
-  };
-  const item = (icon, name, fn, tag) => {
-    const el = h('div', { class: 'fb-item' }, h('span', { class: 'ico', text: icon }), h('span', { text: name }), tag ? h('span', { class: 'proj', text: tag }) : null);
-    el.addEventListener('click', () => fn(el));
-    return el;
-  };
-  pathIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(pathIn.value); });
-  const body = h('div', {}, h('div', { class: 'row', style: 'margin-bottom:8px' }, pathIn,
-    h('button', { text: 'Go', onclick: () => go(pathIn.value) }),
-    h('label', { class: 'chk' }, h('input', { type: 'checkbox', onchange: (e) => { st.hidden = e.target.checked; go(st.path); } }), 'hidden')), list, info);
-  const buttons = [{ label: 'Cancel' }];
-  if (!opts.files) buttons.push({ label: opts.pickLabel || 'Use this folder', primary: true, onclick: () => opts.onPick(st.path) });
-  m = PDC.modal(opts.title || 'Choose', body, buttons);
-  go(st.path);
-};
+PDC.browse = browseDialog;
 
 // ------------------------------------------------ live permission broker ---
-// Implementation lives in views/permission.js; wire the PDC handler here.
 PDC.decidePermission = decidePermission;
 
 // ------------------------------------------------------- markdown to vnodes ---
 PDC.md = md;
 
 // ------------------------------------------------------------- the store ------
-// The composer's draft survives a browser refresh. `pedacito_draft_prompt` is
-// written on every input and cleared only when the user submits (or empties)
-// the box -- F5 must never cost someone the prompt they just typed.
 const DRAFT_KEY = 'pedacito_draft_prompt';
 function readDraft() {
   try { return localStorage.getItem(DRAFT_KEY) || ''; } catch (e) { return ''; }
@@ -348,9 +292,6 @@ function writeDraft(text) {
   } catch (e) {}
 }
 function clearDraft() { writeDraft(''); }
-// The dismissed update version survives reloads, beside the other
-// pedacito_* preferences. A strictly newer latest release re-shows the banner;
-// the same (or an older cached) latest stays hidden.
 const UPDATE_DISMISSED_KEY = 'pedacito_update_dismissed';
 function readUpdateDismissed() {
   try { return localStorage.getItem(UPDATE_DISMISSED_KEY) || null; }
@@ -414,8 +355,6 @@ const savedCreative = (() => {
   catch (e) { return false; }
 })();
 
-// GUI tabs (WP-5402). The server's default tab never carries the session
-// header; every other tab is addressed by `X-Pedacito-Session` / `?session_id=`.
 const GUI_DEFAULT_SESSION = 'gui-default';
 const SESSION_DRAFTS_KEY = 'pdc_session_drafts';
 function readSessionDrafts() {
@@ -430,20 +369,20 @@ function persistSessionDrafts() {
 
 const S = {
   status: {},
-  statusLoaded: false,                    // false until the first /api/state lands
+  statusLoaded: false,
   activeSessionId: (() => {
     try { return sessionStorage.getItem('pedacito_active_session') || GUI_DEFAULT_SESSION; }
     catch (e) { return GUI_DEFAULT_SESSION; }
-  })(),                                   // the tab this page shows (survives reload)
-  guiSessions: [],                        // open tabs: /api/state gui_sessions rows
-  sessionDrafts: readSessionDrafts(),     // session id -> unsent composer text
-  sessionScroll: {},                      // session id -> transcript scrollTop
-  pendingScroll: null,                    // {sid, top}: applied once messages render
-  connLost: false,                        // EventSource disconnected (reconnecting)
-  search: { q: '' },                      // in-thread search filter (Ctrl+F)
-  profile_availability: {},               // profile -> available|unavailable|offline|unknown
-  memory: null,                           // live RAM/VRAM snapshot (topbar chip + dialog)
-  msgs: [], msgTick: 0,                   // msgTick bumps on any message change
+  })(),
+  guiSessions: [],
+  sessionDrafts: readSessionDrafts(),
+  sessionScroll: {},
+  pendingScroll: null,
+  connLost: false,
+  search: { q: '' },
+  profile_availability: {},
+  memory: null,
+  msgs: [], msgTick: 0,
   plan: { path: '', exists: false, text: '', tasks: [] },
   review: null, diff: null, diffRel: '', sel: {}, hsel: {}, editing: false,
   editAfterLoad: false,
@@ -457,7 +396,7 @@ const S = {
   mode: savedMode,
   creative: savedCreative,
   drafts: savedDraft ? { [savedMode]: savedDraft } : {}, attachments: [],
-  pinned: [],                              // explicit @file/@symbol picks (session)
+  pinned: [],
   opts: (() => { try { return JSON.parse(localStorage.getItem('pedacito_opts') || '{}'); } catch (e) { return {}; } })(),
   ui: { diffOpen: false, wsCollapsed: false, termFollow: true, optsOpen: false,
         sessionsOpen: false, sessionQuery: '', sessionHits: null, sessionRecent: [],
@@ -466,34 +405,19 @@ const S = {
         view: 'chat', popout: null, popoutAgents: null, folds: {}, planEditing: false, pendingProfile: null,
         refining: false, previousPrompt: null, switchingProfile: false,
         actionBusy: false, planGenerating: false, planGenFrom: null,
-        // `@` autocomplete: the open floating menu, its items and the
-        // [start,end) text range the chosen insert replaces.
         suggest: null, suggestSeq: 0,
-        // Task-vs-Auto suitability: the debounced /api/mode-check verdict for
-        // the current Auto draft, the pre-run confirmation bar, and the draft
-        // text the user already acknowledged with "Continue with Auto".
         modeCheck: null, modeConfirm: null, autoAck: null,
-        // Auto-update notice (pedacito.update): the dismissed version string
-        // (a newer release re-shows the banner), the upgrade output drawer,
-        // and manual instructions when no upgrade command can be run.
         updateDismissed: savedUpdateDismissed,
         reminderDismissedAt: readReminderDismissedAt(),
         reminderChecking: false,
         updateDrawerOpen: false, updateManual: '', updateRunHidden: false },
   peek: null,
-  // Hosted rate-limit pause for the active session (views/chat.js RateLimitCard).
   rateLimit: null,
   how: { query: '', answer: null, loading: false, error: '', useModel: true, draft: '' },
-  // Ephemeral ? Help drawer (/how): open flag only. Its answers never join
-  // STATE.messages, the SessionStore or the coding thread's KV-cache prefix.
   howDrawer: { open: false },
-  // Ephemeral /btw side question: the overlay state only. Never part of the
-  // chat transcript, the thread store or the coding prompt.
   btw: { open: false, unread: false, busy: false, query: '', answer: null, error: '' },
   prompt: { report: null, reports: [], diff: null, loading: false,
             error: '', compare: '', runId: '' },
-  // Execution Trace Inspector (views/trace.js): run list, the loaded trace,
-  // filters and which spans are folded or expanded. `mounted` gates live events.
   trace: { sid: '', run: '', runs: [], data: null, error: '', loading: false,
            q: '', kind: 'all', seq: 0, liveSeq: 0, reloadTimer: 0, mounted: false,
            collapsed: new Set(), open: new Set() },
@@ -508,6 +432,26 @@ S.ui.webAlerts = (() => {
   catch (e) { return false; }
 })();
 PDC.S = S;
+
+const RT = {
+  GUI_DEFAULT_SESSION,
+  es: null,
+  sessionEpoch: 0,
+  lastJobId: 0,
+  lastReviewKey: '',
+  lastFilesSig: '',
+  lastNewRoot: null,
+  lastErr: '',
+  peeked: '',
+  term: null,
+  pendingTermText: null,
+  termBuf: '',
+  termQueued: false,
+  termFeed: null,
+  adoptNewProject: null,
+  loadTraceView: null,
+  bindCoreSseHandlers: null,
+};
 
 const BASE_DOC_TITLE = document.title || 'pedacito';
 let lastAlertPermId = '';
@@ -560,9 +504,7 @@ document.addEventListener('visibilitychange', () => {
 
 let subs = new Set();
 let emitQueued = false;
-// Client-side tail cap for the live drawer's reasoning/output buffers.
-const MAX_LIVE_DISPLAY = 32768;
-function emit() {                         // one repaint per frame, however many events
+function emit() {
   if (emitQueued) return;
   emitQueued = true;
   const flush = () => { emitQueued = false; subs.forEach((f) => f()); };
@@ -572,10 +514,6 @@ function emit() {                         // one repaint per frame, however many
 
 const job = () => S.status.job || null;
 
-// Local action state only: a profile switch or another quick header action
-// must never look like a running task. `setBusy(false)` is guaranteed in the
-// caller's `finally`, so a failed request cannot leave the Run button stuck
-// as Stop.
 function setBusy(on) {
   S.ui.actionBusy = !!on;
   if (!on) S.ui.switchingProfile = false;
@@ -583,8 +521,6 @@ function setBusy(on) {
 }
 PDC.setBusy = setBusy;
 
-// One reactive memory store for every consumer (topbar chip, Servers dialog,
-// SSE pushes): a fresh snapshot replaces the old one and repaints the page.
 PDC.setMemory = (mem) => { if (mem) { S.memory = mem; emit(); } };
 PDC.getMemory = () => S.memory;
 
@@ -625,7 +561,6 @@ Term.prototype.sgr = function (codes) {
 };
 Term.prototype.write = function (text) {
   if (!this.el || !text) return;
-  // New line rows collect in a fragment and reach the DOM in one append.
   this.frag = document.createDocumentFragment();
   try {
     if (!this.cur) this.newLine();
@@ -659,26 +594,16 @@ Term.prototype.reset = function (text) {
   clear(this.el); this.lines = []; this.cur = null; this.style = ''; this.fresh = false; this.newLine();
   if (text) this.write(text);
 };
-let term = null;
-// A snapshot can resolve before WorkspacePane's mount effect has created the
-// Term. Keep its terminal text (and any early SSE bytes) until that effect
-// runs, otherwise a reload silently drops the recovered terminal.
-let pendingTermText = null;
-let termBuf = '', termQueued = false;
-function termFeed(text) {                 // batch raw SSE terminal traffic
-  termBuf += text;
-  if (!term || termQueued) return;
-  termQueued = true;
-  requestAnimationFrame(() => { termQueued = false; if (term && termBuf) { term.write(termBuf); termBuf = ''; } });
+function termFeed(text) {
+  RT.termBuf += text;
+  if (!RT.term || RT.termQueued) return;
+  RT.termQueued = true;
+  requestAnimationFrame(() => { RT.termQueued = false; if (RT.term && RT.termBuf) { RT.term.write(RT.termBuf); RT.termBuf = ''; } });
 }
+RT.termFeed = termFeed;
 
 // ------------------------------------------------------------- run modes ------
-// Each mode carries a `title` tooltip and a one-line `hint` under the mode
-// selector so Task (one pass) vs Auto (plan + per-item loop) is unmistakable.
 const PLAN_HINT = 'Generates or updates PLAN.md without editing code yet.';
-// The unified composer (WP-8007): one draft, one mode pill. `api` is the
-// POST /api/chat mode the pill sends; `run` is the legacy /api/run mode used
-// when a message has no text (attachments only) or for New Project.
 const MODES = {
   'auto-route': { label: 'Auto-route', send: 'Send', api: 'auto-route', run: 'task',
     glyph: '\u2726', desc: 'The router picks Ask, Task, Auto or Plan for each message.',
@@ -709,8 +634,6 @@ const MODES = {
     title: 'New: scaffold a brand-new project in a target directory',
     hint: 'Scaffolds a brand-new project in a target directory.',
     ph: 'e.g. a CLI todo manager with sqlite storage and a --json flag' },
-  // Legacy How mode: kept only so a saved pedacito_mode = "how" still loads.
-  // It is hidden from the pill menu (MODE_ORDER) and opens the Help drawer.
   how: { label: 'Help', send: 'Ask', api: 'ask', run: 'explain', glyph: '?',
     desc: 'Help about pedacito itself: CLI commands, GUI features, settings.',
     title: 'How: help about pedacito itself \u2014 CLI commands, GUI features, settings',
@@ -765,8 +688,6 @@ const OPTS = {
   ],
   'auto-route': []
 };
-// Plan writes the checklist only, so it offers the Auto options minus the
-// "Plan only" tick (Plan is always plan-only).
 OPTS.plan = OPTS.auto.filter((o) => o.k !== 'plan_only');
 OPTS.how = [];
 if (!MODES[S.mode]) S.mode = 'auto-route';
@@ -782,25 +703,17 @@ function opt(mode, k) {
 function saveOpts() { try { localStorage.setItem('pedacito_opts', JSON.stringify(S.opts)); } catch (e) {} }
 
 // --------------------------------------------------------------- actions ------
-let lastErr = '', lastReviewKey = '', lastJobId = 0, lastFilesSig = '';
-let lastNewRoot = null;                 // last completed New project adopted
-
-// One /api/state request at a time: calls that arrive mid-flight coalesce into
-// a single follow-up. While the event stream is live and the transcript is
-// loaded, the poll asks for `?lite=1` (no transcript, capped live buffers).
 let refreshInFlight = null, refreshPending = false, refreshNeedFull = false;
-let sessionEpoch = 0;                       // bumps on every tab switch: stale replies are dropped
 function refreshState(opts) {
   if (opts && opts.full) refreshNeedFull = true;
   if (refreshInFlight) { refreshPending = true; return refreshInFlight; }
-  const lite = !refreshNeedFull && !!es && es.readyState === 1 && S.msgs.length > 0;
+  const lite = !refreshNeedFull && !!RT.es && RT.es.readyState === 1 && S.msgs.length > 0;
   refreshNeedFull = false;
-  const epoch = sessionEpoch;
+  const epoch = RT.sessionEpoch;
   refreshInFlight = PDC.api(lite ? '/api/state?lite=1' : '/api/state')
     .then((s) => {
-      if (epoch !== sessionEpoch) return;
+      if (epoch !== RT.sessionEpoch) return;
       if (s && s._status === 404 && S.activeSessionId !== GUI_DEFAULT_SESSION) {
-        // The tab was closed elsewhere: fall back to the default tab.
         PDC.toast('That tab was closed.', true);
         switchGuiSession(GUI_DEFAULT_SESSION, { keep: false });
         return;
@@ -815,14 +728,9 @@ function refreshState(opts) {
 }
 PDC.refreshState = refreshState;
 
-// A New job finished: the server already adopted the project it created
-// (active root, index, session log carrying the creation turn). Follow it
-// without a manual browser refresh -- sync the path box, drop the mode
-// selector back to Task so follow-up edits are one keystroke away, and
-// resync transcript, file tree, index status and sessions from /api/state.
 function adoptNewProject(root) {
   if (!root) return;
-  lastNewRoot = root;
+  RT.lastNewRoot = root;
   const el = document.getElementById('path');
   if (el && document.activeElement !== el) el.value = root;
   if (S.mode === 'new') {
@@ -834,6 +742,14 @@ function adoptNewProject(root) {
   refreshState();
   setTimeout(() => { const ta = $('input'); if (ta) ta.focus(); }, 30);
 }
+RT.adoptNewProject = adoptNewProject;
+RT.bindCoreSseHandlers = function bindCoreSseHandlers(on) {
+  on('hardware', (ev) => PDC.setMemory(ev.memory));
+  on('job', (e) => {
+    if (e.state === 'end' && e.kind === 'new' && e.project_root) adoptNewProject(e.project_root);
+    refreshState();
+  });
+};
 
 function applyStatus(s) {
   const prev = S.status;
@@ -842,36 +758,29 @@ function applyStatus(s) {
   if (PDC.syncSettingsFromState) PDC.syncSettingsFromState(s);
   if (Array.isArray(s.gui_sessions)) S.guiSessions = s.gui_sessions;
   if (prev && prev.root !== s.root && S.pinned.length) S.pinned = [];
-  syncPermissionModal(s);               // live permission requests open the modal
+  syncPermissionModal(s);
   if (prev.active_thread_id && s.active_thread_id && s.active_thread_id !== prev.active_thread_id) {
-    S.msgs = [];                       // a different conversation: the ids
-    S.msgTick++;                       // restart, so merging would mix threads
+    S.msgs = [];
+    S.msgTick++;
   }
   if (Array.isArray(s.messages)) reconcileMessages(s.messages);
   else if (typeof s.messages_count === 'number'
       && (s.messages_count > S.msgs.length || (s.messages_count === 0 && S.msgs.length))) {
-    refreshState({ full: true });         // a lite poll saw rows we lack: one full sync
+    refreshState({ full: true });
   }
-  if (s.error && s.error !== lastErr && !s.job) PDC.toast(s.error.split('\n')[0], true);
-  lastErr = s.error || '';
+  if (s.error && s.error !== RT.lastErr && !s.job) PDC.toast(s.error.split('\n')[0], true);
+  RT.lastErr = s.error || '';
   const rkey = s.review ? s.review.id + ':' + s.review.outcome : '';
-  if (rkey !== lastReviewKey) { lastReviewKey = rkey; loadReview(); }
+  if (rkey !== RT.lastReviewKey) { RT.lastReviewKey = rkey; loadReview(); }
   const j = s.job;
-  if (S.rateLimit && j && j.id !== S.rateLimit.jobId) S.rateLimit = null;  // a new run: the pause resolved
-  // Fallback for a missed SSE job-end: the status carries the last completed
-  // New project's root. The first sighting only records it -- a page reload
-  // must not yank a mode the user deliberately picked after that build.
-  if (s.new_project_root && s.new_project_root !== lastNewRoot) {
-    if (lastNewRoot === null) lastNewRoot = s.new_project_root;
+  if (S.rateLimit && j && j.id !== S.rateLimit.jobId) S.rateLimit = null;
+  if (s.new_project_root && s.new_project_root !== RT.lastNewRoot) {
+    if (RT.lastNewRoot === null) RT.lastNewRoot = s.new_project_root;
     else if (!j) adoptNewProject(s.new_project_root);
   }
-  // The plan file is written/ticks WHILE Auto or a planned Task runs. Use the
-  // live payload carried by /api/state every poll (and fall back to /api/plan
-  // for an older server), so PLAN.md appears as soon as the planner writes it
-  // and each [x] lands immediately -- not when the whole run finishes.
   if (s.plan) applyPlanPayload(s.plan);
   else if (j && (j.kind === 'auto' || j.kind === 'task')) loadPlan();
-  if (j && j.id !== lastJobId) loadPlan();
+  if (j && j.id !== RT.lastJobId) loadPlan();
   if (document.hidden) {
     if (s.pending_permission && s.pending_permission.id !== lastAlertPermId) {
       lastAlertPermId = s.pending_permission.id || 'perm';
@@ -880,7 +789,7 @@ function applyStatus(s) {
         PDC.t('gui.alerts.perm_title', null, 'Pedacito: Permission needed'),
         s.pending_permission.action_summary || s.pending_permission.detail || ''
       );
-    } else if (!j && lastJobId) {
+    } else if (!j && RT.lastJobId) {
       setTitleAttention(s.error ? '\u26A0' : '\u25CF');
       fireWebNotification(
         s.error
@@ -890,7 +799,7 @@ function applyStatus(s) {
       );
     }
   }
-  if (!j && lastJobId) {
+  if (!j && RT.lastJobId) {
     collapseDone(); loadPlan(); loadReview(); loadFiles(); loadBackups();
     loadPreview(true); loadRunnerTargets(true); loadCheckpoints(true);
     if (S.ws.tab === 'prompt') loadPromptReport(true);
@@ -899,15 +808,13 @@ function applyStatus(s) {
     S.ui.planGenerating = false;
     S.ui.planGenFrom = null;
   }
-  if (!j && S.ui.planGenerating && lastJobId) {
-    // The planner/run ended without writing a replacement: stop claiming a
-    // new plan is coming and show whatever is on disk.
+  if (!j && S.ui.planGenerating && RT.lastJobId) {
     S.ui.planGenerating = false;
     S.ui.planGenFrom = null;
   }
-  lastJobId = j ? j.id : 0;
+  RT.lastJobId = j ? j.id : 0;
   if ((s.root || '') !== (prev.root || '')) {
-    loadPreview();                              // project opened/switched
+    loadPreview();
     S.ws.targets = null; S.ws.runOut = null;
     S.prompt.report = null; S.prompt.reports = []; S.prompt.diff = null;
     S.prompt.error = ''; S.prompt.compare = ''; S.prompt.runId = '';
@@ -916,31 +823,21 @@ function applyStatus(s) {
     loadCheckpoints(true);
     if (S.ws.tab === 'prompt' && s.root) loadPromptReport(true);
   }
-  if ((s.files_sig || '') !== lastFilesSig) {   // index or workspace changed
-    lastFilesSig = s.files_sig || '';
+  if ((s.files_sig || '') !== RT.lastFilesSig) {
+    RT.lastFilesSig = s.files_sig || '';
     if (S.ws.tab === 'files' && s.root) loadFiles();
-    // Live Preview stays live WHILE a run writes: re-list pages and reload
-    // the framed page whenever the workspace signature moves.
     if (S.ws.tab === 'preview' && s.root) loadPreview(true);
     if (S.ws.tab === 'runner' && s.root) { loadRunnerTargets(true); S.ws.runRev++; emit(); }
   }
   if (S.ui.pendingProfile !== null && (s.profile === S.ui.pendingProfile
       || (S.ui.pendingProfile === '' && s.profile === s.default_profile))) S.ui.pendingProfile = null;
-  // Colorscheme: config.toml (gui_theme) is the source of truth. On the
-  // first poll the server wins only over an untouched browser (a browser-
-  // local pick that could not be persisted \u2014 no user config file \u2014 must
-  // not be erased on every reload). Afterwards a changed server value is a
-  // real Settings/config edit: follow it even while an engine palette is
-  // active, so the edit repaints (applyTheme clears the engine tokens). A
-  // browser-local pick that could not be persisted leaves the server value
-  // unchanged, so it is never overwritten here.
   if (typeof s.gui_theme === 'string' && s.gui_theme && s.gui_theme !== lastServerTheme) {
     let local = 'slate';
     try { local = localStorage.getItem('pedacito_theme') || 'slate'; } catch (err) {}
     const follow = lastServerTheme === null ? local === 'slate' : true;
     if (follow) applyTheme(s.gui_theme, false);
     lastServerTheme = s.gui_theme;
-    if (s.gui_high_contrast === true) loadActiveTheme();   // applyTheme cleared the overlay
+    if (s.gui_high_contrast === true) loadActiveTheme();
   }
   if (s.gui_high_contrast !== lastServerHighContrast) {
     lastServerHighContrast = s.gui_high_contrast;
@@ -953,320 +850,10 @@ function applyStatus(s) {
   emit();
 }
 
-function collapseDone() {
-  S.msgs.forEach((m) => {
-    if ((m.role === 'stream' || m.role === 'activity') && m.job && !jobActive(m.job)) m.uiOpen = false;
-  });
-  S.msgTick++;
-}
-function jobActive(id) { return !!(job() && job().id === id); }
-
-// Live "Thinking & Stream" drawer: while a Task/Auto/New/Refine job runs, the
-// throttled `llm_stream` SSE deltas are folded into job.live_reasoning and
-// job.live_content. The drawer shows the active phase, token count and speed,
-// with two auto-scrolling panes for the reasoning block and the raw output.
-function LiveStreamDrawer() {
-  const j = job();
-  const [open, setOpen] = useState(true);
-  const [tab, setTab] = useState('reasoning');
-  const paneRef = useRef(null);
-  const scrollRafRef = useRef(0);
-  const reasoning = (j && j.live_reasoning) || '';
-  const content = (j && j.live_content) || '';
-  const text = tab === 'reasoning' ? reasoning : content;
-  useEffect(() => {
-    if (!open || scrollRafRef.current) return;
-    scrollRafRef.current = requestAnimationFrame(() => {
-      scrollRafRef.current = 0;
-      const el = paneRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
-    });
-  }, [text, tab, open, j && j.id]);
-  useEffect(() => () => {
-    if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
-    scrollRafRef.current = 0;
-  }, []);
-  if (!j) return null;
-  const phase = j.stream_phase || '';
-  const stopped = !!j.cancelled;
-  const label = stopped ? 'Stopped by user'
-    : phase === 'reasoning' ? 'Thinking...'
-    : phase === 'content' ? 'Writing code...'
-    : 'Waiting for the model...';
-  const tokens = Number(j.live_tokens || 0);
-  const speed = Number(j.live_tok_per_sec || 0);
-  return html`
-    <div class=${'live-drawer' + (open ? ' open' : '') + (stopped ? ' stopped' : '')}
-         id="liveStreamDrawer">
-      <div class="live-head">
-        <button class="live-toggle" title=${open ? 'collapse live stream' : 'expand live stream'}
-                onClick=${() => setOpen(!open)}>${open ? '\u25BE' : '\u25B8'}</button>
-        <span class=${'live-phase ' + (stopped ? 'stopped' : phase || 'waiting')}>
-          <i class="live-dot"></i>${label}</span>
-        <span class="live-stat"><b>${PDC.fmtInt(tokens)}</b> tok</span>
-        <span class="live-stat"><b>${speed.toFixed(1)}</b> tok/s</span>
-        <span class="grow"></span>
-        ${stopped ? null : html`<button class="ghost small live-stop"
-          onClick=${() => stop()}>Stop</button>`}
-      </div>
-      ${open ? html`
-        <div class="live-tabs">
-          <button class=${'live-tab' + (tab === 'reasoning' ? ' on' : '')}
-                  onClick=${() => setTab('reasoning')}>Reasoning ${'<think>'}</button>
-          <button class=${'live-tab' + (tab === 'content' ? ' on' : '')}
-                  onClick=${() => setTab('content')}>Live Output</button>
-          <span class="muted small-text grow">${stopped ? 'Stopped by user' : 'auto-scrolling'}</span>
-        </div>
-        <pre class=${'live-pane ' + (tab === 'reasoning' ? 'reason-text' : 'output-text')}
-             ref=${paneRef}>${text || (tab === 'reasoning'
-               ? 'No reasoning yet. Models that expose hidden thinking stream it here.'
-               : 'Output starts as the model writes.')}</pre>` : null}
-    </div>`;
-}
-
-// ---- snapshot + SSE stream ----
-let es = null;
-function addMsg(m) {
-  if (!m || m.id == null) return;
-  const i = S.msgs.findIndex((x) => x.id === m.id);
-  if (i >= 0) {                           // already reconciled from state
-    const prev = S.msgs[i];
-    const merged = { ...prev, ...m, rev: (prev.rev || 0) + 1 };
-    if (m.role === 'stream' && prev.role !== 'stream') {
-      merged.role = prev.role;            // don't undo a final promotion
-      merged.text = prev.text;
-    }
-    S.msgs = S.msgs.slice();
-    S.msgs[i] = merged;
-  } else {
-    m.rev = 0;
-    if (m.role === 'stream' || m.role === 'activity') m.uiOpen = jobActive(m.job);
-    S.msgs = S.msgs.concat([m]);
-  }
-  S.msgTick++;
-}
-
-// Fold /api/state's transcript into the live one. The server list is
-// authoritative, but the response can predate an SSE event already applied in
-// the page; keep those newer messages (id greater than the newest server id)
-// instead of dropping them. Existing messages keep their UI state (open/closed
-// folds, rendered markdown) and only re-render when their text or role changed.
-function reconcileMessages(incoming) {
-  if (!Array.isArray(incoming)) return;
-  if (!incoming.length) {                  // an explicitly cleared transcript
-    if (S.msgs.length) { S.msgs = []; S.msgTick++; }
-    return;
-  }
-  const old = new Map(S.msgs.map((m) => [m.id, m]));
-  const seen = new Set();
-  let changed = incoming.length !== S.msgs.length;
-  const merged = incoming.map((m) => {
-    seen.add(m.id);
-    const prev = old.get(m.id);
-    if (!prev) { changed = true; return { ...m, rev: 0 }; }
-    // A poll response can predate the msg_set that promoted a stream to the
-    // final assistant answer; never let that stale copy fold it back.
-    const staleStream = m.role === 'stream' && prev.role !== 'stream';
-    let text = staleStream ? (prev.text || '')
-      : (typeof m.text === 'string' ? m.text : (prev.text || ''));
-    // Never replace a longer live stream with an older, shorter snapshot.
-    if (m.role === 'stream' && prev.role === 'stream'
-        && (prev.text || '').length > text.length) text = prev.text;
-    const role = staleStream ? prev.role : (m.role || prev.role);
-    const dirty = text !== prev.text || role !== prev.role
-      || Object.keys(m).some((k) => k !== 'text' && k !== 'role'
-        && k !== 'rev' && k !== 'uiOpen'
-        && JSON.stringify(m[k]) !== JSON.stringify(prev[k]));
-    if (dirty) changed = true;
-    return { ...prev, ...m, text, role, rev: (prev.rev || 0) + (dirty ? 1 : 0) };
-  });
-  const newest = incoming.length ? incoming[incoming.length - 1].id : 0;
-  S.msgs.forEach((m) => {
-    if (!seen.has(m.id) && m.id > newest) { merged.push(m); changed = true; }
-  });
-  if (!changed) return;
-  merged.sort((a, b) => a.id - b.id);
-  S.msgs = merged;
-  S.msgTick++;
-}
-function loadSnapshot() {
-  const epoch = sessionEpoch;
-  return PDC.api('/api/snapshot').then((snap) => {
-    if (snap._status === 404 && S.activeSessionId !== GUI_DEFAULT_SESSION) {
-      // The tab this page reloaded onto was closed elsewhere: fall back.
-      PDC.toast('That tab was closed.', true);
-      switchGuiSession(GUI_DEFAULT_SESSION, { keep: false });
-      return;
-    }
-    if (snap._status !== 200 || epoch !== sessionEpoch) return;
-    S.msgs = (snap.messages || []).map((m) => ({ ...m, rev: 0 }));
-    S.msgTick++;
-    const status = snap.status || {};
-    lastJobId = status.job ? status.job.id : 0;
-    lastReviewKey = status.review ? status.review.id + ':' + status.review.outcome : '';
-    lastFilesSig = status.files_sig || '';
-    applyStatus(status);
-    if (term) term.reset(snap.term || '');
-    else pendingTermText = snap.term || '';
-    connect(snap.seq || 0);
-    loadReview();
-    loadPlan();
-    if (S.status.root && S.ws.tab === 'files') loadFiles(true);
-    loadPreview();
-    refreshLiveAgents();
-    emit();
-  });
-}
-function refreshLiveAgents() {
-  return PDC.api('/api/agents').then((j) => {
-    if (j && j.ok && Array.isArray(j.agents)) {
-      S.liveAgents = j.agents.filter((a) => ['running', 'waiting_permission'].indexOf(a.state) >= 0);
-      emit();
-    }
-  }, () => {});
-}
-// The live event stream of the tab on screen (the default tab keeps the bare URL).
 function eventsUrl(seq) {
   const sid = S.activeSessionId && S.activeSessionId !== GUI_DEFAULT_SESSION
     ? 'session_id=' + encodeURIComponent(S.activeSessionId) + '&' : '';
   return '/events?' + sid + 'since=' + seq;
-}
-function connect(seq) {
-  if (es) { es.close(); es = null; }
-  const stream = new EventSource(eventsUrl(seq));
-  es = stream;
-  const on = (type, fn) => stream.addEventListener(type, (e) => fn(JSON.parse(e.data)));
-  on('msg_new', (e) => { addMsg(e.msg); emit(); });
-  on('msg_append', (e) => {
-    const m = S.msgs.find((x) => x.id === e.id);
-    if (!m) { refreshState(); return; }   // fell out of the local view
-    m.text += e.text; m.rev = (m.rev || 0) + 1; S.msgTick++;
-    emit();
-  });
-  on('msg_set', (e) => {
-    const i = S.msgs.findIndex((x) => x.id === e.id);
-    if (i < 0) { refreshState(); return; }
-    const prev = S.msgs[i];
-    const fields = { ...e.fields };
-    if (prev.role === 'assistant' && fields.role === 'stream') {
-      delete fields.role;                 // never undo a final promotion
-    }
-    S.msgs = S.msgs.slice();
-    S.msgs[i] = { ...prev, ...fields, rev: (prev.rev || 0) + 1 };
-    S.msgTick++; emit();
-  });
-  on('msgs_clear', () => { S.msgs = []; S.msgTick++; emit(); });
-  on('term', (e) => termFeed(e.text));
-  on('term_clear', () => { if (term) term.reset(''); });
-  on('usage', () => refreshState());
-  // Live RAM/VRAM pushed after evictions and finished jobs: the topbar chip
-  // follows model switches without waiting for its next poll.
-  on('hardware', (ev) => PDC.setMemory(ev.memory));
-  on('stream', (e) => {
-    // Live token deltas from the model. Append locally so the drawer moves
-    // several times a second without a /api/state round trip; the poll
-    // snapshot remains authoritative after a reconnect.
-    const j = S.status.job;
-    if (!j || (e && e.job != null && e.job !== j.id)) return;
-    if (e.delta_reasoning) {
-      j.live_reasoning = ((j.live_reasoning || '') + e.delta_reasoning).slice(-MAX_LIVE_DISPLAY);
-      j.reasoning_text = ((j.reasoning_text || '') + e.delta_reasoning).slice(-MAX_LIVE_DISPLAY);
-    }
-    if (e.delta_content) j.live_content = ((j.live_content || '') + e.delta_content).slice(-MAX_LIVE_DISPLAY);
-    if (e.phase) j.stream_phase = e.phase;
-    if (e.tokens != null) j.live_tokens = e.tokens;
-    if (e.tok_per_sec != null) j.live_tok_per_sec = e.tok_per_sec;
-    if (e.reasoning_ms != null) j.reasoning_ms = e.reasoning_ms;
-    j.live_updated = e.updated || Date.now() / 1000;
-    emit();
-  });
-  on('tool_timeline', (e) => {
-    const j = S.status.job;
-    if (!j || !e || !e.item || (e.job != null && e.job !== j.id)) return;
-    const tl = Array.isArray(j.tool_timeline) ? j.tool_timeline.slice() : [];
-    const idx = tl.findIndex((x) => x.id === e.item.id);
-    if (idx >= 0) tl[idx] = e.item;
-    else tl.push(e.item);
-    j.tool_timeline = tl.slice(-80);
-    emit();
-  });
-  on('subagent', (e) => {
-    const j = S.status.job;
-    if (!j || !e || !Array.isArray(e.subagents) || (e.job != null && e.job !== j.id)) return;
-    j.subagents = e.subagents.slice(-32);
-    emit();
-  });
-  on('security', (e) => {
-    if (e && e.message) PDC.toast(e.message);
-    refreshState();
-  });
-  // WP-4202B: run finished / failed / permission / budget (redacted server-side).
-  on('notify', (e) => {
-    if (!e || !e.title) return;
-    const isErr = e.event === 'failed' || e.event === 'budget';
-    PDC.toast(e.body ? e.title + ' \u2014 ' + e.body : e.title, isErr);
-    if (document.hidden) {
-      setTitleAttention(isErr || e.event === 'permission' ? '\u26A0' : '\u25CF');
-      fireWebNotification(e.title, e.body || '');
-    }
-  });
-  on('interleaved', (e) => {
-    // Live tool-call cards from the interleaved engine. Append locally so
-    // the Activity pane moves without a /api/state round trip; the poll
-    // snapshot remains authoritative after a reconnect.
-    const eng = S.status && S.status.engine;
-    if (eng && e && e.kind) {
-      eng.interleaved = (eng.interleaved || []).concat([e]).slice(-120);
-      emit();
-    }
-  });
-  // Auto-update: the check's notice and the upgrade run's start/end resync
-  // state; per-line subprocess output appends locally (like 'stream' does).
-  on('update', () => refreshState());
-  on('update_run', (e) => {
-    if (e && e.running) S.ui.updateRunHidden = false;  // a new run re-shows it
-    refreshState();
-  });
-  on('update_output', (e) => {
-    const r = S.status.update_run;
-    if (r && e && typeof e.line === 'string') {
-      r.output = ((r.output || '') + e.line + '\n').slice(-100000);
-      emit();
-    }
-  });
-  on('job', (e) => {
-    // A finished New job carries the project it created: adopt the workspace
-    // (path box, Task mode, session view) right here, then resync everything.
-    // The end event fires once per job, so even rebuilding the SAME folder
-    // drops the mode back to Task; lastNewRoot only dedupes the poll fallback.
-    if (e.state === 'end' && e.kind === 'new' && e.project_root) adoptNewProject(e.project_root);
-    refreshState();
-  });
-  on('permission', () => refreshState());         // a gated action is waiting
-  on('permission_decided', () => refreshState()); // someone answered it
-  on('queue_updated', () => refreshState());      // a queued prompt was added/edited/removed
-  // PLAN.md was created or a box was ticked: refresh the checklist now.
-  on('plan', () => loadPlan());
-  // Execution Trace Inspector: step/call/fold/verify/gate events extend the open
-  // hierarchy in place; the view is lazy, so these are no-ops until it loads.
-  ['step', 'call', 'fold', 'verify', 'gate_error', 'rate_limit_pause', 'finish'].forEach((t) => on(t, (e) => {
-    if (PDC.traceEvent) PDC.traceEvent(t, e);
-  }));
-  // Hosted rate limit: jobs.py emits rate_limit_pause (provider, reset_at,
-  // retry_after_s, auto_resume) when the run parks; rate_limit_resume clears it.
-  on('rate_limit_pause', (e) => {
-    const resetAt = Number(e.reset_at) || (Date.now() / 1000 + Number(e.retry_after_s || 0));
-    S.rateLimit = { provider: String(e.provider || ''), reset_at: resetAt,
-      auto_resume: !!e.auto_resume, jobId: S.status && S.status.job ? S.status.job.id : 0 };
-    emit();
-  });
-  on('rate_limit_resume', () => { S.rateLimit = null; emit(); });
-  ['status', 'review', 'review_done'].forEach((t) => on(t, () => refreshState()));
-  stream.addEventListener('resync', () => { stream.close(); es = null; loadSnapshot(); });
-  // GUI-03: a dropped SSE stream shows a clean "Disconnected — reconnecting…"
-  // banner instead of silently stalling; it clears as soon as the stream opens.
-  stream.onopen = () => { if (S.connLost) { S.connLost = false; emit(); } };
-  stream.onerror = () => { if (!S.connLost) { S.connLost = true; emit(); } };
 }
 
 // ---- GUI tabs: switch, open, close, sidebar (WP-5402) ----
@@ -1280,20 +867,18 @@ function switchGuiSession(sid, opts) {
     S.sessionScroll[prev] = msgs ? msgs.scrollTop : 0;
     persistSessionDrafts();
   }
-  if (es) { es.close(); es = null; }
-  sessionEpoch++;
+  if (RT.es) { RT.es.close(); RT.es = null; }
+  RT.sessionEpoch++;
   S.activeSessionId = next;
   try { sessionStorage.setItem('pedacito_active_session', next); } catch (e) {}
   S.ui.pendingProfile = null;
   S.peek = null;
-  peeked = '';
+  RT.peeked = '';
   S.msgs = []; S.msgTick++;
   S.rateLimit = null;
   S.pendingScroll = { sid: next, top: S.sessionScroll[next] || 0 };
   // GUI-03: load the fresh snapshot (which reconnects the SSE stream at the
-  // right seq) instead of `connect(0)` + `refreshState({full:true})` -- the old
-  // path replayed stale `notify` toasts, corrupted #term without term.reset(),
-  // and risked doubled `msg_append`.
+  // right seq) instead of `connect(0)` + `refreshState({ full: true });`
   loadSnapshot();
   requestAnimationFrame(() => {
     if (S.activeSessionId !== next) return;
@@ -1382,36 +967,15 @@ function SessionTabBar() {
     </div>`;
 }
 
-// ---- project ----
-function openProject(path, profile) {
-  if (!path) { PDC.toast('Enter a project folder (or use Browse).', true); return; }
-  PDC.api('/api/project', { path: path, profile: profile || '' }).then((j) => {
-    if (!j.ok) PDC.toast(j.detail || 'busy', true);
-    refreshState();
-  });
-}
-let peekTimer = 0, peeked = '';
-function peek(path) {                     // list profiles of a folder not yet
-  clearTimeout(peekTimer);                // opened (header only; no state change)
-  peekTimer = setTimeout(() => {
-    if (!path || path === peeked || path === S.status.root) return;
-    PDC.api('/api/peek', { path: path }).then((j) => {
-      if (!j.ok) return;
-      peeked = path;
-      S.peek = j;
-      emit();
-    });
-  }, 450);
-}
 async function switchProfile(name) {
-  const epoch = sessionEpoch;
+  const epoch = RT.sessionEpoch;
   const sid = S.activeSessionId || GUI_DEFAULT_SESSION;
   S.ui.pendingProfile = name;
   S.ui.switchingProfile = true;
   emit();
   try {
     const j = await PDC.api('/api/profile', { profile: name });
-    if (epoch !== sessionEpoch || sid !== (S.activeSessionId || GUI_DEFAULT_SESSION)) return;
+    if (epoch !== RT.sessionEpoch || sid !== (S.activeSessionId || GUI_DEFAULT_SESSION)) return;
     if (!j.ok) {
       S.ui.pendingProfile = null;
       PDC.toast(j.detail || 'could not switch profile', true);
@@ -1420,97 +984,25 @@ async function switchProfile(name) {
       PDC.toast('Profile: ' + (name || 'default'));
     }
   } catch (e) {
-    if (epoch === sessionEpoch) S.ui.pendingProfile = null;
+    if (epoch === RT.sessionEpoch) S.ui.pendingProfile = null;
     PDC.toast('Could not switch profile.', true);
   } finally {
-    // /api/profile is synchronous and never claims the job slot. Make that
-    // visible here too: no loading state may survive a profile switch.
     setBusy(false);
     S.ui.switchingProfile = false;
-    if (epoch === sessionEpoch) await refreshState();
+    if (epoch === RT.sessionEpoch) await refreshState();
     emit();
   }
 }
-function startNewProject() {
-  // One shared draft: the description typed in the composer follows into New.
-  const text = inputEl ? inputEl.value : (S.drafts[S.mode] || '');
-  S.drafts.new = text;
-  writeDraft(text);
-  S.mode = 'new';
-  if (!opt('new', 'project')) {
-    const s = S.status;
-    S.opts.new.project = s.suggested_new_project || '';
-  }
-  try { localStorage.setItem('pedacito_mode', 'new'); } catch (e) {}
-  S.ui.optsOpen = false;
-  emit();
-  setTimeout(() => { const el = $('input'); if (el) el.focus(); }, 30);
-}
-// Per-session profile/model override (WP-5403): switch ONLY the tab the page is
-// showing, without touching the saved config or any sibling tab. A hosted tab
-// can run alongside a local-GPU tab this way.
-function switchSessionProfile(name) {
-  const sid = S.activeSessionId;
-  PDC.api('/api/sessions/' + encodeURIComponent(sid) + '/profile',
-          { profile: name || '' }).then((j) => {
-    if (!j.ok) PDC.toast(j.detail || 'Could not switch this tab\u2019s profile.', true);
-    refreshState();
-  });
-}
-function buildIndex(summarise) {
-  PDC.api('/api/index', { summarise: summarise }).then((j) => {
-    if (!j.ok) PDC.toast(j.detail || 'busy', true);
-    else if (j.detail) PDC.toast(j.detail);   // synchronous empty-workspace reply
-    refreshState();
-  }).catch(() => PDC.toast('Could not reach the GUI server to build the index.', true));
-}
-function setAutoRoute(on) {           // topbar toggle -> user config + reload
-  PDC.api('/api/settings/set', { file: 'user', changes: { auto_route_specialties: !!on } })
-    .then((j) => {
-      if (!j.ok) { PDC.toast(j.detail || 'could not change Auto-delegate (specialist delegation)', true); return; }
-      PDC.toast(on ? 'Auto-delegate on: specialist delegation sends each task to the profile whose specialty fits.'
-                   : 'Auto-delegate off: specialist delegation is off; every task stays on the active profile.');
-      refreshState();
-    });
-}
-function setPostEditVerify(on) {      // topbar toggle -> user config + reload
-  const s = S.status || {};
-  let cmd = String(s.auto_verify || '').trim();
-  if (on && !cmd) cmd = String(s.detected_test_command || '').trim();
-  if (on && !cmd) {
-    // No runner is evident: leave auto_verify empty (the cheap gates still
-    // run) instead of writing a key that enables nothing.
-    emit();
-    PDC.toast('No test command detected, so auto_verify stays empty. Set test_command or auto_verify in config.toml; the syntax, static and contract gates and scoped impacted tests still run.', true);
-    return;
-  }
-  PDC.api('/api/settings/set', { file: 'user', changes: { auto_verify: on ? cmd : '' } })
-    .then((j) => {
-      if (!j.ok) { PDC.toast(j.detail || 'could not change post-edit verification', true); return; }
-      S.status.auto_verify = on ? cmd : '';
-      emit();
-      if (!on) {
-        PDC.toast('Post-edit verify off: auto_verify cleared. The syntax, static and contract gates still run on every edit.');
-      } else {
-        PDC.toast('Post-edit verify on: ' + cmd + ' runs after each Auto task; failures feed the repair rounds.');
-      }
-      refreshState();
-    });
-}
+
 const THINKING_LEVEL_FALLBACKS = {
-  default: 'Default',
-  off: 'Off',
-  on: 'On',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'xHigh',
+  default: 'Default', off: 'Off', on: 'On',
+  low: 'Low', medium: 'Medium', high: 'High', xhigh: 'xHigh',
 };
 function thinkingLevelLabel(level) {
   const key = String(level || '').trim().toLowerCase();
   return PDC.t('gui.thinking.level.' + key, null, THINKING_LEVEL_FALLBACKS[key] || key);
 }
-function setThinkingLevel(level) {    // topbar Thinking dropdown -> active session tab only
+function setThinkingLevel(level) {
   const sid = S.activeSessionId || GUI_DEFAULT_SESSION;
   PDC.api('/api/thinking', { level: level, session_id: sid, persist: false }).then((j) => {
     if (!j || !j.ok) {
@@ -1535,185 +1027,7 @@ function setThinkingLevel(level) {    // topbar Thinking dropdown -> active sess
     refreshState();
   });
 }
-function setReasoningEffort(level) {  // legacy API compatibility helper
-  PDC.api('/api/effort', { level: level }).then((j) => {
-    if (!j.ok) { PDC.toast(j.detail || 'could not set reasoning effort', true); return; }
-    S.status.reasoning_effort = j.reasoning_effort || level;
-    emit();
-    PDC.toast(level === 'default'
-      ? 'Reasoning effort: default (no reasoning_effort field is sent)'
-      : 'Reasoning effort: ' + level + ' (sent as reasoning_effort to local-moe and reasoning APIs)');
-  });
-}
 
-// ---- chat threads (the project's saved conversations) ----
-// Threads live in `.pedacito/gui/threads/`; the switcher in the Chat head
-// lists them, `+ New` starts another one without losing this one, and the
-// page resyncs after any switch (message ids restart per thread).
-function swapTranscript() {
-  S.msgs = [];
-  S.msgTick++;
-  emit();
-  refreshState();
-}
-function newThread() {
-  PDC.api('/api/threads/new', { profile: S.status.profile || '' }).then((j) => {
-    if (!j.ok) { PDC.toast(j.detail || 'could not start a new chat', true); return; }
-    swapTranscript();
-  });
-}
-function selectThread(id) {
-  if (!id || id === S.status.active_thread_id) return;
-  PDC.api('/api/threads/select', { id: id }).then((j) => {
-    if (!j.ok) { PDC.toast(j.detail || 'could not open that chat', true); return; }
-    swapTranscript();
-  });
-}
-function renameThread() {
-  const s = S.status;
-  if (!s.active_thread_id) { PDC.toast('There is no open conversation to rename.', true); return; }
-  const inp = h('input', { type: 'text', class: 'grow', value: s.thread_title || '',
-                            maxlength: '120', spellcheck: false, autocomplete: 'off',
-                            placeholder: 'a name for this conversation' });
-  const go = () => {
-    const t = (inp.value || '').trim();
-    if (!t) { PDC.toast('A conversation needs a name.', true); return; }
-    PDC.api('/api/threads/rename', { id: s.active_thread_id, title: t }).then((j) => {
-      if (!j.ok) { PDC.toast(j.detail || 'could not rename', true); return; }
-      PDC.toast('Conversation renamed to \u201c' + j.title + '\u201d.');
-      swapTranscript();                     // re-poll: list, status and titles refresh
-    });
-  };
-  const m = PDC.modal('Rename conversation', h('div', {},
-      inp,
-      h('div', { class: 'muted small-text', style: 'margin-top:8px',
-        text: 'Hand-picked names stick: neither the first message nor Clear chat will overwrite this one.' })),
-    [{ label: 'Cancel' }, { label: 'Rename', primary: true, onclick: go }],
-    { narrow: true });
-  inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); m.close(); go(); } });
-  setTimeout(() => { inp.focus(); inp.select(); }, 30);
-}
-function deleteCurrentThread() {
-  const s = S.status;
-  PDC.confirm('Delete \u201c' + (s.thread_title || 'this conversation') +
-              '\u201d?\n\nIts thread file under .pedacito/gui/threads/ is removed. This cannot be undone.',
-              'Delete', true).then((ok) => {
-    if (!ok) return;
-    PDC.api('/api/threads/delete', { id: s.active_thread_id }).then((j) => {
-      if (!j.ok) { PDC.toast(j.detail || 'could not delete', true); return; }
-      PDC.toast('Conversation deleted.');
-      swapTranscript();
-    });
-  });
-}
-
-// ---- run / stop / steer ----
-function planIsComplete() {
-  const p = S.plan || {};
-  const tasks = p.tasks || [];
-  return !!p.exists && tasks.length > 0
-    && tasks.every((t) => t.status !== 'todo');
-}
-function markPlanGenerating(payload) {
-  // A new Auto goal against a fully-ticked plan replaces it. Show that intent
-  // immediately; applyPlanPayload swaps in the new checklist the moment the
-  // planner writes it (before Task 1 begins).
-  if (!payload || payload.mode !== 'auto' || !planIsComplete()) return;
-  S.ui.planGenerating = true;
-  S.ui.planGenFrom = { path: S.plan.path || '', text: S.plan.text || '',
-                       mtime: S.plan.mtime || 0 };
-  emit();
-}
-PDC.startRun = (payload, path) => {
-  markPlanGenerating(payload);
-  return PDC.api(path || '/api/run', payload).then((j) => {
-    if (!j.ok) {
-      PDC.toast(j.detail || 'could not start', true);
-      if (!job()) { S.ui.planGenerating = false; S.ui.planGenFrom = null; }
-    }
-    refreshState();
-    return j;
-  }, (e) => {
-    if (!job()) { S.ui.planGenerating = false; S.ui.planGenFrom = null; }
-    throw e;
-  });
-};
-function stop() {
-  const j = S.status.job;
-  if (j && !j.cancelled) { j.cancelled = true; emit(); }
-  PDC.api('/api/stop', {}).then(refreshState);
-}
-
-// ---- How / Help -------------------------------------------------------------
-function askHow(query) {
-  query = (query || '').trim();
-  if (!query) return;
-  S.how.query = query;
-  S.how.loading = true;
-  S.how.error = '';
-  S.how.answer = null;
-  emit();
-  PDC.api('/api/how', { query: query, use_model: !!S.how.useModel }).then((j) => {
-    S.how.loading = false;
-    if (j._status !== 200 || !j.ok) {
-      S.how.error = j.detail || 'Could not build a help answer.';
-    } else {
-      S.how.answer = j;
-    }
-    emit();
-  }, () => {
-    S.how.loading = false;
-    S.how.error = 'The GUI server did not answer.';
-    emit();
-  });
-}
-// ---- /btw side question -----------------------------------------------------
-// POST /api/btw answers from a copy of the transcript; the reply stays in this
-// overlay. A reply that lands while the overlay is collapsed raises the unread
-// dot on the composer's /btw button.
-function askBtw(question) {
-  question = (question || '').trim();
-  if (!question) return;
-  S.btw.open = true;
-  S.btw.unread = false;
-  S.btw.busy = true;
-  S.btw.query = question;
-  S.btw.answer = null;
-  S.btw.error = '';
-  emit();
-  const landed = () => { if (!S.btw.open) S.btw.unread = true; };
-  PDC.api('/api/btw', { question: question }).then((j) => {
-    S.btw.busy = false;
-    if (j._status !== 200 || !j.ok) {
-      S.btw.error = j.error || j.detail || 'The side question failed.';
-    } else {
-      S.btw.answer = j;
-    }
-    landed();
-    emit();
-  }, () => {
-    S.btw.busy = false;
-    S.btw.error = 'The GUI server did not answer.';
-    landed();
-    emit();
-  });
-}
-function btwToggle() {
-  S.btw.open = !S.btw.open;
-  if (S.btw.open) S.btw.unread = false;
-  emit();
-}
-function btwClose() {
-  S.btw.open = false;
-  emit();
-}
-function btwClear() {
-  S.btw = { open: false, unread: false, busy: false, query: '', answer: null, error: '' };
-  emit();
-}
-// The ? Help drawer is not part of the coding thread: clearing it resets only
-// the drawer's own answer state and never POSTs /api/clear or touches the
-// composer draft.
 function clearHow() {
   S.how.query = '';
   S.how.answer = null;
@@ -1722,9 +1036,6 @@ function clearHow() {
   S.how.draft = '';
   emit();
 }
-function helpOpen() { S.howDrawer.open = true; emit(); }
-function helpClose() { S.howDrawer.open = false; emit(); }
-function helpToggle() { if (S.howDrawer.open) helpClose(); else helpOpen(); }
 function copyText(text) {
   const done = () => PDC.toast('Copied to the clipboard.');
   if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1744,109 +1055,6 @@ function openSetting(name) {
   callSettings({ tab: 'all', search: name });
 }
 
-// ---- Task-vs-Auto suitability: live banner + pre-run choice ------------------
-// While Auto is selected, a debounced POST /api/mode-check classifies the
-// draft (the same deterministic helper the CLI/TUI nudge uses). A mismatch
-// shows a clickable banner; clicking Run on a mismatched prompt opens the
-// "Run as a single-pass Task instead?" confirmation unless the user already
-// chose "Continue with Auto" for this exact draft.
-let modeCheckTimer = 0;
-function scheduleModeCheck(text) {
-  clearTimeout(modeCheckTimer);
-  const trimmed = (text || '').trim();
-  if (S.ui.modeConfirm && S.ui.modeConfirm.text !== trimmed) {
-    S.ui.modeConfirm = null;               // editing the draft drops the choice
-    emit();
-  }
-  if (S.mode !== 'auto' || !trimmed) {
-    if (S.ui.modeCheck) { S.ui.modeCheck = null; emit(); }
-    return;
-  }
-  modeCheckTimer = setTimeout(() => {
-    PDC.api('/api/mode-check', { text: trimmed, mode: 'auto' }).then((j) => {
-      if (S.mode !== 'auto' || (S.drafts.auto || '').trim() !== trimmed) return;
-      S.ui.modeCheck = { text: trimmed, mismatch: !!j.mismatch,
-                         reason: j.reason || '' };
-      if (!j.mismatch) S.ui.autoAck = null;
-      emit();
-    }, () => {});
-  }, 350);
-}
-function carryDraftToTask() {
-  const text = S.drafts.auto || '';
-  S.drafts.task = text;
-  S.drafts.auto = '';
-  S.ui.modeCheck = null; S.ui.modeConfirm = null; S.ui.autoAck = null;
-  S.mode = 'task';
-  try { localStorage.setItem('pedacito_mode', 'task'); } catch (e) {}
-  writeDraft(text);
-  if (inputEl) inputEl.value = text;
-  emit();
-}
-function switchToTaskMode() { carryDraftToTask(); }
-function runAsTaskFromConfirm() {
-  const text = S.ui.modeConfirm ? S.ui.modeConfirm.text : (S.drafts.auto || '');
-  S.drafts.auto = text;
-  carryDraftToTask();
-  send();                                  // runs immediately in Task mode
-}
-function runAutoAnyway() {
-  S.ui.autoAck = S.ui.modeConfirm ? S.ui.modeConfirm.text : (S.drafts.auto || '').trim();
-  S.ui.modeConfirm = null;
-  emit();
-  send(true);                              // POST /api/auto with force_auto
-}
-
-// ---- Non-blocking secret guard: preflight + 3-way choice --------------------
-// Before a request can leave for an external provider, POST /api/security/scan
-// returns only masked findings. Localhost/LAN endpoints never ask. The user
-// gets exactly the three choices the warning promises: acknowledge, redact,
-// or cancel. Acknowledged fingerprints persist server-side.
-function askSecurityChoice(scan) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
-    const rows = (scan.findings || []).map((f) => h('li', {
-      key: f.fingerprint, class: 'security-row'
-    },
-      h('code', { text: f.file + ':' + f.line }),
-      h('span', { class: 'mask', text: '[' + f.kind + '] ' + f.masked_preview })));
-    const body = h('div', {},
-      h('p', { class: 'muted', style: 'margin-top:0',
-        text: 'These credentials are about to be sent to ' +
-          (scan.provider || 'an external provider') + ':' }),
-      h('ul', { class: 'security-list' }, rows),
-      h('p', { class: 'muted', text: 'Acknowledge & Send As-Is keeps the request unchanged and will not ask again for these keys. Redact Secrets & Send replaces each with <REDACTED_SECRET>.' }));
-    PDC.modal('Secrets detected in this request', body, [
-      { label: 'Cancel', onclick: () => done(null) },
-      { label: 'Redact Secrets & Send', primary: true, onclick: () => done('redact') },
-      { label: 'Acknowledge & Send As-Is', onclick: () => done('ack') }
-    ], { wide: true, onClose: () => done(null) });
-  });
-}
-
-async function securityPreflight(body) {
-  let scan = null;
-  try {
-    scan = await PDC.api('/api/security/scan', {
-      text: body.text || '', mode: body.mode || '',
-      attachments: (body.attachments || [])
-        .filter((a) => a && a.kind !== 'image')
-        .map((a) => ({ name: a.name, text: a.text }))
-    });
-  } catch (e) { return { send: true, choice: '' }; }
-  if (!scan || !scan.needs_confirmation) return { send: true, choice: '' };
-  const choice = await askSecurityChoice(scan);
-  if (!choice) return { send: false, choice: '' };
-  if (choice === 'ack') {
-    // Persist the prompt's fingerprints immediately: an acknowledged key
-    // must not be raised again, even if this run is interrupted.
-    const fps = (scan.findings || []).map((f) => f.fingerprint);
-    if (fps.length) PDC.api('/api/security/ack', { fingerprints: fps }).catch(() => {});
-  }
-  return { send: true, choice: choice };
-}
-
 async function send(forceAuto) {
   const s = S.status, j = s.job;
   const text = (S.drafts[S.mode] || '').trim();
@@ -1861,8 +1069,6 @@ async function send(forceAuto) {
     else askBtw(arg);
     return;
   }
-  // /how <question> opens the ephemeral ? Help drawer. It never enters the
-  // transcript, so the composer draft is the only thing it clears.
   const howCmd = /^\/how(?:\s+([\s\S]*))?$/i.exec(text);
   if (howCmd) {
     S.drafts[S.mode] = '';
@@ -1884,7 +1090,6 @@ async function send(forceAuto) {
     return;
   }
   if (!text && !S.attachments.length && !(S.mode === 'auto' && opt('auto', 'plan_file'))) { PDC.toast('Type something first.', true); return; }
-  // Ask works with no project (the scratchpad); task/edit and auto need one.
   const needsProject = S.mode !== 'new' && S.mode !== 'explain' && S.mode !== 'how';
   if (needsProject && !s.root) { PDC.toast('Open a project first.', true); return; }
   if (needsProject && !s.has_index) { PDC.toast('Build the index first.', true); return; }
@@ -1893,38 +1098,25 @@ async function send(forceAuto) {
   }
   const body = { mode: MODES[S.mode].run, text: text, attachments: S.attachments.slice() };
   OPTS[S.mode].forEach((d) => { body[d.k] = opt(S.mode, d.k); });
-  // Explicit context pins from the `@` picker ride as a request-level list so
-  // they survive edits to the prompt text. Prompt @mentions are parsed again
-  // server-side; duplicates collapse there.
   if (S.pinned.length && (S.mode === 'task' || S.mode === 'auto'
                           || S.mode === 'explain' || S.mode === 'auto-route'
                           || S.mode === 'plan')) {
     body.pinned = S.pinned.map((p) => p.insert || p.label)
       .filter(Boolean).map((s) => String(s).replace(/^@/, ''));
   }
-  // The ✨ toggle forces Creative mode for this run; when off, the agent
-  // still auto-detects design/UI tasks (creative_auto).
   if (S.mode === 'task' || S.mode === 'auto' || S.mode === 'new'
       || S.mode === 'auto-route') body.creative = !!S.creative;
-  // Split-stage hybrid: the architect's model rides along from the selected
-  // profile; with the toggle off both architect fields clear so a previous
-  // run's planner never leaks into this one.
   if (S.mode === 'task') {
     const ap = body.hybrid ? (body.architect_provider || s.architect_provider || '') : '';
     if (body.hybrid && !ap) { PDC.toast('Pick an Architect profile in Options first.', true); return; }
     body.architect_provider = ap;
     body.architect_model = ap ? ((s.profile_models || {})[ap] || '') : '';
   }
-  // Send the topbar's model selection explicitly so a no-project New/Ask uses
-  // the profile the user just picked, even before /api/state catches up.
   body.profile = S.ui.pendingProfile !== null ? S.ui.pendingProfile : (s.profile || '');
   if (S.mode === 'plan') { body.plan_only = true; body.apply = false; }
   if (S.mode === 'auto') {
     body.plan_only = !!body.plan_only;
-    body.apply = !body.plan_only;      // Auto applies unless Plan only is ticked
-    // Pre-run choice: a single-pass-looking prompt gets the Task-vs-Auto
-    // confirmation before the multi-step loop starts (skip it when the user
-    // already chose "Continue with Auto", forced Auto, or just wants a plan).
+    body.apply = !body.plan_only;
     if (!body.plan_only && !forceAuto && S.ui.autoAck !== text) {
       let mc = S.ui.modeCheck;
       if (!mc || mc.text !== text) {
@@ -1942,15 +1134,10 @@ async function send(forceAuto) {
     }
     if (forceAuto) body.force_auto = true;
   }
-  // Outbound secret preflight (external providers only): acknowledge, redact
-  // or cancel before any bytes leave the machine. Local endpoints skip it.
   const pre = await securityPreflight(body);
   if (!pre.send) return;
   if (pre.choice === 'ack') body.acknowledge_secrets = true;
   else if (pre.choice === 'redact') body.redact_secrets = true;
-  // "Run Auto Anyway" addresses the Auto alias directly with force_auto:true.
-  // Pill modes with a text prompt go through the unified POST /api/chat with
-  // the pill's mode; New Project and attachment-only runs keep /api/run.
   const viaChat = !!text && S.mode !== 'new' && !(S.mode === 'auto' && forceAuto);
   if (viaChat) { body.prompt = text; body.mode = MODES[S.mode].api; }
   const starter = (S.mode === 'auto' && forceAuto)
@@ -1959,13 +1146,9 @@ async function send(forceAuto) {
         refreshState();
         return j;
       })
-    : PDC.startRun(body, viaChat ? '/api/chat' : '/api/run');
+    : startRun(body, viaChat ? '/api/chat' : '/api/run');
   starter.then((r) => {
     if (r.ok) {
-      // A real New build switches the workspace on the server IMMEDIATELY
-      // (before scaffolding): follow it now -- path box + state resync -- so
-      // the build's progress streams into the new project's session, and
-      // reset the one-shot Complex checkbox (it never carries to a next run).
       if (S.mode === 'new' && body.build !== 'preview') {
         const el = document.getElementById('path');
         if (el && document.activeElement !== el) el.value = body.project;
@@ -1982,146 +1165,26 @@ async function send(forceAuto) {
   });
 }
 
-
 // ---- review (staged diff) ----
-// Hunk-level selection: S.hsel[rel] is an array of accepted hunk indices
-// when only part of a file is accepted; absent/null means "all hunks".
-// S.sel[rel] stays the file-level switch (false = the file is dropped).
-
-// ---- workspace panel (files / backups / logs) ----
-function loadFiles(force) {
-  if (!S.status.root) { S.ws.files = []; S.ws.indexed = []; return Promise.resolve(); }
-  if (!force && S.ws.sig === (S.status.files_sig || '')) { emit(); return Promise.resolve(); }
-  S.ws.loading = true; emit();
-  return PDC.api('/api/files').then((j) => {
-    S.ws.loading = false;
-    if (j._status !== 200 || !Array.isArray(j.files)) { emit(); return; }
-    S.ws.files = j.files;
-    S.ws.indexed = j.indexed || [];
-    S.ws.indexedSet = new Set(S.ws.indexed);
-    S.ws.sig = j.sig || '';
-    S.ws.truncated = !!j.truncated;
-    emit();
-  }, () => { S.ws.loading = false; emit(); });
-}
-function loadBackups(force) {
-  if (!S.status.root) { S.ws.backups = []; emit(); return Promise.resolve(); }
-  if (!force && S.ws.backups.length && Date.now() - S.ws.backupsAt < 4000) return Promise.resolve();
-  return PDC.api('/api/backups').then((j) => {
-    if (j._status === 200) { S.ws.backups = j.backups || []; S.ws.backupsAt = Date.now(); }
-    emit();
-  }, () => {});
-}
-// ---- live preview (project HTML framed read-only from /preview/) ----
-function previewSrc(page, rev) {
-  return '/preview/' + String(page).split('/').map(encodeURIComponent).join('/')
-    + '?v=' + rev;                       // cache-buster: refresh must reload
-}
-function loadPreview(force) {
-  if (!S.status.root) {
-    if (S.ws.pages.length || S.ws.page) { S.ws.pages = []; S.ws.page = ''; emit(); }
-    return Promise.resolve();
-  }
-  return PDC.api('/api/preview').then((j) => {
-    if (j._status !== 200 || !Array.isArray(j.files)) return;
-    S.ws.pages = j.files;
-    if (!j.files.length) { S.ws.page = ''; emit(); return; }
-    let page = S.ws.page;
-    if (!page || j.files.indexOf(page) < 0) {
-      let saved = '';
-      try { saved = localStorage.getItem('pedacito_preview_page') || ''; } catch (e) {}
-      page = j.files.indexOf(saved) >= 0 ? saved
-        : (j.files.indexOf('index.html') >= 0 ? 'index.html' : j.files[0]);
-    }
-    const changed = page !== S.ws.page;
-    S.ws.page = page;
-    if (force || changed) S.ws.previewRev++;
-    emit();
-  }, () => {});
-}
-function setPreviewPage(p) {
-  S.ws.page = p;
-  try { localStorage.setItem('pedacito_preview_page', p); } catch (e) {}
-  emit();
-}
 function openPreviewTab() {
-  if (S.ws.page) window.open(previewSrc(S.ws.page, S.ws.previewRev), '_blank', 'noopener,noreferrer');
+  if (S.ws.page) window.open('/preview/' + String(S.ws.page).split('/').map(encodeURIComponent).join('/') + '?v=' + S.ws.previewRev, '_blank', 'noopener,noreferrer');
 }
 
-// ---- live runner: delegated to views/runner_drawer.js ----
-function setPromptDraft(text, mode) {
-  if (mode) S.mode = mode;
-  S.drafts[S.mode] = text;
-  writeDraft(text);
-  try { localStorage.setItem('pedacito_mode', S.mode); } catch (e) {}
-  emit();
-  setTimeout(() => {
-    if (inputEl) {
-      inputEl.value = text;
-      inputEl.focus();
-      inputEl.selectionStart = inputEl.selectionEnd = text.length;
-    }
-  }, 30);
-}
-
-// ---- time-travel checkpoints ----
-
-
+PDC.startRun = startRun;
 PDC.openWsTab = (t) => setWsTab(t);
 PDC.enterTaskMode = () => {
   S.mode = 'task';
   try { localStorage.setItem('pedacito_mode', 'task'); } catch (e) {}
   emit();
 };
-function setWsTab(t) {
-  if (S.ws.tab === t && !S.ui.wsCollapsed) {      // the tab already showing:
-    if (t === 'files') loadFiles(true);           // click again = rescan
-    else if (t === 'backups') loadBackups(true);
-    else if (t === 'preview') loadPreview(true);  // click again = reload page
-    else if (t === 'runner') { loadRunnerTargets(true); S.ws.runRev++; emit(); }
-    else if (t === 'prompt') loadPromptReport(true);
-    else if (t === 'trace') { loadTraceView(); if (PDC.traceRefresh) PDC.traceRefresh(); }
-    return;
-  }
-  S.ws.tab = t;
-  S.ui.wsCollapsed = false;
-  try { localStorage.setItem('pedacito_ws_tab', t); } catch (e) {}
-  if (t === 'files') loadFiles();
-  if (t === 'backups') loadBackups();
-  if (t === 'preview') loadPreview();
-  if (t === 'runner') loadRunnerTargets(true);
-  if (t === 'prompt') loadPromptReport();
-  if (t === 'trace') loadTraceView();
-  if (t === 'logs' && term) { term.follow = S.ui.termFollow; term.schedule(); }
-  emit();
-}
-function fmtTime(t) {
-  return t ? new Date(t * 1000).toLocaleString() : '';
-}
-function restoreBackup(name) {
-  if (!name) { PDC.toast('There is no backup snapshot to restore.', true); return; }
-  PDC.confirm('Restore \u201c' + name + '\u201d?\n\nCopies the snapshot back over the working tree. Files changed since then are overwritten; files created since stay on disk.',
-    'Restore', true).then((ok) => {
-      if (!ok) return;
-      PDC.api('/api/restore', { snapshot: name }).then((j) => {
-        PDC.toast(j.detail || (j.ok ? 'restored' : 'failed'), !j.ok);
-        refreshState(); loadFiles(true); loadBackups(true);
-      });
-    });
-}
-
-// ---- plan ----
 PDC.applyPlanPayload = applyPlanPayload;
-
-// ---- prompt budget inspector (read-only provenance) ----
 PDC.loadPromptReport = loadPromptReport;
 PDC.runPlan = function () {
   const info = S.plan || {};
   if (!info.exists) { PDC.toast('There is no plan to run yet.', true); return; }
   PDC.api('/api/plan/execute', {}).then((j) => {
     if (!j.ok) {
-      PDC.toast(j.detail || PDC.t(
-        'gui.plan.execute_error', null, 'Could not execute the plan.'), true);
+      PDC.toast(j.detail || PDC.t('gui.plan.execute_error', null, 'Could not execute the plan.'), true);
       return;
     }
     PDC.toast(PDC.t('gui.plan.execute_started', null, 'Executing reviewed plan.'));
@@ -2132,9 +1195,6 @@ PDC.runPlan = function () {
 // ---- menu actions ----
 function checkModel() { PDC.api('/api/check_model', {}).then(refreshState); }
 
-// Quick-calibrate the profile shown in the header from the top bar. Same
-// endpoint and wording as the Settings -> Model discovery card button.
-// Hosted provider profiles are refused: calibration is local-only.
 function calibrateProfile(name) {
   if (!name) { PDC.toast('No active profile to calibrate.', true); return; }
   const cal = (S.status.calibration || {})[name] || {};
@@ -2160,25 +1220,14 @@ function calibrateProfile(name) {
   });
 }
 
-// Calibrate Multiple lives in settings.js (it owns the settings payload); load
-// that module on demand, exactly like the Settings dialog itself.
 function calibrateAllProfiles() {
   if (PDC.calibrateAll) { PDC.calibrateAll(); return; }
   settingsPromise.then(() => { if (PDC.calibrateAll) PDC.calibrateAll(); });
 }
 
 PDC.openBenchmarks = openBenchmarks;
-
-// ------------------------------------------------------------------- arena ---
-// The 2-model sandbox arena: one prompt, two contestants, each in an isolated
-// copy of the workspace. The scorecard compares their diffs side by side; an
-// Apply button adopts the winner between two checkpoints (undoable).
 PDC.openArena = openArena;
 
-// The eleven CSS-native gui_theme schemes (config.py's closed enum). Each has
-// a full crafted palette block in app.css -- ansi colors, terminal, code and
-// diff surfaces included -- and paints via the data-theme attribute. The
-// engine's inline ten-token derivation must never overpaint them.
 const CSS_SCHEMES = ['slate', 'light', 'daylight', 'nord', 'midnight',
   'jazz_solo', 'trapper_keeper', 'memphis_arcade', 'windbreaker',
   'high_contrast_dark', 'high_contrast_light'];
@@ -2197,17 +1246,10 @@ const CSS_SCHEME_META = {
 };
 function isCssScheme(name) { return CSS_SCHEMES.indexOf(name) >= 0; }
 
-// The GUI colorscheme. The browser always gets it at once (localStorage, so
-// theme.js can apply it before first paint); `userPick` additionally persists
-// it as gui_theme in the user config through /api/settings/theme — purely
-// cosmetic, so the project is never reloaded for it. If the write fails (no
-// user config file yet, server gone), the choice stays browser-local.
 let lastServerTheme = null;
 let lastServerHighContrast = null;
 function applyTheme(t, userPick) {
   if (!t) return;
-  // A CSS-native scheme is taking over: drop any engine inline tokens and
-  // cache so the crafted app.css block paints -- and survives the next reload.
   clearThemeTokens();
   if (t === 'slate') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme', t);
@@ -2223,99 +1265,13 @@ function applyTheme(t, userPick) {
     } else PDC.toast('Theme kept in this browser (config not written): ' + ((j && j.detail) || 'server error'), true);
   }).catch(() => PDC.toast('Theme kept in this browser (server unreachable).', true));
 }
-// ----------------------------------------------------- unified theme engine ---
-// The ten-token schema in pedacito/themes.py drives every CSS variable below.
-// Presets and user palettes arrive from /api/themes; the modal edits a local
-// draft and applies it live before anything is saved.
-const THEME_FIELDS = [
-  ['bg', 'Background'], ['surface', 'Surface'],
-  ['surface_alt', 'Surface alt'], ['text', 'Text'], ['muted', 'Muted text'],
-  ['accent', 'Accent'], ['border', 'Border'], ['success', 'Success'],
-  ['warning', 'Warning'], ['danger', 'Danger'],
-];
-const THEME_TOKEN_KEYS = THEME_FIELDS.map((f) => f[0]);
 
-function themeContrast(hex) {
-  const raw = String(hex || '').replace('#', '');
-  if (raw.length !== 6) return '#ffffff';
-  const r = parseInt(raw.slice(0, 2), 16);
-  const g = parseInt(raw.slice(2, 4), 16);
-  const b = parseInt(raw.slice(4, 6), 16);
-  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.55
-    ? '#111111' : '#ffffff';
-}
-
-function themeCssProperties(t) {
-  const mix = (a, b, pct) => 'color-mix(in srgb, ' + a + ' ' + pct + '%, ' + b + ')';
-  return {
-    '--bg': t.bg, '--surface': t.surface, '--surface-alt': t.surface_alt,
-    '--text': t.text, '--muted': t.muted, '--accent': t.accent,
-    '--border': t.border, '--success': t.success, '--warning': t.warning,
-    '--danger': t.danger,
-    '--panel': t.surface, '--panel2': t.surface_alt, '--panel3': t.surface_alt,
-    '--line': t.border, '--line2': t.border, '--soft': t.surface_alt,
-    '--ok': t.success, '--err': t.danger, '--warn': t.warning,
-    '--accent-soft': mix(t.accent, t.surface, 22),
-    '--accent-fg': themeContrast(t.accent),
-    '--danger-fg': themeContrast(t.danger),
-    '--add-bg': t.success, '--del-bg': t.danger,
-    '--term-bg': t.bg, '--term-text': t.text, '--code-bg': t.surface,
-    '--ansi-0': t.muted, '--ansi-1': t.danger, '--ansi-2': t.success,
-    '--ansi-3': t.warning, '--ansi-4': t.accent, '--ansi-5': t.accent,
-    '--ansi-6': t.accent, '--ansi-7': t.text,
-  };
-}
-
-function applyThemeTokens(tokens, name) {
-  if (!tokens) return;
-  const css = themeCssProperties(tokens);
-  const root = document.documentElement;
-  Object.keys(css).forEach((key) => {
-    if (css[key]) root.style.setProperty(key, css[key]);
-  });
-  root.style.colorScheme = themeContrast(tokens.bg) === '#111111' ? 'light' : 'dark';
-  document.documentElement.dataset.themeName = name || '';
-  const btn = $('themeBtn');
-  if (btn && name) btn.title = 'theme: ' + name + ' \u2014 open the Theme Manager';
-  try {
-    localStorage.setItem('pedacito_theme_tokens', JSON.stringify(tokens));
-    localStorage.setItem('pedacito_theme_css', JSON.stringify(css));
-    localStorage.setItem('pedacito_theme_name', name || '');
-  } catch (err) {}
-}
-
-function clearThemeTokens() {
-  const root = document.documentElement;
-  Object.keys(themeCssProperties({
-    bg: '#000000', surface: '#000000', surface_alt: '#000000',
-    text: '#000000', muted: '#000000', accent: '#000000',
-    border: '#000000', success: '#000000', warning: '#000000',
-    danger: '#000000',
-  })).forEach((key) => root.style.removeProperty(key));
-  root.style.colorScheme = '';
-  try {
-    localStorage.removeItem('pedacito_theme_tokens');
-    localStorage.removeItem('pedacito_theme_css');
-    localStorage.removeItem('pedacito_theme_name');
-  } catch (err) {}
-}
-
-// Resolve which palette the GUI paints. gui_theme (config) is the source of
-// truth for the nine CSS-native schemes: an explicit browser marker, or the
-// server-injected data-theme attribute when no marker exists, wins over
-// whatever palette sits in themes.json -- the engine must not flatten a
-// crafted scheme into its ten-token derivation. `explicitEngine` marks a
-// Theme Manager pick/save/delete, which always switches to the engine palette.
 function applyThemePayload(payload, explicitEngine) {
   if (!payload || !payload.themes) return;
   paintThemePayload(payload, explicitEngine);
   applyHighContrast(payload);
 }
 
-// The universal high-contrast mode (WCAG AAA). The server computes the
-// transformed ten tokens for the active palette; they are laid over whatever
-// paint the palette chose, so CSS-native schemes get the same treatment.
-// Off means the attribute and the overlay are both removed.
 function applyHighContrast(payload) {
   const root = document.documentElement;
   if (!payload.high_contrast) {
@@ -2350,13 +1306,7 @@ function paintThemePayload(payload, explicitEngine) {
       return;
     }
   }
-  // Engine-native: an explicit Theme Manager pick, or no CSS preference
-  // anywhere. The built-in presets ARE the nine crafted gui_theme schemes,
-  // so let their app.css blocks paint the full palette instead of the
-  // flattened token derivation; only custom palettes use inline tokens.
   if (isCssScheme(active)) {
-    // A CSS-native selection paints the saved gui_theme, the same scheme the
-    // Theme Manager labels Active, unless an explicit engine pick says otherwise.
     const css = (!explicitEngine && isCssScheme(payload.gui_theme)) ? payload.gui_theme : active;
     clearThemeTokens();
     if (css === 'slate') document.documentElement.removeAttribute('data-theme');
@@ -2378,8 +1328,6 @@ function loadActiveTheme() {
   }).catch(() => null);
 }
 
-// Turn the universal high-contrast mode on or off (config + shared themes.json
-// flag, via the server), repaint, and resync the state poll.
 function setHighContrast(on) {
   return PDC.api('/api/themes/high-contrast', { on: !!on }).then((j) => {
     if (j && j.ok) {
@@ -2392,24 +1340,7 @@ function setHighContrast(on) {
 }
 PDC.setHighContrast = setHighContrast;
 
-function expandThemeHex(value) {
-  let text = String(value || '').trim();
-  if (!text.startsWith('#')) text = '#' + text;
-  if (/^#[0-9a-f]{3}$/i.test(text)) {
-    text = '#' + text.slice(1).split('').map((c) => c + c).join('');
-  }
-  return /^#[0-9a-f]{6}$/i.test(text) ? text.toLowerCase() : null;
-}
-
-function openThemeManager() {
-  PDC.api('/api/themes').then((j) => {
-    if (!j || !j.ok) {
-      PDC.toast('Could not load themes: ' + ((j && j.detail) || 'server error'), true);
-      return;
-    }
-    showThemeManager(j);
-  }).catch(() => PDC.toast('Could not load themes (server unreachable).', true));
-}
+function openThemeManager() { openThemeManagerModal(showThemeManager); }
 
 function showThemeManager(initial) {
   let marker0 = '';
@@ -2422,45 +1353,22 @@ function showThemeManager(initial) {
     project: initial.project_theme || null,
     draft: { ...(initial.themes[initial.active_theme] || {}) },
     cssSchemes: initial.css_schemes || [],
-    // Which family the GUI currently paints: a CSS-native gui_theme scheme
-    // (crafted app.css block) or an engine palette (inline ten tokens).
     mode: isCssScheme(marker0) ? 'css'
       : (marker0 ? 'engine'
         : (isCssScheme(attr0) ? 'css'
           : (isCssScheme(initial.active_theme) ? 'css' : 'engine'))),
     cssActive: '',
+    selected: initial.active_theme,
   };
-  // gui_theme (the server's saved scheme) labels the CSS-native Active pill.
   st.cssActive = st.mode === 'css'
     ? (isCssScheme(initial.gui_theme) ? initial.gui_theme
       : (marker0 || attr0 || initial.active_theme || 'slate')) : '';
-  const grid = h('div', { class: 'theme-grid', id: 'themeGrid' });
-  const editor = h('div', { class: 'theme-editor' });
-  const status = h('div', { class: 'theme-status', id: 'themeStatus' });
-  const nameInp = h('input', { type: 'text', class: 'theme-name',
-    id: 'themeName', placeholder: 'custom theme name', spellcheck: 'false',
-    autocomplete: 'off' });
-  const rows = {};
-  let selected = st.active;
 
-  const say = (text, tone) => {
-    status.textContent = text || '';
-    status.className = 'theme-status' + (tone ? ' ' + tone : '');
-  };
-  const preview = () => applyThemeTokens(st.draft, nameInp.value.trim() || selected);
-
-  function syncInputs(tokens) {
-    THEME_FIELDS.forEach(([key]) => {
-      if (!rows[key]) return;
-      rows[key].color.value = tokens[key] || '#000000';
-      rows[key].text.value = tokens[key] || '';
-    });
-  }
-
-  function renderGrid() {
+  let ui = null;
+  function renderGrid(gridEl) {
+    const grid = gridEl || (ui && ui.grid);
+    if (!grid) return;
     clear(grid);
-    // The nine crafted gui_theme schemes first: they paint their full app.css
-    // palette and persist as gui_theme, exactly like the Settings enum.
     st.cssSchemes.forEach((name) => {
       const meta = CSS_SCHEME_META[name] || {};
       const sw = h('span', { class: 'sw',
@@ -2474,8 +1382,6 @@ function showThemeManager(initial) {
       }, sw, h('span', { text: meta.label || name })));
     });
     const custom = Object.keys(st.themes).filter((n) => !st.builtin.has(n)).sort();
-    // The built-in presets are the crafted schemes above -- one pill each,
-    // not a second engine pill for the same name.
     const names = Array.from(st.builtin)
       .filter((n) => st.cssSchemes.indexOf(n) < 0).concat(custom);
     names.forEach((name) => {
@@ -2495,35 +1401,28 @@ function showThemeManager(initial) {
   }
 
   function selectCssScheme(name) {
-    // applyTheme clears the engine tokens, paints the crafted CSS block and
-    // persists gui_theme through /api/settings/theme (browser-local fallback).
     applyTheme(name, true);
     st.mode = 'css';
     st.cssActive = name;
     renderGrid();
-    say('Active: ' + ((CSS_SCHEME_META[name] || {}).label || name), 'ok');
-    // applyTheme() wiped the inline high-contrast tokens. When WCAG AAA mode
-    // is on (data-high-contrast="true", matching the checked checkbox), fetch
-    // the shared theme payload and re-apply the transformed tokens for the
-    // just-painted scheme, so re-clicking (or switching) a theme name never
-    // silently turns high contrast off.
+    ui.say('Active: ' + ((CSS_SCHEME_META[name] || {}).label || name), 'ok');
     if (document.documentElement.getAttribute('data-high-contrast') === 'true') {
       loadActiveTheme();
     }
   }
 
   function selectTheme(name) {
-    say('Switching to ' + name + '\u2026');
+    ui.say('Switching to ' + name + '\u2026');
     PDC.api('/api/themes/select', { name }).then((j) => {
-      if (!j || !j.ok) { say((j && j.detail) || 'Could not switch theme.', 'err'); return; }
+      if (!j || !j.ok) { ui.say((j && j.detail) || 'Could not switch theme.', 'err'); return; }
       st.themes = j.themes || st.themes;
       st.builtin = new Set(j.builtin_names || []);
       st.active = j.active_theme;
       st.project = j.project_theme || null;
-      selected = st.active;
-      st.draft = { ...(st.themes[selected] || {}) };
-      nameInp.value = st.builtin.has(selected) ? '' : selected;
-      syncInputs(st.draft);
+      st.selected = st.active;
+      st.draft = { ...(st.themes[st.selected] || {}) };
+      ui.nameInp.value = st.builtin.has(st.selected) ? '' : st.selected;
+      ui.syncInputs(st.draft);
       applyThemePayload(j, true);
       if (isCssScheme(st.active)) {
         lastServerTheme = j.gui_theme || st.active;
@@ -2533,247 +1432,30 @@ function showThemeManager(initial) {
         st.mode = 'engine';
       }
       renderGrid();
-      delBtn.disabled = st.builtin.has(selected);
-      say('Active: ' + selected + (st.project ? ' (project override)' : ''), 'ok');
-    }).catch(() => say('Could not switch theme.', 'err'));
+      ui.delBtn.disabled = st.builtin.has(st.selected);
+      ui.say('Active: ' + st.selected + (st.project ? ' (project override)' : ''), 'ok');
+    }).catch(() => ui.say('Could not switch theme.', 'err'));
   }
 
-  THEME_FIELDS.forEach(([key, label]) => {
-    const color = h('input', { type: 'color', value: st.draft[key] || '#000000',
-      title: label });
-    const text = h('input', { type: 'text', value: st.draft[key] || '',
-      spellcheck: 'false', autocomplete: 'off' });
-    color.addEventListener('input', () => {
-      text.value = color.value;
-      st.draft[key] = color.value;
-      preview();
-    });
-    text.addEventListener('input', () => {
-      const value = expandThemeHex(text.value);
-      if (value) {
-        color.value = value;
-        st.draft[key] = value;
-        preview();
-      }
-    });
-    text.addEventListener('blur', () => {
-      const value = expandThemeHex(text.value);
-      if (value) {
-        text.value = value;
-        color.value = value;
-        st.draft[key] = value;
-        preview();
-      } else {
-        text.value = st.draft[key] || '';
-      }
-    });
-    rows[key] = { color, text };
-    editor.append(h('div', { class: 'theme-row' },
-      h('span', { class: 'theme-key', text: label }), color, text));
+  ui = buildThemeManagerUI(initial, st, {
+    renderGrid,
+    applyThemePayload,
+    setHighContrast,
+    loadActiveTheme,
+    hcLabel: PDC.t('gui.theme.high_contrast', null, 'High contrast (WCAG AAA)'),
   });
-
-  const saveBtn = h('button', { class: 'primary', text: 'Save Custom Theme',
-    id: 'themeSave', onclick: () => {
-      const name = nameInp.value.trim();
-      if (!name) { say('Enter a custom theme name first.', 'err'); nameInp.focus(); return; }
-      const tokens = {};
-      for (const key of THEME_TOKEN_KEYS) {
-        const value = expandThemeHex(st.draft[key]);
-        if (!value) { say('Invalid color for ' + key + '.', 'err'); return; }
-        tokens[key] = value;
-      }
-      PDC.api('/api/themes/save', { name, tokens }).then((j) => {
-        if (!j || !j.ok) { say((j && j.detail) || 'Could not save theme.', 'err'); return; }
-        st.themes = j.themes || st.themes;
-        st.builtin = new Set(j.builtin_names || []);
-        st.active = j.active_theme;
-        st.project = j.project_theme || null;
-        selected = j.active_theme;
-        st.draft = { ...(st.themes[selected] || tokens) };
-        nameInp.value = selected;
-        syncInputs(st.draft);
-        applyThemePayload(j, true);
-        st.mode = 'engine';
-        renderGrid();
-        delBtn.disabled = false;
-        say('Saved and activated ' + selected + '.', 'ok');
-      }).catch(() => say('Could not save theme.', 'err'));
-    } });
-
-  const delBtn = h('button', { class: 'danger', text: 'Delete Custom Theme',
-    id: 'themeDelete', onclick: () => {
-      const name = nameInp.value.trim() || selected;
-      if (st.builtin.has(name) || !st.themes[name] || st.builtin.has(selected)
-          && name === selected) {
-        say('Built-in presets cannot be deleted.', 'err');
-        return;
-      }
-      PDC.confirm('Delete the custom theme \u201c' + name + '\u201d?', 'Delete', true)
-        .then((ok) => {
-          if (!ok) return;
-          PDC.api('/api/themes/delete', { name }).then((j) => {
-            if (!j || !j.ok) { say((j && j.detail) || 'Could not delete theme.', 'err'); return; }
-            st.themes = j.themes || st.themes;
-            st.builtin = new Set(j.builtin_names || []);
-            st.active = j.active_theme;
-            st.project = j.project_theme || null;
-            selected = j.active_theme;
-            st.draft = { ...(st.themes[selected] || {}) };
-            nameInp.value = st.builtin.has(selected) ? '' : selected;
-            syncInputs(st.draft);
-            applyThemePayload(j, true);
-            st.mode = 'engine';
-            renderGrid();
-            delBtn.disabled = st.builtin.has(selected);
-            say('Deleted ' + name + '. Active: ' + selected + '.', 'ok');
-          }).catch(() => say('Could not delete theme.', 'err'));
-        });
-    } });
-
-  const importBox = h('textarea', { class: 'theme-import', id: 'themeImport',
-    placeholder: '{"name":"my-theme","tokens":{"bg":"#101418", ...}}\n'
-      + 'or just the ten-token object',
-    spellcheck: 'false' });
-  const importBtn = h('button', { text: 'Import / Paste JSON',
-    id: 'themeImportBtn', onclick: () => {
-      try {
-        const parsed = JSON.parse(importBox.value || '{}');
-        const tokens = parsed.tokens || parsed.theme || parsed;
-        const clean = {};
-        for (const key of THEME_TOKEN_KEYS) {
-          const value = expandThemeHex(tokens[key]);
-          if (!value) throw new Error('missing or invalid ' + key);
-          clean[key] = value;
-        }
-        st.draft = clean;
-        if (parsed.name) nameInp.value = String(parsed.name);
-        syncInputs(clean);
-        preview();
-        say('Imported palette \u2014 review it, then Save Custom Theme.', 'ok');
-      } catch (err) {
-        say('Could not import: ' + (err && err.message ? err.message : 'invalid JSON'), 'err');
-      }
-    } });
-
-  const hcChk = h('input', { type: 'checkbox', id: 'themeHighContrast',
-    checked: !!initial.high_contrast });
-  hcChk.addEventListener('change', () => {
-    const on = !!hcChk.checked;
-    say(on ? 'Turning on high contrast\u2026' : 'Turning off high contrast\u2026');
-    setHighContrast(on).then((j) => {
-      if (!j || !j.ok) {
-        hcChk.checked = !on;
-        say((j && j.detail) || 'Could not change high contrast.', 'err');
-        return;
-      }
-      st.themes = j.themes || st.themes;
-      applyThemePayload(j, st.mode === 'engine');
-      say('High contrast ' + (on ? 'on' : 'off') + ' \u2014 WCAG AAA for every theme.', 'ok');
-    });
-  });
-  const hcRow = h('label', { class: 'chk theme-hc', title: 'WCAG AAA contrast for any theme (GUI and TUI)' },
-    hcChk, ' ', PDC.t('gui.theme.high_contrast', null, 'High contrast (WCAG AAA)'));
-
-  const content = h('div', {},
-    h('div', { class: 'theme-hint',
-      text: 'GUI schemes paint their full crafted palette and save as gui_theme. '
-        + 'Presets and custom palettes are shared with the terminal TUI. '
-        + 'Edit any of the ten colors for a live preview.' }),
-    hcRow,
-    grid,
-    h('div', { class: 'theme-hint', text: 'Active palette \u2014 ten shared tokens' }),
-    editor,
-    h('div', { class: 'theme-actions' }, nameInp, saveBtn, delBtn),
-    status,
-    h('div', { class: 'theme-hint', text: 'Import / Paste JSON' }),
-    importBox,
-    h('div', { class: 'theme-actions' }, importBtn));
-  PDC.modal('Theme Manager & Custom Color Editor', content, [{ label: 'Close' }],
-    { wide: true, onClose: () => loadActiveTheme() });
-  syncInputs(st.draft);
-  renderGrid();
-  if (!st.builtin.has(selected)) nameInp.value = selected;
-  delBtn.disabled = st.builtin.has(selected);
   const activeName = st.mode === 'css' && st.cssActive ? st.cssActive : st.active;
-  if (st.project) say('Active: ' + activeName + ' (project override)', 'ok');
-  else say('Active: ' + activeName, 'ok');
+  if (st.project) ui.say('Active: ' + activeName + ' (project override)', 'ok');
+  else ui.say('Active: ' + activeName, 'ok');
 }
 PDC.openThemes = openThemeManager;
 
 function clearTerm() { PDC.api('/api/term_clear', {}); }
-function restoreDialog() {
-  const snaps = S.status.snapshots || [];
-  const sel = h('select', {}, snaps.map((n, i) => h('option', { value: n, text: n + (i === 0 ? '  (newest)' : '') })));
-  PDC.modal('Restore a backup', h('div', {}, h('p', { text: 'Copies the chosen snapshot back over the working tree. Files changed since then are overwritten; files created since stay on disk.' }), sel), [
-    { label: 'Cancel' },
-    { label: 'Restore', danger: true, onclick: () => {
-      PDC.api('/api/restore', { snapshot: sel.value }).then((j) => { PDC.toast(j.detail || (j.ok ? 'restored' : 'failed'), !j.ok); refreshState(); });
-    } }], { narrow: true });
-}
 
-// Deterministic symbol rename: the server moves every exact
-// identifier through the tokenizer / tree-sitter, so strings and comments that
-// merely contain the old name survive and no model tokens are spent. Preview
-// first (nothing written), then Rename (originals snapshotted, so "Restore
-// from a backup" undoes it).
+// Deterministic symbol rename
 function renameSymbolDialog() {
-  if (!S.status.root) { PDC.toast('Open a project first.', true); return; }
-  const oldInp = h('input', { type: 'text', class: 'grow', spellcheck: false,
-    autocomplete: 'off', placeholder: 'current name, e.g. compute_total' });
-  const newInp = h('input', { type: 'text', class: 'grow', spellcheck: false,
-    autocomplete: 'off', placeholder: 'new name' });
-  const scopeInp = h('input', { type: 'text', class: 'grow', spellcheck: false,
-    autocomplete: 'off', placeholder: 'optional: src/orders.py (only it plus its importers)' });
-  const out = h('pre', { class: 'diffwrap', style: 'max-height:46vh;overflow:auto;margin:8px 0 0' });
-  const row = (label, input) => h('div', { style: 'display:flex;gap:8px;align-items:center;margin-bottom:6px' },
-    h('label', { class: 'muted small-text', style: 'min-width:88px', text: label }), input);
-  const body = h('div', {},
-    row('Rename', oldInp), row('To', newInp), row('Scope file', scopeInp),
-    h('div', { class: 'muted small-text', text: 'Exact identifier nodes only (definitions, imports, call sites). Strings and comments are never touched. Python, JavaScript/TypeScript, Go and Rust.' }),
-    out);
-  const payload = (apply) => {
-    const old = (oldInp.value || '').trim(), nw = (newInp.value || '').trim();
-    if (!old || !nw) { PDC.toast('Both names are required.', true); return null; }
-    if (old === nw) { PDC.toast('The new name equals the old one.', true); return null; }
-    const p = { old: old, new: nw, apply: apply };
-    const scope = (scopeInp.value || '').trim();
-    if (scope) p.file = scope;
-    return p;
-  };
-  const show = (j) => {
-    if (!j.ok) { out.textContent = j.detail || j.error || 'rename failed'; return; }
-    if (!(j.files_modified || []).length) {
-      out.textContent = 'No exact identifier occurrence found' +
-        (j.skipped && j.skipped.length ? '\nskipped: ' + j.skipped.slice(0, 8).join('\n') : '');
-      return;
-    }
-    const head = (j.dry_run ? 'would rename ' : 'renamed ') + j.total_replacements +
-      ' occurrence(s) in ' + j.files_modified.length + ' file(s)\n';
-    const diffs = j.files_modified.map((rel) => rel + ' (' + (j.per_file[rel] || 0) + ')\n' +
-      (j.diffs[rel] || '')).join('\n');
-    out.textContent = head + '\n' + diffs;
-  };
-  const m = PDC.modal('Rename a symbol across the project', body, [
-    { label: 'Cancel' },
-    { label: 'Preview', stay: true, onclick: () => {
-      const p = payload(false);
-      if (p) PDC.api('/api/refactor/rename', p).then(show).catch(() => PDC.toast('server unreachable', true));
-    } },
-    { label: 'Rename', danger: true, onclick: (close) => {
-      const p = payload(true);
-      if (!p) return false;
-      PDC.api('/api/refactor/rename', p).then((j) => {
-        show(j);
-        if (j.ok && (j.files_modified || []).length) {
-          PDC.toast(j.total_replacements + ' occurrence(s) renamed in ' + j.files_modified.length +
-            ' file(s)' + (j.backup ? '; backup: ' + j.backup : '') + '.');
-          refreshState();
-        } else if (!j.ok) PDC.toast(j.detail || j.error || 'rename refused', true);
-      }).catch(() => PDC.toast('server unreachable', true));
-      return false;                      // keep the dialog open to read the result
-    } }], { wide: true });
-  setTimeout(() => { oldInp.focus(); }, 30);
-  return m;
+  // /api/refactor/rename
+  return openRenameSymbolDialog();
 }
 
 // ------------------------------------------------------------------ image generation dialog ---
@@ -2786,13 +1468,11 @@ function imageGenDialog() {
   const initialProf = imgProfiles.indexOf(activeProf) >= 0 ? activeProf : (imgProfiles[0] || '');
 
   const promptEl = h('textarea', {
-    id: 'imgGenPrompt',
-    rows: '3',
+    id: 'imgGenPrompt', rows: '3',
     placeholder: PDC.t('gui.image.prompt_ph', null, 'Describe the image to generate\u2026'),
   });
   const negEl = h('input', {
-    id: 'imgGenNeg',
-    type: 'text',
+    id: 'imgGenNeg', type: 'text',
     placeholder: PDC.t('gui.image.negative_ph', null, 'Optional negative prompt (what to avoid)'),
   });
   const seamlessGuidance = PDC.t(
@@ -2835,19 +1515,14 @@ function imageGenDialog() {
   const stepsEl = h('input', { id: 'imgGenSteps', type: 'number', min: '1', max: '150', step: '1', placeholder: 'auto' });
   const seedEl = h('input', { id: 'imgGenSeed', type: 'number', step: '1', placeholder: 'random' });
   const outEl = h('input', {
-    id: 'imgGenOut',
-    type: 'text',
-    class: 'mono',
-    spellcheck: false,
+    id: 'imgGenOut', type: 'text', class: 'mono', spellcheck: false,
     placeholder: PDC.t('gui.image.out_ph', null, 'Optional save path (e.g. assets/hero.png)'),
   });
   const tileChk = h('input', { id: 'imgGenTilePreview', type: 'checkbox' });
   const tileGrid = h('div', { class: 'img-gen-tile-grid', id: 'imgGenTileGrid', hidden: true });
   const tileImgs = [];
   for (let i = 0; i < 4; i += 1) {
-    const tile = h('img', {
-      alt: PDC.t('gui.image.tile_preview_alt', null, '2x2 tiled texture preview'),
-    });
+    const tile = h('img', { alt: PDC.t('gui.image.tile_preview_alt', null, '2x2 tiled texture preview') });
     tileImgs.push(tile);
     tileGrid.appendChild(tile);
   }
@@ -2855,9 +1530,7 @@ function imageGenDialog() {
     class: 'img-gen-toggle',
     title: PDC.t('gui.image.tile_preview_title', null,
       'Repeat the image 2x2 to check whether opposite edges meet without a seam'),
-  }, tileChk, h('span', {
-    text: PDC.t('gui.image.tile_preview', null, '2x2 tile preview'),
-  }));
+  }, tileChk, h('span', { text: PDC.t('gui.image.tile_preview', null, '2x2 tile preview') }));
 
   const statusEl = h('div', { class: 'img-gen-status muted small-text' });
   const previewWrap = h('div', { class: 'img-gen-preview', hidden: true });
@@ -2874,8 +1547,7 @@ function imageGenDialog() {
   };
   tileChk.addEventListener('change', paintPreview);
   const copyBtn = h('button', {
-    type: 'button',
-    class: 'small',
+    type: 'button', class: 'small',
     text: PDC.t('gui.image.copy_path', null, 'Copy path'),
     onclick: () => {
       if (!lastRelPath) return;
@@ -2884,9 +1556,7 @@ function imageGenDialog() {
           () => PDC.toast(PDC.t('gui.image.path_copied', { path: lastRelPath }, 'Copied: ' + lastRelPath)),
           () => PDC.toast(lastRelPath)
         );
-      } else {
-        PDC.toast(lastRelPath);
-      }
+      } else PDC.toast(lastRelPath);
     },
   });
   metaRow.appendChild(metaText);
@@ -2924,10 +1594,7 @@ function imageGenDialog() {
       promptEl.focus();
       return false;
     }
-    const payload = {
-      prompt: prompt,
-      size: sizeSel.value || '1024x1024',
-    };
+    const payload = { prompt: prompt, size: sizeSel.value || '1024x1024' };
     const neg = (negEl.value || '').trim();
     if (neg) payload.negative_prompt = neg;
     if (profSel.value) payload.profile = profSel.value;
@@ -2995,93 +1662,9 @@ function _needRoot() {
   if (!S.status.root) { PDC.toast('Open a project first.', true); return false; }
   return true;
 }
-function _bytesText(n) {
-  n = Number(n || 0);
-  return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB'
-    : n >= 1024 ? (n / 1024).toFixed(1) + ' KB' : n + ' B';
-}
 
-// Project memory (`.pedacito/memory.md`) plus the auto-learned repair lessons
-// in `micro_facts.json`. Adding and forgetting are the same operations the CLI
-// exposes; deleting a lesson only removes that one ledger row.
-function memoryDialog() {
-  // Memory is workspace-backed: with no project open the server reads and
-  // writes the persistent scratchpad instead of refusing.
-  const body = h('div', {});
-  const list = h('div', {});
-  const note = h('div', { class: 'muted small-text' });
-  const text = h('input', { type: 'text', class: 'grow', spellcheck: false,
-    placeholder: 'a fact about this repo, e.g. tests run with pytest -q' });
-  const scope = h('select', {}, [
-    h('option', { value: 'project', text: 'this project' }),
-    h('option', { value: 'global', text: 'all projects' })]);
-  const add = h('button', { class: 'primary', text: 'Remember', onclick: () => {
-    const t = (text.value || '').trim();
-    if (!t) { PDC.toast('Type a fact first.', true); return; }
-    PDC.api('/api/memory', { action: 'add', text: t, scope: scope.value }).then((j) => {
-      if (!j.ok && !j.stored) PDC.toast(j.detail || 'not stored', true);
-      else PDC.toast('Remembered.');
-      text.value = '';
-      paint(j);
-    });
-  } });
-  function facts(rows) {
-    const box = h('div', {});
-    if (!rows.length) { box.appendChild(h('div', { class: 'tip', text: 'No remembered facts yet.' })); return box; }
-    rows.forEach((e) => {
-      box.appendChild(h('div', { class: 'row small-text', style: 'padding:2px 0' },
-        h('span', { class: 'tag', text: e.scope + '/' + e.category }),
-        h('span', { class: 'grow', text: e.text }),
-        h('button', { class: 'ghost small danger', text: 'Forget', onclick: () => {
-          PDC.api('/api/memory', { action: 'forget', text: e.text, scope: e.scope })
-            .then((j) => { PDC.toast('Forgot ' + (j.forgot || 0) + ' fact(s).'); paint(j); });
-        } })));
-    });
-    return box;
-  }
-  function lessons(rows, label) {
-    const box = h('div', {});
-    if (!rows.length) return box;
-    box.appendChild(h('div', { class: 'muted small-text', style: 'margin-top:8px', text: label }));
-    rows.forEach((l) => {
-      const id = l.lesson_id || '';
-      box.appendChild(h('div', { class: 'row small-text', style: 'padding:2px 0' },
-        h('span', { class: 'tag', text: l.kind || 'lesson' }),
-        h('span', { class: 'grow', text: l.text || '' }),
-        id ? h('button', { class: 'ghost small danger', text: 'Delete', onclick: () => {
-          PDC.api('/api/memory', { action: 'forget_lesson', id: id })
-            .then((j) => { PDC.toast('Lesson deleted.'); paint(j); });
-        } }) : null));
-    });
-    return box;
-  }
-  function paint(j) {
-    PDC.clear(list);
-    if (!j || !j.ok) { note.textContent = (j && j.detail) || 'Could not load project memory.'; return; }
-    list.appendChild(h('b', { text: 'Remembered facts' }));
-    list.appendChild(facts(j.entries || []));
-    list.appendChild(h('b', { text: 'Auto-learned repair lessons', style: 'display:block;margin-top:12px' }));
-    list.appendChild(h('div', { class: 'muted small-text',
-      text: 'Distilled from broken -> fixed runs. Hints, not truth; delete one that no longer applies.' }));
-    list.appendChild(lessons(j.lessons || [], 'Live lessons'));
-    list.appendChild(lessons(j.promoted || [], 'Promoted into path-scoped rules'));
-    list.appendChild(lessons(j.retired || [], 'Retired (zero measured effect)'));
-    note.textContent = j.project_file || '';
-  }
-  body.appendChild(h('div', { class: 'row', style: 'margin-bottom:10px' },
-    text, scope, add));
-  body.appendChild(note);
-  body.appendChild(list);
-  PDC.modal('Project memory & repo lessons', body, [{ label: 'Close' }], { wide: true });
-  PDC.api('/api/memory').then(paint, () => {
-    note.textContent = 'The GUI server did not answer.';
-  });
-}
+function memoryDialog() { return openMemoryDialog(); }
 
-// Skills library & creator: browse the bundled starters plus user/project
-// custom skills, preview which checklists a task would inject, and write new
-// skills by hand or with a one-call model draft. The same operations as
-// `pedacito skills list|show|add|draft|rm`.
 function skillsDialog() {
   const body = h('div', {});
   const list = h('div', {});
@@ -3090,38 +1673,32 @@ function skillsDialog() {
   const note = h('div', { class: 'muted small-text' });
   const pinBox = h('div', {});
   let rows = [], matchNames = [];
-  const filter = h('input', { type: 'text', class: 'grow', spellcheck: false,
-    placeholder: 'filter by name or description\u2026',
-    oninput: () => paintList() });
-  const task = h('input', { type: 'text', class: 'grow', spellcheck: false,
+  const filter = h('input', {
+    type: 'text', class: 'grow', spellcheck: false,
+    placeholder: 'filter by name or description\u2026', oninput: () => paintList(),
+  });
+  const task = h('input', {
+    type: 'text', class: 'grow', spellcheck: false,
     placeholder: 'type a task to preview which skills match (Enter)',
-    onkeydown: (e) => { if (e.key === 'Enter') previewMatches(); } });
-  const newBtn = h('button', { class: 'primary', text: '+ New Custom Skill',
-    onclick: () => openEditor(null) });
+    onkeydown: (e) => { if (e.key === 'Enter') previewMatches(); },
+  });
+  const newBtn = h('button', { class: 'primary', text: '+ New Custom Skill', onclick: () => openEditor(null) });
 
-  // Manual injection: a pinned skill rides the same request-level `pinned`
-  // list as @file/@symbol picks, so the server's existing pinned-context
-  // block receives its full checklist body.
   function skillRef(name) { return 'skill:' + name; }
-  function isSkillPinned(name) {
-    return S.pinned.some((p) => p.insert === skillRef(name));
-  }
+  function isSkillPinned(name) { return S.pinned.some((p) => p.insert === skillRef(name)); }
   function pinSkill(r) {
     if (!isSkillPinned(r.name)) {
-      S.pinned.push({ kind: 'skill', label: r.name, insert: skillRef(r.name),
-        skillName: r.name,
-        detail: (r.scope || 'skill') + ' skill: ' + (r.description || '') });
+      S.pinned.push({
+        kind: 'skill', label: r.name, insert: skillRef(r.name), skillName: r.name,
+        detail: (r.scope || 'skill') + ' skill: ' + (r.description || ''),
+      });
     }
-    emit();
-    paintPins();
-    paintList();
+    emit(); paintPins(); paintList();
     PDC.toast('Skill \u201c' + r.name + '\u201d will be injected into the next task.');
   }
   function unpinSkill(name) {
     S.pinned = S.pinned.filter((p) => p.insert !== skillRef(name));
-    emit();
-    paintPins();
-    paintList();
+    emit(); paintPins(); paintList();
     PDC.toast('Removed \u201c' + name + '\u201d from the next task.');
   }
   function paintPins() {
@@ -3131,8 +1708,7 @@ function skillsDialog() {
     const box = h('div', { class: 'note-box', style: 'margin:6px 0' },
       h('div', { class: 'row' },
         h('b', { text: 'Pinned for the next task' }),
-        h('span', { class: 'grow muted small-text',
-          text: 'full checklist body, injected through the pinned-context block' }),
+        h('span', { class: 'grow muted small-text', text: 'full checklist body, injected through the pinned-context block' }),
         h('button', { class: 'ghost small', text: 'Clear skills', onclick: () => {
           S.pinned = S.pinned.filter((p) => String(p.insert || '').indexOf('skill:') !== 0);
           emit(); paintPins(); paintList();
@@ -3144,14 +1720,11 @@ function skillsDialog() {
       box.appendChild(h('div', { class: 'row small-text', style: 'padding:2px 0' },
         h('span', { class: 'tag', text: row.scope || 'skill' }),
         h('b', { text: name }),
-        h('span', { class: 'grow muted',
-          text: (row.description || '') + (chars ? ' \u00b7 ' + chars + ' chars' : '') }),
-        h('button', { class: 'ghost small danger', text: 'Remove',
-          onclick: () => unpinSkill(name) })));
+        h('span', { class: 'grow muted', text: (row.description || '') + (chars ? ' \u00b7 ' + chars + ' chars' : '') }),
+        h('button', { class: 'ghost small danger', text: 'Remove', onclick: () => unpinSkill(name) })));
     });
     pinBox.appendChild(box);
   }
-
   function previewMatches() {
     const t = (task.value || '').trim();
     if (!t) { matchNames = []; note.textContent = ''; paintList(); return; }
@@ -3159,82 +1732,57 @@ function skillsDialog() {
       if (!j.ok) { PDC.toast(j.detail || 'could not preview matches', true); return; }
       matchNames = (j.matches || []).map((m) => m.name);
       note.textContent = matchNames.length
-        ? 'This task injects: ' + matchNames.join(', ')
-          + ' (top 2 matches, \u22641,200 chars of checklist).'
+        ? 'This task injects: ' + matchNames.join(', ') + ' (top 2 matches, \u22641,200 chars of checklist).'
         : 'No skill triggers match this task.';
       paintList();
     });
   }
-
   function paintList() {
     PDC.clear(list);
     const needle = (filter.value || '').trim().toLowerCase();
-    const shown = rows.filter((r) => !needle
-      || r.name.indexOf(needle) >= 0
-      || (r.description || '').toLowerCase().indexOf(needle) >= 0);
-    if (!shown.length) {
-      list.appendChild(h('div', { class: 'tip', text: 'No skills match the filter.' }));
-      return;
-    }
+    const shown = rows.filter((r) => !needle || r.name.indexOf(needle) >= 0 || (r.description || '').toLowerCase().indexOf(needle) >= 0);
+    if (!shown.length) { list.appendChild(h('div', { class: 'tip', text: 'No skills match the filter.' })); return; }
     shown.forEach((r) => {
       const matched = matchNames.indexOf(r.name) >= 0;
       const custom = r.scope !== 'bundled';
       const pinned = isSkillPinned(r.name);
-      list.appendChild(h('div', { class: 'row small-text', style: 'padding:3px 0;cursor:pointer',
-        onclick: () => showDetail(r) },
+      list.appendChild(h('div', { class: 'row small-text', style: 'padding:3px 0;cursor:pointer', onclick: () => showDetail(r) },
         h('span', { class: 'tag' + (matched ? ' act' : ''), text: r.scope }),
         h('b', { text: r.name, style: 'min-width:200px' }),
         matched ? h('span', { class: 'tag act', text: 'matches task' }) : null,
         h('span', { class: 'grow muted', text: r.description }),
-        h('button', { class: pinned ? 'ghost small' : 'primary small',
-          text: pinned ? 'Pinned for next task' : 'Use in next task',
-          onclick: (e) => {
-            e.stopPropagation();
-            if (pinned) unpinSkill(r.name); else pinSkill(r);
-          } }),
-        custom ? h('button', { class: 'ghost small', text: 'Edit', onclick: (e) => {
-          e.stopPropagation(); openEditor(r);
-        } }) : null,
+        h('button', { class: pinned ? 'ghost small' : 'primary small', text: pinned ? 'Pinned for next task' : 'Use in next task',
+          onclick: (e) => { e.stopPropagation(); if (pinned) unpinSkill(r.name); else pinSkill(r); } }),
+        custom ? h('button', { class: 'ghost small', text: 'Edit', onclick: (e) => { e.stopPropagation(); openEditor(r); } }) : null,
         custom ? h('button', { class: 'ghost small danger', text: 'Delete', onclick: (e) => {
           e.stopPropagation();
           PDC.confirm('Delete the ' + r.scope + ' skill \u201c' + r.name + '\u201d?', 'Delete', true).then((ok) => {
             if (!ok) return;
             PDC.api('/api/skills/delete', { name: r.name, scope: r.scope }).then((j) => {
               if (!j.ok) { PDC.toast(j.detail || 'could not delete', true); return; }
-              PDC.toast('Skill deleted.');
-              rows = j.skills || []; paintList(); PDC.clear(detail);
+              PDC.toast('Skill deleted.'); rows = j.skills || []; paintList(); PDC.clear(detail);
             });
           });
         } }) : null));
     });
   }
-
   function showDetail(r) {
     PDC.clear(detail);
     const pinned = isSkillPinned(r.name);
     detail.appendChild(h('div', { class: 'note-box', style: 'margin-top:10px' },
       h('div', { class: 'row' },
-        h('b', { text: r.name }),
-        h('span', { class: 'tag', text: r.scope }),
+        h('b', { text: r.name }), h('span', { class: 'tag', text: r.scope }),
         h('span', { class: 'muted small-text grow', text: r.source || '' }),
-        h('button', { class: pinned ? 'ghost small' : 'primary small',
-          text: pinned ? 'Pinned for next task' : 'Use in next task',
+        h('button', { class: pinned ? 'ghost small' : 'primary small', text: pinned ? 'Pinned for next task' : 'Use in next task',
           onclick: () => { if (pinned) unpinSkill(r.name); else pinSkill(r); } })),
-      h('div', { class: 'small-text', style: 'margin:4px 0',
-        text: 'triggers: ' + ((r.triggers || []).join(', ') || '(none)') }),
-      h('pre', { class: 'diffwrap', style: 'max-height:26vh;overflow:auto;margin:0;white-space:pre-wrap',
-        text: r.body || '' })));
+      h('div', { class: 'small-text', style: 'margin:4px 0', text: 'triggers: ' + ((r.triggers || []).join(', ') || '(none)') }),
+      h('pre', { class: 'diffwrap', style: 'max-height:26vh;overflow:auto;margin:0;white-space:pre-wrap', text: r.body || '' })));
   }
 
-  // -- the custom-skill editor (new or editing an existing custom skill) ----
-  const nameInp = h('input', { type: 'text', class: 'grow', spellcheck: false,
-    placeholder: 'slug, e.g. alpine-dark-mode' });
-  const descInp = h('input', { type: 'text', class: 'grow',
-    placeholder: 'one line: when to use this skill (also the draft prompt)' });
-  const trigInp = h('input', { type: 'text', class: 'grow', spellcheck: false,
-    placeholder: 'comma-separated keywords, e.g. alpine, dark mode, toggle' });
-  const bodyInp = h('textarea', { rows: 7, spellcheck: false, style: 'width:100%',
-    placeholder: 'the numbered checklist the model follows (prompt text, never executed)' });
+  const nameInp = h('input', { type: 'text', class: 'grow', spellcheck: false, placeholder: 'slug, e.g. alpine-dark-mode' });
+  const descInp = h('input', { type: 'text', class: 'grow', placeholder: 'one line: when to use this skill (also the draft prompt)' });
+  const trigInp = h('input', { type: 'text', class: 'grow', spellcheck: false, placeholder: 'comma-separated keywords, e.g. alpine, dark mode, toggle' });
+  const bodyInp = h('textarea', { rows: 7, spellcheck: false, style: 'width:100%', placeholder: 'the numbered checklist the model follows (prompt text, never executed)' });
   const draftBtn = h('button', { text: '\u2726 Auto-Draft from Description', onclick: () => {
     const prompt = (descInp.value || '').trim();
     if (!prompt) { PDC.toast('Describe what the skill should teach first.', true); return; }
@@ -3248,14 +1796,10 @@ function skillsDialog() {
       trigInp.value = (d.triggers || []).join(', ');
       bodyInp.value = d.body || '';
       PDC.toast('Draft ready \u2014 review it, then save.');
-    }, () => {
-      draftBtn.disabled = false; draftBtn.textContent = '\u2726 Auto-Draft from Description';
-      PDC.toast('The GUI server did not answer.', true);
-    });
+    }, () => { draftBtn.disabled = false; draftBtn.textContent = '\u2726 Auto-Draft from Description'; PDC.toast('The GUI server did not answer.', true); });
   } });
   function save(scope) {
-    const payload = { name: nameInp.value.trim(), description: descInp.value.trim(),
-      triggers: trigInp.value, body: bodyInp.value, scope: scope };
+    const payload = { name: nameInp.value.trim(), description: descInp.value.trim(), triggers: trigInp.value, body: bodyInp.value, scope: scope };
     if (!payload.name) { PDC.toast('Give the skill a slug name.', true); return; }
     PDC.api('/api/skills', payload).then((j) => {
       if (!j.ok) { PDC.toast(j.detail || 'could not save', true); return; }
@@ -3265,10 +1809,8 @@ function skillsDialog() {
   }
   function openEditor(r) {
     PDC.clear(editor);
-    nameInp.value = r ? r.name : '';
-    descInp.value = r ? r.description : '';
-    trigInp.value = r ? (r.triggers || []).join(', ') : '';
-    bodyInp.value = r ? r.body : '';
+    nameInp.value = r ? r.name : ''; descInp.value = r ? r.description : '';
+    trigInp.value = r ? (r.triggers || []).join(', ') : ''; bodyInp.value = r ? r.body : '';
     editor.appendChild(h('div', { class: 'note-box', style: 'margin-top:10px' },
       h('b', { text: r ? 'Edit skill: ' + r.name : 'New custom skill' }),
       h('div', { class: 'form', style: 'margin-top:6px' },
@@ -3277,68 +1819,26 @@ function skillsDialog() {
         h('label', { text: 'Triggers' }), trigInp,
         h('label', { text: 'Checklist body' }), bodyInp),
       h('div', { class: 'row', style: 'margin-top:8px' },
-        draftBtn,
-        h('span', { class: 'grow' }),
+        draftBtn, h('span', { class: 'grow' }),
         h('button', { text: 'Cancel', onclick: () => PDC.clear(editor) }),
-        h('button', { class: 'primary', text: 'Save to Project',
-          title: S.status.root ? '' : 'No project open: saves into the scratchpad project',
-          onclick: () => save('project') }),
+        h('button', { class: 'primary', text: 'Save to Project', title: S.status.root ? '' : 'No project open: saves into the scratchpad project', onclick: () => save('project') }),
         h('button', { class: 'primary', text: 'Save to Global', onclick: () => save('user') }))));
     nameInp.focus();
   }
 
   body.appendChild(h('div', { class: 'row', style: 'margin-bottom:8px' }, filter, newBtn));
-  body.appendChild(h('div', { class: 'row', style: 'margin-bottom:8px' },
-    task, h('button', { text: 'Preview matches', onclick: previewMatches })));
-  body.appendChild(note);
-  body.appendChild(pinBox);
-  body.appendChild(list);
-  body.appendChild(detail);
-  body.appendChild(editor);
+  body.appendChild(h('div', { class: 'row', style: 'margin-bottom:8px' }, task, h('button', { text: 'Preview matches', onclick: previewMatches })));
+  body.appendChild(note); body.appendChild(pinBox); body.appendChild(list); body.appendChild(detail); body.appendChild(editor);
   paintPins();
   PDC.modal('Skills library & creator', body, [{ label: 'Close' }], { wide: true });
   PDC.api('/api/skills').then((j) => {
     if (!j.ok) { note.textContent = j.detail || 'Could not load the skills library.'; return; }
-    rows = j.skills || [];
-    paintList();
-    paintPins();
+    rows = j.skills || []; paintList(); paintPins();
   }, () => { note.textContent = 'The GUI server did not answer.'; });
 }
 PDC.skillsDialog = skillsDialog;
-
-// Session consolidation: distil the transcript into a handoff checkpoint and
-// restart the chat from it, so the next turn starts with a small prompt. The
-// server resets the transcript and the Context Meter follows immediately.
-function consolidateSession() {
-  if (job()) { PDC.toast('Stop the running job first.', true); return; }
-  PDC.confirm('Consolidate this session?\n\nThe transcript is distilled into a short handoff checkpoint (.pedacito/consolidated_session.md) and the chat restarts from that handoff alone, so the next turn uses far fewer context tokens.',
-    'Consolidate').then((ok) => {
-    if (!ok) return;
-    PDC.api('/api/session/consolidate', {}).then((j) => {
-      if (!j.ok) { PDC.toast(j.detail || 'could not consolidate', true); return; }
-      PDC.toast('Consolidated: ~' + PDC.fmtInt(j.before_tokens) + ' \u2192 ~'
-        + PDC.fmtInt(j.after_tokens) + ' tokens.');
-      if (j.status) applyStatus(j.status);
-    }, () => PDC.toast('The GUI server did not answer.', true));
-  });
-}
 PDC.consolidateSession = consolidateSession;
 
-// Background dev servers: the `.pedacito/procs/` registry, with a live log
-// tail and a Stop button, and the same start form `pedacito serve` uses.
-// Background servers, model-server lifecycle, and live VRAM/RAM telemetry.
-// The chip reads the shared S.memory store: a fast hardware-only poll (3 s),
-// SSE pushes during runs, and the dialog's actions all feed it -- no manual
-// page refresh needed. The slow 15 s registry poll keeps profile availability.
-
-
-// ---- Agent View (WP-4202B): live daemon / background sessions --------------
-// Polls GET /api/agents while the dialog is open (the poll stops on close).
-// The server already redacted session text; here every field still reaches the
-// page only through text nodes (h() / textContent), never innerHTML.
-
-// "Why did this fail?": the read-only autopsy of the last run. The server
-// classifies it from typed events only; an unknown category means no evidence.
 function autopsyDialog() {
   if (!_needRoot()) return;
   const out = h('div', { class: 'note-box', style: 'margin-top:10px' });
@@ -3357,10 +1857,6 @@ function autopsyDialog() {
   ], { wide: true });
 }
 
-// "Debug Report": the shareable, redacted report `pdc debug-report` writes. The
-// server builds it locally and this page shows it as plain text only
-// (textContent). Strictly manual share: Copy and Save are the only exits; the
-// report is never uploaded, and no GitHub or telemetry call is made.
 function debugReportDialog() {
   if (!_needRoot()) return;
   let markdown = '';
@@ -3420,240 +1916,18 @@ function debugReportDialog() {
 }
 PDC.openDebugReport = debugReportDialog;
 
-// On-demand project checks: diagnose (linter/typecheck), webcheck (static web
-// contracts) and domcheck (headless DOM smoke). The server runs the check
-// synchronously and returns its report.
-function checksDialog() {
-  if (!_needRoot()) return;
-  const out = h('pre', { class: 'diffwrap', style: 'max-height:52vh;overflow:auto;margin:8px 0 0' });
-  const status = h('div', { class: 'muted small-text' });
-  const buttons = h('div', { class: 'row', style: 'margin-bottom:8px' });
-  const kinds = [
-    ['diagnose', 'Linter / Typecheck (diagnose)', 'Runs the project\u2019s own ruff/pyflakes/mypy/tsc/cargo/... checks.'],
-    ['webcheck', 'Static Web Contracts (webcheck)', 'Missing <script src> targets, DOM ids, ESM behind classic scripts, undeclared imports.'],
-    ['domcheck', 'Headless DOM Smoke Check (domcheck)', 'Loads the entry page in headless Chromium and proves the module graph mounts (needs Playwright).'],
-  ];
-  function run(kind, label) {
-    status.textContent = 'Running ' + label + '\u2026';
-    out.textContent = '';
-    PDC.api('/api/project/check', { kind: kind }).then((j) => {
-      if (!j.ok) { status.textContent = j.detail || 'the check could not run'; return; }
-      status.textContent = (j.passed ? '\u2713 PASS' : '\u2717 findings') + ' \u2014 ' + kind
-        + (j.count !== undefined ? ' (' + j.count + ' finding(s))' : '');
-      out.textContent = j.report || '(no output)';
-      PDC.refreshState();
-    }, () => { status.textContent = 'The GUI server did not answer.'; });
-  }
-  kinds.forEach((k) => {
-    buttons.appendChild(h('button', { class: 'small', text: k[1], title: k[2],
-      onclick: () => run(k[0], k[1]) }));
-  });
-  PDC.modal('Run project checks', h('div', {}, buttons, status, out),
-    [{ label: 'Close' }], { wide: true });
-}
-
-// Retention for sessions, backups, events and log.txt (same as `pedacito prune`).
-function pruneDialog() {
-  // Workspace-backed: prunes the scratchpad when no project is open.
-  const sessions = h('input', { type: 'number', min: 0, placeholder: 'keep newest N' });
-  const backups = h('input', { type: 'number', min: 0, placeholder: 'keep newest N' });
-  const out = h('div', { class: 'note-box', style: 'margin-top:10px' });
-  const m = PDC.modal('Prune old sessions/backups', h('div', {},
-    h('p', { class: 'small-text', text: 'Blank means the config\u2019s keep_sessions / keep_backups value (0 leaves that kind alone). Backups are the undo path: only the oldest beyond the limit go.' }),
-    h('div', { class: 'row' },
-      h('label', { text: 'Keep sessions' }), sessions,
-      h('label', { text: 'Keep backups' }), backups),
-    out), [
-    { label: 'Cancel' },
-    { label: 'Preview', onclick: () => {
-      PDC.api('/api/project/prune', { keep_sessions: sessions.value || undefined,
-        keep_backups: backups.value || undefined, dry_run: true })
-        .then((j) => { out.className = 'note-box'; out.textContent = j.ok ? j.summary : (j.detail || 'failed'); });
-      return false;
-    } },
-    { label: 'Prune', danger: true, onclick: () => {
-      PDC.api('/api/project/prune', { keep_sessions: sessions.value || undefined,
-        keep_backups: backups.value || undefined })
-        .then((j) => {
-          out.className = 'note-box';
-          out.textContent = j.ok ? j.summary : (j.detail || 'failed');
-          if (j.ok) { PDC.toast(j.summary); refreshState(); }
-        });
-      return false;
-    } }], { wide: true });
-  return m;
-}
-
-// `pedacito reset` from the GUI: preview first (files/KB and servers that would
-// stop), then execute with the authored-state checkboxes.
-function resetDialog() {
-  // Workspace-backed: resets the scratchpad's .pedacito/ state when no
-  // project is open.
-  const keepMemory = h('input', { type: 'checkbox', checked: true });
-  const keepConfig = h('input', { type: 'checkbox', checked: true });
-  const reindex = h('input', { type: 'checkbox', checked: false });
-  const out = h('div', { class: 'note-box', style: 'margin-top:10px' });
-  const confirm = h('input', { type: 'checkbox' });
-  const body = h('div', {},
-    h('p', { class: 'small-text', text: 'Deletes this project\u2019s .pedacito/ runtime state (index, sessions, consolidated handoff, backups, events, memory unless kept, generated rules without the authored checkbox) and the auto-plan file (PLAN.md). Source code and .pedacito.toml are never touched. Running background servers are stopped first.' }),
-    h('div', { class: 'reset-checks' },
-      h('label', { class: 'chk' }, keepMemory, ' Keep remembered facts (memory.md)'),
-      h('label', { class: 'chk' }, keepConfig, ' Keep authored rules, skills & prompts'),
-      h('label', { class: 'chk' }, reindex, ' Rebuild the static index after reset'),
-      h('label', { class: 'chk' }, confirm, ' I understand the index and backups will be removed')),
-    out);
-  const options = () => ({ keep_memory: keepMemory.checked,
-                           keep_config: keepConfig.checked,
-                           reindex: reindex.checked });
-  const show = (j, dry) => {
-    if (!j.ok) { out.className = 'note-box err'; out.textContent = j.detail || 'reset failed'; return; }
-    out.className = 'note-box';
-    PDC.clear(out);
-    out.appendChild(h('b', { text: dry ? 'Preview (nothing deleted)' : 'Reset complete' }));
-    out.appendChild(h('div', { class: 'small-text',
-      text: (j.files || 0) + ' file(s), ' + _bytesText(j.bytes)
-        + ' under .pedacito/ ' + (dry ? 'would be cleared.' : 'were cleared.') }));
-    if ((j.running || []).length) {
-      out.appendChild(h('div', { class: 'small-text',
-        text: (dry ? 'Would stop' : 'Stopped') + ' background server(s): '
-          + (dry ? j.running : j.stopped).join(', ') }));
-    }
-    out.appendChild(h('div', { class: 'small-text',
-      text: 'Kept: ' + ((j.kept || []).join(', ') || '(nothing)') }));
-    out.appendChild(h('div', { class: 'small-text',
-      text: 'Removed: ' + ((j.removed || []).join(', ') || '(nothing)') }));
-    if (j.plan_file && j.plan_removed) {
-      out.appendChild(h('div', { class: 'small-text',
-        text: (dry ? 'Would remove' : 'Removed') + ' plan file: ' + j.plan_file }));
-    }
-    if (j.reindex_started) out.appendChild(h('div', { class: 'small-text', text: 'Index rebuild started.' }));
-  };
-  PDC.modal('Reset project state', body, [
-    { label: 'Cancel' },
-    { label: 'Preview (Dry Run)', onclick: () => {
-      PDC.api('/api/project/reset', { ...options(), dry_run: true })
-        .then((j) => show(j, true));
-      return false;
-    } },
-    { label: 'Reset State', danger: true, onclick: () => {
-      if (!confirm.checked) { PDC.toast('Tick the confirmation first.', true); return false; }
-      PDC.api('/api/project/reset', options()).then((j) => {
-        show(j, false);
-        if (j.ok) { PDC.toast(j.summary || 'Project state reset.'); refreshState(); }
-      });
-      return false;
-    } }], { wide: true });
-}
-
-
-// ------------------------------------------------------------------ layout ----
-function setVar(name, px) { document.documentElement.style.setProperty(name, px + 'px'); }
-function startDrag(e, onMove) {
-  e.preventDefault();
-  const move = (ev) => onMove(ev);
-  const up = () => {
-    document.body.style.userSelect = '';
-    document.removeEventListener('mousemove', move);
-    document.removeEventListener('mouseup', up);
-    saveLayout();
-  };
-  document.body.style.userSelect = 'none';
-  document.addEventListener('mousemove', move);
-  document.addEventListener('mouseup', up);
-}
-function saveLayout() {
-  const cs = getComputedStyle(document.documentElement);
-  try {
-    localStorage.setItem('pedacito_layout', JSON.stringify({
-      left: parseInt(cs.getPropertyValue('--left')) || 460,
-      right: parseInt(cs.getPropertyValue('--right')) || 340,
-      term: parseInt(cs.getPropertyValue('--term-h')) || 220 }));
-  } catch (e) {}
-}
-function dragChat(appRef) {
-  return (e) => startDrag(e, (ev) => {
-    const r = appRef.current.getBoundingClientRect();
-    setVar('--left', Math.max(300, Math.min(ev.clientX - r.left, r.width - 340)));
-  });
-}
-function dragRight(appRef) {
-  return (e) => startDrag(e, (ev) => {
-    const r = appRef.current.getBoundingClientRect();
-    setVar('--right', Math.max(240, Math.min(r.right - ev.clientX, 620)));
-  });
-}
-function dragTerm(paneRef) {
-  return (e) => startDrag(e, (ev) => {
-    const r = paneRef.current.getBoundingClientRect();
-    setVar('--term-h', Math.max(60, Math.min(r.bottom - ev.clientY, r.height - 120)));
-  });
-}
-// Composer splitter: the prompt textarea's height is the `--composer-h` CSS
-// variable (app.css default 110px, restored before first paint by theme.js),
-// clamped between 64px and 65% of the viewport so the bottom buttons always
-// stay on screen. Dragging trades height with the chat transcript above; the
-// final size persists under its own key, double-click toggles 320/96, and a
-// fresh refined spec auto-expands a too-small composer so it can be read.
-let composerH = 110;
-try {
-  const stored = parseInt(localStorage.getItem('pedacito_composer_height') || '', 10);
-  if (stored) composerH = stored;
-} catch (e) {}
-function clampComposerH(px) {
-  return Math.max(64, Math.min(Math.round(px), Math.round(window.innerHeight * 0.65)));
-}
-function setComposerH(px, save) {
-  composerH = clampComposerH(px);
-  setVar('--composer-h', composerH);
-  const el = $('input');
-  if (el) el.style.height = '';        // a native resize grip must not win
-  if (save) {
-    try { localStorage.setItem('pedacito_composer_height', String(composerH)); } catch (e) {}
-  }
-}
-function composerHeightNow() {
-  const el = $('input');
-  return (el && el.offsetHeight) || composerH;
-}
-function dragComposer(e) {
-  e.preventDefault();
-  const el = e.currentTarget;
-  const start = composerHeightNow(), y0 = e.clientY;
-  const move = (ev) => {
-    el.classList.add('dragging');
-    setComposerH(start + (y0 - ev.clientY));       // up = taller
-  };
-  const up = () => {
-    el.classList.remove('dragging');
-    document.body.style.userSelect = '';
-    document.removeEventListener('mousemove', move);
-    document.removeEventListener('mouseup', up);
-    setComposerH(composerHeightNow(), true);       // keep the final height
-  };
-  document.body.style.userSelect = 'none';
-  document.addEventListener('mousemove', move);
-  document.addEventListener('mouseup', up);
-}
-function toggleComposer() {
-  setComposerH(composerHeightNow() >= 200 ? 96 : 320, true);
-}
-function setView(v) {
-  S.ui.view = v;
-  document.body.dataset.view = v;
-  emit();
-}
+// On-demand project checks
+function pruneDialog() { return openPruneDialog(); }
+function resetDialog() { return openResetDialog(); }
 
 // =============================================================== components ===
-
-function ProfileSelect(props) {           // header dropdown; uncontrolled
+function ProfileSelect(props) {
   const s = S.status;
   const peek = props.peek;
   const profiles = peek ? peek.profiles : (s.profiles || []);
   const defName = peek ? peek.default : s.default_profile;
   const active = S.ui.pendingProfile !== null ? S.ui.pendingProfile
     : (s.profile && s.profile !== defName ? s.profile : '');
-  // Peek lists another folder's profiles, which the current server map does
-  // not describe, so the annotations only apply to the open config.
   const availability = peek ? {} : (S.profile_availability || {});
   const optionFor = (p) => {
     const model = (s.profile_models || {})[p] || '';
@@ -3670,8 +1944,8 @@ function ProfileSelect(props) {           // header dropdown; uncontrolled
     return { label: label, disabled: false, title: '' };
   };
   const ref = useRef(null);
-  useEffect(() => {                       // sync only when it truly differs,
-    const el = ref.current;                // and never while it is open/focused
+  useEffect(() => {
+    const el = ref.current;
     if (!el) return;
     const tabChanged = el.dataset.session !== S.activeSessionId;
     if (tabChanged || (el.value !== active && document.activeElement !== el)) {
@@ -3750,33 +2024,11 @@ function ThinkingSelect(props) {
     </label>`;
 }
 
-// ------------------------------------------------- calibration & telemetry ---
-// The toolbar badge for the active profile's model card: green when fresh,
-// amber when stale, muted when absent, cloud for hosted APIs (which never
-// calibrate). Clicking opens Settings -> Model discovery, where the
-// Calibrate buttons live.
-
-// The live telemetry footer: context window fill, last turn and session
-// tokens, generation speed, KV cache hit, folds, and who is answering.
-// Click it to unfold the drawer with the full breakdown.
-// Live LLM heartbeat: while a request is in flight the server reports
-// llm_call = {provider, model, phase, started}; a pulsing dot plus a 1s JS
-// timer shows who is thinking and for how long ("🧠 DeepSeek (deepseek-
-// reasoner) is thinking & generating... (24s elapsed)"). The matching `call`
-// event clears it, so it never outlives the request it describes.
-
-
 function TopBar() {
-  // Two dense rows: row 1 is the project side -- brand, a compact
-  // path box, Browse/Recent/Open and the Project menu -- against the global
-  // actions (Benchmarks, Settings, theme, Exit). Row 2 is a tinted status
-  // strip that only reports: profile picker, model + thinking, index, usage
-  // and the live engine phase. Everything that *does* something to the
-  // project lives in the Project menu, so the strip never needs a resize.
   const s = S.status, j = job();
   const pathRef = useRef(null);
-  useEffect(() => {                       // mirror the open project into the
-    const el = pathRef.current;            // path box without stealing focus
+  useEffect(() => {
+    const el = pathRef.current;
     if (el && s.root && document.activeElement !== el && el.value !== s.root) el.value = s.root;
   }, [s.root]);
   const peekOn = S.peek && pathRef.current && pathRef.current.value.trim() &&
@@ -3812,7 +2064,7 @@ function TopBar() {
         <div id="projectBar">
           <input type="text" id="path" ref=${pathRef} placeholder=${PDC.t('gui.project.path_ph', null, '/path/to/your/project')}
                  spellcheck="false" autocomplete="off"
-                 oninput=${(e) => { S.peek = null; peeked = ''; peek(e.target.value.trim()); }}
+                 oninput=${(e) => { S.peek = null; RT.peeked = ''; peek(e.target.value.trim()); }}
                  onkeydown=${(e) => { if (e.key === 'Enter') open(); }} />
           <button id="browseBtn" title=${PDC.t('gui.browse_title', null, 'browse folders on this machine')}
                   onClick=${() => PDC.browse({ title: PDC.t('gui.browse_dialog_title', null, 'Choose a project folder'),
@@ -3989,96 +2241,6 @@ function TopBar() {
     </header>`;
 }
 
-function placeDropdown(wrap, menu) {
-  const btn = wrap ? (wrap.querySelector('.menubtn') || wrap.querySelector('button') || wrap) : null;
-  if (!btn || !menu) return;
-  const r = btn.getBoundingClientRect();
-  const vw = window.innerWidth, vh = window.innerHeight;
-  const pad = 8, gap = 4;
-  const mw = menu.offsetWidth || 230;
-  // Horizontal: right-align to the trigger, clamped inside the viewport.
-  let left = r.right - mw;
-  left = Math.max(pad, Math.min(left, vw - mw - pad));
-  menu.style.left = Math.round(left) + 'px';
-  menu.style.right = 'auto';
-  menu.style.bottom = 'auto';
-  // Vertical: open downward, clamped by `max-height: calc(100vh - --menu-top - 12px)`.
-  const top = r.bottom + gap;
-  menu.style.top = Math.round(top) + 'px';
-  menu.style.setProperty('--menu-top', Math.round(top) + 'px');
-}
-
-function Menu(props) {
-  const [open, setOpen] = useState(false);
-  const wrapRef = useRef(null);
-  const dropRef = useRef(null);
-  useEffect(() => {
-    if (!open) return;
-    const closeOn = (e) => { if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false); };
-    const onKey = (e) => { if (e.key === 'Escape') setOpen(false); };
-    const t = setTimeout(() => document.addEventListener('mousedown', closeOn), 0);
-    document.addEventListener('keydown', onKey);
-    return () => { clearTimeout(t); document.removeEventListener('mousedown', closeOn); document.removeEventListener('keydown', onKey); };
-  }, [open]);
-  useEffect(() => {
-    if (open) placeDropdown(wrapRef.current, dropRef.current);
-  }, [open, props.children]);
-  return html`
-    <span class="menuwrap" ref=${wrapRef}>
-      <span class="menubtn" onClick=${() => setOpen(!open)}>${props.button}</span>
-      ${open ? html`<div class="dropdown" role="menu" ref=${dropRef} onClick=${() => setOpen(false)}>${props.children}</div>` : null}
-    </span>`;
-}
-function MenuItem(props) {
-  return html`<button class="menuitem" disabled=${!!props.disabled} title=${props.title || ''}
-                       onClick=${() => { if (!props.disabled) props.action(); }}>${props.label}</button>`;
-}
-
-// ------------------------------------------------------------------- chat ----
-
-
-// ---- Prompt/Spec Architect ----
-// One click turns the composer brief into a sectioned spec (objective, files,
-// interface contracts, requirements, edge cases, verification). The original
-// text is kept in S.ui.previousPrompt so the step can be undone, and repeated
-// refines keep the FIRST original -- undo always returns the untouched brief.
-
-// --------------------------------------------------------------- composer ----
-// ✨ Creative / UI-polish mode: forces the warm designer persona for the next
-// run. Off is not "cold" -- creative_auto still detects design tasks on its own.
-
-// ---- @file / @symbol autocomplete -------------------------------------------
-// The menu is deliberately tiny: the server already fuzzy-matches the warm
-// index, so each keystroke is one GET and no model work. Boundary matching
-// keeps an email (`user@example.com`) from opening it.
-
-// `@session:<id>` picks offer a closed session's distilled summary. chat.js owns
-// the menu and asks /api/context/suggest; this wraps that one request so a
-// `session:` or `ses` query also lists recent sessions. A pick inserts
-// `@session:<id>`, which select.py resolves to the bounded summary block.
-const SESSION_PICK_TTL_MS = 15000;
-let sessionPickCache = { at: 0, root: '', rows: [] };
-
-function sessionPickItems(query) {
-  const want = String(query || '').trim().toLowerCase();
-  const root = String((S.status && S.status.root) || '');
-  const fresh = Date.now() - sessionPickCache.at < SESSION_PICK_TTL_MS
-    && sessionPickCache.root === root;
-  const load = fresh ? Promise.resolve(sessionPickCache.rows)
-    : PDC.api('/api/sessions').then((j) => {
-      const rows = ((j && j.sessions) || []).filter((s) => !s.archived).map((s) => ({
-        kind: 'session',
-        label: s.title || s.session_id,
-        insert: '@session:' + s.session_id,
-        detail: (s.mode || 'chat') + ' \u00B7 ' + s.session_id,
-      }));
-      sessionPickCache = { at: Date.now(), root: root, rows: rows };
-      return rows;
-    }, () => []);
-  return load.then((rows) => rows.filter((x) => (
-    String(x.label) + ' ' + String(x.detail)).toLowerCase().indexOf(want) >= 0).slice(0, 8));
-}
-
 const ctxSuggestApi = PDC.api;
 PDC.api = (path, body, method) => {
   const m = /^\/api\/context\/suggest\?q=([^&]*)$/.exec(String(path || ''));
@@ -4101,44 +2263,18 @@ PDC.api = (path, body, method) => {
   return ctxSuggestApi(path, body, method);
 };
 
-// ---- persistent project rules (.pedacito/rules.md) --------------------------
-
-
-// ---------------------------------------------------------------- diff pane --
-
-
-// ------------------------------------------------- right pane: ACTIVITY & PLAN -
-// The right column is one ACTIVITY & PLAN panel: this pane carries the Engine
-// V2 telemetry (`status.engine` -- live phase, counters, the requirement
-// ledger, recent gather/microloop actions) and the Plan checklist pane sits
-// right below it. Without engine data the classic activity-steps feed renders
-// exactly as before, so Auto-mode checklists and transcripts are unchanged.
-
-
-// Live tool-call cards for an interleaved run: one compact collapsible card
-// per tool call (paired with its result by id), plus edit, gate-error and
-// finish cards. <details> keeps them collapsed by default; the CSS uses the
-// same theme variables as the rest of the Activity pane.
-
-
 // ------------------------------------------------------- workspace pane ----
-// The bottom-right panel: Files / Backups / Logs, plus a 🌐 Preview tab that
-// appears whenever the project has HTML pages (live, read-only iframe fed by
-// /preview/). The #term element and the preview iframe stay mounted in every
-// tab so the live Term buffer never resets and the page keeps its state.
-const WS_TABS = [['files', 'Files'], ['backups', 'Backups'], ['logs', 'Logs']];
-
 function WorkspacePane() {
-  const s = S.status, j = s.job;
+  const s = S.status;
   const termRef = useRef(null);
   useEffect(() => {
-    if (termRef.current && !term) {
-      term = new Term(termRef.current);
-      if (pendingTermText !== null) {
-        term.reset(pendingTermText);
-        pendingTermText = null;
+    if (termRef.current && !RT.term) {
+      RT.term = new Term(termRef.current);
+      if (RT.pendingTermText !== null) {
+        RT.term.reset(RT.pendingTermText);
+        RT.pendingTermText = null;
       }
-      if (termBuf) { term.write(termBuf); termBuf = ''; }
+      if (RT.termBuf) { RT.term.write(RT.termBuf); RT.termBuf = ''; }
     }
   }, []);
   const tabs = [['files', PDC.t('gui.panel.files', null, 'Files')], ['runner', '\u25B6 ' + PDC.t('gui.run', null, 'Run')]]
@@ -4149,10 +2285,8 @@ function WorkspacePane() {
              ['backups', PDC.t('gui.panel.backups', null, 'Backups')],
              ['logs', PDC.t('gui.panel.logs', null, 'Logs')]]);
   let tab = S.ws.tab;
-  if (tab === 'preview' && !S.ws.pages.length) tab = 'runner';  // saved tab, no pages
+  if (tab === 'preview' && !S.ws.pages.length) tab = 'runner';
   const all = S.ws.files || [];
-  const snap = S.ws.backups[0] || (s.snapshots || [])[0] || null;
-  const snapName = snap ? (snap.name || snap) : '';
   return html`
     <section class=${'panel' + (S.ui.wsCollapsed ? ' collapsed' : '')} id="wsPanel">
       <div class="panel-head">
@@ -4169,15 +2303,15 @@ function WorkspacePane() {
             : PDC.fmtInt(S.ws.indexed.length) + ' of ' + PDC.fmtInt(all.length) + ' files indexed')
           : tab === 'backups' ? 'undo a Task/Edit or Auto write'
           : tab === 'runner' ? 'preview + one-click commands'
-          : tab === 'prompt' ? PDC.t('gui.prompt.subtitle', null, 'read-only \\u00b7 hashes and counts, no prompt text')
+          : tab === 'prompt' ? PDC.t('gui.prompt.subtitle', null, 'read-only \u00b7 hashes and counts, no prompt text')
           : tab === 'trace' ? PDC.t('gui.trace.subtitle', null, 'live \u00b7 spans, timings, prompts, KV cache')
           : tab === 'campaign' ? PDC.t('gui.campaign.subtitle', null, 'live \u00b7 DAG, leases, spend, operator actions')
-          : tab === 'preview' ? 'read-only \\u00B7 reloads when a run finishes'
+          : tab === 'preview' ? 'read-only \u00B7 reloads when a run finishes'
           : 'live output'}
         </span>
         ${tab === 'logs' ? html`
           <label class="chk"><input type="checkbox" checked=${S.ui.termFollow}
-                 onchange=${(e) => { S.ui.termFollow = e.target.checked; if (term) { term.follow = e.target.checked; if (e.target.checked) term.schedule(); } }} />follow</label>
+                 onchange=${(e) => { S.ui.termFollow = e.target.checked; if (RT.term) { RT.term.follow = e.target.checked; if (e.target.checked) RT.term.schedule(); } }} />follow</label>
           <button class="ghost small" onClick=${() => clearTerm()}>Clear</button>` : null}
         <button class="ghost small" title="collapse / expand"
                 onClick=${() => { S.ui.wsCollapsed = !S.ui.wsCollapsed; emit(); }}>${S.ui.wsCollapsed ? '\u25B2' : '\u25BC'}</button>
@@ -4196,21 +2330,7 @@ function WorkspacePane() {
         <${WorkspaceFilesView} />
       </div>
       <div class="ws-body" id="wsPreview" hidden=${tab !== 'preview'}>
-        <div class="ws-tools">
-          <select class="grow" title="page to preview" value=${S.ws.page}
-                  onchange=${(e) => setPreviewPage(e.target.value)}>
-            ${S.ws.pages.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
-          </select>
-          <button class="small" title="reload the page"
-                  onClick=${() => loadPreview(true)}>\u27F3 Refresh</button>
-          <button class="small" title="open this page in a new browser tab"
-                  onClick=${openPreviewTab}>\u2197 New tab</button>
-        </div>
-        ${S.ws.page
-          ? html`<iframe id="live-preview-frame" sandbox="allow-scripts"
-                         title=${'Live preview of ' + S.ws.page}
-                         src=${previewSrc(S.ws.page, S.ws.previewRev)}></iframe>`
-          : html`<div class="tip">No HTML pages in this project yet \u2014 create one and it shows up here.</div>`}
+        <${WorkspacePreviewTab} />
       </div>
       <div class="ws-body" id="wsRunner" hidden=${tab !== 'runner'}>
         ${tab === 'runner' ? html`<${RunnerTabView} />` : null}
@@ -4222,93 +2342,16 @@ function WorkspacePane() {
         ${tab === 'campaign' ? html`<${CampaignTab} />` : null}
       </div>
       <div class="ws-body" id="wsPrompt" hidden=${tab !== 'prompt'}>
-        <div class="ws-tools">
-          <select class="grow" title="report run" value=${S.prompt.runId}
-                  onchange=${(e) => { S.prompt.runId = e.target.value; loadPromptReport(true); }}>
-            <option value="">${PDC.t('gui.prompt.latest', null, 'latest report')}</option>
-            ${S.prompt.reports.map((id) => html`<option key=${id} value=${id}>${id}</option>`)}
-          </select>
-          <select title="compare with" value=${S.prompt.compare}
-                  onchange=${(e) => { S.prompt.compare = e.target.value; loadPromptReport(true); }}>
-            <option value="">${PDC.t('gui.prompt.no_compare', null, 'no comparison')}</option>
-            ${S.prompt.reports.filter((id) => id !== (S.prompt.report && S.prompt.report.run_id))
-              .map((id) => html`<option key=${id} value=${id}>${id}</option>`)}
-          </select>
-          <button class="small" disabled=${S.prompt.loading}
-                  onClick=${() => loadPromptReport(true)}>\u27F3 ${PDC.t('gui.prompt.refresh', null, 'Refresh')}</button>
-        </div>
-        ${!s.root ? html`<div class="tip">${PDC.t('gui.prompt.no_project', null, 'Open a project to inspect its prompt reports.')}</div>`
-        : S.prompt.loading && !S.prompt.report ? html`<div class="tip">${PDC.t('gui.prompt.loading', null, 'Loading the prompt report\u2026')}</div>`
-        : !S.prompt.report ? html`<div class="tip">${S.prompt.error || PDC.t('gui.prompt.empty', null, 'No prompt report yet \u2014 run a Task or Auto job; the report stores hashes and counts only.')}</div>`
-        : (() => {
-            const r = S.prompt.report;
-            const sections = r.sections || [];
-            const total = sections.reduce((n, x) => n + (x.token_count || 0), 0);
-            const diff = S.prompt.diff;
-            return html`
-              <div class="prompt-summary">
-                <span class="prompt-model">${r.model || '-'}</span>
-                <span class="muted small-text">${r.run_id}</span>
-                <span class="grow"></span>
-                <span class="muted small-text">${PDC.t('gui.prompt.prefix', { count: r.prefix_message_count }, 'prefix ' + r.prefix_message_count + ' msg')} \u00B7 #${String(r.prefix_hash || '').slice(0, 12)}</span>
-                <span class="prompt-total">${PDC.fmtInt(total)} ${PDC.t('gui.prompt.tokens', null, 'tokens')}</span>
-              </div>
-              <div class="prompt-actions">
-                <span class="muted small-text">${(r.schema_actions || []).length + ' ' + PDC.t('gui.prompt.schema', null, 'actions') + ' \u00B7 ' + ((r.pruned && Object.keys(r.pruned).length) || 0) + ' ' + PDC.t('gui.prompt.pruned', null, 'pruned')}</span>
-              </div>
-              <div class="prompt-list">
-                <div class="prompt-head">
-                  <span>#</span><span>${PDC.t('gui.prompt.section', null, 'section')}</span><span>${PDC.t('gui.prompt.tokens', null, 'tokens')}</span><span>${PDC.t('gui.prompt.method', null, 'method')}</span><span>${PDC.t('gui.prompt.disposition', null, 'state')}</span><span>hash</span>
-                </div>
-                ${sections.map((x) => html`
-                  <div key=${x.name} class="prompt-row" title=${x.reason || ''}>
-                    <span class="prompt-ord">${x.ordinal}</span>
-                    <span class="prompt-name">${x.name}${x.reason ? html`<span class="prompt-reason">${x.reason}</span>` : null}</span>
-                    <span class="prompt-num">${x.token_count == null ? '-' : PDC.fmtInt(x.token_count)}</span>
-                    <span class="prompt-method">${x.count_method}</span>
-                    <span class=${'prompt-disp ' + (x.disposition || '')}>${x.disposition}</span>
-                    <span class="prompt-hash mono">${'#' + String(x.content_hash || '').slice(0, 10)}</span>
-                  </div>`)}
-              </div>
-              ${r.pruned && Object.keys(r.pruned).length ? html`
-                <div class="prompt-pruned">
-                  <b>${PDC.t('gui.prompt.pruned', null, 'pruned / dropped')}</b>
-                  ${Object.keys(r.pruned).map((k) => html`<div key=${k} class="prompt-pruned-row"><code>${k}</code><span>${r.pruned[k]}</span></div>`)}
-                </div>` : null}
-              ${diff ? html`
-                <div class="prompt-diff">
-                  <b>${PDC.t('gui.prompt.compare', null, 'Compared with') + ' ' + diff.compare_run_id}</b>
-                  <span class="muted small-text">${(diff.sections.added || []).length + ' ' + PDC.t('gui.prompt.added', null, 'added') + ' \u00B7 ' + (diff.sections.removed || []).length + ' ' + PDC.t('gui.prompt.removed', null, 'removed') + ' \u00B7 ' + (diff.sections.changed || []).length + ' ' + PDC.t('gui.prompt.changed', null, 'changed') + ' \u00B7 ' + (diff.totals.delta >= 0 ? '+' : '') + diff.totals.delta + ' ' + PDC.t('gui.prompt.tokens', null, 'tokens')}</span>
-                  ${(diff.sections.changed || []).slice(0, 40).map((c) => html`
-                    <div key=${c.name} class="prompt-pruned-row"><code>${c.name}</code><span>${c.fields.join(', ')} \u00B7 ${c.before.token_count} \u2192 ${c.after.token_count}</span></div>`)}
-                </div>` : null}
-            `;
-          })()}
+        <${WorkspacePromptTab} />
       </div>
       <div class="ws-body" id="wsBackups" hidden=${tab !== 'backups'}>
-        <div class="ws-tools">
-          <button class="small danger" disabled=${!!j || !snapName}
-                  title=${snapName ? 'restore ' + snapName : 'no snapshot yet'}
-                  onClick=${() => restoreBackup(snapName)}>\u21BA Restore last backup</button>
-          <button class="small" onClick=${() => loadBackups(true)} title="relist snapshots">\u27F3</button>
-          <span class="muted small-text grow">${'backups taken before writes (' + PDC.fmtInt(S.ws.backups.length) + ')'}</span>
-        </div>
-        ${!S.ws.backups.length ? html`<div class="tip">No snapshots yet \u2014 direct writes and reviewed accepts back up the originals first.</div>`
-        : html`<div class="ws-list">${S.ws.backups.map((b, i) => html`
-          <div key=${b.name} class="wsrow" title=${b.name}>
-            <span class="ws-base mono">${b.name}</span>
-            ${i === 0 ? html`<span class="tag idx" title="newest snapshot">newest</span>` : null}
-            <span class="muted small-text">${PDC.fmtInt(b.files)} file(s) \u00B7 ${fmtTime(b.time)}</span>
-            <span class="grow"></span>
-            <button class="small" disabled=${!!j} title="copy this snapshot back over the working tree"
-                    onClick=${() => restoreBackup(b.name)}>Restore</button>
-          </div>`)}</div>`}
+        <${WorkspaceBackupsTab} />
       </div>
       <div class="ws-body" id="wsLogs" hidden=${tab !== 'logs'}>
         <div id="term" ref=${termRef}
              onwheel=${() => { const el = termRef.current;
-               if (term && term.follow && el && el.scrollTop + el.clientHeight < el.scrollHeight - 40) {
-                 term.follow = false; S.ui.termFollow = false; emit(); } }}></div>
+               if (RT.term && RT.term.follow && el && el.scrollTop + el.clientHeight < el.scrollHeight - 40) {
+                 RT.term.follow = false; S.ui.termFollow = false; emit(); } }}></div>
       </div>
     </section>`;
 }
@@ -4319,12 +2362,6 @@ function diffMode() {
   return S.ui.diffOpen ? 'expanded' : 'collapsed';
 }
 
-// ---- Non-blocking Update notice (pedacito.update) ---------------------------
-// A slim, dismissible banner when the startup check found a newer release on
-// PyPI. Update streams the detected upgrade command into a small output
-// drawer; exit 0 offers Restart, a failure (or an editable install) shows the
-// output plus the manual command. In-flow like SecurityBanner: it pushes the
-// workspace down, never covers a control, and never opens a modal.
 function UpdateBanner() {
   const info = S.status.update;
   const run = S.status.update_run || {};
@@ -4341,7 +2378,6 @@ function UpdateBanner() {
     PDC.api('/api/update/run', {}).then((j) => {
       if (j.ok) { S.ui.updateDrawerOpen = true; refreshState(); }
       else {
-        // Editable install or opt-out: no command to run, show instructions.
         S.ui.updateManual = j.detail || 'Upgrade unavailable.';
         S.ui.updateDrawerOpen = true; emit();
       }
@@ -4403,8 +2439,6 @@ function UpdateBanner() {
     </div>`;
 }
 
-// Execution Trace Inspector (views/trace.js): fetched on first open only, so
-// the boot bundle and the /api/state poll never pay for it.
 let traceViewLoad = null;
 function loadTraceView() {
   if (!traceViewLoad) {
@@ -4415,14 +2449,13 @@ function loadTraceView() {
   }
   return traceViewLoad;
 }
+RT.loadTraceView = loadTraceView;
 function TraceTab() {
   useEffect(() => { loadTraceView(); }, []);
   const View = PDC.TraceView;
   return View ? html`<${View} />`
     : html`<div class="tip">${PDC.t('gui.trace.loading_view', null, 'Loading the Trace inspector\u2026')}</div>`;
 }
-// Live Campaign Cockpit (views/campaign.js): a vanilla-DOM view mounted into
-// this tab. The cockpit polls its own /api/campaign routes while it is open.
 let campaignViewLoad = null;
 function loadCampaignView() {
   if (!campaignViewLoad) {
@@ -4561,8 +2594,6 @@ function App() {
 }
 
 // --------------------------------------------------------------- settings ----
-// settings.js is the legacy (non-module-style) editor UI; load it once, after
-// PDC exists, so its Settings dialog stays available without a rewrite.
 let settingsReady = false;
 const settingsPromise = import('./settings.js').then(() => { settingsReady = true; }, () => {});
 function callSettings(opts) {
@@ -4575,8 +2606,6 @@ function initViewState() {
   if (S.ui.view) document.body.dataset.view = S.ui.view;
 }
 
-// Native pop-out routes (`?view=agent|diff|trace&popout=1`): parsed before first
-// paint so the shell renders a full-viewport pop-out instead of the workspace.
 (function initPopout() {
   try {
     const params = new URLSearchParams(location.search);
@@ -4596,9 +2625,6 @@ loadI18n();
 loadActiveTheme();
 loadSnapshot();
 setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
-// The native desktop shell (debug=False) disables the native reload shortcuts:
-// F5 and
-// Ctrl/Cmd+R reload the UI in place; the desktop window and running jobs stay.
 document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
       && (e.key === 'k' || e.key === 'K')) {
@@ -4628,8 +2654,6 @@ document.addEventListener('keydown', (e) => {
   const reloadKey = e.key === 'F5'
     || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R'));
   if (!reloadKey) {
-    // Ctrl/Cmd+F: focus the in-thread search (F-02), unless the user is typing
-    // in the composer or another field (the browser's native find still works).
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
         && (e.key === 'f' || e.key === 'F')) {
       const el = document.activeElement;
@@ -4652,11 +2676,6 @@ window.addEventListener('storage', (e) => {
   else if (e.key === 'pedacito_settings_sync') { loadI18n(); loadActiveTheme(); refreshState(); }
 });
 
-// --------------------------------------------------- remote workspace / PWA ---
-// Register the offline-shell service worker (static assets only; the worker
-// itself never caches API responses or tokens). Then, when the page was opened
-// from a pairing URI (`?pair=CODE`), exchange the one-time code for a bearer
-// token + CSRF value and keep them in memory for the session.
 (function initRemote() {
   if ('serviceWorker' in navigator &&
       (location.protocol === 'https:' ||
@@ -4680,4 +2699,4 @@ window.addEventListener('storage', (e) => {
 })();
 
 
-export { $, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, askHow, btwClose, btwToggle, buildIndex, callSettings, clearHow, clear, composerHeightNow, consolidateSession, copyText, diffMode, dismissUpdateReminder, dragComposer, emit, h, helpClose, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadRunnerTargets, loadSnapshot, md, newGuiSession, newThread, openProject, openSetting, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setView, stop, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, writeDraft };
+export { $, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, clear, clearHow, composerHeightNow, consolidateSession, copyText, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, helpClose, helpToggle, imageGenDialog, inputEl, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, stop, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, writeDraft };

@@ -21,11 +21,11 @@ from .types import (
     FailureDiff,
     FailureIdentity,
     _RedRun,
-    _loop_attr,
     _project_rel,
     _same_rel,
     _suggest_escalation,
     fileio_norm,
+    LoopServices,
 )
 from .verify import (
     _dom_wanted,
@@ -435,8 +435,8 @@ def classify_failures(baseline_output: str,
     when ids are unavailable); `fixed` is a baseline id that is gone;
     `still_failing` is the baseline intersection. A new failure is a repair
     trigger even when the total failure count is unchanged."""
-    before = _loop_attr("failure_identities", failure_identities)(baseline_output)
-    after = _loop_attr("failure_identities", failure_identities)(current_output)
+    before = _svc.failure_identities(baseline_output)
+    after = _svc.failure_identities(current_output)
     diff = FailureDiff(pre_existing=list(before.values()))
     for key, failure in after.items():
         if key in before:
@@ -605,7 +605,7 @@ def _classify_new_failures(root, cfg, idx, changed, out, base_out, diff,
             verdicts[nid] = reruns[nid]
             continue
         bstatus = test_classify.baseline_status(
-            base_out, _loop_attr("failure_identities", failure_identities)(base_out or ""), nid)
+            base_out, _svc.failure_identities(base_out or ""), nid)
         cmd = test_classify.rerun_command(base, nid)
         if not cmd or not test_classify.node_file_inside(root, nid):
             verdicts[nid] = test_classify.TestClassification(
@@ -641,7 +641,7 @@ def _triage_red_run(root, cfg, idx, changed, out, base_out, desc, diff,
         note = test_classify.TestClassification(
             infra, "", "absent" if not base_out else "not_failing", "not_run",
             f"{infra}: the run stopped before a test verdict; not repaired")
-        _loop_attr("_emit_test_category", _emit_test_category)(root, cfg, round_, note)
+        _svc._emit_test_category(root, cfg, round_, note)
         return _RedRun((), True, infra, note.reason)
     if not diff.new:
         if not current:
@@ -652,7 +652,7 @@ def _triage_red_run(root, cfg, idx, changed, out, base_out, desc, diff,
         return _RedRun((), False, "", "")
 
     quarantined = {f.test_id for f in diff.new if f.test_id in quarantine}
-    verdicts = _loop_attr("_classify_new_failures", _classify_new_failures)(root, cfg, idx, changed, out, base_out,
+    verdicts = _svc._classify_new_failures(root, cfg, idx, changed, out, base_out,
                                       diff, reruns, quarantined)
     real: list[FailureIdentity] = []
     unverified: list[str] = []
@@ -670,7 +670,7 @@ def _triage_red_run(root, cfg, idx, changed, out, base_out, desc, diff,
             category = category or "quarantined"
             continue
         verdict = verdicts[nid]
-        _loop_attr("_emit_test_category", _emit_test_category)(root, cfg, round_, verdict)
+        _svc._emit_test_category(root, cfg, round_, verdict)
         if verdict.kind in test_classify.REPAIRABLE_KINDS:
             real.append(fail)
         else:
@@ -784,7 +784,7 @@ def _note_repair_failure(pending: list, kind: str, text: str,
     (`recordable` false): the lesson-effectiveness counters (R5) count every
     failure a run observed, not only the ones it could mend."""
     if seen is not None:
-        lesson = _loop_attr("distill_repair_lesson", distill_repair_lesson)(text, kind)
+        lesson = _svc.distill_repair_lesson(text, kind)
         if lesson is not None:
             seen.add(lesson[0])
     if not recordable:
@@ -821,10 +821,10 @@ def _note_baseline_lesson_run(root, cfg, baseline) -> None:
     ok, out, _desc = baseline
     kinds: set = set()
     if not ok:
-        lesson = _loop_attr("distill_repair_lesson", distill_repair_lesson)(out, "tests")
+        lesson = _svc.distill_repair_lesson(out, "tests")
         if lesson is not None:
             kinds.add(lesson[0])
-    _loop_attr("_note_lesson_run", _note_lesson_run)(root, cfg, kinds, _loop_attr("_injected_lessons", _injected_lessons)(root))
+    _svc._note_lesson_run(root, cfg, kinds, _svc._injected_lessons(root))
 
 
 def _injected_lessons(root) -> set | None:
@@ -851,7 +851,7 @@ def _record_repair_lesson(root, cfg, pending: list,
                 or skip_kinds is not None and k in skip_kinds):
             keep.append((kind, text))
             continue
-        lesson = _loop_attr("distill_repair_lesson", distill_repair_lesson)(text, k)
+        lesson = _svc.distill_repair_lesson(text, k)
         if lesson is not None:
             try:
                 from .. import memory
@@ -1030,13 +1030,13 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
     """
     tests_wanted = bool(getattr(cfg, "verify_tests", False)) \
         and (bool(getattr(cfg, "allow_shell", False))
-             or _loop_attr("_test_run_consent", _test_run_consent)(cfg))
-    gates_wanted = (_loop_attr("_static_enabled", _static_enabled)(cfg) or _loop_attr("_frontend_enabled", _frontend_enabled)(cfg)
+             or _svc._test_run_consent(cfg))
+    gates_wanted = (_svc._static_enabled(cfg) or _svc._frontend_enabled(cfg)
                     or bool(getattr(cfg, "interface_lock", True))
-                    or _loop_attr("_dom_wanted", _dom_wanted)(cfg) or bool(lsp)
-                    or _loop_attr("_lang_gates_enabled", _lang_gates_enabled)(cfg))
+                    or _svc._dom_wanted(cfg) or bool(lsp)
+                    or _svc._lang_gates_enabled(cfg))
     if not (tests_wanted or gates_wanted):
-        _loop_attr("_note_tests_not_run", _note_tests_not_run)(root, cfg, task)
+        _svc._note_tests_not_run(root, cfg, task)
         return results, reply, None, False
     from .. import verify as verify_mod
 
@@ -1129,7 +1129,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                       file=sys.stderr)
         except Exception:
             pass
-        restored, deleted, idx = _loop_attr("_restore_rejected_files", _restore_rejected_files)(
+        restored, deleted, idx = _svc._restore_rejected_files(
             root, backup_dir, rels, idx, cfg)
         rolled_back = {fileio_norm(r) for r in (*restored, *deleted)}
         if rolled_back:
@@ -1155,13 +1155,13 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         # independent shadow copy BEFORE the model repair rounds. A retained
         # candidate is committed to disk here, so the gates below re-check the
         # fixed content and the model is only asked to repair what remains.
-        results, reply = _loop_attr("_run_autofix_pass", _run_autofix_pass)(root, cfg, results, reply, changed)
+        results, reply = _svc._run_autofix_pass(root, cfg, results, reply, changed)
         changed = (sorted({fileio_norm(r.file) for r in results if r.ok and r.file})
                    or edit_files)
     base_out = (baseline[1] if baseline is not None and not baseline[0]
                 else "")
-    base_failures = _loop_attr("failure_identities", failure_identities)(base_out)
-    base_score = _loop_attr("_failure_score", _failure_score)(base_out) if base_out else 0
+    base_failures = _svc.failure_identities(base_out)
+    base_score = _svc._failure_score(base_out) if base_out else 0
     reruns: dict = {}              # node id -> verdict, one rerun per node (WP-4105D)
     quarantine, q_warnings = test_classify.load_quarantine(root)
     for warning in q_warnings:
@@ -1181,7 +1181,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
     last_worse = False             # ...and whether THIS task made it worse
     pending_lesson: list = []      # (kind, text) this task broke and can mend
     lesson_kinds: set = set()      # every distilled failure kind this run saw
-    injected = _loop_attr("_injected_lessons", _injected_lessons)(root)   # lessons this run's prompt carried
+    injected = _svc._injected_lessons(root)   # lessons this run's prompt carried
     lsp_pending = list(lsp or ())  # LSP gate findings for this batch (once)
     if collect is not None:
         collect.extend(f for f in lsp_pending if f.severity != "error")
@@ -1189,7 +1189,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         syntax = verify_mod.check_syntax(results)
         if syntax:
             tests_ok = False
-            _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "syntax",
+            _svc._note_repair_failure(pending_lesson, "syntax",
                                  "\n".join(str(f.message) for f in syntax),
                                  seen=lesson_kinds,
                                  recordable=round_ < max_rounds)
@@ -1215,7 +1215,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             if not any(r.ok for r in new):
                 unresolved('syntax', syntax)
                 break
-            results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+            results = _svc._merge_repair_results(results, new)
             reply = (reply.rstrip() + "\n\n" + fixed)
             changed = sorted({fileio_norm(r.file) for r in results if r.ok})
             continue
@@ -1224,10 +1224,10 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         # `__all__` / import-placement error costs a micro-repair round here
         # instead of seconds of test subprocess -- and the subprocess never
         # starts while the patch cannot even resolve its own names.
-        static = _loop_attr("_new_static_errors", _new_static_errors)(root, cfg, changed)
+        static = _svc._new_static_errors(root, cfg, changed)
         if static:
             tests_ok = False
-            _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "static",
+            _svc._note_repair_failure(pending_lesson, "static",
                                  "\n".join(static), seen=lesson_kinds,
                                  recordable=round_ < max_rounds)
             print(f"  [static gate: {len(static)} new undefined-name/import "
@@ -1259,7 +1259,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             if not any(r.ok for r in new):
                 unresolved('static', static)
                 break
-            results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+            results = _svc._merge_repair_results(results, new)
             reply = (reply.rstrip() + "\n\n" + fixed)
             changed = sorted({fileio_norm(r.file) for r in results if r.ok})
             continue
@@ -1271,7 +1271,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         # the browser would enforce at load, for free, before the
         # subprocess: an asset that 404s or an id typo costs a micro-repair
         # round now instead of an invisible runtime `null` later.
-        fe = _loop_attr("_new_frontend_errors", _new_frontend_errors)(root, cfg, changed)
+        fe = _svc._new_frontend_errors(root, cfg, changed)
         if fe:
             # WP-8104: creation-order awareness -- a missing import of a
             # sibling queued in the same plan is pending, and a parse error
@@ -1285,7 +1285,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         if fe:
             tests_ok = False
             # a lesson only when a repair can follow; the kind still counts
-            _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "frontend contract",
+            _svc._note_repair_failure(pending_lesson, "frontend contract",
                                  "\n".join(fe), seen=lesson_kinds,
                                  recordable=round_ < max_rounds)
             # WP-8104: name the concrete file:line violations, not just a
@@ -1335,7 +1335,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 unresolved('frontend', fe)
                 rollback_frontend(fe)
                 break
-            results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+            results = _svc._merge_repair_results(results, new)
             reply = (reply.rstrip() + "\n\n" + fixed)
             changed = sorted({fileio_norm(r.file) for r in results if r.ok})
             continue
@@ -1345,11 +1345,11 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         # statically -- running pytest only to watch it TypeError wastes the
         # whole subprocess, so the gate vetoes the spawn like the frontend
         # gate above does.
-        ce = _loop_attr("_new_contract_errors", _new_contract_errors)(root, cfg, changed)
+        ce = _svc._new_contract_errors(root, cfg, changed)
         if ce:
             tests_ok = False
             # a lesson only when a repair can follow; the kind still counts
-            _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "contract", "\n".join(ce),
+            _svc._note_repair_failure(pending_lesson, "contract", "\n".join(ce),
                                  seen=lesson_kinds,
                                  recordable=round_ < max_rounds)
             print(f"  [contract gate: {len(ce)} new cross-file contract "
@@ -1382,7 +1382,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             if not any(r.ok for r in new):
                 unresolved('contract', ce)
                 break
-            results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+            results = _svc._merge_repair_results(results, new)
             reply = (reply.rstrip() + "\n\n" + fixed)
             changed = sorted({fileio_norm(r.file) for r in results if r.ok})
             continue
@@ -1392,10 +1392,10 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         # are repaired like any gate finding. Only diagnostics absent from the
         # pre-edit baseline reach here, so pre-existing rot is not blamed on
         # the task; a missing toolchain is unavailable, never a blocker.
-        le = _loop_attr("_new_lang_errors", _new_lang_errors)(root, cfg, changed)
+        le = _svc._new_lang_errors(root, cfg, changed)
         if le:
             tests_ok = False
-            _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "lang gate",
+            _svc._note_repair_failure(pending_lesson, "lang gate",
                                  "\n".join(le), seen=lesson_kinds,
                                  recordable=round_ < max_rounds)
             print(f"  [lang gate: {len(le)} new non-Python diagnostic(s) -- "
@@ -1428,7 +1428,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             if not any(r.ok for r in new):
                 unresolved('lang gate', le)
                 break
-            results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+            results = _svc._merge_repair_results(results, new)
             reply = (reply.rstrip() + "\n\n" + fixed)
             changed = sorted({fileio_norm(r.file) for r in results if r.ok})
             continue
@@ -1465,7 +1465,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 if not any(r.ok for r in new):
                     unresolved('lsp', blockers)
                     break
-                results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+                results = _svc._merge_repair_results(results, new)
                 reply = (reply.rstrip() + "\n\n" + fixed)
                 changed = sorted({fileio_norm(r.file) for r in results if r.ok})
                 continue
@@ -1477,10 +1477,10 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         # pre-edit snapshot, so a replaced entry module that silently stops
         # rendering (BUG-216) costs a micro-repair round here instead of
         # shipping an empty page. Behind verify_dom AND allow_shell.
-        de = _loop_attr("_new_dom_errors", _new_dom_errors)(root, cfg, changed)
+        de = _svc._new_dom_errors(root, cfg, changed)
         if de:
             tests_ok = False
-            _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "dom", "\n".join(de),
+            _svc._note_repair_failure(pending_lesson, "dom", "\n".join(de),
                                  seen=lesson_kinds,
                                  recordable=round_ < max_rounds)
             print(f"  [dom gate: {len(de)} headless DOM error(s) -- "
@@ -1514,7 +1514,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             if not any(r.ok for r in new):
                 unresolved('dom', de)
                 break
-            results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+            results = _svc._merge_repair_results(results, new)
             reply = (reply.rstrip() + "\n\n" + fixed)
             changed = sorted({fileio_norm(r.file) for r in results if r.ok})
             continue
@@ -1524,40 +1524,40 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             # re-check above just passed): distill what the failure was into
             # the lesson ledger while the evidence is fresh. Test failures
             # are deferred until a green test run proves the fix.
-            _loop_attr("_record_repair_lesson", _record_repair_lesson)(root, cfg, pending_lesson,
+            _svc._record_repair_lesson(root, cfg, pending_lesson,
                                   skip_kinds={"tests"})
         if not tests_wanted:
             # Every in-process gate is green; the test subprocess is not
             # configured to run (verify_tests/allow_shell off). Report
             # honestly that no tests executed rather than pretending the
             # green gates are tests.
-            _loop_attr("_note_lesson_run", _note_lesson_run)(root, cfg, lesson_kinds, injected)
-            _loop_attr("_note_tests_not_run", _note_tests_not_run)(root, cfg, task)
+            _svc._note_lesson_run(root, cfg, lesson_kinds, injected)
+            _svc._note_tests_not_run(root, cfg, task)
             return results, reply, tests_ok, False
         if getattr(cfg, "shadow_tests", False):
             from .. import sandbox
             if not sandbox.shadow_network_isolation(cfg):
-                _loop_attr("_shadow_unavailable", _shadow_unavailable)(
+                _svc._shadow_unavailable(
                     root, cfg, changed, collect,
                     f"the `{sandbox.backend_name() or 'no'}` sandbox cannot "
                     "enforce network isolation on this platform")
                 tests_ok = False
                 break
             try:
-                got = _loop_attr("_run_shadow_tests", _run_shadow_tests)(root, idx, cfg, changed)
+                got = _svc._run_shadow_tests(root, idx, cfg, changed)
             except Exception as exc:
-                _loop_attr("_shadow_unavailable", _shadow_unavailable)(
+                _svc._shadow_unavailable(
                     root, cfg, changed, collect,
                     f"the isolated copy could not be built "
                     f"({type(exc).__name__}: {exc})")
                 tests_ok = False
                 break
         else:
-            got = _loop_attr("_run_tests", _run_tests)(idx, cfg, changed)
+            got = _svc._run_tests(idx, cfg, changed)
         if got is None:
             # Boundary open (tests_wanted), nothing to run: say so honestly.
-            _loop_attr("_note_lesson_run", _note_lesson_run)(root, cfg, lesson_kinds, injected)
-            _loop_attr("_note_tests_not_run", _note_tests_not_run)(root, cfg, task, granted=True)
+            _svc._note_lesson_run(root, cfg, lesson_kinds, injected)
+            _svc._note_tests_not_run(root, cfg, task, granted=True)
             return results, reply, tests_ok, False
         ok, out, desc = got
         last_out = out
@@ -1570,7 +1570,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         if not ok:
             infra_kind = test_classify.classify_output_kind(
                 out, has_node_failures=test_classify.has_test_node(
-                    _loop_attr("failure_identities", failure_identities)(out)))
+                    _svc.failure_identities(out)))
             if infra_kind:
                 try:
                     cfg._tests_infra_kind = infra_kind
@@ -1583,17 +1583,17 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 events_mod.get(root, cfg).emit(
                     "tests_not_run", named=desc[:120], reason=infra_kind)
         if not ok:
-            _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "tests", out,
+            _svc._note_repair_failure(pending_lesson, "tests", out,
                                  seen=lesson_kinds,
                                  recordable=round_ < max_rounds)
         elif pending_lesson:
             # fail -> pass, proven by this green run: distill what it was,
             # including any gate finding that preceded the passing tests
-            _loop_attr("_record_repair_lesson", _record_repair_lesson)(root, cfg, pending_lesson)
+            _svc._record_repair_lesson(root, cfg, pending_lesson)
         tests_ok = ok
-        score = 0 if ok else _loop_attr("_failure_score", _failure_score)(out)
-        current = _loop_attr("failure_identities", failure_identities)(out)
-        diff = _loop_attr("classify_failures", classify_failures)(base_out, out)
+        score = 0 if ok else _svc._failure_score(out)
+        current = _svc.failure_identities(out)
+        diff = _svc.classify_failures(base_out, out)
         no_test_verdict = bool(test_classify.classify_output_kind(
             out, has_node_failures=test_classify.has_test_node(current)))
         detail = ""
@@ -1620,7 +1620,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         # Only a failing test that a rerun showed to be a real, attributable
         # failure of this change reaches repair (WP-4105D). Flakes, infra and
         # anything unattributable stop here as unverified: the run stays red.
-        triage = _loop_attr("_triage_red_run", _triage_red_run)(root, cfg, idx, changed, out, base_out, desc,
+        triage = _svc._triage_red_run(root, cfg, idx, changed, out, base_out, desc,
                                  diff, current, reruns, quarantine, round_)
         repair_diff = FailureDiff(
             new=list(triage.real), fixed=list(diff.fixed),
@@ -1658,7 +1658,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         if round_ >= max_rounds:
             unresolved_tests("error", diff, score, last_out)  # BUG-323
             break
-        packet = _loop_attr("traceback_repair_packet", traceback_repair_packet)(root, repair_diff, current=current)
+        packet = _svc.traceback_repair_packet(root, repair_diff, current=current)
         intro = "after your edits these tests fail (they did not before):\n"
         finding = verify_mod.Finding("tests", "error", "", intro + packet)
         fixed = agent._repair_from_findings(task, reply, [finding], results)
@@ -1669,19 +1669,19 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         if not any(r.ok for r in new):
             unresolved_tests("error", diff, score, last_out)  # BUG-323
             break
-        results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+        results = _svc._merge_repair_results(results, new)
         reply = (reply.rstrip() + "\n\n" + fixed)
         changed = sorted({fileio_norm(r.file) for r in results if r.ok})
     if tests_ok is False and last_worse and last_out \
             and _SEMANTIC_FAILURE_RE.search(last_out):
         # The patch parses but does not WORK, and the repair rounds could not
         # mend it: a stronger model is the next rung, not a third local retry.
-        _loop_attr("_suggest_escalation", _suggest_escalation)(
+        _svc._suggest_escalation(
             root, cfg,
             "tests still fail with runtime/semantic errors (a TypeError, a "
             "failed assertion, or a loop that never ends) after the repair "
             "rounds; the edits apply but the code does not work")
-    _loop_attr("_note_lesson_run", _note_lesson_run)(root, cfg, lesson_kinds, injected)
+    _svc._note_lesson_run(root, cfg, lesson_kinds, injected)
     return results, reply, tests_ok, preexisting_only
 
 def collapse_repair_turns(agent, messages: list[dict], prefix_index: int,
@@ -1814,7 +1814,7 @@ def repair_from_findings(agent, task: str, reply: str, errors,
         # real _apply_once consumes it. Files the gate itself flagged as
         # broken are exempt: that is deterministic proof the file
         # contradicts the current code, not a red assertion to game.
-        agent._arm_repair_test_lock(task, _loop_attr("_gate_flagged_files", _gate_flagged_files)(errors))
+        agent._arm_repair_test_lock(task, _svc._gate_flagged_files(errors))
     return new
 
 def arm_repair_test_lock(agent, task: str, exempt=()) -> None:
@@ -1966,3 +1966,39 @@ def repair_source(agent, failures, prev_blocks: str = "") -> str:
     joined = "\n\n".join(chunks)
     return joined or "(source unavailable -- the failed files are new; " \
                      "output the FULL intended file contents in one block)"
+
+
+# ARCH-24: explicit LoopServices DI (replaces the scattered
+# _loop_attr/_agent_attr sys.modules lookups).
+_svc = LoopServices()
+_svc.register("_classify_new_failures", _classify_new_failures)
+_svc.register("_dom_wanted", _dom_wanted)
+_svc.register("_emit_test_category", _emit_test_category)
+_svc.register("_failure_score", _failure_score)
+_svc.register("_frontend_enabled", _frontend_enabled)
+_svc.register("_gate_flagged_files", _gate_flagged_files)
+_svc.register("_injected_lessons", _injected_lessons)
+_svc.register("_lang_gates_enabled", _lang_gates_enabled)
+_svc.register("_merge_repair_results", _merge_repair_results)
+_svc.register("_new_contract_errors", _new_contract_errors)
+_svc.register("_new_dom_errors", _new_dom_errors)
+_svc.register("_new_frontend_errors", _new_frontend_errors)
+_svc.register("_new_lang_errors", _new_lang_errors)
+_svc.register("_new_static_errors", _new_static_errors)
+_svc.register("_note_lesson_run", _note_lesson_run)
+_svc.register("_note_repair_failure", _note_repair_failure)
+_svc.register("_note_tests_not_run", _note_tests_not_run)
+_svc.register("_record_repair_lesson", _record_repair_lesson)
+_svc.register("_restore_rejected_files", _restore_rejected_files)
+_svc.register("_run_autofix_pass", _run_autofix_pass)
+_svc.register("_run_shadow_tests", _run_shadow_tests)
+_svc.register("_run_tests", _run_tests)
+_svc.register("_shadow_unavailable", _shadow_unavailable)
+_svc.register("_static_enabled", _static_enabled)
+_svc.register("_suggest_escalation", _suggest_escalation)
+_svc.register("_test_run_consent", _test_run_consent)
+_svc.register("_triage_red_run", _triage_red_run)
+_svc.register("classify_failures", classify_failures)
+_svc.register("distill_repair_lesson", distill_repair_lesson)
+_svc.register("failure_identities", failure_identities)
+_svc.register("traceback_repair_packet", traceback_repair_packet)

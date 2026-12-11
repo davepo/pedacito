@@ -16,8 +16,9 @@ from .types import (
     _NUMBERED_LINE_RX,
     _PackItem,
     _READ_HEAD_RX,
-    _agent_attr,
     _norm_key,
+    LoopServices,
+    _agent_attr,
 )
 
 
@@ -1110,3 +1111,9 @@ def model_state(agent, state_msg: str, client=None) -> str:
         agent._set_site("gather", client)
     text = (text or "").strip()
     return (fold_mod_.STATE_HEAD + "\n" + text[:1600]) if text else ""
+
+
+# ARCH-24: explicit LoopServices DI (replaces the scattered
+# _loop_attr/_agent_attr sys.modules lookups).
+_svc = LoopServices()
+
