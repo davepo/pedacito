@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -325,5 +326,343 @@ def build_dataset(sources: list[Path], out_dir: Path, *,
         format=fmt, redactions=redactions)
 
 
+# ---------------------------------------------------------------------------
+# Decomposition-curriculum trajectory generation (WP-9020)
+#
+# Extracts *real, verified* multi-step / RLM / gather-then-edit / map-reduce
+# trajectories from `.pedacito/`, scrubs them via `safety.scrub()`, and builds
+# curriculum-ordered ShareGPT/ChatML records across three progressive stages,
+# trimmed to compact-tier token budgets so 4B-14B local student models can
+# bootstrap compositional generalization without GPU/torch at generation time.
+# ---------------------------------------------------------------------------
+
+CURRICULUM_STAGES = (
+    "Stage 1: chunk_extract",
+    "Stage 2: map_reduce_synthesis",
+    "Stage 3: multi_file_localize_and_patch",
+)
+
+_TIER_TOKEN_BUDGETS = {"compact": 2048, "small": 4096, "standard": 8192}
+
+_FILE_EXT_RE = re.compile(
+    r"[\w./\\-]+\.(?:py|pyw|js|mjs|ts|tsx|jsx|md|json|toml|txt|css|html|htm|"
+    r"c|cc|cpp|cxx|h|hpp|rs|go|java|rb|sh|yml|yaml|sql|vue|svelte)\b",
+    re.IGNORECASE)
+
+
+def _tier_token_budget(target_tier: str) -> int:
+    tier = str(target_tier or "compact").strip().lower()
+    if tier not in _TIER_TOKEN_BUDGETS:
+        raise ValueError(
+            f"unsupported curriculum tier {target_tier!r}; choose from "
+            f"{sorted(_TIER_TOKEN_BUDGETS)}")
+    return _TIER_TOKEN_BUDGETS[tier]
+
+
+def _tool_turn_count(messages: list[dict[str, Any]]) -> int:
+    n = 0
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "tool" or message.get("tool_calls"):
+            n += 1
+    return n
+
+
+def _distinct_file_refs(messages: list[dict[str, Any]]) -> int:
+    refs: set[str] = set()
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            refs.update(_FILE_EXT_RE.findall(content))
+        for tc in (message.get("tool_calls") or []):
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            if isinstance(fn, dict):
+                refs.update(_FILE_EXT_RE.findall(str(fn.get("name") or "")))
+                args = fn.get("arguments")
+                if isinstance(args, str):
+                    refs.update(_FILE_EXT_RE.findall(args))
+                elif isinstance(args, dict):
+                    for value in args.values():
+                        if isinstance(value, str):
+                            refs.update(_FILE_EXT_RE.findall(value))
+    return len(refs)
+
+
+def _classify_stage(metadata: dict[str, Any],
+                    messages: list[dict[str, Any]]) -> str:
+    """Assign one trajectory to a progressive curriculum stage (deterministic).
+
+    Stage 3 (multi-file localize & patch) wins when several distinct files are
+    edited or referenced; Stage 2 (map-reduce synthesis) when the record shows
+    gather/map-reduce/RLM signals or many tool turns; otherwise Stage 1
+    (chunk extract) is the default.
+    """
+    files_edited = metadata.get("files_edited")
+    if files_edited is None and isinstance(metadata.get("files"), (list, tuple)):
+        files_edited = len(metadata["files"])
+    flags = " ".join(f"{k} {v}" for k, v in metadata.items()).lower()
+    files = _distinct_file_refs(messages)
+    tool_turns = _tool_turn_count(messages)
+    if metadata.get("multi_file") is True \
+            or (isinstance(files_edited, int) and files_edited > 1) \
+            or files > 1 or ("multi" in flags and "file" in flags):
+        return CURRICULUM_STAGES[2]
+    if any(tok in flags for tok in (
+            "map_reduce", "map-reduce", "gather", "rlm", "decompos",
+            "sub_query", "map_chunks", "parallel")) or tool_turns >= 3:
+        return CURRICULUM_STAGES[1]
+    return CURRICULUM_STAGES[0]
+
+
+def _scrub_curriculum(value: Any) -> tuple[Any, bool]:
+    """Recursively scrub every string via `safety.scrub()` and report whether a
+    secret still survives (residual == drop the record)."""
+    if isinstance(value, str):
+        clean = safety.scrub(value)
+        for finding in security.scan_text_for_secrets(clean):
+            raw = finding.secret or finding.raw_match
+            if raw and raw in clean:
+                clean = clean.replace(raw, _MASK)
+        return clean, bool(security.scan_text_for_secrets(clean))
+    if isinstance(value, list):
+        out, bad = [], False
+        for item in value:
+            clean, residual = _scrub_curriculum(item)
+            out.append(clean)
+            bad = bad or residual
+        return out, bad
+    if isinstance(value, tuple):
+        clean, bad = _scrub_curriculum(list(value))
+        return clean, bad
+    if isinstance(value, dict):
+        out, bad = {}, False
+        for key, item in value.items():
+            clean_key, key_bad = _scrub_curriculum(str(key))
+            clean, residual = _scrub_curriculum(item)
+            out[clean_key] = clean
+            bad = bad or key_bad or residual
+        return out, bad
+    if value is None or isinstance(value, (bool, int, float)):
+        return value, False
+    return _scrub_curriculum(str(value))
+
+
+def _clip(text: str, cap: int) -> str:
+    if len(text) <= cap:
+        return text
+    return text[:cap] + "\n[...]"
+
+
+def _trim_messages_to_budget(messages: list[dict[str, Any]],
+                             max_tokens: int) -> list[dict[str, Any]]:
+    """Keep a conversation within a compact-tier token budget (drop middle
+    turns, then clip content) while always preserving the first and last turn."""
+    if _token_estimate(messages) <= max_tokens:
+        return messages
+    kept = list(messages)
+    while _token_estimate(kept) > max_tokens and len(kept) > 2:
+        middle = kept[1:-1]
+        if not middle:
+            break
+        drop = max(middle, key=lambda m: len(str(m.get("content") or "")))
+        kept.remove(drop)
+    if _token_estimate(kept) > max_tokens:
+        cap = max(1, (max_tokens * 4) // max(1, len(kept)))
+        kept = [dict(m, content=_clip(str(m.get("content") or ""), cap))
+                for m in kept]
+    return kept
+
+
+def _format_curriculum_record(stage: str, messages: list[dict[str, Any]],
+                              metadata: dict[str, Any],
+                              tier: str) -> dict[str, Any]:
+    record = _format_record("sharegpt", messages, metadata)
+    record["stage"] = stage
+    meta = dict(record.get("metadata") or {})
+    meta["stage"] = stage
+    meta["curriculum"] = "decomposition_curriculum"
+    meta["tier"] = tier
+    record["metadata"] = meta
+    return record
+
+
+def _curriculum_hash(record: dict[str, Any]) -> str:
+    conv = record.get("conversations") or record.get("messages") or []
+    payload = {"stage": record.get("stage", ""), "conversations": conv}
+    norm = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def _load_curriculum_records(traces_or_records) -> list[dict[str, Any]]:
+    if isinstance(traces_or_records, dict):
+        traces_or_records = [traces_or_records]
+    records: list[dict[str, Any]] = []
+    paths: list[Path] = []
+    for item in traces_or_records:
+        if isinstance(item, dict):
+            records.append(item)
+        else:
+            paths.append(Path(item))
+    if paths:
+        for p in _source_files(paths):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            if isinstance(data, dict):
+                records.append(data)
+            elif isinstance(data, list):
+                records.extend(r for r in data if isinstance(r, dict))
+    return records
+
+
+def _synthetic_examples() -> list[dict[str, Any]]:
+    """A tiny, deterministic, secret-free seed set (one per stage) used to
+    bootstrap a curriculum when real trajectories are absent or too few."""
+    def _meta(stage: str) -> dict[str, Any]:
+        return {"stage": stage, "curriculum": "decomposition_curriculum",
+                "tier": "compact", "synthetic": True}
+
+    return [
+        {"stage": CURRICULUM_STAGES[0],
+         "conversations": [
+             {"from": "human",
+              "value": "Extract every function name from this code chunk and "
+                       "return a compact list."},
+             {"from": "gpt",
+              "value": "Functions: load_config, apply_safe_mode, "
+                       "resolve_endpoint."},
+         ],
+         "metadata": _meta(CURRICULUM_STAGES[0])},
+        {"stage": CURRICULUM_STAGES[1],
+         "conversations": [
+             {"from": "human",
+              "value": "For each chunk, summarize the API it exposes; then "
+                       "combine the summaries into one file overview."},
+             {"from": "gpt",
+              "value": "Chunk 1 exposes config loading; chunk 2 exposes the "
+                       "sandbox. Combined: the module loads config and runs a "
+                       "sandboxed interpreter."},
+         ],
+         "metadata": _meta(CURRICULUM_STAGES[1])},
+        {"stage": CURRICULUM_STAGES[2],
+         "conversations": [
+             {"from": "human",
+              "value": "Localize the bug across two files and patch both with "
+                       "minimal edits."},
+             {"from": "gpt",
+              "value": "Edited src/a.py (add a guard) and src/b.py (import "
+                       "it); tests pass."},
+         ],
+         "metadata": _meta(CURRICULUM_STAGES[2])},
+    ]
+
+
+def build_decomposition_curriculum(traces_or_records, *,
+                                   max_examples: int = 500,
+                                   target_tier: str = "compact"
+                                   ) -> list[dict]:
+    """Build curriculum-ordered training records from verified trajectories.
+
+    ``traces_or_records`` may name trajectory JSON files, trajectory
+    directories, or project roots (containing ``.pedacito/trajectories``), or
+    it may be a list of already-loaded record dicts. Only records with
+    ``verify_passed is True`` survive; every string is scrubbed via
+    ``safety.scrub()`` and any residual secret drops the record. Records are
+    ordered by progressive stage (chunk_extract -> map_reduce_synthesis ->
+    multi_file_localize_and_patch) and trimmed to the ``target_tier`` token
+    budget (default ``"compact"`` for 4B-14B local student models).
+    """
+    budget_tokens = _tier_token_budget(target_tier)
+    if max_examples < 0:
+        raise ValueError("max_examples must be non-negative")
+    records = _load_curriculum_records(traces_or_records)
+    examples: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for record in records:
+        if len(examples) >= max_examples:
+            break
+        if not isinstance(record, dict):
+            continue
+        metadata = record.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        if metadata.get("verify_passed") is not True:
+            continue
+        messages = record.get("messages")
+        if not isinstance(messages, list) or not messages:
+            continue
+        try:
+            normalised = _normalise_messages(messages)
+        except ValueError:
+            continue
+        stage = _classify_stage(metadata, normalised)
+        clean, residual = _scrub_curriculum(
+            {"messages": normalised, "metadata": metadata})
+        if residual:
+            continue
+        clean_messages = clean["messages"]
+        clean_metadata = clean["metadata"]
+        trimmed = _trim_messages_to_budget(clean_messages, budget_tokens)
+        if not trimmed:
+            continue
+        out = _format_curriculum_record(stage, trimmed, clean_metadata,
+                                        str(target_tier or "compact"))
+        digest = _curriculum_hash(out)
+        if digest in seen:
+            continue
+        seen.add(digest)
+        examples.append(out)
+    return examples
+
+
+def export_decomposition_curriculum(root, out_path, *,
+                                    max_examples: int = 500,
+                                    include_synthetic: bool = True) -> dict:
+    """Build and write a decomposition-curriculum JSONL file for a project.
+
+    ``root`` may be a project root or a list of roots; ``out_path`` is the
+    JSONL destination. With ``include_synthetic`` (default), a tiny secret-free
+    seed set fills the curriculum when real trajectories are absent. Generation
+    is pure Python (no GPU/torch). Returns a summary dict.
+    """
+    roots = root if isinstance(root, (list, tuple)) else [root]
+    examples = build_decomposition_curriculum(list(roots),
+                                              max_examples=max_examples)
+    if include_synthetic:
+        existing = {_curriculum_hash(e) for e in examples}
+        for synthetic in _synthetic_examples():
+            if len(examples) >= max_examples:
+                break
+            if _curriculum_hash(synthetic) in existing:
+                continue
+            examples.append(synthetic)
+            existing.add(_curriculum_hash(synthetic))
+
+    stage_order = {stage: index for index, stage in enumerate(CURRICULUM_STAGES)}
+    examples.sort(key=lambda e: (stage_order.get(e.get("stage", ""), 99),
+                                 _curriculum_hash(e)))
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":"))
+                    + "\n" for e in examples).encode("utf-8")
+    fileio.write_bytes(out_path, lines)
+
+    stage_counts: dict[str, int] = {}
+    for e in examples:
+        stage_counts[e.get("stage", "")] = \
+            stage_counts.get(e.get("stage", ""), 0) + 1
+    return {"ok": True, "path": str(out_path), "examples": len(examples),
+            "stages": stage_counts, "tier": "compact", "format": "sharegpt"}
+
+
 __all__ = ["DATASET_FORMATS", "DatasetFilter", "DatasetReport",
-           "build_dataset"]
+           "build_dataset",
+           "CURRICULUM_STAGES", "build_decomposition_curriculum",
+           "export_decomposition_curriculum"]
