@@ -240,6 +240,12 @@ def _cmd_models_update_catalog(args) -> int:
         cfg = _light_config(args)
     except ConfigError:
         cfg = None
+    if getattr(args, "offline", False):
+        # B-02: `--offline` skips the live refresh and reads only the cached /
+        # bundled catalog (the same air-gapped path as a disabled refresh).
+        if cfg is None:
+            cfg = Config()
+        cfg.auto_refresh_model_catalog = False
     res = model_catalog.update_catalog(cfg)
     if getattr(args, "json", False):
         print(json.dumps(res, indent=1, default=str))

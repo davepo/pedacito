@@ -1077,7 +1077,13 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             _finish_capture(tr)
             return tr
         try:
-            if any(r.ok for r in tr.results) or tr.changed or _svc._is_noop(tr.reply):
+            if any(r.ok for r in tr.results) or tr.changed \
+                    or _svc._is_noop(tr.reply) \
+                    or getattr(tr, "no_change_needed", False):
+                # B-22: a clean no-change finish (a read-only question that
+                # honestly concluded no edit) is NOT a zero-edit failure --
+                # it must not increment the consecutive zero-edit escalation
+                # counter, nor poison the attempt/lesson ledger.
                 memory_mod.clear_attempts(root, task)
                 memory_mod.clear_zero_edit(root, cfg)
                 # The profile un-stuck itself: drop this task's lease strikes and

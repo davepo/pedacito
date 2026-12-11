@@ -35,6 +35,17 @@ def _ask_reply_for_stdout(reply: str, applied: bool) -> str:
     return text.split("--- FILE:", 1)[0].rstrip() if applied else text
 
 
+def _interleaved_ask(cfg) -> bool:
+    """True when this config resolves to the interleaved execution engine
+    (B-19): the native tool channel has no stdout echo sink, so the CLI must
+    print a read-only prose answer itself."""
+    try:
+        from .. import config as config_mod
+        return config_mod.resolve_execution_mode(cfg) == "interleaved"
+    except Exception:
+        return False
+
+
 def _resolve_ask_task(args):
     """Fill ``args.task`` from a positional prompt, ``--task-file`` or stdin.
 
@@ -711,7 +722,10 @@ def _main(argv=None) -> int:
         paths = getattr(args, "paths", None)
         if isinstance(paths, str):
             paths = [paths]
-        if paths is None:
+        # B-20: `pdc index --no-summaries` parses an empty positional list
+        # (nargs="*"); default an empty/omitted target to "." like every other
+        # project command.
+        if paths is None or not paths:
             paths = [str(root_path)] if root_path is not None else ["."]
         elif root_path is not None:
             paths = [p if Path(str(p)).is_absolute()
@@ -1243,6 +1257,18 @@ def _main(argv=None) -> int:
                 if _new_verify and loop._task_named_tests(_new_verify):
                     # BUG-1006: same consent stamp as `auto` above.
                     cfg._tests_user_consent = True
+                if getattr(args, "verify", None) is not None \
+                        and str(args.verify).strip():
+                    # B-06: an explicit `--verify CMD` is the granted test
+                    # command for the autonomous loop -- set it so the
+                    # per-task impacted tests actually run via the internal
+                    # runner even when allow_shell=false (never dropped).
+                    cfg.test_command = str(args.verify).strip()
+                    cfg.verify_tests = True
+                    try:
+                        cfg.sources["test_command"] = "--verify"
+                    except Exception:
+                        pass
                 code = scaffold.run_new(
                     root, cfg, client, spec,
                     apply=args.apply, review=args.review,
@@ -1277,6 +1303,20 @@ def _main(argv=None) -> int:
                 print(f"\n[{s['calls']} calls, "
                       f"{s['completion_tokens']} tokens out, "
                       f"{s['seconds']:.0f}s]", file=sys.stderr)
+            # H5-05: a `new --complex` build that left failed ([!]) or
+            # unverified ([?]) task boxes in the plan must exit non-zero,
+            # never silently 0 -- the caller relied on the run "finishing".
+            if code == 0 and args.complex and args.apply:
+                plan_file = root / getattr(cfg, "auto_plan_file", "PLAN.md")
+                try:
+                    if plan_file.is_file():
+                        for _ln in plan_file.read_text(
+                                encoding="utf-8").splitlines():
+                            if _ln.strip().startswith(("- [!]", "- [?]")):
+                                code = 1
+                                break
+                except OSError:
+                    pass
             return code
 
         if args.cmd == "index":
@@ -1461,6 +1501,17 @@ def _main(argv=None) -> int:
                 reply = _ask_reply_for_stdout(
                     getattr(tr, "reply", ""),
                     bool(getattr(tr, "applied", False)))
+                if reply:
+                    print(reply)
+            elif args.cmd == "ask" and not getattr(args, "json", False) \
+                    and _interleaved_ask(cfg) \
+                    and not (getattr(tr, "results", None) or []):
+                # B-19: the interleaved engine speaks over the native tool
+                # channel (no stdout echo_stream sink), so a read-only
+                # question with 0 edit blocks would otherwise print only
+                # "[no edit blocks in the reply]" and drop the prose answer.
+                # Print the assistant's prose answer here, never swallow it.
+                reply = (getattr(tr, "reply", "") or "").strip()
                 if reply:
                     print(reply)
             locals_ref["last_result"] = tr

@@ -326,6 +326,18 @@ def run_planned(root: Path, cfg, client, idx, task: str, *, apply: bool,
         for i, t in enumerate(revised, 1):
             print(f"  revised {i}. {t}", file=sys.stderr)
         workspace.log_event(root, f"re-planned: {len(revised)} step(s)")
+    # H5-40: a split prompt whose earlier step(s) applied real edits while a
+    # later step honestly concluded no change (a clean no-op) must not read as
+    # an ERROR -- the real edits landed, so report success instead of "did not
+    # finish cleanly". Only when nothing remains unchecked (every box is done
+    # or a terminal failure) and at least one edit landed.
+    if code and cfg._plan_landed_edits:
+        remaining = sum(1 for ln in loop.read_plan(plan_path)
+                        if loop._is_unchecked(ln))
+        if not remaining:
+            print("\n[plan finished: real edits landed and the remaining "
+                  "step(s) concluded no change was needed]", file=sys.stderr)
+            code = 0
     return code
 
 
@@ -850,6 +862,24 @@ def _exact_name_exists(root: Path, rel: str) -> bool:
         return path.name in {p.name for p in path.parent.iterdir()}
     except OSError:
         return False
+
+
+_EXTENSIONLESS_COMMON_EXTS = (".md", ".markdown", ".rst", ".txt", ".adoc")
+
+
+def _extensionless_disk_path(root: Path, rel: str) -> str:
+    """The real on-disk file an extensionless conventional name refers to
+    (``README`` -> ``README.md``), or '' when no such file exists (H5-17). A
+    plan that says "Update README" must not false-positive "README does not
+    exist" when README.md sits on disk."""
+    name = rel.rsplit("/", 1)[-1].lower()
+    if "." in name or name not in _EXTENSIONLESS_FILES:
+        return ""
+    for ext in _EXTENSIONLESS_COMMON_EXTS:
+        cand = rel + ext
+        if (root / cand).is_file():
+            return cand
+    return ""
 
 
 def _creation_parent_issues(root: Path, rel: str, task_index: int
@@ -1391,6 +1421,18 @@ def _check_mention(root: Path, index, index_files: set[str], task_index: int,
 
     case_hit = _case_collision(root, rel, index_files)
     exists = _exact_name_exists(root, rel)
+    # H5-17: a referenced project file is "existing" when it is on disk OR
+    # present in the index -- never flagged missing on the index alone. An
+    # extensionless conventional name (README, CHANGELOG, LICENSE) maps to the
+    # real on-disk file (README -> README.md) before a missing-file verdict.
+    disk_rel = rel
+    if not exists:
+        ext_rel = _extensionless_disk_path(root, rel)
+        if ext_rel:
+            exists = True
+            disk_rel = ext_rel
+        elif rel in index_files:
+            exists = True
     planned_hit = ""
     if not exists and not mention.creation:
         planned_hit = next(
@@ -1422,7 +1464,7 @@ def _check_mention(root: Path, index, index_files: set[str], task_index: int,
         unknowns.add(f"{rel} is a planned creation: its symbols, callers and "
                      f"tests are unverified")
     elif exists or (case_hit and _is_windows()):
-        canonical = case_hit or mention.resolved
+        canonical = case_hit or (disk_rel if disk_rel != rel else mention.resolved)
         existing.add(canonical)
         if case_hit and case_hit != rel:
             issues.append(_issue(
@@ -1619,6 +1661,14 @@ def clear_plan(root: Path, plan_path=None, *, archive: bool = True) -> dict:
             result["cleared"] = True
         except OSError:
             pass
+    # B-43: a clear must also remove the plan's lock file (a 0-byte
+    # PLAN.md.lock otherwise survives, is not gitignored, and gets committed).
+    lock_path = path.with_name(path.name + ".lock")
+    try:
+        if lock_path.exists():
+            lock_path.unlink()
+    except OSError:
+        pass
     try:
         from . import events as events_mod
         events_mod.get(root).emit(

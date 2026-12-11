@@ -189,7 +189,7 @@ COMMAND_SPECS = [
      "description": "Build or refresh the index. `pdc index scope ...` "
                     "inspects or edits which folders are indexed "
                     "(.pedacitoignore / .gitignore rules).", "args": [
-        grp("common"),
+        grp("common", paths_nargs="*"),
         arg(("--no-summaries",), action="store_true",
             help="static index only; instant, no LLM calls"),
         arg(("--resummarise", "--resummarize"), action="store_true",
@@ -237,6 +237,11 @@ COMMAND_SPECS = [
                  "its context length, tokenizer ratio, the "
                  "tree-sitter syntax-check status and the resolved "
                  "project environment"),
+        arg(("--fix",), action="store_true",
+            help="with --doctor: inspect and safely repair common broken "
+                 "states (stale context pins, expired/corrupt model cards, "
+                 "orphaned run.lock, missing .git/info/exclude, plaintext "
+                 "api_key)"),
         arg(("--setup",), action="store_true",
             help="interactive first-run setup: finds a local server, "
                  "writes and validates a minimal config"),
@@ -734,6 +739,7 @@ COMMAND_SPECS = [
             help="expand the project description into a concrete, "
                  "sectioned spec (with interface contracts) before "
                  "planning"),
+        _PERSONA_PACK_FLAG,
         grp("execution_mode"),
         grp("background"),
     ]},
@@ -1325,6 +1331,9 @@ COMMAND_SPECS = [
             help="TCP port for models serve"),
         arg(("--dry-run",), dest="dry_run", action="store_true",
             help="with pull/serve: print the exact argv/endpoint without executing"),
+        arg(("--offline",), action="store_true", default=SUPPRESS,
+            help="with update-catalog: skip the live refresh and use only the "
+                 "cached or bundled offline catalog"),
         arg(("--root",), default=None, help="project root (with models serve)"),
         arg(("--json",), action="store_true", help=t_("cli.models.help.json")),
         arg(("--url",), action="append", default=[], metavar="URL",
