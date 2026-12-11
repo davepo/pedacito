@@ -248,8 +248,18 @@ class InputMixin:
 
     # --- raw key input -----------------------------------------------------
     def _readline(self) -> str | None:
-        """One line, or None at EOF. Headless scripts use this stream reader."""
+        """One line, or None at EOF. Headless scripts use this stream reader.
+
+        A pipe can deliver several commands in one read, and a lone ``\\r`` is
+        a line break too (``printf '/status\\r/quit\\r'``). Split on any line
+        ending, keep the remainder FIFO for the next call, and never drop a
+        command (H5-37): ``_run_headless`` then executes every line in order,
+        with ``/quit`` last.
+        """
         with self._input_lock:
+            pending = getattr(self, "_line_pending", None)
+            if pending:
+                return pending.pop(0)
             stream = self.stdin
             if stream is None:
                 return None
@@ -266,7 +276,15 @@ class InputMixin:
                     return None
             if raw == "" or raw is None:
                 return None
-            return str(raw).rstrip("\r\n")
+            text = str(raw).replace("\r\n", "\n").replace("\r", "\n")
+            parts = text.split("\n")
+            if parts and parts[-1] == "":
+                parts.pop()
+            if not parts:
+                return ""
+            if len(parts) > 1:
+                self._line_pending = parts[1:]
+            return parts[0]
 
     def _enter_raw_mode(self) -> None:
         """cbreak on POSIX; msvcrt needs no mode."""
