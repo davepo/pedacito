@@ -89,16 +89,17 @@ muestra qué extras están instalados y su comando de instalación exacto, y
 ### A1. Abre el panel de control
 
 ```bash
+pdc                          # inicio directo: asistente de configuración si es nuevo, o TUI si ya está configurado
 pedacito gui ~/code/your-project
 ```
 
-Pedacito inicia un servidor local en `127.0.0.1` y lo abre en tu navegador. La
+Pedacito inicia un servidor local en `127.0.0.1` y abre la aplicación de escritorio nativa (`pedacito[desktop]`) o tu navegador (`--browser`). La
 dirección que imprime es la que debes usar si la pestaña no se abre sola. Pasa
 `--port 8787` para fijar el puerto, `--no-open` para no lanzar un navegador y
 `--profile NAME` para elegir un perfil de modelo para el proyecto.
 
-Si aún no tienes un archivo de configuración, aparece un formulario de primer uso. Su botón
-**Find servers** busca LM Studio y Ollama en esta máquina.
+Si aún no tienes un archivo de configuración, aparece el asistente unificado Local+Alojado (también accesible ejecutando `pdc` sin argumentos en una terminal). Su botón
+**Find servers** busca LM Studio, Ollama, Lemonade y llama.cpp en esta máquina, o te permite configurar de inmediato un proveedor alojado.
 
 ### A2. Conecta un modelo
 
@@ -118,9 +119,9 @@ Los perfiles de proveedores alojados muestran ☁ Hosted en su lugar, y su botó
 deshabilitado: la calibración es solo para modelos locales; los modelos alojados usan
 automáticamente los valores por defecto de la tabla del proveedor.
 
-**Desde un proveedor alojado.** En la misma pestaña, haz clic en **+ Add Hosted Provider**.
+**Desde un proveedor alojado.** En la misma pestaña (o **⚙ Settings → Providers & API Keys**), haz clic en **+ Add Hosted Provider**.
 Elige un preajuste: **Claude (Anthropic)**, **ChatGPT (OpenAI)**, **DeepSeek**,
-**Qwen (DashScope)**, **Google Gemini** u **OpenRouter**. Proporciona la clave, o
+**Qwen (DashScope)**, **Google Gemini** u **OpenRouter**. Guarda las claves en el llavero de tu SO como ranuras de credenciales con nombre (`api_key_ref` + `billing_mode`, inspeccionables con `pdc config --keys`), o
 indica la variable de entorno que la contiene. Pedacito se conecta al proveedor,
 lista sus modelos e importa los que marques, un perfil por cada uno.
 
@@ -182,9 +183,9 @@ explica cuándo ayuda cada ajuste.
 4. Haz clic en **Run**. El panel **Engine V2** muestra la fase actual, el libro de
    requisitos (una línea por cláusula de tu petición, desde sin ubicar hasta verificada) y
    las búsquedas recientes.
-5. Cuando termina la ejecución, el panel **Changes** muestra el código antiguo y el
+5. Cuando termina la ejecución (mientras transmite en vivo tarjetas en línea de **Razonamiento** y **Llamadas a herramientas**), el panel **Changes** muestra el código antiguo y el
    nuevo de cada archivo lado a lado, con las palabras modificadas resaltadas. Puedes aceptar o
-   rechazar todo el conjunto, desmarcar archivos individuales o hacer clic en **Edit updated** para
+   rechazar todo el conjunto, desmarcar archivos individuales, añadir **comentarios en bloques diff** y pulsar **Request Revision** para pedir ajustes puntuales, o hacer clic en **Edit updated** para
    cambiar la versión nueva a mano antes de aceptar. Cada archivo muestra insignias de cláusula
    (`R1`, `R2`, ...) para las partes de tu petición a las que sirve; si aceptas
    solo algunos archivos, se señala cualquier cláusula que quede sin aceptar. Cada bloque de cambio dentro de un archivo es un bloque numerado que puedes aceptar por separado en el panel Changes.
@@ -222,7 +223,8 @@ Elige **Auto** y luego describe una meta, como `add CSV export to the report
 page, with tests`.
 
 - Marca **Plan only** en las opciones para recibir primero una lista de verificación. Puedes
-  editarla en el panel **Plan** (**Edit**, luego **Save**) y después hacer clic en **Run**.
+  editarla en el panel **Plan** (**Edit**, luego **Save**), limpiarla y archivarla con
+  **Clear Plan** (`pdc plan --clear` / `/plan clear` en la TUI), y después hacer clic en **Run**.
 - Sin **Plan only**, Pedacito planifica y luego aplica y verifica cada tarea.
   Las opciones incluyen un comando de verificación (por ejemplo `pytest -q`), rondas de reparación, un
   tope de tareas y minutos, un git worktree separado y continuar tras
@@ -307,9 +309,21 @@ la IP verificada para que una segunda respuesta DNS no pueda cambiarla a mitad d
   comentarios sobreviven, y cada edición se verifica antes de guardarse. La pestaña **Raw
   file / reset** muestra el archivo con cada secreto almacenado enmascarado como
   `***REDACTED***`; guarda la máscara sin cambios y se conserva la clave almacenada.
+- **Paleta de comandos (`Ctrl+K`):** pulsa `Ctrl+K` (`Cmd+K` en macOS) en cualquier
+  lugar de la GUI para saltar entre acciones, vistas, sesiones, perfiles, **Index Scope**
+  y **Clear Plan**.
+- **Árbol de archivos del workspace y visor:** explora el árbol del proyecto en el
+  panel **Files** e inspecciona archivos con números de línea y resaltado de sintaxis
+  sin conexión, junto con renderizado completo de Markdown GFM en la transcripción.
+- **Selector Index Scope:** abre **Index Scope** (desde **Project ▾** o `Ctrl+K`)
+  para previsualizar y activar/desactivar patrones de `.pedacitoignore` / `.gitignore`;
+  **Quick Index** es el valor predeterminado instantáneo (`--no-summaries`, cero llamadas al LLM).
 - **Servidores MCP:** **⚙ Settings → MCP Servers** agrega y administra servidores de herramientas
-  `[mcp_servers.<name>]` con nombre (probar, habilitar, confiar, eliminar) sin
+  `[mcp_servers.<name>]` con nombre (incluidas recetas sin conexión en un clic, probar, habilitar, confiar, eliminar) sin
   editar TOML a mano.
+- **Cajón de Ejecutor de comandos / Terminal:** el cajón inferior transmite la salida
+  de comandos en vivo (`run` / `verify` / comandos propios) integrado con **Fix This Crash**
+  cuando algo falla.
 - **Project ▾** también contiene **Calibrate All Local Models…** y los diálogos de
   mantenimiento: **Memory & repo lessons…**, **Skills library & creator…** (A19),
   **Consolidate session…** (A20), **Background servers…**, **Run project
@@ -506,12 +520,18 @@ de diseño completo.
 
 ### B1. Verifica la conexión
 
+Ejecución directa con `pdc`: ejecutar `pdc` sin argumentos abre el asistente unificado
+Local+Alojado `setup` cuando aún no tienes configuración de usuario, o inicia
+`pedacito tui` directamente cuando ya estás configurado.
+
 Configuración inicial guiada. `pedacito setup` inspecciona tu sistema operativo,
 arquitectura de CPU, RAM, VRAM (etiquetada como `"unknown"` en lugar de `0` en
 Windows AMD/Intel, recurriendo de forma conservadora a recomendaciones basadas
 en RAM), disco libre, runtimes locales (`ollama`, `llama-server`,
 `lemonade-server`, `lms`) y servidores activos; recomienda modelos
-`tiny`/`small`/`medium` sin conexión; ejecuta pull/serve con consentimiento;
+`tiny`/`small`/`medium` sin conexión (también disponible en cualquier momento con
+`pdc models recommend`); admite configuración de APIs alojadas y ranuras de credenciales
+en el llavero del SO (`pdc config --keys`); ejecuta pull/serve con consentimiento;
 escribe tu perfil; autocalibra y ejecuta una tarea de comprobación rápida opcional:
 
 ```bash
@@ -566,12 +586,15 @@ Una vez por servidor, ejecuta también:
 
 ```bash
 pedacito config --doctor
+pedacito doctor --fix          # autorrepara pins obsoletos, tarjetas, locks y git exclude
+pedacito config --keys         # listar/probar/eliminar credenciales con nombre en el llavero del SO
 ```
 
 Repite la verificación y luego sondea qué modos de salida estructurada admite el servidor,
 recomienda un `json_mode`, informa la ventana de contexto real y verifica
 si tree-sitter está activo. Las respuestas se recuerdan por una semana.
-`pedacito doctor` es el mismo informe con un nombre más corto; además imprime el
+`pedacito doctor` es el mismo informe con un nombre más corto; `--fix` repara
+de forma segura estados rotos comunes, y `doctor` además imprime el
 entorno resuelto del proyecto sin conexión (intérprete, directorios del PATH,
 gestor de paquetes y la evidencia de la elección). La detección solo lee metadatos
 locales: nunca ejecuta un script de activación, uv/poetry/conda/tox/nox, `npx`,
@@ -632,6 +655,8 @@ clave. `--match` es obligatorio, porque los catálogos alojados pueden contener 
 ```bash
 pedacito models scan --url https://api.deepseek.com/v1 \
   --api-key-env DEEPSEEK_API_KEY --match 'deepseek-chat'
+pedacito models recommend           # consejos de hardware sin conexión + equipo especialista sugerido
+pedacito models update-catalog      # actualización opcional de models.dev + biblioteca de familias
 ```
 
 Para medir un modelo de nuevo más tarde, ejecuta `pedacito calibrate`. Para medir cada perfil
@@ -651,6 +676,19 @@ comando de tarea se detiene antes de la siguiente llamada al modelo una vez que 
 ese tope (requiere `price_*_per_mtok` definido para el modelo). En el pie de la GUI,
 **KV Cache Hit %** muestra cuánto del prompt reutilizó tu servidor local, que
 es el número a vigilar si una sesión larga empieza a sentirse lenta.
+
+### B2a. Incorpora un repositorio existente (`pedacito init`)
+
+```bash
+pedacito init . --dry-run      # previsualiza detecciones y archivos
+pedacito init . --yes          # escribe .pedacitoignore, AGENTS.md, .pedacito.toml
+pedacito doctor --fix          # repara pins obsoletos, tarjetas, locks y git exclude
+```
+
+`pdc init` detecta los lenguajes, el corredor de pruebas y el linter, verifica el
+comando de pruebas, registra los artefactos de Pedacito en `.git/info/exclude` (nunca
+en `.gitignore`) y redacta un `AGENTS.md` conciso. Nunca sobrescribe un `AGENTS.md`
+ni un `.pedacito.toml` existente sin `--force`.
 
 ### B2b. Genera una imagen (`pedacito image`)
 
@@ -686,13 +724,22 @@ deprecated/
 *_old.py
 ```
 
-Ejecuta `pedacito files` de nuevo para confirmar. Dejar fuera lo que no necesitas le da al
-modelo más espacio para el código que te importa.
+Ejecuta `pedacito files` de nuevo para confirmar, o inspecciona y edita exclusiones
+directamente con `pdc index scope`:
+
+```bash
+pedacito index scope                # inspecciona carpetas indexadas frente a ignoradas
+pedacito index scope add dist/      # añade un patrón a .pedacitoignore
+pedacito index scope init-defaults  # escribe exclusiones predeterminadas sensatas
+```
+
+Dejar fuera lo que no necesitas le da al modelo más espacio para el código que te importa.
 
 ### B4. Revisa el costo y luego indexa
 
 ```bash
-pedacito cost ~/code/anki        # free: estimated model calls and time
+pedacito cost ~/code/anki           # gratis: llamadas al modelo y tiempo estimados
+pedacito index ~/code/anki --no-summaries  # Quick Index instantáneo (por defecto, cero llamadas al LLM)
 pedacito index ~/code/anki
 ```
 
@@ -713,6 +760,8 @@ línea `why listed:`, sobre un esqueleto del resto.
 
 ```bash
 pedacito ask ~/code/anki -t "make the leech threshold configurable"
+pdc ask "make the leech threshold configurable"   # prompt posicional en el directorio actual
+echo "explain retry backoff" | pdc ask -p         # entrada por tubería stdin + modo print limpio (-p)
 ```
 
 ```
@@ -828,6 +877,7 @@ pedacito auto . -t "add retry logic to the sync client" --apply  # plan, then im
 ```
 
 El plan es una lista de verificación en markdown en `PLAN.md`. Puedes editarlo antes de aplicarlo,
+limpiarlo y archivarlo en cualquier momento con `pdc plan --clear` (o `/plan clear` en la TUI),
 y una ejecución puede reanudarse; el archivo también guarda la meta completa, que una
 ejecución reanudada devuelve a cada tarea. Opciones útiles:
 
@@ -923,12 +973,14 @@ Límites: 4 imágenes, 10 MB cada una.
 
 Escribe una tarea como de costumbre, o usa `/help`, `/keys`, `/status`, `/auto GOAL`
 (las ediciones de una sola pasada reciben primero una sugerencia de modo Task; `/auto! GOAL` fuerza el
-ciclo de varios pasos), `/plan`, `/consolidate`, `/profile`, `/auto-delegate` (alias `/auto-route`), `/think`,
+ciclo de varios pasos), `/plan` (y `/plan clear` para archivar y eliminar el plan activo), `/consolidate`, `/profile`, `/auto-delegate` (alias `/auto-route`), `/think`,
 `/creative [on|off|auto]` (modo de diseño: on = cada tarea, auto = detectar tareas de diseño,
 off = ediciones quirúrgicas), `/apply`,
 `/image PROMPT` (genera una imagen con tu perfil de imagen), `/skills`, `/memory`, `/procs`, `/diff`, `/undo`, `/reset`, `/sidebar`,
+`/resume [ID]` (cargar una sesión guardada), `/copy [code]` (copiar la última respuesta o bloque de código), `/auth [list|delete ID]` (administrar credenciales en el llavero), `/ignore [list|add|remove|include]` (administrar alcance de `.pedacitoignore`), `/persona [ID|list|default]` (cambiar Paquetes de Persona),
 `/scroll up|down|top|bottom|N`, `/mouse [on|off]`, `/clear` y `/quit`.
-Los avisos de permiso aparecen en la barra del prompt (`y` una vez, `a` para la sesión,
+La TUI funciona sin bloqueo: `Esc` cancela limpiamente un turno en curso, `Ctrl+C` detiene de forma segura solo la tarea activa y `SIGWINCH` redimensiona los paneles en vivo.
+Los avisos de permiso aparecen en la barra del prompt (`y` una vez, `s` para la sesión, `p` para el proyecto,
 `n` para denegar).
 
 ### B11. Benchmarks
@@ -1173,6 +1225,36 @@ solo el mapa está desactualizado.
 
 ---
 
+## Recorrido de v0.9.0
+
+### Incorporación con `pdc` directo, `pdc init` y `pdc doctor --fix`
+
+```bash
+pdc                             # abre el asistente unificado Local+Alojado si eres nuevo, o la TUI
+pdc init .                      # detecta pruebas/linter, escribe .pedacitoignore y AGENTS.md, actualiza .git/info/exclude
+pdc doctor --fix                # autorrepara pins obsoletos, tarjetas vencidas, locks huérfanos y git exclude
+pdc config --keys               # lista/prueba/elimina credenciales con nombre en el llavero del SO
+```
+
+### Recetas MCP curadas y alcance del índice
+
+```bash
+pdc mcp add --list-recipes      # lista plantillas sin conexión (filesystem, github, sqlite, postgres, playwright, fetch)
+pdc mcp add filesystem          # agrega [mcp_servers.filesystem] sin editar TOML a mano
+pdc index scope                 # inspecciona rutas indexadas frente a ignoradas; `add`/`remove`/`init-defaults`
+```
+
+En la GUI, abre la **Paleta de comandos (`Ctrl+K`)** para saltar directo a **Index Scope**, **Clear Plan** o cualquier sesión o vista.
+
+### Paquetes de Persona y evolución automatizada del arnés (`pdc evolve`)
+
+Cambia entre 5 Paquetes de Persona EN/ES integrados (**El Capitán**, **El Audaz**, **La Estratega**, **El Taller**, **El Alquimista**) en **Settings**, o en vivo en la TUI con `/persona`. Para optimizar prompts, recuperación o verificadores previos de forma automática con Eval Harness v3:
+
+```bash
+pdc evolve run --track retrieval --iterations 5 --dry-run
+pdc evolve frontier             # ver la frontera de Pareto precisión-vs-contexto
+```
+
 ## Recorrido de v0.8.0
 
 Cada apartado es un recorrido breve por una función de v0.8.0. La referencia completa está en [docs/](docs/).
@@ -1304,36 +1386,47 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito audit [PROJECT] [--offline]` | Revisión de seguridad: un escaneo previo determinista (`--offline`, sin llamadas al modelo) y luego el DAG de revisión; `--fix ID` aplica un hallazgo seleccionado en un worktree aislado |
 | `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--prompt TEXT]` | Modo creador: escribe una skill o un comando validado (los hooks y los codemods siguen sin confianza hasta `pedacito trust`), auditado antes de recargarse |
 | `pedacito package eval NAME_OR_PATH [--live]` | Alias de `pedacito pkg eval`: evalúa el costo en prompt y los disparadores de un paquete |
-| `pedacito gui [PROJECT]` | Panel de control en el navegador: Task/Edit, Ask, Auto, New, How ?, Benchmarks, Settings |
-| `pedacito config --setup` | Configuración inicial: encuentra servidores y escribe perfiles |
+| `pedacito init [PROJECT] [--dry-run] [--yes] [--force]` | Incorporación del repo en un comando: detecta pruebas/linter, escribe `.pedacitoignore` y `AGENTS.md`, registra artefactos en `.git/info/exclude` |
+| `pedacito gui [PROJECT]` | Panel de control nativo de escritorio o navegador: Task/Edit, Ask, Auto, New, How ?, Benchmarks, Paleta de comandos (`Ctrl+K`), Settings |
+| `pedacito setup` | Asistente unificado Local+Alojado de primer uso (`pdc` directo lo ejecuta si no hay config, o abre `tui` si ya hay) |
+| `pedacito config --setup` | Configuración inicial interactiva clásica: encuentra servidores y escribe perfiles |
+| `pedacito config --keys [list\|test\|rm]` | Administra credenciales con nombre de proveedor en el llavero del SO (`api_key_ref`, `billing_mode`) |
 | `pedacito bundle create OUT_DIR \| verify BUNDLE_DIR` | Crea o verifica un paquete sin conexión (documentación, idiomas, metadatos de parsers, wheels opcionales) con integridad SHA-256; `setup --offline BUNDLE_DIR` aprovisiona desde él con cero llamadas de red |
 | `pedacito config --check` | ¿El servidor está activo y el modelo funciona? |
 | `pedacito config --doctor` | También sondea la salida estructurada, la ventana de contexto, el tokenizador y el sandbox |
-| `pedacito doctor [PROJECT] --bundle [OUT_ZIP]` | Escribe un ZIP de diagnóstico determinista y redactado (entorno, sandbox, extras, perfilador, últimos cinco eventos) y sale sin conectar al modelo |
+| `pedacito doctor [PROJECT] [--fix] [--bundle [OUT_ZIP]]` | Ejecuta diagnósticos, autorrepara pins/tarjetas/locks/git exclude (`--fix`) o escribe un ZIP redactado determinista (`--bundle`) |
 | `pedacito --safe-mode <comando>` | Ejecución de solo lectura: permisos de plan, sin shell, escrituras, MCP, web, hooks, skills ni instrucciones del proyecto; la configuración y el entorno no pueden debilitarlo |
 | `pedacito config --upgrade [--dry-run]` | Agrega a tu configuración las opciones recién documentadas, comentadas; `--dry-run` solo las lista |
 | `pedacito models [--profile NAME] [--model ID]` | Muestra los números ajustados del perfil activo (o de uno indicado); `--json` los imprime como JSON |
 | `pedacito models scan` | Encuentra servidores locales o una API alojada, elige modelos, escribe perfiles y los mide |
+| `pedacito models recommend [--vram-gb GB]` | Consejos sin conexión de modelos según VRAM/RAM y sugerencia de equipo especialista local |
+| `pedacito models update-catalog` | Actualización opcional del catálogo `models.dev` y la biblioteca local de familias |
 | `pedacito calibrate` | Mide el modelo y guarda una tarjeta de modelo que ajusta los valores por defecto; `--all` recorre cada perfil local (los modelos alojados se rechazan) |
 | `pedacito profiles [--recommend]` | Lista los perfiles y sus puntuaciones; sugiere roles |
 | `pedacito how "..."` | Pregunta cómo usar Pedacito. No se necesita proyecto |
 | `pedacito image PROMPT` | Genera una imagen con un modelo de imagen configurado (`--out`, `--size`, `--steps`, `--seed`) |
 | `pedacito files PROJ` | Qué se indexaría, y por qué. Gratis |
 | `pedacito cost PROJ` | Cuánto costará indexar. Gratis |
-| `pedacito index PROJ` | Construye o actualiza el índice |
+| `pedacito index PROJ [--no-summaries]` | Construye o actualiza el índice (`--no-summaries` es el Quick Index instantáneo predeterminado) |
+| `pedacito index scope [list\|add\|remove\|init-defaults]` | Inspecciona o edita las reglas de alcance en `.pedacitoignore` |
 | `pedacito map PROJ [-t "task"]` | Imprime el índice, ordenado para una tarea. No se necesita modelo |
-| `pedacito ask PROJ -t "..."` | Una tarea. Simulación por defecto. Agrega `--review`, `--apply`, `--refine` o `--creative` (modo de diseño) |
+| `pedacito ask PROJ -t "..."` | Una tarea (`pdc ask "prompt"` / tubería stdin / `-p`). Simulación por defecto. Agrega `--review`, `--apply`, `--refine` o `--creative` (modo de diseño) |
 | `pedacito explain PROJ -q "..."` | Responde una pregunta sobre el código. Sin ediciones |
 | `pedacito chat PROJ` | Sesión interactiva; el índice se mantiene caliente |
 | `pedacito tui PROJ` | TUI en pantalla dividida: transcripción + barra lateral de actividad/plan + Context Meter, consumo de tokens y telemetría de tok/s. `/help` lista los comandos slash; `--headless` es programable |
 | `pedacito rpc [PROJ]` | JSONL-RPC por stdin/stdout para editores y agentes; el índice se mantiene caliente |
+| `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervisa sesiones vivas del daemon/segundo plano (listar, adjuntar, dirigir, cancelar, diff); `pedacito sessions` es el alias de listado |
+| `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Tareas cron locales. `add --id NAME --cron '0 3 * * *' --project . -t '...'`; cada ejecución va aislada en worktree, protegida por sandbox D14 y acotada por presupuesto |
+| `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--once] [--json]` | Tareas disparadas por archivos con antirrebote: ejecuta la tarea cuando cambia un archivo vigilado (omite `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, archivos sensibles y symlinks) |
 | `pedacito mcp list` | Muestra las herramientas de los servidores MCP con nombre y sus indicadores de confianza |
+| `pedacito mcp add [RECIPE] [--list-recipes] [--project]` | Agrega una plantilla MCP curada sin conexión (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`) |
 | `pedacito new DIR -t "..."` | Inicia un proyecto desde cero (o `--spec FILE`); `--no-complex` (alias `--single`) desactiva la escalada automática a Complex |
 | `pedacito auto PROJ -t "..."` | Planifica una meta y luego la implementa tarea por tarea |
+| `pedacito goal [PROJ] -c "..."` | Bucle continuo `/goal`: itera hasta que se cumpla la condición, acotado por iteraciones/costo/minutos |
 | `pedacito autopsy --last PROJ` | Clasifica por qué falló la última ejecución, a partir de sus eventos tipados registrados (solo lectura, sin llamar al modelo; `--json` para scripts) |
 | `pedacito debug-report [PROJ]` | Escribe un informe de depuración estandarizado y redactado para compartir a mano (`--run ID`, `--out FILE`, `--no-model`, `--json`); no se sube nada. La GUI lo muestra en Proyecto ▾ → Informe de depuración… |
 | `pedacito tools PROJ [--task "..."] [--allow-tool NAME]` | Muestra qué herramientas se ofrecen al modelo para una tarea, el motivo de cada una (activa o no) y su permiso; `--allow-tool` restaura una herramienta podada solo para esa tarea |
-| `pedacito plan --check PLAN.md PROJ` | Valida una lista de tareas contra el índice antes de que se ejecute Auto o Complex (`--impact` previsualiza llamadores y pruebas; sale con 0 limpio/advertencias, 1 errores y 2 inválido) |
+| `pedacito plan [--check \| --clear \| --purge] [PLAN.md] PROJ` | Valida una lista de tareas contra el índice (`--check --impact`), o archiva y limpia el `PLAN.md` activo (`--clear`) |
 | `pedacito prompt --explain --last PROJ` | Muestra el presupuesto y la procedencia del prompt de la última ejecución (orden de secciones, conteos de tokens, método de conteo, hashes, disposiciones). `--compare RUN_ID` compara solo ids/hashes/conteos; nunca el texto del prompt |
 | `pedacito restore PROJ` | Deshace la última escritura |
 | `pedacito recover list [PROJ]` | Muestra los diarios de tareas inacabadas por UUID. `recover rollback ID PROJ` previsualiza una reversión vinculada de forma segura; añade `--apply` para realizarla |
@@ -1358,6 +1451,10 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito daemon [start\|stop\|status\|sessions]` | Daemon de sesiones headless solo en loopback con un índice compartido caliente; `status` funciona sin conexión y sale con 0 cuando no hay daemon |
 | `pedacito commit [--all] [-m MSG] [-y]` | Escanea el diff preparado en busca de secretos y luego crea un commit local. Nunca hace push; `--no-model` redacta sin conexión y `--allow-secrets` es la excepción explícita |
 | `pedacito pr [--base main] [--draft] [--dry-run] [-y]` | Redacta título y cuerpo del PR a partir del diff y los commits de la rama, y luego lo abre con `gh`. Nunca hace push de la rama |
+| `pedacito pr --watch [--pr NUM] [--once]` | Sondea comprobaciones de CI y comentarios de revisión; prepara una corrección acotada en un worktree aislado y escribe una propuesta redactada. Nunca hace push |
+| `pedacito issue REF [PROJECT] [--apply] [--branch NAME] [--dry-run]` | Convierte un issue de GitHub en una tarea local acotada (y rama opcional). `--draft` prepara el cuerpo de un PR; nunca abre ni hace push |
+| `pedacito review [PROJECT] [--pr NUM] [--post] [--dry-run]` | Revisa un PR o diff de rama: conteos de archivos/líneas, escaneo de secretos, lista de verificación. `--post` agrega un comentario redactado y nunca aprueba ni fusiona |
+| `pedacito fix-ci [PROJECT] [--run-id ID] [--worktree] [--dry-run]` | Diagnostica un registro de CI fallido y, con `--worktree`, prepara una corrección acotada más una propuesta redactada. Nunca hace commit ni push |
 | `pedacito prune PROJ` | Elimina sesiones, respaldos y eventos antiguos |
 | `pedacito reset PROJ [--reindex]` | Borra el estado de ejecución de `.pedacito/`. El código y la configuración permanecen |
 | `pedacito trust PROJ` | Aprueba el `.pedacito.toml` de un proyecto para que se apliquen sus ajustes de ejecución y sus interruptores de capacidades |
@@ -1365,6 +1462,8 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito pkg install|uninstall|list|audit|reload` | Administra paquetes locales/Git, el archivo de bloqueo SHA-256 y las auditorías de capacidades |
 | `pedacito worktree create\|list\|remove NAME` | Administra git worktrees aislados |
 | `pedacito workflow list\|validate\|run\|resume\|status [TARGET] [--personas] [--json]` | DAG de flujos de agentes reanudables desde `.pedacito/workflows/` (TOML o un subconjunto YAML de la stdlib), compuestos con personas de `.pedacito/agents/*.md`, ayudantes paralelos acotados y traspasos por blackboard; el estado se redacta por nodo y un solo presupuesto cubre la ejecución |
+| `pedacito campaign plan\|approve\|run\|resume\|status\|list\|report\|self-check [GOAL\|CAMPAIGN_ID]` | Campañas plan-first de múltiples paquetes de trabajo: el DAG del plan y los diarios viven en `.pedacito/campaigns/`, `approve` habilita `run`/`resume`, y `--channels NAME` retransmite alertas de compuerta, fallo, presupuesto y cierre. `--allow-unsafe-self-edit` se requiere para autoedición editable en sitio |
+| `pedacito workspace init\|list\|status\|index [--root DIR] [--json]` | Descubre un espacio de trabajo multirepo/monorepo (miembros internos desde `pyproject.toml`, `package.json`, `Cargo.toml`, `go.work`, más raíces externas confiables desde `.pedacito/workspace.toml`), indexa cada raíz y resuelve importaciones/símbolos entre repositorios vía claves `alias::rel` |
 | `pedacito ask --persona NAME` / `pedacito chat --persona NAME` | Aplica una persona declarativa (incluidas `planner`, `builder`, `reviewer`, `tester`, `documenter`, o la tuya). Solo puede reducir permisos, herramientas y presupuestos |
 | `pedacito serve --root PROJ --name web -- npm run dev` | Inicia un servidor en segundo plano con nombre para el proyecto |
 | `pedacito serve --host 0.0.0.0 --allow-remote --tls-self-signed` | Sirve el espacio de trabajo remoto seguro + PWA móvil (vinculación de dispositivos, TLS, revisión de solo lectura) |

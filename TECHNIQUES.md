@@ -1590,6 +1590,117 @@ drive `RpcServer` with fakes over `io.StringIO` and never spawn a process.
 
 ---
 
+## v0.9.0 techniques
+
+Version 0.9.0 adds four core harness and verification innovations while preserving
+every deterministic-first and prefix-cache invariant:
+
+### 59. Source-Grounded Material Hallucination Gate (`pedacito/grounding_gate.py`)
+
+**Problem.** Non-edit deliverables (`ask`/`explain` answers, `pdc audit` reports,
+`pdc review` summaries, Campaign Handoff briefs, eval question rows) have no
+syntax or test gate, so a small model can invent a file path, cite an
+out-of-range line, claim tests passed when they failed, or misstate a finding's
+severity.
+
+**Technique.** Two-stage verification (`verify_deliverable`):
+
+- **Stage 1 (deterministic, zero-LLM, millisecond-fast):** extracts file-path,
+  line-range, and symbol claims from the deliverable and checks them against the
+  project `Index` and disk (strictly through `security.resolve_safe_path`, so
+  containment holds and sensitive host paths are never read), plus optional
+  ground-truth `evidence` (`test_result`, `metrics`, `severities`, `findings`).
+- **Stage 2 (opt-in `stage2=True`):** an optional strict-JSON judge may *add*
+  findings, never remove Stage-1 ones, and any error, timeout, or malformed
+  reply fails safe back to the Stage-1 verdict.
+- **Material vs. Minor & auto-accept blocking:** findings are classified
+  **Material** (`fabricated_file`, `fabricated_symbol`, `line_out_of_range`,
+  `false_test_pass`, `metric_mismatch`, `inverted_conclusion`, `wrong_severity`)
+  vs. **Minor** (small line-offset slips). Any Material flag sets
+  `blocks_auto_accept = True`, blocking unattended auto-acceptance across `ask`,
+  `audit`, `review`, Campaign Handoff Reports, and `scorecard.json`
+  (`hallucination_gated_all_pass_rate`).
+
+### 60. Bounded RLM-style recursive composition & decomposition curriculum (`pedacito/rlm_exec.py`)
+
+**Problem.** Large files, logs, or multi-file sweeps can exceed a 4B–14B
+model's context window, while unrestricted recursive agents blow up token cost,
+latency, and security boundaries.
+
+**Technique.** `rlm_exec.py` provides a pure-Python, read-only recursive sub-LM
+engine consumed by `mcp_codemode`'s AST-whitelisted Python sandbox via three
+globals: `sub_query`, `map_chunks`, and `chunk_text`.
+
+- **Hard non-bypassable bounds (`RlmBudget`):** caps recursion depth
+  (`MAX_DEPTH_HARD_CEILING = 3`, default `2`), total sub-LM calls (`12`), total
+  tokens (`64,000`), total USD cost (`$0.50`), per-call chunk/result size,
+  `map_chunks` fan-out (`16`), and a shared `RunBudget` wall-clock deadline with
+  cancellation.
+- **Local-only & read-only:** sub-queries receive zero write/shell/network
+  tools, and every target endpoint is validated via `config._endpoint_is_local`
+  (`auto_route_allow_hosted` is forced off; non-local endpoints raise
+  `RlmSecurityError`).
+- **Defense-in-depth:** inputs and outputs pass through `safety.redact()` and
+  `taint.mark_from_text` untrusted-data framing so prompt injections inside a
+  scanned chunk cannot become instructions.
+- **3-stage decomposition curriculum (`dataset.py` / `foundry.py`):** exports
+  verified, `safety.scrub()`-redacted trajectories ordered across
+  `Stage 1: chunk_extract`, `Stage 2: map_reduce_synthesis`, and
+  `Stage 3: multi_file_localize_and_patch` trimmed to compact-tier budgets
+  (`2048`/`4096`/`8192` tokens) so 4B–14B student models can bootstrap
+  compositional generalization without GPU/torch at generation time.
+
+### 61. Automated code-level harness evolution (`pedacito/evolve.py`, `pdc evolve`)
+
+**Problem.** Hand-tuning retrieval weights, compaction heuristics, prompts, or
+pre-exit verifiers across model tiers is slow and prone to overfitting a single
+benchmark run.
+
+**Technique.** `pdc evolve` automates code-level harness evolution as an
+offline-safe, inspectable search loop:
+
+- **Filesystem archive:** every candidate's code diff, Eval Harness v3 scores,
+  and traces are persisted as raw files under `.pedacito/evolve/<run_id>/`.
+- **Isolated worktree copy-and-adapt:** mutates one mechanism at a time inside an
+  isolated git worktree on either the `retrieval` track (zero-extra-call
+  pure-Python: `select.py`, `rank.py`, `context_manager.py`, `fold.py`) or the
+  `harness` track (adds `prompts.py`, `verify.py`, `tools/schema.py`,
+  `pedacito/loop/*`).
+- **Pareto frontier & diverse sampling:** `compute_pareto_frontier` tracks the
+  exact non-dominated accuracy-vs-context-tokens frontier
+  (`pooled_criterion_pass_rate` vs. median tokens) and samples diverse parents
+  across it (`--population`).
+- **`min_delta` promotion gate & non-overridable security lockouts:** a
+  candidate promotes only when it clears the Eval Harness v3 `min_delta` noise
+  margin (default `0.02`, dry-run preview by default). `LOCKED_SECURITY_PATHS`
+  (`security.py`, `policy.py`, `taint.py`, `safety.py`, `secrets_store.py`,
+  `net.py`, `gitops.py`, `grounding_gate.py`, `evolve.py`, `config/schema.py`,
+  `gui/server.py`, `tools/execution.py`), `_LOCKED_GLOBS` (`sandbox*.py`,
+  `recovery*.py`, `permissions*.py`), and `.git`/`.github` are hard-blocked
+  before proposal application and again before promotion.
+
+### 62. Data-driven Persona Packs (`pedacito/personas/{roles,packs}`)
+
+**Problem.** Mixing stylistic tone overlays with capability-narrowing agent
+roles creates security ambiguity and wastes precious small-model prompt tokens.
+
+**Technique.** `pedacito/personas/` separates the two cleanly:
+
+- **`AgentPersona` roles (`roles.py`):** `.pedacito/agents/*.md` and user-level
+  role definitions (`planner`, `builder`, `reviewer`, `tester`, `documenter`,
+  `creator`) that can only *narrow* permissions, tools, and budgets.
+- **Stylistic Persona Packs (`packs.py`):** 5 built-in EN/ES packs (**The
+  Captain / El Capitán**, **The Maverick / El Audaz**, **The Fixer / La
+  Estratega**, **The Atelier / El Taller**, **The Alchemist / El Alquimista**)
+  providing UI/TUI/CLI labels and a razor-thin `<=40`-token (`<=220`-char)
+  nudge. User-authored packs load exclusively from `~/.config/pedacito/personas/`
+  (never from untrusted repo `.pedacito/` directories), enforce
+  `^[a-z0-9_-]{1,48}$` IDs, and strip/reject `_FORBIDDEN_PACK_FIELDS` covering
+  permissions, sandbox, `allow_shell`, `auto_route_allow_hosted`, and
+  verification settings.
+
+---
+
 ## v0.8.0 techniques
 
 Version 0.8.0 adds four techniques that help small models stay on track across a long session.
@@ -2311,6 +2422,10 @@ conversation into one `STATE` digest once it has been idle that long, using
 | Windows process-tree reaping (suspended job wrap + retained handle + orphan walk) | §51 | None (always on; it is the Windows `stop` path) | `job_note` / `born_ft` / `descendants` / `stop_note` / `stop_incomplete` in `.pedacito/procs/*.json`; the orphan crucible + fake-kernel32 portability tests |
 | Structured edit mode (one strict JSON reply, locally validated then applied atomically) | §57 | `edit_mode = "legacy"` (default) | `edit_mode = "structured"`; `schema_enforcement` (`strict`/`json_object`/`prompt_only`) and `schema_rejection` events; the three-arm `edit_mode_scores` on the model card |
 | Lean prompt profile + idle compaction (`prompt_profile`, `idle_compact_seconds`) | §58 | `prompt_profile = "standard"`, `idle_compact_seconds = 0` (both default) | A ~1.4k-token system prompt with the 4-tool core in Settings → Profiles → Reasoning & Execution Overrides; the redacted `idle_compacted` event |
+| Source-Grounded Material Hallucination Gate (`grounding_gate.py`) | §59 | `stage2=False` by default for Stage-2 judge; Stage-1 deterministic gate is always-on for deliverables | `blocks_auto_accept` on `ask`, `audit`, `review`, Campaign Handoff Reports, and `hallucination_gated_all_pass_rate` in `scorecard.json` |
+| Bounded RLM composition + 3-stage curriculum (`rlm_exec.py`) | §60 | Local-only & read-only by construction (`RlmBudget` hard caps) | `sub_query`/`map_chunks`/`chunk_text` in `mcp_codemode`; `decomposition_curriculum` recipe in `dataset.py`/`foundry.py` |
+| Automated harness evolution (`evolve.py`, `pdc evolve`) | §61 | Dry-run preview by default (`--apply` required on `promote`) | `.pedacito/evolve/<run_id>/` archive, `pdc evolve frontier`, `min_delta` promotion gate, hard-locked security paths |
+| Data-driven Persona Packs (`personas/{roles,packs}`) | §62 | `persona_pack = "default"` (off) | Settings, CLI `--persona-pack`, TUI `/persona`; user packs in `~/.config/pedacito/personas/` |
 
 ## Techniques that exist but are not a good fit
 

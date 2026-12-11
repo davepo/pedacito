@@ -1356,6 +1356,45 @@ Los servidores locales nunca se limitan con estos ajustes.
 |---|---|---|---|
 | `unified_chat_default_mode` | `"auto-route"` | `"auto-route"`, `"ask"`, `"task"`, `"auto"`, `"plan"` | Modo inicial del compositor de chat unificado. `auto-route` deja que el enrutador de intención elija por mensaje; cualquier otro valor fija el modo hasta que lo cambies. |
 
+## Ajustes de v0.9.0
+
+La versión 0.9.0 añade siete ajustes. Todos son preferencias locales; ninguno está
+sujeto a `pedacito trust`. Los valores por defecto de abajo son los integrados, y
+cada clave aparece en `pedacito config --reference` y en la GUI de Ajustes.
+
+### Paquetes de Persona (`persona_pack`, `picard_mode`)
+
+| Clave | Por defecto | Valores permitidos | Qué hace |
+|---|---|---|---|
+| `persona_pack` | `"default"` | `"default"`, `"the_captain"`, `"the_maverick"`, `"the_fixer"`, `"the_atelier"`, `"the_alchemist"`, o un id de paquete de usuario bajo `~/.config/pedacito/personas/` | Paquete de Persona estilístico basado en datos. Personaliza etiquetas de acción en GUI/TUI/CLI, encabezados de planificación/análisis, señales de permiso y un breve toque de tono de `<40` tokens. Estrictamente estilístico: un paquete nunca puede cambiar permisos, sandbox, `allow_shell`, `auto_route_allow_hosted` ni reglas de verificación. |
+| `picard_mode` | `false` | `true`, `false` | Alias retrocompatible: `true` equivale a `persona_pack = "the_captain"`. |
+
+Los ids de paquete se validan contra `^[a-z0-9_-]{1,48}$`. Los paquetes del usuario
+solo se cargan desde `<config de usuario>/personas/` — nunca desde un directorio
+`.pedacito/` no confiable de un repositorio — y cualquier campo que intente alterar
+permisos o sandbox se descarta. Véase [Personas](USAGE.md#personas).
+
+### Credenciales con nombre (`credentials`, `api_key_ref`, `billing_mode`)
+
+| Clave | Por defecto | Valores permitidos | Qué hace |
+|---|---|---|---|
+| `credentials` | `{}` | una tabla solo de usuario `[credentials.<id>]` | Ranuras de credencial con nombre por proveedor. Cada entrada lleva `provider`, `label`, `api_key_env` o `api_key_keyring`, y `billing_mode`. Se descarta de los archivos `.pedacito.toml` de proyecto, y el valor del llavero se lee en el momento de la llamada (nunca se copia a la configuración). |
+| `api_key_ref` | `""` | `""`, o `<proveedor>:<id>` como `deepseek:coding_plan` / `deepseek:payg` | Selecciona qué ranura de credencial usa el proveedor activo. Se resuelve a `api_key_env` / `api_key_keyring` y `billing_mode`, de modo que rotar entre claves PAYG/plan de codificación no requiere reescribir la configuración. |
+| `billing_mode` | `"payg"` | `"payg"`, `"token_plan"`, `"coding_plan"`, `"free"` | Modo de facturación de la credencial activa. `payg` es gasto medido en USD; `coding_plan` es gasto marginal $0 (plan de codificación de tarifa plana). Alimenta el alcance de límite de tasa y la telemetría de costo. |
+
+### Microcalibración automática y presupuesto de prefill (`auto_micro_calibrate`, `max_prefill_seconds`)
+
+| Clave | Por defecto | Valores permitidos | Qué hace |
+|---|---|---|---|
+| `auto_micro_calibrate` | `true` | `true`, `false` | Ejecuta la sonda de microcalibración rápida de nivel 0 (~5–10 s) la primera vez que se usa un modelo local sin calibrar, midiendo velocidad de prefill/decode, geometría de caché KV y compatibilidad de herramientas/edición, para que el pie de velocidad/prefill y el cálculo de presupuesto empiecen honestos. |
+| `max_prefill_seconds` | `0.0` | `0.0` o un número positivo | Latencia máxima objetivo de prefill de prompt (segundos) para modelos locales. Limita `flat_map_token_budget` y `max_gathered_chars` usando los tok/s de prefill medidos en la tarjeta. `0.0` desactiva el límite. |
+
+### Modo de ejecución (`execution_mode`)
+
+| Clave | Por defecto | Valores permitidos | Qué hace |
+|---|---|---|---|
+| `execution_mode` | `auto` | `auto`, `interleaved`, `two_phase` | Selecciona el motor de tareas. `auto` se resuelve por modelo: `interleaved` para APIs alojadas, servidores local-MoE y modelos locales grandes calibrados cuya tarjeta eligió llamadas nativas a herramientas; `two_phase` para modelos locales tiny/small/medium y sin calibrar. `interleaved` fuerza el bucle agéntico de leer/editar/probar; `two_phase` fuerza recopilar-y-responder. |
+
 ## Enrutador semántico opcional en CPU (`semantic_router_*`)
 
 El chat unificado elige una ruta (`ask`, `task`, `auto` o `plan`) y la delegación elige
@@ -1552,7 +1591,7 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `plan_threshold` / `max_replans` | 0 / 1 | Planifica automáticamente las tareas que nombran esta cantidad de archivos o requisitos; las tareas que nombran 5+ archivos se planifican automáticamente incluso con 0 a menos que esto se defina explícitamente (`--plan` fuerza una tarea, `--no-plan` la excluye); revisiones del planificador tras un paso fallido. |
 | `allow_steering` | true | Entrega al modelo en `chat` las líneas escritas a mitad de una tarea. |
 | `tool_mode` | `grammar` | `native` envía los pasos de búsqueda por el canal de llamadas a herramientas del modelo; `plain` (v0.3.3) los envía como palabras simples y breves (`read app.py 1 40`), lo que conviene a modelos pequeños que tropiezan con JSON; `calibrate` compara A/B los formatos y conserva el que puntúa mejor. Valores válidos: `grammar`, `native`, `plain`. |
-| `execution_mode` | `two_phase` | El motor de tareas: `two_phase` (recopilar y luego responder), `interleaved` (una conversación agéntica de leer/editar/probar) o `auto` (interleaved para APIs alojadas, servidores local-MoE y modelos locales grandes calibrados cuya tarjeta eligió llamadas nativas a herramientas; `two_phase` para modelos locales tiny/small/medium y sin calibrar). `--execution-mode` lo sobrescribe por ejecución; `/mode` en la TUI lo cambia en vivo. |
+| `execution_mode` | `auto` | El motor de tareas: `auto` (por defecto) elige `interleaved` (una conversación agéntica de leer/editar/probar) para APIs alojadas, servidores local-MoE y modelos locales grandes calibrados cuya tarjeta eligió llamadas nativas a herramientas, y `two_phase` (recopilar y luego responder) para modelos locales tiny/small/medium y sin calibrar. Fija `interleaved` o `two_phase` para anular la elección. `--execution-mode` lo sobrescribe por ejecución; `/mode` en la TUI lo cambia en vivo. |
 | `step_reasoning_first` | true | `true` coloca `reasoning` antes de la acción en cada paso de búsqueda (el modelo dice qué necesita y luego elige); sin definir deja que decida la tarjeta del modelo. `calibrate` mide ambos órdenes con la misma regla de adoptar-solo-si-es-0.1-mejor que `tool_mode`. |
 | `fewshot_steps` | unset | `true` muestra tres pasos resueltos de tu proyecto (grep de un símbolo, leerlo, done) una vez en el primer turno del usuario, incluso con gramática o llamadas nativas a herramientas; sin definir deja que decida la tarjeta del modelo. Unos 70 tokens de prompt extra en cada llamada de búsqueda (el servidor los guarda en caché tras la primera, pero un conteo de tokens de prompt como el de `eval` aún los incluye en cada llamada). `calibrate` lo adopta solo si elige la acción correcta 0.1 más a menudo sin pérdida de pasos bien formados. |
 | `edit_plan_brief` | true | El resumen de edición pide 1-3 líneas de plan antes de los bloques (archivo, líneas o símbolo, por qué) y ningún otro texto entre los bloques ni dentro de ellos. Una sobrescritura de prompt (`edit_format.md`, `answer.md`) lo omite. |

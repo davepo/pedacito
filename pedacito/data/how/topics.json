@@ -34,5 +34,37 @@
   [
     "Creative / design mode",
     "How do I turn on creative mode for design tasks?"
+  ],
+  [
+    "Persona Packs (EN/ES archetypes)",
+    "How do I pick a Persona Pack?"
+  ],
+  [
+    "Named multi-key credentials & keyring",
+    "How do I store several named API keys in the OS keyring?"
+  ],
+  [
+    "Index scope & .git/info/exclude",
+    "How do I control which folders Pedacito indexes?"
+  ],
+  [
+    "Source-grounded hallucination gate",
+    "How does Pedacito verify an answer is grounded in my code?"
+  ],
+  [
+    "Eval Harness v3",
+    "How do I score a model with dense criteria and reliability bars?"
+  ],
+  [
+    "Bounded RLM composition",
+    "How does Pedacito limit recursive RLM program composition?"
+  ],
+  [
+    "Evolve the harness (pdc evolve)",
+    "How do I evolve the harness with pdc evolve?"
+  ],
+  [
+    "Local multi-level thinking calibration",
+    "How do I tune multi-level thinking for local Qwen models?"
   ]
 ]

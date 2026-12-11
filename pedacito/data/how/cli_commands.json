@@ -224,18 +224,31 @@
   },
   {
     "name": "index",
-    "usage": "pedacito index PROJECT [--no-summaries | --resummarise]",
-    "summary": "Build or refresh the project index (map + summaries) that ask, explain and auto use.",
+    "usage": "pedacito index PROJECT [--no-summaries | --resummarise] | pedacito index scope [list|add|remove|init-defaults] [PATTERN ...] [--depth N] [--json]",
+    "summary": "Build or refresh the project index (map + summaries) that ask, explain and auto use. `index scope` lists the folder tree with per-folder file counts, ignored reasons and token-weight estimates, edits .pedacitoignore rules (add/remove) or writes the sane default exclusions (init-defaults); listing and editing the scope never calls a model.",
     "keywords": [
       "build index",
       "refresh index",
       "map",
-      "summaries"
+      "summaries",
+      "index scope",
+      "pedacitoignore",
+      "ignore folders",
+      "exclude",
+      "scope",
+      "index defaults",
+      "git info exclude"
     ],
     "examples": [
       "pedacito index .",
       "pedacito index . --no-summaries",
-      "pedacito index . --resummarise"
+      "pedacito index . --resummarise",
+      "pedacito index scope",
+      "pedacito index scope list --depth 2",
+      "pedacito index scope add 'dist/'",
+      "pedacito index scope remove 'tests/'",
+      "pedacito index scope init-defaults",
+      "pedacito index scope --json"
     ],
     "flags": [
       {
@@ -245,9 +258,28 @@
       {
         "flag": "--resummarise, --resummarize",
         "help": "discard cached summaries and regenerate them"
+      },
+      {
+        "flag": "scope [list|add|remove|init-defaults]",
+        "help": "inspect or edit index scope rules stored in .pedacitoignore"
+      },
+      {
+        "flag": "PATTERN ...",
+        "help": "gitignore-style patterns for scope add/remove"
+      },
+      {
+        "flag": "--depth N",
+        "help": "folder-tree depth for scope list (default 3)"
+      },
+      {
+        "flag": "--json",
+        "help": "with scope: print the rules and folder tree as JSON"
       }
     ],
-    "common": true
+    "common": true,
+    "notes": [
+      "Built-in defaults always exclude .git, .github, .gitlab, .venv, venv, node_modules, __pycache__, dist, build and .pedacito; prefix a rule with ! to opt a folder back in. Pedacito's own artifacts are hidden from git through .git/info/exclude (never .gitignore)."
+    ]
   },
   {
     "name": "ask",
@@ -492,8 +524,8 @@
   },
   {
     "name": "plan",
-    "usage": "pedacito plan --check [PLAN] [PROJECT] [--impact] [--json] | pedacito plan --init [PROJECT] [--force]",
-    "summary": "Validate a checklist against the index before Auto or Complex execution: contain every named path, resolve explicit symbols, check dependency order and preview the callers and tests. Warnings never block; definite errors exit 1 and an invalid plan exits 2. --init writes a starter PLAN.md checklist (never overwriting without --force), and a missing plan hints at it.",
+    "usage": "pedacito plan --check [PLAN] [PROJECT] [--impact] [--json] | pedacito plan --init [PROJECT] [--force] | pedacito plan --clear [PROJECT] [--purge]",
+    "summary": "Validate a checklist against the index before Auto or Complex execution: contain every named path, resolve explicit symbols, check dependency order and preview the callers and tests. Warnings never block; definite errors exit 1 and an invalid plan exits 2. --init writes a starter PLAN.md checklist (never overwriting without --force), and a missing plan hints at it. --clear archives the active checklist under .pedacito/plans/archive/ and removes it; --purge deletes it without archiving. --persona-pack ID applies a stylistic Persona Pack to the run.",
     "keywords": [
       "plan check",
       "validate plan",
@@ -504,14 +536,22 @@
       "cycle",
       "preview",
       "before auto",
-      "before complex"
+      "before complex",
+      "clear plan",
+      "purge plan",
+      "plan archive",
+      "delete plan",
+      "persona pack"
     ],
     "examples": [
       "pedacito plan --check .",
       "pedacito plan --check PLAN.md .",
       "pedacito plan --check PLAN.md . --impact",
       "pedacito plan --check PLAN.md . --json",
-      "pedacito plan --init ."
+      "pedacito plan --init .",
+      "pedacito plan --clear .",
+      "pedacito plan --clear . --purge",
+      "pedacito plan --check . --persona-pack the_captain"
     ],
     "flags": [
       {
@@ -557,6 +597,18 @@
       {
         "flag": "--profile NAME",
         "help": "apply a profile block"
+      },
+      {
+        "flag": "--clear",
+        "help": "archive the active plan under .pedacito/plans/archive/ and remove it"
+      },
+      {
+        "flag": "--purge, --delete",
+        "help": "with --clear: delete the plan outright instead of archiving it"
+      },
+      {
+        "flag": "--persona-pack ID",
+        "help": "stylistic Persona Pack (default, the_captain, the_maverick, the_fixer, the_atelier, the_alchemist or a user pack id)"
       }
     ],
     "notes": [
@@ -1565,8 +1617,8 @@
   },
   {
     "name": "config",
-    "usage": "pedacito config [--init | --setup | --check | --doctor | --upgrade [--dry-run] | --reference]",
-    "summary": "Show every resolved setting and where it came from; create, test, print, or add newly documented options to the config.",
+    "usage": "pedacito config [--init | --setup | --check | --doctor | --upgrade [--dry-run] | --reference | --keys]",
+    "summary": "Show every resolved setting and where it came from; create, test, print, or add newly documented options to the config. --keys lists, tests and deletes named credential slots, reporting each as Keyring, Env: VAR or Missing.",
     "keywords": [
       "config file",
       "config.toml",
@@ -1580,7 +1632,12 @@
       "environment",
       "venv",
       "interpreter",
-      "package manager"
+      "package manager",
+      "named credentials",
+      "credential slots",
+      "keyring",
+      "api key store",
+      "config keys"
     ],
     "examples": [
       "pedacito config",
@@ -1592,7 +1649,8 @@
       "pedacito config --upgrade",
       "pedacito config --upgrade --dry-run",
       "pedacito config --reference",
-      "pedacito config --profile big"
+      "pedacito config --profile big",
+      "pedacito config --keys"
     ],
     "flags": [
       {
@@ -1642,13 +1700,17 @@
       {
         "flag": "--config FILE",
         "help": "use this config file as well"
+      },
+      {
+        "flag": "--keys",
+        "help": "list, test and delete named credential slots (Keyring / Env: VAR / Missing)"
       }
     ]
   },
   {
     "name": "doctor",
-    "usage": "pedacito doctor [PROJECT] [--bundle [OUT_ZIP]] [--profile NAME] [--config FILE]",
-    "summary": "Alias of `pedacito config --doctor`: connects to the model, probes structured output, reports the sandbox and the detected test command, and prints the offline-resolved project environment (interpreter, PATH directories, package manager and evidence). Resolution only reads local metadata and executable presence: it never runs an activation script, uv/poetry/conda/tox/nox, npx, an install, or a network request. With --bundle it writes a deterministic, redacted diagnostic ZIP instead and exits without contacting the model; every member is passed through safety.redact and the secret scanner, and no source or .env file is included.",
+    "usage": "pedacito doctor [PROJECT] [--bundle [OUT_ZIP]] [--fix [--dry-run]] [--profile NAME] [--config FILE]",
+    "summary": "Alias of `pedacito config --doctor`: connects to the model, probes structured output, reports the sandbox and the detected test command, and prints the offline-resolved project environment (interpreter, PATH directories, package manager and evidence). Resolution only reads local metadata and executable presence: it never runs an activation script, uv/poetry/conda/tox/nox, npx, an install, or a network request. With --bundle it writes a deterministic, redacted diagnostic ZIP instead and exits without contacting the model; every member is passed through safety.redact and the secret scanner, and no source or .env file is included. With --fix it inspects and safely repairs common broken states: stale context pins, expired or corrupt model cards, an orphaned run.lock, a missing .git/info/exclude and a plaintext api_key; --dry-run prints the repair plan without changing anything.",
     "keywords": [
       "doctor",
       "environment",
@@ -1673,13 +1735,22 @@
       "support bundle",
       "diagnostic zip",
       "doctor bundle",
-      "redacted report"
+      "redacted report",
+      "doctor fix",
+      "repair",
+      "run.lock",
+      "stale context pin",
+      "corrupt model card",
+      "git exclude",
+      "plaintext api key"
     ],
     "examples": [
       "pedacito doctor .",
       "pedacito doctor --profile big",
       "pedacito doctor . --bundle pedacito-doctor.zip",
-      "pedacito config --doctor"
+      "pedacito config --doctor",
+      "pedacito doctor . --fix",
+      "pedacito doctor . --fix --dry-run"
     ],
     "flags": [
       {
@@ -1709,6 +1780,14 @@
       {
         "flag": "--lang en|es",
         "help": "interface language"
+      },
+      {
+        "flag": "--fix",
+        "help": "repair common broken states (stale context pins, bad model cards, orphaned run.lock, missing .git/info/exclude, plaintext api_key)"
+      },
+      {
+        "flag": "--dry-run",
+        "help": "with --fix: print the repair plan without changing anything"
       }
     ]
   },
@@ -2368,6 +2447,22 @@
       {
         "flag": "--json",
         "help": "print the onboarding report as JSON"
+      },
+      {
+        "flag": "--root DIR",
+        "help": "project root"
+      },
+      {
+        "flag": "--config FILE",
+        "help": "use this config file as well"
+      },
+      {
+        "flag": "--profile NAME",
+        "help": "apply a [profiles.NAME] block from your config"
+      },
+      {
+        "flag": "--lang en|es|fr|de|pt-br|ja|zh",
+        "help": "interface language"
       }
     ],
     "common": true

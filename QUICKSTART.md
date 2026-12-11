@@ -90,16 +90,17 @@ Pedacito itself.
 ### A1. Open the control panel
 
 ```bash
+pdc                          # bare launch: unified setup wizard if new, or TUI when configured
 pedacito gui ~/code/your-project
 ```
 
-Pedacito starts a local server on `127.0.0.1` and opens it in your browser. The
+Pedacito starts a local server on `127.0.0.1` and opens the native desktop shell (`pedacito[desktop]`) or your browser (`--browser`). The
 address it prints is the one to use if the tab does not open by itself. Pass
 `--port 8787` to pin the port, `--no-open` to skip launching a browser, and
 `--profile NAME` to pick a model profile for the project.
 
-If you have no config file yet, a first-run form appears. Its **Find servers**
-button looks for LM Studio and Ollama on this machine.
+If you have no config file yet, the unified Local+Hosted setup wizard appears (also reachable via bare `pdc` in a terminal). Its **Find servers**
+button looks for LM Studio, Ollama, Lemonade, and llama.cpp on this machine, or lets you configure a hosted provider right away.
 
 ### A2. Connect a model
 
@@ -119,9 +120,9 @@ Hosted provider profiles show ☁ Hosted instead, and their Calibrate button is
 disabled — calibration is only for local models; hosted models use
 provider-table defaults automatically.
 
-**From a hosted provider.** In the same tab, click **+ Add Hosted Provider**.
+**From a hosted provider.** In the same tab (or **⚙ Settings → Providers & API Keys**), click **+ Add Hosted Provider**.
 Choose a preset: **Claude (Anthropic)**, **ChatGPT (OpenAI)**, **DeepSeek**,
-**Qwen (DashScope)**, **Google Gemini**, or **OpenRouter**. Provide the key, or
+**Qwen (DashScope)**, **Google Gemini**, or **OpenRouter**. Store keys in your OS keyring as named credential slots (`api_key_ref` + `billing_mode`, inspectable with `pdc config --keys`), or
 name the environment variable that holds it. Pedacito connects to the provider,
 lists its models, and imports the ones you tick, one profile each.
 
@@ -183,9 +184,9 @@ explains when each setting helps.
 4. Click **Run**. The **Engine V2** panel shows the current phase, the requirement
    ledger (one line per clause of your request, from unlocated to verified), and
    recent lookups.
-5. When the run finishes, the **Changes** panel shows each file's old code and
+5. When the run finishes (while live-streaming inline **Reasoning** and **Tool-Call** timeline cards as it works), the **Changes** panel shows each file's old code and
    new code side by side, with the changed words highlighted. You can accept or
-   reject the whole set, untick individual files, or click **Edit updated** to
+   reject the whole set, untick individual files, add inline **diff hunk comments** and click **Request Revision** to steer targeted follow-up fixes, or click **Edit updated** to
    change the new version by hand before accepting. Each file shows clause
    badges (`R1`, `R2`, ...) for the parts of your request it serves; accepting
    only some files flags any clause left unaccepted. Each change block inside a
@@ -224,7 +225,8 @@ Choose **Auto**, then describe a goal, such as `add CSV export to the report
 page, with tests`.
 
 - Tick **Plan only** under the options to receive a checklist first. You can
-  edit it in the **Plan** panel (**Edit**, then **Save**), then click **Run**.
+  edit it in the **Plan** panel (**Edit**, then **Save**), clear/archive it with
+  **Clear Plan** (`pdc plan --clear` / TUI `/plan clear`), then click **Run**.
 - Without **Plan only**, Pedacito plans, then applies and verifies each task.
   Options include a verify command (for example `pytest -q`), repair rounds, a
   cap on tasks and minutes, a separate git worktree, and keep-going after a
@@ -309,9 +311,21 @@ the checked IP so a second DNS answer cannot swap it mid-request.
   comments survive, and every edit is checked before it is saved. The **Raw
   file / reset** tab shows the file with every stored secret masked as
   `***REDACTED***`; save the mask unchanged and the stored key is kept.
+- **Command Palette (`Ctrl+K`):** press `Ctrl+K` (`Cmd+K` on macOS) anywhere in
+  the GUI to jump between actions, views, sessions, profiles, **Index Scope**,
+  and **Clear Plan**.
+- **Workspace File Tree & Viewer:** browse the project tree in the **Files**
+  pane and inspect files with line numbers and offline syntax highlighting,
+  alongside full GFM Markdown rendering in the transcript.
+- **Index Scope Picker:** open **Index Scope** (from **Project ▾** or `Ctrl+K`)
+  to preview and toggle `.pedacitoignore` / `.gitignore` patterns; **Quick Index**
+  is the instant default (`--no-summaries`, zero LLM calls).
 - **MCP servers:** **⚙ Settings → MCP Servers** adds and manages named
-  `[mcp_servers.<name>]` tool servers (test, enable, trust, delete) without
-  hand-editing TOML.
+  `[mcp_servers.<name>]` tool servers (including one-click curated offline
+  recipes, test, enable, trust, delete) without hand-editing TOML.
+- **Command Runner / Terminal drawer:** the bottom drawer streams command
+  output live (`run` / `verify` / custom commands) with **Fix This Crash**
+  integration on failures.
 - **Project ▾** also holds **Calibrate All Local Models…** and the upkeep
   dialogs: **Memory & repo lessons…**, **Skills library & creator…** (A19),
   **Consolidate session…** (A20), **Background servers…**, **Run project
@@ -508,11 +522,17 @@ design loop.
 
 ### B1. Check the connection
 
+Bare `pdc` launch: running `pdc` with no arguments opens the unified Local+Hosted
+`setup` wizard when you have no user config yet, or launches `pedacito tui`
+directly once configured.
+
 First-time guided setup. `pedacito setup` probes your OS, CPU architecture, RAM,
 VRAM (labeled `"unknown"` rather than `0` on Windows AMD/Intel, falling back
 conservatively to RAM-based recommendations), free disk, local runtimes
 (`ollama`, `llama-server`, `lemonade-server`, `lms`), and running servers;
-recommends offline `tiny`/`small`/`medium` models; runs consent-gated pull/serve;
+recommends offline `tiny`/`small`/`medium` models (also available anytime via
+`pdc models recommend`); supports hosted API setup and OS-keyring credential
+slots (`pdc config --keys`); runs consent-gated pull/serve;
 writes your profile; auto-calibrates; and runs an optional smoke task:
 
 ```bash
@@ -567,12 +587,15 @@ Once per server, also run:
 
 ```bash
 pedacito config --doctor
+pedacito doctor --fix          # self-heal stale pins, expired cards, orphan locks & git exclude
+pedacito config --keys         # list/test/remove OS keyring named credentials
 ```
 
 It repeats the check, then probes which structured-output modes the server
 supports, recommends a `json_mode`, reports the real context window, and checks
 whether tree-sitter is active. The answers are remembered for a week.
-`pedacito doctor` is the same report under a shorter name; it also prints the
+`pedacito doctor` is the same report under a shorter name; `--fix` repairs
+common broken states safely, and `doctor` also prints the
 offline-resolved project environment (interpreter, PATH directories, package
 manager and the evidence behind the choice). Detection reads local metadata
 only: it never runs an activation script, uv/poetry/conda/tox/nox, `npx`, an
@@ -633,6 +656,8 @@ key. `--match` is required, because hosted catalogues can hold hundreds of model
 ```bash
 pedacito models scan --url https://api.deepseek.com/v1 \
   --api-key-env DEEPSEEK_API_KEY --match 'deepseek-chat'
+pedacito models recommend           # offline hardware advice + specialist team suggestion
+pedacito models update-catalog      # opt-in refresh of models.dev + local family library
 ```
 
 To measure a model again later, run `pedacito calibrate`. To measure every local
@@ -700,13 +725,22 @@ deprecated/
 *_old.py
 ```
 
-Run `pedacito files` again to confirm. Leaving out what you do not need gives the
-model more room for the code you care about.
+Run `pedacito files` again to confirm, or inspect and edit exclusions directly
+with `pdc index scope`:
+
+```bash
+pedacito index scope                # inspect indexed vs ignored folders
+pedacito index scope add dist/      # add a .pedacitoignore pattern
+pedacito index scope init-defaults  # write sane built-in exclusions
+```
+
+Leaving out what you do not need gives the model more room for the code you care about.
 
 ### B4. Check the cost, then index
 
 ```bash
-pedacito cost ~/code/anki        # free: estimated model calls and time
+pedacito cost ~/code/anki           # free: estimated model calls and time
+pedacito index ~/code/anki --no-summaries  # instant Quick Index (default, zero LLM calls)
 pedacito index ~/code/anki
 ```
 
@@ -727,6 +761,8 @@ On a large project, the files most likely to matter come first, each with a
 
 ```bash
 pedacito ask ~/code/anki -t "make the leech threshold configurable"
+pdc ask "make the leech threshold configurable"   # positional prompt in cwd
+echo "explain retry backoff" | pdc ask -p         # stdin pipe + clean print mode (-p)
 ```
 
 ```
@@ -844,7 +880,7 @@ pedacito auto . -t "add retry logic to the sync client" --apply  # plan, then im
 ```
 
 The plan is a markdown checklist in `PLAN.md`. You can edit it before you apply
-it, and a run can be resumed; the file also stores the full goal, which a
+it, clear/archive it anytime with `pdc plan --clear` (or `/plan clear` in the TUI), and a run can be resumed; the file also stores the full goal, which a
 resumed run hands back to each task. Useful flags:
 
 - `--verify "pytest -q"` checks and repairs each task.
@@ -939,13 +975,14 @@ files for the next task. The same works elsewhere: `--image PATH` on the CLI
 
 Type a task as usual, or use `/help`, `/keys`, `/status`, `/auto GOAL`
 (single-pass edits get a Task-mode suggestion first; `/auto! GOAL` forces the
-multi-step loop), `/plan`, `/consolidate`, `/profile`, `/auto-delegate` (alias `/auto-route`), `/think`,
+multi-step loop), `/plan` (and `/plan clear` to archive and remove the active plan), `/consolidate`, `/profile`, `/auto-delegate` (alias `/auto-route`), `/think`,
 `/creative [on|off|auto]` (design mode: on = every task, auto = detect design
 tasks, off = surgical edits), `/apply`,
 `/image PROMPT` (draw an image with your image profile), `/skills`, `/memory`, `/procs`, `/diff`, `/undo`, `/reset`, `/sidebar`,
+`/resume [ID]` (load a saved session), `/copy [code]` (copy last reply or code block), `/auth [list|delete ID]` (manage keyring credentials), `/ignore [list|add|remove|include]` (manage `.pedacitoignore` scope), `/persona [ID|list|default]` (switch Persona Packs),
 `/scroll up|down|top|bottom|N`, `/mouse [on|off]`, `/clear` and `/quit`.
-Permission prompts appear in the prompt bar (`y` once, `a` for the session,
-`n` deny).
+The TUI runs non-blocking: `Esc` cancels a running turn cleanly, `Ctrl+C` safely stops only the active task, and `SIGWINCH` resizes panes live.
+Permission prompts appear in the prompt bar (`y` once, `s` for this session, `p` for project, `n` deny).
 
 ### B11. Benchmarks
 
@@ -1188,6 +1225,36 @@ only the map is stale.
 
 ---
 
+## v0.9.0 quick tour
+
+### Bare `pdc` onboarding, `pdc init` & `pdc doctor --fix`
+
+```bash
+pdc                             # launches unified Local+Hosted setup if unconfigured, or TUI
+pdc init .                      # detects test runner/linter, writes .pedacitoignore & AGENTS.md, updates .git/info/exclude
+pdc doctor --fix                # self-heals stale context pins, expired cards, orphan locks & git exclude
+pdc config --keys               # list/test/delete OS keyring named credentials
+```
+
+### Curated MCP recipes & Index Scope
+
+```bash
+pdc mcp add --list-recipes      # list offline templates (filesystem, github, sqlite, postgres, playwright, fetch)
+pdc mcp add filesystem          # add [mcp_servers.filesystem] without hand-editing TOML
+pdc index scope                 # inspect indexed vs ignored paths; `add`/`remove`/`init-defaults`
+```
+
+In the GUI, open the **Command Palette (`Ctrl+K`)** to jump straight to **Index Scope**, **Clear Plan**, or any session/view.
+
+### Persona Packs & automated harness evolution (`pdc evolve`)
+
+Switch between 5 built-in EN/ES Persona Packs (**The Captain**, **The Maverick**, **The Fixer**, **The Atelier**, **The Alchemist**) in **Settings**, or live in the TUI with `/persona`. To optimize prompts, retrieval, or pre-exit verifiers automatically against Eval Harness v3:
+
+```bash
+pdc evolve run --track retrieval --iterations 5 --dry-run
+pdc evolve frontier             # view the Pareto accuracy-vs-context frontier
+```
+
 ## v0.8.0 quick tour
 
 Each item below is a short tour of a v0.8.0 feature. The full reference is in [docs/](docs/).
@@ -1319,25 +1386,31 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito audit [PROJECT] [--offline]` | Security review: a deterministic pre-scan (`--offline`, zero model calls), then the security-review DAG; `--fix ID` applies one selected fix in an isolated worktree |
 | `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--prompt TEXT]` | Creator Mode: write a validated skill or command (hooks and codemods stay untrusted until `pedacito trust`), audited before reload |
 | `pedacito package eval NAME_OR_PATH [--live]` | Alias of `pedacito pkg eval`: benchmark a package's prompt cost and triggers |
-| `pedacito gui [PROJECT]` | Browser control panel: Task/Edit, Ask, Auto, New, How ?, Benchmarks, Settings |
-| `pedacito config --setup` | First-time setup: find servers and write profiles |
+| `pedacito init [PROJECT] [--dry-run] [--yes] [--force]` | One-command repo onboarding: detect test runner/linter, write `.pedacitoignore` & `AGENTS.md`, register artifacts in `.git/info/exclude` |
+| `pedacito gui [PROJECT]` | Native desktop or browser control panel: Task/Edit, Ask, Auto, New, How ?, Benchmarks, Command Palette (`Ctrl+K`), Settings |
+| `pedacito setup` | Unified Local+Hosted first-run setup (bare `pdc` runs it when unconfigured, or launches `tui` when configured) |
+| `pedacito config --setup` | Classic interactive first-time setup: find servers and write profiles |
+| `pedacito config --keys [list\|test\|rm]` | Manage OS keyring named provider credential slots (`api_key_ref`, `billing_mode`) |
 | `pedacito bundle create OUT_DIR \| verify BUNDLE_DIR` | Build or verify an air-gapped bundle (docs, locales, parser metadata, optional wheels) with SHA-256 integrity; `setup --offline BUNDLE_DIR` provisions from it with zero network calls |
 | `pedacito config --check` | Is the server up, and does the model work? |
 | `pedacito config --doctor` | Also probe structured output, context window, tokenizer, and sandbox |
-| `pedacito doctor [PROJECT] --bundle [OUT_ZIP]` | Write a deterministic, redacted diagnostic ZIP (environment, sandbox, extras, profiler, last five events) and exit without contacting the model |
+| `pedacito doctor [PROJECT] [--fix] [--bundle [OUT_ZIP]]` | Run diagnostics, self-heal stale pins/cards/locks/git exclude (`--fix`), or write a deterministic redacted ZIP (`--bundle`) |
 | `pedacito --safe-mode <command>` | Read-only run: plan permissions, no shell, writes, MCP, web, hooks, skills or project instructions; config and environment cannot weaken it |
 | `pedacito config --upgrade [--dry-run]` | Add newly documented options to your config, commented out; `--dry-run` only lists them |
 | `pedacito models [--profile NAME] [--model ID]` | Show the active (or a named) profile's tuned numbers; `--json` prints them as JSON |
 | `pedacito models scan` | Find local servers or a hosted API, pick models, write profiles, measure them |
+| `pedacito models recommend [--vram-gb GB]` | Offline VRAM/RAM hardware model advice and local specialist team suggestion |
+| `pedacito models update-catalog` | Opt-in refresh of the `models.dev` catalog and local family library |
 | `pedacito calibrate` | Measure the model and save a model card that tunes defaults; `--all` walks every local profile (hosted models are refused) |
 | `pedacito profiles [--recommend]` | List profiles and their scores; suggest roles |
 | `pedacito how "..."` | Ask how to use Pedacito. No project needed |
 | `pedacito image PROMPT` | Draw an image with a configured image model (`--out`, `--size`, `--steps`, `--seed`) |
 | `pedacito files PROJ` | What would be indexed, and why. Free |
 | `pedacito cost PROJ` | What indexing will cost. Free |
-| `pedacito index PROJ` | Build or refresh the index |
+| `pedacito index PROJ [--no-summaries]` | Build or refresh the index (`--no-summaries` is the instant Quick Index default) |
+| `pedacito index scope [list\|add\|remove\|init-defaults]` | Inspect or edit `.pedacitoignore` scope rules |
 | `pedacito map PROJ [-t "task"]` | Print the index, ranked for a task. No model needed |
-| `pedacito ask PROJ -t "..."` | One task. Dry run by default. Add `--review`, `--apply`, `--refine`, or `--creative` (design mode) |
+| `pedacito ask PROJ -t "..."` | One task (`pdc ask "prompt"` / stdin pipe / `-p`). Dry run by default. Add `--review`, `--apply`, `--refine`, or `--creative` (design mode) |
 | `pedacito explain PROJ -q "..."` | Answer a question about the code. No edits |
 | `pedacito chat PROJ` | Interactive session; the index stays warm |
 | `pedacito tui PROJ` | Split-screen terminal UI: transcript + activity/plan sidebar + Context Meter, token burn and tok/s telemetry. `/help` lists the slash commands; `--headless` is scriptable |
@@ -1348,10 +1421,11 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Local cron tasks. `add --id NAME --cron '0 3 * * *' --project . -t '...'`; every run is worktree-isolated, D14 sandbox-gated and budget-capped |
 | `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--once] [--json]` | Debounced file-triggered tasks: run the task when a watched file changes (skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, sensitive files and symlinks) |
 | `pedacito mcp list` | Show the tools of the named MCP servers and their trust flags |
+| `pedacito mcp add [RECIPE] [--list-recipes] [--project]` | Add a curated offline MCP server template (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`) |
 | `pedacito new DIR -t "..."` | Start a project from scratch (or `--spec FILE`); `--no-complex` (alias `--single`) turns off the automatic Complex escalation |
 | `pedacito auto PROJ -t "..."` | Plan a goal, then implement it task by task |
 | `pedacito goal [PROJ] -c "..."` | Continuous `/goal` loop: iterate until the condition holds, bounded by iterations/cost/minutes |
-| `pedacito plan --check PLAN.md PROJ` | Validate a checklist against the index before Auto or Complex runs (`--impact` previews callers and tests; exit 0 clean/warnings, 1 errors, 2 invalid) |
+| `pedacito plan [--check \| --clear \| --purge] [PLAN.md] PROJ` | Validate a checklist against the index (`--check --impact`), or archive and clear the active `PLAN.md` (`--clear`) |
 | `pedacito autopsy --last PROJ` | Classify why the last run failed, from its recorded typed events (read-only, no model call; `--json` for scripts) |
 | `pedacito debug-report [PROJ]` | Write a standardized, redacted debug report to share by hand (`--run ID`, `--out FILE`, `--no-model`, `--json`); nothing is uploaded. The GUI shows it under Project ▾ → Debug Report… |
 | `pedacito tools PROJ [--task "..."] [--allow-tool NAME]` | Show which tools the model is offered for a task, the reason each is on or off, and its permission; `--allow-tool` restores one pruned tool for that task only |

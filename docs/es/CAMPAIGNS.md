@@ -74,6 +74,36 @@ a ejecutar. **Rechazar** lo marca como `failed` y registra el motivo. Ninguna de
 misma: para eso usa **Restaurar punto de control**. Cada decisión queda registrada en el paquete con su motivo
 y hora, y sale una alerta `gate_decided` si hay canales configurados.
 
+### Puerta antes de la fusión, autofix y reversión con alcance de worktree
+
+En modo worktree la puerta se ejecuta **dentro del propio worktree del paquete, antes de que la rama se
+fusione de vuelta** a la raíz de la campaña. Nada se confirma en la raíz de la campaña, y ningún
+ratchet/estado de raíz avanza, hasta que la puerta se supera y el corredor fusiona la rama. Un paquete
+que no supera la puerta conserva su worktree para inspección; sus cambios nunca tocan tu checkout principal.
+
+El mismo alcance se aplica a las dos vías de reparación. **Autofix** aplica una corrección acotada dentro
+del worktree del paquete y vuelve a ejecutar la puerta sobre la diferencia del worktree, nunca sobre la raíz
+en vivo. **Reversión** descarta los cambios del worktree (o restaura el punto de control en modo serie) y
+devuelve el paquete a `pending`, para que la siguiente reanudación lo reinicie desde un estado limpio.
+
+### Los informes de entrega están verificados contra las fuentes
+
+El Informe de entrega de campaña (`pdc campaign report`, y el panel de informe en la cabina) incrusta una
+**Comprobación de fundamento** por paquete de trabajo. `verify_handoff_grounding` pasa el resumen de entrega de
+cada paquete por la puerta de alucinación material fundamentada en fuentes: rutas de archivo inventadas,
+símbolos inventados y afirmaciones falsas de pruebas aprobadas se marcan como **material** y bloquean la
+autoaceptación, mientras que los pequeños deslices de líneas se marcan como **menores**. Un informe con
+marcas materiales le dice al responsable de publicación que revise de nuevo ese paquete antes de firmar; véase
+[SECURITY.md](SECURITY.md#puerta-de-alucinación-fundamentada-en-fuentes).
+
+### Encabezados de planificación y entrega del Paquete de Persona
+
+Cuando un Paquete de Persona está activo, sus etiquetas también fluyen a la campaña. El **encabezado de
+planificación** del paquete y el **encabezado de entrega** del informe se resuelven a través del paquete activo
+(por ejemplo `the_captain`), de modo que el texto orientado al operador coincide con la persona elegida. Un
+paquete solo puede cambiar estas etiquetas cosméticas — nunca permisos, sandbox, presupuestos ni reglas de
+verificación. Véase [Personas](USAGE.md#personas).
+
 ## Reanudación a prueba de fallos
 
 El diario se escribe de forma atómica (archivo temporal, `fsync`, luego `os.replace`) bajo un bloqueo

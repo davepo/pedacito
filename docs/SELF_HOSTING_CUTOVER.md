@@ -50,17 +50,35 @@ This operator checklist is the cutover plan for building Pedacito **v0.9.0 and l
 
 ## 4. Verify the pre-merge release gate
 
-- [ ] Run the dead-code gate and resolve all findings:
+- [ ] Run the whole quality gate (dead-code, perf, prompt-bloat and lazy-imports in one pass) and resolve all findings:
 
   ```bash
-  python scripts/quality_gate.py --dead-code
+  python scripts/quality_gate.py --all
   ```
 
-- [ ] Run the performance gate against the checked-in `perf_budget.json`; inspect any changed measurements and require all budgets to pass:
+  `--all` runs the four gates (`--dead-code`, `--perf`, `--prompt-bloat`,
+  `--lazy-imports`) and exits non-zero unless every section reports `ok`. The
+  performance gate compares against the checked-in `perf_budget.json`; inspect
+  any changed measurement and require every budget to pass.
+- [ ] Run the v0.9.0 release-gate test, which covers the self-hosting dogfood
+  contracts, `pdc evolve` smoke (Pareto `min_delta`, security-file lockout,
+  transfer matrices), packaging/WCAG and `quality_gate.py --all`:
 
   ```bash
-  python scripts/quality_gate.py --perf
+  python -m pytest tests/test_wp9023_release_gate.py -x -q
   ```
+
+- [ ] Run the black-box dogfood smoke runner (`DJ-01`–`DJ-10` at $0 LLM spend):
+  the deterministic CLI/TUI/core tier and, when Playwright is available, the
+  live GUI + headless Chromium tier:
+
+  ```bash
+  python scripts/dogfood_smoke.py --all
+  ```
+
+  The journeys are specified in `tests/dogfood/DOGFOOD_JOURNEYS.md`
+  (Tier A `DJ-01`–`DJ-08`, Tier C `DJ-09`–`DJ-10`; Tier B `DJ-11`–`DJ-15` are
+  the human/agent live-model friction journeys).
 - [ ] Run `python -m pytest tests/test_doc_sync.py -x -q` and `python -m pytest tests/test_i18n_and_docs_integrity.py -x -q`. Verify EN/ES links, mirrors and documentation integrity.
 - [ ] Run the full suite with the project-approved parallel runner:
 
@@ -79,7 +97,7 @@ This operator checklist is the cutover plan for building Pedacito **v0.9.0 and l
 | Builder isolation and bootstrap guard | Isolated builder identified; `pdc campaign self-check` passes against the target |  |
 | Profiles, hosted policy, budgets and alerts | Local profiles verified; hosted exception documented; limits and channels tested |  |
 | Campaign plan and execution | WP DAG/mutex review, explicit approval, cockpit monitoring and takeover/resume evidence |  |
-| Code and performance quality | `--dead-code` passes; performance budgets match `perf_budget.json` |  |
+| Code and performance quality | `quality_gate.py --all` passes 4/4; `test_wp9023_release_gate.py` passes; `dogfood_smoke.py --all` (Tier A + C) passes |  |
 | Documentation and tests | Both documentation tests and full parallel pytest suite pass |  |
 | Native dogfood and CI | Representative in-product run reviewed; required GitHub Actions checks are green |  |
 | Human release authorization | All above are Go; manual merge to `main` authorized; automatic merge remains disabled |  |

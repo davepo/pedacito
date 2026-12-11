@@ -50,17 +50,37 @@ Esta lista operativa es el plan de corte para compilar Pedacito **v0.9.0 y poste
 
 ## 4. Verificar la puerta de publicación previa a la fusión
 
-- [ ] Ejecuta la puerta de código muerto y resuelve todos los hallazgos:
+- [ ] Ejecuta toda la puerta de calidad (código muerto, rendimiento, hinchazón de prompt e importaciones diferidas de una vez) y resuelve todos los hallazgos:
 
   ```bash
-  python scripts/quality_gate.py --dead-code
+  python scripts/quality_gate.py --all
   ```
 
-- [ ] Ejecuta la puerta de rendimiento contra `perf_budget.json`, que está bajo control de versiones; inspecciona cualquier medición modificada y exige que todos los presupuestos pasen:
+  `--all` ejecuta las cuatro puertas (`--dead-code`, `--perf`, `--prompt-bloat`,
+  `--lazy-imports`) y sale con código distinto de cero salvo que cada sección
+  informe `ok`. La puerta de rendimiento compara contra `perf_budget.json`, bajo
+  control de versiones; inspecciona cualquier medición modificada y exige que
+  todos los presupuestos pasen.
+- [ ] Ejecuta la prueba de puerta de publicación de v0.9.0, que cubre los
+  contratos dogfood de autoalojamiento, el smoke de `pdc evolve` (`min_delta` de
+  Pareto, bloqueo de archivos de seguridad, matrices de transferencia),
+  empaquetado/WCAG y `quality_gate.py --all`:
 
   ```bash
-  python scripts/quality_gate.py --perf
+  python -m pytest tests/test_wp9023_release_gate.py -x -q
   ```
+
+- [ ] Ejecuta el corredor de smoke dogfood de caja negra (`DJ-01`–`DJ-10` con
+  $0 de gasto en LLM): el nivel determinista de CLI/TUI/núcleo y, cuando
+  Playwright esté disponible, el nivel de GUI en vivo + Chromium sin cabeza:
+
+  ```bash
+  python scripts/dogfood_smoke.py --all
+  ```
+
+  Los recorridos se especifican en `tests/dogfood/DOGFOOD_JOURNEYS.md`
+  (Nivel A `DJ-01`–`DJ-08`, Nivel C `DJ-09`–`DJ-10`; el Nivel B `DJ-11`–`DJ-15`
+  son los recorridos de fricción con modelos reales para humanos/agentes).
 - [ ] Ejecuta `python -m pytest tests/test_doc_sync.py -x -q` y `python -m pytest tests/test_i18n_and_docs_integrity.py -x -q`. Verifica los enlaces, espejos y la integridad documental EN/ES.
 - [ ] Ejecuta toda la suite con el ejecutor paralelo aprobado por el proyecto:
 
@@ -79,7 +99,7 @@ Esta lista operativa es el plan de corte para compilar Pedacito **v0.9.0 y poste
 | Aislamiento del constructor y guardia de arranque | Constructor aislado identificado; `pdc campaign self-check` pasa contra el destino |  |
 | Perfiles, política alojada, presupuestos y alertas | Perfiles locales verificados; excepción alojada documentada; límites y canales probados |  |
 | Plan y ejecución de campaña | Revisión del DAG/bloqueos mutex, aprobación explícita, supervisión en cabina y evidencia de toma manual/reanudación |  |
-| Calidad de código y rendimiento | Pasa `--dead-code`; presupuestos de rendimiento coinciden con `perf_budget.json` |  |
+| Calidad de código y rendimiento | Pasa `quality_gate.py --all` 4/4; pasa `test_wp9023_release_gate.py`; pasa `dogfood_smoke.py --all` (Nivel A + C) |  |
 | Documentación y pruebas | Pasan las dos pruebas documentales y toda la suite pytest paralela |  |
 | Dogfood nativo y CI | Ejecución representativa dentro del producto revisada; comprobaciones obligatorias de GitHub Actions en verde |  |
 | Autorización humana de publicación | Todo lo anterior está en Go; fusión manual a `main` autorizada; fusiones automáticas desactivadas |  |
