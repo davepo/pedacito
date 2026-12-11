@@ -289,8 +289,18 @@ class RenderMixin:
                     self.cfg, getattr(self.cfg, "active_profile", "") or "")
         except Exception:
             hosted = False
+        if not hosted:
+            # B-38/H5-36: `profile_is_hosted` inherits the config's local
+            # provider label, so a remote URL under `provider = "lemonade"`
+            # can read as local. The session's host-first check is stricter.
+            try:
+                local_check = getattr(self, "_current_target_is_local", None)
+                if callable(local_check) and not local_check():
+                    hosted = True
+            except Exception:
+                pass
         if hosted:
-            return "\u2601 Hosted"
+            return "\u2601 [HOSTED]"
         # ARCH-27: reflect calibration honestly — check the saved card (and a
         # card already applied onto the config) instead of claiming every local
         # model is "✓ Calibrated".

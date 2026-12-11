@@ -2096,7 +2096,7 @@ class CommandsMixin:
         if not text:
             return not self._quit
         if text.lower() in ("quit", "exit", "q"):
-            self._quit = True
+            self._request_quit()
             self._append(i18n.t("tui.goodbye", lang=self.lang), "system")
             return False
         if text.startswith("/"):
@@ -2123,7 +2123,7 @@ class CommandsMixin:
         self._append(f"\u00bb {line}", "user")
 
         if cmd in ("quit", "exit", "q"):
-            self._quit = True
+            self._request_quit()
             self._append(i18n.t("tui.goodbye", lang=self.lang), "system")
             return
         if cmd in ("help", "h", "?"):
@@ -2699,9 +2699,98 @@ class CommandsMixin:
                      "system")
         self._dirty = True
 
+    def _profile_is_image(self, name: str) -> bool:
+        """True when profile `name` is an image generator (no chat surface).
+
+        Such a profile must never be a Ctrl+P/Ctrl+L target: switching the
+        coding model to an image-only endpoint would leave the session unable
+        to answer. Detection is best-effort and never raises.
+        """
+        try:
+            body = (getattr(self.cfg, "profiles", None) or {}).get(name) or {}
+            modality = str(body.get("modality") or "").strip()
+            model = str(body.get("model") or "")
+            from .. import imagegen
+            if modality or model:
+                return bool(imagegen.is_image_model(
+                    model, modality=modality or None))
+            from .. import modelcard
+            from .. import roles as roles_mod
+            card = roles_mod._profile_card(self.cfg, name)
+            return bool(modelcard._card_is_image(card or {}))
+        except Exception:
+            return False
+
+    def _endpoint_is_strictly_local(self, base: str) -> bool:
+        """Host-first locality for the Ctrl+P guard (B-38/H5-36).
+
+        `config._endpoint_is_local(base, provider)` trusts an explicit local
+        provider label, so a hosted profile that inherits the config's
+        `provider = "lemonade"` while pointing at `api.deepseek.com` would look
+        local. For the cycle/badge safety check a named public host is hosted
+        regardless of that label; loopback/LAN IPs and `*.local` names stay
+        local, and a single-label intranet hostname is treated as local.
+        """
+        base = str(base or "").strip()
+        if not base:
+            return True
+        try:
+            import ipaddress
+
+            from ..config import _LOCAL_HOSTS, _endpoint_is_local, _hostname
+            host = _hostname(base)
+            if not host or host in _LOCAL_HOSTS or host.endswith(".local"):
+                return True
+            try:
+                addr = ipaddress.ip_address(host)
+            except ValueError:
+                addr = None
+            if addr is not None:
+                return bool(_endpoint_is_local(base, ""))
+            return "." not in host
+        except Exception:
+            return True
+
+    def _profile_is_local(self, name: str) -> bool:
+        """True when profile `name` points at a local/self-hosted endpoint.
+
+        A profile that names no `base_url` is treated as local/eligible: the
+        cycle cannot know it is hosted, and callers such as the profile-cycle
+        tests use bare profile dicts. Only an explicit non-local URL is
+        excluded (B-38/H5-36 local-only guard).
+        """
+        try:
+            body = (getattr(self.cfg, "profiles", None) or {}).get(name) or {}
+            base = str(body.get("base_url") or "").strip()
+            if not base:
+                return True
+            return self._endpoint_is_strictly_local(base)
+        except Exception:
+            return True
+
+    def _current_target_is_local(self) -> bool:
+        """Whether the ACTIVE target is local (profile URL, else config URL)."""
+        try:
+            active = str(getattr(self.cfg, "active_profile", "") or "")
+            body = (getattr(self.cfg, "profiles", None) or {}).get(active) or {}
+            base = str(body.get("base_url")
+                       or getattr(self.cfg, "base_url", "") or "").strip()
+            if not base:
+                return True
+            return self._endpoint_is_strictly_local(base)
+        except Exception:
+            return True
+
     def _cycle_profile(self, delta: int) -> None:
         """Cycle configured profiles only at safe turn boundaries (TUI-04:
-        gated on `_task_running`, not the session-lifetime `_running`)."""
+        gated on `_task_running`, not the session-lifetime `_running`).
+
+        B-38/H5-36: while `auto_route_allow_hosted` is off and the session is
+        on a local target, the cycle candidate list is local chat profiles
+        only. One keypress can therefore never silently land on a paid hosted
+        API (or an image-only profile). An explicit `/profile <name>` still
+        switches anywhere on purpose.
+        """
         if bool(getattr(self, "_task_running", False)
                 or getattr(self, "_busy", False)):
             self._append("Cannot switch model mid-run; wait for turn to finish.",
@@ -2712,6 +2801,18 @@ class CommandsMixin:
         if not profiles:
             self._append("No configured profiles to cycle.", "system")
             return
+        allow_hosted = bool(getattr(self.cfg, "auto_route_allow_hosted", False))
+        if not allow_hosted and self._current_target_is_local():
+            eligible = [name for name in profiles
+                        if self._profile_is_local(name)
+                        and not self._profile_is_image(name)]
+            if not eligible:
+                self._append("No local chat profiles to cycle; hosted routing "
+                             "is off (set auto_route_allow_hosted = true to "
+                             "include them).", "system")
+                self._dirty = True
+                return
+            profiles = eligible
         active = str(getattr(self.cfg, "active_profile", "") or "")
         if active in profiles:
             index = profiles.index(active)
@@ -5057,8 +5158,7 @@ class CommandsMixin:
         try:
             if action in ("list", "ls", ""):
                 tree = select_mod.index_scope_tree(self.root, max_depth=3)
-                self._append("Index scope (ignored dirs are pruned):", "system")
-                self._append(self._scope_tree_lines(tree), "system")
+                self._append("\n".join(self._scope_report_lines(tree)), "system")
                 return
             if action in ("add", "remove", "rm", "include"):
                 if not rest:
@@ -5095,17 +5195,77 @@ class CommandsMixin:
         self._append("Usage: /ignore [list|add PATTERN|remove PATTERN|"
                      "include PATH]", "error")
 
-    def _scope_tree_lines(self, node: dict, depth: int = 0) -> list[str]:
+    def _scope_report_lines(self, data: dict) -> list[str]:
+        """`/ignore list` output mirroring `pdc index scope list` (B-39).
+
+        Reports the current `.pedacitoignore` rules, the accurate
+        included/total file counts and token estimate, then the bounded folder
+        tree. Never passes a Python list through to `_append` (the old bug
+        printed `['  (root) (0 file(s))']`).
+        """
+        if not isinstance(data, dict):
+            return ["Index scope: (unavailable)"]
+        root = str(data.get("root") or self.root)
+        totals = data.get("totals") or {}
+        rules = ((data.get("rules") or {}).get(".pedacitoignore") or [])
+        rule_lines = [str(ln).strip() for ln in rules
+                      if str(ln).strip() and not str(ln).strip().startswith("#")]
+        lines = [f"Index scope for {root}"]
+        if rule_lines:
+            lines.append(".pedacitoignore rules:")
+            lines.extend(f"  {rule}" for rule in rule_lines)
+        else:
+            lines.append("(no .pedacitoignore rules -- built-in defaults "
+                         "apply: .git, .github, .gitlab, .venv, venv, "
+                         "node_modules, __pycache__, dist, build, .pedacito, ...)")
+        tree = data.get("tree")
+        depth = data.get("max_depth", 3)
+        try:
+            included = int(totals.get("included_files") or 0)
+            files = int(totals.get("files") or 0)
+            tokens = int(totals.get("tokens") or 0)
+        except (TypeError, ValueError):
+            included = files = tokens = 0
+        if not isinstance(tree, dict):
+            lines.append(f"Folder tree (depth {depth}; {included}/{files} "
+                         f"file(s) indexable, ~{tokens:,} tokens):")
+            return lines
+        lines.append(f"Folder tree (depth {depth}; {included}/{files} "
+                     f"file(s) indexable, ~{tokens:,} tokens):")
+        lines.extend(self._scope_tree_lines(tree, totals=totals))
+        lines.append("Legend: [ ] included, [x] ignored. "
+                     "Manage with `/ignore add|remove|include PATTERN`.")
+        return lines
+
+    def _scope_tree_lines(self, node: dict, depth: int = 0, *,
+                          totals: dict | None = None) -> list[str]:
         lines = []
         if not isinstance(node, dict):
             return lines
-        name = str(node.get("name") or "") or "(root)"
+        name = str(node.get("path") or ".") or "."
         ignored = bool(node.get("ignored"))
-        files = int(node.get("included_files") or node.get("files") or 0)
-        flag = " (ignored)" if ignored else f" ({files} file(s))"
-        lines.append(f"  {'  ' * depth}{name}{flag}")
+        mark = "x" if ignored else " "
+        try:
+            files = int(node.get("files") or 0)
+            included = int(node.get("included_files") or 0)
+            tokens = int(node.get("tokens") or 0)
+        except (TypeError, ValueError):
+            files = included = tokens = 0
+        if depth == 0 and isinstance(totals, dict):
+            # The root node's counts are authoritative; fall back to totals
+            # only when a tree node was trimmed.
+            included = int(totals.get("included_files") or included)
+            files = int(totals.get("files") or files)
+            tokens = int(totals.get("tokens") or tokens)
+        reason = str(node.get("reason") or "included")
+        reason_flag = "" if reason == "included" else f"  [{reason}]"
+        lines.append(f"  {'  ' * depth}[{mark}] {name}/  "
+                     f"({included}/{files} files, ~{tokens:,} tok){reason_flag}")
         for child in (node.get("children") or [])[:40]:
             lines.extend(self._scope_tree_lines(child, depth + 1))
+        if node.get("truncated"):
+            lines.append(f"  {'  ' * depth}... "
+                         "(deeper folders counted, not shown)")
         return lines
 
     def _bell_command(self, arg: str = "") -> None:

@@ -1,6 +1,7 @@
 """One split-screen session; composes the input, render and command mixins."""
 from __future__ import annotations
 
+import ast
 import codecs
 import contextlib
 import json
@@ -275,6 +276,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._live_reasoning_expanded = False
         self._dirty = True
         self._quit = False
+        # H5-41: set by /quit so the shutdown path skips slow finalizers.
+        self._quitting = False
         self._closed = False
         self._running = False
         # TUI-01: a task is actively running on the worker thread (distinct
@@ -315,6 +318,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._resized = False
         self._write_lock = threading.RLock()
         self._input_lock = threading.Lock()
+        # H5-37: lines left over when one stdin read carries several commands.
+        self._line_pending: list[str] = []
         # Per-prompt cancel flag: set when the main loop catches Ctrl+C during a
         # task, so a worker blocked in `_read_answer_line()` abandons its stdin
         # read instead of competing with `_run_interactive()` (SEC-04).
@@ -324,6 +329,14 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._event_path: Path | None = None
         self._event_offset = 0
         self._recent_events: dict[tuple, float] = {}
+        # B-41/H5-39: one clean activity line/card per tool invocation in a
+        # turn, even when `step` and `tool_call` (or the live listener and the
+        # event-file tail) both report it.
+        self._tool_dedupe_turn: int | None = None
+        self._tool_dedupe_keys: dict[tuple, int] = {}
+        self._tool_call_card_ids: dict[str, int] = {}
+        self._tool_call_targets: dict[tuple, tuple[float, int]] = {}
+        self._tool_step_targets: dict[tuple, tuple[float, int]] = {}
         self._last_telemetry_key: tuple = ()
         self._headless_sent = 0
         self._headless_activity_sent = 0
@@ -602,6 +615,89 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 k: ts for k, ts in self._recent_events.items() if ts >= cutoff}
         return True
 
+    def _tool_event_args(self, fields: dict):
+        """The tool arguments, parsed from a dict or a dict-like string."""
+        args = fields.get("args")
+        if isinstance(args, str) and args.lstrip().startswith("{"):
+            try:
+                parsed = ast.literal_eval(args)
+            except (ValueError, SyntaxError):
+                parsed = None
+            if isinstance(parsed, dict):
+                args = parsed
+        return args
+
+    def _tool_event_target(self, fields: dict) -> str:
+        """The primary argument of a tool event, used to match a `step` line
+        with the `tool_call` that describes the same invocation."""
+        args = self._tool_event_args(fields)
+        if isinstance(args, dict):
+            file = args.get("file") or args.get("path")
+            if file:
+                # Mirror the gather step's "file Lstart-end" label so a
+                # `step` and its `tool_call` match for ranged reads.
+                ranged = any(key in args for key in (
+                    "start", "start_line", "end", "end_line"))
+                if ranged:
+                    start = args.get("start_line", args.get("start", 1))
+                    end = args.get("end_line", args.get("end", "end"))
+                    return f"{file} L{start}-{end}"
+                return str(file)
+            for key in ("pattern", "command", "target", "query"):
+                value = args.get(key)
+                if value not in (None, ""):
+                    return str(value)
+            try:
+                return json.dumps(args, sort_keys=True, default=str)
+            except (TypeError, ValueError):
+                return repr(args)
+        return str(fields.get("detail") or args or "")
+
+    def _tool_args_signature(self, fields: dict) -> str:
+        """Full argument signature: distinct line ranges stay distinct."""
+        args = self._tool_event_args(fields)
+        if isinstance(args, dict):
+            try:
+                return json.dumps(args, sort_keys=True, default=str)
+            except (TypeError, ValueError):
+                return repr(args)
+        return str(fields.get("detail") or args or "")
+
+    def _tool_turn(self, fields: dict) -> int:
+        """The turn number for an event, resetting the per-turn dedupe state."""
+        try:
+            turn = int(fields.get("turn"))
+        except (TypeError, ValueError):
+            turn = (self._tool_dedupe_turn
+                    if self._tool_dedupe_turn is not None else 0)
+        if self._tool_dedupe_turn is None:
+            self._tool_dedupe_turn = turn
+        elif turn != self._tool_dedupe_turn:
+            self._tool_dedupe_turn = turn
+            self._tool_dedupe_keys.clear()
+            self._tool_call_card_ids.clear()
+            self._tool_call_targets.clear()
+            self._tool_step_targets.clear()
+        return turn
+
+    def _tool_recent_target(self, table: dict, key: tuple,
+                            window: float = 5.0) -> int | None:
+        entry = table.get(key)
+        if entry is None:
+            return None
+        recorded, card_id = entry
+        if time.monotonic() - recorded > window:
+            table.pop(key, None)
+            return None
+        return card_id
+
+    def _reset_tool_dedupe(self) -> None:
+        self._tool_dedupe_turn = None
+        self._tool_dedupe_keys.clear()
+        self._tool_call_card_ids.clear()
+        self._tool_call_targets.clear()
+        self._tool_step_targets.clear()
+
     def _on_event(self, kind: str, fields: dict) -> None:
         self._apply_event(kind, fields, source="live")
 
@@ -634,6 +730,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._dirty = True
             return
         if kind == "llm_start":
+            self._reset_tool_dedupe()
             self._stream_status = ""
             self._stream_phase = ""
             self._live_content = ""
@@ -672,7 +769,6 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             detail = str(fields.get("detail") or fields.get("file") or "")
             if fields.get("file") and fields.get("file") not in detail:
                 detail = f"{fields['file']} {detail}".strip()
-            self.activity.append(f"{action} {detail}".rstrip())
             now_t = time.monotonic()
             dur_ms = _as_int(fields.get("duration_ms"),
                              max(1, int((now_t - self._last_step_t) * 1000)))
@@ -682,16 +778,65 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                          or fields.get("obs") or "")
             if not output and fields.get("obs_chars"):
                 output = f"({int(fields['obs_chars'])} chars observed)"
-            self.add_tool_card(action, detail, ok=ok, duration_ms=dur_ms,
-                               output=output)
+            turn = self._tool_turn(fields)
+            target = self._tool_event_target(fields)
+            target_key = (turn, action.strip().lower(), target)
+            key = (turn, "step", action.strip().lower(), target)
+            existing = self._tool_dedupe_keys.get(key)
+            if existing is None:
+                existing = self._tool_recent_target(
+                    self._tool_call_targets, target_key)
+            if existing is not None:
+                # The same invocation was already recorded (as a tool_call or
+                # an earlier step). Keep one line/card; refresh its timing.
+                card = self.get_tool_card(existing)
+                if card is not None and dur_ms:
+                    card["duration_ms"] = dur_ms
+                self._tool_dedupe_keys[key] = existing
+                self._dirty = True
+                return
+            self.activity.append(f"{action} {detail}".rstrip())
+            card = self.add_tool_card(action, detail, ok=ok, duration_ms=dur_ms,
+                                      output=output)
+            self._tool_dedupe_keys[key] = int(card["id"])
+            self._tool_step_targets[target_key] = (
+                time.monotonic(), int(card["id"]))
         elif kind == "tool_call":
             name = str(fields.get("name") or fields.get("action") or "tool")
             args = str(fields.get("args") or fields.get("detail") or "")
             call_id = str(fields.get("id") or f"tc-{len(self.tool_cards) + 1}")
+            turn = self._tool_turn(fields)
+            target_key = (turn, name.strip().lower(),
+                          self._tool_event_target(fields))
+            if call_id in self._tool_call_starts:
+                # Exact duplicate delivery of a call already on screen.
+                self._dirty = True
+                return
+            key = (turn, "call", name.strip().lower(),
+                   self._tool_args_signature(fields))
+            existing = self._tool_dedupe_keys.get(key)
+            if existing is None:
+                existing = self._tool_recent_target(
+                    self._tool_step_targets, target_key)
+            if existing is not None:
+                # A `step` event already described this invocation: reuse its
+                # card so the result still updates the right line.
+                if call_id:
+                    self._tool_call_starts[call_id] = (
+                        time.monotonic(), existing)
+                    self._tool_call_card_ids[call_id] = existing
+                self._tool_dedupe_keys[key] = existing
+                self._dirty = True
+                return
             self.activity.append(f"{name} {args}".rstrip())
             card = self.add_tool_card(name, args, ok=True, duration_ms=0,
                                       output="")
-            self._tool_call_starts[call_id] = (time.monotonic(), card["id"])
+            self._tool_dedupe_keys[key] = int(card["id"])
+            if call_id:
+                self._tool_call_starts[call_id] = (time.monotonic(), card["id"])
+                self._tool_call_card_ids[call_id] = int(card["id"])
+            self._tool_call_targets[target_key] = (
+                time.monotonic(), int(card["id"]))
         elif kind == "tool_result":
             call_id = str(fields.get("id") or "")
             name = str(fields.get("name") or "tool")
@@ -710,6 +855,15 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     if preview:
                         card["output"] = _untrusted_text(preview)
             else:
+                # A second delivery of the same result must not add a card.
+                cid = self._tool_call_card_ids.get(call_id)
+                card = self.get_tool_card(cid) if cid is not None else None
+                if card is not None:
+                    card["ok"] = ok
+                    if preview:
+                        card["output"] = _untrusted_text(preview)
+                    self._dirty = True
+                    return
                 self.add_tool_card(name, str(fields.get("args") or ""),
                                    ok=ok, duration_ms=dur_ms, output=preview)
         elif kind == "tests":
@@ -861,7 +1015,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._watch_stop.set()
         thread = self._watch_thread
         if thread is not None:
-            thread.join(timeout=1.0)
+            thread.join(timeout=0.3)
         self._watch_thread = None
 
     def _watch_loop(self) -> None:
@@ -1374,6 +1528,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         """
         holder: dict = {"result": None, "error": None, "telemetry": {},
                         "done": False, "cancelled": False}
+        self._reset_tool_dedupe()
         self._perm_cancel.clear()
         self._install_run_runtime()
         self._start_watcher()
@@ -1482,6 +1637,20 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             except Exception:
                 pass
 
+    def _request_quit(self) -> None:
+        """`/quit`/`exit`: stop accepting work and unwind immediately (H5-41).
+
+        The flag is set before anything else, and a running worker is
+        cancelled without waiting on it. `_finish_task` skips the command's
+        on_done hook while quitting, so slow finalizers (diff refresh, git
+        probes, telemetry) can never keep the process alive.
+        """
+        self._quitting = True
+        self._quit = True
+        if bool(getattr(self, "_task_running", False)
+                or getattr(self, "_busy", False)):
+            self._cancel_task()
+
     def _cancel_task(self) -> None:
         """Cleanly cancel the running task: flag the loop, close the live
         stream, deny pending prompts and terminate child subprocesses —
@@ -1533,7 +1702,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 self.cfg.__dict__.pop("_cancel_event", None)
         except Exception:
             pass
-        if on_done is not None:
+        if on_done is not None and not bool(getattr(self, "_quitting", False)):
             on_done(holder)
 
     def _poll_task(self) -> None:
@@ -2287,7 +2456,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             thread = self._task_thread
             if thread is not None:
                 try:
-                    thread.join(timeout=1.0)
+                    # H5-41: /quit must not wait on a slow worker or probe.
+                    thread.join(timeout=0.2 if self._quitting else 1.0)
                 except Exception:
                     pass
             holder = self._task_holder or {}
@@ -2340,6 +2510,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._append(f"not run (session ended before it could start): "
                          f"{line}", "error")
         self._headless_pending.clear()
+        for line in getattr(self, "_line_pending", []):
+            self._append(f"not run (session ended before it could start): "
+                         f"{line}", "error")
+        self._line_pending.clear()
         self._redraw(force=True)
         return 0
 
