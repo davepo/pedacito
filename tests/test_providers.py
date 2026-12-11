@@ -147,3 +147,45 @@ def test_claude_quirks_apply_only_for_anthropic_and_users_can_override(
     assert explicit.json_mode == "object"          # the user overrode the quirk
     oai = load('base_url = "https://api.openai.com/v1"\nmodel = "gpt-4"\n')
     assert oai.json_mode == "object"               # generic hosted switch
+
+
+def test_hosted_provider_resolves_default_base_url_without_localhost_fallback(
+        tmp_path, monkeypatch):
+    """A minimal hosted profile naming `provider = "deepseek"` (or anthropic,
+    openai, gemini) without spelling `base_url` resolves to the provider's
+    canonical HTTPS endpoint instead of falling back to localhost:1234."""
+    from pedacito import config as config_mod
+    monkeypatch.setattr(config_mod, "USER_CONFIG", tmp_path / "none.toml")
+    proj = tmp_path / "p"
+    proj.mkdir()
+
+    def load(text, profile=None):
+        p = tmp_path / "cfg.toml"
+        p.write_text(text, encoding="utf-8")
+        return config_mod.load(root=proj, explicit=p, profile=profile,
+                               use_env=False, require_hardware=False,
+                               warn_budgets=False)
+
+    # Pure hosted-only config without base_url
+    ds = load('[universal]\ndefault_profile = "hosted"\n'
+              '[profiles.hosted]\nprovider = "deepseek"\nmodel = "deepseek-chat"\n')
+    assert ds.base_url == "https://api.deepseek.com/v1"
+    assert "provider default" in ds.sources["base_url"]
+
+    # Mixed local [universal] + hosted profile without repeating base_url
+    anth = load('[universal]\nbase_url = "http://127.0.0.1:11434/v1"\n'
+                '[profiles.claude]\nprovider = "anthropic"\nmodel = "claude-sonnet-4-6"\n',
+                profile="claude")
+    assert anth.base_url == "https://api.anthropic.com/v1"
+
+    # Explicit base_url on the profile always wins (e.g. proxy or test server)
+    proxy = load('[profiles.claude]\nprovider = "anthropic"\n'
+                 'base_url = "http://127.0.0.1:9999/v1"\nmodel = "claude-sonnet-4-6"\n',
+                 profile="claude")
+    assert proxy.base_url == "http://127.0.0.1:9999/v1"
+
+    # Explicit non-local corporate gateway in [universal] is preserved
+    gw = load('[universal]\nbase_url = "https://gw.corp.example/v1"\n'
+              '[profiles.claude]\nprovider = "anthropic"\nmodel = "claude-sonnet-4-6"\n',
+              profile="claude")
+    assert gw.base_url == "https://gw.corp.example/v1"
