@@ -2902,6 +2902,13 @@ def compute_unread(agent, task: str) -> list[str]:
     wanted = agent._task_file_targets(task)
     if not wanted:
         return []
+    # Never nudge the model to "read files your task will change" when the task
+    # explicitly forbids editing that file (e.g. "Never edit test_calc.py").
+    try:
+        from ..verify import deny_paths_from_task
+        denied = [_norm_key(d) for d in (deny_paths_from_task(task or "") or ())]
+    except Exception:
+        denied = []
     matched: dict[str, str] = {}          # normalised rel -> canonical rel
     for rel in agent.index.files:
         r = _norm_key(rel)
@@ -2910,6 +2917,18 @@ def compute_unread(agent, task: str) -> list[str]:
                 matched[r] = rel
     if not matched:
         return []
+    # When the task names at least one editable target alongside explicitly
+    # forbidden files ("Fix calc.py; never edit test_calc.py"), drop the
+    # forbidden files from unread must-reads so gather doesn't tell the model
+    # it "will change" a forbidden file. Preserve legacy fallback when the task
+    # only mentions a forbidden file with no other file targets.
+    if denied:
+        non_denied = {
+            r: rel for r, rel in matched.items()
+            if not any(file_token_match(r, d) for d in denied)
+        }
+        if non_denied:
+            matched = non_denied
     missing = []
     for low, rel in sorted(matched.items()):
         if agent._read_spans.get(low):

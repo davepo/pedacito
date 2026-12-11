@@ -1637,6 +1637,33 @@ def _resolve_screenshot(index, name: str) -> Path | None:
     return None
 
 
+def _broker_approve_capability(
+    cfg, index, action: str, *, setting_key: str, disabled_msg: str,
+    detail: str, risk_level: str = "medium",
+) -> str:
+    """Ask the active interactive Permission Broker when a config capability
+    flag (`allow_write`, `allow_screenshots`, `allow_browser`) is off.
+
+    Returns `""` when approved, or an error/refusal string when denied or when
+    running headless / in `safe_mode` / in `permission_mode="plan"` (U-02)."""
+    if (getattr(cfg, "safe_mode", False)
+            or str(getattr(cfg, "permission_mode", "ask") or "ask").strip().lower() == "plan"
+            or not security.permission_broker_active()):
+        return disabled_msg
+    summary = f"{action}: `{detail[:120]}`" if detail else f"Allow `{action}`"
+    allowed, msg = security.request_permission(
+        category=security.CAT_MODE_ESCALATION,
+        action_summary=summary,
+        detail=detail or action,
+        risk_level=risk_level,
+        reason=f"{setting_key} is off in the config",
+        key=f"{setting_key}:{action}:{detail}",
+        setting_key=setting_key,
+        project_root=str(getattr(index, "root", "") or ""),
+    )
+    return "" if allowed else msg
+
+
 def tool_screenshot(index, cfg, client, command: str = "", file: str = "",
                     start: int = 0) -> str:
     """Capture the screen (optionally launching an app first) and report it as
@@ -1648,8 +1675,16 @@ def tool_screenshot(index, cfg, client, command: str = "", file: str = "",
     launched process is stopped after the capture.
     """
     if not getattr(cfg, "allow_screenshots", False):
-        return ("ERROR: `screenshot` is disabled (config allow_screenshots = "
-                "false). Enable it to capture the screen for visual checks.")
+        err = _broker_approve_capability(
+            cfg, index, "screenshot",
+            setting_key="allow_screenshots",
+            disabled_msg=(
+                "ERROR: `screenshot` is disabled (config allow_screenshots = "
+                "false). Enable it to capture the screen for visual checks."),
+            detail=_as_text(command).strip() or _as_text(file).strip() or "screenshot",
+        )
+        if err:
+            return err
     cmd = _as_text(command).strip()
     file = _as_text(file).strip()
     start = _as_int(start, 0)
@@ -1779,10 +1814,18 @@ def tool_browser(index, cfg, client, command: str = "", pattern: str = "",
     Gated by `allow_browser`; launching a command also needs `allow_shell`.
     """
     if not getattr(cfg, "allow_browser", False):
-        return ("ERROR: `browser` is disabled (config allow_browser = false). "
+        err = _broker_approve_capability(
+            cfg, index, "browser",
+            setting_key="allow_browser",
+            disabled_msg=(
+                "ERROR: `browser` is disabled (config allow_browser = false). "
                 "Enable it and install the browser extra:\n"
                 "  pip install \"pedacito[browser]\"\n"
-                "  python -m playwright install chromium")
+                "  python -m playwright install chromium"),
+            detail=_as_text(command).strip() or "browser",
+        )
+        if err:
+            return err
     cmd = _as_text(command).strip()
     actions = _as_text(pattern).strip()
     start = _as_int(start, 0)
@@ -2110,10 +2153,21 @@ def _dispatch_impl(index, cfg, step: dict, client=None, agent=None,
                                    _as_text(step.get("size")))
     if action in MUTATING_ACTIONS:
         if not getattr(cfg, "allow_write", False):
-            return (f"ERROR: `{action}` is disabled (config allow_write = false). "
+            target_desc = _as_text(step.get("file", "")).strip()
+            if action == MOVE_ACTION and step.get("to"):
+                target_desc = f"{target_desc} -> {_as_text(step.get('to', '')).strip()}"
+            err = _broker_approve_capability(
+                cfg, index, action,
+                setting_key="allow_write",
+                disabled_msg=(
+                    f"ERROR: `{action}` is disabled (config allow_write = false). "
                     "Answer the task with search/replace edit blocks instead -- "
                     "`read` the lines you want to change, then emit them in your "
-                    "final reply.")
+                    "final reply."),
+                detail=target_desc or action,
+            )
+            if err:
+                return err
         if action == UNDO_ACTION:
             # Before the write-budget logic: undo carries no content.
             return tool_undo(index, cfg, step.get("file", ""))

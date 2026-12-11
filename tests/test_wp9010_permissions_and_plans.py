@@ -316,3 +316,64 @@ def test_cli_plan_clear_missing_returns_1(tmp_path, capsys):
     code, _out, _err = _cli(["plan", "--clear", str(root), "--lang", "en"],
                              capsys)
     assert code == 1
+
+
+def test_broker_approves_write_when_allow_write_off_and_fails_closed_headless(tmp_path):
+    """Live dogfood fix (DJ-11 / U-02): when allow_write=False and an active
+    Permission Broker is installed, `write` prompts the broker instead of
+    hard-refusing; headless / safe_mode / plan mode stay fail-closed."""
+    from types import SimpleNamespace
+    from pedacito.tools import execution as exec_mod
+
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    idx = SimpleNamespace(root=tmp_path, files={"a.py": {}})
+    cfg = Config(allow_write=False, permission_mode="ask")
+
+    # 1. Headless (no broker): fails closed
+    prev = security.permission_handler()
+    try:
+        security.set_permission_handler(None)
+        out = exec_mod.dispatch(idx, cfg, {"action": "write", "file": "a.py", "content": "x = 2\n"})
+        assert "allow_write = false" in out
+
+        # 2. Active broker in ask mode: prompts broker and writes on approval
+        seen = []
+
+        def approve(req):
+            seen.append(req)
+            return True, "Allowed once"
+
+        security.set_permission_handler(approve)
+        out2 = exec_mod.dispatch(idx, cfg, {"action": "write", "file": "a.py", "content": "x = 2\n"})
+        assert seen and seen[0]["setting_key"] == "allow_write"
+        assert "ERROR" not in out2
+        assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 2\n"
+
+        # 3. plan mode: still fails closed even with active broker
+        seen.clear()
+        cfg_plan = Config(allow_write=False, permission_mode="plan")
+        out3 = exec_mod.dispatch(idx, cfg_plan, {"action": "write", "file": "a.py", "content": "x = 3\n"})
+        assert "allow_write = false" in out3 and not seen
+    finally:
+        security.set_permission_handler(prev)
+
+
+def test_compute_unread_excludes_negative_scope_forbidden_files(tmp_path):
+    """Live dogfood fix (DJ-11): files explicitly forbidden by 'Never edit X'
+    must not be nudged as unread files the task will change."""
+    from types import SimpleNamespace
+    from pedacito.loop import gather as gather_mod
+
+    (tmp_path / "calc.py").write_text("def multiply(a, b): return a + b\n", encoding="utf-8")
+    (tmp_path / "test_calc.py").write_text("def test_m(): assert True\n", encoding="utf-8")
+    agent = SimpleNamespace(
+        index=SimpleNamespace(root=tmp_path, files={"calc.py": {}, "test_calc.py": {}}),
+        _read_spans={},
+        _task_file_targets=lambda _t: ["calc.py", "test_calc.py"],
+    )
+    missing = gather_mod.compute_unread(
+        agent, "Fix multiply() in calc.py. Never edit test_calc.py."
+    )
+    assert any("calc.py" in m for m in missing)
+    assert not any("test_calc.py" in m for m in missing)
+
