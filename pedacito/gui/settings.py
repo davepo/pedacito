@@ -204,10 +204,15 @@ FIELD_META: dict[str, FieldMeta] = {
                     "tools matching the current task are shown, and a server "
                     "not marked trusted asks the permission broker first. "
                     "Independent of the legacy allow_mcp catalog path."),
+    "persona_pack": FieldMeta(
+        label="Persona",
+        description="Stylistic Persona Pack: frames UI/TUI action labels, "
+                    "briefings, debriefs, and a concise prompt tone without "
+                    "altering safety or permissions. 'default' keeps standard labels."),
     "picard_mode": FieldMeta(
-        label="Captain Picard Mode (\"Make it so.\")",
-        description="Cosmetic Captain Picard Mode: relabels GUI/TUI submit, "
-                    "OK, Save, Apply, Run, and Commit buttons to 'Make it so.'"),
+        label="The Captain Alias (legacy picard_mode)",
+        description="Backwards-compatible alias for persona_pack = 'the_captain': "
+                    "relabels GUI/TUI primary action buttons and prompts."),
     "gui_high_contrast": FieldMeta(
         label="High Contrast (WCAG AAA)",
         description="Universal high contrast for every theme, in the GUI and the "
@@ -286,6 +291,9 @@ def _choices(name: str) -> list[str] | None:
         return list(semantic_router_mod.SUPPORTED_ROUTER_MODELS)
     if name in ("k_cache_quant", "v_cache_quant"):
         return ["", *config_mod._KV_QUANT_BITS]
+    if name == "persona_pack":
+        from ..personas import BUNDLED_PACK_IDS, DEFAULT_PACK_ID
+        return [DEFAULT_PACK_ID, *BUNDLED_PACK_IDS]
     return None
 
 

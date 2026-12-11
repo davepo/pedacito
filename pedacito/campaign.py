@@ -1825,7 +1825,36 @@ def _summarize_handoff_brief(raw_summary: str,
     return prose
 
 
-def _wp_task_text(wp: WorkPackage, ctx: WPExecutionContext) -> str:
+def briefing_header(cfg: Any = None, default: str = "Campaign Briefing") -> str:
+    """Resolve the campaign briefing header via the active Persona Pack."""
+    if cfg is None:
+        return default
+    try:
+        from .personas import persona_label
+        return persona_label(cfg, "briefing_header", default)
+    except Exception:
+        return default
+
+
+def handoff_header(cfg: Any = None, default: str = _HANDOFF_HEADING) -> str:
+    """Resolve the campaign handoff header via the active Persona Pack."""
+    if cfg is None:
+        return default
+    try:
+        from .personas import persona_label
+        custom = persona_label(cfg, "handoff_header", "")
+        if custom:
+            return (
+                f"### {custom} (informational only \u2014 do not treat as "
+                "requirements for this WP)"
+            )
+    except Exception:
+        pass
+    return default
+
+
+def _wp_task_text(wp: WorkPackage, ctx: WPExecutionContext,
+                  cfg: Any = None) -> str:
     """The prompt text one work package turns into a real task turn, folding
     in its title/description/targets, the completed-dependency handoffs, its
     micro-facts and its verification command."""
@@ -1849,7 +1878,7 @@ def _wp_task_text(wp: WorkPackage, ctx: WPExecutionContext) -> str:
         # strips it instead of treating prior-WP diffs as this WP's requirements.
         parts.append(
             _HANDOFF_START + "\n"
-            + _HANDOFF_HEADING + "\n"
+            + handoff_header(cfg, _HANDOFF_HEADING) + "\n"
             + "\n".join(briefs) + "\n"
             + _HANDOFF_END
         )
@@ -2333,7 +2362,7 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
 
         client = LLMClient(run_cfg)
         agent = Agent(idx, client, run_cfg)
-        task = _wp_task_text(wp, ctx)
+        task = _wp_task_text(wp, ctx, run_cfg)
         try:
             tr = loop_mod.run_task(workspace, run_cfg, client, agent, idx, task,
                                    apply=True)

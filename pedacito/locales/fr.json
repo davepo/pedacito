@@ -1871,5 +1871,17 @@
   "gui.tool.timeline": "Appels d’outils",
   "settings.mcp.recipe_add": "Ajouter le modèle",
   "settings.mcp.recipe_pick": "+ Ajouter depuis un modèle…",
-  "settings.mcp.recipe_title": "Modèles MCP hors ligne sélectionnés (trusted = false)"
+  "settings.mcp.recipe_title": "Modèles MCP hors ligne sélectionnés (trusted = false)",
+  "settings.persona_pack": "Persona",
+  "settings.persona_pack_hint": "Pack Persona stylistique : personnalise les libellés d’action, les repères TUI, les synthèses et un ton concis sans affaiblir la sécurité ni les permissions.",
+  "settings.persona_pack.default": "Par défaut (Standard)",
+  "settings.persona_pack.set": "Persona : {name}",
+  "settings.persona_pack.off": "Persona : Par défaut (Standard)",
+  "tui.persona.header": "Packs Persona (* = actif) :",
+  "tui.persona.set": "Pack Persona : {name} ({id}) — {action}",
+  "tui.persona.off": "Pack Persona : Par défaut (Standard)",
+  "tui.persona.unknown": "Pack Persona inconnu « {id} ». Disponibles : {available}",
+  "tui.persona.usage": "Utilisation : /persona [id|list|default]",
+  "cli.opt.persona_pack": "pack persona stylistique (default, the_captain, the_maverick, the_fixer, the_atelier, the_alchemist ou identifiant utilisateur)",
+  "cli.opt.agent_role": "rôle fonctionnel AgentPersona (planner, builder, reviewer, tester, documenter, creator) ; alias de --persona"
 }

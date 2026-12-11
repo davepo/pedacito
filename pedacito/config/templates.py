@@ -494,8 +494,10 @@ update_channel = "stable"
 # show_update_reminder: show a 1-line active-development reminder on interactive
 # exit and a subtle dismissible notice in the GUI. false opts out.
 # show_update_reminder = true
-# picard_mode: Cosmetic Captain Picard Mode: relabels GUI/TUI submit, OK, Save,
-# Apply, Run, and Commit buttons to 'Make it so.'
+# persona_pack: Stylistic Persona Pack ("default", "the_captain", "the_maverick",
+# "the_fixer", "the_atelier", "the_alchemist", or a user pack id).
+# persona_pack = "default"
+# picard_mode: Backwards-compatible alias for persona_pack = "the_captain".
 # picard_mode = false
 # screen_reader_mode: linear plain-text TUI output for screen readers ([STATUS],
 # [TOOL], [DIFF], [PERMISSION] lines; no cursor movement, box drawing or

@@ -24,6 +24,7 @@ from .. import llm as llm_mod
 from .. import loop
 from .. import memory as memory_mod
 from .. import modelcard
+from .. import personas as personas_mod
 from .. import plan as plan_mod
 from .. import processes
 from .. import profiles as profiles_mod
@@ -109,7 +110,8 @@ Pedacito TUI commands
   /theme high-contrast [on|off]  WCAG AAA contrast for any theme (GUI + TUI)
                             (shared with the GUI Theme Manager)
   /lang [en|es]             switch interface language (F3 toggles EN/ES)
-  /picard [on|off]          toggle Captain Picard Mode ('Make it so.')
+  /persona [ID|list|default]
+                            switch Persona Pack (alias: /picard [on|off])
   /image PROMPT [--out FILE] [--size WxH]
                             generate an image with the configured image profile
   /voice [status|WAV]       report the local voice backend (bare /voice too)
@@ -318,7 +320,8 @@ Comandos de Pedacito TUI
   /theme [NOMBRE]           listar temas de color o cambiar a NOMBRE
   /theme high-contrast [on|off]  contraste WCAG AAA para cualquier tema (GUI + TUI)
   /lang [en|es]             cambiar idioma de la interfaz (F3 alterna EN/ES)
-  /picard [on|off]          activar o desactivar el Modo Capitán Picard ('Hágalo así.')
+  /persona [ID|list|default]
+                            cambiar paquete de persona (alias: /picard [on|off] — 'Hágalo así.')
   /image PROMPT [--out ARCHIVO] [--size WxH]
                             generar una imagen con el perfil de imagen configurado
   /voice [status|WAV]       informa del backend de voz local (también /voice solo)
@@ -567,10 +570,69 @@ class CommandsMixin:
         self._append(message, "system")
         self._dirty = True
 
+    def _persona_command(self, arg: str) -> None:
+        """`/persona [id|list|default]`: inspect or switch Persona Packs live."""
+        raw = str(arg or "").strip()
+        low = raw.lower()
+        active_id = personas_mod.effective_pack_id(self.cfg)
+        packs = personas_mod.list_persona_packs(lang=self.lang)
+        if low in ("", "list", "ls"):
+            self._append(i18n.t("tui.persona.header", lang=self.lang), "system")
+            mark_def = "*" if active_id == personas_mod.DEFAULT_PACK_ID else " "
+            def_name = i18n.t("settings.persona_pack.default", lang=self.lang)
+            self._append(f"  {mark_def} default — {def_name}", "system")
+            for pack in packs:
+                pid = pack["id"]
+                mark = "*" if pid == active_id else " "
+                tagline = pack.get("tagline") or ""
+                suffix = f" — {tagline}" if tagline else ""
+                self._append(f"  {mark} {pid} ({pack.get('name', pid)}){suffix}", "system")
+            return
+        if low in ("default", "off", "none", "reset", "false", "0"):
+            self.cfg.persona_pack = personas_mod.DEFAULT_PACK_ID
+            self.cfg.picard_mode = False
+            try:
+                self.cfg.sources["persona_pack"] = "tui /persona"
+                self.cfg.sources["picard_mode"] = "tui /persona"
+            except Exception:
+                pass
+            self._append(i18n.t("tui.persona.off", lang=self.lang), "system")
+            self._dirty = True
+            return
+        try:
+            clean_id = personas_mod.validate_persona_pack_id(low, allow_default=False)
+            pack_obj = personas_mod.load_persona_pack(clean_id)
+        except personas_mod.PersonaPackError:
+            available = ", ".join([personas_mod.DEFAULT_PACK_ID, *(p["id"] for p in packs)])
+            self._append(
+                i18n.t("tui.persona.unknown", lang=self.lang, id=raw, available=available),
+                "error",
+            )
+            return
+        assert pack_obj is not None
+        self.cfg.persona_pack = pack_obj.id
+        self.cfg.picard_mode = (pack_obj.id == "the_captain")
+        try:
+            self.cfg.sources["persona_pack"] = "tui /persona"
+            self.cfg.sources["picard_mode"] = "tui /persona"
+        except Exception:
+            pass
+        self._append(
+            i18n.t(
+                "tui.persona.set",
+                lang=self.lang,
+                id=pack_obj.id,
+                name=pack_obj.localized_name(self.lang),
+                action=pack_obj.label("action", pack_obj.localized_name(self.lang), lang=self.lang),
+            ),
+            "system",
+        )
+        self._dirty = True
+
     def _picard_command(self, arg: str) -> None:
-        """`/picard [on|off]`: toggle Captain Picard Mode live."""
+        """`/picard [on|off]`: alias for `/persona the_captain` / `/persona default`."""
         raw = str(arg or "").strip().lower()
-        cur = bool(getattr(self.cfg, "picard_mode", False))
+        cur = (personas_mod.effective_pack_id(self.cfg) == "the_captain")
         if raw in ("", "toggle"):
             nxt = not cur
         elif raw in ("on", "true", "yes", "1", "engage"):
@@ -578,24 +640,14 @@ class CommandsMixin:
         elif raw in ("off", "false", "no", "0"):
             nxt = False
         else:
-            self._append(i18n.t("tui.picard.usage", lang=self.lang), "error")
+            self._append(i18n.t("tui.persona.usage", lang=self.lang), "error")
             return
-        self.cfg.picard_mode = nxt
+        self._persona_command("the_captain" if nxt else "default")
         try:
+            self.cfg.sources["persona_pack"] = "tui /picard"
             self.cfg.sources["picard_mode"] = "tui /picard"
         except Exception:
             pass
-        if nxt:
-            self._append(
-                i18n.t("tui.picard.on", lang=self.lang),
-                "system",
-            )
-        else:
-            self._append(
-                i18n.t("tui.picard.off", lang=self.lang),
-                "system",
-            )
-        self._dirty = True
 
     def _a11y_command(self, arg: str) -> None:
         """`/a11y [on|off|status]`: toggle the screen-reader linear output."""
@@ -1449,10 +1501,11 @@ class CommandsMixin:
                          "for one pass)", "system")
             self.run_auto(goal)
             return
-        picard_confirm = i18n.t("picard.confirm", lang=self.lang)
+        cue = personas_mod.persona_label(
+            self.cfg, "permission_cue", "", lang=self.lang)
         question = (
-            f"Run as a single-pass Task instead? \u2014 {picard_confirm} [Y/n]:"
-            if bool(getattr(self.cfg, "picard_mode", False))
+            f"Run as a single-pass Task instead? \u2014 {cue} [Y/n]:"
+            if cue
             else "Run as a single-pass Task instead? [Y/n]:"
         )
         self._set_banner(question)
@@ -2087,6 +2140,9 @@ class CommandsMixin:
             return
         if cmd == "lang":
             self._lang_command(arg)
+            return
+        if cmd == "persona":
+            self._persona_command(arg)
             return
         if cmd == "picard":
             self._picard_command(arg)
@@ -5129,8 +5185,9 @@ class CommandsMixin:
                          "system")
 
     def _confirm(self, question: str) -> bool:
-        if bool(getattr(self.cfg, "picard_mode", False)):
-            cue = i18n.t("picard.confirm", lang=self.lang)
+        cue = personas_mod.persona_label(
+            self.cfg, "permission_cue", "", lang=self.lang)
+        if cue:
             if re.search(r"[\(\[]y/N[\)\]]", question):
                 question = re.sub(
                     r"\s*[\(\[]y/N[\)\]]\s*:?\s*$",

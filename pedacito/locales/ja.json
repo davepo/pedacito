@@ -1871,5 +1871,17 @@
   "gui.tool.timeline": "ツール呼び出し",
   "settings.mcp.recipe_add": "レシピを追加",
   "settings.mcp.recipe_pick": "+ レシピから追加…",
-  "settings.mcp.recipe_title": "オフライン厳選MCPレシピ (trusted = false)"
+  "settings.mcp.recipe_title": "オフライン厳選MCPレシピ (trusted = false)",
+  "settings.persona_pack": "ペルソナ",
+  "settings.persona_pack_hint": "スタイル用ペルソナパック: 安全性や権限を弱めることなく、UIボタン表記、TUIヒント、ブリーフィング、デブリーフ、簡潔なトーンを調整します。",
+  "settings.persona_pack.default": "デフォルト（標準）",
+  "settings.persona_pack.set": "ペルソナ: {name}",
+  "settings.persona_pack.off": "ペルソナ: デフォルト（標準）",
+  "tui.persona.header": "ペルソナパック (* = 有効):",
+  "tui.persona.set": "ペルソナパック: {name} ({id}) — {action}",
+  "tui.persona.off": "ペルソナパック: デフォルト（標準）",
+  "tui.persona.unknown": "不明なペルソナパック '{id}'。利用可能: {available}",
+  "tui.persona.usage": "使い方: /persona [id|list|default]",
+  "cli.opt.persona_pack": "スタイル用ペルソナパック (default, the_captain, the_maverick, the_fixer, the_atelier, the_alchemist またはユーザー定義ID)",
+  "cli.opt.agent_role": "機能 AgentPersona ロール (planner, builder, reviewer, tester, documenter, creator); --persona の別名"
 }

@@ -1871,5 +1871,17 @@
   "gui.tool.timeline": "工具调用",
   "settings.mcp.recipe_add": "添加配方",
   "settings.mcp.recipe_pick": "+ 从配方添加…",
-  "settings.mcp.recipe_title": "精选离线 MCP 配方 (trusted = false)"
+  "settings.mcp.recipe_title": "精选离线 MCP 配方 (trusted = false)",
+  "settings.persona_pack": "人格包",
+  "settings.persona_pack_hint": "风格化人格包：在不削弱安全性或权限的前提下，调整界面按钮文案、TUI 提示、简报/复盘标题与精简语气。",
+  "settings.persona_pack.default": "默认（标准）",
+  "settings.persona_pack.set": "人格包：{name}",
+  "settings.persona_pack.off": "人格包：默认（标准）",
+  "tui.persona.header": "人格包（* = 当前启用）：",
+  "tui.persona.set": "人格包：{name}（{id}）— {action}",
+  "tui.persona.off": "人格包：默认（标准）",
+  "tui.persona.unknown": "未知人格包 ‘{id}’。可用项：{available}",
+  "tui.persona.usage": "用法：/persona [id|list|default]",
+  "cli.opt.persona_pack": "风格化人格包（default、the_captain、the_maverick、the_fixer、the_atelier、the_alchemist 或用户自定义 ID）",
+  "cli.opt.agent_role": "功能性 AgentPersona 角色（planner、builder、reviewer、tester、documenter、creator）；--persona 的别名"
 }
