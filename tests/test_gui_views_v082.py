@@ -178,8 +178,9 @@ def test_service_worker_precaches_every_view_module_for_offline_use():
 
 def test_service_worker_cache_name_was_bumped_for_the_new_modules():
     sw = _read(STATIC / "sw.js")
-    assert "const CACHE = 'pedacito-shell-v2';" in sw
+    assert "const CACHE = 'pedacito-shell-v3';" in sw
     assert "'pedacito-shell-v1'" not in sw
+    assert "'pedacito-shell-v2'" not in sw
     assert "SHELL.includes(url.pathname)" in sw
 
 

@@ -2063,7 +2063,7 @@ function TopBar() {
   return html`
     <header id="topbar">
       <div class="tb-row" id="tbRow1">
-        <div class="brand">pe<span>da</span>cito</div>
+        <div class="brand"><img class="brand-icon" src="/static/icons/pedacito.svg" alt="" width="20" height="20" />pe<span>da</span>cito</div>
         <div id="projectBar">
           <input type="text" id="path" ref=${pathRef} placeholder=${PDC.t('gui.project.path_ph', null, '/path/to/your/project')}
                  spellcheck="false" autocomplete="off"
