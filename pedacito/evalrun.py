@@ -786,6 +786,23 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
                                        for x in task.answer_lacks))
             row["criteria"] = build_criteria(
                 task, tmp, reply_low=(tr.reply or "").lower())
+            # WP-9019: source-ground the question deliverable against the
+            # fixture's real files while the sandbox copy still exists. The
+            # flags feed scorecard's hallucination-gated all-pass rate; they
+            # never change the classic pass/failure verdicts. A grounding
+            # failure scores zero flags, never a crash.
+            try:
+                from . import grounding_gate
+                _grounding = grounding_gate.verify_deliverable(
+                    tr.reply or "", root=tmp, index=idx)
+                row["material_hallucinations"] = _grounding.material_count
+                row["minor_hallucinations"] = _grounding.minor_count
+                row["hallucination_findings"] = [
+                    f.to_dict() for f in _grounding.findings]
+            except Exception:
+                row["material_hallucinations"] = 0
+                row["minor_hallucinations"] = 0
+                row["hallucination_findings"] = []
         truncated = bool(getattr(client, "stream_truncated", False))
         row["failure"] = "" if row["passed"] else classify_failure(
             task, tr, ok_edit, tests_ok, tmp, truncated)

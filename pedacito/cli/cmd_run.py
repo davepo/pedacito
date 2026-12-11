@@ -449,11 +449,34 @@ def _safe_mode_policy_refusal(cfg, tr) -> bool:
             and loop._policy_denied(tr))
 
 
+def _grounding_warning_for_answer(answer, root, index, evidence=None) -> str:
+    """WP-9019: the stderr grounding banner for one non-edit answer.
+
+    Returns '' when the answer is fully grounded (zero output change on
+    clean runs), and never raises: a grounding failure must not sink the
+    answer itself. Material flags block auto-acceptance downstream.
+    """
+    try:
+        from .. import grounding_gate
+        report = grounding_gate.verify_deliverable(
+            answer or "", root=root, index=index, evidence=evidence)
+        return report.format_banner()
+    except Exception:
+        return ""
+
+
 def _ask_verify_outcome(root, cfg, command: str, tr, *,
                         applied: bool) -> tuple[bool | None, bool]:
     """Run the effective verify command once after an applied task.
     Returns (verify_passed, ran). With no command, the run's own impacted-test
     verdict is the verification outcome -- None when no check ran."""
+    # WP-9019: a non-applied (prose) answer is a non-edit deliverable --
+    # surface material hallucination flags on stderr before the verdict.
+    if not applied and tr is not None:
+        banner = _grounding_warning_for_answer(
+            getattr(tr, "reply", "") or "", root, getattr(tr, "idx", None))
+        if banner:
+            print("\n" + banner, file=sys.stderr)
     if not command or not applied:
         return getattr(tr, "tests_ok", None), False
     print(f"\n[verify: running `{command}`]", file=sys.stderr)
@@ -1105,7 +1128,15 @@ def _cmd_explain(args, client, agent, images: list[dict] | None = None) -> int:
 
     def ask(q: str) -> str:
         print("\n--- looking things up ---", file=sys.stderr)
-        return explain.answer(agent, q, images=images)
+        answer = explain.answer(agent, q, images=images)
+        # WP-9019: ground the prose answer; the banner is stderr-only, so a
+        # grounded answer's stdout stays byte-identical.
+        idx = getattr(agent, "index", None)
+        banner = _grounding_warning_for_answer(
+            answer, getattr(idx, "root", None), idx)
+        if banner:
+            print("\n" + banner, file=sys.stderr)
+        return answer
 
     if question:
         print(ask(question))
@@ -1257,6 +1288,6 @@ def _prepare_recipe_run(args):
 
 
 
-__all__ = ['_switch_profile', '_chat_command', 'prompts_pack', 'prompts_fingerprint', '_confirm_plan', '_auto_mode_nudge', '_wants_review', '_strict_replay_error', '_ask_verify_command', '_ask_workspace_snapshot', '_ask_result_changes', '_ask_diff_since', '_schema_rejection_note', '_ask_task_ok', '_safe_mode_policy_refusal', '_ask_verify_outcome', '_tests_status', '_strict_task_error', '_refine_task_text', '_cmd_auto', '_cmd_goal', '_looks_like_plan_arg', '_plan_cli_targets', '_load_plan_index', '_init_plan', '_cmd_plan', '_cmd_explain', '_recipe_payload', '_recipe_variables', '_cmd_recipe', '_prepare_recipe_run', '_ask_signal_handler', '_install_ask_signal_handlers']
+__all__ = ['_switch_profile', '_chat_command', 'prompts_pack', 'prompts_fingerprint', '_confirm_plan', '_auto_mode_nudge', '_wants_review', '_strict_replay_error', '_ask_verify_command', '_ask_workspace_snapshot', '_ask_result_changes', '_ask_diff_since', '_schema_rejection_note', '_ask_task_ok', '_safe_mode_policy_refusal', '_ask_verify_outcome', '_grounding_warning_for_answer', '_tests_status', '_strict_task_error', '_refine_task_text', '_cmd_auto', '_cmd_goal', '_looks_like_plan_arg', '_plan_cli_targets', '_load_plan_index', '_init_plan', '_cmd_plan', '_cmd_explain', '_recipe_payload', '_recipe_variables', '_cmd_recipe', '_prepare_recipe_run', '_ask_signal_handler', '_install_ask_signal_handlers']
 
 _common.forward_handlers(globals(), __all__)

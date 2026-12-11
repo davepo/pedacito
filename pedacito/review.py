@@ -2193,3 +2193,16 @@ def diff_stats(diffs: list[FileDiff]) -> list[dict]:
                       for h in diff.hunks],
         })
     return out
+
+
+def verify_review_summary(summary_text: str, root, index=None, evidence=None):
+    """WP-9019: source-ground a review summary before it is trusted.
+
+    Returns a `grounding_gate.GroundingReport`: material flags (fabricated
+    files/symbols, false test-pass claims, ...) block auto-acceptance via
+    `grounding_gate.blocks_auto_accept`; minor flags are surfaced but do not
+    block. Deterministic and offline; never raises on a bad summary.
+    """
+    from . import grounding_gate
+    return grounding_gate.verify_deliverable(
+        summary_text or "", root=root, index=index, evidence=evidence)
