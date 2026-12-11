@@ -177,7 +177,7 @@ def _effective_ui_lang(cfg: Any, lang: str | None = None) -> str:
     try:
         from .. import i18n
         return _lang_bucket(i18n.current_lang())
-    except Exception:
+    except (ImportError, AttributeError):
         return "en"
 
 
@@ -408,7 +408,7 @@ def user_personas_dir() -> Path:
     try:
         from ..config import user_config_dir
         return Path(user_config_dir()) / "personas"
-    except Exception:
+    except (ImportError, OSError, KeyError):
         return Path.home() / ".config" / "pedacito" / "personas"
 
 

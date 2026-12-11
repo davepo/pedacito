@@ -7,7 +7,8 @@
         "pedacito.best_effort": "public_api / stdlib-only best-effort resilience helper (WP-8204c), kept import-light for lazy callers (tests/test_best_effort_v082.py)",
         "pedacito.sdk": "public_api / standalone Python JSONL-RPC SDK (intentionally lazy / not imported by CLI)",
         "pedacito.sdk.conformance": "public_api / versioned RPC conformance suite (tests/test_sdk_conformance.py)",
-        "pedacito.semantic_router": "public_api / optional CPU semantic router backend (WP-8301; deliberately lazy so import pedacito never pulls model2vec/numpy; tests/test_semantic_router.py)"
+        "pedacito.semantic_router": "public_api / optional CPU semantic router backend (WP-8301; deliberately lazy so import pedacito never pulls model2vec/numpy; tests/test_semantic_router.py)",
+        "pedacito.rlm_exec": "public_api / bounded RLM-style recursive composition engine (WP-9020); intentionally lazy/opt-in, consumed by tests/test_wp9020_rlm_and_curriculum.py"
       },
       "symbols": {
         "pedacito/best_effort.py::best_effort": "public_api / documented non-fatal-operation helper (WP-8204c; tests/test_best_effort_v082.py)",
@@ -21,7 +22,6 @@
         "pedacito/diagnostics.py::finding_identities": "public_api (tests/test_autofix_v041.py)",
         "pedacito/diagnostics.py::finding_identity": "public_api (tests/test_autofix_v041.py)",
         "pedacito/discovery.py::runtime_preset_id": "public_api (tests/test_provider_matrix_v041.py)",
-        "pedacito/edits.py::duplicate_tail_refusal": "public_api / duplicate-tail safety validator (tests/test_wp8103_edits_honesty.py)",
         "pedacito/edits/apply_group.py::duplicate_tail_refusal": "public_api / duplicate-tail safety validator, moved from edits.py by the WP-8201 package split (tests/test_wp8103_edits_honesty.py)",
         "pedacito/evalrun.py::run_routing_benchmark": "public_api / thin lazy `pedacito eval` routing benchmark entry point (WP-8305; delegates to pedacito.routing_benchmark)",
         "pedacito/events.py::close": "public_api / release a project's shared event log at lifecycle close",
@@ -66,7 +66,18 @@
         "pedacito/semantic_router.py::router_available": "public_api / find_spec-only availability probe (WP-8301; tests/test_semantic_router.py)",
         "pedacito/semantic_router.py::register_router_backend": "public_api / pluggable backend factory registration (WP-8301; tests/test_semantic_router.py)",
         "pedacito/semantic_router.py::reset_router_cache": "public_api / process-level router cache reset (WP-8301; tests/test_semantic_router.py)",
-        "pedacito/semantic_router.py::get_semantic_router": "public_api / cached router factory entrypoint (WP-8301; tests/test_semantic_router.py)"
+        "pedacito/semantic_router.py::get_semantic_router": "public_api / cached router factory entrypoint (WP-8301; tests/test_semantic_router.py)",
+        "pedacito/rlm_exec.py::RlmError": "public_api / RLM engine base error (tests/test_wp9020_rlm_and_curriculum.py)",
+        "pedacito/rlm_exec.py::RlmBudgetError": "public_api / RLM budget-cap error (tests/test_wp9020_rlm_and_curriculum.py)",
+        "pedacito/rlm_exec.py::RlmSecurityError": "public_api / RLM security-invariant error (tests/test_wp9020_rlm_and_curriculum.py)",
+        "pedacito/rlm_exec.py::_estimate_tokens": "public_api / internal dependency-free token estimator for the RLM engine",
+        "pedacito/rlm_exec.py::chunk_text": "public_api / bounded overlapping chunk splitter (tests/test_wp9020_rlm_and_curriculum.py)",
+        "pedacito/rlm_exec.py::RlmBudget": "public_api / thread-safe RLM budget (tests/test_wp9020_rlm_and_curriculum.py)",
+        "pedacito/rlm_exec.py::RlmContext": "public_api / one bounded RLM composition run (tests/test_wp9020_rlm_and_curriculum.py)",
+        "pedacito/rlm_exec.py::run_rlm_script": "public_api / codemode-sandboxed RLM script entrypoint (tests/test_wp9020_rlm_and_curriculum.py)",
+        "pedacito/evalrun.py::run_trials": "public_api / N-trial reliability run entrypoint (WP-9018; tests/test_wp9018_eval_harness_v3.py)",
+        "pedacito/net.py::pinned_request": "public_api / SSRF-pinned single request helper (tests/test_wp9001b_protocol_ssrf_secrets.py)",
+        "pedacito/workspace.py::recovery_lock": "public_api / cross-process recovery/maintenance write claim (tests/test_recovery_v041.py)"
       }
     },
     "dynamic_cli_entrypoint": {
@@ -77,6 +88,7 @@
         "pedacito/cli/cmd_ops.py::_print_audit_findings": "dynamic_cli_entrypoint / registered through the command dispatch table",
         "pedacito/cli/cmd_campaign.py::_cmd_campaign": "dynamic_cli_entrypoint / registered through the command dispatch table",
         "pedacito/cli/cmd_state.py::_cmd_tree": "dynamic_cli_entrypoint / registered through the command dispatch table",
+        "pedacito/cli/cmd_tools.py::_cmd_evolve": "dynamic_cli_entrypoint / registered through the command dispatch table (pdc evolve, WP-9021)",
         "pedacito/config/templates.py::_ask": "CLI shared namespace / interactive config prompt",
         "pedacito/config/templates.py::interactive_setup": "CLI shared namespace / config setup",
         "pedacito/config/templates.py::write_template": "CLI shared namespace / config command",

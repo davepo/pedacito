@@ -1787,6 +1787,14 @@ class State:
         self._mid = max((m.get("id", 0) for m in self.messages), default=0)
         failure = rec.get("last_turn_failure")
         self.last_turn_failure = failure if isinstance(failure, dict) else None
+        # A thread switch is a turn boundary: clear the thread-local
+        # auto-classifier fallback taint so a poisoned step cannot quarantine
+        # the next clean thread (WP-9022b).
+        try:
+            from .. import auto_classifier
+            auto_classifier.reset_thread_taint()
+        except Exception:
+            pass
 
     def _load_threads(self) -> None:
         """Restore the current scope's saved threads (used at startup);

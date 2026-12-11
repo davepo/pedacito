@@ -1313,7 +1313,8 @@ COMMAND_SPECS = [
     {"name": "models", "help": t_("cli.cmd.models"), "args": [
         arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
         arg(("action",), nargs="?", default="show",
-            choices=["scan", "show", "list", "refresh", "pull", "serve", "pack"],
+            choices=["scan", "show", "list", "refresh", "pull", "serve", "pack",
+                     "recommend", "update-catalog"],
             help=t_("cli.models.help.action")),
         arg(("target",), nargs="?", default="", metavar="MODEL",
             help=t_("cli.models.pack.target")),

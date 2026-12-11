@@ -423,6 +423,21 @@ def run_review_pr(
         if model_reply:
             body = (body + "\n\n### Model review\n\n"
                     + _bounded(model_reply, 8000))
+            # WP-9019: source-ground the model review summary. Material flags
+            # (fabricated files/symbols, false test-pass claims) are surfaced
+            # in the body so a human can see them; a clean review is unchanged.
+            try:
+                from . import review as review_mod
+                report = review_mod.verify_review_summary(model_reply, root)
+                if getattr(report, "material_count", 0) > 0:
+                    lines = ["\n\n## Grounding Check", str(report.summary)]
+                    for finding in getattr(report, "findings", [])[:10]:
+                        lines.append(
+                            f"- [{finding.severity}] {finding.kind}: "
+                            f"{finding.claim}")
+                    body = body + "\n".join(lines)
+            except Exception:
+                pass
     posted: dict[str, Any] | None = None
     if post and not dry_run:
         if not pr_ref:

@@ -22,7 +22,14 @@ from __future__ import annotations
 import json
 import os
 import threading
-from importlib import resources
+from pathlib import Path
+
+# ``importlib.resources`` is imported lazily inside ``load_catalog``, and only
+# when the plain filesystem ``pedacito/locales/`` directory is not found (a
+# zipped egg / importlib-only package). Resolving the sibling directory
+# directly keeps the cold import of ``import pedacito.cli`` free of the
+# importlib.resources machinery (~6-9 ms on a warm FS cache).
+_LOCALES_DIR = Path(__file__).resolve().parent / "locales"
 
 SUPPORTED_LANGUAGES = ("en", "es", "fr", "de", "pt-br", "ja", "zh")
 # Languages that ship full Markdown documentation mirrors (docs/ and docs/es/).
@@ -94,12 +101,23 @@ def load_catalog(lang: str) -> dict[str, str]:
         catalog = _catalogs.get(code)
         if catalog is not None:
             return catalog
-    path = resources.files("pedacito").joinpath("locales", f"{code}.json")
     data: dict = {}
+    raw = ""
+    path = _LOCALES_DIR / f"{code}.json"
     try:
-        raw = path.read_text(encoding="utf-8")
-    except (OSError, AttributeError):
+        if path.is_file():
+            raw = path.read_text(encoding="utf-8")
+    except OSError:
         raw = ""
+    if not raw:
+        # Fallback for a zipped egg / importlib-only install where the sibling
+        # ``locales`` directory is not on disk; import the machinery lazily.
+        try:
+            from importlib import resources
+            res = resources.files("pedacito").joinpath("locales", f"{code}.json")
+            raw = res.read_text(encoding="utf-8")
+        except (OSError, AttributeError, ModuleNotFoundError):
+            raw = ""
     if raw:
         try:
             loaded = json.loads(raw)

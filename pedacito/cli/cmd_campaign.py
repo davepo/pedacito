@@ -200,12 +200,14 @@ def _campaign_topological_ids(plan) -> list[str]:
     return topological_order(plan.work_packages)
 
 
-def _campaign_print_plan(plan, journal) -> None:
+def _campaign_print_plan(plan, journal, cfg=None) -> None:
+    from ..campaign import briefing_header
     by_id = {wp.wp_id: wp for wp in plan.work_packages}
     order = _campaign_topological_ids(plan)
     mode = ("git worktree/branch" if plan.is_git and plan.use_worktrees
             else "serial overlay")
-    print(f"Campaign {plan.campaign_id} planned (NOT approved)")
+    header = briefing_header(cfg, "Campaign")
+    print(f"{header} {plan.campaign_id} planned (NOT approved)")
     print(f"  goal:    {plan.goal}")
     print(f"  project: {plan.project_root}  ({mode})")
     budget = []
@@ -401,6 +403,13 @@ def _campaign_cmd_plan(args) -> int:
     from ..campaign import (CampaignError, load_or_build_index, plan_campaign)
     from ..campaign_journal import CampaignJournal, CampaignJournalError
 
+    # The persona-pack briefing header is resolved from the active profile
+    # (best effort; planning stays fully offline without a config).
+    try:
+        plan_cfg = _light_config(args)
+    except ConfigError:
+        plan_cfg = None
+
     root = _campaign_root(args)
     spec_path = getattr(args, "spec", None)
     spec_goal = ""
@@ -462,7 +471,7 @@ def _campaign_cmd_plan(args) -> int:
     if _campaign_json_out(args):
         _campaign_print_json(_campaign_plan_payload(plan, journal))
     else:
-        _campaign_print_plan(plan, journal)
+        _campaign_print_plan(plan, journal, plan_cfg)
     return 0
 
 

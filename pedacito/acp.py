@@ -46,7 +46,6 @@ Design notes:
 from __future__ import annotations
 
 import json
-import queue
 import re
 import sys
 import threading
@@ -122,22 +121,6 @@ class AcpOut(rpc.RpcOut):
 
     def emit(self, obj: dict) -> None:  # noqa: D401 - interface method
         self._bridge._on_frame(obj)
-
-
-class _QueueInput:
-    """A queue-backed ``stdin`` stand-in for ``RpcServer.serve()``."""
-
-    def __init__(self):
-        self._q: "queue.Queue[str]" = queue.Queue()
-
-    def feed(self, obj: dict) -> None:
-        self._q.put(json.dumps(obj, ensure_ascii=False) + "\n")
-
-    def close(self) -> None:
-        self._q.put("")
-
-    def readline(self) -> str:  # noqa: D401 - file protocol
-        return self._q.get()
 
 
 class AcpServer:
