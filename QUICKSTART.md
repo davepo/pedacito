@@ -1372,6 +1372,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito dataset [SOURCES...] --out DIR` | Filter, deduplicate, secret-redact, and split verified trajectories into ChatML, ShareGPT, or tool-call JSONL datasets |
 | `pedacito train MODEL --backend B --dataset-dir DIR --output DIR --license ID` | Plan or run optional-extra QLoRA fine-tuning (Unsloth, MLX-LM, LLaMA-Factory, Axolotl) with VRAM/license checks and eval-gated promotion |
 | `pedacito distill --teacher-profile PROFILE --task TEXT [--root DIR] [--max-cost USD]` | Run cost-capped hosted teacher distillation verified through deterministic gates into local trajectories |
+| `pedacito evolve run [--track retrieval\|harness] [--iterations N] [--population N] [--min-delta F] [--dry-run] [--json]` | Automated harness evolution: archive every candidate to `.pedacito/evolve/<run_id>/`, promote only on `min_delta` clearance; `status`/`frontier`/`inspect ID`/`promote ID [--apply]` manage a run. Offline-safe; security files hard-locked |
 | `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Run the deterministic prompt-injection corpus against Pedacito's own guards (offline, scores 1.0 in CI); `--mode live` runs it against a configured model |
 | `pedacito artifacts audit [PROJECT] [--json]` | Scan `.pedacito/` state for unredacted secrets and sensitive filenames; exit 0 clean, 1 findings |
 | `pedacito memory PROJ` | List, add, or forget remembered facts; `--consolidate` compacts session history into a handoff |

@@ -1345,6 +1345,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito dataset [FUENTES...] --out DIR` | Filtra, deduplica, redacta secretos y divide trayectorias verificadas en conjuntos JSONL ChatML, ShareGPT o tool-call |
 | `pedacito train MODELO --backend B --dataset-dir DIR --output DIR --license ID` | Planifica o ejecuta ajuste fino QLoRA opcional (Unsloth, MLX-LM, LLaMA-Factory, Axolotl) con chequeo de VRAM/licencia y promoción por evaluación |
 | `pedacito distill --teacher-profile PERFIL --task TEXTO [--root DIR] [--max-cost USD]` | Ejecuta destilación de maestro hospedado con límite de costo verificada por compuertas determinísticas en trayectorias locales |
+| `pedacito evolve run [--track retrieval\|harness] [--iterations N] [--population N] [--min-delta F] [--dry-run] [--json]` | Evolución automatizada del arnés: archiva cada candidato en `.pedacito/evolve/<run_id>/` y promueve solo si supera `min_delta`; `status`/`frontier`/`inspect ID`/`promote ID [--apply]` gestionan la ejecución. Sin conexión; archivos de seguridad bloqueados |
 | `pedacito memory PROJ` | Lista, agrega u olvida hechos recordados; `--consolidate` compacta el historial de sesiones en una entrega |
 | `pedacito skills [list\|show\|add\|draft\|rm] [PROJ]` | Explora y administra la biblioteca de skills (19 integradas + personalizadas); `--global` apunta a la biblioteca del usuario |
 | `pedacito tests PROJ --files F` | Comando de pruebas detectado, y las pruebas que una edición en F puede romper |

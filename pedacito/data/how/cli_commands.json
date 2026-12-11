@@ -5161,5 +5161,90 @@
         "help": "the scorecard.json to render"
       }
     ]
+  },
+  {
+    "name": "evolve",
+    "usage": "pdc evolve run [--track retrieval|harness] [--iterations N] [--population N] [--min-delta F] [--dry-run] [--json] | pdc evolve status|frontier [--run-id ID] [--json] | pdc evolve inspect CANDIDATE_ID [--run-id ID] [--json] | pdc evolve promote CANDIDATE_ID [--run-id ID] [--apply] [--json]",
+    "summary": "Automated code-level harness evolution: copy-and-adapt the harness one mechanism at a time inside isolated git worktrees, archive every candidate to .pedacito/evolve/<run_id>/ (manifest, frontier, candidates with meta/diff/code/scores/traces), and promote only when a candidate clears the min_delta noise-margin gate without hallucination or transfer regression. Offline-safe by default: the built-in proposer and evaluator never call a model, and the retrieval track is validated for zero extra LLM calls. Security, sandbox, policy, secret, taint, recovery and auth files are hard-locked from mutation.",
+    "keywords": [
+      "evolve",
+      "harness evolution",
+      "self-improve",
+      "copy and adapt",
+      "one mechanism",
+      "min_delta",
+      "pareto frontier",
+      "retrieval track",
+      "harness track",
+      "archive candidates",
+      "promote candidate",
+      "evolve run",
+      "evolve status",
+      "evolve frontier",
+      "evolve inspect",
+      "evolve promote"
+    ],
+    "examples": [
+      "pdc evolve run --track retrieval --iterations 5",
+      "pdc evolve run --track harness --population 3 --min-delta 0.05 --json",
+      "pdc evolve status",
+      "pdc evolve frontier --json",
+      "pdc evolve inspect baseline --json",
+      "pdc evolve promote cand-000-a1b2c3d4",
+      "pdc evolve promote cand-000-a1b2c3d4 --apply"
+    ],
+    "flags": [
+      {
+        "flag": "run --track retrieval|harness",
+        "help": "run the evolution loop (retrieval = zero-extra-call pure-Python; harness = prompts/verifiers/tool wrappers)"
+      },
+      {
+        "flag": "--iterations N",
+        "help": "evolution iterations (default 5)"
+      },
+      {
+        "flag": "--population N",
+        "help": "parents sampled per iteration across the Pareto frontier (default 1)"
+      },
+      {
+        "flag": "--min-delta F",
+        "help": "promotion noise margin (default 0.02)"
+      },
+      {
+        "flag": "--dry-run",
+        "help": "run the loop without persisting the archive"
+      },
+      {
+        "flag": "status|frontier [--run-id ID]",
+        "help": "list a run's candidates or show the Pareto frontier"
+      },
+      {
+        "flag": "inspect CANDIDATE_ID",
+        "help": "show one candidate's meta, diff and scores"
+      },
+      {
+        "flag": "promote CANDIDATE_ID [--apply]",
+        "help": "preview (default) or write a promoted candidate's patch to the live tree"
+      },
+      {
+        "flag": "--run-id ID",
+        "help": "select a run (default: the latest)"
+      },
+      {
+        "flag": "--root DIR",
+        "help": "project root (default: current directory)"
+      },
+      {
+        "flag": "--json",
+        "help": "print structured JSON"
+      }
+    ],
+    "notes": [
+      "Every candidate is archived under .pedacito/evolve/<run_id>/candidates/<id>/ with meta.json, diff.patch, code/, scores.json and redacted traces/",
+      "Security/sandbox/policy/secret/taint/recovery/auth files (security.py, policy.py, taint.py, sandbox*, safety.py, secrets_store.py, net.py, recovery*, gitops.py, permissions*, grounding_gate.py, evolve.py, config/schema.py, gui/server.py, tools/execution.py, .git/, .github/) are hard-locked and can never be mutated",
+      "Promotion uses the Eval Harness v3 min_delta gate (scorecard.compare_scorecards) and rejects material hallucinations and transfer regressions",
+      "The default proposer and evaluator are offline and deterministic; supply a model-backed propose_fn/evaluate_fn for real evolution"
+    ],
+    "common": false
   }
 ]

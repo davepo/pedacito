@@ -72,6 +72,7 @@ COMMAND_HANDLERS = {
     "prompt": ("cmd_tools", "_cmd_prompt"),
     "codemod": ("cmd_tools", "_cmd_codemod"),
     "redteam": ("cmd_tools", "_cmd_redteam"),
+    "evolve": ("cmd_tools", "_cmd_evolve"),
     "artifacts": ("cmd_tools", "_cmd_artifacts"),
     "rename": ("cmd_tools", "_cmd_rename"),
     "undo": ("cmd_state", "_cmd_undo"),
@@ -145,7 +146,7 @@ LIGHT_COMMANDS = frozenset({
     "rename", "undo", "checkpoints", "checkout", "tree", "export",
     "context", "history", "parsers", "serve", "procs", "lsp", "connect",
     "mcp", "image", "commit", "schedule", "watch", "pr", "issue", "review",
-    "fix-ci", "tune", "scorecard", "audit", "campaign",
+    "fix-ci", "tune", "scorecard", "audit", "campaign", "evolve",
 })
 
 # `models ACTION` sub-dispatch (list is normalized to show; unknown actions
