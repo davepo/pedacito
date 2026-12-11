@@ -18,6 +18,10 @@ import { SecurityBanner } from './views/security.js';
 import { decidePermission, syncPermissionModal } from './views/permission.js';
 import { SearchMessageList, SessionsSidebar, loadRecentSessions, toggleSessionsSidebar } from './views/sessions.js';
 import { openIndexScopeModal } from './views/index_scope.js';
+import { md } from './views/markdown.js';
+import { CommandPalette, closePalette, openPalette } from './views/palette.js';
+import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
+import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
 
 // ------------------------------------------------------------------ helpers ---
 const $ = (id) => document.getElementById(id);
@@ -317,63 +321,6 @@ PDC.browse = (opts) => {
 PDC.decidePermission = decidePermission;
 
 // ------------------------------------------------------- markdown to vnodes ---
-function inlineNodes(text) {
-  const out = [];
-  const re = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\[[^\]\n]+\]\(https?:\/\/[^)\s]+\))/g;
-  let last = 0, m, k = 0;
-  while ((m = re.exec(text))) {
-    if (m.index > last) out.push(text.slice(last, m.index));
-    if (m[1]) out.push(html`<code key=${k++}>${m[1].slice(1, -1)}</code>`);
-    else if (m[2]) out.push(html`<b key=${k++}>${m[2].slice(2, -2)}</b>`);
-    else {
-      const mm = /\[([^\]]+)\]\(([^)]+)\)/.exec(m[3]);
-      out.push(html`<a key=${k++} href=${mm[2]} target="_blank" rel="noopener noreferrer">${mm[1]}</a>`);
-    }
-    last = m.index + m[0].length;
-  }
-  if (last < text.length) out.push(text.slice(last));
-  return out;
-}
-function md(text) {
-  const blocks = [];
-  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
-  let i = 0, para = [];
-  let list = null;                        // {items: [], ordered}
-  const flushPara = () => {
-    if (para.length) { blocks.push(html`<p key=${blocks.length}>${inlineNodes(para.join('\n'))}</p>`); para = []; }
-  };
-  const flushList = () => {
-    if (!list) return;
-    const items = list.items.map((it, n) => html`<li key=${n}>${inlineNodes(it)}</li>`);
-    blocks.push(html`<${list.ordered ? 'ol' : 'ul'} key=${blocks.length}>${items}<//>`);
-    list = null;
-  };
-  while (i < lines.length) {
-    const ln = lines[i];
-    const fence = /^\s*```\s*([\w+-]*)\s*$/.exec(ln);
-    if (fence) {
-      flushPara(); flushList();
-      const buf = []; i++;
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) { buf.push(lines[i]); i++; }
-      i++;
-      blocks.push(html`<pre key=${blocks.length}>${fence[1] ? html`<span class="lang">${fence[1]}</span>` : null}<code>${buf.join('\n')}</code></pre>`);
-      continue;
-    }
-    const hd = /^(#{1,4})\s+(.*)$/.exec(ln);
-    if (hd) { flushPara(); flushList(); blocks.push(html`<${'h' + hd[1].length} key=${blocks.length}>${inlineNodes(hd[2])}<//>`); i++; continue; }
-    const li = /^\s*([-*]|\d+[.)])\s+(.*)$/.exec(ln);
-    if (li) {
-      flushPara();
-      const ordered = /\d/.test(li[1]);
-      if (!list || list.ordered !== ordered) { flushList(); list = { items: [], ordered: ordered }; }
-      list.items.push(li[2]); i++; continue;
-    }
-    if (!ln.trim()) { flushPara(); flushList(); i++; continue; }
-    flushList(); para.push(ln); i++;
-  }
-  flushPara(); flushList();
-  return blocks;
-}
 PDC.md = md;
 
 // ------------------------------------------------------------- the store ------
@@ -540,8 +487,66 @@ const S = {
   trace: { sid: '', run: '', runs: [], data: null, error: '', loading: false,
            q: '', kind: 'all', seq: 0, liveSeq: 0, reloadTimer: 0, mounted: false,
            collapsed: new Set(), open: new Set() },
+  liveAgents: [],
 };
+S.ui.paletteOpen = false;
+S.ui.slashSuggest = null;
+S.ui.reviewComments = {};
+S.ui.openHunkComment = null;
+S.ui.webAlerts = (() => {
+  try { return localStorage.getItem('pedacito_web_alerts') === '1'; }
+  catch (e) { return false; }
+})();
 PDC.S = S;
+
+const BASE_DOC_TITLE = document.title || 'pedacito';
+let lastAlertPermId = '';
+function setTitleAttention(badge) {
+  try {
+    document.title = badge ? (badge + ' ' + BASE_DOC_TITLE) : BASE_DOC_TITLE;
+  } catch (e) {}
+}
+function fireWebNotification(title, body) {
+  if (!S.ui.webAlerts || typeof Notification === 'undefined') return;
+  if (Notification.permission !== 'granted') return;
+  try {
+    const n = new Notification(title || 'pedacito', { body: body || '' });
+    n.onclick = () => { try { window.focus(); } catch (e) {} };
+  } catch (e) {}
+}
+function toggleWebAlerts() {
+  if (S.ui.webAlerts) {
+    S.ui.webAlerts = false;
+    try { localStorage.setItem('pedacito_web_alerts', '0'); } catch (e) {}
+    emit();
+    return;
+  }
+  if (typeof Notification === 'undefined') {
+    PDC.toast(PDC.t('gui.alerts.unsupported', null, 'Tab-badge alerts enabled (browser Web Notifications unavailable).'));
+    S.ui.webAlerts = true;
+    try { localStorage.setItem('pedacito_web_alerts', '1'); } catch (e) {}
+    emit();
+    return;
+  }
+  if (Notification.permission === 'granted') {
+    S.ui.webAlerts = true;
+    try { localStorage.setItem('pedacito_web_alerts', '1'); } catch (e) {}
+    PDC.toast(PDC.t('gui.alerts.enabled', null, 'Attention notifications enabled.'));
+    emit();
+    return;
+  }
+  Notification.requestPermission().then((perm) => {
+    S.ui.webAlerts = perm === 'granted';
+    try { localStorage.setItem('pedacito_web_alerts', S.ui.webAlerts ? '1' : '0'); } catch (e) {}
+    PDC.toast(S.ui.webAlerts
+      ? PDC.t('gui.alerts.enabled', null, 'Attention notifications enabled.')
+      : PDC.t('gui.alerts.denied', null, 'Browser notification permission was denied.'), !S.ui.webAlerts);
+    emit();
+  }, () => {});
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) setTitleAttention('');
+});
 
 let subs = new Set();
 let emitQueued = false;
@@ -857,6 +862,24 @@ function applyStatus(s) {
   if (s.plan) applyPlanPayload(s.plan);
   else if (j && (j.kind === 'auto' || j.kind === 'task')) loadPlan();
   if (j && j.id !== lastJobId) loadPlan();
+  if (document.hidden) {
+    if (s.pending_permission && s.pending_permission.id !== lastAlertPermId) {
+      lastAlertPermId = s.pending_permission.id || 'perm';
+      setTitleAttention('\u26A0');
+      fireWebNotification(
+        PDC.t('gui.alerts.perm_title', null, 'Pedacito: Permission needed'),
+        s.pending_permission.action_summary || s.pending_permission.detail || ''
+      );
+    } else if (!j && lastJobId) {
+      setTitleAttention(s.error ? '\u26A0' : '\u25CF');
+      fireWebNotification(
+        s.error
+          ? PDC.t('gui.alerts.job_failed', null, 'Pedacito: Run failed')
+          : PDC.t('gui.alerts.job_done', null, 'Pedacito: Run finished'),
+        s.error ? s.error.split('\n')[0] : ''
+      );
+    }
+  }
   if (!j && lastJobId) {
     collapseDone(); loadPlan(); loadReview(); loadFiles(); loadBackups();
     loadPreview(true); loadRunnerTargets(true); loadCheckpoints(true);
@@ -1080,8 +1103,17 @@ function loadSnapshot() {
     loadPlan();
     if (S.status.root && S.ws.tab === 'files') loadFiles(true);
     loadPreview();
+    refreshLiveAgents();
     emit();
   });
+}
+function refreshLiveAgents() {
+  return PDC.api('/api/agents').then((j) => {
+    if (j && j.ok && Array.isArray(j.agents)) {
+      S.liveAgents = j.agents.filter((a) => ['running', 'waiting_permission'].indexOf(a.state) >= 0);
+      emit();
+    }
+  }, () => {});
 }
 // The live event stream of the tab on screen (the default tab keeps the bare URL).
 function eventsUrl(seq) {
@@ -1126,11 +1158,32 @@ function connect(seq) {
     // snapshot remains authoritative after a reconnect.
     const j = S.status.job;
     if (!j || (e && e.job != null && e.job !== j.id)) return;
-    if (e.delta_reasoning) j.live_reasoning = ((j.live_reasoning || '') + e.delta_reasoning).slice(-MAX_LIVE_DISPLAY);
+    if (e.delta_reasoning) {
+      j.live_reasoning = ((j.live_reasoning || '') + e.delta_reasoning).slice(-MAX_LIVE_DISPLAY);
+      j.reasoning_text = ((j.reasoning_text || '') + e.delta_reasoning).slice(-MAX_LIVE_DISPLAY);
+    }
     if (e.delta_content) j.live_content = ((j.live_content || '') + e.delta_content).slice(-MAX_LIVE_DISPLAY);
     if (e.phase) j.stream_phase = e.phase;
     if (e.tokens != null) j.live_tokens = e.tokens;
     if (e.tok_per_sec != null) j.live_tok_per_sec = e.tok_per_sec;
+    if (e.reasoning_ms != null) j.reasoning_ms = e.reasoning_ms;
+    j.live_updated = e.updated || Date.now() / 1000;
+    emit();
+  });
+  on('tool_timeline', (e) => {
+    const j = S.status.job;
+    if (!j || !e || !e.item || (e.job != null && e.job !== j.id)) return;
+    const tl = Array.isArray(j.tool_timeline) ? j.tool_timeline.slice() : [];
+    const idx = tl.findIndex((x) => x.id === e.item.id);
+    if (idx >= 0) tl[idx] = e.item;
+    else tl.push(e.item);
+    j.tool_timeline = tl.slice(-80);
+    emit();
+  });
+  on('subagent', (e) => {
+    const j = S.status.job;
+    if (!j || !e || !Array.isArray(e.subagents) || (e.job != null && e.job !== j.id)) return;
+    j.subagents = e.subagents.slice(-32);
     emit();
   });
   on('security', (e) => {
@@ -1140,8 +1193,12 @@ function connect(seq) {
   // WP-4202B: run finished / failed / permission / budget (redacted server-side).
   on('notify', (e) => {
     if (!e || !e.title) return;
-    PDC.toast(e.body ? e.title + ' \u2014 ' + e.body : e.title,
-      e.event === 'failed' || e.event === 'budget');
+    const isErr = e.event === 'failed' || e.event === 'budget';
+    PDC.toast(e.body ? e.title + ' \u2014 ' + e.body : e.title, isErr);
+    if (document.hidden) {
+      setTitleAttention(isErr || e.event === 'permission' ? '\u26A0' : '\u25CF');
+      fireWebNotification(e.title, e.body || '');
+    }
   });
   on('interleaved', (e) => {
     // Live tool-call cards from the interleaved engine. Append locally so
@@ -1981,61 +2038,7 @@ function openPreviewTab() {
   if (S.ws.page) window.open(previewSrc(S.ws.page, S.ws.previewRev), '_blank', 'noopener,noreferrer');
 }
 
-// ---- live runner: detected commands + a static web preview ----
-function runnerSrc(page, rev) {
-  return '/api/runner/preview/' + String(page).split('/').map(encodeURIComponent).join('/')
-    + '?v=' + rev;
-}
-function loadRunnerTargets(force) {
-  if (!S.status.root) {
-    S.ws.targets = null; S.ws.runOut = null;
-    if (S.ws.runPage) { S.ws.runPage = ''; emit(); }
-    return Promise.resolve();
-  }
-  if (!force && S.ws.targets && Date.now() - S.ws.targetsAt < 4000) return Promise.resolve();
-  return PDC.api('/api/runner/targets').then((j) => {
-    if (j._status !== 200 || !j.ok) return;
-    S.ws.targets = j;
-    S.ws.targetsAt = Date.now();
-    const pages = (j.web || []).map((p) => p.path);
-    if (!S.ws.runPage || pages.indexOf(S.ws.runPage) < 0) {
-      S.ws.runPage = pages.indexOf('index.html') >= 0 ? 'index.html' : (pages[0] || '');
-      S.ws.runRev++;
-    }
-    const cmds = j.commands || [];
-    if (!S.ws.runCmd || !cmds.some((c) => c.id === S.ws.runCmd)) {
-      S.ws.runCmd = cmds.length ? cmds[0].id : '';
-    }
-    emit();
-  }, () => {});
-}
-function setRunPage(p) { S.ws.runPage = p; S.ws.runRev++; emit(); }
-function reloadRunnerPreview() { S.ws.runRev++; emit(); }
-function openRunnerPreview() {
-  if (S.ws.runPage) window.open(runnerSrc(S.ws.runPage, S.ws.runRev), '_blank', 'noopener,noreferrer');
-}
-function selectedRunnerCommand() {
-  const t = S.ws.targets || {};
-  return (t.commands || []).find((c) => c.id === S.ws.runCmd) || null;
-}
-function runProjectCommand() {
-  if (!S.status.root || S.ws.runRunning) return;
-  const custom = String(S.ws.runCustom || '').trim();
-  const target = selectedRunnerCommand();
-  const cmd = custom || (target && target.command) || '';
-  if (!cmd) { PDC.toast('Pick a detected command or type one first.', true); return; }
-  S.ws.runRunning = true; S.ws.runOut = null; emit();
-  PDC.api('/api/runner/exec', { command: cmd }).then((j) => {
-    S.ws.runRunning = false;
-    S.ws.runOut = j;
-    emit();
-    if (j.ok) PDC.toast('Run finished: ' + (j.command || cmd));
-  }, () => {
-    S.ws.runRunning = false;
-    PDC.toast('Runner request failed.', true);
-    emit();
-  });
-}
+// ---- live runner: delegated to views/runner_drawer.js ----
 function setPromptDraft(text, mode) {
   if (mode) S.mode = mode;
   S.drafts[S.mode] = text;
@@ -2049,27 +2052,6 @@ function setPromptDraft(text, mode) {
       inputEl.selectionStart = inputEl.selectionEnd = text.length;
     }
   }, 30);
-}
-function fixRunnerCrash() {
-  const out = S.ws.runOut;
-  if (!out || out.ok) return;
-  const parts = [
-    'Fix this crash.', '',
-    'Command: ' + (out.command || '(unknown command)'),
-    'Exit code: ' + (out.exit_code == null ? '?' : out.exit_code),
-  ];
-  if (out.timed_out) parts.push('The command timed out.');
-  if (out.traceback_summary) {
-    parts.push('', 'Traceback:', String(out.traceback_summary));
-  } else if (out.stderr) {
-    parts.push('', 'stderr:', String(out.stderr).slice(-6000));
-  } else if (out.stdout) {
-    parts.push('', 'stdout:', String(out.stdout).slice(-4000));
-  }
-  parts.push('', 'Reproduce the failing command, find the cause, and fix it. '
-    + 'Re-run the command afterwards and report the result.');
-  setPromptDraft(parts.join('\n'), 'task');
-  PDC.toast('Crash context put in the Task composer.');
 }
 
 // ---- time-travel checkpoints ----
@@ -2105,39 +2087,6 @@ function setWsTab(t) {
 }
 function fmtTime(t) {
   return t ? new Date(t * 1000).toLocaleString() : '';
-}
-function insertRef(rel) {                          // "@" the file into the
-  const el = inputEl || $('input');                // chat composer
-  const tok = '@' + rel;
-  if (el) {
-    el.value = (el.value ? (/\s$/.test(el.value) ? el.value : el.value + ' ') : '') + tok + ' ';
-    S.drafts[S.mode] = el.value;
-    el.focus();
-    el.selectionStart = el.selectionEnd = el.value.length;
-  } else {
-    S.drafts[S.mode] = ((S.drafts[S.mode] || '') + (S.drafts[S.mode] && !/\s$/.test(S.drafts[S.mode]) ? ' ' : '') + tok + ' ');
-  }
-  PDC.toast('Added ' + tok + ' to the chat input.');
-  emit();
-}
-function previewFile(rel) {                        // read-only file preview
-  PDC.api('/api/file?path=' + encodeURIComponent(rel)).then((j) => {
-    if (j._status !== 200) { PDC.toast(j.detail || 'could not read ' + rel, true); return; }
-    let body;
-    if (j.binary) {
-      body = h('div', { class: 'tip', text: 'Binary file \u2014 ' + PDC.fmtInt(j.size) + ' bytes. No text preview.' });
-    } else {
-      const lines = String(j.text || '').replace(/\r\n/g, '\n').split('\n');
-      const box = h('div', { class: 'pv' });
-      lines.forEach((ln, i) => box.appendChild(h('div', { class: 'pv-line' },
-        h('span', { class: 'pv-n', text: String(i + 1) }),
-        h('span', { class: 'pv-t', text: ln }))));
-      body = h('div', {}, box,
-        j.truncated ? h('div', { class: 'muted small-text', text: 'Preview truncated at 600 KB.' }) : null);
-    }
-    PDC.modal(rel + ' \u00B7 ' + PDC.fmtInt(j.size) + ' bytes', body,
-      [{ label: '\u2295 Use in chat', onclick: () => insertRef(rel) }], { wide: true });
-  });
 }
 function restoreBackup(name) {
   if (!name) { PDC.toast('There is no backup snapshot to restore.', true); return; }
@@ -3912,6 +3861,14 @@ function TopBar() {
           <//>
         </div>
         <div id="topRight">
+          <button id="cmdPaletteBtn" title=${PDC.t('gui.palette.btn_title', null, 'Open Command Palette (Ctrl/Cmd+K)')}
+                  onClick=${openPalette}>\u2318K</button>
+          <button id="runnerDrawerBtn" title=${PDC.t('gui.runner.btn_title', null, 'Open streaming Command Runner / Terminal drawer')}
+                  disabled=${!s.root} onClick=${openRunnerDrawer}>\u25B6 ${PDC.t('gui.runner.btn', null, 'Runner')}</button>
+          <button id="alertToggleBtn" class=${S.ui.webAlerts ? 'on' : ''}
+                  aria-pressed=${S.ui.webAlerts ? 'true' : 'false'}
+                  title=${PDC.t('gui.alerts.btn_title', null, 'Toggle desktop/tab attention alerts when runs finish or await permission')}
+                  onClick=${toggleWebAlerts}>\uD83D\uDD14</button>
           <button id="gitBtn" title=${PDC.t('gui.git_title', null, 'guided git: stage, secret-scan and commit locally; draft a pull request (Pedacito never pushes)')}
                   disabled=${!s.root} onClick=${openGitDialog}>\u2387 ${PDC.t('gui.git', null, 'Git')}</button>
           <button id="checkpointsBtn" title=${PDC.t('gui.checkpoints_title', null, 'time-travel: inspect, diff, restore or branch from any checkpoint')}
@@ -4183,26 +4140,7 @@ function WorkspacePane() {
              ['logs', PDC.t('gui.panel.logs', null, 'Logs')]]);
   let tab = S.ws.tab;
   if (tab === 'preview' && !S.ws.pages.length) tab = 'runner';  // saved tab, no pages
-  const idxSet = S.ws.indexedSet || new Set();
-  const flt = S.ws.filter.trim().toLowerCase();
   const all = S.ws.files || [];
-  const shown = (flt ? all.filter((f) => f.toLowerCase().indexOf(flt) >= 0) : all).slice(0, 600);
-  const fileRow = (f) => {
-    const i = f.lastIndexOf('/');
-    const base = i < 0 ? f : f.slice(i + 1);
-    const dir = i < 0 ? '' : f.slice(0, i);
-    return html`
-      <div key=${f} class="wsrow" title=${f}>
-        <button class="ws-open" title="preview"
-                onClick=${() => previewFile(f)}>
-          <span class="ws-base">${base}</span>${dir ? html`<span class="ws-dir">${dir}/</span>` : null}
-        </button>
-        ${idxSet.has(f) ? html`<span class="tag idx" title="in the index">indexed</span>` : null}
-        <span class="grow"></span>
-        <button class="ws-at" title="insert @${f} into the chat input"
-                onClick=${() => insertRef(f)}>@</button>
-      </div>`;
-  };
   const snap = S.ws.backups[0] || (s.snapshots || [])[0] || null;
   const snapName = snap ? (snap.name || snap) : '';
   return html`
@@ -4236,7 +4174,7 @@ function WorkspacePane() {
       </div>
       <div class="ws-body" id="wsFiles" hidden=${tab !== 'files'}>
         <div class="ws-tools">
-          <input type="text" class="grow" placeholder="filter files\u2026"
+          <input type="text" class="grow" placeholder=${PDC.t('gui.files.filter_ph', null, 'filter files\u2026')}
                  spellcheck="false" value=${S.ws.filter}
                  oninput=${(e) => { S.ws.filter = e.target.value; emit(); }} />
           <button class="small" disabled=${S.ws.loading || !s.root} title="rescan the project folder"
@@ -4245,15 +4183,7 @@ function WorkspacePane() {
                   title=${PDC.t('gui.index_scope.btn_title', null, 'Configure ignored folders and .pedacitoignore')}
                   onClick=${() => openIndexScopeModal()}>\u2699 ${PDC.t('gui.index_scope.btn', null, 'Scope')}</button>
         </div>
-        ${!S.statusLoaded ? html`<div class="tip">${PDC.t('gui.opening_workspace', null, 'Opening workspace\u2026')}</div>`
-        : !s.root ? html`<div class="tip">Open a project to browse its files.</div>`
-        : S.ws.loading && !all.length ? html`<div class="tip">Scanning the workspace\u2026</div>`
-        : !shown.length ? html`<div class="tip">${all.length ? 'No file matches the filter.' : 'No files found.'}</div>`
-        : html`<div class="ws-list">${shown.map(fileRow)}</div>`}
-        <div class="muted small-text ws-foot" hidden=${!all.length}>
-          ${'Showing ' + PDC.fmtInt(shown.length) + ' of ' + PDC.fmtInt(all.length) + ' files'
-            + (S.ws.truncated ? ' \u00B7 scan capped at ' + PDC.fmtInt(all.length) : '')}
-        </div>
+        <${WorkspaceFilesView} />
       </div>
       <div class="ws-body" id="wsPreview" hidden=${tab !== 'preview'}>
         <div class="ws-tools">
@@ -4273,60 +4203,7 @@ function WorkspacePane() {
           : html`<div class="tip">No HTML pages in this project yet \u2014 create one and it shows up here.</div>`}
       </div>
       <div class="ws-body" id="wsRunner" hidden=${tab !== 'runner'}>
-        ${!s.root ? html`<div class="tip">Open a project to preview and run it.</div>`
-        : (() => {
-          const t = S.ws.targets || { web: [], commands: [] };
-          const web = t.web || [];
-          const cmds = t.commands || [];
-          const out = S.ws.runOut;
-          return html`
-            <div class="runner-preview">
-              <div class="ws-tools">
-                <select class="grow" title="static page to preview" value=${S.ws.runPage}
-                        disabled=${!web.length}
-                        onchange=${(e) => setRunPage(e.target.value)}>
-                  ${web.length ? web.map((p) => html`<option key=${p.path} value=${p.path}>${p.path}</option>`)
-                    : html`<option value="">no HTML entrypoint</option>`}
-                </select>
-                <button class="small" disabled=${!S.ws.runPage}
-                        title="reload the live preview" onClick=${reloadRunnerPreview}>\u27F3 Reload Preview</button>
-                <button class="small" disabled=${!S.ws.runPage}
-                        title="open this page in a browser tab" onClick=${openRunnerPreview}>\u2197 New tab</button>
-              </div>
-              ${S.ws.runPage
-                ? html`<iframe class="runner-frame" sandbox="allow-scripts"
-                               title=${'Live app preview of ' + S.ws.runPage}
-                               src=${runnerSrc(S.ws.runPage, S.ws.runRev)}></iframe>`
-                : html`<div class="tip">No <code>index.html</code>, <code>public/index.html</code> or <code>dist/index.html</code> yet \u2014 create one and it appears here live.</div>`}
-            </div>
-            <div class="runner-cmd">
-              <select title="detected runnable target" value=${S.ws.runCmd}
-                      onchange=${(e) => { S.ws.runCmd = e.target.value; emit(); }}>
-                ${cmds.length ? cmds.map((c) => html`<option key=${c.id} value=${c.id}>${c.label}</option>`)
-                  : html`<option value="">no entrypoint detected</option>`}
-              </select>
-              <input type="text" class="grow" spellcheck="false" value=${S.ws.runCustom}
-                     placeholder="or type a command (argv, no shell)"
-                     oninput=${(e) => { S.ws.runCustom = e.target.value; }} />
-              <button class="small primary" disabled=${S.ws.runRunning}
-                      onClick=${runProjectCommand}>${S.ws.runRunning ? 'Running\u2026' : '\u25B6 Run'}</button>
-            </div>
-            ${out ? html`
-              <div class=${'runner-out' + (out.ok ? '' : ' failed')}>
-                <div class="runner-out-head">
-                  <b class=${out.ok ? 'ok' : 'bad'}>${out.ok ? 'OK' : 'FAILED'} \u00B7 exit ${out.exit_code}</b>
-                  <span class="muted small-text ellip">${out.command} \u00B7 ${PDC.fmtInt(out.duration_ms)} ms</span>
-                  <span class="grow"></span>
-                  ${!out.ok ? html`<button class="small danger" title="put the command, exit code and traceback into the Task composer"
-                        onClick=${fixRunnerCrash}>\u2691 Fix This Crash</button>` : null}
-                </div>
-                ${out.stdout ? html`<pre class="runner-pre">${out.stdout}</pre>` : null}
-                ${out.stderr ? html`<pre class="runner-pre err">${out.stderr}</pre>` : null}
-                ${out.traceback_summary && String(out.stderr || '').indexOf(out.traceback_summary) < 0
-                  ? html`<pre class="runner-pre err">${out.traceback_summary}</pre>` : null}
-              </div>` : null}
-          `;
-        })()}
+        ${tab === 'runner' ? html`<${RunnerTabView} />` : null}
       </div>
       <div class="ws-body" id="wsTrace" hidden=${tab !== 'trace'}>
         ${tab === 'trace' ? html`<${TraceTab} />` : null}
@@ -4669,6 +4546,7 @@ function App() {
         <button role="tab" aria-selected=${S.ui.view === 'right' ? 'true' : 'false'}
                 data-view="right" class=${S.ui.view === 'right' ? 'on' : ''} onClick=${() => setView('right')}>${PDC.t('gui.panel.activity', null, 'Activity')}</button>
       </nav>
+      <${CommandPalette} />
     </div>`;
 }
 
@@ -4712,11 +4590,26 @@ setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
 // F5 and
 // Ctrl/Cmd+R reload the UI in place; the desktop window and running jobs stay.
 document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
+      && (e.key === 'k' || e.key === 'K')) {
+    const blockingModal = document.querySelector('.overlay:not(.pal-overlay)');
+    if (!blockingModal) {
+      e.preventDefault();
+      if (S.ui.paletteOpen) closePalette();
+      else openPalette();
+      return;
+    }
+  }
   if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (S.ui.paletteOpen) {
+      e.preventDefault();
+      closePalette();
+      return;
+    }
     const j = job();
     const busyUi = document.querySelector('.overlay, #ctxMenu, #modeMenu, #optsBox');
     const inSearch = document.activeElement && document.activeElement.id === 'inThreadSearch' && S.search.q;
-    if (j && !j.cancelled && !busyUi && !inSearch && !S.ui.suggest && !S.ui.optsOpen) {
+    if (j && !j.cancelled && !busyUi && !inSearch && !S.ui.suggest && !S.ui.slashSuggest && !S.ui.optsOpen) {
       e.preventDefault();
       stop();
       return;
@@ -4777,4 +4670,4 @@ window.addEventListener('storage', (e) => {
 })();
 
 
-export { $, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, askHow, btwClose, btwToggle, buildIndex, callSettings, clearHow, clear, composerHeightNow, consolidateSession, copyText, diffMode, dismissUpdateReminder, dragComposer, emit, h, helpClose, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadRunnerTargets, loadSnapshot, md, newThread, openProject, openSetting, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft };
+export { $, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, askHow, btwClose, btwToggle, buildIndex, callSettings, clearHow, clear, composerHeightNow, consolidateSession, copyText, diffMode, dismissUpdateReminder, dragComposer, emit, h, helpClose, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadRunnerTargets, loadSnapshot, md, newGuiSession, newThread, openProject, openSetting, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setView, stop, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, writeDraft };

@@ -4,6 +4,7 @@
 
 import { html, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
 import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, btwClose, btwToggle, callSettings, composerHeightNow, copyText, dismissUpdateReminder, dragComposer, emit, h, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, switchToTaskMode, toggleComposer, writeDraft } from '../app.js';
+import { AGENT_ACTIVE, agentsDialog } from './agents.js';
 import { decide, reloadReview } from './review.js';
 
 let inputEl = null;
@@ -171,6 +172,7 @@ function handlePromptPaste(e) {
 
 function MessageList() {
   const listRef = useRef(null);
+  const j = job();
   useEffect(() => {
     const el = listRef.current;
     const want = S.pendingScroll;
@@ -180,7 +182,7 @@ function MessageList() {
       el.scrollTop = want.top;
       stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
     } else if (el && stick.current) el.scrollTop = el.scrollHeight;   // follow, but
-  }, [S.msgTick]);                                              // never hijack
+  }, [S.msgTick, j && j.id, j && j.live_updated, j && (j.tool_timeline || []).length]); // never hijack
   const onscroll = () => {
     const el = listRef.current;
     stick.current = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 90;
@@ -188,8 +190,9 @@ function MessageList() {
   const msgs = S.msgs;
   return html`
     <div id="messages" ref=${listRef} onscroll=${onscroll}>
-      ${!msgs.length ? html`<${Hello}/>` : null}
+      ${!msgs.length && !j ? html`<${Hello}/>` : null}
       ${msgs.map((m) => html`<${MessageView} key=${m.id} m=${m}/>`)}
+      <${LiveInlineActivity} />
     </div>`;
 }
 
@@ -355,6 +358,136 @@ function RouteBadge(props) {
     <span aria-hidden="true">${info.glyph}</span> ${label}</span>`;
 }
 
+function fmtDurationMs(ms) {
+  const n = Number(ms || 0);
+  if (!n || n < 0) return '';
+  if (n < 1000) return Math.round(n) + 'ms';
+  return (n / 1000).toFixed(1) + 's';
+}
+
+function ReasoningBlock({ text, ms, live }) {
+  const raw = String(text || '');
+  if (!raw) return null;
+  const estTokens = Math.max(1, Math.round(raw.length / 4));
+  const dur = fmtDurationMs(ms);
+  const preRef = useRef(null);
+  useEffect(() => {
+    if (live && preRef.current) preRef.current.scrollTop = preRef.current.scrollHeight;
+  }, [live, raw.length]);
+  return html`
+    <details class=${'inline-reason' + (live ? ' live' : '')} open=${!!live}>
+      <summary>
+        <span class="ir-badge">${live ? PDC.t('gui.reason.live', null, 'Thinking\u2026') : PDC.t('gui.reason.label', null, 'Reasoning')}</span>
+        <span class="muted small-text">
+          ~${PDC.fmtInt(estTokens)} ${PDC.t('gui.reason.tokens', null, 'tok')} \u00B7 ${PDC.fmtInt(raw.length)} ${PDC.t('gui.reason.chars', null, 'chars')}${dur ? ' \u00B7 ' + dur : ''}
+        </span>
+      </summary>
+      <pre class="ir-body" ref=${preRef}>${raw}</pre>
+    </details>`;
+}
+
+function ToolTimelineCard({ item }) {
+  const [copied, setCopied] = useState(false);
+  const st = String(item.status || (item.ok === false ? 'error' : item.ok === true ? 'ok' : 'running'));
+  const dur = fmtDurationMs(item.duration_ms);
+  const hasOut = !!(item.output_preview || item.exit_code != null);
+  const onCopy = (e) => {
+    e.stopPropagation();
+    const text = [item.tool, item.args_preview, item.output_preview].filter(Boolean).join('\n');
+    copyText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1300);
+  };
+  return html`
+    <details class=${'inline-tool-card st-' + st}>
+      <summary>
+        <span class="itc-tool">${item.tool || 'tool'}</span>
+        ${item.args_preview ? html`<span class="itc-args ellip">${item.args_preview}</span>` : null}
+        <span class="grow"></span>
+        ${dur ? html`<span class="muted small-text">${dur}</span>` : null}
+        ${item.exit_code != null ? html`<span class="itc-exit">exit ${item.exit_code}</span>` : null}
+        <span class=${'itc-pill st-' + st}>${st === 'running' ? '\u2026' : st === 'error' ? '\u2717 error' : '\u2713 ok'}</span>
+        ${hasOut ? html`<button type="button" class="ghost small itc-copy"
+          title=${PDC.t('gui.tool.copy', null, 'Copy tool output')}
+          onClick=${onCopy}>${copied ? '\u2713' : PDC.t('gui.msg.copy', null, 'Copy')}</button>` : null}
+      </summary>
+      ${item.output_preview ? html`<pre class="itc-out">${item.output_preview}</pre>`
+        : (st === 'running' ? html`<div class="muted small-text itc-empty">${PDC.t('gui.tool.running', null, 'Running\u2026')}</div>` : null)}
+    </details>`;
+}
+
+function ToolTimelineList({ items }) {
+  if (!items || !items.length) return null;
+  return html`
+    <div class="inline-tool-list" role="region" aria-label=${PDC.t('gui.tool.timeline', null, 'Tool calls')}>
+      ${items.map((item, idx) => html`<${ToolTimelineCard} key=${item.id || idx} item=${item} />`)}
+    </div>`;
+}
+
+function SubagentTree({ items, liveAgents }) {
+  const jobSubs = Array.isArray(items) ? items : [];
+  const bgAgents = Array.isArray(liveAgents) ? liveAgents : [];
+  if (!jobSubs.length && !bgAgents.length) return null;
+  const cancelDaemon = (sid) => {
+    PDC.api('/api/agents/' + encodeURIComponent(sid) + '/cancel', {}).then((j) => {
+      if (j && j.ok) PDC.toast(PDC.t('gui.agents.cancelled', null, 'Cancel requested.'));
+      else PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true);
+      refreshState();
+    });
+  };
+  return html`
+    <div class="inline-subagent-tree" role="region" aria-label=${PDC.t('gui.subagent.tree', null, 'Subagents & Background Jobs')}>
+      <div class="ist-head">
+        <b>${PDC.t('gui.subagent.tree', null, 'Subagents & Background Jobs')}</b>
+        <span class="muted small-text grow">(${jobSubs.length + bgAgents.length})</span>
+        <button type="button" class="ghost small" onClick=${() => agentsDialog()}>${PDC.t('gui.agents.inspect', null, 'Inspect')}</button>
+      </div>
+      <div class="ist-list">
+        ${jobSubs.map((sub, i) => {
+          const st = sub.status || 'running';
+          return html`<div key=${'sub:' + (sub.session_id || i)} class=${'ist-node st-' + st}>
+            <span class="ist-branch" aria-hidden="true">\u251C\u2500</span>
+            <span class="tag">${sub.role || 'subagent'}</span>
+            <span class="mono small-text ellip grow">${sub.task || sub.session_id || ''}</span>
+            <span class=${'itc-pill st-' + (st === 'done' ? 'ok' : st === 'failed' ? 'error' : 'running')}>${st}</span>
+            ${sub.error ? html`<span class="muted small-text ellip">${sub.error}</span>` : null}
+          </div>`;
+        })}
+        ${bgAgents.map((ag) => {
+          const st = ag.state || 'idle';
+          const active = AGENT_ACTIVE.indexOf(st) >= 0;
+          return html`<div key=${'ag:' + ag.session_id} class=${'ist-node st-' + st}>
+            <span class="ist-branch" aria-hidden="true">\u251C\u2500</span>
+            <span class="tag">${ag.background ? 'bg' : 'daemon'}</span>
+            <span class="small-text ellip grow">${ag.task || ag.session_id}</span>
+            <span class=${'itc-pill st-' + (st === 'running' ? 'running' : st === 'failed' ? 'error' : 'ok')}>${st}</span>
+            <button type="button" class="ghost small" onClick=${() => agentsDialog()}>${PDC.t('gui.agents.inspect', null, 'Inspect')}</button>
+            ${active ? html`<button type="button" class="small danger" onClick=${() => cancelDaemon(ag.session_id)}>${PDC.t('gui.agents.cancel', null, 'Cancel')}</button>` : null}
+          </div>`;
+        })}
+      </div>
+    </div>`;
+}
+
+function LiveInlineActivity() {
+  const j = job();
+  const liveAgents = S.liveAgents || [];
+  if (!j && !liveAgents.length) return null;
+  const rText = (j && (j.reasoning_text || j.live_reasoning)) || '';
+  const rMs = (j && j.reasoning_ms) || 0;
+  const tl = (j && j.tool_timeline) || [];
+  const subs = (j && j.subagents) || [];
+  if (!rText && !tl.length && !subs.length && !liveAgents.length) return null;
+  return html`
+    <div class="msg assistant live-inline-card" id="liveInlineCard">
+      <div class="bubble">
+        <${ReasoningBlock} text=${rText} ms=${rMs} live=${!!(j && j.stream_phase === 'reasoning')} />
+        <${ToolTimelineList} items=${tl} />
+        <${SubagentTree} items=${subs} liveAgents=${liveAgents} />
+      </div>
+    </div>`;
+}
+
 function AssistantMsg(props) {
   const m = props.m;
   const parsed = useMemo(() => md(m.text), [m.rev]);
@@ -379,6 +512,9 @@ function AssistantMsg(props) {
             <${MsgCopyButton} text=${m.text} />
           </div>
         </div>
+        ${m.reasoning_text ? html`<${ReasoningBlock} text=${m.reasoning_text} ms=${m.reasoning_ms} live=${false} />` : null}
+        ${(m.tool_timeline && m.tool_timeline.length) ? html`<${ToolTimelineList} items=${m.tool_timeline} />` : null}
+        ${(m.subagents && m.subagents.length) ? html`<${SubagentTree} items=${m.subagents} liveAgents=${[]} />` : null}
         ${m.head ? html`<div class=${'head ' + (m.level || '')}>${m.head}</div>` : null}
         ${m.text ? html`<div class=${'md' + (long && !expanded ? ' msg-collapsed' : '')}>${parsed}</div>` : null}
         ${(m.results && m.results.length) ? html`
@@ -651,6 +787,75 @@ function insertPinned(item) {
 
 function removePinned(i) {
   S.pinned.splice(i, 1);
+  emit();
+}
+
+
+let slashCommandsCache = { root: '', items: null, loadedAt: 0 };
+
+function loadSlashCommands(force) {
+  const root = String((S.status && S.status.root) || '');
+  const fresh = !force && slashCommandsCache.items !== null
+    && slashCommandsCache.root === root
+    && (Date.now() - slashCommandsCache.loadedAt) < 10000;
+  if (fresh) return Promise.resolve(slashCommandsCache.items);
+  return PDC.api('/api/commands').then((j) => {
+    const items = (j && j.ok && Array.isArray(j.commands)) ? j.commands : [];
+    slashCommandsCache = { root, items, loadedAt: Date.now() };
+    return items;
+  }, () => (slashCommandsCache.items || []));
+}
+
+function slashMention(text, caret) {
+  const raw = String(text || '');
+  const pos = caret == null ? raw.length : caret;
+  const before = raw.slice(0, pos);
+  if (!before.startsWith('/')) return null;
+  if (/[\s\n]/.test(before)) return null;
+  return { query: before.slice(1).toLowerCase(), end: pos };
+}
+
+function clearSlashSuggest() {
+  if (S.ui.slashSuggest) { S.ui.slashSuggest = null; emit(); }
+}
+
+function requestSlashSuggest(text, caret) {
+  const m = slashMention(text, caret);
+  if (!m) { clearSlashSuggest(); return; }
+  loadSlashCommands(false).then((cmds) => {
+    const curTa = inputEl || $('input');
+    const curText = curTa ? curTa.value : text;
+    const curPos = curTa ? curTa.selectionStart : caret;
+    const curM = slashMention(curText, curPos);
+    if (!curM) { clearSlashSuggest(); return; }
+    const q = curM.query;
+    const matches = (cmds || []).filter((c) => (
+      !q
+      || String(c.name || '').toLowerCase().indexOf(q) >= 0
+      || String(c.description || '').toLowerCase().indexOf(q) >= 0
+    )).slice(0, 12);
+    S.ui.slashSuggest = matches.length
+      ? { items: matches, index: 0, query: q, end: curM.end }
+      : null;
+    emit();
+  });
+}
+
+function insertSlashCommand(cmd) {
+  const ta = inputEl || $('input');
+  const st = S.ui.slashSuggest;
+  if (!ta || !st || !cmd) return;
+  const text = ta.value || '';
+  const body = String(cmd.body || cmd.slash || '').trim();
+  const after = text.slice(st.end);
+  const next = body + (after ? (after.startsWith(' ') ? after : ' ' + after) : ' ');
+  ta.value = next;
+  const pos = body.length + 1;
+  try { ta.setSelectionRange(Math.min(pos, next.length), Math.min(pos, next.length)); } catch (e) {}
+  ta.focus();
+  S.drafts[S.mode] = ta.value;
+  writeDraft(ta.value);
+  S.ui.slashSuggest = null;
   emit();
 }
 
@@ -1012,6 +1217,9 @@ function Composer() {
     const id = setTimeout(() => setStopTick((x) => x + 1), 2100);
     return () => clearTimeout(id);
   }, [j && j.id, j && j.cancelled, forceStopReady]);
+  useEffect(() => {
+    loadSlashCommands(true);
+  }, [s.root]);
   useEffect(() => {                       // swap drafts on mode change (the DOM
     histRef.current.index = -1;
     if (taRef.current) {                   // textarea is never re-created, so its
@@ -1079,49 +1287,63 @@ function Composer() {
   const planning = (S.mode === 'auto' && !!opt('auto', 'plan_only'))
     || (S.mode === 'task' && opt('task', 'plan') === 'always');
   const sg = S.ui.suggest;
-  const ctxMenu = (!sg || !sg.items.length) ? null : (() => {
+  const sl = S.ui.slashSuggest;
+  const placeInputMenu = () => {
     const ta = taRef.current;
-    let style = '';
-    if (ta) {
-      // Viewport-fixed placement from the textarea's rect, clamped to the chat
-      // panel so the popover is never clipped by any overflow ancestor.
-      const r = ta.getBoundingClientRect();
-      const panel = document.getElementById('chatPanel');
-      const pr = panel ? panel.getBoundingClientRect()
-        : { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth };
-      const pad = 8, gap = 4;
-      const estH = Math.min(360, 46 + sg.items.length * 28);
-      const above = r.top - pr.top;
-      const below = pr.bottom - r.bottom;
-      let top, maxH;
-      if (above >= below) {
-        maxH = Math.max(60, Math.min(estH, above - pad));
-        top = Math.max(pr.top + pad, r.top - gap - maxH);
-      } else {
-        top = r.bottom + gap;
-        maxH = Math.max(60, Math.min(estH, pr.bottom - top - pad));
-      }
-      const left = Math.max(pr.left + pad, Math.min(r.left, pr.right - pad - r.width));
-      const width = Math.max(120, Math.min(r.width, pr.right - pr.left - 2 * pad));
-      style = 'position:fixed;left:' + Math.round(left) + 'px;top:' + Math.round(top)
-        + 'px;width:' + Math.round(width) + 'px;max-height:' + Math.round(maxH) + 'px;';
+    if (!ta) return '';
+    const r = ta.getBoundingClientRect();
+    const panel = document.getElementById('chatPanel');
+    const pr = panel ? panel.getBoundingClientRect()
+      : { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth };
+    const pad = 8, gap = 4;
+    const count = (sg && sg.items.length) || (sl && sl.items.length) || 1;
+    const estH = Math.min(360, 46 + count * 28);
+    const above = r.top - pr.top;
+    const below = pr.bottom - r.bottom;
+    let top, maxH;
+    if (above >= below) {
+      maxH = Math.max(60, Math.min(estH, above - pad));
+      top = Math.max(pr.top + pad, r.top - gap - maxH);
+    } else {
+      top = r.bottom + gap;
+      maxH = Math.max(60, Math.min(estH, pr.bottom - top - pad));
     }
-    return html`
-      <div id="ctxMenu" role="listbox" aria-label="Pin file, symbol or session context" style=${style}>
-        <div class="ctx-head">Pin context \u00B7 ${sg.query ? '@' + sg.query : 'files & symbols'}</div>
-        ${sg.items.map((x, i) => html`
-          <button key=${'ctx' + i} type="button" role="option"
-                  aria-selected=${i === sg.index ? 'true' : 'false'}
-                  class=${'ctx-item' + (i === sg.index ? ' on' : '')}
-                  onMouseDown=${(ev) => ev.preventDefault()}
-                  onClick=${() => insertPinned(x)}>
-            <span class="ctx-kind">${x.kind === 'symbol' ? '\u0192' : x.kind === 'session' ? '\u25C9' : '\u25A4'}</span>
-            <span class="ctx-label">${x.insert || ('@' + x.label)}</span>
-            <span class="ctx-detail">${x.detail || ''}</span>
-          </button>`)}
-        <div class="ctx-foot">\u2191\u2193 move \u00B7 Enter/Tab insert \u00B7 Esc dismiss</div>
-      </div>`;
-  })();
+    const left = Math.max(pr.left + pad, Math.min(r.left, pr.right - pad - r.width));
+    const width = Math.max(120, Math.min(r.width, pr.right - pr.left - 2 * pad));
+    return 'position:fixed;left:' + Math.round(left) + 'px;top:' + Math.round(top)
+      + 'px;width:' + Math.round(width) + 'px;max-height:' + Math.round(maxH) + 'px;';
+  };
+  const ctxMenu = (!sg || !sg.items.length) ? null : html`
+    <div id="ctxMenu" role="listbox" aria-label="Pin file, symbol or session context" style=${placeInputMenu()}>
+      <div class="ctx-head">Pin context \u00B7 ${sg.query ? '@' + sg.query : 'files & symbols'}</div>
+      ${sg.items.map((x, i) => html`
+        <button key=${'ctx' + i} type="button" role="option"
+                aria-selected=${i === sg.index ? 'true' : 'false'}
+                class=${'ctx-item' + (i === sg.index ? ' on' : '')}
+                onMouseDown=${(ev) => ev.preventDefault()}
+                onClick=${() => insertPinned(x)}>
+          <span class="ctx-kind">${x.kind === 'symbol' ? '\u0192' : x.kind === 'session' ? '\u25C9' : '\u25A4'}</span>
+          <span class="ctx-label">${x.insert || ('@' + x.label)}</span>
+          <span class="ctx-detail">${x.detail || ''}</span>
+        </button>`)}
+      <div class="ctx-foot">\u2191\u2193 move \u00B7 Enter/Tab insert \u00B7 Esc dismiss</div>
+    </div>`;
+  const slashMenu = (!sl || !sl.items.length || (sg && sg.items.length)) ? null : html`
+    <div id="slashMenu" class="slash-menu" role="listbox" aria-label=${PDC.t('gui.slash.aria', null, 'Custom slash commands')} style=${placeInputMenu()}>
+      <div class="ctx-head">${PDC.t('gui.slash.head', null, 'Slash templates')} \u00B7 /${sl.query || ''}</div>
+      ${sl.items.map((c, i) => html`
+        <button key=${'sl' + c.name} type="button" role="option"
+                aria-selected=${i === sl.index ? 'true' : 'false'}
+                class=${'ctx-item' + (i === sl.index ? ' on' : '')}
+                onMouseDown=${(ev) => ev.preventDefault()}
+                onClick=${() => insertSlashCommand(c)}>
+          <span class="ctx-kind">/</span>
+          <span class="ctx-label">/${c.name}</span>
+          <span class="tag">${c.scope}</span>
+          <span class="ctx-detail">${c.description || ''}</span>
+        </button>`)}
+      <div class="ctx-foot">\u2191\u2193 move \u00B7 Enter/Tab expand \u00B7 Esc dismiss</div>
+    </div>`;
   const optsBox = !S.ui.optsOpen ? null : (() => {
     let style = '';
     const panel = document.getElementById('chatPanel');
@@ -1276,10 +1498,14 @@ function Composer() {
                   writeDraft(e.target.value);       // F5 must not lose it
                   scheduleModeCheck(e.target.value);
                   requestContextSuggest(e.target.value, e.target.selectionStart);
+                  requestSlashSuggest(e.target.value, e.target.selectionStart);
                   const rb = $('refineBtn');
                   if (rb) rb.disabled = S.ui.refining || !e.target.value.trim(); }}
-                onclick=${(e) => requestContextSuggest(e.target.value, e.target.selectionStart)}
-                onblur=${() => setTimeout(() => { if (S.ui.suggest) clearContextSuggest(); }, 180)}
+                onclick=${(e) => {
+                  requestContextSuggest(e.target.value, e.target.selectionStart);
+                  requestSlashSuggest(e.target.value, e.target.selectionStart);
+                }}
+                onblur=${() => setTimeout(() => { if (S.ui.suggest) clearContextSuggest(); if (S.ui.slashSuggest) clearSlashSuggest(); }, 180)}
                 onkeydown=${(e) => {
                   const sg = S.ui.suggest;
                   if (sg && sg.items.length) {
@@ -1297,6 +1523,24 @@ function Composer() {
                     }
                     if (e.key === 'Escape') {
                       e.preventDefault(); clearContextSuggest(); return;
+                    }
+                  }
+                  const sl = S.ui.slashSuggest;
+                  if (sl && sl.items.length) {
+                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      const n = sl.items.length;
+                      sl.index = (sl.index + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
+                      emit();
+                      return;
+                    }
+                    if (e.key === 'Enter' || e.key === 'Tab') {
+                      e.preventDefault();
+                      insertSlashCommand(sl.items[sl.index] || sl.items[0]);
+                      return;
+                    }
+                    if (e.key === 'Escape') {
+                      e.preventDefault(); clearSlashSuggest(); return;
                     }
                   }
                   if (e.key === 'Escape' && !menuOpen && !S.ui.optsOpen && !document.querySelector('.overlay')) {
@@ -1414,6 +1658,7 @@ function Composer() {
       </div>
       </div>`,
     ctxMenu,
+    slashMenu,
     optsBox,
   ];
 }

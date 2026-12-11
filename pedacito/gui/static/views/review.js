@@ -3,7 +3,7 @@
 // Review diff drawer, checkpoints/undo and the arena modal.
 
 import { html, render, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
-import { PDC, S, add, clear, diffMode, emit, h, job, loadFiles, loadRunnerTargets, refreshState, setPromptDraft } from '../app.js';
+import { PDC, S, add, clear, diffMode, emit, h, job, loadFiles, loadRunnerTargets, refreshState, setPromptDraft, setView } from '../app.js';
 import { ArtifactsPane } from './artifacts.js';
 
 function hselOf(rel) {
@@ -35,6 +35,76 @@ function toggleFileSel(rel, on) {
   S.sel[rel] = on;
   if (on) delete S.hsel[rel]; else S.hsel[rel] = [];
   emit();
+}
+
+
+function reviewCommentsMap(rid) {
+  if (!S.ui.reviewComments) S.ui.reviewComments = {};
+  const key = String(rid || '');
+  if (!S.ui.reviewComments[key]) S.ui.reviewComments[key] = {};
+  return S.ui.reviewComments[key];
+}
+
+function getHunkComment(rid, rel, hunkIdx) {
+  const byFile = reviewCommentsMap(rid)[rel];
+  return (byFile && byFile[String(hunkIdx)]) || '';
+}
+
+function setHunkComment(rid, rel, hunkIdx, text) {
+  const map = reviewCommentsMap(rid);
+  if (!map[rel]) map[rel] = {};
+  const val = String(text || '');
+  if (val.trim()) map[rel][String(hunkIdx)] = val;
+  else delete map[rel][String(hunkIdx)];
+  emit();
+}
+
+function listReviewComments(rid) {
+  const map = reviewCommentsMap(rid);
+  const out = [];
+  Object.keys(map).sort().forEach((rel) => {
+    const byHunk = map[rel] || {};
+    Object.keys(byHunk).sort((a, b) => Number(a) - Number(b)).forEach((hk) => {
+      const txt = String(byHunk[hk] || '').trim();
+      if (txt) out.push({ file: rel, hunk: Number(hk), text: txt });
+    });
+  });
+  return out;
+}
+
+function requestRevision() {
+  if (!S.review || S.ui.reviewBusy) return;
+  const comments = listReviewComments(S.review.id);
+  if (!comments.length) {
+    PDC.toast(PDC.t('gui.diff.need_comment', null, 'Add at least one hunk comment before requesting a revision.'), true);
+    return;
+  }
+  S.ui.reviewBusy = true;
+  emit();
+  PDC.api('/api/review/request-revision', {
+    id: S.review.id,
+    comments: comments,
+  }).then((j) => {
+    S.ui.reviewBusy = false;
+    if (!j || !j.ok) {
+      PDC.toast((j && j.detail) || PDC.t('gui.diff.revision_failed', null, 'Could not request revision.'), true);
+      emit();
+      return;
+    }
+    if (S.ui.reviewComments) delete S.ui.reviewComments[String(S.review.id)];
+    S.ui.openHunkComment = null;
+    S.ui.reviewConflict = '';
+    PDC.toast(j.queued
+      ? PDC.t('gui.diff.revision_queued', null, 'Revision queued with your review comments.')
+      : PDC.t('gui.diff.revision_started', null, 'Revision started with your review comments.'));
+    loadReview(true);
+    refreshState();
+    setView('chat');
+  }).catch((err) => {
+    S.ui.reviewBusy = false;
+    PDC.toast((err && err.message) || PDC.t('gui.diff.revision_failed', null, 'Could not request revision.'), true);
+    emit();
+  });
 }
 
 
@@ -947,6 +1017,10 @@ function DiffPane() {
   const pending = !!(R && R.pending);
   const canSelect = !!(pending && R.partial_ok);
   const hselSig = JSON.stringify(pending ? hselOf(S.diffRel) : (R && R.accepted_hunks && R.accepted_hunks[S.diffRel]));
+  const openHC = S.ui.openHunkComment || null;
+  const fileComments = (R && reviewCommentsMap(R.id)[S.diffRel]) || {};
+  const commentSig = JSON.stringify([openHC, fileComments]);
+  const allComments = R ? listReviewComments(R.id) : [];
   const { oldRows, newRows, uniRows } = useMemo(() => {
     const oldR = [], newR = [], uniR = [];
     const rows = (D && D.rows) || [];
@@ -977,15 +1051,51 @@ function DiffPane() {
         const h = hunks[hi];
         const hOn = hsel === null || hsel.indexOf(h.index) >= 0;
         const range = '@@ -' + h.a_start + ',' + h.a_count + ' +' + h.b_start + ',' + h.b_count + ' @@';
+        const savedCmt = R ? getHunkComment(R.id, S.diffRel, h.index) : '';
+        const isEditingCmt = !!(pending && openHC && openHC.rel === S.diffRel && openHC.hunk === h.index);
+        const toggleCmt = () => {
+          if (isEditingCmt) S.ui.openHunkComment = null;
+          else S.ui.openHunkComment = { rel: S.diffRel, hunk: h.index };
+          emit();
+        };
         const mkH = (off) => html`<div key=${key + off} class=${'hunk-head' + (!hOn ? ' off' : '')}>
           ${canSelect ? html`<input type="checkbox" checked=${hOn}
             title=${PDC.t('gui.diff.hunk_title', null, 'accept this hunk only')}
             onChange=${(e) => toggleHunk(S.diffRel, h.index, e.target.checked)} />` : null}
           <span>${PDC.t('gui.diff.hunk', { n: h.index + 1 }, 'Hunk ' + (h.index + 1))}</span>
           <span class="hunk-range">${range}</span>
+          ${pending && off !== 'a' ? html`
+            <button type="button" class=${'ghost small hunk-cmt-btn' + (savedCmt.trim() ? ' has' : '')}
+                    title=${PDC.t('gui.diff.hunk_comment_title', null, 'Add inline review comment for this hunk')}
+                    onClick=${toggleCmt}>
+              ${savedCmt.trim()
+                ? '\uD83D\uDCAC ' + PDC.t('gui.diff.edit_comment', null, 'Comment')
+                : '+ ' + PDC.t('gui.diff.add_comment', null, 'Comment')}
+            </button>` : null}
           <span class="tally"><span class="a">+${h.added}</span> <span class="r">\u2212${h.removed}</span></span>
         </div>`;
         oldR.push(mkH('a')); newR.push(mkH('b')); uniR.push(mkH('u'));
+        if (pending && (isEditingCmt || savedCmt.trim())) {
+          const mkCmtBox = (off) => html`<div key=${key + 'cmt' + off} class="hunk-cmt-box">
+            ${isEditingCmt ? html`
+              <textarea rows="2" class="hunk-cmt-input"
+                        placeholder=${PDC.t('gui.diff.hunk_comment_ph', null, 'Describe the revision you want for this hunk\u2026')}
+                        value=${savedCmt}
+                        onInput=${(e) => setHunkComment(R.id, S.diffRel, h.index, e.target.value)}></textarea>
+              <div class="row" style="gap:6px;justify-content:flex-end;margin-top:4px">
+                <button type="button" class="small" onClick=${() => { setHunkComment(R.id, S.diffRel, h.index, ''); S.ui.openHunkComment = null; emit(); }}>
+                  ${PDC.t('gui.clear', null, 'Clear')}</button>
+                <button type="button" class="small primary" onClick=${() => { S.ui.openHunkComment = null; emit(); }}>
+                  ${PDC.t('common.done', null, 'Done')}</button>
+              </div>`
+            : html`<div class="hunk-cmt-preview" onClick=${toggleCmt}>
+                <span class="tag">${PDC.t('gui.diff.comment_tag', null, 'Note')}</span>
+                <span>${savedCmt}</span>
+              </div>`}
+          </div>`;
+          newR.push(mkCmtBox('b'));
+          uniR.push(mkCmtBox('u'));
+        }
       }
       const kind = r[0], show = !r[7] || S.ui.folds[S.diffRel + '#' + r[7]] === true;
       if (kind === 'equal') {
@@ -1008,7 +1118,7 @@ function DiffPane() {
       }
     });
     return { oldRows: oldR, newRows: newR, uniRows: uniR };
-  }, [D, S.diffRel, foldSig, hselSig, canSelect]);
+  }, [D, S.diffRel, foldSig, hselSig, canSelect, commentSig]);
 
   if (!R) {
     return html`
@@ -1068,6 +1178,12 @@ function DiffPane() {
             <button class="small" id="reloadReviewBtn" disabled=${!!S.ui.reviewBusy}
                     title=${PDC.t('gui.diff.reload_title', null, 'recompute diffs against current files on disk')}
                     onClick=${reloadReview}>\u21BB ${PDC.t('gui.diff.reload', null, 'Reload / Re-diff')}</button>
+            ${allComments.length ? html`
+              <button class="small" id="requestRevisionBtn" disabled=${!!S.ui.reviewBusy}
+                      title=${PDC.t('gui.diff.request_revision_title', null, 'Reject this patch and send your inline hunk comments for a targeted revision')}
+                      onClick=${requestRevision}>
+                \u270E ${PDC.t('gui.diff.request_revision', { count: allComments.length }, 'Request Revision (' + allComments.length + ')')}
+              </button>` : null}
             <button class="small danger" id="rejectReviewBtn" disabled=${!!S.ui.reviewBusy}
                     onClick=${() => decide('reject')}>${R.files.length > 1 ? PDC.t('gui.diff.reject_all', null, 'Reject all') : PDC.t('gui.diff.reject', null, 'Reject')}</button>
             <button class="small primary" id="acceptReviewBtn" disabled=${!!S.ui.reviewBusy || nSel === 0}

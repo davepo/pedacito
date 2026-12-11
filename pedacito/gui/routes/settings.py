@@ -372,6 +372,20 @@ def _mcp_server_test(q, body):
         return 400, {"ok": False, "detail": str(e)}
     return 200, {"ok": True, **result}
 
+
+@get("/api/mcp/recipes")
+def _mcp_recipes(q, body=None):
+    """Curated offline MCP recipes (no network, no plaintext tokens)."""
+    return 200, {"ok": True, **settings_api.mcp_recipes_payload()}
+
+
+@post("/api/mcp/recipes/add")
+def _mcp_recipe_add(q, body):
+    try:
+        return 200, {"ok": True, **settings_api.add_mcp_recipe(body)}
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
 @post("/api/thinking")
 def _thinking(q, body):
     """Set the active session tab's thinking_level (without persisting by default).

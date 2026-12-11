@@ -355,7 +355,7 @@ _THREAD_MSG_EXTRA_KEYS = (
     "kind", "hunks_accepted", "hunks_total", "clauses", "mode", "attachments",
     "level", "head", "results", "stats", "needs_index", "consolidated",
     "benchmark", "resolved_route", "route_badge", "site", "cancelled",
-    "partial",
+    "partial", "reasoning_text", "reasoning_ms", "tool_timeline", "subagents",
 )
 
 
@@ -653,6 +653,11 @@ class Job:
         self.live_tok_per_sec = 0.0
         self.stream_phase = ""
         self.live_updated = 0.0
+        self.reasoning_text = ""
+        self.reasoning_started = 0.0
+        self.reasoning_elapsed_ms = 0
+        self.tool_timeline: list[dict] = []
+        self.subagents: list[dict] = []
         self.stall_reset_at = 0.0
         # A completed `new` job reports the project it created, so the page
         # can adopt the workspace without a manual refresh (see end_job).
@@ -2364,9 +2369,16 @@ class State:
             job = self.job if self.job is not None and self.job.active else None
             if job is None:
                 return
+            now = time.time()
             if d_reasoning:
                 job.live_reasoning = (
                     job.live_reasoning + d_reasoning)[-MAX_LIVE_CHARS:]
+                if not job.reasoning_started:
+                    job.reasoning_started = now
+                job.reasoning_text = (
+                    job.reasoning_text + d_reasoning)[-MAX_LIVE_CHARS:]
+                job.reasoning_elapsed_ms = max(
+                    0, int((now - job.reasoning_started) * 1000))
             if d_content:
                 job.live_content = (
                     job.live_content + d_content)[-MAX_LIVE_CHARS:]
@@ -2376,7 +2388,7 @@ class State:
                 job.live_tokens = tokens
             if speed:
                 job.live_tok_per_sec = speed
-            job.live_updated = time.time()
+            job.live_updated = now
             payload = {
                 "job": job.id,
                 "phase": job.stream_phase,
@@ -2384,6 +2396,8 @@ class State:
                 "delta_content": d_content,
                 "tokens": job.live_tokens,
                 "tok_per_sec": round(job.live_tok_per_sec, 1),
+                "reasoning_ms": job.reasoning_elapsed_ms,
+                "reasoning_chars": len(job.reasoning_text),
                 "updated": job.live_updated,
             }
         self.bus.publish("stream", **payload)
@@ -2426,6 +2440,13 @@ class State:
                     "edit_staged", "gate_error", "finish"):
             self._note_interleaved(kind, f)
             return
+        if kind in ("tool_start", "tool_done"):
+            self._record_tool_timeline(kind, f)
+            return
+        if kind in ("subagent_started", "subagent_finished", "subagent_failed",
+                    "subagent_evidence"):
+            self._record_subagent_event(kind, f)
+            return
         action = None
         step_n = None
         if kind == "step":
@@ -2433,6 +2454,7 @@ class State:
                       "detail": str(f.get("detail") or "")[:120],
                       "ok": not f.get("error")}
             step_n = f.get("n")
+            self._record_tool_timeline("step", f)
         elif kind == "incremental_edit":
             tail = "" if f.get("ok") else \
                 " -- " + str(f.get("reason") or "")[:80]
@@ -2495,6 +2517,171 @@ class State:
         if ping:
             self.bus.publish("status")
 
+    @staticmethod
+    def _brief_tool_args(args: Any) -> str:
+        if not args:
+            return ""
+        if isinstance(args, str):
+            return safety.redact(args)[:200]
+        if isinstance(args, dict):
+            parts = []
+            for k in ("file", "path", "rel", "command", "cmd", "pattern",
+                      "symbol", "query", "url", "task", "name"):
+                v = args.get(k)
+                if v not in (None, ""):
+                    parts.append(f"{k}={str(v)[:100]}")
+            if not parts:
+                for k, v in list(args.items())[:3]:
+                    if v not in (None, ""):
+                        parts.append(f"{k}={str(v)[:60]}")
+            return safety.redact(" ".join(parts))[:200]
+        return safety.redact(str(args))[:200]
+
+    def _record_tool_timeline(self, kind: str, f: dict) -> None:
+        """Append or update one live tool-call timeline card on the active Job
+        and broadcast it over SSE (`tool_timeline`) for inline chat cards."""
+        now = time.time()
+        card_out = None
+        job_id = 0
+        with self.lock:
+            job = self.job if self.job is not None and self.job.active else None
+            if job is None:
+                return
+            job_id = job.id
+            tl = job.tool_timeline
+            if kind in ("tool_start", "tool_call"):
+                cid = str(f.get("id") or f"tc-{len(tl) + 1}")
+                tool_name = str(f.get("tool") or f.get("name") or "tool")
+                args_preview = str(f.get("args_preview") or "")
+                if not args_preview:
+                    args_preview = self._brief_tool_args(f.get("args"))
+                else:
+                    args_preview = safety.redact(args_preview)[:200]
+                entry = {
+                    "id": cid,
+                    "tool": tool_name,
+                    "args_preview": args_preview,
+                    "output_preview": "",
+                    "status": "running",
+                    "ok": None,
+                    "duration_ms": 0,
+                    "exit_code": None,
+                    "chars": 0,
+                    "started_at": now,
+                }
+                tl.append(entry)
+                if len(tl) > 80:
+                    del tl[:-80]
+                card_out = dict(entry)
+            elif kind in ("tool_done", "tool_result"):
+                cid = str(f.get("id") or "")
+                tool_name = str(f.get("tool") or f.get("name") or "tool")
+                ok = bool(f.get("ok", True))
+                preview = safety.redact(
+                    str(f.get("output_preview") or f.get("preview") or "")
+                )[:2000]
+                dur = f.get("duration_ms")
+                exit_code = f.get("exit_code")
+                chars = int(f.get("chars") or len(preview))
+                matched = None
+                if cid:
+                    for item in reversed(tl):
+                        if item.get("id") == cid:
+                            matched = item
+                            break
+                if matched is None:
+                    matched = {
+                        "id": cid or f"tc-{len(tl) + 1}",
+                        "tool": tool_name,
+                        "args_preview": safety.redact(
+                            str(f.get("args_preview") or ""))[:200],
+                        "started_at": now,
+                    }
+                    tl.append(matched)
+                    if len(tl) > 80:
+                        del tl[:-80]
+                if dur is None:
+                    dur = max(0, int((now - float(matched.get("started_at") or now)) * 1000))
+                matched["status"] = "ok" if ok else "error"
+                matched["ok"] = ok
+                matched["output_preview"] = preview
+                matched["duration_ms"] = int(dur or 0)
+                if exit_code is not None:
+                    matched["exit_code"] = exit_code
+                matched["chars"] = chars
+                card_out = dict(matched)
+            elif kind == "step":
+                action = str(f.get("action") or "").strip()
+                if not action:
+                    return
+                n = f.get("n", len(tl) + 1)
+                cid = f"step-{n}"
+                ok = not f.get("error")
+                preview = safety.redact(
+                    str(f.get("output_preview") or f.get("preview") or "")
+                )[:2000]
+                entry = {
+                    "id": cid,
+                    "tool": action,
+                    "args_preview": safety.redact(
+                        str(f.get("detail") or ""))[:200],
+                    "output_preview": preview,
+                    "status": "ok" if ok else "error",
+                    "ok": ok,
+                    "duration_ms": int(f.get("duration_ms") or 0),
+                    "exit_code": f.get("exit_code"),
+                    "chars": int(f.get("obs_chars") or len(preview)),
+                    "started_at": now,
+                }
+                tl.append(entry)
+                if len(tl) > 80:
+                    del tl[:-80]
+                card_out = dict(entry)
+        if card_out is not None:
+            self.bus.publish("tool_timeline", job=job_id, item=card_out)
+
+    def _record_subagent_event(self, kind: str, f: dict) -> None:
+        """Track active/completed subagent cards on the active Job for F-11."""
+        now = time.time()
+        job_id = 0
+        snapshot = None
+        with self.lock:
+            job = self.job if self.job is not None and self.job.active else None
+            if job is None:
+                return
+            job_id = job.id
+            sid = str(f.get("session_id") or f.get("id") or f"sub-{len(job.subagents) + 1}")
+            role = str(f.get("role") or "subagent")
+            matched = None
+            for item in job.subagents:
+                if item.get("session_id") == sid:
+                    matched = item
+                    break
+            if matched is None:
+                matched = {
+                    "session_id": sid,
+                    "role": role,
+                    "task": safety.redact(str(f.get("task") or ""))[:200],
+                    "status": "running",
+                    "ok": None,
+                    "error": "",
+                    "started_at": now,
+                }
+                job.subagents.append(matched)
+                if len(job.subagents) > 32:
+                    del job.subagents[:-32]
+            if kind == "subagent_finished":
+                ok = bool(f.get("ok", True))
+                matched["status"] = "done" if ok else "failed"
+                matched["ok"] = ok
+            elif kind == "subagent_failed":
+                matched["status"] = "failed"
+                matched["ok"] = False
+                matched["error"] = safety.redact(str(f.get("error") or ""))[:300]
+            snapshot = [dict(x) for x in job.subagents]
+        if snapshot is not None:
+            self.bus.publish("subagent", job=job_id, subagents=snapshot)
+
     def _note_interleaved(self, kind: str, f: dict) -> None:
         """One interleaved-engine event: keep a bounded feed for the Activity
         pane's live tool-call cards and push it to SSE listeners. The phase
@@ -2547,6 +2734,8 @@ class State:
             self.interleaved.append(rec)
             if kind in EVENT_PHASE:
                 self.phase = EVENT_PHASE[kind]
+        if kind in ("tool_call", "tool_result"):
+            self._record_tool_timeline(kind, f)
         self.bus.publish("interleaved", **rec)
         self.bus.publish("status")
 
@@ -3837,7 +4026,13 @@ class State:
                          "live_tokens": job.live_tokens,
                          "live_tok_per_sec": round(job.live_tok_per_sec, 1),
                          "stream_phase": job.stream_phase,
-                         "live_updated": job.live_updated} if job else None),
+                         "live_updated": job.live_updated,
+                         "reasoning_text": (
+                             job.reasoning_text[-MAX_LITE_LIVE_CHARS:]
+                             if lite else job.reasoning_text),
+                         "reasoning_ms": job.reasoning_elapsed_ms,
+                         "tool_timeline": [dict(x) for x in job.tool_timeline[-80:]],
+                         "subagents": [dict(x) for x in job.subagents[-32:]]} if job else None),
                 # Live LLM heartbeat ({provider, model, phase, started} while
                 # a request is in flight, else {}): the pulsing indicator.
                 "llm_call": dict(self.llm_call),
