@@ -59,7 +59,7 @@
                msg: '' };
   // Named MCP servers tab: the server list and its live tool inventory are
   // loaded on first open and refreshed after every write.
-  var MCP = { data: null, loading: false, err: '', test: {}, testing: {} };
+  var MCP = { data: null, recipes: null, loading: false, err: '', test: {}, testing: {} };
   // Providers & API Keys tab (F-04 / WP-9012): named credential slots stored in
   // the OS keyring (or as an api_key_env name), with test/rotate/delete.
   var CRED = { data: null, loaded: false, loading: false, err: '',
@@ -1923,14 +1923,37 @@
   function loadMcp() {
     if (MCP.loading) return;
     MCP.loading = true; MCP.err = '';
-    PDC.api('/api/mcp/servers').then(function (j) {
+    Promise.all([
+      PDC.api('/api/mcp/servers'),
+      MCP.recipes ? Promise.resolve({ ok: true, recipes: MCP.recipes }) : PDC.api('/api/mcp/recipes')
+    ]).then(function (pair) {
+      var j = pair[0], rj = pair[1];
       MCP.loading = false;
       if (j && j.ok) MCP.data = j;
       else MCP.err = (j && j.detail) || 'could not read the MCP servers';
+      if (rj && rj.ok && Array.isArray(rj.recipes)) MCP.recipes = rj.recipes;
       render();
     }, function () {
       MCP.loading = false; MCP.err = 'The GUI server did not answer.'; render();
     });
+  }
+  function addMcpRecipe(recipeName) {
+    if (!recipeName) return;
+    PDC.api('/api/mcp/recipes/add', { name: recipeName, file: 'user' }).then(function (j) {
+      if (!j || !j.ok) {
+        PDC.toast((j && j.detail) || 'Could not add MCP recipe.', true);
+        return;
+      }
+      MCP.data = j;
+      MCP.test = {};
+      var envNote = (j.env_keys && j.env_keys.length)
+        ? (' Set ' + j.env_keys.join(', ') + ' in your environment.')
+        : '';
+      PDC.toast('Added MCP recipe "' + recipeName + '" (trusted = false).' + envNote);
+      try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {}
+      PDC.refreshState();
+      render();
+    }, function () { PDC.toast('The GUI server did not answer.', true); });
   }
   function mcpPayload(s, over) {
     return Object.assign({
@@ -2220,8 +2243,21 @@
       return box;
     }
     var servers = MCP.data.servers || [];
-    box.appendChild(h('div', { class: 'row', style: 'margin:10px 0' },
+    var recipes = MCP.recipes || [];
+    var recipeSel = h('select', { id: 'mcpRecipeSelect', title: t('settings.mcp.recipe_title', null, 'Curated offline MCP recipes (trusted = false)') },
+      h('option', { value: '', text: t('settings.mcp.recipe_pick', null, '+ Add from Recipe\u2026') }));
+    recipes.forEach(function (r) {
+      recipeSel.appendChild(h('option', { value: r.name, text: r.name + ' \u2014 ' + r.label }));
+    });
+    var addRecipeBtn = h('button', {
+      class: 'small', id: 'mcpRecipeAddBtn',
+      text: t('settings.mcp.recipe_add', null, 'Add Recipe'),
+      onclick: function () { if (recipeSel.value) addMcpRecipe(recipeSel.value); }
+    });
+    box.appendChild(h('div', { class: 'row', style: 'margin:10px 0;flex-wrap:wrap;gap:6px' },
       h('button', { class: 'primary', text: '+ Add MCP server\u2026', onclick: function () { openMcpEditor(null); } }),
+      recipeSel,
+      addRecipeBtn,
       h('button', { class: 'small', text: 'Refresh tools', onclick: function () { MCP.data = null; MCP.loading = false; loadMcp(); } }),
       h('span', { class: 'muted small-text grow',
         text: MCP.data.enabled ? (servers.length + ' server(s) configured') : 'enable_mcp = false: named servers are off' }),

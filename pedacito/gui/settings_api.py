@@ -1186,6 +1186,75 @@ def test_mcp_server(body: dict) -> dict:
     return mcp.probe_named_server(name, raw, budget=5.0)
 
 
+def _curated_mcp_recipes() -> dict[str, dict]:
+    """Curated offline MCP recipes shared with `pedacito.cli.cmd_tools`."""
+    from ..cli.cmd_tools import MCP_RECIPES
+    return MCP_RECIPES
+
+
+def mcp_recipes_payload() -> dict:
+    """List curated offline MCP recipes (never includes secrets)."""
+    recipes = _curated_mcp_recipes()
+    out = []
+    for name, recipe in recipes.items():
+        env_keys = list((recipe.get("env") or {}).keys())
+        out.append({
+            "name": name,
+            "label": str(recipe.get("label") or name),
+            "command": str(recipe.get("command") or ""),
+            "args": [str(a) for a in (recipe.get("args") or ())],
+            "env": env_keys,
+            "trusted": False,
+        })
+    return {"recipes": out}
+
+
+def add_mcp_recipe(body: dict) -> dict:
+    """Add one curated offline MCP recipe to user (or trusted project) config.
+
+    Strictly enforces `trusted = false` and blank env placeholders (never
+    accepts or writes plaintext secrets).
+    """
+    from .. import mcp
+    body = body or {}
+    name = str(body.get("name") or body.get("recipe") or "").strip()
+    recipes = _curated_mcp_recipes()
+    if not name or name not in recipes:
+        raise ConfigError(
+            f"Unknown MCP recipe {name!r}. Available: {', '.join(recipes)}")
+    recipe = recipes[name]
+    path, which = _mcp_write_target(body)
+    text = _read_config_text(path)
+    existing = _mcp_specs(path)
+    if name in existing and not bool(body.get("force")):
+        raise ConfigError(
+            f"MCP server '{name}' already exists in {path}; remove it first "
+            "or pass force=true to replace it.")
+    # Always blank env placeholders and trusted = False (never plaintext secrets).
+    env_placeholders = {str(k): "" for k in (recipe.get("env") or {}).keys()}
+    spec = {
+        "command": str(recipe["command"]),
+        "args": [str(a) for a in (recipe.get("args") or ())],
+        "env": env_placeholders,
+        "enabled": True,
+        "trusted": False,
+    }
+    new = config_editor.upsert_mcp_server(text, name, spec)
+    write_config(path, new)
+    if which == "project":
+        config_mod.trust_project(path)
+    mcp.forget_server(name)
+    with STATE.lock:
+        keep = STATE.profile_request or None
+    reload_state_config(profile=keep)
+    out = mcp_servers_payload()
+    out["added"] = name
+    out["path"] = str(path)
+    out["env_keys"] = sorted(env_placeholders)
+    out["trusted"] = False
+    return out
+
+
 # --- Auto-Tune Universal Settings -----------------------------------------------
 
 # The wizard answers are closed vocabularies; anything else is refused.

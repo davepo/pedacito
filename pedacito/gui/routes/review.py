@@ -295,3 +295,124 @@ def _review_reload(q, body):
         return 409, {"ok": False, "detail": "This review can't be reloaded."}
     return 200, {"ok": True, **out}
 
+
+@post("/api/review/request-revision")
+def _review_request_revision(q, body):
+    """Reject a pending review while preserving structured per-hunk comments
+    and spawning (or queuing) a targeted revision Task turn."""
+    body = body or {}
+    sid, rid = _review_params(q, body)
+    raw_id = body.get("review_id") or body.get("id")
+    raw_comments = body.get("comments")
+    if raw_comments is not None and not isinstance(raw_comments, list):
+        return 400, {"ok": False, "detail": "comments must be a list."}
+    comments: list[dict] = []
+    for item in (raw_comments or []):
+        if not isinstance(item, dict):
+            continue
+        txt = str(item.get("text") or "").strip()
+        if not txt:
+            continue
+        rel = str(item.get("file") or item.get("rel") or "").strip()
+        hunk_val = item.get("hunk")
+        try:
+            hunk_num = None if hunk_val in (None, "") else int(hunk_val)
+        except (TypeError, ValueError):
+            hunk_num = None
+        comments.append({"file": rel, "hunk": hunk_num, "text": txt[:2000]})
+    summary = str(body.get("summary") or "").strip()[:2000]
+    if not comments and not summary:
+        return 400, {
+            "ok": False,
+            "detail": "Add at least one review comment before requesting a revision.",
+        }
+
+    is_queue_review = bool(
+        rid
+        or (isinstance(raw_id, str) and raw_id.startswith("rev_"))
+        or (sid and raw_id in (None, "", 0)))
+    target = REGISTRY.get(sid, create=False) if sid else STATE
+    if target is None:
+        return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
+
+    original_task = ""
+    if is_queue_review:
+        queue = _review_queue_for(sid)
+        staged = _staged_for(queue, rid or str(raw_id or ""))
+        if staged is None:
+            return 404, {"ok": False, "detail": "unknown review"}
+        if sid and staged.session_id != sid:
+            return 403, {"ok": False, "detail": "session mismatch"}
+        if getattr(staged, "outcome", ""):
+            return 409, {"ok": False, "detail": "This review is already closed."}
+        original_task = str(getattr(staged, "task", "") or "")
+        ok, detail = queue.decide(staged.review_id, "reject")
+        if not ok:
+            return 409, {"ok": False, "detail": detail}
+    else:
+        try:
+            rid_int = int(body.get("id") or 0)
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "detail": "id must be an integer."}
+        with target.lock:
+            rv = target.review
+            if rv is None or rv.id != rid_int or rv.outcome:
+                return 409, {"ok": False, "detail": "This review is no longer valid."}
+            original_task = str(getattr(rv, "task", "") or "")
+        ok, detail = target.decide_review(rid_int, "reject", None)
+        if not ok:
+            return 409, {"ok": False, "detail": detail}
+
+    lines = ["Revise the rejected patch using these inline review comments:"]
+    if original_task:
+        lines.append(f"Original request: {original_task[:400]}")
+    if summary:
+        lines.append(f"Summary note: {summary}")
+    for c in comments[:40]:
+        where = c["file"] or "(general)"
+        if c["hunk"] is not None:
+            where = f"{where} (Hunk #{c['hunk'] + 1})"
+        lines.append(f"- {where}: {c['text']}")
+    lines.append("Apply the requested changes cleanly and stage the updated diff for review.")
+    rev_prompt = "\n".join(lines)
+
+    # Give a just-unblocked review job a brief moment to release its job slot.
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        with target.lock:
+            busy = target.job is not None and target.job.active
+        if not busy:
+            break
+        time.sleep(0.05)
+
+    opts = {"text": rev_prompt, "mode": "task", "write": "review", "_echoed": True}
+    with gui_core.use_session_scope(target.session_id):
+        spawned = jobs.spawn(
+            "task", "revising patch from review comments",
+            lambda j: jobs.run_task(j, opts),
+            echo=lambda: jobs.echo_submission("task", {"text": rev_prompt}),
+        )
+    if spawned is not None:
+        return 200, {
+            "ok": True,
+            "rejected": True,
+            "started": True,
+            "queued": False,
+            "job": spawned.id,
+            "comments_count": len(comments),
+            "prompt": rev_prompt,
+        }
+    try:
+        target.enqueue_prompt(rev_prompt, mode="task")
+        return 200, {
+            "ok": True,
+            "rejected": True,
+            "started": False,
+            "queued": True,
+            "comments_count": len(comments),
+            "prompt": rev_prompt,
+        }
+    except (ValueError, QueueFullError) as exc:
+        return 409, {"ok": False, "rejected": True, "detail": str(exc),
+                     "prompt": rev_prompt}
+

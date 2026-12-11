@@ -935,6 +935,27 @@ def model_transcript_snapshot(messages) -> list[dict]:
     return out
 
 
+def _job_inline_meta(job: Job | None) -> dict:
+    """Reasoning + tool-call timeline + subagents snapshot from `job` for
+    inline chat cards (E-05 / F-03 / F-11)."""
+    if job is None:
+        return {}
+    out: dict = {}
+    with STATE.lock:
+        r_text = str(getattr(job, "reasoning_text", "") or "")
+        r_ms = int(getattr(job, "reasoning_elapsed_ms", 0) or 0)
+        tl = [dict(x) for x in (getattr(job, "tool_timeline", None) or [])[-80:]]
+        subs = [dict(x) for x in (getattr(job, "subagents", None) or [])[-32:]]
+    if r_text:
+        out["reasoning_text"] = r_text
+        out["reasoning_ms"] = r_ms
+    if tl:
+        out["tool_timeline"] = tl
+    if subs:
+        out["subagents"] = subs
+    return out
+
+
 class _Feed:
     """Routes one job's streamed tokens and lookup steps into the chat."""
 
@@ -957,6 +978,9 @@ class _Feed:
         mid, self.stream_mid, self.stream_site = self.stream_mid, 0, None
         return mid
 
+    def _inline_meta(self) -> dict:
+        return _job_inline_meta(self.job)
+
     def finish(self, text: str = "", **fields):
         """Promote the current stream to the final assistant message.
 
@@ -964,6 +988,9 @@ class _Feed:
         answer, so a table of tokens already on screen is never replaced by
         an empty bubble. With no stream, a normal assistant message is added.
         """
+        meta = self._inline_meta()
+        for k, v in meta.items():
+            fields.setdefault(k, v)
         mid = self.end_stream()
         text = (text or "").strip()
         if mid:
@@ -2445,7 +2472,7 @@ def run_task(job: Job, opts: dict) -> None:
                     "Plan tab and terminal.",
                     kind="result", level="ok" if code == 0 else "warn",
                     plan=True, stats=_usage_stats(client),
-                    **_route_fields(opts))
+                    **_job_inline_meta(job), **_route_fields(opts))
                 return
             tr = loop.run_task(root, cfg, client, p.agent, idx, task,
                                apply=apply, review=reviewing,
@@ -2457,7 +2484,7 @@ def run_task(job: Job, opts: dict) -> None:
                 # count are current the moment the job ends.
                 _refresh_index(p)
             feed.end_stream()
-            _post_task_result(tr, client, reviewing, opts)
+            _post_task_result(tr, client, reviewing, opts, job=job)
     finally:
         lease.release()
         cfg.max_steps = saved_steps
@@ -2496,7 +2523,8 @@ def _usage_stats(client) -> dict:
     return out
 
 
-def _post_task_result(tr, client, reviewing: bool, opts: dict | None = None) -> None:
+def _post_task_result(tr, client, reviewing: bool, opts: dict | None = None,
+                      *, job: Job | None = None) -> None:
     results = [{"file": r.file, "ok": r.ok, "message": r.message}
                for r in tr.results
                if r.ok or "renamed" not in (r.message or "")]
@@ -2520,7 +2548,8 @@ def _post_task_result(tr, client, reviewing: bool, opts: dict | None = None) -> 
         prose = head or "The task finished. See the diff and activity panes."
     STATE.add_message("assistant", prose, kind="result", level=level,
                       head=head, results=results, stats=tr.stats or
-                      _usage_stats(client), **_route_fields(opts or {}))
+                      _usage_stats(client), **_job_inline_meta(job),
+                      **_route_fields(opts or {}))
 
 
 SCRATCH_SYSTEM = """\
@@ -2822,7 +2851,8 @@ def run_auto(job: Job, opts: dict) -> None:
             "assistant", text, kind="result",
             level="ok" if code == 0 else "warn", auto=True,
             files=changed, changed=changed, git=git_status,
-            stats=_usage_stats(client), **_route_fields(opts))
+            stats=_usage_stats(client), **_job_inline_meta(job),
+            **_route_fields(opts))
     # E-03: persist a compact turn-failure ledger (exit code + gate blockers)
     # so a follow-up question in the same thread sees exactly why Auto stopped.
     if code != 0:

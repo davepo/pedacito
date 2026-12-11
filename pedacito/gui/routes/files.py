@@ -314,3 +314,97 @@ def _image_file(q, body=None):
                      "detail": "Unsupported file type; only PNG, JPEG and WebP images are served."}
     return 200, data, ctype
 
+
+def _parse_command_template(raw: str, fallback_name: str) -> tuple[str, str]:
+    """Extract (description, body) from a `.pedacito/commands/*.md` template."""
+    text = str(raw or "").replace("\r\n", "\n")
+    desc = ""
+    body = text
+    lines = text.split("\n")
+    if lines and lines[0].strip() == "---":
+        end_idx = -1
+        for i in range(1, min(len(lines), 40)):
+            if lines[i].strip() == "---":
+                end_idx = i
+                break
+        if end_idx > 0:
+            for fm_line in lines[1:end_idx]:
+                if ":" in fm_line:
+                    k, v = fm_line.split(":", 1)
+                    if k.strip().lower() == "description":
+                        desc = v.strip().strip("\"'")[:140]
+            body = "\n".join(lines[end_idx + 1:]).lstrip("\n")
+    if not desc:
+        for ln in body.split("\n"):
+            s = ln.strip()
+            if not s:
+                continue
+            if s.startswith("#"):
+                s = s.lstrip("#").strip()
+            desc = s[:140]
+            break
+    if not desc:
+        desc = f"Custom command /{fallback_name}"
+    return desc, body.strip()
+
+
+def _scan_commands_dir(base_dir: Path, scope: str, seen: dict[str, dict]) -> None:
+    """Scan one bounded commands directory (`*.md`) into `seen`."""
+    if not base_dir.is_dir():
+        return
+    try:
+        resolved_base = base_dir.resolve()
+    except OSError:
+        return
+    try:
+        candidates = sorted(resolved_base.rglob("*.md"))
+    except OSError:
+        return
+    for path in candidates:
+        if len(seen) >= 100:
+            break
+        try:
+            resolved = security.resolve_safe_path(resolved_base, path)
+        except (security.SecurityError, OSError, ValueError):
+            continue
+        if not resolved.is_file() or security.is_sensitive_path(resolved):
+            continue
+        try:
+            rel = resolved.relative_to(resolved_base).with_suffix("")
+        except ValueError:
+            continue
+        name = rel.as_posix().strip("/")
+        if not name or name.startswith("."):
+            continue
+        try:
+            with resolved.open("rb") as fh:
+                raw_bytes = fh.read(65_536)
+        except OSError:
+            continue
+        if b"\x00" in raw_bytes:
+            continue
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
+        desc, body = _parse_command_template(raw_text, name)
+        seen[name] = {
+            "name": name,
+            "slash": "/" + name,
+            "scope": scope,
+            "description": safety.redact(desc),
+            "body": safety.redact(body),
+        }
+
+
+@get("/api/commands")
+def _commands_list(q, body=None):
+    """Custom slash command templates from `~/.config/pedacito/commands/*.md`
+    and `<root>/.pedacito/commands/*.md` (project overrides user)."""
+    root, _idx = _active_context()
+    seen: dict[str, dict] = {}
+    user_dir = config_mod.USER_CONFIG.parent / "commands"
+    _scan_commands_dir(user_dir, "user", seen)
+    if root is not None:
+        _scan_commands_dir(Path(root) / ".pedacito" / "commands", "project", seen)
+    items = sorted(seen.values(), key=lambda c: c["name"].lower())[:100]
+    return 200, {"ok": True, "commands": items}
+
+
