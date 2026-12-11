@@ -1016,19 +1016,29 @@ def _break_inferred_cycles(
 
     Explicit (author-declared) dependencies are never touched: a cycle among
     them still raises :class:`CampaignDAGError` in :func:`topological_order`.
-    Inferred edges are added in declaration order; an edge whose dependency
-    already (transitively) depends on it -- the back-edge of a shared-file or
-    bidirectional-import overlap -- is dropped with a warning. The overlapping
-    packages remain serialised through ``mutex_locks``, so correctness is
-    preserved without aborting the plan with exit 2.
+    Inferred edges are added in declaration order; an edge that is already
+    implied transitively, or that merely reverses an explicitly declared
+    chain, is skipped silently (B-16: a strictly linear declared chain must
+    not emit cycle warnings for redundant shared-file overlaps). Only a
+    genuine mutual cycle between *inferred* edges is dropped with a warning.
+    The overlapping packages remain serialised through ``mutex_locks``, so
+    correctness is preserved without aborting the plan with exit 2.
     """
     deps: dict[str, list[str]] = {
         wp.wp_id: list(explicit_deps.get(wp.wp_id, ())) for wp in wps
     }
+    # The declared-only graph, frozen before any inferred edge is added: a
+    # back-edge against THIS graph is a redundant reversal of the author's
+    # ordering, not a cycle worth warning about (B-16).
+    explicit_graph: dict[str, list[str]] = {
+        wid: list(edges) for wid, edges in deps.items()
+    }
     warnings: list[str] = []
 
-    def reaches(start: str, target: str) -> bool:
+    def reaches(start: str, target: str,
+                graph: dict[str, list[str]] | None = None) -> bool:
         """True when `start` already (transitively) depends on `target`."""
+        graph = deps if graph is None else graph
         seen: set[str] = set()
         stack = [start]
         while stack:
@@ -1038,7 +1048,7 @@ def _break_inferred_cycles(
             if cur in seen:
                 continue
             seen.add(cur)
-            stack.extend(deps.get(cur, ()))
+            stack.extend(graph.get(cur, ()))
         return False
 
     for b_id, a_id in inferred:
@@ -1046,7 +1056,14 @@ def _break_inferred_cycles(
             continue
         if a_id in deps[b_id]:
             continue
+        if reaches(b_id, a_id):
+            # Redundant transitive edge: the ordering already holds.
+            continue
         if reaches(a_id, b_id):
+            if reaches(a_id, b_id, explicit_graph):
+                # B-16: the declared chain already serialises these packages;
+                # the inferred reverse edge is noise, not a cycle.
+                continue
             warnings.append(
                 f"dropped index-inferred dependency {b_id} -> {a_id}: it would "
                 "close a cycle; the packages remain serialised via "
@@ -1134,6 +1151,9 @@ def _coerce_wp(raw: Any) -> WorkPackage:
 # --------------------------------------------------------------------------- #
 
 _SPEC_TOP_HEADING_RE = re.compile(r"^#\s+(.+?)\s*#*\s*$")
+# B-15: a `# goal: Make ...` heading (or a plain `goal: ...` first line) must
+# not keep its literal `goal:` prefix -- the report printer adds its own.
+_SPEC_GOAL_PREFIX_RE = re.compile(r"^goal\s*:\s*", re.IGNORECASE)
 _SPEC_HEADING_RE = re.compile(r"^(#{2,6})\s+(.+?)\s*#*\s*$")
 _SPEC_TASK_RE = re.compile(r"^\s*[-*+]\s+\[[ xX]\]\s+(.+?)\s*$")
 _SPEC_WP_ID_RE = re.compile(
@@ -1245,7 +1265,7 @@ def parse_spec(spec_text: str) -> tuple[str, list[dict[str, Any]]]:
     for line in str(spec_text or "").splitlines():
         top = _SPEC_TOP_HEADING_RE.match(line)
         if top and not goal:
-            goal = top.group(1).strip()
+            goal = _SPEC_GOAL_PREFIX_RE.sub("", top.group(1).strip()).strip()
             continue
         heading = _SPEC_HEADING_RE.match(line)
         task = _SPEC_TASK_RE.match(line)
@@ -1259,7 +1279,7 @@ def parse_spec(spec_text: str) -> tuple[str, list[dict[str, Any]]]:
             continue
         if current is None:
             if line.strip() and not goal:
-                goal = line.strip()
+                goal = _SPEC_GOAL_PREFIX_RE.sub("", line.strip()).strip()
             continue
         key = _SPEC_KEY_RE.match(_SPEC_BULLET_PREFIX_RE.sub("", line))
         if key:
@@ -2180,13 +2200,27 @@ def resolve_wp_thinking_decision(
 
     ceiling_cfg = cfg if cfg is not None else worker_cfg
     task_text = f"{wp.title}\n{wp.description}".strip()
+    explicit_level = str(wp.thinking_level or "")
+    # H5-22: a plan-time clamp against a stale pre-calibration `toggle` card
+    # may have baked a coarse "on" into wp.thinking_level even though the WP
+    # requested a concrete level (e.g. "low"). When the FRESH card now
+    # resolves a multi-level spec, recover the original requested level from
+    # the plan's recorded decision instead of re-clamping the stale value.
+    if plan is not None and explicit_level in ("on", "off") and spec is not None \
+            and spec.mode in ("levels", "always_on_levels"):
+        meta = getattr(plan, "metadata", None)
+        decisions = (meta or {}).get("thinking_decisions") or {}
+        prior = decisions.get(wp.wp_id) or {}
+        requested = str(prior.get("requested_level") or "")
+        if requested and requested != explicit_level:
+            explicit_level = requested
     dec = thinking_mod.resolve_orchestrator_thinking(
         ceiling_cfg,
         task_text=task_text,
         directive=directive,
         spec=spec,
         profile_tier=wp.profile_tier,
-        explicit_level=wp.thinking_level,
+        explicit_level=explicit_level,
         category=_classify_wp_thinking_category(wp),
     )
     out = dec.to_dict()
@@ -3317,6 +3351,44 @@ class CampaignRunner:
                            f"(exit {rc})")
         return True, output
 
+    # B-17: a campaign WP can run 5-20 minutes per task with zero console
+    # output; a periodic heartbeat lets an operator tell a slow prefill from
+    # a genuine hang. Class attribute so tests can shorten the interval.
+    _HEARTBEAT_INTERVAL_S = 30.0
+
+    def _heartbeat(self, wp: WorkPackage):
+        """Context manager printing a liveness line every interval while the
+        wrapped WP execution runs (B-17). The thread is a daemon and is
+        always stopped on exit; fast WPs never print a single line."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def _cm():
+            stop = threading.Event()
+            started = time.monotonic()
+            interval = max(0.01, float(self._HEARTBEAT_INTERVAL_S))
+
+            def _beat():
+                while not stop.wait(interval):
+                    elapsed = int(time.monotonic() - started)
+                    try:
+                        print(f"  [campaign {wp.wp_id}] still running "
+                              f"({elapsed}s elapsed)...", flush=True)
+                    except Exception:
+                        return
+
+            thread = threading.Thread(
+                target=_beat, name=f"campaign-heartbeat-{wp.wp_id}",
+                daemon=True)
+            thread.start()
+            try:
+                yield
+            finally:
+                stop.set()
+                thread.join(timeout=1.0)
+
+        return _cm()
+
     def _execute(self, wp: WorkPackage, work_root: Path,
                  ws: Any) -> Any:
         tdec = resolve_wp_thinking_decision(wp, self.plan, self.cfg)
@@ -3402,7 +3474,8 @@ class CampaignRunner:
             w.micro_facts["_repair_context"] = str(error or w.error or "")
             w.profile_tier = profile
             try:
-                result = self._execute(w, work_root, ws)
+                with self._heartbeat(w):
+                    result = self._execute(w, work_root, ws)
             except Exception as exc:
                 w.error = f"{type(exc).__name__}: {exc}"
                 return False
@@ -3523,7 +3596,8 @@ class CampaignRunner:
         changed: list[str] = []
         try:
             try:
-                result = self._execute(wp, root, ws)
+                with self._heartbeat(wp):
+                    result = self._execute(wp, root, ws)
                 (ok, summary, error, changed, no_change_needed,
                  usage) = self._normalise_result(wp, result, ws)
                 self._record_usage(wp, usage)
@@ -3665,7 +3739,8 @@ class CampaignRunner:
         changed: list[str] = []
         try:
             try:
-                result = self._execute(wp, handle.path, ws)
+                with self._heartbeat(wp):
+                    result = self._execute(wp, handle.path, ws)
                 (ok, summary, error, changed, no_change_needed,
                  usage) = self._normalise_result(wp, result, ws)
                 self._record_usage(wp, usage)

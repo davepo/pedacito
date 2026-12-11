@@ -2608,6 +2608,50 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
                     measured[key] = old_m[key]
     except Exception:
         pass
+    # B-04 / H5-01: explicit calibration must persist the Tier-0 timing/KV
+    # fields even when there is no previous micro card to carry over. Two
+    # tiny best-effort probes on an identical prefix (speed, then KV reuse);
+    # only still-missing fields are filled, and a fake/offline client yields
+    # zero timings -- never fabricated fields, never an exception. Like the
+    # suite probes, they run against the recommended window (temporarily),
+    # never the caller's stale budget.
+    if not hosted and any(key not in measured for key in (
+            "prefill_tok_per_s", "decode_tok_per_s", "kv_cache_hit_ok")):
+        saved_ctx = int(getattr(cfg, "context_tokens", 8192) or 8192)
+        probe_ctx = int(choices.get("context_tokens") or saved_ctx)
+        cfg.context_tokens = max(saved_ctx, probe_ctx)
+        prefill = decode = 0.0
+        try:
+            speed_msgs = [{"role": "user", "content":
+                           _MICRO_SPEED_TEXT
+                           + "\n\nSummarize the snippet in one sentence."}]
+            t1: dict = {}
+            try:
+                _micro_chat(client, speed_msgs, 64)
+                t1 = _micro_timing(client)
+            except Exception:
+                t1 = {}
+            prefill, decode = _micro_speeds(t1) if t1 else (0.0, 0.0)
+            if prefill > 0:
+                measured.setdefault("prefill_tok_per_s", prefill)
+            if decode > 0:
+                measured.setdefault("decode_tok_per_s", decode)
+            if t1:
+                try:
+                    _micro_chat(client, speed_msgs
+                                + [{"role": "assistant", "content": "OK."},
+                                   {"role": "user", "content":
+                                    "Reply with the single word OK."}], 8)
+                    hit = _micro_kv_hit(t1, _micro_timing(client))
+                    if hit is not None:
+                        measured.setdefault("kv_cache_hit_ok", bool(hit))
+                except Exception:
+                    pass
+        finally:
+            cfg.context_tokens = saved_ctx
+        if prefill > 0 or decode > 0:
+            say(f"  timing probe     prefill {prefill:.0f} tok/s, "
+                f"decode {decode:.1f} tok/s")
     if thinking_fields:
         card.update(thinking_fields)
     return card

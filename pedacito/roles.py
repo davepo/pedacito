@@ -220,6 +220,17 @@ def derive_config(cfg, profile: str):
     # before the local-MoE floors and auto-tune run, so the worker's hosted
     # flag/tier never leaks onto a local scout (ARCH-09).
     _refresh_hosted_flags(new)
+    # H5-16: a LOCAL derived profile must not inherit the hosted parent's
+    # provider-table prices -- local calls bill $0.0000 unless the profile
+    # explicitly configures prices. Without this, a local worker inside a
+    # hosted campaign was billed at the hosted gate's rates (phantom spend
+    # corrupting --max-cost and the ledger).
+    if not new._hosted_server:
+        for price_key in ("price_input_per_mtok", "price_output_per_mtok",
+                          "price_cached_per_mtok", "price_cache_write_per_mtok"):
+            if price_key not in merged:
+                setattr(new, price_key, 0.0)
+                new.sources[price_key] = "local endpoint (no hosted billing)"
     # A tiered MoE profile gets its output/timeout/stream floors BEFORE
     # auto_fit, so the window clamp sees the real budgets rather than raising
     # them back above a small context afterwards.
