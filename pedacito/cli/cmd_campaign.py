@@ -903,6 +903,56 @@ def _campaign_review_packets(journal) -> dict:
     return packets
 
 
+def _campaign_grounding(journal) -> dict:
+    """B-18 / H5-13: the Source-Grounded Material Hallucination Gate verdict
+    for the handoff report -- one grounding check per applied/gated work
+    package, aggregated into a top-level ``grounding`` payload. Works for
+    git and non-git campaigns alike (the check is deterministic, zero LLM)."""
+    from ..campaign import verify_handoff_grounding
+
+    plan = journal.plan
+    statuses = {row["wp_id"]: row["status"] for row in _campaign_wp_rows(journal)}
+    per_wp: dict = {}
+    material = minor = 0
+    findings: list = []
+    if plan is not None:
+        for wp in plan.work_packages:
+            status = statuses.get(wp.wp_id) or str(getattr(wp, "status", "") or "")
+            if status not in ("applied", "gated"):
+                continue
+            try:
+                report = verify_handoff_grounding(wp, journal.project_root)
+                data = report.to_dict()
+            except Exception:  # noqa: BLE001 - a report never fails on evidence
+                continue
+            per_wp[wp.wp_id] = data
+            material += int(data.get("material_count") or 0)
+            minor += int(data.get("minor_count") or 0)
+            for finding in data.get("findings") or []:
+                entry = dict(finding)
+                entry["wp_id"] = wp.wp_id
+                findings.append(entry)
+    ok = material == 0
+    if not per_wp:
+        summary = "no applied work packages to ground"
+    elif ok:
+        summary = (f"grounded: {len(per_wp)} work package(s) checked, "
+                   "0 material findings"
+                   + (f", {minor} minor" if minor else ""))
+    else:
+        summary = (f"{material} material finding(s) across {len(per_wp)} "
+                   "work package(s); verify the flagged claims before "
+                   "relying on this handoff")
+    return {
+        "ok": ok,
+        "material_count": material,
+        "minor_count": minor,
+        "summary": summary,
+        "findings": findings,
+        "work_packages": per_wp,
+    }
+
+
 def _campaign_cmd_report(args) -> int:
     campaign_id = str(getattr(args, "campaign_id", "") or "").strip()
     if not campaign_id:
@@ -913,12 +963,23 @@ def _campaign_cmd_report(args) -> int:
         return code
     report = _campaign_handoff_report(journal)
     packets = _campaign_review_packets(journal)
+    grounding = _campaign_grounding(journal)
     if _campaign_json_out(args):
         payload = report.to_dict()
         payload["review_packets"] = packets
+        payload["grounding"] = grounding
         _campaign_print_json(payload)
     else:
         print(report.to_markdown())
+        print("\nGrounding check:")
+        print(f"  {grounding['summary']}")
+        for finding in grounding["findings"][:10]:
+            print(f"  - [{finding.get('severity', '?')}] "
+                  f"{finding.get('wp_id', '?')} {finding.get('kind', '?')}: "
+                  f"{finding.get('claim', '')}")
+        if grounding["material_count"]:
+            print("  Material flags block auto-acceptance of this handoff; "
+                  "verify the claims above before relying on them.")
         if packets:
             hits = sum(int(p.get("redaction_hits") or 0)
                        for p in packets.values())

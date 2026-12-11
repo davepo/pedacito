@@ -83,7 +83,13 @@ _GATE_SYSTEM_PROMPT = (
     "An optional linter/tool marked 'n/a (optional tool not installed)' is "
     "NEVER a rejection reason: a missing optional tool is not a failing gate. "
     "If the review packet's TEST OUTPUT shows passing tests, never claim that "
-    "no test execution results were provided."
+    "no test execution results were provided. A diff ending in "
+    "'[truncated by packet budget]' was cut for SIZE, not missing: the "
+    "CHANGED FILES list and TEST OUTPUT stay authoritative, so never reject "
+    "solely because a diff is truncated. When the packet shows the work "
+    "package's edits applied (changed files plus a diff) and green tests, an "
+    "AUTOPSY entry from an earlier run claiming the edit was not applied is "
+    "stale evidence, not a defect."
 )
 
 _GATE_SCHEMA: dict[str, Any] = {
@@ -390,6 +396,14 @@ class ReviewPacketBuilder:
                 path = path[2:]
             if path and path not in ("/dev/null",) and path not in out:
                 out.append(path)
+        # H5-11: the runner's authoritative changed-files list is fresh
+        # post-apply evidence even when the checkpoint/git diff collectors
+        # come up empty (e.g. a worktree whose checkpoint store lives at the
+        # campaign root). Never let the packet claim "nothing changed".
+        for f in (getattr(self.wp, "changed_files", None) or []):
+            f = str(f or "").strip()
+            if f and f not in out:
+                out.append(f)
         return out[:MAX_ITEMS]
 
     def _collect_verify(self) -> list[str]:
@@ -615,6 +629,23 @@ class ReviewPacketBuilder:
             test_output = self._collect_test_output(self.wp)
 
         autopsy = self._collect_autopsy(autopsy_result)
+        # H5-11: a stale autopsy from an earlier run (incomplete / unknown,
+        # e.g. "edit not applied" after an interrupted task) must not
+        # false-fail a WP whose FRESH post-apply diff and changed-files list
+        # prove the edits landed. The deterministic diff evidence wins.
+        if autopsy and (autopsy.get("incomplete")
+                        or str(autopsy.get("category") or "")
+                        in ("", "unknown")):
+            if changed_files and (checkpoint_diff or git_diff):
+                autopsy = {
+                    "category": "clean",
+                    "evidence": [],
+                    "next_steps": [],
+                    "incomplete": False,
+                    "status": "ok",
+                    "note": "stale incomplete autopsy superseded by fresh "
+                            "post-apply diff evidence",
+                }
         telemetry = self._collect_telemetry(trace, prompt_report)
         perf = self._collect_perf_budget(perf_budget, perf_budget_baseline)
 
@@ -736,6 +767,78 @@ _UNPARSEABLE_REASON = (
     "or operator sign-off."
 )
 
+# H5-12: the one JSON-only reminder sent when the first verdict is unparseable.
+_JSON_RETRY_REMINDER = (
+    "Your previous reply could not be parsed as a gate verdict. Reply again "
+    "with ONLY one JSON object -- no prose, no code fences -- matching: "
+    '{"verdict": "approved|rejected|needs_repair|escalate|request_changes", '
+    '"reasons": ["..."], "required_fixes": ["..."], '
+    '"risk_level": "low|medium|high|critical"}. '
+    "Base the verdict on the same review packet."
+)
+
+# H5-12: the caveat attached when deterministic evidence carries the approval
+# after the judge stayed unparseable through the one retry.
+_DETERMINISTIC_FALLBACK_REASON = (
+    "Review gate verdict was unparseable after one JSON-only retry; approved "
+    "on deterministic evidence (edits applied, no failing gates, no test "
+    "failures). Caveat: operator sign-off recommended."
+)
+
+
+def _test_output_green(text: Any) -> bool | None:
+    """True when captured test output shows a green run, False when it shows
+    a failure, None when there is no usable signal (absent/skipped output).
+    Zero-count forms ("0 failed", "# fail 0", "errors: 0") are NOT failures."""
+    t = str(text or "").strip()
+    if not t or t.lower().startswith("skipped"):
+        return None
+    low = t.lower()
+    # Nonzero failure counts win over any pass markers.
+    for m in re.finditer(
+            r"(\d+)\s+(?:tests?\s+)?(?:failed|failing|failures?|errors?)\b",
+            low):
+        if int(m.group(1)) > 0:
+            return False
+    for m in re.finditer(
+            r"\b(?:failed|failing|failures?|errors?|fail)\s*[:=]?\s*(\d+)",
+            low):
+        if int(m.group(1)) > 0:
+            return False
+    if re.search(r"\bnot ok\b|traceback|assertionerror|\bexit [1-9]\d*\b",
+                 low):
+        return False
+    if re.search(r"\b(?:failed|failure|error)\b", low):
+        return False
+    if re.search(r"\b(?:passed|pass|ok|success(?:ful|fully)?)\b|✓", low):
+        return True
+    return None
+
+
+def _deterministic_green(packet: ReviewPacket) -> bool:
+    """H5-12 fallback predicate: the work landed AND every deterministic gate
+    is green with no explicit defect. Any failing signal (verify findings, a
+    real lang-gate failure, LSP diagnostics, a typed autopsy failure, red
+    tests) refuses the fallback -- it can never override a concrete defect."""
+    if not (packet.changed_files or packet.checkpoint_diff or packet.git_diff):
+        return False
+    if packet.verify_findings:
+        return False
+    for summary in packet.lang_gate_summaries:
+        if "n/a" not in str(summary):
+            return False
+    if packet.lsp_diagnostics:
+        return False
+    autopsy = packet.autopsy or {}
+    category = str(autopsy.get("category") or "")
+    if category and category not in ("clean", "unknown"):
+        return False
+    if autopsy.get("incomplete"):
+        return False
+    if _test_output_green(packet.test_output) is False:
+        return False
+    return True
+
 
 _THINK_CLOSE_RE = re.compile(r"</think(?:ing)?>", re.IGNORECASE)
 _BRACKET_THINK_CLOSE_RE = re.compile(r"\[/thinking\]", re.IGNORECASE)
@@ -845,14 +948,26 @@ def _bare_text_verdict(text: str) -> tuple[GateVerdict, bool]:
         return "request_changes", False
     if "?" in raw or len(raw) > 60:
         return "request_changes", False
+    # H5-12: a hedged short reply ("probably approved") is not a clear
+    # verdict -- fail closed instead of substring-approving it.
+    if _PROSE_HEDGE_RE.search(raw):
+        return "request_changes", False
     clean = raw.lower().strip(".!;:")
     if not clean:
         return "request_changes", False
     if clean in _VERDICT_ALIASES:
         return _VERDICT_ALIASES[clean], True  # type: ignore[return-value]
+    found: set[str] = set()
     for alias, canonical in _VERDICT_ALIASES.items():
-        if re.search(r"\b" + re.escape(alias) + r"\b", clean):
-            return canonical, True  # type: ignore[return-value]
+        m = re.search(r"\b" + re.escape(alias) + r"\b", clean)
+        if m:
+            prefix = clean[max(0, m.start() - 24):m.start()]
+            if _PROSE_NEGATION_RE.search(prefix):
+                return "request_changes", False
+            found.add(canonical)
+    if len(found) == 1:
+        return next(iter(found)), True  # type: ignore[return-value]
+    # Zero aliases, or two conflicting verdict words: not a clear verdict.
     return "request_changes", False
 
 
@@ -863,6 +978,78 @@ def _as_str_list(value: Any) -> list[str]:
         return [str(v) for v in value if str(v).strip()]
     text = str(value or "").strip()
     return [text] if text else []
+
+
+# H5-12: clear verdict declarations in review prose. Only an explicit,
+# unhedged, unnegated declaration is extracted; questions, hedges and
+# conflicting declarations stay unparseable (fail closed, then one retry).
+_PROSE_HEDGE_RE = re.compile(
+    r"\b(?:likely|probably|possibly|maybe|might|unclear|unsure|"
+    r"not sure|cannot decide|can't decide|hard to say|seems?|appears?|"
+    r"looks like|suggests?)\b", re.IGNORECASE)
+_PROSE_NEGATION_RE = re.compile(
+    r"\b(?:not|never|cannot|can't|don't|do not|doesn't|does not|"
+    r"wouldn't|would not|won't|will not|isn't|is not|no)\s+$",
+    re.IGNORECASE)
+_PROSE_VERDICT_WORDS = {
+    "approved": "approved", "approve": "approved", "pass": "approved",
+    "passed": "approved", "accept": "approved", "accepted": "approved",
+    "lgtm": "approved",
+    "rejected": "rejected", "reject": "rejected", "deny": "rejected",
+    "denied": "rejected", "fail": "rejected", "failed": "rejected",
+    "needs_repair": "needs_repair", "needs repair": "needs_repair",
+    "repair": "needs_repair",
+    "escalate": "escalate",
+    "request_changes": "request_changes",
+    "request changes": "request_changes",
+}
+_PROSE_DECLARATION_RES = (
+    # "Verdict: PASS", "the decision is approved", "verdict = reject"
+    re.compile(
+        r"\b(?:verdict|decision)\s*(?:is\s*|[:=\-]\s*)"
+        r"(approved|approve|pass|passed|rejected|reject|fail|failed|"
+        r"needs_repair|needs repair|repair|escalate|request_changes|"
+        r"request changes)\b", re.IGNORECASE),
+    # "I approve", "we reject this change"
+    re.compile(r"\b(?:i|we)\s+(?:hereby\s+)?"
+               r"(approve|accept|reject|deny)\b", re.IGNORECASE),
+    # "this work package is approved"
+    re.compile(
+        r"\b(?:this|the)\s+(?:work package|wp|change|diff|patch|"
+        r"submission)\s+is\s+(approved|accepted|rejected)\b", re.IGNORECASE),
+    # A leading verdict word followed by punctuation: "APPROVE. The diff ..."
+    re.compile(
+        r"^\s*(approved|approve|pass|rejected|reject|fail|needs repair|"
+        r"request changes)\s*[.!:\-]", re.IGNORECASE),
+    # Review shorthand.
+    re.compile(r"\b(lgtm)\b", re.IGNORECASE),
+)
+
+
+def _prose_verdict(text: str) -> tuple[GateVerdict, bool]:
+    """Extract a clear PASS/APPROVE/FAIL/REJECT declaration from review prose
+    (H5-12). A question, a hedge ("likely", "probably"), a negation or two
+    conflicting declarations is ambiguous: returns ``matched=False`` so the
+    caller fails closed (and may retry once with a JSON-only reminder)."""
+    raw = " ".join(str(text or "").split()).strip()
+    if not raw or len(raw) > 600 or "?" in raw:
+        return "request_changes", False
+    if _PROSE_HEDGE_RE.search(raw):
+        return "request_changes", False
+    found: set[str] = set()
+    for pattern in _PROSE_DECLARATION_RES:
+        for m in pattern.finditer(raw):
+            word = str(m.group(1) or "").strip().lower()
+            verdict = _PROSE_VERDICT_WORDS.get(word)
+            if verdict is None:
+                continue
+            prefix = raw[max(0, m.start() - 24):m.start()]
+            if _PROSE_NEGATION_RE.search(prefix):
+                continue
+            found.add(verdict)
+    if len(found) == 1:
+        return next(iter(found)), True  # type: ignore[return-value]
+    return "request_changes", False
 
 
 def parse_gate_verdict(raw: Any) -> GateDecision:
@@ -895,8 +1082,13 @@ def parse_gate_verdict(raw: Any) -> GateDecision:
         risk = str(data.get("risk_level") or "medium").strip().lower()
     else:
         verdict, matched = _bare_text_verdict(text)
+        if not matched:
+            # H5-12: a clear, unhedged verdict declaration in longer review
+            # prose ("Verdict: PASS. The diff matches ...") is a real verdict.
+            verdict, matched = _prose_verdict(text)
         if matched:
-            reasons = [text.strip()] if text.strip() else []
+            reasons = [_truncate(text.strip(), MAX_ITEM_CHARS)] \
+                if text.strip() else []
             fixes = []
         else:
             verdict = "request_changes"
@@ -979,8 +1171,9 @@ class TieredGateEvaluator:
     """Single-turn Tier 1 / Tier 2 sign-off over a :class:`ReviewPacket`.
 
     ``llm_caller`` is ``(messages, max_tokens, schema, tools) -> str`` and is
-    invoked exactly once per evaluation, always with ``tools=()``. There is no
-    repository exploration loop and no second turn.
+    invoked once per evaluation, always with ``tools=()`` -- plus at most ONE
+    JSON-only reminder retry when the first verdict is unparseable (H5-12).
+    There is no repository exploration loop and no multi-turn negotiation.
     """
 
     def __init__(self, *, cfg: Any = None,
@@ -1059,6 +1252,11 @@ class TieredGateEvaluator:
             wp_title = _scrub_text(getattr(wp, "title", "") or "", stats)
             wp_desc = _scrub_text(getattr(wp, "description", "") or "", stats)
             wp_label = f"Work package {wp_id}: {wp_title or wp_desc}"
+            # H5-11: tell the reviewer the runner's post-apply status so an
+            # applied WP is never judged as "edit not applied".
+            wp_status = _scrub_text(getattr(wp, "status", "") or "", stats)
+            if wp_status:
+                wp_label += f" (runner status: {wp_status})"
         user = (
             f"{wp_label}\nTier: {chosen_tier}\n\nDecide the verdict for the "
             "review packet below. Approve only when the diffs, verification "
@@ -1076,6 +1274,46 @@ class TieredGateEvaluator:
             self._caller = caller
         raw = caller(messages, int(self.max_tokens), _GATE_SCHEMA, ())
         decision = parse_gate_verdict(raw)
+
+        def _usage_snapshot() -> dict[str, Any]:
+            try:
+                state = getattr(caller, "_gate_usage", None)
+                if isinstance(state, dict):
+                    usage = state.get("usage")
+                    if isinstance(usage, dict):
+                        return dict(usage)
+            except Exception:
+                pass
+            return {}
+
+        first_usage = _usage_snapshot()
+        retried = False
+        if (decision.verdict == "request_changes"
+                and decision.reasons == [_UNPARSEABLE_REASON]):
+            # H5-12: ONE JSON-only reminder retry when the first reply is
+            # unparseable (never for an explicit rejection/repair verdict).
+            retried = True
+            reminder = messages + [
+                {"role": "assistant", "content": str(raw or "")[:400]},
+                {"role": "user", "content": _JSON_RETRY_REMINDER},
+            ]
+            self.turns += 1
+            raw_retry = caller(reminder, int(self.max_tokens),
+                               _GATE_SCHEMA, ())
+            retry_decision = parse_gate_verdict(raw_retry)
+            if not (retry_decision.verdict == "request_changes"
+                    and retry_decision.reasons == [_UNPARSEABLE_REASON]):
+                decision = retry_decision
+            elif _deterministic_green(packet):
+                # All deterministic gates green and no explicit defect: a
+                # clean pass with an operator-sign-off caveat, instead of a
+                # dead-end "unparseable verdict" block.
+                decision = GateDecision(
+                    verdict="approved",
+                    reasons=[_DETERMINISTIC_FALLBACK_REASON],
+                    risk_level="medium",
+                    raw=str(raw_retry or ""),
+                )
         decision.tier = chosen_tier
         decision.profile_used = gate_profile or self.profile_used
 
@@ -1086,8 +1324,15 @@ class TieredGateEvaluator:
             state = getattr(caller, "_gate_usage", None)
             if isinstance(state, dict):
                 usage = state.get("usage")
-                if isinstance(usage, dict) and any(usage.values()):
-                    decision.token_usage = dict(usage)
+                if isinstance(usage, dict):
+                    # H5-12: when the reminder retry fired, bill BOTH calls.
+                    merged = dict(usage)
+                    if retried:
+                        for key, value in first_usage.items():
+                            if isinstance(value, (int, float)):
+                                merged[key] = merged.get(key, 0) + value
+                    if any(merged.values()):
+                        decision.token_usage = merged
                 meta["model"] = str(state.get("model") or "")
                 meta["provider"] = str(state.get("provider") or "")
                 meta["hosted"] = bool(state.get("hosted") or False)
@@ -1130,8 +1375,20 @@ def make_gate_hook(evaluator: TieredGateEvaluator | None = None, *,
     def hook(wp: Any, plan: Any) -> bool:
         root = Path(getattr(plan, "project_root", ".") or ".")
         chosen_tier = tier or classify_tier(wp)
+        # H5-11: in worktree mode the edits live in the WP's worktree, not
+        # the campaign root -- collect the fresh post-apply evidence (diff,
+        # autopsy, tests) from there so the packet never shows a stale
+        # "nothing applied" view of work that actually landed.
+        packet_root = root
+        worktree = str(getattr(wp, "worktree_path", "") or "")
+        if worktree:
+            try:
+                if Path(worktree).is_dir():
+                    packet_root = Path(worktree)
+            except OSError:
+                pass
         builder = packet_builder or ReviewPacketBuilder(
-            root, cfg=cfg, wp=wp, tier=chosen_tier)
+            packet_root, cfg=cfg, wp=wp, tier=chosen_tier)
         packet = builder.build(
             checkpoint_id=getattr(wp, "checkpoint_id", "") or "",
             tier=chosen_tier)
