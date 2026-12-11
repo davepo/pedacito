@@ -1,10 +1,6 @@
 🌐 **English** | [Español](README.es.md)
 
-<p align="center">
-  <img src="pedacito/gui/static/icons/pedacito.svg" alt="Pedacito" width="84" />
-</p>
-
-# Pedacito
+# <img src="pedacito/gui/static/icons/pedacito.png" alt="" width="32" height="32" align="absmiddle" /> Pedacito
 
 [![PyPI](https://img.shields.io/badge/PyPI-v0.9.0-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
