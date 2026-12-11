@@ -195,6 +195,10 @@ def stall_status(job: Job | None, llm_call: dict | None, now: float) -> str:
             f"{int(idle)}s. Check the active profile or press Stop.")
 
 
+_FORCE_CANCEL_GRACE_S = 5.0
+_MANUAL_FORCE_CANCEL_S = 2.0
+
+
 def _watch_stall(job: Job, target_state) -> None:
     """Keep a silent job visible: publish `stall_status` into the session's
     note (carried by /api/state) and the transcript while the job is quiet."""
@@ -203,6 +207,10 @@ def _watch_stall(job: Job, target_state) -> None:
     while job.active:
         time.sleep(_STALL_POLL_S)
         if not job.active:
+            break
+        cancelled_at = float(getattr(job, "cancelled_at", 0.0) or 0.0)
+        if job.cancelled and cancelled_at and (time.time() - cancelled_at) >= _FORCE_CANCEL_GRACE_S:
+            target_state.force_end_cancelled_job(job)
             break
         try:
             now = time.time()
@@ -538,6 +546,37 @@ def spawn(kind: str, title: str, fn, *, echo=None,
     return job
 
 
+def _split_queued_attachments(raw_attachments: list) -> tuple[list[dict], list[dict]]:
+    """Separate queued text attachments from image attachments safely."""
+    text_items: list[dict] = []
+    raw_images: list[dict] = []
+    for item in raw_attachments or []:
+        if not isinstance(item, dict):
+            continue
+        is_img = (
+            item.get("kind") == "image"
+            or str(item.get("mime") or "").lower().startswith("image/")
+            or (bool(item.get("data_b64") or item.get("data_url"))
+                and "text" not in item)
+        )
+        if is_img:
+            raw_images.append(item)
+        else:
+            text_items.append(item)
+    images: list[dict] = []
+    if raw_images:
+        try:
+            from .. import imagegen as imagegen_mod
+            images = imagegen_mod.normalize_image_attachments(raw_images)
+            for norm, raw in zip(images, raw_images):
+                thumb = raw.get("thumb")
+                if isinstance(thumb, str) and thumb.startswith("data:image/"):
+                    norm["thumb"] = thumb[:40_000]
+        except Exception:
+            images = []
+    return text_items, images
+
+
 def _dispatch_queued_prompt(target_state, nxt: dict) -> None:
     """Auto-fire one queued prompt on ``target_state`` after a clean settle.
 
@@ -547,26 +586,65 @@ def _dispatch_queued_prompt(target_state, nxt: dict) -> None:
     the raw user intent (never redacted before it reaches the model); it was
     redacted on every outbound copy while it sat in the queue.
     """
-    mode = str(nxt.get("mode") or "task").strip().lower() or "task"
-    if mode not in ("task", "explain", "ask", "auto", "new"):
-        mode = "task"
+    raw_mode = str(nxt.get("mode") or "task").strip().lower() or "task"
     text = str(nxt.get("text") or "").strip()
-    if not text:
+    attachments_raw = list(nxt.get("attachments") or [])
+    if not text and not attachments_raw:
         return
     pinned = list(nxt.get("pinned") or [])
+    creative = bool(nxt.get("creative", False))
+    text_attachments, images = _split_queued_attachments(attachments_raw)
+    route_meta: dict = {}
+    if raw_mode in ("auto-route", "plan"):
+        from .. import intent_router
+        with target_state.lock:
+            root = target_state.root
+            cfg = target_state.cfg
+            previous = str(getattr(target_state, "last_resolved_route", "") or "")
+        if cfg is None:
+            cfg = target_state.global_config()
+        decision = intent_router.route_intent(
+            text, root, cfg, pinned_mode=raw_mode, previous_route=previous)
+        mode = {"ask": "explain", "task": "task", "auto": "auto",
+                "plan": "auto"}.get(decision.resolved_route, "task")
+        route_meta = {
+            "resolved_route": decision.resolved_route,
+            "route_badge": decision.badge_label,
+            "pinned_mode": decision.pinned_mode,
+            "previous_route": previous,
+            "escalation_required": bool(decision.escalation_required),
+        }
+        if decision.resolved_route == "plan":
+            route_meta["plan_only"] = True
+    else:
+        mode = raw_mode
+    if mode not in ("task", "explain", "ask", "auto", "new"):
+        mode = "task"
     fn = {"task": run_task, "explain": run_explain, "ask": run_explain,
           "auto": run_auto, "new": run_new}[mode]
     title = {"task": "running queued task", "explain": "answering queued prompt",
              "ask": "answering queued prompt", "auto": "running queued auto",
              "new": "creating project"}[mode]
     kind = mode if mode in ("task", "explain", "auto", "new") else "task"
-    opts = {"text": text, "pinned": pinned, "_echoed": True}
+    opts = {
+        "text": text,
+        "pinned": pinned,
+        "attachments": text_attachments,
+        "images": images,
+        "creative": creative,
+        "_echoed": True,
+        **route_meta,
+    }
     if mode == "auto":
-        opts["plan_only"] = False
-        opts["apply"] = True
+        opts.setdefault("plan_only", False)
+        opts["apply"] = not bool(opts["plan_only"])
     return spawn(kind, title, lambda job: fn(job, opts),
-                 echo=lambda: echo_submission(kind, {"text": text,
-                                                     "pinned": pinned}))
+                 echo=lambda: echo_submission(kind, {
+                     "text": text,
+                     "pinned": pinned,
+                     "attachments": text_attachments,
+                     "images": images,
+                 }))
 
 
 def _route_fields(opts: dict) -> dict:
@@ -771,48 +849,55 @@ def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
         pass
 
 
-def stop_job() -> bool:
+def stop_job(force: bool = False) -> bool:
     """Ask the running job to stop. The model client is told to drop an
-    in-flight stream, and a KeyboardInterrupt (what Ctrl-C does on the command
-    line) is raised in the worker thread.
+    in-flight stream, all blocked wait events (_perm_slots, _answers, review)
+    are woken immediately, and a KeyboardInterrupt is raised in the worker.
 
-    The job's `cancel_event` is set first: the LLM transport checks it on every
-    SSE line and closes the live socket, so a 3,000-token generation stops
-    within milliseconds instead of finishing.
+    If a cancelled job stays wedged past `_MANUAL_FORCE_CANCEL_S` (or `force`
+    is True), a subsequent Stop detaches the job slot so Stop and the
+    composer never remain permanently disabled.
     """
+    now = time.time()
     with STATE.lock:
         job = STATE.job
-        if job is None or not job.active or job.cancelled:
+        if job is None or not job.active:
             return False
-        job.cancelled = True
-        job.stop_reason = "Stopped by user"
-        job.stream_phase = "stopped"
-        event = getattr(job, "cancel_event", None)
-        if event is not None:
-            try:
-                event.set()
-            except (RuntimeError, ValueError, AttributeError) as exc:
-                logger.debug("Could not signal job cancellation event: %s", exc)
-                pass
-        # WP-8102 (F10): only the job's own client is signalled -- never fall
-        # back to STATE.client, which a concurrent tab's job may be using.
-        client = getattr(job, "client", None)
-        if client is not None and hasattr(client, "cancel_event"):
-            try:
-                client.cancel_event = event
-            except (AttributeError, TypeError, ValueError) as exc:
-                logger.debug("Could not attach cancellation event to client: %s", exc)
-                pass
-        thread = job.thread
-        if thread is not None and thread.is_alive() and thread.ident:
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(
-                ctypes.c_ulong(thread.ident), ctypes.py_object(KeyboardInterrupt))
+        if job.cancelled:
+            cancelled_at = float(getattr(job, "cancelled_at", 0.0) or 0.0)
+            if not force and (not cancelled_at or (now - cancelled_at) < _MANUAL_FORCE_CANCEL_S):
+                return False
+            force_target = job
+        else:
+            force_target = None
+            job.cancelled = True
+            job.cancelled_at = now
+            job.stop_reason = "Stopped by user"
+            job.stream_phase = "stopped"
+            event = getattr(job, "cancel_event", None)
+            if event is not None:
+                try:
+                    event.set()
+                except (RuntimeError, ValueError, AttributeError) as exc:
+                    logger.debug("Could not signal job cancellation event: %s", exc)
+            client = getattr(job, "client", None)
+            if client is not None and hasattr(client, "cancel_event"):
+                try:
+                    client.cancel_event = event
+                except (AttributeError, TypeError, ValueError) as exc:
+                    logger.debug("Could not attach cancellation event to client: %s", exc)
+            thread = job.thread
+            if thread is not None and thread.is_alive() and thread.ident:
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                    ctypes.c_ulong(thread.ident), ctypes.py_object(KeyboardInterrupt))
+    if force_target is not None:
+        return STATE.force_end_cancelled_job(force_target)
     try:
         if client is not None:
             client.cancel()
     except (OSError, RuntimeError, ValueError, AttributeError) as exc:
         logger.debug("Client cancellation failed: %s", exc)
-        pass
+    STATE.cancel_waiters("Stopped by user")
     STATE.bus.publish("job", job=job.id, state="stopping", kind=job.kind,
                       reason=job.stop_reason)
     return True
@@ -1421,7 +1506,8 @@ def _sync_index_watcher(idx, cfg) -> None:
             STATE.index_watcher = None
 
 
-def open_project(path: str, profile: str, announce: bool = True) -> None:
+def open_project(path: str, profile: str, announce: bool = True,
+                 job: Job | None = None) -> None:
     """Make a directory the active project: load its config, ensure workspace
     scaffolding, load (never build) its index, and test the server cheaply."""
     p = Path(path).expanduser()
@@ -1454,6 +1540,13 @@ def open_project(path: str, profile: str, announce: bool = True) -> None:
         idx = cli_mod._refresh(idx, args, cfg, root, verbose=False)
 
     client = LLMClient(cfg)
+    with STATE.lock:
+        active_job = job if job is not None else (
+            STATE.job if STATE.job is not None and STATE.job.active else None)
+        if active_job is not None:
+            active_job.client = client
+            if hasattr(client, "cancel_event"):
+                client.cancel_event = active_job.cancel_event
     agent = Agent(idx, client, cfg) if idx is not None else None
 
     with STATE.lock:
@@ -1474,7 +1567,11 @@ def open_project(path: str, profile: str, announce: bool = True) -> None:
     STATE.apply_index(idx)
     _sync_index_watcher(idx, cfg)
     remember_recent(str(root))
+    if active_job is not None and active_job.cancel_event.is_set():
+        raise CancelledError("Stopped by user")
     _probe_server(client, cfg)
+    if active_job is not None and active_job.cancel_event.is_set():
+        raise CancelledError("Stopped by user")
     if announce:
         bits = [f"model {cfg.model}"]
         if cfg.active_profile:
@@ -1605,8 +1702,20 @@ def check_model(job: Job) -> None:
     """Server reachable and the model actually generates (loads it), like
     `pedacito config --check`."""
     p = _project(need_index=False)
-    loaded = p.client.check(warn=False)
-    p.client.warmup()
+    client = _isolated_client(p.client, p.cfg)
+    if client is not None:
+        try:
+            client.cancel_event = job.cancel_event
+        except (AttributeError, TypeError, ValueError):
+            pass
+    with STATE.lock:
+        job.client = client
+    loaded = client.check(warn=False)
+    if job.cancel_event.is_set():
+        raise CancelledError("Stopped by user")
+    client.warmup()
+    if job.cancel_event.is_set():
+        raise CancelledError("Stopped by user")
     with STATE.lock:
         STATE.model_checked, STATE.model_ok = True, True
         STATE.model_status = (
@@ -1969,11 +2078,14 @@ def build_index(job: Job, summarise: bool = True) -> None:
             setattr(obj, name, value)
 
         if summarise:
-            STATE.add_message(
+            prog_msg = STATE.add_message(
                 "system",
                 "Building index with AI summaries: one model call per "
                 "eligible unit and per file. Live progress is in the "
-                "Terminal tab; the chat stays quiet until it finishes.")
+                "Terminal tab; the chat stays quiet until it finishes.",
+                kind="indexing")
+            prog_mid = int((prog_msg or {}).get("id") or 0)
+            prog_state = {"calls": 0, "last_at": time.monotonic()}
             if client is not None:
                 # Detach the chat stream + terminal echo for the build
                 # (session() restores the originals when the job ends).
@@ -1986,6 +2098,20 @@ def build_index(job: Job, summarise: bool = True) -> None:
             log = getattr(elog, "_log", elog)
             orig_emit, orig_direct = log.emit, log._emit_direct
 
+            def _note_summary_progress() -> None:
+                prog_state["calls"] += 1
+                now_m = time.monotonic()
+                if (prog_state["calls"] % 25 == 0
+                        or (now_m - prog_state["last_at"]) >= 1.0):
+                    prog_state["last_at"] = now_m
+                    note = (f"Indexing with AI summaries: "
+                            f"{prog_state['calls']} model call(s) completed...")
+                    with STATE.lock:
+                        STATE.note = note
+                    if prog_mid:
+                        STATE.set_message(prog_mid, text=note)
+                    STATE.bus.publish("status")
+
             def _quiet_emit(kind, _full=False, session_id="", seq=0, **fields):
                 if kind == "llm_stream":
                     return None
@@ -1995,6 +2121,8 @@ def build_index(job: Job, summarise: bool = True) -> None:
             def _quiet_direct(kind, _full=False, session_id="", seq=0, **fields):
                 if kind == "llm_stream":
                     return None
+                if kind == "call":
+                    _note_summary_progress()
                 return orig_direct(kind, _full=_full, session_id=session_id,
                                    seq=seq, **fields)
 
@@ -2005,8 +2133,9 @@ def build_index(job: Job, summarise: bool = True) -> None:
             orig_feed_event = feed.event
 
             def _quiet_event(kind, f):
-                if kind != "llm_stream":
-                    orig_feed_event(kind, f)
+                if kind == "llm_stream":
+                    return
+                orig_feed_event(kind, f)
 
             _patch(feed, "event", _quiet_event)
         try:

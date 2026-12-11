@@ -652,7 +652,7 @@ def _reload_after_settings() -> dict:
         return {"reloaded": False}
     job = jobs.spawn("project", "applying settings",
                      lambda j: jobs.open_project(str(root), profile,
-                                                 announce=False))
+                                                 announce=False, job=j))
     return {"reloaded": bool(job),
             "reload_pending": job is None}
 

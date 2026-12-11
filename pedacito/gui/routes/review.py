@@ -209,7 +209,14 @@ def _decide(q, body):
             staged.review_id, str(body.get("action", "")),
             files=list(files) if isinstance(files, list) else None,
             accepted_hunks=hunks)
-        return (200 if ok else 409), {"ok": ok, "detail": detail}
+        dl = str(detail or "").lower()
+        conflict = (not ok) and (
+            "changed on disk" in dl
+            or "was created by something else" in dl
+            or "(deleted)" in dl
+        )
+        return (200 if ok else 409), {"ok": ok, "detail": detail,
+                                      "conflict": conflict}
     try:
         rid = int(body.get("id") or 0)
     except (TypeError, ValueError):
@@ -221,7 +228,14 @@ def _decide(q, body):
         rid, str(body.get("action", "")),
         list(files) if isinstance(files, list) else None,
         accepted_hunks=hunks)
-    return (200 if ok else 409), {"ok": ok, "detail": detail}
+    dl = str(detail or "").lower()
+    conflict = (not ok) and (
+        "changed on disk" in dl
+        or "was created by something else" in dl
+        or "(deleted)" in dl
+    )
+    return (200 if ok else 409), {"ok": ok, "detail": detail,
+                                  "conflict": conflict}
 
 @post("/api/review/rediff")
 def _rediff(q, body):
@@ -245,4 +259,39 @@ def _rediff(q, body):
                               str(body.get("text", "")))
     return (200, out) if out else (409, {"ok": False,
                                          "detail": "This file can't be edited."})
+
+@post("/api/review/reload")
+def _review_reload(q, body):
+    """Recompute the pending review's diffs and SHA baselines against current
+    disk state so external-edit conflicts can be resolved cleanly."""
+    sid, rid = _review_params(q, body)
+    raw_id = body.get("review_id") or body.get("id")
+    is_queue_review = bool(
+        rid
+        or (isinstance(raw_id, str) and raw_id.startswith("rev_"))
+        or (sid and raw_id in (None, "", 0)))
+    if is_queue_review:
+        queue = _review_queue_for(sid)
+        staged = _staged_for(queue, rid or str(raw_id or ""))
+        if staged is None:
+            return 404, {"ok": False, "detail": "unknown review"}
+        if sid and staged.session_id != sid:
+            return 403, {"ok": False, "detail": "session mismatch"}
+        target = REGISTRY.get(sid, create=False) if sid else REGISTRY.resolve()
+        root = getattr(target, "root", None) if target is not None else STATE.root
+        out = gui_core.staged_review_reload(staged, root)
+        if out is None:
+            return 409, {"ok": False, "detail": "This review can't be reloaded."}
+        return 200, {"ok": True, **out}
+    try:
+        rid_int = int(body.get("id") or 0)
+    except (TypeError, ValueError):
+        return 400, {"ok": False, "detail": "id must be an integer."}
+    target = REGISTRY.get(sid, create=False) if sid else STATE
+    if target is None:
+        return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
+    out = target.review_reload(rid_int)
+    if out is None:
+        return 409, {"ok": False, "detail": "This review can't be reloaded."}
+    return 200, {"ok": True, **out}
 

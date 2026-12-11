@@ -8,15 +8,16 @@
 // vnodes / text, never innerHTML.
 import { html, render, useState, useEffect, useRef, useMemo, useCallback } from './vendor.js';
 
-import { ALLOWED_IMAGE_MIMES, AssistantMsg, Composer, FoldMsg, Hello, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_ATTACH_BYTES, MessageList, MessageView, OptField, QuestionCard, ReviewCard, SystemMsg, UserMsg, attachFiles, clearContextSuggest, contextMention, ctxSuggestTimer, handlePromptPaste, inputEl, insertPinned, makeImageThumb, openRulesDialog, refinePrompt, removePinned, requestContextSuggest, stick, toggleCreative, undoRefine } from './views/chat.js';
+import { ALLOWED_IMAGE_MIMES, AssistantMsg, Composer, FoldMsg, Hello, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_ATTACH_BYTES, MessageList, MessageView, OptField, QuestionCard, ReviewCard, SystemMsg, UserMsg, attachFiles, clearContextSuggest, confirmAiSummaries, contextMention, ctxSuggestTimer, handlePromptPaste, inputEl, insertPinned, makeImageThumb, openRulesDialog, refinePrompt, removePinned, requestContextSuggest, stick, toggleCreative, undoRefine } from './views/chat.js';
 import { ActivityPane, CalibrationBadge, InterleavedFeed, LlmHeartbeat, PlanPane, TelemetryBar, actParts, applyPlanPayload, calChoicesTip, ilvBrief, loadPlan, loadPromptReport, planEdit, savePlan, tuneTip } from './views/plan.js';
-import { ReviewPane, branchFromCheckpoint, codeLine, cpTime, decide, editBox, fetchCheckpoints, fileHunks, hselOf, loadCheckpoints, loadDiffFile, loadReview, markedCells, openArena, openCheckpointsDialog, openGitDialog, restoreCheckpoint, setDiffMode, toggleEdit, toggleFileSel, toggleHunk, uniLine } from './views/review.js';
+import { ReviewPane, branchFromCheckpoint, codeLine, cpTime, decide, editBox, fetchCheckpoints, fileHunks, hselOf, loadCheckpoints, loadDiffFile, loadReview, markedCells, openArena, openCheckpointsDialog, openGitDialog, reloadReview, restoreCheckpoint, setDiffMode, toggleEdit, toggleFileSel, toggleHunk, uniLine } from './views/review.js';
 import { AGENT_ACTIVE, HardwareBadge, PopoutAgents, _gb, _gbShort, _memCompact, _memText, agentsDialog, procsDialog, serversDialog } from './views/agents.js';
 import { HelpDrawer, HowPane } from './views/help.js';
 import { openBenchmarks } from './views/benchmarks.js';
 import { SecurityBanner } from './views/security.js';
 import { decidePermission, syncPermissionModal } from './views/permission.js';
 import { SearchMessageList, SessionsSidebar, loadRecentSessions, toggleSessionsSidebar } from './views/sessions.js';
+import { openIndexScopeModal } from './views/index_scope.js';
 
 // ------------------------------------------------------------------ helpers ---
 const $ = (id) => document.getElementById(id);
@@ -145,6 +146,7 @@ PDC.setLang = (lang, persist) => {
         }
       }
       if (j && !j.ok) PDC.toast(j.detail || PDC.t('errors.unknown', null, 'Something went wrong.'), true);
+      else { try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {} }
     }, () => {});
   }
 };
@@ -1828,13 +1830,15 @@ async function send(forceAuto) {
   // they survive edits to the prompt text. Prompt @mentions are parsed again
   // server-side; duplicates collapse there.
   if (S.pinned.length && (S.mode === 'task' || S.mode === 'auto'
-                          || S.mode === 'explain')) {
+                          || S.mode === 'explain' || S.mode === 'auto-route'
+                          || S.mode === 'plan')) {
     body.pinned = S.pinned.map((p) => p.insert || p.label)
       .filter(Boolean).map((s) => String(s).replace(/^@/, ''));
   }
   // The ✨ toggle forces Creative mode for this run; when off, the agent
   // still auto-detects design/UI tasks (creative_auto).
-  if (S.mode === 'task' || S.mode === 'auto' || S.mode === 'new') body.creative = !!S.creative;
+  if (S.mode === 'task' || S.mode === 'auto' || S.mode === 'new'
+      || S.mode === 'auto-route') body.creative = !!S.creative;
   // Split-stage hybrid: the architect's model rides along from the selected
   // profile; with the toggle off both architect fields clear so a previous
   // run's planner never leaks into this one.
@@ -2421,6 +2425,7 @@ function setHighContrast(on) {
   return PDC.api('/api/themes/high-contrast', { on: !!on }).then((j) => {
     if (j && j.ok) {
       applyThemePayload(j);
+      try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {}
       if (PDC.refreshState) PDC.refreshState();
     }
     return j;
@@ -3532,7 +3537,7 @@ function resetDialog() {
   const confirm = h('input', { type: 'checkbox' });
   const body = h('div', {},
     h('p', { class: 'small-text', text: 'Deletes this project\u2019s .pedacito/ runtime state (index, sessions, consolidated handoff, backups, events, memory unless kept, generated rules without the authored checkbox) and the auto-plan file (PLAN.md). Source code and .pedacito.toml are never touched. Running background servers are stopped first.' }),
-    h('div', { class: 'form' },
+    h('div', { class: 'reset-checks' },
       h('label', { class: 'chk' }, keepMemory, ' Keep remembered facts (memory.md)'),
       h('label', { class: 'chk' }, keepConfig, ' Keep authored rules, skills & prompts'),
       h('label', { class: 'chk' }, reindex, ' Rebuild the static index after reset'),
@@ -3701,9 +3706,8 @@ function ProfileSelect(props) {           // header dropdown; uncontrolled
       title: 'model ' + (model || '?') + ' was not found on its server \u2014 '
         + 'it may have been deleted; update the profile in Settings' };
     if (state === 'offline') return {
-      label: label + ' \u00B7 server offline', disabled: true,
-      title: 'the model server is not reachable \u2014 start it; this profile '
-        + 'becomes selectable again after the next telemetry poll' };
+      label: label + ' \u00B7 \u26A0 server offline', disabled: false,
+      title: 'the model server is not reachable \u2014 you can still select it and start the server anytime' };
     return { label: label, disabled: false, title: '' };
   };
   const ref = useRef(null);
@@ -3821,10 +3825,11 @@ function TopBar() {
   const indexed = s.indexed || s.has_index;
   const idxTitle = indexed
     ? (s.index_time ? 'indexed ' + new Date(s.index_time * 1000).toLocaleString()
-                    : 'index present') + ' \u2014 Click to re-index project (Shift-click for a quick, no-summaries index)'
-    : 'no index yet \u2014 Click to index the project (Shift-click for a quick, no-summaries index)';
+                    : 'index present') + ' \u2014 Click for quick index (no model calls). Shift-click for AI summaries (model calls).'
+    : 'no index yet \u2014 Click for quick index (no model calls). Shift-click for AI summaries (model calls).';
   const open = () => openProject((pathRef.current && pathRef.current.value || '').trim(), S.ui.pendingProfile || '');
   const activeProf = s.profile || s.default_profile || '';
+  const profOffline = ((S.profile_availability || {})[activeProf] === 'offline');
   const lw = s.lease_wait || null;
   const sessionProfiles = s.profiles || [];
   const activeCal = (s.calibration || {})[activeProf] || {};
@@ -3876,8 +3881,9 @@ function TopBar() {
                         title=${PDC.t('gui.menu.calibrate_all_title', null, 'Choose local profiles to calibrate (hosted models are skipped)')}
                        action=${calibrateAllProfiles} />
             <${MenuItem} label=${PDC.t('gui.menu.check_model', null, 'Check model (loads it)')} disabled=${!!j || !s.root} action=${checkModel} />
-            <${MenuItem} label=${PDC.t('gui.menu.index_project', null, 'Index project (with summaries)')} disabled=${!!j || !s.root} action=${() => buildIndex(true)} />
             <${MenuItem} label=${PDC.t('gui.menu.quick_index', null, 'Quick index (no summaries)')} disabled=${!!j || !s.root} action=${() => buildIndex(false)} />
+            <${MenuItem} label=${PDC.t('gui.menu.index_project', null, 'Index project (with summaries)')} disabled=${!!j || !s.root} action=${() => confirmAiSummaries()} />
+            <${MenuItem} label=${PDC.t('gui.menu.index_scope', null, 'Index scope (.pedacitoignore)\u2026')} disabled=${!s.root} action=${openIndexScopeModal} />
             <${MenuItem} label=${PDC.t('gui.menu.restore_backup', null, 'Restore from a backup\u2026')} disabled=${!!j || !(s.snapshots || []).length} action=${restoreDialog} />
             <${MenuItem} label=${PDC.t('gui.menu.checkpoints', null, 'Checkpoints / Undo\u2026')} disabled=${!s.root} action=${openCheckpointsDialog} />
             <${MenuItem} label=${PDC.t('gui.menu.git', null, 'Git: commit & pull request\u2026')} disabled=${!s.root} action=${openGitDialog}
@@ -3943,6 +3949,7 @@ function TopBar() {
         <label class="tb-label" for="profile">${PDC.t('gui.profile', null, 'Profile')}</label>
         <${ProfileSelect} busy=${j} peek=${peekOn ? S.peek : null}
                           onChange=${(name) => switchProfile(name)} />
+        ${profOffline ? html`<span class="chip warn" id="profileOfflineBadge" title=${PDC.t('gui.profile_offline_title', null, 'The server for this profile is currently unreachable; start it anytime.')}>\u26A0 ${PDC.t('gui.offline', null, 'offline')}</span>` : null}
         <${ThinkingSelect} busy=${j} />
         ${lw ? html`<span class="chip lease-wait" id="leaseWaitPill"
               title=${PDC.t('gui.lease_wait_title', null, 'This tab is queued behind another session\u2019s GPU lease.')}>
@@ -3989,7 +3996,7 @@ function TopBar() {
         </span>` : null}
         <div class="tb-right">
           <button class="chip" id="indexChip" title=${idxTitle} disabled=${!!j || !s.root}
-                  onClick=${(e) => { if (s.root && !j) buildIndex(!e.shiftKey); }}>
+                  onClick=${(e) => { if (s.root && !j) { if (e.shiftKey) confirmAiSummaries(); else buildIndex(false); } }}>
             <i class=${'dot ' + (indexed ? 'ok' : 'idle')}></i>
             <b>${indexed ? PDC.t('gui.indexed', null, 'indexed') : PDC.t('gui.no_index', null, 'no index')}</b>
             ${indexed ? html`<span class="muted small-text">${PDC.fmtInt(s.index_files)} ${PDC.t('gui.files_unit', null, 'files')} \u00B7 ${PDC.fmtInt(s.index_chunks)} ${PDC.t('gui.units', null, 'units')}</span>` : null}
@@ -4234,6 +4241,9 @@ function WorkspacePane() {
                  oninput=${(e) => { S.ws.filter = e.target.value; emit(); }} />
           <button class="small" disabled=${S.ws.loading || !s.root} title="rescan the project folder"
                   onClick=${() => loadFiles(true)}>\u27F3</button>
+          <button class="small" id="indexScopeBtn" disabled=${!s.root}
+                  title=${PDC.t('gui.index_scope.btn_title', null, 'Configure ignored folders and .pedacitoignore')}
+                  onClick=${() => openIndexScopeModal()}>\u2699 ${PDC.t('gui.index_scope.btn', null, 'Scope')}</button>
         </div>
         ${!S.statusLoaded ? html`<div class="tip">${PDC.t('gui.opening_workspace', null, 'Opening workspace\u2026')}</div>`
         : !s.root ? html`<div class="tip">Open a project to browse its files.</div>`
@@ -4626,8 +4636,9 @@ function App() {
                   ${(s.review.files || []).length ? html`<span class="muted small-text"> \u00B7 ${s.review.files.filter((f) => !f.source).length} ${PDC.t('gui.files_unit', null, 'file(s)')}</span>` : null}
                 </div>
                 <div class="row" style="gap:6px;">
-                  <button class="small primary" id="reviewBannerApplyBtn" onClick=${() => decide('apply')}>${PDC.t('gui.diff.accept', null, 'Apply')}</button>
-                  <button class="small danger" id="reviewBannerRejectBtn" onClick=${() => decide('reject')}>${PDC.t('gui.diff.reject', null, 'Reject')}</button>
+                  <button class="small primary" id="reviewBannerApplyBtn" disabled=${!!S.ui.reviewBusy} onClick=${() => decide('apply')}>${S.ui.reviewBusy ? PDC.t('gui.diff.applying', null, 'Applying\u2026') : PDC.t('gui.diff.accept', null, 'Apply')}</button>
+                  <button class="small danger" disabled=${!!S.ui.reviewBusy} id="reviewBannerRejectBtn" onClick=${() => decide('reject')}>${PDC.t('gui.diff.reject', null, 'Reject')}</button>
+                  ${S.ui.reviewConflict ? html`<button class="small" disabled=${!!S.ui.reviewBusy} id="reviewBannerReloadBtn" onClick=${reloadReview}>\u21BB ${PDC.t('gui.diff.reload', null, 'Reload / Re-diff')}</button>` : null}
                   <button class="small ghost" id="reviewBannerOpenBtn" onClick=${() => { S.ui.diffOpen = true; setView('diff'); emit(); }}>${PDC.t('gui.diff.open_review', null, 'Open review')}</button>
                 </div>
               </div>
@@ -4701,26 +4712,15 @@ setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
 // F5 and
 // Ctrl/Cmd+R reload the UI in place; the desktop window and running jobs stay.
 document.addEventListener('keydown', (e) => {
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
-      && (e.key === 'p' || e.key === 'P' || e.key === 'l' || e.key === 'L')) {
-    if (job()) {
+  if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const j = job();
+    const busyUi = document.querySelector('.overlay, #ctxMenu, #modeMenu, #optsBox');
+    const inSearch = document.activeElement && document.activeElement.id === 'inThreadSearch' && S.search.q;
+    if (j && !j.cancelled && !busyUi && !inSearch && !S.ui.suggest && !S.ui.optsOpen) {
       e.preventDefault();
-      PDC.toast('Cannot switch model mid-run; wait for turn to finish.', true);
+      stop();
       return;
     }
-    const select = $('profile');
-    if (select && !select.disabled) {
-      const options = Array.from(select.options).filter((o) => !o.disabled);
-      const current = options.findIndex((o) => o.value === select.value);
-      const delta = (e.key === 'p' || e.key === 'P') ? 1 : -1;
-      const next = options[(Math.max(0, current) + delta + options.length) % options.length];
-      if (next && next.value !== select.value) {
-        e.preventDefault();
-        select.value = next.value;
-        switchProfile(next.value);
-      }
-    }
-    return;
   }
   const reloadKey = e.key === 'F5'
     || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R'));
@@ -4742,6 +4742,11 @@ document.addEventListener('keydown', (e) => {
   }
   e.preventDefault();
   window.location.reload();
+});
+window.addEventListener('storage', (e) => {
+  if (!e) return;
+  if (e.key === 'pedacito_lang' && e.newValue) PDC.setLang(e.newValue, false);
+  else if (e.key === 'pedacito_settings_sync') { loadI18n(); loadActiveTheme(); refreshState(); }
 });
 
 // --------------------------------------------------- remote workspace / PWA ---

@@ -2038,3 +2038,28 @@ html[data-high-contrast="true"] :focus-visible {
 .campaign-banner { border-left: 3px solid var(--warning); }
 .campaign-plan { border-top: 1px solid var(--border); padding-top: 8px; display: flex;
   flex-direction: column; gap: 6px; }
+
+/* WP-9016a: Reset Project 4-checkbox vertical stack, per-message actions,
+   expand/collapse long prompts, and review external-edit conflict banner. */
+.reset-checks { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+.reset-checks .chk { display: flex; align-items: flex-start; gap: 8px;
+  white-space: normal; line-height: 1.4; cursor: pointer; font-size: 12.5px; }
+.reset-checks .chk input[type=checkbox] { width: auto; flex: 0 0 auto; margin: 2px 0 0; }
+
+.msg-head-row { display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 3px; }
+.msg-head-row .tag { margin-bottom: 0; }
+.msg-tools { display: inline-flex; align-items: center; gap: 4px; flex: none;
+  margin-left: auto; }
+.msg-copy-btn, .msg-expand-btn { font-size: 11px; padding: 1px 6px; }
+.user-text { white-space: pre-wrap; word-break: break-word; }
+.sys-msg-row { display: flex; align-items: center; gap: 8px; }
+.md.msg-collapsed { max-height: 22em; overflow: hidden; position: relative; }
+.md.msg-collapsed::after { content: ""; position: absolute; left: 0; right: 0;
+  bottom: 0; height: 2.6em; pointer-events: none;
+  background: linear-gradient(transparent, var(--surface)); }
+
+.review-conflict { display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; flex-wrap: wrap; padding: 8px 10px; margin: 6px 8px 0;
+  border: 1px solid var(--warning); border-radius: 7px; font-size: 12.5px;
+  background: color-mix(in srgb, var(--warning) 12%, var(--surface)); color: var(--text); }

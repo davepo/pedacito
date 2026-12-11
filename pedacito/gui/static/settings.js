@@ -176,6 +176,7 @@
       }
       pickDefaults(); render();
       PDC.toast(okMsg || 'Saved.' + (j.reload_pending ? ' Applies after the running job.' : ''));
+      try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {}
       PDC.refreshState();
       return j;
     });
@@ -433,10 +434,18 @@
       tabs.appendChild(h('button', { class: X.tab === tb[0] ? 'on' : '', text: tb[1], onclick: function () { X.tab = tb[0]; X.pending = {}; render(); } }));
     });
     body.appendChild(tabs);
+    var LANG_NAMES = {
+      en: 'English (en)', es: 'Espa\u00f1ol (es)', fr: 'Fran\u00e7ais (fr)',
+      de: 'Deutsch (de)', 'pt-br': 'Portugu\u00eas (BR) (pt-br)',
+      ja: '\u65e5\u672c\u8a9e (ja)', zh: '\u4e2d\u6587 (zh)'
+    };
+    var langCodes = (PDC.supportedLangs && PDC.supportedLangs.length)
+      ? PDC.supportedLangs : ['en', 'es', 'fr', 'de', 'pt-br', 'ja', 'zh'];
     var langSel = h('select', { class: 'small', title: t('settings.language_hint', null, 'Choose the language for menus and messages.') },
-      h('option', { value: 'en', text: 'English (en)' }),
-      h('option', { value: 'es', text: 'Espa\u00f1ol (es)' }));
-    langSel.value = (PDC.lang === 'es') ? 'es' : 'en';
+      langCodes.map(function (code) {
+        return h('option', { value: code, text: LANG_NAMES[code] || code });
+      }));
+    langSel.value = langCodes.indexOf(PDC.lang) >= 0 ? PDC.lang : 'en';
     langSel.addEventListener('change', function () {
       if (PDC.setLang) PDC.setLang(langSel.value, true);
     });
@@ -1924,16 +1933,19 @@
     });
   }
   function mcpPayload(s, over) {
-    return { name: s.name, transport: s.transport, command: s.command,
-             args: s.args || [], url: s.url, env: s.env || {},
-             trusted: !!s.trusted, enabled: !!s.enabled,
-             file: s.source || 'user' };
+    return Object.assign({
+      name: s.name, transport: s.transport, command: s.command,
+      args: s.args || [], url: s.url, env: s.env || {},
+      trusted: !!s.trusted, enabled: !!s.enabled,
+      file: s.source || 'user'
+    }, over || {});
   }
   function saveMcp(payload, okMsg) {
     return PDC.api('/api/mcp/servers', payload).then(function (j) {
       if (!j.ok) { PDC.toast(j.detail || 'could not save the MCP server', true); return j; }
       MCP.data = j; MCP.test = {};
       PDC.toast(okMsg || ('MCP server "' + (j.saved || payload.name) + '" saved.'));
+      try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {}
       PDC.refreshState();
       render();
       return j;
@@ -2709,6 +2721,7 @@
               if (!j.ok) { PDC.toast(j.detail || 'could not reset', true); return; }
               X.data = j; X.which = 'user'; X.profile = ''; X.pending = {}; pickDefaults(); render();
               PDC.toast('Reset done. Backup: ' + (j.backup || ''));
+              try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {}
               PDC.refreshState();
             });
           });
