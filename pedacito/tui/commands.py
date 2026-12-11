@@ -2702,7 +2702,8 @@ class CommandsMixin:
     def _cycle_profile(self, delta: int) -> None:
         """Cycle configured profiles only at safe turn boundaries (TUI-04:
         gated on `_task_running`, not the session-lifetime `_running`)."""
-        if bool(getattr(self, "_task_running", False)):
+        if bool(getattr(self, "_task_running", False)
+                or getattr(self, "_busy", False)):
             self._append("Cannot switch model mid-run; wait for turn to finish.",
                          "system")
             self._dirty = True

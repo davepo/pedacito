@@ -1478,15 +1478,17 @@ def is_external_write_unattended(cfg=None) -> bool:
         broker_approval = str(getattr(broker, "approval_policy", "ask")
                               or "ask").strip().lower()
         return broker_approval == "never"
-    # No broker bound: a read-only (`plan`) or ask-first (`ask`) PERMISSION mode
-    # has nobody to pre-approve an external write, so it fails closed. (The
-    # permission mode is read from cfg -- the previous code compared `sess.mode`,
-    # a transport mode that is never "plan"/"ask", against those values.)
+    # No broker bound on the SessionContext: a read-only (`plan`) mode always
+    # fails closed. In `ask` mode, check whether a global interactive permission
+    # broker (e.g. GUI `core.install_permission_broker()`) is active before
+    # declaring the run unattended.
     perm_mode = str(
         getattr(cfg, "permission_mode", None)
         or getattr(getattr(sess, "cfg", None), "permission_mode", None)
         or "ask").strip().lower()
-    if perm_mode in ("plan", "ask"):
+    if perm_mode == "plan":
+        return True
+    if perm_mode == "ask" and not permission_broker_active():
         return True
     return False
 

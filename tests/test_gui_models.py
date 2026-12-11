@@ -489,10 +489,11 @@ def test_scanner_ui_makes_strata_effortless_to_import():
     """The scan card names Strata/Lemonade, offers one key field per
     key-protected server group, and forwards both the provider label and the
     non-empty key with the selected rows."""
-    js = (Path(__file__).resolve().parents[1] / "pedacito" / "gui" / "static"
-          / "settings.js").read_text(encoding="utf-8")
-    scan = js[js.index("function scanner()"):js.index("function doScan()")]
-    imp = js[js.index("function doImport()"):js.index("function calibrate(")]
+    static_dir = Path(__file__).resolve().parents[1] / "pedacito" / "gui" / "static"
+    sjs = (static_dir / "settings.js").read_text(encoding="utf-8")
+    pjs = (static_dir / "views" / "settings_providers.js").read_text(encoding="utf-8")
+    scan = sjs[sjs.index("function scanner()"):sjs.index("function calibrate(", sjs.index("function scanner()"))]
+    imp = pjs[pjs.index("function doImport("):]
     assert ("probes LM Studio, Ollama, Lemonade, Strata, llama.cpp and your "
             "existing profiles") in scan
     assert "API key required" in scan

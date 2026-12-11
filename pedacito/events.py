@@ -492,7 +492,7 @@ def _get_root_log(root, cfg=None) -> EventLog:
             )
             # Bound the process-global registry so a long-lived daemon/GUI
             # that opens many projects never leaks one EventLog per project.
-            if len(_registry) >= _REGISTRY_MAX:
+            while len(_registry) >= _REGISTRY_MAX:
                 try:
                     evicted = _registry.pop(next(iter(_registry)))
                 except (StopIteration, KeyError):

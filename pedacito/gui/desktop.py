@@ -70,9 +70,59 @@ _SHUTDOWN_BRIDGE: Any = None
 _QT_MAIN_THREAD: threading.Thread | None = None
 
 
+_ORIG_FIND_SPEC = importlib.util.find_spec
+
+
+def _submodule_exists_without_import(module: str) -> bool:
+    """Check if dotted `pkg.sub` exists on disk without importing `pkg`."""
+    parts = module.split(".")
+    spec = importlib.util.find_spec(parts[0])
+    if spec is None:
+        return False
+    locs = list(spec.submodule_search_locations or [])
+    if not locs:
+        return False
+    cur_dirs = [Path(loc) for loc in locs]
+    for idx, part in enumerate(parts[1:], start=1):
+        is_last = idx == len(parts) - 1
+        next_dirs: list[Path] = []
+        found = False
+        for d in cur_dirs:
+            if not d.is_dir():
+                continue
+            pkg_dir = d / part
+            if pkg_dir.is_dir():
+                next_dirs.append(pkg_dir)
+                if is_last:
+                    found = True
+            if is_last:
+                if (d / f"{part}.py").is_file():
+                    found = True
+                else:
+                    try:
+                        for entry in d.iterdir():
+                            n = entry.name
+                            if n.startswith(part + ".") and n.endswith((".so", ".pyd", ".pyc")):
+                                found = True
+                                break
+                    except OSError:
+                        pass
+        if is_last:
+            return found
+        if not next_dirs:
+            return False
+        cur_dirs = next_dirs
+    return False
+
+
 def _find_spec(module: str) -> bool:
     """True when `module` is importable, without importing it."""
     try:
+        # Honor test monkeypatches of importlib.util.find_spec directly.
+        if importlib.util.find_spec is not _ORIG_FIND_SPEC:
+            return importlib.util.find_spec(module) is not None
+        if "." in module and module.split(".", 1)[0] not in sys.modules:
+            return _submodule_exists_without_import(module)
         return importlib.util.find_spec(module) is not None
     except (ImportError, ValueError, AttributeError):
         return False

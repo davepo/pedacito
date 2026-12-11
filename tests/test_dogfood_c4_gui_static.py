@@ -18,12 +18,12 @@ def test_new_gui_session_switches_active_tab_and_sse() -> None:
     assert "/api/gui/sessions/new" in new_block
     assert "switchGuiSession(" in new_block
 
-    # switchGuiSession must update S.activeSessionId, reconnect SSE, and refreshState
+    # switchGuiSession must update S.activeSessionId and loadSnapshot (which
+    # cleanly reconnects SSE and refreshes state without replaying old toasts).
     sw_idx = src.index("function switchGuiSession(sid, opts)")
-    sw_block = src[sw_idx : sw_idx + 900]
+    sw_block = src[sw_idx : sw_idx + 1200]
     assert "S.activeSessionId = next;" in sw_block
-    assert "connect(0);" in sw_block
-    assert "refreshState({ full: true });" in sw_block
+    assert "loadSnapshot();" in sw_block
 
     # PDC.api and eventsUrl must bind to S.activeSessionId when not gui-default
     assert "headers['X-Pedacito-Session'] = S.activeSessionId;" in src

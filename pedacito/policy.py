@@ -1546,6 +1546,8 @@ class PolicyEngine:
         # is `allow` straight out of `_mode_decision`, and a quarantined turn
         # must still downgrade it to `ask` (or `deny` in unattended/never
         # mode) rather than silently auto-approving.
+        if d.decision == "deny":
+            return d
         taint_need, taint_reason = self._taint_gate(req)
         if taint_need:
             if self.approval_policy == "never" or req.is_background:

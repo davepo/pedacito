@@ -22,6 +22,13 @@ _HEADLESS_WIDTH = 120
 class RenderMixin:
     """Header, sidebar, transcript, telemetry and scrollbar painting."""
 
+    def _tt(self, key: str, default: str, **kw) -> str:
+        """Translate `key` in `self.lang`, falling back to `default`."""
+        val = i18n.t(key, lang=getattr(self, "lang", "en"), **kw)
+        if val == key:
+            return default.format(**kw) if kw else default
+        return val
+
     # --- telemetry ---------------------------------------------------------
     def telemetry(self) -> dict:
         """A tolerant snapshot of the client's live telemetry.
@@ -216,7 +223,7 @@ class RenderMixin:
         # ARCH-27: a third footer row for the interactive TUI only — live
         # cross-platform hardware VRAM/RAM plus TTFT / prefill / decode speed
         # and cache-write tokens. Scripted output keeps the exact 2-row footer.
-        if self.interactive and not getattr(self, "screen_reader", False):
+        if getattr(self, "interactive", False) and not getattr(self, "screen_reader", False):
             lines.append(self._hardware_perf_line(t, width))
         return lines
 

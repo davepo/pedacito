@@ -500,7 +500,8 @@ def test_atomic_update_json_cross_process_lock(tmp_path, monkeypatch):
         "    time.sleep(2.5)\n"
     )
     proc = subprocess.Popen([sys.executable, "-c", code],
-                            stdout=subprocess.PIPE, text=True)
+                            stdout=subprocess.PIPE, text=True,
+                            encoding="utf-8")
     try:
         assert proc.stdout.readline().strip() == "locked"
         monkeypatch.setattr(workspace, "_ADVISORY_LOCK_TIMEOUT", 0.3)

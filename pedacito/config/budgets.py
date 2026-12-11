@@ -1030,7 +1030,7 @@ def auto_fit(cfg: Config, verbose: bool = True, *,
     # even on a small-tier model; the tight 4B-14B defaults stay for small
     # windows. Compaction thresholds already follow the live window through
     # tiers.resolve_model_band.
-    if ctx >= 65536:
+    if ctx >= 65536 and not hosted:
         _scale_large_context_budgets(cfg, ctx, usable, notes)
 
     # ARCH-25: a measured prefill speed plus max_prefill_seconds cap the

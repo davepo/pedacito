@@ -37,7 +37,8 @@ def test_quality_gate_dead_code_lazy_imports_prompt_bloat_is_green():
     proc = subprocess.run(
         [PY, str(REPO_ROOT / "scripts" / "quality_gate.py"),
          "--dead-code", "--lazy-imports", "--prompt-bloat", "--json"],
-        cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=300,
+        cwd=str(REPO_ROOT), capture_output=True, text=True,
+        encoding="utf-8", timeout=300,
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
     payload = json.loads(proc.stdout)
@@ -72,7 +73,8 @@ def test_i18n_does_not_eagerly_import_importlib_resources():
         "print('importlib.resources' in sys.modules)"
     )
     proc = subprocess.run([PY, "-c", code], cwd=str(REPO_ROOT),
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, text=True,
+                          encoding="utf-8", timeout=60)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "False", (
         "pedacito.i18n eagerly imported importlib.resources on a plain "

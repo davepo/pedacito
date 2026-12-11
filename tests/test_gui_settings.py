@@ -875,7 +875,8 @@ def test_profiles_pairing_panel_starts_collapsed_with_a_status_pill():
 
 
 def test_hosted_dialog_shows_context_price_and_a_catalog_refresh():
-    js = _settings_js()
+    static = Path(__file__).resolve().parents[1] / "pedacito" / "gui" / "static"
+    js = _settings_js() + "\n" + (static / "views" / "settings_providers.js").read_text(encoding="utf-8")
     rows = js[js.index("function hcRenderRows()"):js.index("function hcRender()")]
     imp = js[js.index("function hcImport()"):js.index("function hcRenderRows()")]
     assert "fmtCtx(ctx)" in rows and "fmtPricePair(m)" in rows

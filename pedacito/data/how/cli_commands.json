@@ -2205,6 +2205,67 @@
     ]
   },
   {
+    "name": "models recommend",
+    "usage": "pedacito models recommend [--vram GB] [--ram GB] [--json]",
+    "summary": "Offline hardware-to-model recommendations from the local architecture library, plus a suggested local specialist team (main coder, fast 4B-9B scout, and optional image model).",
+    "keywords": [
+      "models recommend",
+      "recommend",
+      "vram",
+      "local team",
+      "hardware"
+    ],
+    "examples": [
+      "pedacito models recommend",
+      "pedacito models recommend --vram 24 --json"
+    ],
+    "flags": [
+      {
+        "flag": "--vram GB",
+        "help": "override detected GPU VRAM in GB"
+      },
+      {
+        "flag": "--ram GB",
+        "help": "override detected system RAM in GB"
+      },
+      {
+        "flag": "--json",
+        "help": "print structured JSON"
+      }
+    ],
+    "notes": [
+      "Runs completely offline from the bundled architecture library"
+    ]
+  },
+  {
+    "name": "models update-catalog",
+    "usage": "pedacito models update-catalog [--offline] [--json]",
+    "summary": "Opt-in refresh of the hosted models.dev provider catalog and local architecture library metadata (honoring catalog_enabled and falling back cleanly to the bundled offline snapshot).",
+    "keywords": [
+      "models update-catalog",
+      "update catalog",
+      "models.dev",
+      "arch library"
+    ],
+    "examples": [
+      "pedacito models update-catalog",
+      "pedacito models update-catalog --offline --json"
+    ],
+    "flags": [
+      {
+        "flag": "--offline",
+        "help": "validate and report using only the bundled offline catalog"
+      },
+      {
+        "flag": "--json",
+        "help": "print structured JSON"
+      }
+    ],
+    "notes": [
+      "Uses atomic writes and honors auto_refresh_model_catalog / offline settings"
+    ]
+  },
+  {
     "name": "setup",
     "usage": "pedacito setup [--offline BUNDLE_DIR] [--non-interactive] [--runtime NAME] [--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]",
     "summary": "Guided first-run setup wizard: probes RAM, VRAM (labeled unknown rather than 0 on Windows AMD/Intel), disk and local runtimes; recommends tiny/small/medium models offline; performs consent-gated pull/serve, writes config, runs quick calibration and an optional smoke task. --offline verifies an air-gapped bundle first, uses discover=False and pins check_for_updates = false and auto_refresh_model_catalog = false for zero network calls.",

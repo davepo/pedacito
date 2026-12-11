@@ -114,8 +114,12 @@ def test_gui_scan_collapse_close_and_topbar_row2_layout():
         encoding="utf-8")
     app_js += "\n" + (static_dir / "views" / "agents.js").read_text(
         encoding="utf-8")
-    settings_js = (static_dir / "settings.js").read_text(encoding="utf-8")
-    app_css = (static_dir / "app.css").read_text(encoding="utf-8")
+    settings_js = ((static_dir / "settings.js").read_text(encoding="utf-8")
+                   + "\n" + (static_dir / "views" / "settings_providers.js").read_text(encoding="utf-8"))
+    app_css = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in ([static_dir / "app.css"] + sorted((static_dir / "styles").glob("*.css")))
+    )
 
     # WP-06: collapsible & closeable Scanned Models list in settings.js
     assert "id: 'scanCollapseBtn'" in settings_js

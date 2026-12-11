@@ -570,10 +570,8 @@ COMMAND_SPECS = [
             ]},
         ], dest="parsers_action", required=True),
     ]},
-    {"name": "ask", "help": "run one coding/editing task",
-     "description": "Run a single coding task against the indexed project "
-                    "(edits are previewed unless --apply). For read-only "
-                    "questions about the codebase use `pdc explain`.",
+    {"name": "ask", "help": t_("cli.cmd.ask"),
+     "description": t_("cli.cmd.ask_desc"),
      "args": [
         # M2: `--task-file` supplies the task, so an omitted project target
         # must default to the current directory instead of failing argparse.

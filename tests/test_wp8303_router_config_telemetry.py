@@ -189,16 +189,18 @@ def test_settings_payload_carries_the_router_block(monkeypatch):
 
 
 def test_settings_card_is_vanilla_js_and_writes_through_the_validated_path():
-    js = (ROOT / "pedacito" / "gui" / "static" / "settings.js").read_text(
-        encoding="utf-8")
-    assert "function routerCard(d)" in js
-    assert "routerCard(X.data)" in js
+    static = ROOT / "pedacito" / "gui" / "static"
+    sjs = (static / "settings.js").read_text(encoding="utf-8")
+    pjs = (static / "views" / "settings_providers.js").read_text(encoding="utf-8")
+    js = sjs + "\n" + pjs
+    assert "function routerCard(" in js
+    assert "routerCard(X.data" in js
     for key in ("semantic_router_enabled", "semantic_router_model",
                 "semantic_router_threshold"):
         assert key in js, key
     assert "/api/settings/set" in js
-    assert "https://" not in js.split("function routerCard", 1)[1].split(
-        "function allTab", 1)[0]
+    card_body = pjs.split("function routerCard", 1)[1].split("\nexport {", 1)[0]
+    assert "https://" not in card_body
 
 
 # ------------------------------------------------------------ routing data ---

@@ -222,7 +222,9 @@ def test_df014b_already_green_goal_needs_no_edits():
 
     tr = GreenTask()
     assert goal_loop._goal_met(True, False, True, tr) is True
-    assert goal_loop._goal_met(True, False, None, tr) is True
+    # ARCH-10: a missing verifier verdict (None) only stands when task_ok is True.
+    assert goal_loop._goal_met(True, True, None, tr) is True
+    assert goal_loop._goal_met(True, False, None, tr) is False
     assert goal_loop._goal_met(True, False, False, tr) is False
     assert goal_loop._goal_met(False, True, True, tr) is False
 

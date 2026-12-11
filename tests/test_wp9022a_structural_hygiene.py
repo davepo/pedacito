@@ -202,7 +202,7 @@ def test_loop_attr_agent_attr_call_site_reduction():
     total = 0
     remaining = 0
     for p in files:
-        src = p.read_text()
+        src = p.read_text(encoding="utf-8")
         # count call sites (not the definitions / thin wrappers in types.py)
         for line in src.splitlines():
             s = line.strip()
