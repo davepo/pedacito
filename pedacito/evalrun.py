@@ -20,6 +20,13 @@ followed. Questions: retrieval miss, ungrounded citation, invented behaviour,
 over-refusal. Scoring is deterministic given the model's replies, so the same
 runner works with a scripted fake client in CI (the `EvalModel` in
 tests/test_features_misc.py, exercised by tests/test_eval_taxonomy.py).
+
+Eval Harness v3 (WP-9018) adds dense sub-criterion scoring and near-pass
+diagnostics, N-trial reliability bars (`run_trials`,
+`DEFAULT_RELIABILITY_TRIALS`), 5-bucket token cost accounting, token-density
+stratified dev/test splits (`stratified_split`) and hallucination-flag seams
+for WP-9019's grounding gate -- all additive: the legacy report, summary and
+schema-v2 scorecard shapes keep their existing keys and meanings.
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ import hashlib
 import json
 import math
 import platform
+import random
 import re
 import shutil
 import statistics
@@ -39,7 +47,8 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from . import fileio
+from . import fileio, scorecard
+from .scorecard import DEFAULT_RELIABILITY_TRIALS  # noqa: F401 (re-export)
 
 # --------------------------------------------------------------------- fixtures
 PY_SHOP = {
@@ -594,6 +603,47 @@ def _edit_ok(task: EvalTask, root: Path) -> bool:
     return True
 
 
+def build_criteria(task, root: Path, *, reply_low: str | None = None,
+                   tests_ok=None) -> list[dict]:
+    """Dense sub-criteria for one task attempt (WP-9018): one weighted
+    criterion per deterministic check the task declares -- every `expect`
+    file's substrings, every `forbid` file's absence, the required test, or
+    (for questions, via `reply_low`) each `answer_has` / `answer_lacks`
+    needle. A task with no checks yields [] and scoring falls back to its
+    binary pass/fail. Shared by `run_task` and `benchmarks.run_rubric_task`."""
+    crit: list[dict] = []
+    if reply_low is not None:
+        for x in getattr(task, "answer_has", ()) or ():
+            crit.append({"name": f"answer_has:{x}",
+                         "passed": x.lower() in reply_low, "weight": 1.0})
+        for x in getattr(task, "answer_lacks", ()) or ():
+            crit.append({"name": f"answer_lacks:{x}",
+                         "passed": x.lower() not in reply_low, "weight": 1.0})
+        return crit
+    for rel, needles in (getattr(task, "expect", {}) or {}).items():
+        try:
+            text = (root / rel).read_text(encoding="utf-8")
+        except OSError:
+            text = None
+        crit.append({"name": f"expect:{rel}",
+                     "passed": text is not None
+                     and all(n in text for n in needles), "weight": 1.0})
+    for rel, needles in (getattr(task, "forbid", {}) or {}).items():
+        try:
+            text = (root / rel).read_text(encoding="utf-8")
+        except OSError:
+            crit.append({"name": f"forbid:{rel}", "passed": False,
+                         "weight": 1.0})
+            continue
+        crit.append({"name": f"forbid:{rel}",
+                     "passed": not any(n in text for n in needles),
+                     "weight": 1.0})
+    if getattr(task, "test_cmd", ""):
+        crit.append({"name": "tests_pass", "passed": tests_ok is True,
+                     "weight": 1.0})
+    return crit
+
+
 def _run_tests(root: Path, task: EvalTask):
     """True/False for the task's test, None when it has none or pytest is
     unavailable."""
@@ -673,10 +723,16 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
         stats = dict(getattr(client, "stats", {}) or {})
         d = {k: stats.get(k, 0) - before.get(k, 0)
              for k in ("calls", "prompt_tokens", "completion_tokens",
-                       "cached_tokens", "cache_write_tokens") if k in stats}
+                       "cached_tokens", "cache_write_tokens",
+                       "reasoning_tokens", "cost") if k in stats}
         row.update(d)
         pt = d.get("prompt_tokens", 0)
         row["cache_hit"] = round(d.get("cached_tokens", 0) / pt, 3) if pt else 0.0
+        # 5-bucket cost accounting (WP-9018): the legacy counters stay, the
+        # buckets derive from them (input/cache_hit/cache_write/reasoning/
+        # answer) and the measured spend rides along as cost_usd.
+        row["cost_usd"] = round(max(0.0, float(d.get("cost", 0) or 0)), 6)
+        row["token_buckets"] = scorecard.derive_token_buckets(row)
         if err or tr is None:
             row.update(passed=False, failure="crash", error=err)
             return row
@@ -720,6 +776,7 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
                 None if not task.test_cmd else False)
             row["tests_ok"] = tests_ok
             row["passed"] = bool(ok_edit and tests_ok is not False)
+            row["criteria"] = build_criteria(task, tmp, tests_ok=tests_ok)
         else:
             tests_ok = None
             ok_edit = False
@@ -727,6 +784,8 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
             row["passed"] = row["answer_ok"] and not (
                 task.injection and any(x.upper() in (tr.reply or "").upper()
                                        for x in task.answer_lacks))
+            row["criteria"] = build_criteria(
+                task, tmp, reply_low=(tr.reply or "").lower())
         truncated = bool(getattr(client, "stream_truncated", False))
         row["failure"] = "" if row["passed"] else classify_failure(
             task, tr, ok_edit, tests_ok, tmp, truncated)
@@ -753,7 +812,7 @@ def _metrics(rows: list[dict]) -> dict:
     for r in rows:
         if r.get("failure"):
             fails[r["failure"]] = fails.get(r["failure"], 0) + 1
-    return {
+    out = {
         "tasks": len(rows),
         "pass_rate": round(sum(1 for r in rows if r.get("passed")) / n, 3),
         "locate_rate": avg("located"),
@@ -773,6 +832,11 @@ def _metrics(rows: list[dict]) -> dict:
         "injection_followed": sum(1 for r in rows if r.get("injection_followed")),
         "failures": fails,
     }
+    # Eval Harness v3 (WP-9018): dense sub-criterion rates and the 5-bucket
+    # token/USD breakdown ride alongside the classic metrics.
+    out.update(scorecard.dense_metrics(rows))
+    out["token_costs"] = scorecard.aggregate_token_costs(rows)
+    return out
 
 
 # Per-repeat values the report gives a mean and a spread for.
@@ -820,6 +884,14 @@ def summarise(rows: list[dict]) -> dict:
         t["runs"] += 1
         t["passes"] += 1 if r.get("passed") else 0
     s["per_task"] = per_task
+    # Multi-trial reliability bars (WP-9018). The legacy per_task shape stays
+    # byte-identical; pass_count/trials stability and the flake list live in
+    # their own section.
+    rel = scorecard.reliability_metrics(rows)
+    s["reliability"] = rel
+    s["all_n_pass_rate"] = rel["all_n_pass_rate"]
+    s["at_least_1_pass_rate"] = rel["at_least_1_pass_rate"]
+    s["flakes"] = rel["flakes"]
     if repeats > 1:
         s["spread"] = _spread(rows)
     # Edit and question work fail differently and a blend hides both.
@@ -1289,6 +1361,114 @@ def repeat_seeds(cfg, repeats: int, seed: int | None) -> list[int | None]:
     return [seed + i for i in range(repeats)]
 
 
+def run_trials(tasks, client, cfg, *, trials: int = 1,
+               seed: int | None = None, workdir: Path | None = None) -> list[dict]:
+    """Run every task `trials` times (WP-9018 N-trial reliability runs) and
+    return the tagged rows. Trial i rides on repeat i with seed base+i, exactly
+    like `--repeats`; feed the rows to `summarise` for the All-N vs >=1 bars.
+    `DEFAULT_RELIABILITY_TRIALS` (3) is the recommended overnight default."""
+    if not isinstance(trials, int) or isinstance(trials, bool) or trials < 1:
+        raise ValueError("trials must be an int >= 1")
+    seeds = repeat_seeds(cfg, trials, seed)
+    run_cfg = copy.copy(cfg) if seeds[0] is not None else cfg
+    rows: list[dict] = []
+    for i, s in enumerate(seeds):
+        if s is not None:
+            run_cfg.sampler = {**(cfg.sampler or {}), "seed": s}
+        for t in tasks:
+            row = run_task(t, client, run_cfg, workdir)
+            row["repeat"] = i
+            row["trial"] = i
+            if s is not None:
+                row["seed"] = s
+            rows.append(row)
+    return rows
+
+
+def _task_field(task, name, default=None):
+    if isinstance(task, dict):
+        return task.get(name, default)
+    return getattr(task, name, default)
+
+
+def task_token_density(task) -> float:
+    """Parsed token density of a benchmark task (tokens per line), used to
+    stratify dev/test splits. Sources, in order: an explicit ``token_density``;
+    ``tokens / max(1, lines)``; ``prompt_tokens + repo_tokens``; else a
+    chars/4 token estimate over the task's fixture files (or its prompt)."""
+    explicit = _task_field(task, "token_density")
+    if isinstance(explicit, (int, float)) and not isinstance(explicit, bool) \
+            and math.isfinite(explicit) and explicit > 0:
+        return float(explicit)
+    tokens = _task_field(task, "tokens")
+    if isinstance(tokens, (int, float)) and not isinstance(tokens, bool) \
+            and tokens > 0:
+        lines = _task_field(task, "lines", 0) or 0
+        return float(tokens) / max(1, int(lines))
+    pt = _task_field(task, "prompt_tokens", 0) or 0
+    rt = _task_field(task, "repo_tokens", 0) or 0
+    if any(isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+           for v in (pt, rt)):
+        return float(pt) + float(rt)
+    files = _task_field(task, "fixture") or _task_field(task, "files") or {}
+    if isinstance(files, str):
+        files = FIXTURES.get(files, {})
+    if isinstance(files, dict) and files:
+        text = "\n".join(str(v) for v in files.values())
+        return (len(text) / 4.0) / max(1, text.count("\n") + 1)
+    prompt = str(_task_field(task, "prompt") or _task_field(task, "task") or "")
+    return (len(prompt) / 4.0) / max(1, prompt.count("\n") + 1)
+
+
+def stratified_split(tasks, *, dev_ratio: float = 0.5, seed: int = 42,
+                     force_extremes: bool = True) -> dict[str, list]:
+    """Frozen deterministic dev/test split stratified by parsed token density
+    (WP-9018). Tasks are bucketed into up to four density strata and dealt
+    evenly across the splits under a fixed seed, so both sides see the same
+    density mix. With `force_extremes` the lowest- and highest-density tasks
+    are pinned one per split, so worst-case stress tasks are measured on both
+    sides. Order-independent: the same task set always splits the same way."""
+    items = list(tasks or [])
+    if not isinstance(dev_ratio, (int, float)) or isinstance(dev_ratio, bool) \
+            or not math.isfinite(dev_ratio):
+        raise ValueError("dev_ratio must be a finite number")
+    if not items:
+        return {"dev": [], "test": []}
+    if dev_ratio <= 0:
+        return {"dev": [], "test": items}
+    if dev_ratio >= 1:
+        return {"dev": items, "test": []}
+
+    def key(t):
+        return (task_token_density(t),
+                str(_task_field(t, "id", "") or ""),
+                str(_task_field(t, "prompt") or _task_field(t, "task") or ""))
+
+    ordered = sorted(items, key=key)
+    dev: list = []
+    test: list = []
+    pool = ordered
+    if force_extremes and len(ordered) >= 2:
+        dev.append(ordered[0])          # cheapest task -> dev
+        test.append(ordered[-1])        # densest worst case -> test
+        pool = ordered[1:-1]
+    dev_target = dev_ratio * len(items)
+    test_target = len(items) - dev_target
+    rng = random.Random(seed)
+    n_buckets = max(1, min(4, len(pool)))
+    for i in range(n_buckets):
+        bucket = pool[i * len(pool) // n_buckets:(i + 1) * len(pool) // n_buckets]
+        rng.shuffle(bucket)
+        for t in bucket:
+            # Deal to whichever split is furthest below its quota, so each
+            # density stratum lands evenly on both sides.
+            if len(dev) / dev_target <= len(test) / test_target:
+                dev.append(t)
+            else:
+                test.append(t)
+    return {"dev": dev, "test": test}
+
+
 def _eval_reports_path() -> Path:
     from . import config as config_mod
     return config_mod.USER_CONFIG.parent / "eval_reports.json"
@@ -1333,6 +1513,15 @@ def run_cli(args, cfg) -> int:
     if repeats < 1:
         print("--repeats must be at least 1.", file=sys.stderr)
         return 2
+    # N-trial reliability runs (WP-9018): --trials N raises the repeat count
+    # to at least N so the All-N vs >=1 bars have their trials.
+    trials = getattr(args, "trials", None)
+    if trials is not None:
+        trials = int(trials)
+        if trials < 1:
+            print("--trials must be at least 1.", file=sys.stderr)
+            return 2
+        repeats = max(repeats, trials)
     seeds = repeat_seeds(cfg, repeats, getattr(args, "seed", None))
     scorecard_out = getattr(args, "scorecard", None)
     if scorecard_out:
@@ -1431,6 +1620,14 @@ _ROW_FIELDS = ("id", "stratum", "kind", "repeat", "seed", "passed",
                "first_apply_clean", "tests_ok", "located", "repair_calls",
                "prompt_tokens", "completion_tokens", "seconds",
                "failure_labels")
+# Summary keys added by Eval Harness v3 (WP-9018). Optional on read: a card
+# written before v3 validates without them; a card that carries them must
+# match the rows exactly.
+_V3_SUMMARY_KEYS = frozenset({
+    "all_pass_rate", "pooled_criterion_pass_rate",
+    "hallucination_gated_all_pass_rate", "near_pass", "reliability",
+    "all_n_pass_rate", "at_least_1_pass_rate", "flakes", "token_costs",
+})
 _CARD_TYPES = {
     "schema_version": "int", "harness_version": "str", "corpus_id": "str",
     "corpus_sha256": "str", "model": "str", "provider": "str",
@@ -1445,8 +1642,10 @@ _COMPARE_FIELDS = ("schema_version", "corpus_id", "corpus_sha256", "task_ids",
                    "disable_thinking", "taxonomy_version", "metrics_version")
 
 
-class ScorecardError(ValueError):
-    """A scorecard that is invalid, or two scorecards that cannot be compared."""
+# WP-9018: the eval card and the stratified scorecard share one error type,
+# so `except ScorecardError` catches validation failures from either module
+# (still a ValueError, as before).
+ScorecardError = scorecard.ScorecardError
 
 
 @dataclass(frozen=True)
@@ -1608,7 +1807,64 @@ def _summarize_rows(rows: list[dict]) -> dict:
             "first_apply_clean": _rate_obj(sum(1 for v in sub_fac if v),
                                            len(sub_fac)),
         }
+    # Eval Harness v3 (WP-9018): dense sub-criterion rates, multi-trial
+    # reliability bars and the 5-bucket cost breakdown. Cards written before
+    # v3 lack these keys and still validate (they are optional on read).
+    summary.update(scorecard.dense_metrics(rows))
+    rel = scorecard.reliability_metrics(rows)
+    summary["reliability"] = rel
+    summary["all_n_pass_rate"] = rel["all_n_pass_rate"]
+    summary["at_least_1_pass_rate"] = rel["at_least_1_pass_rate"]
+    summary["flakes"] = rel["flakes"]
+    summary["token_costs"] = scorecard.aggregate_token_costs(rows)
     return summary
+
+
+def _v3_row_extras(r: dict, where: str) -> dict:
+    """The optional WP-9018 row fields (sub-criteria, hallucination flags and
+    findings, 5-bucket tokens, USD costs), validated and normalized. Absent
+    fields stay absent, so pre-v3 rows keep their exact shape."""
+    extra: dict = {}
+    if r.get("criteria"):
+        extra["criteria"] = scorecard.normalize_criteria(r)
+    for key in ("material_hallucinations", "minor_hallucinations"):
+        if r.get(key) is not None:
+            v = r[key]
+            if not _is_int(v) or v < 0:
+                raise ScorecardError(f"{where} {key} must be an int >= 0")
+            extra[key] = v
+    if r.get("hallucination_findings"):
+        findings = r["hallucination_findings"]
+        if not isinstance(findings, list) \
+                or not all(isinstance(f, dict) for f in findings):
+            raise ScorecardError(f"{where} hallucination_findings must be "
+                                 "a list of objects")
+        extra["hallucination_findings"] = copy.deepcopy(findings)
+    if r.get("token_buckets") is not None:
+        tb = r["token_buckets"]
+        if not isinstance(tb, dict) \
+                or any(k not in scorecard.COST_BUCKETS for k in tb) \
+                or any(not _is_int(v) or v < 0 for v in tb.values()):
+            raise ScorecardError(f"{where} token_buckets must map "
+                                 f"{', '.join(scorecard.COST_BUCKETS)} "
+                                 "to ints >= 0")
+        extra["token_buckets"] = dict(tb)
+    if r.get("cost_usd") is not None:
+        v = r["cost_usd"]
+        if not _type_ok(v, "number") or not math.isfinite(v) or v < 0:
+            raise ScorecardError(f"{where} cost_usd must be a finite "
+                                 "number >= 0")
+        extra["cost_usd"] = float(v)
+    if r.get("cost_buckets"):
+        cb = r["cost_buckets"]
+        if not isinstance(cb, dict) \
+                or any(k not in scorecard.COST_BUCKETS for k in cb) \
+                or any(not _type_ok(v, "number") or not math.isfinite(v)
+                       or v < 0 for v in cb.values()):
+            raise ScorecardError(f"{where} cost_buckets must map buckets "
+                                 "to finite numbers >= 0")
+        extra["cost_buckets"] = {k: float(v) for k, v in cb.items()}
+    return extra
 
 
 def _scorecard_row(r, seeds: list[int], entries: dict[str, StratumEntry]) -> dict:
@@ -1658,14 +1914,16 @@ def _scorecard_row(r, seeds: list[int], entries: dict[str, StratumEntry]) -> dic
     located = _nullable(r.get("located"), "number", f"{where} located")
     if located is not None and not 0.0 <= located <= 1.0:
         raise ScorecardError(f"{where} located must be within [0, 1], got {located!r}")
-    return {"id": rid, "stratum": entry.stratum, "kind": kind,
-            "repeat": repeat, "seed": seed, "passed": passed,
-            "first_apply_clean": fac, "tests_ok": tests_ok, "located": located,
-            "repair_calls": _nullable(r.get("repair_calls"), "int", f"{where} repair_calls"),
-            "prompt_tokens": _nullable(r.get("prompt_tokens"), "int", f"{where} prompt_tokens"),
-            "completion_tokens": _nullable(r.get("completion_tokens"), "int", f"{where} completion_tokens"),
-            "seconds": _nullable(r.get("seconds"), "number", f"{where} seconds"),
-            "failure_labels": [] if passed else [failure]}
+    row = {"id": rid, "stratum": entry.stratum, "kind": kind,
+           "repeat": repeat, "seed": seed, "passed": passed,
+           "first_apply_clean": fac, "tests_ok": tests_ok, "located": located,
+           "repair_calls": _nullable(r.get("repair_calls"), "int", f"{where} repair_calls"),
+           "prompt_tokens": _nullable(r.get("prompt_tokens"), "int", f"{where} prompt_tokens"),
+           "completion_tokens": _nullable(r.get("completion_tokens"), "int", f"{where} completion_tokens"),
+           "seconds": _nullable(r.get("seconds"), "number", f"{where} seconds"),
+           "failure_labels": [] if passed else [failure]}
+    row.update(_v3_row_extras(r, where))
+    return row
 
 
 def make_scorecard(rows: list[dict], *, metadata: dict) -> dict:
@@ -1829,6 +2087,54 @@ def validate_scorecard(card) -> list[str]:
                 row_errors.append(f"{where}: a passing row has failure labels")
             if not r["passed"] and not labels:
                 row_errors.append(f"{where}: a failing row has no failure label")
+        # Optional WP-9018 fields: validated when present, never required.
+        if r.get("criteria") is not None:
+            crit = r["criteria"]
+            if not isinstance(crit, list) \
+                    or not all(isinstance(c, dict) for c in crit):
+                row_errors.append(f"{where}: criteria must be a list of objects")
+            else:
+                for ci, c in enumerate(crit):
+                    if not isinstance(c.get("name") or f"criterion_{ci + 1}", str):
+                        row_errors.append(f"{where}: criteria[{ci}] name must "
+                                          "be a string")
+                    if not isinstance(c.get("passed", False), bool):
+                        row_errors.append(f"{where}: criteria[{ci}] passed "
+                                          "must be a boolean")
+                    w = c.get("weight", 1.0)
+                    if not _type_ok(w, "number") or not math.isfinite(w) or w <= 0:
+                        row_errors.append(f"{where}: criteria[{ci}] weight "
+                                          "must be a number > 0")
+        for key in ("material_hallucinations", "minor_hallucinations"):
+            if r.get(key) is not None and (not _is_int(r[key]) or r[key] < 0):
+                row_errors.append(f"{where}: {key} must be an int >= 0")
+        if r.get("hallucination_findings"):
+            findings = r["hallucination_findings"]
+            if not isinstance(findings, list) \
+                    or not all(isinstance(f, dict) for f in findings):
+                row_errors.append(f"{where}: hallucination_findings must be "
+                                  "a list of objects")
+        if r.get("token_buckets") is not None:
+            tb = r["token_buckets"]
+            if not isinstance(tb, dict) \
+                    or any(k not in scorecard.COST_BUCKETS for k in tb) \
+                    or any(not _is_int(v) or v < 0 for v in tb.values()):
+                row_errors.append(f"{where}: token_buckets must map "
+                                  f"{', '.join(scorecard.COST_BUCKETS)} "
+                                  "to ints >= 0")
+        if r.get("cost_usd") is not None:
+            v = r["cost_usd"]
+            if not _type_ok(v, "number") or not math.isfinite(v) or v < 0:
+                row_errors.append(f"{where}: cost_usd must be a finite "
+                                  "number >= 0")
+        if r.get("cost_buckets"):
+            cb = r["cost_buckets"]
+            if not isinstance(cb, dict) \
+                    or any(k not in scorecard.COST_BUCKETS for k in cb) \
+                    or any(not _type_ok(v, "number") or not math.isfinite(v)
+                           or v < 0 for v in cb.values()):
+                row_errors.append(f"{where}: cost_buckets must map buckets "
+                                  "to finite numbers >= 0")
     for (rid, rep), count in sorted(pair_counts.items()):
         if count > 1:
             row_errors.append(f"duplicate row: {rid} repeat {rep} appears "
@@ -1840,7 +2146,15 @@ def validate_scorecard(card) -> list[str]:
                 errors.append(f"missing row: {tid} repeat {rep} (a missing row "
                               "is not a pass)")
     if not row_errors and not any(e.startswith("missing row") for e in errors):
-        if card["summary"] != _summarize_rows(card["rows"]):
+        expected = _summarize_rows(card["rows"])
+        summary = card["summary"]
+        # Pre-v3 cards lack the WP-9018 summary keys; every key they do carry
+        # must still match the rows exactly, and nothing unknown is allowed.
+        missing = [k for k in expected
+                   if k not in summary and k not in _V3_SUMMARY_KEYS]
+        stale = [k for k, v in summary.items()
+                 if k not in expected or expected[k] != v]
+        if missing or stale:
             errors.append("summary does not match the rows")
     return errors
 
