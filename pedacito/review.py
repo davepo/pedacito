@@ -1345,7 +1345,7 @@ def build_page(diffs: list[FileDiff], task: str, model: str, profile: str,
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🍰</text></svg>">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cpath d='M8 20C8 14.5 12.5 10 18 10H31V33H54V46C54 51.5 49.5 56 44 56H18C12.5 56 8 51.5 8 46V20Z' fill='%230284c7'/%3E%3Crect x='37' y='6' width='21' height='21' rx='6' fill='%2334d399'/%3E%3Cpath d='M44.5 12.5L50.5 16.5L44.5 20.5' stroke='%230f172a' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <title>Review &mdash; {html.escape(safety.scrub(task[:60]))}</title>
 <style>{CSS}</style>
 </head>

@@ -291,7 +291,7 @@ def test_favicon_is_the_cake_emoji(gui):
     status, headers, body = gui.req("GET", "/favicon.ico")
     assert status == 200
     assert headers["Content-Type"] == "image/svg+xml"
-    assert b"<svg" in body and "🍰".encode("utf-8") in body
+    assert b"<svg" in body and b"pdc-slice" in body
 
 
 def test_foreign_host_origin_and_non_json_posts_are_refused(gui):
