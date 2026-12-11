@@ -11,9 +11,15 @@
   "theme_color": "#0f172a",
   "icons": [
     {
-      "src": "/favicon.ico",
+      "src": "/static/icons/pedacito.svg",
       "sizes": "any",
       "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/static/icons/pedacito.png",
+      "sizes": "256x256",
+      "type": "image/png",
       "purpose": "any"
     }
   ]

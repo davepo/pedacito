@@ -1,7 +1,7 @@
 🌐 [English](README.md) | **Español**
 
 <p align="center">
-  <img src="pedacito/gui/static/icons/pedacito.png" alt="Pedacito" width="96" />
+  <img src="pedacito/gui/static/icons/pedacito.svg" alt="Pedacito" width="84" />
 </p>
 
 # Pedacito

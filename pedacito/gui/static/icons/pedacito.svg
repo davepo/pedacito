@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="pdc-base" x1="8" y1="10" x2="54" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#0f766e"/>
+    </linearGradient>
+    <linearGradient id="pdc-slice" x1="37" y1="6" x2="58" y2="27" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+  </defs>
+  <path d="M8 20C8 14.477 12.477 10 18 10H31V33H54V46C54 51.523 49.523 56 44 56H18C12.477 56 8 51.523 8 46V20Z" fill="url(#pdc-base)"/>
+  <rect x="16" y="21" width="9" height="4" rx="2" fill="#e0f2fe"/>
+  <rect x="16" y="31" width="11" height="4" rx="2" fill="#bae6fd"/>
+  <rect x="16" y="41" width="26" height="4" rx="2" fill="#99f6e4"/>
+  <rect x="37" y="6" width="21" height="21" rx="6" fill="url(#pdc-slice)"/>
+  <path d="M44.5 12.5L50.5 16.5L44.5 20.5" stroke="#0f172a" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

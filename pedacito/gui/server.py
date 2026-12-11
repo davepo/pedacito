@@ -125,13 +125,21 @@ PREVIEW_STORAGE_SHIM = (
 _HTML_HEAD_RE = re.compile(rb"<head\b[^>]*>", re.IGNORECASE)
 _HTML_DOCTYPE_RE = re.compile(rb"<!doctype[^>]*>", re.IGNORECASE)
 
-# The cake emoji as an SVG favicon. The page declares it as a data: URI, but
-# browsers still probe /favicon.ico on their own; answering with the same SVG
-# keeps the console free of 404s.
+# Pedacito's canonical vector icon served for `/favicon.ico` so browser tabs,
+# the PWA manifest, and the desktop window all share one consistent mark.
+_FAVICON_PATH = STATIC / "icons" / "pedacito.svg"
 FAVICON_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
-    '<text y=".9em" font-size="90">🍰</text></svg>'
-).encode("utf-8")
+    _FAVICON_PATH.read_bytes()
+    if _FAVICON_PATH.is_file()
+    else (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">'
+        '<path d="M8 20C8 14.477 12.477 10 18 10H31V33H54V46C54 51.523 49.523 56 '
+        '44 56H18C12.477 56 8 51.523 8 46V20Z" fill="#0284c7"/>'
+        '<rect x="37" y="6" width="21" height="21" rx="6" fill="#34d399"/>'
+        '<path d="M44.5 12.5L50.5 16.5L44.5 20.5" stroke="#0f172a" '
+        'stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+    ).encode("utf-8")
+)
 
 _SERVER: LocalHTTPServer | None = None
 # The args `run()` was started with, so the post-upgrade Restart button can

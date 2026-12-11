@@ -105,7 +105,7 @@ def test_build_page_renders_clause_badges(tmp_path):
     # the badge is titled with the clause text so a reviewer sees the intent
     assert "Clamp the discount in apply_discount" in page
     # the standalone review page carries the cake favicon too
-    assert 'rel="icon"' in page and "🍰" in page
+    assert 'rel="icon"' in page and "data:image/svg+xml" in page
 
 
 def test_partial_accept_flags_the_unaccepted_clause():
