@@ -117,6 +117,10 @@ def _stop_gui_job(timeout=5):
         except Exception:
             pass
         job.cancelled = True
+        job.active = False
+        done_ev = getattr(job, "done_event", None)
+        if done_ev is not None:
+            done_ev.set()
         thread = job.thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
@@ -177,7 +181,8 @@ def gui(tmp_path, monkeypatch):
     monkeypatch.setenv("PEDACITO_CHECK_FOR_UPDATES", "false")
     _reset_gui_state(tmp_path)
     srv = server.create_server(0)
-    thread = threading.Thread(target=srv.serve_forever, daemon=True,
+    thread = threading.Thread(target=srv.serve_forever,
+                              kwargs={"poll_interval": 0.02}, daemon=True,
                               name=GUI_THREAD_PREFIX + "server")
     thread.start()
     core.install_runner()
@@ -186,6 +191,11 @@ def gui(tmp_path, monkeypatch):
     c.tmp = tmp_path
     yield c
     core.STATE.bus.close()
+    for sess in list(getattr(core.REGISTRY, "_sessions", {}).values()):
+        try:
+            sess.bus.close()
+        except Exception:
+            pass
     srv.shutdown()
     srv.server_close()
     core.uninstall_runner()

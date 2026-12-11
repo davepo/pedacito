@@ -618,6 +618,10 @@ def resolve_checked(host: str, allowed_hosts=()) -> tuple[str, list[str]]:
                     "address; web tools refuse it (SSRF guard) unless the "
                     "host is named explicitly in fetch_allowed_hosts"), []
         return "", [host]
+    if is_private_host(host) and not host_named_explicitly(host, named):
+        return (f"{host} is a loopback/link-local/private-network "
+                "address; web tools refuse it (SSRF guard) unless the "
+                "host is named explicitly in fetch_allowed_hosts"), []
     try:
         infos = socket.getaddrinfo(host, None)
     except (OSError, ValueError) as exc:

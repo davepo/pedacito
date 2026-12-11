@@ -644,6 +644,7 @@ class Job:
         # Instant stream cancellation: Stop sets this token, and the LLM
         # client checks it on every SSE line (and closes the live socket).
         self.cancel_event = threading.Event()
+        self.done_event = threading.Event()
         self.stop_reason = ""
         # Live streaming buffer for the Activity drawer. `llm_stream` events
         # append deltas here; /api/state carries the snapshot on every poll.
@@ -2174,6 +2175,7 @@ class State:
     def end_job(self, job: Job, error: str = "") -> None:
         with self.lock:
             job.active = False
+            job.done_event.set()
             if self.job is not job:
                 return
             self.llm_call = {}      # no request outlives its job's indicator
@@ -2233,6 +2235,7 @@ class State:
             root = self.root
             self.job = None
             job.active = False
+            job.done_event.set()
             self.llm_call = {}
             self.last_job_error = reason or "Stopped by user (worker detached)."
             self.last_job_done = False

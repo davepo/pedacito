@@ -206,7 +206,12 @@ def _watch_stall(job: Job, target_state) -> None:
     noted = ""
     was_waiting = False
     while job.active:
-        time.sleep(_STALL_POLL_S)
+        done_ev = getattr(job, "done_event", None)
+        if done_ev is not None:
+            if done_ev.wait(_STALL_POLL_S):
+                break
+        else:
+            time.sleep(_STALL_POLL_S)
         if not job.active:
             break
         cancelled_at = float(getattr(job, "cancelled_at", 0.0) or 0.0)

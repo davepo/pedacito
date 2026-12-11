@@ -56,10 +56,10 @@ def test_every_config_field_has_a_live_consumer_outside_schema():
     field_names = [f.name for f in dataclasses.fields(Config)]
     blob = "\n".join(p.read_text(encoding="utf-8", errors="replace")
                      for p in _production_sources())
+    identifiers = set(re.findall(r"\b\w+\b", blob))
     orphans = [
         n for n in field_names
-        if n not in _CONFIG_METADATA_ALLOWLIST
-        and not re.search(r"\b" + re.escape(n) + r"\b", blob)
+        if n not in _CONFIG_METADATA_ALLOWLIST and n not in identifiers
     ]
     assert not orphans, f"orphaned Config fields (no consumer): {orphans}"
 
