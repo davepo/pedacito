@@ -897,7 +897,9 @@ def stop_job(force: bool = False) -> bool:
             client.cancel()
     except (OSError, RuntimeError, ValueError, AttributeError) as exc:
         logger.debug("Client cancellation failed: %s", exc)
-    STATE.cancel_waiters("Stopped by user")
+    cancel_waiters = getattr(STATE, "cancel_waiters", None)
+    if callable(cancel_waiters):
+        cancel_waiters("Stopped by user")
     STATE.bus.publish("job", job=job.id, state="stopping", kind=job.kind,
                       reason=job.stop_reason)
     return True

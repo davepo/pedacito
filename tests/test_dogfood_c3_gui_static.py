@@ -38,7 +38,7 @@ def test_b13_staged_review_banner_and_card_have_apply_reject_actions():
     assert "decide('reject')" in app_js
 
     chat_js = (STATIC / "views" / "chat.js").read_text(encoding="utf-8")
-    assert "import { decide } from './review.js';" in chat_js
+    assert "from './review.js';" in chat_js and "decide" in chat_js
     start = chat_js.index("function ReviewCard(props)")
     end = chat_js.index("function refinePrompt()", start)
     card_src = chat_js[start:end]

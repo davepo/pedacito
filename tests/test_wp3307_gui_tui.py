@@ -400,7 +400,10 @@ def test_gui_server_catches_client_disconnect_silently(capsys):
 
 def test_settings_profiles_list_has_ellipsis_title_and_score_chip():
     sjs = SETTINGS_JS.read_text(encoding="utf-8")
-    css = APP_CSS.read_text(encoding="utf-8")
+    css = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in ([APP_CSS] + sorted((APP_CSS.parent / "styles").glob("*.css")))
+    )
     assert "pname grow" in sjs
     assert "title: n + model" in sjs
     assert "scoreChip" in sjs

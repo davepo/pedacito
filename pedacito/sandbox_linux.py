@@ -145,6 +145,7 @@ class _LandlockPathBeneathAttr(ctypes.Structure):
     """`struct landlock_path_beneath_attr` -- packed, 12 bytes, no reserved
     field (the Linux UAPI packs it with `__attribute__((packed))`)."""
 
+    _layout_ = "ms"
     _pack_ = 1
     _fields_ = [("allowed_access", ctypes.c_uint64),
                 ("parent_fd", ctypes.c_int32)]

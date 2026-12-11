@@ -413,12 +413,14 @@ def test_configured_local_servers_passes_provider_to_is_local_url(monkeypatch):
 
 def test_hardware_memory_linux_sysfs_shape(tmp_path):
     meminfo = tmp_path / "meminfo"
-    meminfo.write_text("MemTotal:       16777216 kB\nMemAvailable:    4194304 kB\n")
+    meminfo.write_text(
+        "MemTotal:       16777216 kB\nMemAvailable:    4194304 kB\n",
+        encoding="utf-8")
     drm = tmp_path / "drm"
     dev = drm / "card0" / "device"
     dev.mkdir(parents=True)
-    (dev / "mem_info_vram_total").write_text(str(8 * GIB))
-    (dev / "mem_info_vram_used").write_text(str(2 * GIB))
+    (dev / "mem_info_vram_total").write_text(str(8 * GIB), encoding="utf-8")
+    (dev / "mem_info_vram_used").write_text(str(2 * GIB), encoding="utf-8")
     mem = servers.get_hardware_memory(meminfo_path=meminfo, drm_root=drm)
     assert mem["ram"]["total_gb"] == 16.0
     assert mem["ram"]["available_gb"] == 4.0
@@ -466,14 +468,16 @@ def _patch_default_paths(monkeypatch, tmp_path):
 
 def test_hardware_memory_linux_combines_drm_and_nvidia_smi(monkeypatch, tmp_path):
     meminfo, drm = _patch_default_paths(monkeypatch, tmp_path)
-    meminfo.write_text("MemTotal:       16777216 kB\nMemAvailable:    8388608 kB\n")
+    meminfo.write_text(
+        "MemTotal:       16777216 kB\nMemAvailable:    8388608 kB\n",
+        encoding="utf-8")
     amd = drm / "card0" / "device"
     amd.mkdir(parents=True)
-    (amd / "mem_info_vram_total").write_text(str(8 * GIB))
-    (amd / "mem_info_vram_used").write_text(str(1 * GIB))
+    (amd / "mem_info_vram_total").write_text(str(8 * GIB), encoding="utf-8")
+    (amd / "mem_info_vram_used").write_text(str(1 * GIB), encoding="utf-8")
     nvidia = drm / "card1" / "device"
     nvidia.mkdir(parents=True)
-    (nvidia / "vendor").write_text("0x10de")     # NVIDIA node, no amdgpu counters
+    (nvidia / "vendor").write_text("0x10de", encoding="utf-8")     # NVIDIA node, no amdgpu counters
     monkeypatch.setattr(servers, "_nvidia_smi_cards", lambda: [
         {"card": "nvidia0", "total_gb": 24.0, "used_gb": 1.0, "percent": 4.2}])
     mem = servers.get_hardware_memory()
@@ -784,11 +788,11 @@ def test_partial_cached_snapshot_loads_offline_and_retries(monkeypatch, tmp_path
 
     snap = hub / "models--test-org--partial" / "snapshots" / "abc123"
     snap.mkdir(parents=True)
-    (snap / "config.json").write_text("{}")
+    (snap / "config.json").write_text("{}", encoding="utf-8")
     (snap / "model.safetensors").write_bytes(b"weights")
     refs = snap.parent.parent / "refs"
     refs.mkdir()
-    (refs / "main").write_text("abc123")
+    (refs / "main").write_text("abc123", encoding="utf-8")
 
     # No reset(): the offline miss retries because the environment changed.
     second = router.route_chat("implement this feature")

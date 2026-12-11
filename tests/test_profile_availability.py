@@ -217,7 +217,7 @@ def test_profile_select_disables_unavailable_and_offline_options():
     assert "setInterval(loadServers, 15000)" in badge
 
     block = src[src.index("function ProfileSelect"):
-                src.index("\n// ------------------------------------------------- calibration",
+                src.index("\nfunction ThinkingSelect",
                           src.index("function ProfileSelect"))]
     assert "S.profile_availability" in block
     assert "state === 'unavailable'" in block

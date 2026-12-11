@@ -361,7 +361,10 @@ def _config(args) -> Config:
     # in milliseconds), and every step is wrapped so it can never break a run.
     # The card is re-applied afterwards so auto_fit sees the measured speeds.
     cmd_name = getattr(args, "cmd", "")
+    modality = str(getattr(cfg, "modality", "") or "").strip().lower()
     if (cmd_name in _MODEL_RUN_COMMANDS
+            and cmd_name != "calibrate"
+            and modality != "image"
             and not offline_static
             and bool(getattr(cfg, "auto_micro_calibrate", True))
             and _local_endpoint(cfg)):
@@ -746,16 +749,30 @@ _SKILL_ACTIONS = ("list", "show", "add", "create", "draft", "rm", "delete",
                   "doctor")
 
 
+_SYNC_ORIGINALS: dict[str, object] = {}
+
+
 def _sync_cli_overrides(target_globals: dict) -> None:
     package = sys.modules.get("pedacito.cli")
     if package is None:
         return
     names = ("LLMClient", "_get_index", "USER_CONFIG", "load_config",
              "auto_fit", "_ask", "_scan_hosted", "_scan_calibrate")
-    for namespace in (globals(), target_globals):
-        for name in names:
-            if name in vars(package):
-                namespace[name] = vars(package)[name]
+    pkg_vars = vars(package)
+    for name in names:
+        if name not in _SYNC_ORIGINALS and name in globals():
+            _SYNC_ORIGINALS[name] = globals()[name]
+        if name not in pkg_vars:
+            continue
+        pkg_val = pkg_vars[name]
+        orig = _SYNC_ORIGINALS.get(name)
+        for namespace in (globals(), target_globals):
+            cur = namespace.get(name)
+            # Only push package -> submodule when the package carries a real
+            # override (not a stale copy of the default) OR the target hasn't
+            # been monkeypatched directly on the submodule.
+            if pkg_val is not orig or cur is orig or cur is None:
+                namespace[name] = pkg_val
 
 
 def forward_handlers(namespace: dict, names: list[str]) -> None:
