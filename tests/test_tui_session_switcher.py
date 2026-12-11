@@ -172,7 +172,9 @@ def test_overlay_renders_attention_badges_and_the_filter_line(tmp_path):
     session._session_ui_state["beta"] = {"title": "Beta docs", "attention": "failed"}
     session._session_ui_state["gamma"] = {
         "title": "Gamma", "attention": "waiting_permission"}
-    session._running = True
+    # TUI-04 (WP-9015): the badge reflects an active task (`_task_running`),
+    # not the session-lifetime `_running` flag.
+    session._task_running = True
     try:
         session.handle_key("CTRL_K")
         frame = session.render_frame(width=110, height=30)
@@ -182,7 +184,7 @@ def test_overlay_renders_attention_badges_and_the_filter_line(tmp_path):
         assert "[running]" in frame
         assert len(frame.split("\n")) == 30
     finally:
-        session._running = False
+        session._task_running = False
         session.close()
 
 

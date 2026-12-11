@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import codecs
+import contextlib
 import json
 import os
 import signal
@@ -47,6 +48,54 @@ class _TuiSignalExit(SystemExit):
     def __init__(self, signum: int):
         self.signum = int(signum or 0)
         super().__init__(128 + self.signum)
+
+
+class _WorkerStreamCapture:
+    """A `sys.stdout`/`sys.stderr` stand-in that routes stray worker-thread
+    writes into the TUI activity log instead of scribbling over the alternate
+    screen (TUI-03). The TUI's own output uses `self.stdout` (the original
+    stream), so only worker prints are captured."""
+
+    def __init__(self, session, name: str):
+        self._session = session
+        self._name = name
+
+    @property
+    def encoding(self):
+        stream = getattr(sys, "__stdout__", None)
+        return str(getattr(stream, "encoding", None) or "utf-8")
+
+    def write(self, text) -> int:
+        if text:
+            try:
+                self._session._capture_stream(self._name, text)
+            except Exception:
+                pass
+        return len(text or "")
+
+    def writelines(self, lines) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return False
+
+    def fileno(self):
+        raise OSError("stream is captured by the TUI")
+
+
+@contextlib.contextmanager
+def _null_context():
+    yield
 
 
 def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
@@ -126,12 +175,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self.width = int(width) if width else None
         self._pinned_width = self.width
         self.height = int(height) if height else None
+        self._size_pinned = bool(self.width and self.height)
         self.screen_reader = (screen_reader_requested(self.cfg)
                               if screen_reader is None else bool(screen_reader))
-        if self.screen_reader:
-            # Line-based input keeps the terminal in cooked mode: no alternate
-            # screen, raw keys or cursor movement for a screen reader to read.
-            headless = True
         if headless is None:
             headless = not _isatty(self.stdin)
         self.headless = bool(headless) or not _isatty(self.stdin)
@@ -168,6 +214,13 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self.picker_index = 0
         self._picker_dismissed_at: int | None = None
         self._picker_candidates_cache: tuple[float, list[dict]] | None = None
+        # Inline `/` slash-command popup (F-01): filtered live as the user
+        # types `/...`, including custom `.pedacito/commands/*.md` templates.
+        self.slash_popup_open = False
+        self.slash_popup_query = ""
+        self.slash_popup_items: list[str] = []
+        self.slash_popup_index = 0
+        self._slash_cmds_cache: tuple[float, list[str]] | None = None
         self._current_task_text = ""
         self._tests_not_run_flag = False
         self._tests_ran_flag = False
@@ -213,10 +266,52 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # "[thinking... 412 tok | 38.4 tok/s]".
         self._stream_status = ""
         self._stream_phase = ""
+        # TUI-03: live streaming buffers — delta_content renders into the
+        # active assistant entry, delta_reasoning into a collapsible block.
+        self._live_content = ""
+        self._live_reasoning = ""
+        self._live_active = False
+        self._live_reasoning_expanded = False
         self._dirty = True
         self._quit = False
         self._closed = False
         self._running = False
+        # TUI-01: a task is actively running on the worker thread (distinct
+        # from `_running`, which is the session lifetime flag). While true the
+        # main loop pumps redraws, steering, and Esc/Ctrl+C cancellation.
+        self._task_running = False
+        self._task_thread: threading.Thread | None = None
+        self._task_holder: dict | None = None
+        self._task_on_done = None
+        # Mid-run steering queue (cfg._steer) and clarifying questions
+        # (cfg._ask_user), installed per-run on `self.cfg`.
+        self._steer_q = None
+        self._ask_seq = 0
+        # Per-run cancellation token (shared with the bound SessionContext and
+        # the client) and the active run context for subprocess termination.
+        self._cancel_event: threading.Event | None = None
+        self._run_ctx = None
+        # Worker stream capture (TUI-03): active only while a task runs.
+        self._stream_capture_active = False
+        self._prev_stdout = None
+        self._prev_stderr = None
+        # Live hardware snapshot cache (ARCH-27 footer).
+        self._hw_mem: dict | None = None
+        self._hw_mem_ts = 0.0
+        # Ctrl+C double-press state (TUI-02).
+        self._last_ctrl_c = 0.0
+        self._sigint_pending = False
+        # Worker -> main-loop modal prompt (permission or clarifying question).
+        # The worker never reads stdin: it signals `_modal_ready` and waits on
+        # `_modal_done`, and the main loop collects the answer (SEC-04).
+        self._modal_question = ""
+        self._modal_kind = "text"
+        self._modal_choices: tuple = ()
+        self._modal_answer = ""
+        self._modal_ready = threading.Event()
+        self._modal_done = threading.Event()
+        # SIGWINCH / dynamic resize flag, set by the POSIX handler.
+        self._resized = False
         self._write_lock = threading.RLock()
         self._input_lock = threading.Lock()
         # Per-prompt cancel flag: set when the main loop catches Ctrl+C during a
@@ -314,13 +409,20 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
 
     @property
     def interactive(self) -> bool:
-        return not self.headless
+        return not getattr(self, "headless", False)
 
     def _size(self) -> tuple[int, int]:
-        if self.width and self.height:
-            return self.width, self.height
+        # An explicit size (constructor width+height or set_size) stays fixed
+        # for byte-for-byte deterministic frames (tests/headless). Otherwise
+        # the live terminal is re-queried every call, so a SIGWINCH resize or
+        # any dynamic change is honoured instead of freezing at the frame-1
+        # size (TUI-04). `getattr` tolerates `object.__new__` test sessions.
+        width = getattr(self, "width", None)
+        height = getattr(self, "height", None)
+        if width and height:
+            return width, height
         columns, lines = _screen_size()
-        return self.width or columns, self.height or lines
+        return width or columns, height or lines
 
     def set_size(self, width: int, height: int) -> None:
         """Pin the frame size (tests) or nudge it after a resize event."""
@@ -342,6 +444,15 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         if not color:
             return text
         return themes_mod.style_text(text, fg=color, bold=bold)
+
+    def _tt(self, key: str, default: str, **kwargs) -> str:
+        """`i18n.t(key)` with a clear English fallback: when the catalog has
+        not yet synced `key`, the English `default` is returned instead of the
+        raw key (TUI-07)."""
+        text = i18n.t(key, lang=self.lang, **kwargs)
+        if text == key:
+            return default.format(**kwargs) if kwargs else default
+        return text
 
     def _reload_theme(self) -> None:
         try:
@@ -501,11 +612,21 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             return
         kind = str(kind or "")
         if kind == "llm_stream":
-            # Throttled live deltas: keep one compact status line instead of
-            # appending every token to the transcript (which would flood it).
+            # TUI-03: stream `delta_content` live into the active assistant
+            # entry and accumulate `delta_reasoning` into a collapsible live
+            # reasoning block (Ctrl+O / /think-view), instead of discarding both.
             phase = str(fields.get("phase") or "")
             tokens = _as_int(fields.get("tokens_so_far"))
             speed = _as_float(fields.get("tok_per_sec"))
+            d_reasoning = str(fields.get("delta_reasoning") or "")
+            d_content = str(fields.get("delta_content") or "")
+            if d_reasoning:
+                self._live_reasoning = (
+                    self._live_reasoning + d_reasoning)[-40000:]
+            if d_content:
+                self._live_content = (self._live_content + d_content)[-40000:]
+            if d_reasoning or d_content:
+                self._live_active = True
             label = "thinking..." if phase == "reasoning" else "generating..."
             self._stream_phase = phase
             self._stream_status = f"[{label} {tokens} tok | {speed:.1f} tok/s]"
@@ -514,6 +635,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         if kind == "llm_start":
             self._stream_status = ""
             self._stream_phase = ""
+            self._live_content = ""
+            self._live_reasoning = ""
+            self._live_active = False
+            self._live_reasoning_expanded = False
             provider = str(fields.get("provider") or "")
             model = str(fields.get("model") or "")
             label = (f"{provider}/{model}" if provider and model
@@ -806,6 +931,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         key = str(info.get("key") or category)
         target_path = str(info.get("target_path") or "")
         diff_preview = str(info.get("diff_preview") or "")
+        setting_key = str(info.get("setting_key") or "")
         always_allow_blocked = bool(info.get("always_allow_blocked"))
         always_allow_block_reason = str(
             info.get("always_allow_block_reason") or "")
@@ -883,10 +1009,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                         ext_blocked = True
                         break
             target_shown = target_path or key or detail
-            self._append(f"Target: {target_shown}", "activity")
+            self._append(self._tt("tui.perm.target", "Target: {target}",
+                                  target=target_shown), "activity")
             if diff_preview:
                 diff_lines = diff_preview.splitlines()
-                max_diff_lines = 24
+                max_diff_lines = 200
                 if len(diff_lines) > max_diff_lines:
                     shown_diff = "\n".join(diff_lines[:max_diff_lines]) + (
                         f"\n... ({len(diff_lines) - max_diff_lines} more lines)")
@@ -895,40 +1022,75 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 self._append(shown_diff, "diff")
             if ext_blocked:
                 why_blk = always_allow_block_reason or "protected host path"
-                self._append(f"Always Allow blocked: {why_blk}", "warn")
-                opts = "[y] Allow This Edit / [n] Deny"
+                self._append(self._tt("tui.perm.blocked",
+                                      "Always Allow blocked: {why}",
+                                      why=why_blk), "warn")
+                opts = self._tt("tui.perm.opts_external_blocked",
+                                "[y] Allow This Edit / [n] Deny")
             else:
-                opts = ("[y] Allow This Edit / [s] Allow Folder for Session / "
-                        "[w] Always Allow Folder / [n] Deny")
-            banner = (f"[Permission Required: {category} ({label}) "
-                      f"\u2014 {target_shown[:160]}] {allow_cue} ({opts}):")
+                opts = self._tt(
+                    "tui.perm.opts_external",
+                    "[y] Allow This Edit / [s] Allow Folder for Session / "
+                    "[w] Always Allow Folder / [n] Deny")
+            banner = self._tt(
+                "tui.perm.banner",
+                "[Permission Required: {category} ({label}) \u2014 "
+                "{detail}] {cue} ({opts}):",
+                category=category, label=label,
+                detail=target_shown[:160], cue=allow_cue, opts=opts)
         elif category == security.CAT_LOCAL_SERVICE:
             ports_text = (", ".join(f"localhost:{p}" for p in service_ports)
                           if service_ports else "(none)")
             cli_text = service_cli or "(port-only)"
             self._append(
-                f"Local Service CLI: {cli_text} | Loopback ports: {ports_text}",
+                self._tt("tui.perm.local_service",
+                         "Local Service CLI: {cli} | Loopback ports: {ports}",
+                         cli=cli_text, ports=ports_text),
                 "activity")
-            opts = "[y] Allow Once / [s] Allow for Session / [n] Deny"
-            banner = (f"[Permission Required: {category} ({label}) "
-                      f"\u2014 {detail[:160]}] {allow_cue} ({opts}):")
+            opts = self._tt("tui.perm.opts_local_service",
+                            "[y] Allow Once / [s] Allow for Session / [n] Deny")
+            banner = self._tt(
+                "tui.perm.banner",
+                "[Permission Required: {category} ({label}) \u2014 "
+                "{detail}] {cue} ({opts}):",
+                category=category, label=label,
+                detail=detail[:160], cue=allow_cue, opts=opts)
         else:
-            opts = "y = once / a = session / n = deny"
+            opts = self._tt("tui.perm.opts_general",
+                            "y = once / s = session / a = always / n = deny")
             if pattern:
                 opts += " / " + i18n.t("tui.perm.allow_project", lang=self.lang,
                                        pattern=pattern)
-            banner = (f"[Permission Required: {category} ({label}) "
-                      f"\u2014 {detail[:160]}] {allow_cue} ({opts}):")
+            banner = self._tt(
+                "tui.perm.banner",
+                "[Permission Required: {category} ({label}) \u2014 "
+                "{detail}] {cue} ({opts}):",
+                category=category, label=label,
+                detail=detail[:160], cue=allow_cue, opts=opts)
+        # TUI-05: single-key responses (y/s/p/a/w/n) with Esc to deny, without
+        # wiping the unsent draft. Interactive prompts run through the main
+        # loop's modal reader (SEC-04); headless keeps the scripted line read.
+        if category == security.CAT_EXTERNAL_WRITE:
+            choices = ("y", "n") if ext_blocked else ("y", "s", "w", "n")
+        elif category == security.CAT_LOCAL_SERVICE:
+            choices = ("y", "s", "n")
+        else:
+            choices = ("y", "s", "a", "n") + (("p",) if pattern else ())
         self._set_banner(banner)
         self._append(banner, "activity")
         self._redraw(force=True)
+        # F-12: ring the attention bell when a permission prompt awaits.
+        ring = getattr(self, "_ring_bell", None)
+        if callable(ring):
+            ring()
         self._perm_waiting = True
         try:
-            answer = self._read_answer_line()
+            if self.interactive and not self.screen_reader:
+                answer = self._await_tui_answer(banner, single=True, choices=choices)
+            else:
+                answer = self._read_answer_line()
         finally:
             self._perm_waiting = False
-        self.input_buf = ""
-        self.cursor_pos = 0
         self._set_banner("")
         text = (answer or "").strip().lower()
         first = text.split()[0] if text else "n"
@@ -990,7 +1152,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._append("permission: allowed once", "receipt")
             self._dirty = True
             return True, f"Allowed once ({label})."
-        if first in ("a", "all", "always", "session"):
+        if first in ("s", "session"):
             self._session_allows.add(key)
             # External-read grants are scoped to the specific resolved
             # directory key -- never a `external_read:*` wildcard that would
@@ -1001,6 +1163,18 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._append("permission: allowed for this session", "receipt")
             self._dirty = True
             return True, f"Allowed for this session ({label})."
+        if first in ("a", "all", "always"):
+            # TUI-05: "Always Allow" honours `setting_key` (and the category
+            # fallback table), flipping the config knob so the tool is
+            # standalone-configurable from then on (GUI parity), plus a session
+            # allow so this run never re-asks.
+            self._session_allows.add(key)
+            if category != security.CAT_EXTERNAL_READ:
+                self._session_allows.add(f"{category}:*")
+            self._apply_always_allow(category, key, setting_key)
+            self._append("permission: always allowed", "receipt")
+            self._dirty = True
+            return True, f"Always allowed ({label})."
         if first in ("p", "project") and pattern:
             from .. import config as config_mod
             norm = security.normalize_project_root(root)
@@ -1024,6 +1198,37 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._append("permission: denied", "receipt")
         self._dirty = True
         return False, security.DENIED_MESSAGE
+
+    def _apply_always_allow(self, category: str, key: str,
+                            setting_key: str = "") -> None:
+        """Flip the matching config knob for an "Always Allow" decision (the
+        GUI's `_always_allow`, in-memory on the live config + persisted to the
+        user config when a knob exists). A request may name its own knob via
+        `setting_key`; otherwise the category table applies."""
+        setting = setting_key or {
+            security.CAT_WEB: "allow_fetch",
+            security.CAT_SHELL: "allow_shell",
+            security.CAT_PACKAGE_INSTALL: "auto_install_deps",
+            security.CAT_TEST_EXECUTION: "enable_run_test_in_gather",
+        }.get(category)
+        if not setting:
+            return
+        cfg = self.cfg
+        try:
+            setattr(cfg, setting, True)
+            try:
+                cfg.sources[setting] = "tui always allow"
+            except Exception:
+                pass
+        except (TypeError, AttributeError):
+            return
+        if category == security.CAT_WEB and key:
+            hosts = tuple(getattr(cfg, "fetch_allowed_hosts", ()) or ())
+            if "*" not in hosts and key not in hosts:
+                try:
+                    cfg.fetch_allowed_hosts = tuple(hosts) + (key,)
+                except Exception:
+                    pass
 
     # --- backend -----------------------------------------------------------
     def _ensure_client(self):
@@ -1112,53 +1317,389 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             pass
 
     # --- task worker -------------------------------------------------------
-    def _run_in_worker(self, work) -> dict:
-        holder: dict = {"result": None, "error": None, "telemetry": {}}
+    def _install_run_runtime(self) -> None:
+        """Wire the per-run cancellation, steering and clarifying-question
+        hooks onto `self.cfg`, and stop raw streamed tokens from scribbling
+        over the alternate screen (TUI-01 / TUI-03).
+
+        The same `threading.Event` is shared by `cfg._cancel_event`, the
+        client's token and the bound SessionContext, so Esc/Ctrl+C reaches the
+        loop's between-step check AND any in-flight child subprocess.
+        """
+        import queue
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+        try:
+            self.cfg._cancel_event = cancel_event
+        except Exception:
+            pass
+        if self.client is not None:
+            setter = getattr(self.client, "set_cancel_event", None)
+            if callable(setter):
+                try:
+                    setter(cancel_event)
+                except Exception:
+                    pass
+            # Never echo streamed tokens to the real stdout while the
+            # split-screen alt-buffer is active (the transcript renders them).
+            try:
+                self.client.echo_stream = False
+            except Exception:
+                pass
+        # Mid-run steering: lines typed while the task runs are queued and
+        # delivered at the next step boundary (loop/steering).
+        if self.interactive:
+            self._steer_q = queue.Queue()
+            try:
+                self.cfg._steer = self._steer_q
+            except Exception:
+                pass
+            try:
+                self.cfg._ask_user = self._ask_user_in_tui
+            except Exception:
+                pass
+        else:
+            self._steer_q = None
+
+    def _run_in_worker(self, work, on_done=None) -> dict:
+        """Run `work` on the `pdc-tui-task` worker thread.
+
+        Interactive: non-blocking — start the worker and return immediately
+        with a placeholder holder. The main loop (`_run_interactive`) polls
+        `_poll_task()`, pumping live redraws, steering, scrolling, Ctrl+O,
+        Ctrl+K, `/btw` and Esc/Ctrl+C cancellation until the worker finishes,
+        then runs `on_done(holder)` in the main thread (TUI-01).
+
+        Headless/scripted: a deterministic blocking join, unchanged.
+        """
+        holder: dict = {"result": None, "error": None, "telemetry": {},
+                        "done": False, "cancelled": False}
         self._perm_cancel.clear()
+        self._install_run_runtime()
         self._start_watcher()
+        self._install_stream_capture()
 
         def runner():
-            # One run-scoped collector per task: every LLM call folds into it
-            # (events.note_call) so the closing aggregate covers exactly this
-            # run, never a previous one.
             events_mod.begin_run()
             try:
-                holder["result"] = work()
+                with self._run_session_context():
+                    holder["result"] = work()
+            except KeyboardInterrupt:
+                holder["cancelled"] = True
+                holder["error"] = KeyboardInterrupt()
             except BaseException as exc:          # shown, never silently lost
                 holder["error"] = exc
             finally:
                 holder["telemetry"] = events_mod.end_run()
+                holder["done"] = True
 
         thread = threading.Thread(target=runner, name="pdc-tui-task",
                                   daemon=True)
+        self._task_thread = thread
+        self._task_holder = holder
+        self._task_on_done = on_done
+        self._task_running = True
+        self._dirty = True
         thread.start()
-        try:
+        if not self.interactive:
             thread.join()
-        except KeyboardInterrupt:
-            # Signal any in-flight permission prompt to abandon its stdin read,
-            # then wait briefly for the worker to leave `_read_answer_line()` so
-            # it never competes with `_run_interactive()` for the tty or
-            # approves a cancelled tool call (SEC-04).
-            self._perm_cancel.set()
-            cancel = getattr(self.client, "cancel", None)
+            self._finish_task(holder)
+        return holder
+
+    def _dispatch_task(self, work, on_done) -> None:
+        """Start `work` and arrange `on_done(holder)` on completion.
+
+        The real `_run_in_worker` runs `on_done` from `_finish_task` (in the
+        main loop for interactive, synchronously for headless). Tests that
+        stub `_run_in_worker` down to a 1-arg callable returning a holder are
+        detected by identity, so the continuation still runs exactly once —
+        never a double execution."""
+        runner = self._run_in_worker
+        real = getattr(type(self), "_run_in_worker", None)
+        if getattr(runner, "__func__", None) is real:
+            runner(work, on_done=on_done)
+        else:
+            holder = runner(work)
+            on_done(holder)
+
+    def _run_session_context(self):
+        """Bind a minimal SessionContext around the worker's run so child
+        subprocesses (`tools/execution._session_cancel_event`) and the
+        client's cancel check share the same token. The TUI permission broker
+        stays the process-global hook (`permission_broker=None`)."""
+        try:
+            from .. import session_ctx
+        except Exception:
+            return _null_context()
+        ctx = session_ctx.SessionContext(
+            root=self.root, cfg=self.cfg, client=self.client,
+            permission_broker=None)
+        try:
+            ctx.cancel_event = self._cancel_event
+        except Exception:
+            pass
+        self._run_ctx = ctx
+        return session_ctx.use_session(ctx)
+
+    # --- stream capture (TUI-03) ------------------------------------------
+    def _install_stream_capture(self) -> None:
+        if not self.interactive or self._stream_capture_active:
+            return
+        self._stream_capture_active = True
+        self._prev_stdout = sys.stdout
+        self._prev_stderr = sys.stderr
+        sys.stdout = _WorkerStreamCapture(self, "stdout")
+        sys.stderr = _WorkerStreamCapture(self, "stderr")
+
+    def _restore_stream_capture(self) -> None:
+        if not getattr(self, "_stream_capture_active", False):
+            return
+        self._stream_capture_active = False
+        if sys.stdout is not self._prev_stdout and getattr(self, "_prev_stdout", None) is not None:
+            sys.stdout = self._prev_stdout
+        if sys.stderr is not self._prev_stderr and getattr(self, "_prev_stderr", None) is not None:
+            sys.stderr = self._prev_stderr
+
+    def _capture_stream(self, name: str, text: str) -> None:
+        text = str(text or "")
+        for line in text.splitlines():
+            if line.strip():
+                self.activity.append(f"[{name}] {line}")
+        if len(self.activity) > 200:
+            del self.activity[:-200]
+        self._dirty = True
+
+    # --- cancellation (TUI-01 / TUI-02) ------------------------------------
+    def _terminate_active_procs(self) -> None:
+        """Terminate any bound session's child subprocesses/resources."""
+        ctx = getattr(self, "_run_ctx", None)
+        if ctx is None:
+            return
+        cancel = getattr(ctx, "cancel", None)
+        if callable(cancel):
+            try:
+                cancel("tui cancel")
+            except Exception:
+                pass
+
+    def _cancel_task(self) -> None:
+        """Cleanly cancel the running task: flag the loop, close the live
+        stream, deny pending prompts and terminate child subprocesses —
+        never the TUI session itself."""
+        cancel_event = getattr(self, "_cancel_event", None)
+        if cancel_event is not None:
+            try:
+                cancel_event.set()
+            except Exception:
+                pass
+        client = self.client
+        if client is not None:
+            cancel = getattr(client, "cancel", None)
             try:
                 if callable(cancel):
                     cancel()
             except Exception:
                 pass
+        self._perm_cancel.set()
+        self._terminate_active_procs()
+        self._stream_status = "cancelling..."
+        self._stream_phase = ""
+        self._append("cancelling the running task (the session stays open)",
+                     "system")
+        self._dirty = True
+
+    def _finish_task(self, holder: dict) -> None:
+        """Main-thread finalizer: fold the worker's telemetry, stop the
+        watcher, restore streams, then run the command's on_done hook."""
+        self._stream_status = ""
+        self._stream_phase = ""
+        self._poll_events(force=True)
+        self._stop_watcher()
+        self._restore_stream_capture()
+        self._sync_telemetry()
+        on_done = self._task_on_done
+        self._task_thread = None
+        self._task_holder = None
+        self._task_on_done = None
+        self._task_running = False
+        self._run_ctx = None
+        self._live_active = False
+        self._live_content = ""
+        self._live_reasoning = ""
+        try:
+            if self.cfg is not None:
+                self.cfg.__dict__.pop("_steer", None)
+                self.cfg.__dict__.pop("_ask_user", None)
+                self.cfg.__dict__.pop("_cancel_event", None)
+        except Exception:
+            pass
+        if on_done is not None:
+            on_done(holder)
+
+    def _poll_task(self) -> None:
+        """Main-loop tick while a task runs: pump live redraws and, when the
+        worker finishes, run the finalizer. Also services a pending modal."""
+        thread = self._task_thread
+        if thread is None or not self._task_running:
+            return
+        self._idle_tick()
+        if not thread.is_alive():
+            holder = self._task_holder or {"result": None, "error": None,
+                                           "telemetry": {}, "done": True,
+                                           "cancelled": False}
+            self._finish_task(holder)
+
+    def _steer_line(self, line: str) -> None:
+        """Queue one typed line as a mid-run steering note (TUI-01)."""
+        q = getattr(self, "_steer_q", None)
+        if q is None:
             try:
-                thread.join(timeout=0.5)
+                q = getattr(self.cfg, "_steer", None)
+            except Exception:
+                q = None
+        if q is not None:
+            try:
+                q.put(line[:500])
             except Exception:
                 pass
-            self._append("cancelled (the session stays open)", "error")
-            holder["error"] = KeyboardInterrupt()
+        self._append(f"\u00bb steering note queued: {line}", "system")
+        self._dirty = True
+
+    def _ask_user_in_tui(self, text: str) -> str:
+        """`cfg._ask_user`, called from the worker thread: signal the main loop
+        to show an in-TUI prompt banner and block until it answers (bounded).
+        Accessible screen-reader mode uses a synchronous cooked line read
+        (the main loop is not reading stdin while the task runs)."""
+        if self.screen_reader:
+            try:
+                self._append(f"? {text}", "activity")
+                self._redraw(force=True)
+                line = self._readline()
+                return "" if line is None else str(line).strip()
+            except Exception:
+                return ""
+        self._ask_seq += 1
+        seq = self._ask_seq
+        self._modal_question = text
+        self._modal_kind = "text"
+        self._modal_choices = ()
+        self._modal_answer = ""
+        self._modal_ready.set()
+        self._modal_done.clear()
+        self._dirty = True
+        deadline = time.monotonic() + 600.0
+        while not self._modal_done.is_set():
+            if self._perm_cancel.is_set() or self._closed:
+                return ""
+            if time.monotonic() > deadline:
+                return ""
+            time.sleep(0.01)
+        if seq != self._ask_seq:
+            return ""
+        return self._modal_answer
+
+    def _await_tui_answer(self, question: str, *, single: bool = False,
+                          choices: tuple = ()) -> str:
+        """Worker-thread entry for permission prompts: ask the main loop to
+        collect the answer (never read stdin here — SEC-04)."""
+        self._modal_question = question
+        self._modal_kind = "single" if single else "text"
+        self._modal_choices = tuple(choices or ())
+        self._modal_answer = ""
+        self._modal_ready.set()
+        self._modal_done.clear()
+        self._dirty = True
+        deadline = time.monotonic() + 600.0
+        while not self._modal_done.is_set():
+            if self._perm_cancel.is_set() or self._closed:
+                return ""
+            if time.monotonic() > deadline:
+                return ""
+            time.sleep(0.01)
+        return self._modal_answer
+
+    def _handle_modal(self) -> bool:
+        """Main-loop tick: answer a pending worker-thread question (permission
+        or clarifying question) without the worker touching stdin."""
+        if not self._modal_ready.is_set():
+            return False
+        single = self._modal_kind == "single"
+        choices = self._modal_choices
+        self._perm_waiting = True
+        try:
+            answer = self._read_modal_answer(single=single, choices=choices)
         finally:
-            self._stream_status = ""
-            self._stream_phase = ""
-            self._poll_events(force=True)
-            self._stop_watcher()
-            self._sync_telemetry()
-        return holder
+            self._perm_waiting = False
+        self._modal_answer = answer
+        self._modal_ready.clear()
+        self._modal_done.set()
+        self._dirty = True
+        return True
+
+    def _read_modal_answer(self, *, single: bool, choices: tuple) -> str:
+        """Collect a permission/answer while the modal banner is up, in the
+        main loop: single-key responses, Enter to submit a word, Esc/Ctrl+C to
+        deny, and PgUp/PgDn/Wheel/Up/Down to scroll the transcript/diff.
+        The user's unsent draft is preserved across the prompt (TUI-05)."""
+        saved_input = self.input_buf
+        saved_cursor = self.cursor_pos
+        buf = ""
+        try:
+            while True:
+                if self._perm_cancel.is_set():
+                    return ""
+                key = self.read_key_event(0.05)
+                if key is None:
+                    self._poll_events()
+                    if self._dirty:
+                        self._redraw()
+                    continue
+                if key == "PASTE_START":
+                    pasted = self._read_bracketed_paste()
+                    if pasted:
+                        cleaned = _untrusted_text(
+                            pasted.replace("\r\n", " ").replace("\r", " ")
+                            .replace("\n", " "))
+                        buf += cleaned
+                        self.input_buf = buf
+                        self.cursor_pos = len(buf)
+                        self._redraw(force=True)
+                    continue
+                if key == "ENTER":
+                    return buf
+                if key in ("CTRL_C", "ESC"):
+                    return ""
+                if key in ("BACKSPACE", "DELETE"):
+                    buf = buf[:-1] if buf else ""
+                elif key in ("PAGE_UP", "PAGE_DOWN", "WHEEL_UP", "WHEEL_DOWN",
+                             "UP", "DOWN", "SHIFT_UP", "SHIFT_DOWN"):
+                    height = self._size()[1]
+                    half = max(1, self._transcript_viewport_height(height) // 2)
+                    if key in ("PAGE_UP", "SHIFT_UP"):
+                        self.scroll_transcript(half if key == "PAGE_UP" else 3)
+                    elif key in ("PAGE_DOWN", "SHIFT_DOWN"):
+                        self.scroll_transcript(-half if key == "PAGE_DOWN" else -3)
+                    elif key in ("WHEEL_UP",):
+                        self.scroll_transcript(3)
+                    elif key in ("WHEEL_DOWN",):
+                        self.scroll_transcript(-3)
+                    elif key == "UP":
+                        self.scroll_transcript(1)
+                    elif key == "DOWN":
+                        self.scroll_transcript(-1)
+                    self._redraw(force=True)
+                    continue
+                elif single and choices and key in choices:
+                    return key
+                elif len(key) == 1 and key >= " ":
+                    buf += key
+                self.input_buf = buf
+                self.cursor_pos = len(buf)
+                self._redraw(force=True)
+        finally:
+            self.input_buf = saved_input
+            self.cursor_pos = saved_cursor
+        return buf
 
     def _sync_telemetry(self) -> None:
         snapshot = self.telemetry()
@@ -1181,6 +1722,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         line = events_mod.run_line(holder.get("telemetry") or {})
         if line:
             self._append(line, "receipt")
+        # F-12: ring the terminal attention bell when a run finishes.
+        ring = getattr(self, "_ring_bell", None)
+        if callable(ring):
+            ring()
 
     # --- prompt queue (WP-5403) --------------------------------------------
     def _queue_new_id(self) -> str:
@@ -1315,10 +1860,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
 
     # --- terminal ----------------------------------------------------------
     def _signal_handler(self, signum, _frame):
+        if self.interactive and signum == getattr(signal, "SIGINT", None):
+            # TUI-02: with ISIG disabled Ctrl+C arrives as \x03 (handled in the
+            # key loop). An external SIGINT must never kill the TUI outright —
+            # flag the main loop, which clears the draft or cancels the task.
+            self._sigint_pending = True
+            self._dirty = True
+            return
         if self.interactive:
-            # The run loop / task joiner catches KeyboardInterrupt and the
-            # try/finally restores the terminal; restoring here would leave the
-            # session alive with cbreak/alternate-screen already torn down.
+            # SIGTERM (and any other interactive signal) still tears down, so
+            # run()'s finally restores the terminal.
             raise KeyboardInterrupt
         # TUI-06: a headless session (a scripted/CI `pdc tui`, often a child
         # process) must exit through run()'s finally so close() releases the
@@ -1333,20 +1884,29 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             pass
         raise _TuiSignalExit(signum)
 
+    def _winch_handler(self, _signum, _frame):
+        """TUI-04: a terminal resize only flags a redraw (the handler must not
+        do I/O or take locks); `_size()` re-queries the real size each frame."""
+        self._resized = True
+        self._dirty = True
+
     def _install_signal_handlers(self) -> None:
-        """Route SIGINT/SIGTERM through `_signal_handler` (TUI-06).
+        """Route SIGINT/SIGTERM through `_signal_handler` (TUI-06), and install
+        a `SIGWINCH` resize flag on POSIX (TUI-04).
 
         Interactive sessions install them with the terminal setup; headless
         sessions install them at run() start, since they have no alternate
         screen to restore but still own the process's run lock.
         """
-        for sig in (getattr(signal, "SIGINT", None),
-                    getattr(signal, "SIGTERM", None)):
+        handlers = [(getattr(signal, "SIGINT", None), self._signal_handler),
+                    (getattr(signal, "SIGTERM", None), self._signal_handler),
+                    (getattr(signal, "SIGWINCH", None), self._winch_handler)]
+        for sig, handler in handlers:
             if sig is None:
                 continue
             try:
                 self._old_signals[sig] = signal.getsignal(sig)
-                signal.signal(sig, self._signal_handler)
+                signal.signal(sig, handler)
             except (ValueError, OSError, RuntimeError):
                 pass
 
@@ -1367,6 +1927,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
 
     def _prepare_terminal(self) -> None:
         if not self.interactive:
+            return
+        # TUI-05: screen-reader mode keeps the terminal in cooked line mode —
+        # no alternate screen or raw keys — so a screen reader reads typed
+        # input normally.
+        if self.screen_reader:
             return
         enable_vt_mode(self.stdout)
         self._install_signal_handlers()
@@ -1442,6 +2007,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._set_banner("")
         self._restore_terminal()
         self._restore_raw_mode()
+        self._restore_stream_capture()
 
     # --- run loop ----------------------------------------------------------
     def _idle_tick(self) -> None:
@@ -1471,7 +2037,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
     def _session_attention(self) -> str:
         if self._perm_waiting:
             return "waiting_permission"
-        if self._running:
+        # TUI-04: a task is "running" only while the worker thread is active
+        # (`_task_running`), never for the whole session lifetime (`_running`).
+        if self._task_running:
             return "running"
         if self.last_run_failure:
             return "failed"
@@ -1637,12 +2205,56 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._dirty = True
         return True
 
-    def _run_interactive(self) -> int:
-        """Raw-key loop: every repaint keeps the prompt and cursor intact."""
+    def _run_screen_reader(self) -> int:
+        """TUI-05: accessible linear line mode. Cooked line input (no raw keys
+        or alternate screen), but still interactive — permission prompts and
+        escalations work. While a task runs, the loop pumps events without
+        reading stdin (the worker reads permission answers), so the SEC-04
+        stdin race never occurs."""
         while not self._quit:
+            if self._sigint_pending:
+                self._sigint_pending = False
+                self._handle_ctrl_c()
+                if self._quit:
+                    break
+                continue
+            if self._task_running:
+                self._poll_task()
+                time.sleep(0.05)
+                continue
+            line = self._readline()
+            if line is None:
+                break
+            if not line.strip():
+                continue
+            self.handle_line(line)
+            self._redraw(force=True)
+        return 0
+
+    def _run_interactive(self) -> int:
+        """Raw-key loop: every repaint keeps the prompt and cursor intact.
+
+        While a task runs on the worker thread, this loop keeps ticking — so
+        scrolling, Ctrl+O, Ctrl+K, /btw, steering and Esc/Ctrl+C cancellation
+        all stay live instead of blocking on `thread.join()` (TUI-01).
+        """
+        while not self._quit:
+            if self._sigint_pending:
+                self._sigint_pending = False
+                self._handle_ctrl_c()
+                if self._quit:
+                    break
+                continue
+            if self._handle_modal():
+                if self._dirty:
+                    self._redraw(force=True)
+                continue
             key = self.read_key_event(0.05)
             if key is None:
-                self._idle_tick()
+                if self._task_running:
+                    self._poll_task()
+                else:
+                    self._idle_tick()
                 continue
             if key == "PASTE_START":
                 pasted = self._read_bracketed_paste()
@@ -1651,27 +2263,66 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     self._redraw()
                 continue
             if key == "CTRL_C":
-                if self.input_buf:
-                    self.input_buf = ""
-                    self.cursor_pos = 0
-                    self._dirty = True
-                else:
-                    self._append(i18n.t("tui.cancelled", lang=self.lang),
-                                 "error")
-                if self._dirty:
-                    self._redraw()
+                self._handle_ctrl_c()
+                if self._quit:
+                    break
+                continue
+            # Esc cancels a running task; at idle it keeps its live-bottom role.
+            if key == "ESC" and self._task_running:
+                self._cancel_task()
                 continue
             # Ctrl+D scrolls down when there is scrollback to consume; at the
             # live bottom with an empty prompt it keeps its old "leave" role.
             if key == "CTRL_D" and not self.input_buf \
-                    and self.scroll_offset == 0:
+                    and self.scroll_offset == 0 and not self._task_running:
                 break
             self.handle_key(key)
             if self._quit:
                 break
             if self._dirty:
                 self._redraw()
+        # A session exited mid-task must not leave the worker holding the tty.
+        if self._task_running:
+            self._cancel_task()
+            thread = self._task_thread
+            if thread is not None:
+                try:
+                    thread.join(timeout=1.0)
+                except Exception:
+                    pass
+            holder = self._task_holder or {}
+            holder.setdefault("done", True)
+            holder.setdefault("error", None)
+            self._finish_task(holder)
         return 0
+
+    def _handle_ctrl_c(self) -> None:
+        """TUI-02: Ctrl+C never kills the TUI. A running task is cancelled;
+        an idle draft is cleared with a hint; a second empty-draft press
+        within 1.5s leaves cleanly."""
+        if self._task_running:
+            self._cancel_task()
+            return
+        now = time.monotonic()
+        if self.input_buf:
+            self.input_buf = ""
+            self.cursor_pos = 0
+            self._sync_picker()
+            self._last_ctrl_c = now
+            self._append(self._tt("tui.ctrl_c_draft_cleared",
+                                  "Draft cleared. Press Ctrl+C again or "
+                                  "/exit to quit."), "system")
+            self._dirty = True
+        elif now - self._last_ctrl_c <= 1.5:
+            self._quit = True
+            self._append(i18n.t("tui.goodbye", lang=self.lang), "system")
+            self._dirty = True
+        else:
+            self._last_ctrl_c = now
+            self._append(self._tt("tui.ctrl_c_hint",
+                                  "Press Ctrl+C again or /exit to quit."),
+                         "system")
+            self._dirty = True
 
     def _run_headless(self) -> int:
         while not self._quit:
@@ -1707,8 +2358,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             if task:
                 self.handle_line(task)
                 self._redraw(force=True)
-            if self.interactive:
+            if self.interactive and not self.screen_reader:
                 return self._run_interactive()
+            if self.interactive and self.screen_reader:
+                return self._run_screen_reader()
             return self._run_headless()
         except _TuiSignalExit as exc:
             if self.headless:
