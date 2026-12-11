@@ -19,7 +19,7 @@ import re
 import subprocess
 import time
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -30,7 +30,9 @@ __all__ = [
     "AuditFinding",
     "AuditPatchResult",
     "SecurityAuditReport",
+    "auto_accept_blocked",
     "remediate_findings",
+    "render_markdown",
     "run_security_audit",
     "scan_deterministic",
 ]
@@ -117,6 +119,9 @@ class SecurityAuditReport:
     completion_tokens: int = 0
     total_tokens: int = 0
     warnings: tuple[str, ...] = ()
+    # WP-9019: the source-grounding verdict over this report's own prose
+    # (GroundingReport.to_dict(), or {} when grounding could not run).
+    grounding: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -135,6 +140,7 @@ class SecurityAuditReport:
             "completion_tokens": self.completion_tokens,
             "total_tokens": self.total_tokens,
             "warnings": list(self.warnings),
+            "grounding": dict(self.grounding),
         }
 
 
@@ -902,6 +908,17 @@ def run_security_audit(
     findings = _merge_findings(deterministic, dag_findings)
     elapsed = time.monotonic() - started
     summary = _summarize(findings, len(deterministic), len(dag_findings))
+    # WP-9019: ground the report's own deliverable prose (summary, locators,
+    # titles, recommendations and agent evidence) against the real tree.
+    # Deterministic evidence is verbatim source, not a claim, so it is left
+    # out; a grounding failure never sinks the audit itself.
+    grounding: dict[str, Any] = {}
+    try:
+        from . import grounding_gate
+        grounding = grounding_gate.verify_deliverable(
+            _grounding_deliverable(summary, findings), root=root).to_dict()
+    except Exception:
+        grounding = {}
     return SecurityAuditReport(
         run_id=f"audit_{uuid.uuid4().hex[:12]}",
         root=str(root),
@@ -918,7 +935,79 @@ def run_security_audit(
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
         warnings=tuple(warnings),
+        grounding=grounding,
     )
+
+
+def _grounding_deliverable(summary: str, findings) -> str:
+    """The audit prose the grounding gate verifies: the summary plus each
+    finding's locator, title, recommendation and (for agent findings) the
+    agent-written evidence. Verbatim deterministic source snippets are not
+    claims and stay out."""
+    parts = [str(summary or "")]
+    for finding in findings:
+        loc = (f"{finding.file}:{finding.line}" if finding.line
+               else finding.file)
+        parts.append(f"{loc} [{finding.severity}] {finding.title}. "
+                     f"{finding.recommendation}")
+        if finding.source_agent != "deterministic" and finding.evidence:
+            parts.append(str(finding.evidence))
+    return "\n".join(parts)
+
+
+def auto_accept_blocked(report: SecurityAuditReport) -> bool:
+    """WP-9019: True when the grounding gate flagged MATERIAL hallucinations
+    in this report -- unattended (approval_policy='never') auto-acceptance of
+    the audit's remediation must then be refused."""
+    grounding = report.grounding or {}
+    try:
+        return int(grounding.get("material_count", 0) or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def render_markdown(report: SecurityAuditReport) -> str:
+    """A Markdown rendering of one audit report, with the WP-9019 grounding
+    banner surfaced prominently when any hallucination flag exists. Clean
+    reports render without a Grounding Check section (zero noise)."""
+    lines = [f"# Security audit {report.run_id}", "", report.summary, ""]
+    if report.findings:
+        lines += ["## Findings", "",
+                  "| ID | Severity | Category | Location | Title |",
+                  "| --- | --- | --- | --- | --- |"]
+        for finding in report.findings:
+            loc = (f"{finding.file}:{finding.line}" if finding.line
+                   else finding.file)
+            title = finding.title.replace("|", "\\|")
+            lines.append(f"| {finding.finding_id} | {finding.severity} "
+                         f"| {finding.category} | `{loc}` | {title} |")
+        lines.append("")
+    grounding = report.grounding or {}
+    flags = grounding.get("findings") or []
+    if flags:
+        material = int(grounding.get("material_count", 0) or 0)
+        minor = int(grounding.get("minor_count", 0) or 0)
+        lines += ["## Grounding Check", ""]
+        if material:
+            lines.append(f"**{material} material hallucination flag(s) "
+                         "-- auto-accept blocked.**")
+        else:
+            lines.append(f"{minor} minor inaccuracy flag(s).")
+        lines.append("")
+        for flag in flags:
+            loc = str(flag.get("path") or "")
+            if loc and flag.get("line"):
+                loc = f"{loc}:{flag['line']}"
+            suffix = f" (`{loc}`)" if loc else ""
+            lines.append(f"- [{flag.get('severity', '?')}] "
+                         f"{flag.get('kind', '?')}: "
+                         f"{flag.get('claim', '')}{suffix}")
+        lines.append("")
+    if report.warnings:
+        lines += ["## Warnings", ""]
+        lines += [f"- {warning}" for warning in report.warnings]
+        lines.append("")
+    return "\n".join(lines)
 
 
 def _summarize(findings, deterministic_count, dag_count) -> str:
@@ -1102,6 +1191,16 @@ def remediate_findings(
         return AuditPatchResult(
             selected, "", "", (), False, "",
             _clean_evidence("remediation refused: permission_mode is plan (read-only)"))
+
+    # WP-9019: an unattended run must not auto-accept an audit whose prose
+    # the grounding gate flagged with MATERIAL hallucinations.
+    if approval == "never" and auto_accept_blocked(report):
+        return AuditPatchResult(
+            selected, "", "", (), False, "",
+            _clean_evidence(
+                "remediation refused: grounding check flagged material "
+                "hallucination(s) in the audit report; unattended "
+                "auto-accept is blocked"))
 
     # Refuse a non-git repository cleanly (no worktree, no write).
     try:

@@ -1853,6 +1853,44 @@ def handoff_header(cfg: Any = None, default: str = _HANDOFF_HEADING) -> str:
     return default
 
 
+# --------------------------------------------------------------------------- #
+# WP-9019: source grounding for handoff briefs                                  #
+# --------------------------------------------------------------------------- #
+
+def verify_handoff_grounding(wp: WorkPackage, root: Any,
+                             index: Any = None) -> Any:
+    """Ground one WP's handoff brief against the project's real sources.
+
+    The observed test output (``micro_facts['_test_output']``) rides along as
+    evidence, so a brief claiming green tests against a red run is flagged as
+    a material ``false_test_pass``. Returns a `grounding_gate.GroundingReport`.
+    """
+    from . import grounding_gate
+    evidence: dict[str, Any] = {}
+    facts = wp.micro_facts if isinstance(wp.micro_facts, dict) else {}
+    test_output = str(facts.get("_test_output", "") or "").strip()
+    if test_output:
+        evidence["test_output"] = test_output
+    return grounding_gate.verify_deliverable(
+        wp.handoff_brief or "", root=root, index=index,
+        evidence=evidence or None)
+
+
+def grounding_section(report: Any) -> str:
+    """The visible 'Grounding Check' Markdown section embedded into a handoff
+    brief when the gate flagged something; '' for a fully grounded report
+    (clean briefs are never rewritten)."""
+    if not report.findings:
+        return ""
+    lines = ["## Grounding Check", report.summary]
+    for finding in report.findings[:10]:
+        lines.append(f"- [{finding.severity}] {finding.kind}: {finding.claim}")
+    if report.material_count:
+        lines.append("Material flags block auto-acceptance of this handoff; "
+                     "verify the claims above before relying on them.")
+    return "\n".join(lines)
+
+
 def _wp_task_text(wp: WorkPackage, ctx: WPExecutionContext,
                   cfg: Any = None) -> str:
     """The prompt text one work package turns into a real task turn, folding
@@ -3815,6 +3853,27 @@ class CampaignRunner:
                 paused = True
                 break
 
+        # WP-9019: ground every delivered handoff brief. Flags ride along as
+        # a visible "Grounding Check" section in the brief itself and as
+        # `grounding` metadata on the campaign result; a clean brief is never
+        # rewritten, and a grounding failure never sinks the campaign.
+        grounding: dict[str, Any] = {}
+        for wp in self.plan.work_packages:
+            if wp.status not in ("applied", "gated") or not str(
+                    wp.handoff_brief or "").strip():
+                continue
+            try:
+                report = verify_handoff_grounding(wp, self.root, self.index)
+            except Exception:
+                continue
+            grounding[wp.wp_id] = report.to_dict()
+            section = grounding_section(report)
+            if section:
+                wp.handoff_brief = (wp.handoff_brief.rstrip() + "\n\n"
+                                    + section)
+        if grounding:
+            summary["grounding"] = grounding
+
         if paused:
             summary["ok"] = True
             summary["status"] = "paused"
@@ -3862,9 +3921,11 @@ __all__ = [
     "compute_mutex_locks",
     "default_profile_tier",
     "default_test_command",
+    "grounding_section",
     "infer_dependencies",
     "load_or_build_index",
     "parse_spec",
     "plan_campaign",
     "topological_order",
+    "verify_handoff_grounding",
 ]
