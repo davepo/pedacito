@@ -3,8 +3,8 @@
 // Chat transcript, message cards and the composer.
 
 import { html, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
-import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, btwClose, btwToggle, callSettings, composerHeightNow, dismissUpdateReminder, dragComposer, emit, h, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setView, stop, switchToTaskMode, toggleComposer, writeDraft } from '../app.js';
-import { decide } from './review.js';
+import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, btwClose, btwToggle, callSettings, composerHeightNow, copyText, dismissUpdateReminder, dragComposer, emit, h, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, switchToTaskMode, toggleComposer, writeDraft } from '../app.js';
+import { decide, reloadReview } from './review.js';
 
 let inputEl = null;
 
@@ -24,16 +24,16 @@ function sessionsHandoff(sessionId, targetMode) {
 
 function HandoffButtons(sessionId) {
   const toTask = () => sessionsHandoff(sessionId, 'task').then((p) => {
-    if (p && p.ok && p.prompt) { writeDraft(p.prompt); switchToTaskMode(); }
+    if (p && p.ok && p.prompt) setPromptDraft(p.prompt, 'task');
     else PDC.toast(PDC.t('gui.sessions.handoff.failed', null, 'Handoff failed.'), true);
   });
   const toAuto = () => sessionsHandoff(sessionId, 'auto').then((p) => {
-    if (p && p.ok && p.prompt) { writeDraft(p.prompt); runAutoAnyway(); }
+    if (p && p.ok && p.prompt) setPromptDraft(p.prompt, 'auto');
     else PDC.toast(PDC.t('gui.sessions.handoff.failed', null, 'Handoff failed.'), true);
   });
   if (!sessionId) return null;
   return html`
-    <div class="row" style="gap:6px; margin-top:4px">
+    <div class="row handoff-row" style="gap:6px; margin-top:4px">
       <button class="small" onClick=${toTask}>${PDC.t('gui.sessions.handoff.to_task', null, 'Send to Task')}</button>
       <button class="small" onClick=${toAuto}>${PDC.t('gui.sessions.handoff.to_auto', null, 'Send to Auto')}</button>
     </div>`;
@@ -50,6 +50,19 @@ const MAX_IMAGE_ATTACHMENTS = 4;
 
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+
+function inferImageMime(f) {
+  const raw = String((f && f.type) || '').toLowerCase();
+  if (ALLOWED_IMAGE_MIMES.has(raw)) return raw;
+  const m = /\.(png|jpe?g|webp|gif)$/i.exec((f && f.name) || '');
+  if (!m) return '';
+  const ext = m[1].toLowerCase();
+  return ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg'
+    : ext === 'webp' ? 'image/webp'
+    : ext === 'gif' ? 'image/gif'
+    : 'image/png';
+}
 
 
 function makeImageThumb(dataUrl, maxDim) {
@@ -81,9 +94,8 @@ function makeImageThumb(dataUrl, maxDim) {
 function attachFiles(files) {
   let imgCount = S.attachments.filter((a) => a && a.kind === 'image').length;
   Array.prototype.forEach.call(files || [], (f) => {
-    const mime = String(f.type || '').toLowerCase();
-    const isImage = ALLOWED_IMAGE_MIMES.has(mime) || /\.(png|jpe?g|webp|gif)$/i.test(f.name || '');
-    if (isImage) {
+    const detectedMime = inferImageMime(f);
+    if (detectedMime) {
       if (imgCount >= MAX_IMAGE_ATTACHMENTS) {
         PDC.toast(PDC.t('gui.attach.image_limit', { max: MAX_IMAGE_ATTACHMENTS },
           'Up to ' + MAX_IMAGE_ATTACHMENTS + ' images can be attached at once.'), true);
@@ -103,8 +115,8 @@ function attachFiles(files) {
         const dataB64 = comma >= 0 ? dataUrl.slice(comma + 1) : '';
         const item = {
           kind: 'image',
-          name: f.name || ('image.' + (mime.split('/')[1] || 'png')),
-          mime: ALLOWED_IMAGE_MIMES.has(mime) ? mime : 'image/png',
+          name: f.name || ('image.' + (detectedMime.split('/')[1] || 'png')),
+          mime: detectedMime,
           data_url: dataUrl,
           data_b64: dataB64,
           bytes: f.size || 0,
@@ -135,15 +147,17 @@ function handlePromptPaste(e) {
   if (cd.items && cd.items.length) {
     for (let i = 0; i < cd.items.length; i += 1) {
       const it = cd.items[i];
-      if (it && it.kind === 'file' && ALLOWED_IMAGE_MIMES.has(String(it.type || '').toLowerCase())) {
+      if (it && it.kind === 'file') {
         const file = it.getAsFile();
-        if (file) imgs.push(file);
+        if (file && (ALLOWED_IMAGE_MIMES.has(String(it.type || '').toLowerCase()) || inferImageMime(file))) {
+          imgs.push(file);
+        }
       }
     }
   } else if (cd.files && cd.files.length) {
     for (let i = 0; i < cd.files.length; i += 1) {
       const file = cd.files[i];
-      if (file && ALLOWED_IMAGE_MIMES.has(String(file.type || '').toLowerCase())) {
+      if (file && inferImageMime(file)) {
         imgs.push(file);
       }
     }
@@ -240,6 +254,43 @@ function Hello() {
 }
 
 
+const LONG_MSG_CHARS = 800;
+const LONG_MSG_LINES = 12;
+
+function isLongMsgText(text) {
+  const s = String(text || '');
+  if (s.length > LONG_MSG_CHARS) return true;
+  let lines = 1;
+  for (let i = 0; i < s.length; i += 1) {
+    if (s.charCodeAt(i) === 10 && ++lines > LONG_MSG_LINES) return true;
+  }
+  return false;
+}
+
+function previewMsgText(text) {
+  const s = String(text || '');
+  const lines = s.split('\n');
+  let out = lines.length > LONG_MSG_LINES ? lines.slice(0, LONG_MSG_LINES).join('\n') : s;
+  if (out.length > LONG_MSG_CHARS) out = out.slice(0, LONG_MSG_CHARS);
+  return out + '\n\u2026';
+}
+
+function MsgCopyButton({ text }) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef(0);
+  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+  if (!text) return null;
+  const onCopy = () => {
+    copyText(String(text || ''));
+    setCopied(true);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setCopied(false), 1400);
+  };
+  return html`<button type="button" class="ghost small msg-copy-btn"
+    title=${PDC.t('gui.msg.copy_title', null, 'Copy message text')}
+    onClick=${onCopy}>${copied ? '\u2713 ' + PDC.t('gui.msg.copied', null, 'Copied') : PDC.t('gui.msg.copy', null, 'Copy')}</button>`;
+}
+
 function MessageView(props) {             // pure router: hooks live in the leaves
   const m = props.m;
   if (m.role === 'user') return html`<${UserMsg} m=${m} />`;
@@ -247,18 +298,31 @@ function MessageView(props) {             // pure router: hooks live in the leav
   if (m.role === 'stream' || m.role === 'activity') return html`<${FoldMsg} m=${m} />`;
   if (m.role === 'question') return html`<div class=${'msg question'}><${QuestionCard} m=${m} /></div>`;
   if (m.role === 'review') return html`<div class=${'msg review'}><${ReviewCard} m=${m} /></div>`;
-  if (m.role === 'error') return html`<div class="msg error"><div class="bubble">${m.text}</div></div>`;
+  if (m.role === 'error') return html`<div class="msg error"><div class="bubble">${m.text}<div class="msg-tools"><${MsgCopyButton} text=${m.text} /></div></div></div>`;
   return html`<div class=${'msg ' + m.role + (m.kind ? ' ' + m.kind : '')}><${SystemMsg} m=${m} /></div>`;
 }
 
 
 function UserMsg(props) {
   const m = props.m;
+  const [expanded, setExpanded] = useState(false);
+  const long = useMemo(() => isLongMsgText(m.text), [m.text]);
+  const display = long && !expanded ? previewMsgText(m.text) : (m.text || '');
   return html`
     <div class=${'msg user' + (m.kind === 'steer' ? ' steer' : '')}>
       <div class="bubble">
-        <div class="tag">${m.kind === 'steer' ? 'note to the model' : (m.mode || 'task')}</div>
-        ${m.text}
+        <div class="msg-head-row">
+          <div class="tag">${m.kind === 'steer' ? 'note to the model' : (m.mode || 'task')}</div>
+          <div class="msg-tools">
+            ${long ? html`<button type="button" class="ghost small msg-expand-btn"
+              aria-expanded=${expanded ? 'true' : 'false'}
+              onClick=${() => setExpanded(!expanded)}>${expanded
+                ? PDC.t('gui.msg.collapse', null, 'Show less')
+                : PDC.t('gui.msg.expand', null, 'Show full')}</button>` : null}
+            <${MsgCopyButton} text=${m.text} />
+          </div>
+        </div>
+        <div class="user-text">${display}</div>
         ${(m.attachments && m.attachments.length) ? html`
           <div class="chiprow">
             ${m.attachments.map((a, i) => a && a.kind === 'image' ? html`
@@ -294,12 +358,29 @@ function RouteBadge(props) {
 function AssistantMsg(props) {
   const m = props.m;
   const parsed = useMemo(() => md(m.text), [m.rev]);
+  const [expanded, setExpanded] = useState(false);
+  const long = useMemo(() => isLongMsgText(m.text), [m.text]);
+  const s = S.status || {};
+  const handoffSid = m.session_store_id || s.active_thread_store_id || '';
+  const showHandoff = !!(handoffSid && m.text && (
+    m.kind === 'explain' || m.resolved_route === 'ask' || !s.root
+  ));
   return html`
     <div class=${'msg assistant' + (m.kind ? ' ' + m.kind : '')}>
       <div class="bubble">
-        ${m.resolved_route ? html`<div class="route-row"><${RouteBadge} route=${m.resolved_route} /></div>` : null}
+        <div class="msg-head-row">
+          ${m.resolved_route ? html`<div class="route-row"><${RouteBadge} route=${m.resolved_route} /></div>` : html`<span></span>`}
+          <div class="msg-tools">
+            ${long ? html`<button type="button" class="ghost small msg-expand-btn"
+              aria-expanded=${expanded ? 'true' : 'false'}
+              onClick=${() => setExpanded(!expanded)}>${expanded
+                ? PDC.t('gui.msg.collapse', null, 'Show less')
+                : PDC.t('gui.msg.expand', null, 'Show full')}</button>` : null}
+            <${MsgCopyButton} text=${m.text} />
+          </div>
+        </div>
         ${m.head ? html`<div class=${'head ' + (m.level || '')}>${m.head}</div>` : null}
-        ${m.text ? html`<div class="md">${parsed}</div>` : null}
+        ${m.text ? html`<div class=${'md' + (long && !expanded ? ' msg-collapsed' : '')}>${parsed}</div>` : null}
         ${(m.results && m.results.length) ? html`
           <ul class="results">
             ${m.results.map((x, i) => html`
@@ -311,6 +392,7 @@ function AssistantMsg(props) {
             <button class="small" onClick=${() => setView('right')}>Open plan</button>
             <button class="small primary" onClick=${() => PDC.runPlan()}>Implement it now</button>
           </div>` : null}
+        ${showHandoff ? HandoffButtons(handoffSid) : null}
         ${(m.stats && m.stats.calls) ? html`
           <div class="footer">${m.stats.calls + ' calls \u00B7 ' + PDC.fmtTokens(m.stats.tokens_in) + ' in / ' + PDC.fmtTokens(m.stats.tokens_out) + ' out'
             + (m.stats.cost ? ' \u00B7 $' + Number(m.stats.cost).toFixed(4) : '')
@@ -356,10 +438,13 @@ function SystemMsg(props) {
   const m = props.m;
   const j = job();
   if (m.kind === 'handoff') {
-    return html`<div class="md">${md(m.text)}</div>`;
+    return html`<div class="md">${md(m.text)}</div><div class="msg-tools"><${MsgCopyButton} text=${m.text} /></div>`;
   }
   return html`
-    <div>${m.text}</div>
+    <div class="sys-msg-row">
+      <span class="grow">${m.text}</span>
+      <${MsgCopyButton} text=${m.text} />
+    </div>
     ${m.kind === 'opened' && m.needs_index && !S.status.has_index ? html`
       <div class="row" style="justify-content:center;margin-top:6px">
         <button class="small primary" disabled=${!!j} onClick=${() => buildIndex(false)}>${PDC.t('gui.menu.quick_index', null, 'Quick index (no summaries)')}</button>
@@ -443,8 +528,9 @@ function ReviewCard(props) {
       <div class="title">${title}</div>
       <div class="muted small-text">${m.detail || m.text}</div>
       ${pending ? html`<div class="row">
-        <button class="small primary" onClick=${() => decide('apply')}>${PDC.t('gui.diff.accept', null, 'Apply')}</button>
-        <button class="small danger" onClick=${() => decide('reject')}>${PDC.t('gui.diff.reject', null, 'Reject')}</button>
+        <button class="small primary" disabled=${!!S.ui.reviewBusy} onClick=${() => decide('apply')}>${S.ui.reviewBusy ? PDC.t('gui.diff.applying', null, 'Applying\u2026') : PDC.t('gui.diff.accept', null, 'Apply')}</button>
+        <button class="small danger" disabled=${!!S.ui.reviewBusy} onClick=${() => decide('reject')}>${PDC.t('gui.diff.reject', null, 'Reject')}</button>
+        ${S.ui.reviewConflict ? html`<button class="small" disabled=${!!S.ui.reviewBusy} onClick=${reloadReview}>\u21BB ${PDC.t('gui.diff.reload', null, 'Reload / Re-diff')}</button>` : null}
         <button class="small ghost" onClick=${() => { S.ui.diffOpen = true; setView('diff'); }}>${PDC.t('gui.diff.open_review', null, 'Open review')}</button>
       </div>` : null}
     </div>`;
@@ -509,7 +595,7 @@ let ctxSuggestTimer = 0;
 
 function contextMention(text, caret) {
   const before = String(text || '').slice(0, caret == null ? String(text || '').length : caret);
-  const m = before.match(/(^|[\s([{,;:])@([A-Za-z0-9_][A-Za-z0-9_./:\\-]*)$/);
+  const m = before.match(/(^|[\s([{,;:])@([A-Za-z0-9_./:\\-]*)$/);
   if (!m) return null;
   return { query: m[2], start: m.index + m[1].length, end: caret };
 }
@@ -617,30 +703,33 @@ function queueEndpoint(action, body) {
 }
 function queuePrompt() {
   const text = (S.drafts[S.mode] || '').trim();
-  if (!text) { PDC.toast(PDC.t('gui.queue.empty', null, 'Type a follow-up prompt first.'), true); return; }
-  if (S.mode === 'auto-route' || S.mode === 'plan') {
-    // The queue stores one legacy mode per prompt; Auto-route and Plan decide
-    // at send time, so they run now or pick Ask, Task or Auto to queue.
-    PDC.toast(PDC.t('gui.queue.pill_mode', null, 'Auto-route and Plan send now. Pick Ask, Task or Auto to queue a follow-up.'), true);
-    return;
-  }
+  if (!text && !S.attachments.length) { PDC.toast(PDC.t('gui.queue.empty', null, 'Type a follow-up prompt first.'), true); return; }
   const mode = S.mode === 'new' ? 'task' : S.mode;
   const pinned = (S.pinned || []).map((p) => p.insert || p.label).filter(Boolean)
     .map((s) => String(s).replace(/^@/, ''));
-  queueEndpoint('enqueue', { text: text, mode: mode, pinned: pinned }).then((j) => {
+  const attachments = (S.attachments || []).slice();
+  queueEndpoint('enqueue', {
+    text: text || '(attached files)',
+    mode: mode,
+    pinned: pinned,
+    attachments: attachments,
+    creative: !!S.creative,
+  }).then((j) => {
     if (!j.ok) { PDC.toast(j.detail || 'Could not queue the prompt.', true); return; }
     S.drafts[S.mode] = '';
     writeDraft('');
+    S.attachments = [];
     if (inputEl) inputEl.value = '';
     refreshState();
   });
 }
 function editQueuedPrompt(item) {
-  const text = window.prompt(PDC.t('gui.queue.edit_prompt', null, 'Edit queued prompt'), item.text || '');
-  if (text == null) return;
-  queueEndpoint('edit', { item_id: item.id, text: text }).then((j) => {
-    if (!j.ok) PDC.toast(j.detail || 'Could not edit the queued prompt.', true);
-    refreshState();
+  PDC.prompt(PDC.t('gui.queue.edit_prompt', null, 'Edit queued prompt'), item.text || '').then((text) => {
+    if (text == null) return;
+    queueEndpoint('edit', { item_id: item.id, text: text }).then((j) => {
+      if (!j.ok) PDC.toast(j.detail || 'Could not edit the queued prompt.', true);
+      refreshState();
+    });
   });
 }
 function cancelQueuedPrompt(item) {
@@ -669,6 +758,7 @@ function PromptQueueDrawer() {
         <div key=${q.id || i} class="queue-item">
           <span class="queue-mode">${q.mode || 'task'}</span>
           <span class="queue-text" title=${q.text}>${q.text}</span>
+          ${(q.attachments && q.attachments.length) ? html`<span class="muted small-text">\uD83D\uDCCE ${q.attachments.length}</span>` : null}
           <button class="ghost small" title=${PDC.t('gui.queue.edit', null, 'Edit')} onClick=${() => editQueuedPrompt(q)}>${PDC.t('gui.queue.edit', null, 'Edit')}</button>
           <button class="ghost small" title=${PDC.t('gui.queue.cancel', null, 'Cancel')} onClick=${() => cancelQueuedPrompt(q)}>\u00d7</button>
         </div>`)}
@@ -911,8 +1001,19 @@ function VoiceMic(props) {
 function Composer() {
   const s = S.status, j = job(), m = MODES[S.mode] || MODES['auto-route'];
   const taRef = useRef(null);
+  const dragDepthRef = useRef(0);
+  const histRef = useRef({ index: -1, savedDraft: '' });
   const [menuOpen, setMenuOpen] = useState(false);
+  const [, setStopTick] = useState(0);
+  const cancelledAt = j && j.cancelled ? Number(j.cancelled_at || 0) : 0;
+  const forceStopReady = !!(j && j.cancelled && (!cancelledAt || (Date.now() / 1000 - cancelledAt) >= 2));
+  useEffect(() => {
+    if (!j || !j.cancelled || forceStopReady) return undefined;
+    const id = setTimeout(() => setStopTick((x) => x + 1), 2100);
+    return () => clearTimeout(id);
+  }, [j && j.id, j && j.cancelled, forceStopReady]);
   useEffect(() => {                       // swap drafts on mode change (the DOM
+    histRef.current.index = -1;
     if (taRef.current) {                   // textarea is never re-created, so its
       taRef.current.value = S.drafts[S.mode] || '';
       inputEl = taRef.current;
@@ -1045,10 +1146,18 @@ function Composer() {
   return [
     html`
     <div id="composer"
-         ondragenter=${(e) => { e.preventDefault(); e.currentTarget.classList.add('drop'); }}
+         ondragenter=${(e) => { e.preventDefault(); dragDepthRef.current += 1; e.currentTarget.classList.add('drop'); }}
          ondragover=${(e) => { e.preventDefault(); }}
-         ondragleave=${(e) => { e.currentTarget.classList.remove('drop'); }}
-         ondrop=${(e) => { e.preventDefault(); e.currentTarget.classList.remove('drop'); if (e.dataTransfer && e.dataTransfer.files.length) attachFiles(e.dataTransfer.files); }}>
+         ondragleave=${(e) => {
+           dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+           if (dragDepthRef.current === 0) e.currentTarget.classList.remove('drop');
+         }}
+         ondrop=${(e) => {
+           e.preventDefault();
+           dragDepthRef.current = 0;
+           e.currentTarget.classList.remove('drop');
+           if (e.dataTransfer && e.dataTransfer.files.length) attachFiles(e.dataTransfer.files);
+         }}>
       <${PromptQueueDrawer} />
       ${S.btw.open ? BtwOverlay() : null}
       <div class="composer-resizer"
@@ -1159,9 +1268,11 @@ function Composer() {
         </div>` : null}
       <textarea id="input" rows="3" spellcheck="true" ref=${taRef}
                 placeholder=${j ? (steerable ? PDC.t('gui.composer.steer_ph', null, 'Type a note to steer the model (Enter)\u2026') : PDC.t('gui.composer.queue_ph', null, 'Type a follow-up to queue (Enter)\u2026')) : PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph)}
-                disabled=${!!(j && j.cancelled)}
+                disabled=${!!(j && j.cancelled && !forceStopReady)}
                 onpaste=${handlePromptPaste}
-                oninput=${(e) => { S.drafts[S.mode] = e.target.value;
+                oninput=${(e) => {
+                  histRef.current.index = -1;
+                  S.drafts[S.mode] = e.target.value;
                   writeDraft(e.target.value);       // F5 must not lose it
                   scheduleModeCheck(e.target.value);
                   requestContextSuggest(e.target.value, e.target.selectionStart);
@@ -1188,8 +1299,48 @@ function Composer() {
                       e.preventDefault(); clearContextSuggest(); return;
                     }
                   }
+                  if (e.key === 'Escape' && !menuOpen && !S.ui.optsOpen && !document.querySelector('.overlay')) {
+                    if (j && (!j.cancelled || forceStopReady)) {
+                      e.preventDefault();
+                      stop();
+                      return;
+                    }
+                  }
+                  if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                    const ta = e.currentTarget;
+                    const pos = ta.selectionStart;
+                    if (pos === ta.selectionEnd) {
+                      const hist = [];
+                      for (let i = 0; i < (S.msgs || []).length; i += 1) {
+                        const msg = S.msgs[i];
+                        if (msg && msg.role === 'user' && msg.kind !== 'steer') {
+                          const txt = String(msg.text || '').trim();
+                          if (txt && hist[hist.length - 1] !== txt) hist.push(txt);
+                        }
+                      }
+                      const hs = histRef.current;
+                      if (e.key === 'ArrowUp' && hist.length && ta.value.slice(0, pos).indexOf('\n') < 0) {
+                        e.preventDefault();
+                        if (hs.index < 0) { hs.savedDraft = ta.value; hs.index = hist.length - 1; }
+                        else if (hs.index > 0) hs.index -= 1;
+                        ta.value = hist[hs.index];
+                        S.drafts[S.mode] = ta.value;
+                        writeDraft(ta.value);
+                        return;
+                      }
+                      if (e.key === 'ArrowDown' && hs.index >= 0 && ta.value.slice(pos).indexOf('\n') < 0) {
+                        e.preventDefault();
+                        if (hs.index < hist.length - 1) { hs.index += 1; ta.value = hist[hs.index]; }
+                        else { hs.index = -1; ta.value = hs.savedDraft; }
+                        S.drafts[S.mode] = ta.value;
+                        writeDraft(ta.value);
+                        return;
+                      }
+                    }
+                  }
                   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
                     e.preventDefault(); clearContextSuggest();
+                    histRef.current.index = -1;
                     if (j && !steerable) queuePrompt();
                     else send();
                   }
@@ -1243,17 +1394,17 @@ function Composer() {
         <span class="grow muted small-text" id="sendHint">${steerable ? PDC.t('gui.composer.steer_hint', null, 'delivered at the next lookup step') : ''}</span>
         ${j ? html`<button id="queueBtn" class="ghost"
               title=${PDC.t('gui.queue.queue_title', null, 'queue this follow-up prompt to run after the current job finishes')}
-              disabled=${!!(j && j.cancelled)}
+              disabled=${!!(j && j.cancelled && !forceStopReady)}
               onClick=${queuePrompt}>${PDC.t('gui.queue.queue', null, 'Queue')}</button>` : null}
         ${(() => {
-          const sendSem = j ? (j.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : PDC.t('gui.stop', null, 'Stop'))
+          const sendSem = j ? (j.cancelled ? (forceStopReady ? PDC.t('gui.force_stop', null, 'Force stop') : PDC.t('gui.stopping', null, 'Stopping\u2026')) : PDC.t('gui.stop', null, 'Stop'))
             : (S.mode === 'auto' ? (opt('auto', 'plan_only') ? PDC.t('gui.composer.plan_only', null, 'Plan only') : PDC.t('gui.mode.auto.send', null, 'Apply & run')) : PDC.t('gui.mode.' + S.mode + '.send', null, m.send));
           const usePicard = !j;
           const sendLabel = usePicard ? PDC.picardText(sendSem) : sendSem;
           const sendTitle = usePicard ? PDC.picardTitle(sendSem) : '';
           return html`<button id="sendBtn" class=${j ? 'danger' : 'primary'}
                   title=${sendTitle || null}
-                  disabled=${!!(j && j.cancelled)}
+                  disabled=${!!(j && j.cancelled && !forceStopReady)}
                   onClick=${() => { if (j) stop(); else send(); }}>
             ${sendLabel}
           </button>`;
@@ -1321,4 +1472,4 @@ function OptField(props) {
 }
 
 
-export { inputEl, stick, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, QuestionCard, ReviewCard, HandoffButtons, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, openRulesDialog, Composer, OptField };
+export { inputEl, stick, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, inferImageMime, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, confirmAiSummaries, QuestionCard, ReviewCard, HandoffButtons, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, openRulesDialog, Composer, OptField };

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import json
 import logging
 import queue
@@ -638,6 +639,7 @@ class Job:
         self.thread: threading.Thread | None = None
         self.active = True
         self.cancelled = False
+        self.cancelled_at = 0.0
         self.client = None          # set by jobs.session, for Stop
         # Instant stream cancellation: Stop sets this token, and the LLM
         # client checks it on every SSE line (and closes the live socket).
@@ -798,6 +800,73 @@ def staged_review_rediff(staged, rel: str, text: str) -> dict | None:
             "added": added, "removed": removed,
             "message": safety.redact(fd.message),
             "hunks": pack_hunks(hunks)}
+
+
+def _disk_text_and_sha(root: Path | None, rel: str) -> tuple[str, str, bool]:
+    """Read `rel` (in-root or external) from disk using the same LF-normalized
+    SHA-256 helper as `review.write_files`. Returns `(text, sha, ok)`."""
+    raw = str(rel or "").strip()
+    if not raw:
+        return "", "", False
+    try:
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            if root is None:
+                return "", "", False
+            target = security.resolve_safe_path(Path(root), raw)
+        else:
+            if root is not None:
+                try:
+                    p.resolve().relative_to(Path(root).resolve())
+                    target = security.resolve_safe_path(Path(root), raw)
+                except ValueError:
+                    target = p.resolve()
+            else:
+                target = p.resolve()
+    except (security.SecurityError, OSError, ValueError):
+        return "", "", False
+    try:
+        text, _ = fileio.read(target, errors="replace")
+    except FileNotFoundError:
+        return "", hashlib.sha256(b"").hexdigest(), True
+    except OSError:
+        return "", "", False
+    return text, hashlib.sha256(text.encode("utf-8")).hexdigest(), True
+
+
+def _reload_diffs_from_disk(diffs: list, edits: dict[str, str],
+                            root: Path | None) -> list[str]:
+    """Recompute each FileDiff's `before_text`, `sha`, `rows`, and `hunks`
+    against the current disk state so external-edit conflicts can be resolved
+    without throwing away the staged review."""
+    reloaded: list[str] = []
+    for fd in diffs:
+        if getattr(fd, "removed_source", False):
+            continue
+        disk_text, disk_sha, ok = _disk_text_and_sha(root, fd.rel)
+        if not ok:
+            continue
+        if disk_sha != getattr(fd, "sha", ""):
+            reloaded.append(fd.rel)
+        after = edits.get(fd.rel, fd.after_text)
+        rows, added, removed, hunks = review_mod.build_diff(disk_text, after)
+        fd.before_text = disk_text
+        fd.sha = disk_sha
+        fd.rows = rows
+        fd.added = added
+        fd.removed = removed
+        fd.hunks = hunks
+        fd.hunk_selection = None
+    return reloaded
+
+
+def staged_review_reload(staged, root: Path | None) -> dict | None:
+    """Re-diff a queued `StagedReview` against current disk state."""
+    if staged is None or staged.outcome:
+        return None
+    reloaded = _reload_diffs_from_disk(staged.diffs, staged.edits, root)
+    staged.accepted_hunks = {}
+    return {"review": staged_review_meta(staged), "reloaded_files": reloaded}
 
 
 def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
@@ -2039,6 +2108,8 @@ class State:
     def end_job(self, job: Job, error: str = "") -> None:
         with self.lock:
             job.active = False
+            if self.job is not job:
+                return
             self.llm_call = {}      # no request outlives its job's indicator
             if job.cancelled:
                 job.stop_reason = job.stop_reason or "Stopped by user"
@@ -2054,6 +2125,67 @@ class State:
                 self.new_project_root = job.project_root
         self.bus.publish("job", job=job.id, state="end", kind=job.kind,
                          error=error, project_root=job.project_root)
+
+    def cancel_waiters(self, reason: str = "Stopped by user") -> None:
+        """Immediately wake all blocked wait events (_perm_slots, _answers,
+        and pending review.done) so Stop never stalls behind an open prompt."""
+        try:
+            self.deny_all_permissions(reason)
+        except Exception:
+            pass
+        with self.lock:
+            answer_slots = list(self._answers.values())
+            rv = self.review
+            rq = getattr(self, "review_queue", None)
+        for slot in answer_slots:
+            try:
+                slot["answer"] = ""
+                slot["event"].set()
+            except Exception:
+                pass
+        if rv is not None and not rv.outcome:
+            try:
+                self._finish_review(rv, "cancelled", reason, discard=True)
+            except Exception:
+                try:
+                    rv.done.set()
+                except Exception:
+                    pass
+        if rq is not None:
+            try:
+                for staged in rq.pending_reviews():
+                    rq.decide(staged.review_id, "reject")
+            except Exception:
+                pass
+
+    def force_end_cancelled_job(self, job: Job, reason: str = "") -> bool:
+        """Force-release a cancelled job whose worker failed to unwind, so the
+        Stop button and composer input are never permanently locked."""
+        with self.lock:
+            if self.job is not job or not job.active or not job.cancelled:
+                return False
+            root = self.root
+            self.job = None
+            job.active = False
+            self.llm_call = {}
+            self.last_job_error = reason or "Stopped by user (worker detached)."
+            self.last_job_done = False
+            self.updated_at = time.time()
+            if job.kind in RUN_KINDS:
+                self.phase = "done"
+        if root is not None:
+            try:
+                workspace.release_lock(root)
+            except Exception:
+                pass
+        self.cancel_waiters(reason or "Stopped by user")
+        self.add_message("system",
+                         reason or "Stopped by user (session reset).",
+                         kind="cancelled")
+        self.bus.publish("job", job=job.id, state="end", kind=job.kind,
+                         error=reason or "Stopped by user",
+                         project_root=job.project_root)
+        return True
 
     def attention_state(self) -> str:
         """The tab badge: what this session needs from the user right now.
@@ -2078,6 +2210,17 @@ class State:
         out = dict(item)
         out["text"] = _redact_queue_text(out.get("text", ""))
         out["pinned"] = list(out.get("pinned") or [])
+        atts = out.get("attachments") or []
+        out["attachments"] = [
+            {
+                "kind": str(a.get("kind") or "text"),
+                "name": str(a.get("name") or ""),
+                "mime": str(a.get("mime") or ""),
+                "bytes": int(a.get("bytes") or len(str(a.get("text") or ""))),
+            }
+            for a in atts if isinstance(a, dict)
+        ]
+        out["creative"] = bool(out.get("creative", False))
         return out
 
     def _publish_queue(self) -> None:
@@ -2088,7 +2231,8 @@ class State:
         self.bus.publish("queue_updated", queue=view, queue_len=n)
 
     def enqueue_prompt(self, text, *, mode: str = "task",
-                       pinned=None) -> dict:
+                       pinned=None, attachments=None,
+                       creative: bool = False) -> dict:
         """Append a follow-up prompt to this session's queue.
 
         Raises ``ValueError`` on empty text and ``QueueFullError`` at the
@@ -2104,6 +2248,9 @@ class State:
             "mode": str(mode or "task").strip().lower() or "task",
             "created_at": time.time(),
             "pinned": list(pinned or []),
+            "attachments": [dict(a) for a in (attachments or [])
+                            if isinstance(a, dict)],
+            "creative": bool(creative),
         }
         with self.lock:
             if len(self.prompt_queue) >= MAX_QUEUED_PROMPTS:
@@ -2112,6 +2259,25 @@ class State:
             self.prompt_queue.append(item)
         self._publish_queue()
         return self._queue_item_view(item)
+
+    def attach_queued_extras(self, item_id: str, *, attachments=None,
+                             creative: bool | None = None) -> dict | None:
+        """Attach attachments / creative flag onto an already-enqueued item."""
+        with self.lock:
+            for item in self.prompt_queue:
+                if item.get("id") == item_id:
+                    if isinstance(attachments, list):
+                        item["attachments"] = [
+                            dict(a) for a in attachments if isinstance(a, dict)
+                        ]
+                    if creative is not None:
+                        item["creative"] = bool(creative)
+                    out = self._queue_item_view(item)
+                    break
+            else:
+                return None
+        self._publish_queue()
+        return out
 
     def edit_queued_prompt(self, item_id, text) -> dict | None:
         """Replace one queued item's text in place; None when it is gone."""
@@ -3138,6 +3304,22 @@ class State:
                 "added": added, "removed": removed, "message": fd.message,
                 "hunks": pack_hunks(hunks)}
 
+    def review_reload(self, rid: int) -> dict | None:
+        """Re-read target files from disk and recompute the staged review's
+        diffs and SHA baselines so external-edit conflicts can be resolved."""
+        with self.lock:
+            rv = self.review
+            root = self.root
+            if rv is None or rv.id != rid or rv.outcome:
+                return None
+            diffs = list(rv.diffs)
+            edits = dict(rv.edits)
+        reloaded = _reload_diffs_from_disk(diffs, edits, root)
+        with self.lock:
+            rv.accepted_hunks = {}
+        self.bus.publish("review", id=rv.id)
+        return {"review": self.review_meta(rv), "reloaded_files": reloaded}
+
     def _is_external_review_path(self, rel: str) -> bool:
         """True when a review diff's `rel` is an explicit absolute path that
         resolves OUTSIDE the open project root -- an external edit the
@@ -3465,6 +3647,7 @@ class State:
             "calls": stats.get("calls", 0),
             "tokens_in": stats.get("prompt_tokens", 0),
             "tokens_out": stats.get("completion_tokens", 0),
+            "cache_write_tokens": stats.get("cache_write_tokens", 0),
             "cache_hit": cache_hit_ratio(stats) if stats else 0.0,
             "cost": stats.get("cost", 0.0),
             "seconds": stats.get("seconds", 0.0),
@@ -3562,6 +3745,10 @@ class State:
                 except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
                     logger.debug("Could not read client telemetry: %s", exc)
                     telemetry = {}
+                telemetry.setdefault(
+                    "cache_write_tokens",
+                    int(stats.get("cache_write_tokens", 0) or 0),
+                )
                 spec_name = str((self.specialist or {}).get("profile") or "")
                 spec = None
                 if cfg is not None and spec_name:
@@ -3572,10 +3759,13 @@ class State:
                         st = spec.telemetry()
                         for k in ("last_prompt_tokens",
                                   "last_completion_tokens", "last_elapsed_s",
-                                  "last_tok_per_s", "context_tokens",
+                                  "last_tok_per_s", "ttft_s",
+                                  "prefill_tok_per_sec", "decode_tok_per_sec",
+                                  "last_reasoning_tokens", "context_tokens",
                                   "context_utilization_pct",
                                   "active_model_role"):
-                            telemetry[k] = st[k]
+                            if k in st:
+                                telemetry[k] = st[k]
                     except (AttributeError, TypeError, ValueError) as exc:
                         logger.debug("Could not merge telemetry status: %s", exc)
                         pass
@@ -3633,6 +3823,7 @@ class State:
                 "job": ({"id": job.id, "kind": job.kind, "title": job.title,
                          "started": job.started,
                          "cancelled": job.cancelled,
+                         "cancelled_at": float(getattr(job, "cancelled_at", 0.0) or 0.0),
                          "stop_reason": job.stop_reason,
                          "project_root": job.project_root,
                          # Live reasoning/output drawer snapshot. Fields stay
@@ -3746,6 +3937,7 @@ class State:
                     "calls": stats.get("calls", 0),
                     "tokens_in": stats.get("prompt_tokens", 0),
                     "tokens_out": stats.get("completion_tokens", 0),
+                    "cache_write_tokens": stats.get("cache_write_tokens", 0),
                     "cache_hit": cache_hit_ratio(stats) if stats else 0.0,
                     "cost": stats.get("cost", 0.0),
                     "seconds": stats.get("seconds", 0.0),

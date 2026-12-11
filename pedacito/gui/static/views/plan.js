@@ -227,18 +227,28 @@ function TelemetryBar() {
   const activeName = role.profile || role.model || s.model || '\u2014';
   const activeTag = role.specialty || role.role || 'worker';
   const u = s.usage || {};
+  const mem = s.hardware_memory || s.memory || S.memory || null;
+  const vram = (mem && mem.vram) || {};
+  const ram = (mem && mem.ram) || {};
+  const ttft = Number(t.ttft_s || 0);
+  const prefill = Number(t.prefill_tok_per_sec || 0);
+  const decode = Number(t.decode_tok_per_sec || t.last_tok_per_s || 0);
+  const cacheWrite = Number(t.cache_write_tokens != null ? t.cache_write_tokens : (u.cache_write_tokens || 0));
   const fmt1 = (n) => Number(n || 0).toFixed(1);
+  const vramText = mem ? `${fmt1(vram.used_gb)} / ${fmt1(vram.total_gb)} GB` : '\u2014';
+  const ramText = mem ? `${fmt1(ram.used_gb)} / ${fmt1(ram.total_gb)} GB` : '\u2014';
   const drawer = open ? html`
     <div class="tele-drawer" id="teleDrawer">
       <div class="tele-grid">
         <div><span class="muted">${PDC.t('gui.tele.last_turn', null, 'Last turn')}</span><b>${PDC.fmtInt(t.last_prompt_tokens)} in / ${PDC.fmtInt(t.last_completion_tokens)} out</b></div>
         <div><span class="muted">${PDC.t('gui.tele.last_turn_total', null, 'Last turn total')}</span><b>${PDC.fmtInt(t.last_total_tokens)} tokens \u00B7 ${PDC.fmtInt(t.last_reasoning_tokens)} reasoning</b></div>
-        <div><span class="muted">${PDC.t('gui.tele.latency', null, 'Latency')}</span><b>${fmt1(t.last_elapsed_s)} s</b></div>
-        <div><span class="muted">${PDC.t('gui.tele.speed', null, 'Speed (last / avg)')}</span><b>${fmt1(t.last_tok_per_s)} / ${fmt1(t.avg_tok_per_s)} tok/s</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.ttft', null, 'TTFT / Latency')}</span><b>${ttft > 0 ? fmt1(ttft) + 's' : '\u2014'} \u00B7 ${fmt1(t.last_elapsed_s)}s</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.prefill_decode', null, 'Prefill / Decode')}</span><b>${prefill > 0 ? fmt1(prefill) : '\u2014'} / ${fmt1(decode)} tok/s (avg ${fmt1(t.avg_tok_per_s)})</b></div>
         <div><span class="muted">${PDC.t('gui.tele.context_window', null, 'Context window')}</span><b>${PDC.fmtInt(t.context_tokens)} tokens (${s.context_origin || 'default'})</b></div>
         <div><span class="muted">${PDC.t('gui.tele.session', null, 'Session')}</span><b>${PDC.fmtInt(u.calls)} calls \u00B7 ${PDC.fmtTokens(u.tokens_in)} in / ${PDC.fmtTokens(u.tokens_out)} out \u00B7 ${Math.round(u.seconds || 0)}s</b></div>
         <div><span class="muted">${PDC.t('gui.tele.session_total', null, 'Session total')}</span><b>${PDC.fmtInt(t.session_total_tokens)} tokens \u00B7 ${PDC.fmtInt(t.session_reasoning_tokens)} reasoning</b></div>
-        <div><span class="muted">${PDC.t('gui.tele.kv_cache', null, 'KV cache hit')}</span><b>${fmt1(t.cache_hit_pct)}%</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.kv_cache', null, 'KV cache hit / write')}</span><b>${fmt1(t.cache_hit_pct)}% \u00B7 ${PDC.fmtTokens(cacheWrite)} write</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.vram_ram', null, 'GPU VRAM / System RAM')}</span><b>${vramText} \u00B7 ${ramText}</b></div>
         <div><span class="muted">${PDC.t('gui.tele.folds', null, 'Context folds')}</span><b>${s.folds || 0}</b></div>
         <div><span class="muted">${PDC.t('gui.tele.cost', null, 'Cost')}</span><b>${u.cost ? '$' + Number(u.cost).toFixed(4) : '\u2014'}</b></div>
         <div><span class="muted">${PDC.t('gui.tele.provider', null, 'Provider')}</span><b>${t.provider || '\u2014'}</b></div>
@@ -258,8 +268,9 @@ function TelemetryBar() {
         <span class="tele-item">${PDC.t('gui.tele.context', null, 'Context')}: <b>${PDC.fmtInt(t.last_prompt_tokens)} / ${PDC.fmtInt(t.context_tokens)}</b> (${pct}%)</span>
         <span class="tele-item">${PDC.t('gui.tele.turn', null, 'Turn')}: <b>${PDC.fmtInt(t.last_prompt_tokens)} in / ${PDC.fmtInt(t.last_completion_tokens)} out</b></span>
         <span class="tele-item">${PDC.t('gui.tele.session', null, 'Session')}: <b>${PDC.fmtTokens(t.session_prompt_tokens)} in / ${PDC.fmtTokens(t.session_completion_tokens)} out</b></span>
-        <span class="tele-item">${PDC.t('gui.tele.speed_short', null, 'Speed')}: <b>${fmt1(t.last_tok_per_s)} tok/s</b> (avg ${fmt1(t.avg_tok_per_s)} tok/s) \u00B7 ${fmt1(t.last_elapsed_s)}s</span>
-        <span class="tele-item">${PDC.t('gui.tele.kv_cache_short', null, 'KV Cache Hit')}: <b>${Math.round(t.cache_hit_pct || 0)}%</b> | ${PDC.t('gui.tele.folds_short', null, 'Folds')}: <b>${s.folds || 0}</b></span>
+        <span class="tele-item">${PDC.t('gui.tele.speed_short', null, 'Decode')}: <b>${fmt1(decode)} tok/s</b>${prefill > 0 ? ' (pre ' + fmt1(prefill) + ')' : ''}${ttft > 0 ? ' \u00B7 TTFT ' + fmt1(ttft) + 's' : ''} \u00B7 ${fmt1(t.last_elapsed_s)}s</span>
+        <span class="tele-item">${PDC.t('gui.tele.kv_cache_short', null, 'KV Hit')}: <b>${Math.round(t.cache_hit_pct || 0)}%</b>${cacheWrite > 0 ? ' \u00B7 W ' + PDC.fmtTokens(cacheWrite) : ''} | ${PDC.t('gui.tele.folds_short', null, 'Folds')}: <b>${s.folds || 0}</b></span>
+        ${mem ? html`<span class="tele-item">${PDC.t('gui.tele.hw_short', null, 'VRAM/RAM')}: <b>${fmt1(vram.used_gb)}/${fmt1(vram.total_gb)}G</b> \u00B7 ${fmt1(ram.used_gb)}/${fmt1(ram.total_gb)}G</span>` : null}
         <span class="tele-item">${PDC.t('gui.tele.active', null, 'Active')}: <b>${activeName}</b> (${activeTag})</span>
         ${s.planner_profile ? html`<span class="tele-item">${PDC.t('gui.tele.orchestrator', null, 'Orchestrator')}: <b>${s.planner_profile}</b></span>` : null}
         <button id="consolidateBtn" class="small ghost"

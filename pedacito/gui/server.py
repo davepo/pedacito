@@ -409,6 +409,11 @@ for _path in _ROUTE_ORDER["GET"]:
     get(_path)(_route_handlers[("GET", _path)])
 for _path in _ROUTE_ORDER["POST"]:
     post(_path)(_route_handlers[("POST", _path)])
+for (_method, _path), _handler in _route_handlers.items():
+    if _method == "GET" and _path not in GET_ROUTES:
+        get(_path)(_handler)
+    elif _method == "POST" and _path not in POST_ROUTES:
+        post(_path)(_handler)
 
 
 # --- the handler ------------------------------------------------------------------
@@ -432,7 +437,26 @@ class _Handler(BaseHTTPRequestHandler):
         except _CLIENT_DISCONNECT:
             return
 
-    def _headers(self, code: int, ctype: str, length: int | None) -> None:
+    def _static_cors_origin(self) -> str | None:
+        """Return the safe `Access-Control-Allow-Origin` value for loopback
+        static ES-module loads (`null` for PySide6 opaque origins or matching
+        loopback origin), or None. Never called for `/api/*`."""
+        origin = str(self.headers.get("Origin") or "").strip()
+        if not origin:
+            return None
+        if origin == "null":
+            return "null"
+        parsed = urlparse(origin)
+        addr = getattr(getattr(self, "server", None), "server_address", None)
+        port = addr[1] if isinstance(addr, (tuple, list)) and len(addr) >= 2 else None
+        if (parsed.scheme == "http"
+                and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+                and (not port or parsed.port == port)):
+            return origin
+        return None
+
+    def _headers(self, code: int, ctype: str, length: int | None,
+                 cors_origin: str | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         if length is not None:
@@ -441,11 +465,15 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy", CSP)
+        if cors_origin is not None:
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Origin", cors_origin)
         self.end_headers()
 
-    def _send(self, code: int, body: bytes, ctype: str) -> None:
+    def _send(self, code: int, body: bytes, ctype: str,
+              cors_origin: str | None = None) -> None:
         try:
-            self._headers(code, ctype, len(body))
+            self._headers(code, ctype, len(body), cors_origin=cors_origin)
             self.wfile.write(body)
         except _CLIENT_DISCONNECT:
             return
@@ -478,7 +506,8 @@ class _Handler(BaseHTTPRequestHandler):
         if name in ("sw.js", "manifest.webmanifest"):
             self._send_pwa_asset(data, ctype, name)
             return
-        self._send(200, data, ctype)
+        cors_origin = self._static_cors_origin() if name != "index.html" else None
+        self._send(200, data, ctype, cors_origin=cors_origin)
 
     def _send_pwa_asset(self, data: bytes, ctype: str, name: str) -> None:
         """Serve the PWA service worker / manifest without `no-store`, so a
@@ -715,9 +744,10 @@ class _Handler(BaseHTTPRequestHandler):
             url = urlparse(self.path)
             query = parse_qs(url.query)
             if url.path == "/api/agents" or url.path.startswith("/api/agents/"):
-                self._discard_request_body()
                 body = {}
-                if url.path != "/api/agents":
+                if url.path == "/api/agents":
+                    self._discard_request_body()
+                else:
                     try:
                         raw = review_mod.read_request_body(self, limit=MAX_BODY)
                         body = json.loads(raw) if raw.strip() else {}
@@ -764,6 +794,20 @@ class _Handler(BaseHTTPRequestHandler):
                     body = {}
                 code, obj = self._scoped_route(
                     query, _sessions_route, "POST", url.path, query, body)  # noqa: F821
+                if (code == 200 and url.path.endswith("/queue")
+                        and isinstance(obj, dict) and isinstance(obj.get("item"), dict)
+                        and ("attachments" in body or "creative" in body)):
+                    sid_q = self._resolve_request_session(query)
+                    with gui_core.use_session_scope(sid_q):
+                        target = REGISTRY.resolve()
+                        updated = target.attach_queued_extras(
+                            str(obj["item"].get("id") or ""),
+                            attachments=body.get("attachments"),
+                            creative=body.get("creative"),
+                        )
+                        if updated is not None:
+                            obj["item"] = updated
+                            obj["queue"] = target.list_prompt_queue()
                 self._json(code, obj)
                 return
             route = POST_ROUTES.get(url.path)
@@ -929,7 +973,7 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         path = str(Path(project).expanduser().resolve())
         STATE.set_root(path)     # report any existing index before the open job
         jobs.spawn("project", "opening project",
-                   lambda job: jobs.open_project(path, profile or ""))
+                   lambda job: jobs.open_project(path, profile or "", job=job))
     desktop_result = None
     if not browser_only:
         try:

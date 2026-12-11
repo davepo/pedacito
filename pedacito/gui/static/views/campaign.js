@@ -265,25 +265,29 @@ export function CampaignCockpit(container) {
     const links = wp.links || {};
     const actions = [
       PDC.h('button', { class: 'small', text: tt('act_steer', null, 'Steer'), onclick: () => {
-        const note = window.prompt(tt('steer_prompt', { wp: wid }, 'Steering note for ' + wid), wp.steer_note || '');
-        if (note && note.trim()) call('/api/campaign/steer', { campaign_id: cid, wp_id: wid, note: note.trim() }, tt('done_steer', null, 'Steering note saved.'));
+        PDC.prompt(tt('steer_prompt', { wp: wid }, 'Steering note for ' + wid), wp.steer_note || '').then((note) => {
+          if (note && note.trim()) call('/api/campaign/steer', { campaign_id: cid, wp_id: wid, note: note.trim() }, tt('done_steer', null, 'Steering note saved.'));
+        });
       } }),
       PDC.h('button', { class: 'small', text: tt('act_reassign', null, 'Reassign Profile'), onclick: () => {
-        const profile = window.prompt(tt('reassign_prompt', { wp: wid }, 'Worker profile for ' + wid), wp.profile_tier || '');
-        if (profile && profile.trim()) call('/api/campaign/reassign', { campaign_id: cid, wp_id: wid, profile: profile.trim() }, tt('done_reassign', null, 'Profile reassigned.'));
+        PDC.prompt(tt('reassign_prompt', { wp: wid }, 'Worker profile for ' + wid), wp.profile_tier || '').then((profile) => {
+          if (profile && profile.trim()) call('/api/campaign/reassign', { campaign_id: cid, wp_id: wid, profile: profile.trim() }, tt('done_reassign', null, 'Profile reassigned.'));
+        });
       } }),
       wp.status === 'gated' ? PDC.h('button', { class: 'small primary', text: tt('act_gate_approve', null, 'Approve Gate'),
         onclick: () => call('/api/campaign/gate', { campaign_id: cid, wp_id: wid, decision: 'approve' }, tt('done_gate', null, 'Gate approved.')) }) : null,
       wp.status === 'gated' ? PDC.h('button', { class: 'small danger', text: tt('act_gate_reject', null, 'Reject Gate'),
         onclick: () => {
-          const reason = window.prompt(tt('reject_prompt', { wp: wid }, 'Why reject the gate on ' + wid + '? (optional)'), '');
-          if (reason === null) return;
-          call('/api/campaign/gate', { campaign_id: cid, wp_id: wid, decision: 'reject', reason: reason }, tt('done_gate_reject', null, 'Gate rejected.'));
+          PDC.prompt(tt('reject_prompt', { wp: wid }, 'Why reject the gate on ' + wid + '? (optional)'), '').then((reason) => {
+            if (reason === null) return;
+            call('/api/campaign/gate', { campaign_id: cid, wp_id: wid, decision: 'reject', reason: reason }, tt('done_gate_reject', null, 'Gate rejected.'));
+          });
         } }) : null,
       wp.checkpoint_id ? PDC.h('button', { class: 'small danger', text: tt('act_restore', null, 'Restore Checkpoint'),
         onclick: () => {
-          if (!window.confirm(tt('restore_confirm', { wp: wid }, 'Restore the workspace to the checkpoint taken before ' + wid + ' ran? Files changed since then are overwritten.'))) return;
-          call('/api/campaign/restore', { campaign_id: cid, wp_id: wid }, tt('done_restore', null, 'Workspace restored.'));
+          PDC.confirm(tt('restore_confirm', { wp: wid }, 'Restore the workspace to the checkpoint taken before ' + wid + ' ran? Files changed since then are overwritten.'), tt('act_restore', null, 'Restore Checkpoint'), true).then((ok) => {
+            if (ok) call('/api/campaign/restore', { campaign_id: cid, wp_id: wid }, tt('done_restore', null, 'Workspace restored.'));
+          });
         } }) : null,
       PDC.h('button', { class: 'small primary', text: tt('act_takeover', null, 'Take Over Manually'),
         onclick: () => takeover(cid, wid) }),

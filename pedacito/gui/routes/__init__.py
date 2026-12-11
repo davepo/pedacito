@@ -135,6 +135,7 @@ _ROUTE_ORDER = {
         '/api/permission/decide',
         '/api/review/decide',
         '/api/review/rediff',
+        '/api/review/reload',
         '/api/restore',
         '/api/undo',
         '/api/plan',
