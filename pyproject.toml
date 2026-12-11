@@ -6,10 +6,32 @@ readme = "README.md"
 requires-python = ">=3.11"   # tomllib
 license = "MIT"
 license-files = ["LICENSE"]
+keywords = [
+    "ai",
+    "coding-agent",
+    "local-llm",
+    "llm",
+    "ollama",
+    "llama-cpp",
+    "lm-studio",
+    "mcp",
+    "tui",
+    "gui",
+    "code-assistant",
+]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development",
+    "Topic :: Software Development :: Code Generators",
 ]
 dependencies = [
     # HTTP client for every model server and hosted API.
