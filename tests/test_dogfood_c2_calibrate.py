@@ -172,7 +172,7 @@ def test_profiler_thinking_probe_stays_tiny_and_keeps_the_ab_toggle():
     client = _ReasoningClient()
     fields = profiler.probe_thinking_control(client, _cfg(model="Qwen3-8B"))
     assert fields["thinking_verified"] is True
-    assert client.calls == [(32, False), (32, True)]
+    assert client.calls == [(128, False), (128, True)]
 
 
 # --------------------------------------------------------------------------- #
