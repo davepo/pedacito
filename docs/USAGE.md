@@ -175,10 +175,15 @@ reloads when a run finishes, so a website task shows its result immediately
 ### The CLI at a glance
 
 The package installs `pedacito` and a shorter alias, `pdc`. Both accept the same
-commands. Run `pedacito <command> --help` for every flag.
+commands. Run `pedacito <command> --help` for every flag. Bare `pdc` (with no
+subcommand) opens the `tui` when you already have a config, otherwise it starts the
+guided `setup` wizard; `pdc --help` prints the grouped, scannable command menu.
+Common flags include `--allow-shell`, `--allow-write`, `--permission-mode`,
+`--approval-policy`, `--persona-pack` and `--agent-role`.
 
 | Command | What it does |
 |---|---|
+| `pedacito init [PROJECT] [--yes] [--dry-run] [--force] [--json]` | One-command repo onboarding: detect the test runner and linter, write a starter `.pedacitoignore`, and draft `AGENTS.md` + `.pedacito.toml`. `--yes` accepts the detected defaults; `--dry-run` shows what would be written without writing; `--force` overwrites existing files |
 | `pedacito audit [PROJECT] [--offline] [--fix ID ...] [--severity LEVEL] [--max-cost USD] [--max-minutes M] [--json]` | Security review: a deterministic pre-scan (`--offline` makes zero model calls), then the multi-agent security-review DAG. `--fix` applies only the selected findings, inside an isolated git worktree. See [Security audit with pdc audit](#security-audit-with-pdc-audit) |
 | `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--scope project\|user] [--prompt TEXT \| --from-chat] [--dry-run] [--json]` | Creator Mode: write a validated skill, command, hook or codemod package, then audit and evaluate it before reload. See [Creator Mode and create-skill](#creator-mode-and-create-skill) |
 | `pedacito package eval NAME_OR_PATH [--offline \| --live] [--tasks ID ...] [--json]` | Alias of `pedacito pkg`: benchmark a package's prompt cost and trigger behaviour (see [Skill doctor and package eval](SKILLS_AND_TOOLS.md#skill-doctor-and-package-eval)) |
@@ -192,16 +197,18 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito models [list\|show] [--profile NAME] [--model ID] [--json]` | Print the active (or a named) profile's tuned numbers; `list` is an alias for the default `show`; `--model` names the model id for that view |
 | `pedacito models pack export\|import\|list [NAME_OR_FILE] [--pack-profile NAME] [--out FILE] [--apply] [--json]` | Portable model profile packs: `export` writes chosen profiles (and their calibration cards) with credentials stripped; `import` previews a pack and writes only with `--apply`; `list` shows the packs in your user model-pack folder. See [Model pack export and import](#model-pack-export-and-import) |
 | `pedacito models refresh` | Refresh the cached models.dev catalog (hosted context windows and prices) now; a failed fetch keeps the old cache |
-| `pedacito config --check` | Test the connection and generation. `--doctor` also probes structured output and reports the resolved project environment. `--setup` runs first-time setup; `--upgrade [--dry-run]` adds newly documented options to your file |
-| `pedacito doctor [PROJECT] [--bundle [OUT_ZIP]]` | Alias of `pedacito config --doctor`: model/structured-output probes plus the sandbox, detected test command and offline-resolved environment (interpreter, PATH, package manager, evidence). Detection never runs an environment manager. `--bundle` writes a deterministic, redacted diagnostic ZIP and exits without connecting; no source, `.env` or raw secret is included |
+| `pedacito models recommend [--json]` | Recommend a model/runtime for the detected hardware (VRAM, RAM, disk) with reasons, then offer to configure it; offline, no model call |
+| `pedacito models update-catalog [--json]` | Force a refresh of the hosted models.dev catalog cache (context windows and prices); a failed fetch keeps the old cache |
+| `pedacito config --check` | Test the connection and generation. `--doctor` also probes structured output and reports the resolved project environment. `--setup` runs first-time setup; `--upgrade [--dry-run]` adds newly documented options to your file; `--keys` lists, tests and deletes named credential slots |
+| `pedacito doctor [PROJECT] [--bundle [OUT_ZIP]] [--fix [--dry-run]]` | Alias of `pedacito config --doctor`: model/structured-output probes plus the sandbox, detected test command and offline-resolved environment (interpreter, PATH, package manager, evidence). Detection never runs an environment manager. `--bundle` writes a deterministic, redacted diagnostic ZIP and exits without connecting; no source, `.env` or raw secret is included. `--fix` inspects and safely repairs common broken states (stale context pins, corrupt model cards, orphaned `run.lock`, missing `.git/info/exclude`, plaintext `api_key`); `--dry-run` prints the repair plan without changing anything |
 | `pedacito calibrate` | Measure the active model (or `--all` local profiles) across specialty probes (`coding_logic`, `frontend_ui`, `3d_graphics_svg`, `general_use`, plus SQL, math, translation, testing and planning), emit small-context warnings when needed, and save a model card that tunes defaults. Hosted models are refused |
 | `pedacito profiles [--recommend]` | List profiles with their scores, and suggest role routing |
 | `pedacito profile [--show\|--run\|--reset]` | Show the hardware snapshot, last speed probe and active auto-tune; `--run` forces one probe, `--reset` drops cached measurements |
-| `pedacito ask PROJ -t "..."` | Run one task. Dry run by default. Add `--review`, `--apply`, `--plan`, `--refine`, `--continue` (resume the newest ask session), `--jsonl`, `--json`, or `--persona NAME` ([personas](#personas)) |
+| `pedacito ask PROJ -t "..."` | Run one task. Dry run by default. Add `--review`, `--apply`, `--plan`, `--refine`, `--continue` (resume the newest ask session), `--jsonl`, `--json`, or `--persona NAME` ([personas](#personas)). `pdc ask "fix the bug"` (positional prompt) and `echo "fix the bug" \| pdc ask` (piped stdin) work too; `-p`/`--print` prints only the answer on stdout for scripting |
 | `pedacito explain PROJ -q "..."` | Answer a question about the code. Never edits |
 | `pedacito auto PROJ -t "..."` | Turn a goal into a checklist, then implement it task by task |
 | `pedacito goal [PROJ] -c "..."` | Continuous `/goal` loop: iterate until the condition holds, with deterministic gates and an optional scout/verifier check, bounded by `--max-iterations` (default 10), `--max-cost` and `--max-minutes` (default 30). `--verify CMD` runs after each iteration; `--no-verifier` skips the model check; `--json` prints one summary object |
-| `pedacito plan --check [PLAN] [PROJECT]` | Validate a checklist against the index before an Auto or Complex run; `--impact` previews callers and tests. Exit 0 clean/warnings, 1 definite errors, 2 invalid. `pedacito plan --init [PROJECT]` writes a starter `PLAN.md` (refuses to overwrite without `--force`), and a missing checklist hints at both `--plan FILE` and `--init` |
+| `pedacito plan --check [PLAN] [PROJECT]` | Validate a checklist against the index before an Auto or Complex run; `--impact` previews callers and tests. Exit 0 clean/warnings, 1 definite errors, 2 invalid. `pedacito plan --init [PROJECT]` writes a starter `PLAN.md` (refuses to overwrite without `--force`), and a missing checklist hints at both `--plan FILE` and `--init`. `--clear` archives and removes the active `PLAN.md`; `--purge`/`--delete` removes it without archiving |
 | `pedacito autopsy --last [PROJECT]` | Classify why the last run failed, from its recorded typed events; read-only, no model call. Exit 0 always |
 | `pedacito debug-report [PROJECT]` | Write a standardized, redacted Debug Report for sharing by hand (`--run ID`, `--out FILE`, `--no-model`, `--json`). Nothing is uploaded; see [`debug-report`](#debug-report-a-shareable-redacted-report) |
 | `pedacito tools [PROJECT] [--task TEXT]` | Show which tools the model is offered for a task, the reason each is on or off, and its permission; read-only. `--allow-tool NAME` on `ask`/`auto` restores one pruned tool for that task only |
@@ -244,7 +251,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | List, preview or apply one deterministic codemod recipe (13 ids: imports, print→logger, extract constant, annotation, parameter, wrap try/context, move symbol/file, deprecated, re-export). `--file`, `--symbol` and repeatable `--option KEY=VALUE`; preview is the default; apply needs `allow_write` (or the explicit `--allow-write` opt-in, like `ask --apply`) and lands one atomic, snapshotted transaction. The agent's `codemod` action exposes the same catalog through `operation=list\|preview\|apply` |
 | `pedacito recipe list\|show\|run NAME` | List bundled, user (config-dir `recipes/*.toml`) and project (`.pedacito/recipes/*.toml`) prompt recipes; `show` prints one prompt, and `run NAME [PROJECT] --var K=V ...` renders it and runs the ordinary `ask` engine. `--dry-run` prints the rendered prompt offline; `--json` is machine-readable. Bundled: `review-pr`, `add-tests`, `fix-lint`, `explain-arch` |
 | `pedacito image PROMPT` | Generate one image with a configured image-model profile (`--out`, `--size WxH`, `--steps`, `--seed`, `--negative`, `--json`). Saved under `.pedacito/images/` |
-| `pedacito index`, `map`, `files`, `cost` | Build and inspect the index. These need no model call, except `index` summaries |
+| `pedacito index`, `map`, `files`, `cost` | Build and inspect the index. These need no model call, except `index` summaries. `pedacito index scope [list\|add\|remove\|init-defaults] [PATTERNS...]` inspects or edits the indexed folders (`.pedacitoignore`/`.gitignore` rules), and `init-defaults` writes the sane built-in exclusions |
 | `pedacito diag [PATH]` | Alias of `pedacito diagnose`: run the project's detected linter or typechecker |
 | `pedacito parsers prefetch [--languages ...]` | Pre-warm the tree-sitter grammars for offline or air-gapped use and report ok or failed per language |
 | `pedacito eval` | Score the harness on fixture repositories. Use `--baseline` as a regression gate |
@@ -259,7 +266,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito scorecard render FILE` | Print the Markdown summary table of a stratified multi-language `scorecard.json` (offline) |
 | `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Run the deterministic prompt-injection redteam corpus against Pedacito's own guards (observation framing, injection flagging, path containment, sensitive-write refusal, the policy engine and secret scanning). Fully offline in deterministic mode and scores 1.0 in CI; `--mode live` runs it against a configured model. Exit 0 pass, 1 failure |
 | `pedacito artifacts audit [PROJECT] [--json]` | Scan the `.pedacito/` state directory (sessions, events, checkpoints, backups, scratch, trajectories, cache, prompt_reports, procs) for unredacted secrets and sensitive filenames. Findings carry masked previews only, and symlinks/junctions are never followed outside `.pedacito/`. Exit 0 clean, 1 findings |
-| `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Upkeep and specialist tools. `trust --package NAME_OR_PATH` pins reviewed package content; `mcp list|status|login|logout|restart` manages named MCP servers, and `mcp serve --root .` exposes Pedacito's read-only tools over stdio. `serve -- COMMAND...` runs a background dev server; `serve --host ADDR --allow-remote` serves the secure remote workspace + mobile PWA |
+| `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Upkeep and specialist tools. `trust --package NAME_OR_PATH` pins reviewed package content; `mcp list|status|login|logout|restart` manages named MCP servers, `mcp add <recipe> [--project] [--force] [--dry-run]` writes a curated offline recipe (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`) as a `trusted = false` server table, and `mcp serve --root .` exposes Pedacito's read-only tools over stdio. `serve -- COMMAND...` runs a background dev server; `serve --host ADDR --allow-remote` serves the secure remote workspace + mobile PWA |
 
 Benchmarks also run from the GUI through the **Benchmarks** button; the CLI
 command builds the same projects and writes the same reports.
@@ -540,6 +547,48 @@ In the TUI, `/chat-mode [auto-route|ask|task|auto|plan]` shows or changes the pi
 - **Hosted cost**: `cost_optimization`, `service_tier`, `provider_plan` and
   `hosted_scratch_threshold_chars` control spend. Local servers are never throttled,
   and a flat-rate `provider_plan` is never downgraded.
+
+## v0.9.0 features
+
+### CLI polish and unified onboarding
+
+Bare `pdc` now opens the `tui` when a config exists and the guided `setup` wizard
+otherwise, and `pdc --help` prints a grouped command menu instead of one long flat
+list. `pdc init` onboards a fresh repo in one command (test-runner/linter detection,
+`.pedacitoignore`, starter `AGENTS.md` + `.pedacito.toml`), `pdc doctor --fix` repairs
+broken state, `pdc plan --clear`/`--purge` manage the active plan, `pdc config --keys`
+manages named credentials, and `pdc index scope` manages the index exclusions. The
+`setup` wizard now covers hosted providers too (no VRAM prompt), and
+`pdc models recommend` / `pdc models update-catalog` cover the model-catalog path.
+`pdc ask "prompt"`, piped stdin and `-p`/`--print` make one-shot scripting clean.
+
+### TUI overhaul (v0.9.0)
+
+The TUI now runs each task on a non-blocking worker thread while the main loop keeps
+painting: the transcript live-scrolls, `Esc` cancels the running task, `Ctrl+O`
+expands/collapses tool cards, `/btw` asks a side question, `Ctrl+K` switches to the
+quick prompt, and `/queue` manages the busy queue. Mid-run **steering** and
+**clarifying questions** are collected by the main loop, so the worker never reads
+stdin. `Ctrl+C` is safe on POSIX: at an idle prompt it clears the unsent draft, and a
+second press during a run exits; `SIGWINCH` resizes the layout live. `Ctrl+P` cycles
+the profile, and `Ctrl+L` cycles the model. Permission prompts render as wrapped
+single-key banners, and the `/` popup filters built-in slash commands plus your
+`.pedacito/commands/*.md` templates. New slash commands include `/resume`, `/copy`,
+`/auth`, `/ignore`, `/persona` (with `/picard` alias), `/plan clear`, `/bell` and
+`/think-view`. The calibration badge is honest (it checks the saved card rather than
+assuming), and the footer reports VRAM plus TTFT/prefill/decode/cache-write telemetry.
+
+### GUI & Desktop (v0.9.0)
+
+The browser GUI and PySide6 desktop shell gained: a **Command Palette**
+(`Ctrl/Cmd+K`), inline live-streaming **Reasoning & Tool-Call timeline cards**, a
+streaming **Command Runner / Terminal drawer**, a **Workspace File Tree** with a
+line-numbered viewer ("Ask about selection"), full GFM Markdown with offline syntax
+highlighting and code Copy, diff hunk comments plus **Request Revision**, an **Index
+Scope Picker**, Quick Index defaults (`Shift+Click` for AI summaries), **Providers &
+API Keys** (OS keyring, multi-key PAYG/coding-plan), curated MCP recipes, custom
+`.pedacito/commands/*.md` `/` templates, **External Roots & Grants Manager**, **Clear
+Plan**, a Persona dropdown, attention alerts, and PySide6 desktop CORS/Wayland fixes.
 
 ## v0.7.1 features
 

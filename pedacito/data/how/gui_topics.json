@@ -3508,5 +3508,476 @@
     "cli": [
       "tui"
     ]
+  },
+  {
+    "id": "command-palette",
+    "title": "Open the Command Palette (Ctrl/Cmd+K)",
+    "summary": "One fuzzy launcher for files, settings, profiles, sessions and actions. Type to filter; Up/Down move and Enter runs. The same palette opens files in the viewer or pins them as @path references.",
+    "steps": [
+      "Press Ctrl+K (Cmd+K on macOS), or click the palette button in the topbar",
+      "Groups cover Quick Actions, Project Files, Model Profiles, Thinking Level and Saved Sessions",
+      "Quick Actions include Open Settings, Quick Index (no summaries), Index Scope, External Roots & Grants, Clear Plan, Checkpoints / Undo, Git: Commit & PR Draft, Open Command Runner and Toggle High-Contrast Theme",
+      "Pick a project file to pin `@path` into the composer, or open it in the viewer",
+      "Choose a Thinking Level to apply it to this session tab only"
+    ],
+    "keywords": [
+      "command palette",
+      "ctrl+k",
+      "cmd+k",
+      "launcher",
+      "fuzzy search",
+      "quick actions",
+      "jump to file",
+      "run command",
+      "palette"
+    ],
+    "cli": [
+      "gui"
+    ]
+  },
+  {
+    "id": "index-scope-picker",
+    "title": "Choose what gets indexed (.pedacitoignore)",
+    "summary": "The Index Scope picker shows the folder tree with per-folder file counts, ignored reasons and estimated token weight. Tick a folder to opt it back in, add .pedacitoignore rules, apply a preset, then reindex the structure without a model call.",
+    "steps": [
+      "Open Project ▾ → Index scope (.pedacitoignore)…, the Scope button beside Index, or the palette action",
+      "Built-in defaults always exclude .git, .github, .gitlab, .venv, venv, node_modules, __pycache__, dist, build and .pedacito",
+      "Tick a folder to opt it back in; a `!` negation is appended to .pedacitoignore",
+      "Use the presets Default Exclusions, Ignore .github/CI, Ignore tests or Sync with .gitignore",
+      "Press Apply & Reindex to save the file and rebuild the structural index (no model calls)",
+      "From a terminal: pdc index scope list|add|remove|init-defaults, with --depth N or --json",
+      "Pedacito artifacts are hidden from git through .git/info/exclude; that is separate from .pedacitoignore"
+    ],
+    "keywords": [
+      "index scope",
+      "pedacitoignore",
+      "ignore folders",
+      "exclude",
+      "opt in",
+      "reindex",
+      "presets",
+      "token weight",
+      "git info exclude",
+      "scope picker"
+    ],
+    "cli": [
+      "index"
+    ]
+  },
+  {
+    "id": "named-credentials-keyring",
+    "title": "Store named API keys in the OS keyring",
+    "summary": "Settings → Providers & API Keys keeps several labeled keys per provider, such as deepseek:coding_plan and deepseek:payg, in the OS keyring or an environment variable. Each slot keeps its own billing mode and rate-limit cooldown, and a plaintext key is never written to config.toml or project files.",
+    "steps": [
+      "Install the keyring extra once: pip install \"pedacito[keyring]\" (or install it from ⚙ Settings → Extras)",
+      "Open ⚙ Settings → Providers & API Keys, name the slot, pick a provider and billing mode, then paste the key",
+      "Choose OS keyring (default) or Environment variable; config.toml keeps only [credentials.<id>] metadata",
+      "Test a slot, rotate its key or delete it from the same tab; a delete keeps a .bak copy of the config",
+      "Point a profile at a slot with api_key_keyring or api_key_env",
+      "pdc config --keys lists each slot as Keyring, Env: VAR or Missing, and can test or delete it",
+      "credentials is a USER_ONLY_FIELDS setting: a project .pedacito.toml or .pedacito/ config can never add keys, even after pdc trust"
+    ],
+    "keywords": [
+      "named credentials",
+      "api keys",
+      "keyring",
+      "api_key_keyring",
+      "api_key_env",
+      "multiple keys",
+      "rotate key",
+      "billing mode",
+      "providers tab",
+      "credentials"
+    ],
+    "settings": [
+      "credentials"
+    ],
+    "cli": [
+      "config"
+    ]
+  },
+  {
+    "id": "persona-packs",
+    "title": "Pick a Persona Pack (5 built-in EN/ES archetypes)",
+    "summary": "A Persona Pack is a stylistic overlay: it relabels UI actions, TUI cues, briefings and debriefs and adds at most a 40-token tone nudge. It never changes permissions, the sandbox, tools or verification rules.",
+    "steps": [
+      "Open ⚙ Settings → Persona and choose Default, The Captain, The Maverick, The Fixer, The Atelier or The Alchemist",
+      "The five bundled packs ship in English and Spanish: calm command, bold prototyping, precise fixes, expressive craft and experimental synthesis",
+      "In the TUI, use /persona list, /persona ID or /persona default",
+      "In the CLI, pass --persona-pack ID for one run or set persona_pack in config.toml",
+      "User packs load only from ~/.config/pedacito/personas/; a project .pedacito/ directory is never read for them"
+    ],
+    "keywords": [
+      "persona pack",
+      "persona",
+      "the captain",
+      "the maverick",
+      "the fixer",
+      "the atelier",
+      "the alchemist",
+      "archetype",
+      "tone",
+      "labels"
+    ],
+    "settings": [
+      "persona_pack"
+    ],
+    "cli": [
+      "ask",
+      "tui",
+      "gui"
+    ]
+  },
+  {
+    "id": "inline-reasoning-tool-cards",
+    "title": "Read live reasoning and tool-call cards",
+    "summary": "The assistant card streams a collapsible Reasoning block with token count, characters and duration, plus a tool timeline. Each tool call shows its arguments, exit code, duration and output preview with a copy button, and subagents appear in the same card.",
+    "steps": [
+      "While a run streams, the live card shows Thinking… with reasoning as it arrives",
+      "Each tool call is its own card with tool name, argument preview, exit code, duration and an ok/error pill",
+      "Expand a tool card to read the output preview and copy it",
+      "Subagents and background jobs show their role, task and status in the inline tree, with a Cancel action while active"
+    ],
+    "keywords": [
+      "reasoning",
+      "thinking",
+      "tool calls",
+      "tool card",
+      "timeline",
+      "exit code",
+      "subagents",
+      "streaming",
+      "output preview"
+    ],
+    "cli": [
+      "gui"
+    ]
+  },
+  {
+    "id": "command-runner-drawer",
+    "title": "Stream a command in the Runner drawer",
+    "summary": "The Runner runs argv commands without a shell, streams output live and keeps a 50-entry history. Stop or kill a run, set a 1–600 second timeout, watch background processes and hand a crash to Fix This Crash.",
+    "steps": [
+      "Click ▶ Runner in the workspace header, open the palette action, or use the Run tab",
+      "Type an argv command (no shell) and press Enter; Up/Down recall the last 50 commands",
+      "Set a timeout from 1 to 600 seconds; stop or kill the process at any time",
+      "Active Background Processes lists daemon and background jobs, each with Kill",
+      "Fix This Crash turns the failure into a targeted repair task"
+    ],
+    "keywords": [
+      "runner",
+      "terminal",
+      "command runner",
+      "stream output",
+      "background processes",
+      "kill",
+      "timeout",
+      "fix this crash",
+      "argv"
+    ],
+    "cli": [
+      "gui"
+    ]
+  },
+  {
+    "id": "workspace-file-tree",
+    "title": "Browse files in the Workspace tree and viewer",
+    "summary": "The Files tab renders a collapsible repository tree beside a line-numbered offline viewer with syntax highlighting. Insert an @path or @path:line-range reference, copy the file or open it from the palette.",
+    "steps": [
+      "Open the Workspace Files tab and expand folders in the tree",
+      "Click a file to open it in the line-numbered viewer with syntax highlighting",
+      "Use Insert @ref to add `@path` or `@path:lines` to the composer, optionally with the selected snippet",
+      "Copy the whole file or the selected lines, or open a file by name from the Command Palette"
+    ],
+    "keywords": [
+      "file tree",
+      "workspace files",
+      "file viewer",
+      "syntax highlight",
+      "line numbers",
+      "at reference",
+      "browse files",
+      "viewer"
+    ],
+    "cli": [
+      "files"
+    ]
+  },
+  {
+    "id": "diff-hunk-comments",
+    "title": "Comment on diff hunks and request a revision",
+    "summary": "In the review drawer each hunk can be accepted on its own. Add an inline comment per hunk, then Request Revision rejects the patch and sends your comments back for a targeted rewrite instead of applying it.",
+    "steps": [
+      "Open the review drawer after an Edit or Auto run",
+      "Toggle a single Hunk to accept only that change; unselected hunks stay out of the write",
+      "Click the comment icon on a hunk and describe the revision you want",
+      "Press Request Revision (N) to reject the patch and start a revision with those comments",
+      "Without at least one hunk comment, Request Revision stays disabled"
+    ],
+    "keywords": [
+      "diff",
+      "hunk",
+      "inline comment",
+      "review",
+      "request revision",
+      "accept hunk",
+      "reject patch",
+      "targeted rewrite"
+    ],
+    "cli": [
+      "review"
+    ]
+  },
+  {
+    "id": "clear-plan",
+    "title": "Clear the active plan",
+    "summary": "Clear Plan archives the active checklist under .pedacito/plans/archive/ and removes it, so the next run starts clean. --purge deletes it without archiving.",
+    "steps": [
+      "In the GUI, press Clear Plan in the Plan panel or pick it in the Command Palette",
+      "In the TUI, /plan clear archives and removes the current plan",
+      "In the CLI, pdc plan --clear [PROJECT] archives to .pedacito/plans/archive/, then removes the plan file",
+      "Add --purge (alias --delete) to delete the file without archiving it"
+    ],
+    "keywords": [
+      "clear plan",
+      "delete plan",
+      "plan archive",
+      "purge",
+      "start over",
+      "plan.md",
+      "reset plan"
+    ],
+    "settings": [
+      "auto_plan_file"
+    ],
+    "cli": [
+      "plan"
+    ]
+  },
+  {
+    "id": "external-roots-grants",
+    "title": "Manage external roots and active grants",
+    "summary": "Allowed read and write roots live only in the user config. The grant manager lists live session and project broker grants with one-click Revoke, and project config can never widen the roots, even after pdc trust.",
+    "steps": [
+      "Open External Roots & Active Grants from the Command Palette or the security section",
+      "Add a read or write root; it is persisted strictly to the user config",
+      "Review Active grants (session or project scope) and press Revoke to drop one immediately",
+      "Out-of-tree writes still pass through the Permission Broker with a diff-gated Allow This Edit, Allow Folder for Session or Always Allow Folder prompt",
+      "pdc doctor --fix repairs a missing .git/info/exclude and other common broken states"
+    ],
+    "keywords": [
+      "external roots",
+      "allowed_read_roots",
+      "allowed_write_roots",
+      "grants",
+      "revoke",
+      "permission broker",
+      "out-of-tree",
+      "user config"
+    ],
+    "settings": [
+      "allowed_read_roots",
+      "allowed_write_roots"
+    ],
+    "cli": [
+      "doctor"
+    ]
+  },
+  {
+    "id": "mcp-recipes",
+    "title": "Add a curated MCP recipe",
+    "summary": "Settings → MCP Servers offers + Add from Recipe… for filesystem, github, sqlite, postgres, playwright and fetch. Every recipe is an offline draft marked trusted = false and never contains a plaintext token.",
+    "steps": [
+      "Open ⚙ Settings → MCP Servers and press + Add from Recipe…",
+      "Pick a recipe; the generated [mcp_servers.<name>] table is a draft you still review",
+      "In the CLI, pdc mcp --list-recipes prints the catalog and pdc mcp add RECIPE writes it (--project for .pedacito.toml, --dry-run to preview)",
+      "Fill a token through an environment variable or the connector's OAuth login, never inline plaintext",
+      "Use pdc mcp status, login NAME and restart NAME to manage the connector"
+    ],
+    "keywords": [
+      "mcp recipes",
+      "add mcp",
+      "filesystem",
+      "github",
+      "sqlite",
+      "postgres",
+      "playwright",
+      "fetch",
+      "curated",
+      "trusted false"
+    ],
+    "settings": [
+      "mcp_servers"
+    ],
+    "cli": [
+      "mcp"
+    ]
+  },
+  {
+    "id": "slash-templates",
+    "title": "Use custom / slash templates",
+    "summary": "Type / in the composer to open Slash templates. Each Markdown file in ~/.config/pedacito/commands/ or <project>/.pedacito/commands/ becomes a reusable prompt, and a project template overrides a user template with the same name.",
+    "steps": [
+      "Put a Markdown file in ~/.config/pedacito/commands/ (user) or <project>/.pedacito/commands/ (project)",
+      "The first heading or line becomes the description; the body is the prompt",
+      "Type / in the composer, filter the menu and press Enter to insert the template",
+      "A project template with the same name overrides the user one"
+    ],
+    "keywords": [
+      "slash commands",
+      "slash templates",
+      "custom prompt",
+      "commands directory",
+      "reusable prompt",
+      "slash menu"
+    ],
+    "cli": [
+      "chat"
+    ]
+  },
+  {
+    "id": "thinking-dropdown",
+    "title": "Set the local multi-level Thinking level",
+    "summary": "The topbar Think dropdown applies a thinking level to this session tab only. It lists only what the active model supports, including multi-level local models such as Qwen4 and Qwen3.8, and probes a live llama-server for its real levels.",
+    "steps": [
+      "Pick Default, Off, On, Low, Medium, High or xHigh in the topbar Think dropdown",
+      "The dropdown is built from the verified capability: N/A for non-thinking models, Off/On for toggle-only models, and no Off for always-thinking models",
+      "The choice is clamped to max_thinking_level and never rewrites your saved profile",
+      "In the TUI use /think [level]; in the CLI use --think LEVEL or inline profile:level",
+      "pdc calibrate verifies whether a level really suppresses reasoning on this (server, model) pair and saves it to the model card"
+    ],
+    "keywords": [
+      "thinking",
+      "reasoning",
+      "thinking dropdown",
+      "qwen4",
+      "qwen3.8",
+      "llama-server",
+      "multi-level",
+      "effort",
+      "xhigh",
+      "calibrate"
+    ],
+    "settings": [
+      "thinking_level",
+      "max_thinking_level"
+    ],
+    "cli": [
+      "calibrate"
+    ]
+  },
+  {
+    "id": "grounding-gate",
+    "title": "Verify answers with the grounding gate",
+    "summary": "The grounding gate checks a non-edit deliverable before it is accepted. Stage 1 is deterministic and offline: it extracts file paths, line ranges, symbols, test results, metrics, severities and conclusions and verifies them against the index, the disk and any supplied evidence. A material finding blocks auto-acceptance.",
+    "steps": [
+      "The gate runs on ask/explain answers, pdc audit reports, pdc review summaries, campaign briefs and eval question rows",
+      "Stage 1 needs no model: file and symbol claims are resolved through the index and security.resolve_safe_path",
+      "Material findings (fabricated paths, gross line inventions, false test-pass claims, metric mismatches, inverted conclusions, wrong severities) block auto-accept",
+      "Minor findings such as small line offsets are reported without blocking",
+      "Opt-in Stage 2 is a strict-JSON model judge that can only add findings, never remove Stage-1 ones; errors fail safe",
+      "Pass evidence (test_result, metrics, severities, findings) when the caller has ground truth"
+    ],
+    "keywords": [
+      "grounding gate",
+      "hallucination",
+      "source grounded",
+      "verify answer",
+      "fabricated file",
+      "false claim",
+      "evidence",
+      "material finding",
+      "line range",
+      "test pass"
+    ],
+    "cli": [
+      "explain",
+      "audit"
+    ]
+  },
+  {
+    "id": "eval-harness-v3",
+    "title": "Score models with Eval Harness v3",
+    "summary": "Eval Harness v3 scores with dense per-criterion judgments instead of a single pass or fail, adds reliability bars and five-bucket cost, and uses stratified splits. Noisy suites and transfer/ablation matrices keep an improvement claim honest.",
+    "steps": [
+      "Score every row on named criteria; each criterion is dense from 0 to 1, not one bit",
+      "Reliability bars require repeated runs to agree before a result counts",
+      "Cost is split into five buckets, so a cheap-looking model cannot hide retries or repairs",
+      "Stratified dev/holdout splits keep languages and size bands represented",
+      "Noisy suites and transfer/ablation matrices show whether a gain moves or only shifts cost",
+      "The same harness backs bench scorecards and the pdc evolve promotion gate"
+    ],
+    "keywords": [
+      "eval harness",
+      "eval v3",
+      "dense scoring",
+      "criteria",
+      "reliability",
+      "cost buckets",
+      "stratified splits",
+      "transfer",
+      "ablation",
+      "scorecard"
+    ],
+    "cli": [
+      "bench",
+      "scorecard",
+      "eval"
+    ]
+  },
+  {
+    "id": "rlm-composition",
+    "title": "Bound recursive RLM composition",
+    "summary": "Bounded read-only RLM composition lets the model write a small program that asks local sub-queries and combines the results. A hard depth ceiling, one shared budget, a wall-clock deadline and local-only sub-queries keep the recursion finite and offline-safe.",
+    "steps": [
+      "The model writes restricted Python that calls RLM sub-queries; the script runs in the codemode sandbox",
+      "Depth can never exceed the hard ceiling, whatever the script asks for",
+      "Every sub-call draws from one thread-safe budget; cancel stops the whole tree",
+      "A wall-clock deadline refuses further calls when it expires",
+      "Sub-queries are local-only: hosted routing is refused when auto_route_allow_hosted is false",
+      "Oversized results are truncated with an explicit marker instead of flooding the parent",
+      "Decomposition-curriculum trajectories record the tree for training and review"
+    ],
+    "keywords": [
+      "rlm",
+      "recursive composition",
+      "bounded",
+      "depth ceiling",
+      "budget",
+      "codemode",
+      "sub-query",
+      "decomposition curriculum",
+      "read only"
+    ],
+    "cli": [
+      "ask",
+      "tui"
+    ]
+  },
+  {
+    "id": "evolve-harness",
+    "title": "Evolve the harness with pdc evolve",
+    "summary": "pdc evolve copy-and-adapts one harness mechanism at a time in isolated git worktrees, archives every candidate with its diff, code, scores and traces, and promotes only when it clears the Eval Harness v3 min_delta gate without hallucination or transfer regression.",
+    "steps": [
+      "Run pdc evolve run --track retrieval (zero extra model calls) or --track harness",
+      "Set --iterations, --population and --min-delta; --dry-run skips the archive",
+      "Inspect a run with pdc evolve status|frontier|inspect CANDIDATE_ID",
+      "pdc evolve promote CANDIDATE_ID previews the patch; add --apply to write it to the live tree",
+      "Security, sandbox, policy, secret, taint, recovery and auth files are hard-locked",
+      "Candidates live under .pedacito/evolve/<run_id>/ with meta.json, diff.patch, code/, scores.json and redacted traces"
+    ],
+    "keywords": [
+      "evolve",
+      "harness evolution",
+      "self improve",
+      "pareto frontier",
+      "min delta",
+      "promote candidate",
+      "archive",
+      "retrieval track"
+    ],
+    "cli": [
+      "evolve"
+    ]
   }
 ]

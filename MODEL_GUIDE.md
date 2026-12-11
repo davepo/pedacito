@@ -593,16 +593,39 @@ These are examples. Check the model card and chat template for the exact switch.
 
 | Family | What to expect |
 |---|---|
+| **Qwen4 / Qwen3.8** | Multi-level `reasoning_effort` (`qwen4`: `off`/`low`/`high`/`xhigh`; `qwen3.8`: `off`/`low`/`medium`/`xhigh`) discovered via `arch_library.json` and live `llama-server` chat-template probing. |
 | **Qwen3 / 3.5** | Hybrid thinking, switched with `enable_thinking` or `/no_think`. Strong tool use. A good worker with thinking off and a good planner with it on. |
 | **Gemma 3 / 4** | Gemma 3 has no thinking. Gemma 4 has reasoning off by default and opt-in. Good instruction following. |
 | **Nanbeige 4.x** | Thinking is on by default, and output includes `<think>` blocks. Strong for its size, but token-heavy. Turn it off for the worker. |
 | **LiquidAI LFM2.5 / LFM3** | Very small and fast. LFM2.5-Thinking and LFM2.5-24B-A2B always reason. LFM3 supports `enable_thinking`. Prefer an Instruct variant for routine editing. |
 | **DeepSeek R1 and V3.x** | R1-style models always think and can be slow. V3.1 and later hybrids expose a `thinking` switch. Budget for it, or use a non-thinking coding model as the worker. |
 | **GLM 4.x / 5** | Hybrid `enable_thinking` and strong tool use. Large variants need substantial VRAM. |
-| **GPT-OSS** | Always reasons. `reasoning_effort` lowers the cost but does not turn it off. Good tool use. The 20B size is the realistic local option. |
+| **GPT-OSS / Inkling** | Always reasons (`always_on_levels`: `low`/`medium`/`high`). `reasoning_effort` lowers the cost but does not turn it off. Good tool use. The 20B size is the realistic local option. |
 | **Mistral / Magistral** | Magistral-style models use their own reasoning format and often always reason. Mistral Small 4 has an effort toggle. |
 | **Granite** | 3.2 and 4.2 have thinking toggles. Small and instruction-oriented. Check the version. |
 | **Phi-4 reasoning** | Reasoning is written in `<think>`-style tags, imposed by the prompt. No standard off switch. Can be slow on long reasoning. |
+
+### Local multi-level thinking discovery
+
+Pedacito exposes exact per-model thinking levels in the GUI topbar dropdown and
+TUI `/think` without manual wiring:
+
+1. **Data-driven family library (`arch_library.json`):** `pedacito/data/arch_library.json`
+   defines each family's `thinking_spec` (`qwen4` `off`/`low`/`high`/`xhigh`,
+   `qwen3.8` `off`/`low`/`medium`/`xhigh`, `inkling`/`gpt-oss` `low`/`medium`/`high`,
+   `qwen3`/`qwen3.5` `off`/`on` toggle), temperatures, KV geometry, and native
+   tool format. Override or add custom fine-tunes anytime in
+   `~/.config/pedacito/arch_overrides.toml` (or `.json`).
+2. **Live `llama-server` chat-template probing:** During calibration or probe,
+   Pedacito tests `reasoning_effort` levels and parses `llama-server`'s
+   `supported levels: ...` chat-template diagnostic (or measures reasoning-length
+   differences across levels) so custom GGUFs advertise their exact supported set.
+3. **Proxy stub handling:** When an Ollama-compatible proxy in front of
+   `llama-server` (such as Lemonade or `llama-swap`) returns a synthetic empty-template
+   stub with `details.family == "llamacpp"`, Pedacito ignores the stub instead of
+   clamping the model to `none`, falling through to `arch_library.json` and live
+   probing. Unverified coarse `toggle` cards also upgrade automatically when a richer
+   multi-level family/provider spec matches.
 
 ---
 
@@ -611,6 +634,18 @@ These are examples. Check the model card and chat template for the exact switch.
 Calibration measures a model on the things Pedacito depends on, then saves the
 result as a **model card**. The card tunes Pedacito's defaults for that model. It
 does not replace your own measurements.
+
+### 2-Tier Auto-Calibration (Tier-0 + Tier-1)
+
+- **Tier-0 automatic micro-probe (`auto_micro_calibrate = true`):** On the first
+  run against an unseen local model, Pedacito runs a ~6-second micro-probe
+  before dispatching: it measures prefill and decode `tok/s`, KV-cache hit
+  behavior, thinking capability, and tool/edit sanity, then persists a Tier-0
+  card automatically (hosted endpoints are never probed).
+- **Tier-1 deep calibration (`pedacito calibrate`):** Runs the full multi-repeat
+  suite below for long-context needles, specialty tags, and multi-arm edit-mode
+  selection. Passive drift monitoring warns if live prefill/decode speed or
+  truncation rates drift from the card.
 
 ```bash
 pedacito calibrate --profile worker          # full run, about a few minutes
@@ -729,6 +764,62 @@ For hosted models, set the plan and the spend policy in the profile:
   reply length of helper roles. A cap only lowers a budget.
 
 Local servers are never throttled by any of these settings.
+
+## Execution engine, hardware & Eval Harness v3 (v0.9.0)
+
+### Dual-loop `execution_mode = "auto"`
+
+`execution_mode = "auto"` (the v0.9.0 default) picks the right loop from the
+model's band and measured card:
+
+- **4B–14B local models (`<=14b` band, or uncalibrated/grammar-only cards):**
+  stays on `two_phase` (grammar-constrained `gather` followed by bounded
+  single-hunk/symbol edits).
+- **MoE (`local-moe`), calibrated large local models (`15b-39b` / `40b+` with
+  verified native tool calls), and hosted models:** unlocks streaming `interleaved`
+  over unified `LLMClient.chat_turn()`, with native Gemini/Responses/Anthropic
+  thinking & tools.
+
+### Hardware advice, latency budgeting & telemetry
+
+- **`pdc models recommend`:** prints offline VRAM/RAM hardware model advice from
+  `arch_library.json` plus a suggested local specialist team (`--vram-gb GB`,
+  `--json`).
+- **`pdc models update-catalog`:** opt-in refresh of the `models.dev` hosted
+  catalog and local family library (never runs unsolicited offline).
+- **Cross-platform VRAM & separated speed telemetry:** probes GPU memory across
+  NVIDIA (`nvidia-smi`), AMD (`rocm-smi` / Linux sysfs), Windows (DXGI + WMI),
+  and macOS Apple Silicon unified memory, while separating **TTFT**,
+  **Prefill tok/s**, and **Decode tok/s**.
+- **`max_prefill_seconds` latency budgeting:** caps prompt-token budgets using
+  the model's measured prefill speed so large contexts do not stall interactive
+  turns on slower GPUs.
+- **Named multi-key provider credentials:** `[credentials.<id>]` tables in user
+  config bind `api_key_ref` slots to OS-keyring or env-backed keys alongside
+  `billing_mode` (`payg` vs `coding_plan` / `token_plan` / `free`), keeping
+  flat-rate coding plans unthrottled (`pdc config --keys`, GUI Settings).
+
+### Eval Harness v3
+
+Eval Harness v3 (`pedacito eval` and `pedacito bench --scorecard`) adds
+high-signal metrics and transfer checks alongside legacy pass rates:
+
+- **Dense sub-criterion scoring:** `pooled_criterion_pass_rate` (passed criterion
+  weight / total weight for smooth hill-climbing),
+  `hallucination_gated_all_pass_rate` (all criteria passed with zero Material
+  hallucinations from `grounding_gate.py`), and `near_pass` shares (`missing_0`,
+  `missing_le_1`, `missing_le_2`).
+- **3-trial reliability bars:** `all_n_pass_rate` (overnight stability across
+  `DEFAULT_RELIABILITY_TRIALS = 3`) vs `at_least_1_pass_rate`, plus `flakes`
+  tracking.
+- **5-bucket token cost accounting:** separates `input`, `cache_hit`,
+  `cache_write`, `reasoning`, and `answer` tokens so thinking and cache reuse
+  are measured independently.
+- **Stratified splits, noisy-workspace suite & transfer matrices:**
+  deterministic token-density `stratified_split` (dev/test), noisy-workspace
+  tasks (`build_noisy_workspace_suite`), Cross-Model Transfer Matrices
+  (`build_transfer_matrix`), and Thinking-On vs Thinking-Off ablations
+  (`build_thinking_ablation`).
 
 ## Small models, sparse MoE and remote boxes (v0.3.3)
 

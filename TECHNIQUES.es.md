@@ -430,6 +430,53 @@ Costo: sin llamadas al modelo, sin nuevas formas de prompt; el precio es la disc
 
 ---
 
+## Técnicas de v0.9.0
+
+La versión 0.9.0 añade cuatro innovaciones centrales de verificación y arnés preservando todas las invariantes deterministas y de caché de prefijo:
+
+### 59. Compuerta de Alucinaciones Materiales Fundamentada en Código (`pedacito/grounding_gate.py`)
+
+**Problema.** Los entregables sin edición (respuestas de `ask`/`explain`, informes de `pdc audit`, resúmenes de `pdc review`, entregas de Campaña, filas de evaluación) carecen de compuerta sintáctica o de pruebas, por lo que un modelo pequeño puede inventar rutas, citar líneas fuera de rango, afirmar que las pruebas pasaron cuando fallaron o alterar la severidad de un hallazgo.
+
+**Técnica.** Verificación en dos etapas (`verify_deliverable`):
+
+- **Etapa 1 (determinista, sin LLM, en milisegundos):** extrae afirmaciones de rutas, rangos de líneas y símbolos del entregable y las verifica contra el `Index` del proyecto y el disco (estrictamente mediante `security.resolve_safe_path`, manteniendo el confinamiento y sin leer rutas sensibles del host), además de un diccionario opcional `evidence` de verdad de referencia (`test_result`, `metrics`, `severities`, `findings`).
+- **Etapa 2 (opcional `stage2=True`):** un juez opcional en JSON estricto solo puede *agregar* hallazgos, nunca eliminar los de Etapa 1, y cualquier error, timeout o respuesta mal formada revierte de forma segura al veredicto de Etapa 1.
+- **Material frente a Menor y bloqueo de autoaceptación:** los hallazgos se clasifican en **Materiales** (`fabricated_file`, `fabricated_symbol`, `line_out_of_range`, `false_test_pass`, `metric_mismatch`, `inverted_conclusion`, `wrong_severity`) frente a **Menores** (pequeños desfases de línea). Cualquier marca material activa `blocks_auto_accept = True`, bloqueando la autoaceptación desatendida en `ask`, `audit`, `review`, informes de entrega de Campañas y `scorecard.json` (`hallucination_gated_all_pass_rate`).
+
+### 60. Composición recursiva RLM acotada y currículo de descomposición (`pedacito/rlm_exec.py`)
+
+**Problema.** Los archivos extensos, logs o barridos multiarchivo pueden desbordar la ventana de contexto de un modelo de 4B–14B, mientras que los agentes recursivos sin límites disparan el costo en tokens, la latencia y la superficie de riesgo.
+
+**Técnica.** `rlm_exec.py` implementa un motor sub-LM recursivo en Python puro y de solo lectura consumido por el sandbox Python con lista blanca AST de `mcp_codemode` mediante tres funciones globales: `sub_query`, `map_chunks` y `chunk_text`.
+
+- **Límites duros no eludibles (`RlmBudget`):** acota la profundidad de recursión (`MAX_DEPTH_HARD_CEILING = 3`, por defecto `2`), llamadas sub-LM totales (`12`), tokens totales (`64,000`), costo máximo en USD (`$0.50`), tamaño por fragmento/resultado, abanico de `map_chunks` (`16`) y plazo compartido con `RunBudget` y cancelación.
+- **Solo local y solo lectura:** las subconsultas no reciben herramientas de escritura, shell ni red, y cada endpoint destino se valida mediante `config._endpoint_is_local` (`auto_route_allow_hosted` se fuerza apagado; los endpoints no locales lanzan `RlmSecurityError`).
+- **Defensa en profundidad:** entradas y salidas pasan por `safety.redact()` y etiquetado de datos no confiables `taint.mark_from_text` para que las inyecciones en un fragmento escaneado no se conviertan en instrucciones.
+- **Currículo de descomposición en 3 etapas (`dataset.py` / `foundry.py`):** exporta trayectorias verificadas y depuradas con `safety.scrub()` ordenadas en `Stage 1: chunk_extract`, `Stage 2: map_reduce_synthesis` y `Stage 3: multi_file_localize_and_patch`, recortadas a presupuestos compactos (`2048`/`4096`/`8192` tokens) para que modelos estudiantes de 4B–14B adquieran generalización composicional sin GPU ni PyTorch al generar el dataset.
+
+### 61. Evolución automatizada del arnés a nivel de código (`pedacito/evolve.py`, `pdc evolve`)
+
+**Problema.** Ajustar manualmente pesos de recuperación, heurísticas de compactación, prompts o verificadores previos entre niveles de modelo es lento y propenso a sobreajustar a una sola ejecución.
+
+**Técnica.** `pdc evolve` automatiza la evolución a nivel de código del arnés como un bucle de búsqueda seguro sin conexión e inspeccionable:
+
+- **Archivo en sistema de archivos:** cada diff de código candidato, puntuaciones de Eval Harness v3 y trazas se guardan como archivos planos bajo `.pedacito/evolve/<run_id>/`.
+- **Copiar y adaptar en worktree aislado:** muta un mecanismo a la vez dentro de un git worktree aislado en la pista `retrieval` (Python puro sin llamadas extra: `select.py`, `rank.py`, `context_manager.py`, `fold.py`) o `harness` (añade `prompts.py`, `verify.py`, `tools/schema.py`, `pedacito/loop/*`).
+- **Frontera de Pareto y muestreo diverso:** `compute_pareto_frontier` mantiene la frontera exacta no dominada precisión-vs-tokens (`pooled_criterion_pass_rate` frente a mediana de tokens) y muestrea padres diversos (`--population`).
+- **Compuerta de promoción `min_delta` y bloqueos de seguridad no anulables:** un candidato solo se promueve si supera el margen de ruido `min_delta` de Eval Harness v3 (`0.02` por defecto; vista previa en seco por defecto). `LOCKED_SECURITY_PATHS` (`security.py`, `policy.py`, `taint.py`, `safety.py`, `secrets_store.py`, `net.py`, `gitops.py`, `grounding_gate.py`, `evolve.py`, `config/schema.py`, `gui/server.py`, `tools/execution.py`), `_LOCKED_GLOBS` (`sandbox*.py`, `recovery*.py`, `permissions*.py`) y `.git`/`.github` están bloqueados de forma estricta antes de aplicar la propuesta y de nuevo antes de promoverla.
+
+### 62. Paquetes de Persona guiados por datos (`pedacito/personas/{roles,packs}`)
+
+**Problema.** Mezclar capas estilísticas de tono con roles de agente que restringen capacidades introduce ambigüedad de seguridad y desperdicia tokens valiosos en modelos pequeños.
+
+**Técnica.** `pedacito/personas/` separa ambos conceptos con claridad:
+
+- **Roles `AgentPersona` (`roles.py`):** `.pedacito/agents/*.md` y definiciones de rol del usuario (`planner`, `builder`, `reviewer`, `tester`, `documenter`, `creator`) que solo pueden *restringir* permisos, herramientas y presupuestos.
+- **Paquetes de Persona estilísticos (`packs.py`):** 5 paquetes EN/ES integrados (**El Capitán / The Captain**, **El Audaz / The Maverick**, **La Estratega / The Fixer**, **El Taller / The Atelier**, **El Alquimista / The Alchemist**) con etiquetas de GUI/TUI/CLI y una indicación mínima de `<=40` tokens (`<=220` caracteres). Los paquetes de usuario cargan exclusivamente desde `~/.config/pedacito/personas/` (nunca desde `.pedacito/` de repositorios no confiables), validan IDs `^[a-z0-9_-]{1,48}$` y eliminan/rechazan `_FORBIDDEN_PACK_FIELDS` sobre permisos, sandbox, `allow_shell`, `auto_route_allow_hosted` y verificación.
+
+---
+
 ## Técnicas de v0.8.0
 
 La versión 0.8.0 añade cuatro técnicas que ayudan a los modelos pequeños a mantenerse en el buen camino durante una sesión larga.
@@ -724,6 +771,10 @@ que el prefijo KV `messages[0:2]` byte a byte idéntico se preserva exactamente 
 | Limpieza del árbol de procesos en Windows (envoltorio de job suspendido + handle retenido + recorrido de huérfanos) | §51 | Ninguna (siempre activo; es el camino `stop` de Windows) | `job_note` / `born_ft` / `descendants` / `stop_note` / `stop_incomplete` en `.pedacito/procs/*.json`; el crisol de huérfanos + pruebas de portabilidad con kernel32 falso |
 | Modo de edición estructurado (una única respuesta JSON estricta, validada localmente y aplicada de forma atómica) | §57 | `edit_mode = "legacy"` (por defecto) | `edit_mode = "structured"`; eventos `schema_enforcement` (`strict`/`json_object`/`prompt_only`) y `schema_rejection`; los `edit_mode_scores` de tres brazos en la tarjeta del modelo |
 | Perfil de prompt ligero + compactación por inactividad (`prompt_profile`, `idle_compact_seconds`) | §58 | `prompt_profile = "standard"`, `idle_compact_seconds = 0` (ambos por defecto) | Un prompt de sistema de ~1.4k tokens con el núcleo de 4 herramientas en Settings → Profiles → Reasoning & Execution Overrides; el evento redactado `idle_compacted` |
+| Compuerta de Alucinaciones Materiales Fundamentada en Código (`grounding_gate.py`) | §59 | `stage2=False` por defecto para juez en Etapa 2; Etapa 1 determinista siempre activa en entregables | `blocks_auto_accept` en `ask`, `audit`, `review`, entregas de Campaña y `hallucination_gated_all_pass_rate` en `scorecard.json` |
+| Composición RLM acotada + currículo en 3 etapas (`rlm_exec.py`) | §60 | Solo local y solo lectura por diseño (límites duros en `RlmBudget`) | `sub_query`/`map_chunks`/`chunk_text` en `mcp_codemode`; receta `decomposition_curriculum` en `dataset.py`/`foundry.py` |
+| Evolución automatizada del arnés (`evolve.py`, `pdc evolve`) | §61 | Vista previa en seco por defecto (`--apply` obligatorio en `promote`) | Archivo `.pedacito/evolve/<run_id>/`, `pdc evolve frontier`, compuerta `min_delta`, rutas de seguridad bloqueadas |
+| Paquetes de Persona guiados por datos (`personas/{roles,packs}`) | §62 | `persona_pack = "default"` (desactivado) | Ajustes, CLI `--persona-pack`, TUI `/persona`; paquetes de usuario en `~/.config/pedacito/personas/` |
 
 ## Técnicas que existen pero no encajan bien
 

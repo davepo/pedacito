@@ -4,13 +4,13 @@ This is the checklist for cutting a Pedacito (`pdc`) release. It covers the
 two-file version contract, the pre-flight gates, and the merge → tag → build →
 publish sequence.
 
-## Current release: v0.7.0
+## Current release: v0.9.0
 
 | Item | State |
 |---|---|
-| Release branch | `v0.7.0-dev` (WP-7001–WP-7008: `dataset`/`train`/`distill`, open small-model leaderboard, persistent prefix KV cache & inference optimization, Linux `pedacito[desktop]` hardening, live Settings calibration sync & `inkling` defaults, `how` hosted synthesis/layout fixes, permission-gated `CAT_EXTERNAL_READ`, and final optimization/release gate) |
-| Version in the tree | `0.7.0` in `pyproject.toml` and `pedacito/__init__.py` |
-| CHANGELOG | `## v0.7.0 — 2026-12-02` covers all v0.7.0 items (WP-7001–WP-7008) |
+| Release branch | `v0.9.0-dev` (WP-9001–WP-9023: security/sandboxes/recovery/SQLite; dual-loop runtime, calibration and local multi-level thinking; broker permissions, named credentials, index scope and the CLI/TUI/GUI/PySide6 overhaul; Persona Packs, Eval Harness v3, grounding gate, bounded RLM composition, `pdc evolve` and structural decomposition) |
+| Version in the tree | `0.9.0` in `pyproject.toml` and `pedacito/__init__.py` (bump both together in this release; see step 2) |
+| CHANGELOG | `## v0.9.0 — 2026-12-10` covers all four v0.9.0 waves (WP-9001–WP-9023) |
 | Merged to `main`, tagged, built for upload, or published | No. Each of these happens only after the release is approved (steps 1, 5, 6 and 9 below) |
 
 Check PyPI and `git tag --list` before quoting what is published. This file
@@ -26,7 +26,9 @@ in the same commit**:
 
 `tests/test_release_hygiene.py` is the drift guard: it parses both values,
 fails if they differ, and fails if `CHANGELOG.md` has no `## v<version>`
-heading for that version. Run it before every release commit.
+heading for that version. `tests/test_v080_release_hygiene.py` and
+`tests/test_wp9023_release_gate.py` pin the historical release contracts, so
+they must stay green as well. Run them before every release commit.
 
 ## Release checklist
 
@@ -51,22 +53,30 @@ runtime `pdc --version` and the update checker read `__version__`.
 
 ```bash
 python -m ruff check pedacito/ tests/
-python -m pytest -q tests/test_release_hygiene.py tests/test_i18n_and_docs_integrity.py tests/test_doc_sync.py
+python scripts/quality_gate.py --all
+python scripts/dogfood_smoke.py --all
+python -m pytest -q tests/test_release_hygiene.py tests/test_v080_release_hygiene.py \
+  tests/test_wp9023_release_gate.py tests/test_i18n_and_docs_integrity.py \
+  tests/test_doc_sync.py tests/test_how.py
 python -m pytest -q
 ```
 
-All three must pass. The full suite takes several minutes (about 4,200 tests
-at the v0.3.2 cut) and includes the drift guard. Run the
-guard alone while iterating:
+All gates must pass. `scripts/quality_gate.py --all` runs the dead-code,
+performance-budget, prompt-bloat and lazy-import checks; `--multiplier` scales
+its timing budget on a slow machine. `scripts/dogfood_smoke.py --all` executes
+the black-box journeys offline (add `--require-browser` when the GUI tier must
+be covered, and `--json` for a machine-readable report). The full pytest suite
+takes several minutes and is the final release gate. Run the drift guards alone
+while iterating:
 
 ```bash
-python -m pytest -q tests/test_release_hygiene.py
+python -m pytest -q tests/test_release_hygiene.py tests/test_v080_release_hygiene.py
 ```
 
 The i18n and docs guards check that every `Config` field is documented in
 `docs/CONFIG.md` and `docs/es/CONFIG.md`, that every EN/ES mirror pair links to
 each other, that every link and anchor resolves, and that `pedacito how` covers
-each CLI subcommand.
+each CLI subcommand, flag and GUI surface in both languages.
 
 ### 4. Update CHANGELOG.md
 
@@ -131,11 +141,12 @@ Clearing `dist/` first matters: PyPI rejects duplicate filenames, and an old
 artifact uploaded by mistake would republish a previous version.
 
 Before uploading, confirm the wheel bundles the package data it needs (the
-locales, the GUI assets, and the v0.3.2 modules):
+locales, the GUI assets, the `how` JSON data, the architecture library and the
+v0.9.0 modules):
 
 ```bash
 python -m zipfile -l dist/pedacito-X.Y.Z-py3-none-any.whl | grep -E \
-  "locales/(en|es)\.json|gui/static/|interleaved\.py|workspace_overlay\.py|transport_(gemini|openai)\.py|model_catalog\.py|secrets_store\.py"
+  "locales/(en|es)\.json|gui/static/(app\.js|views/)|data/how/|arch_library\.json|interleaved\.py|session_store\.py|sqlite_store\.py|grounding_gate\.py|rlm_exec\.py|evolve\.py|personas/packs\.py|secrets_store\.py"
 ```
 
 ### 8. Check the artifacts with twine
