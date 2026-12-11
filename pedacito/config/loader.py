@@ -604,6 +604,41 @@ def _resolve_named_credential(cfg) -> None:
         pass
 
 
+def _resolve_hosted_provider_base_url(cfg) -> None:
+    """Fill a canonical HTTPS ``base_url`` when ``provider`` names a known
+    hosted API (e.g. ``deepseek``, ``anthropic``, ``openai``, ``gemini``) and
+    no explicit endpoint URL was supplied for that scope.
+
+    Never overrides an explicit ``PEDACITO_BASE_URL``, an explicit ``base_url``
+    in the same layer/profile, a non-local gateway URL, or a local runtime."""
+    prov_name = str(getattr(cfg, "provider", "") or "").strip()
+    if not prov_name:
+        return
+    base_src = str(cfg.sources.get("base_url", "default") or "default")
+    if base_src.startswith("env "):
+        return
+    prov_src = str(cfg.sources.get("provider", "default") or "default")
+    inherited_local = (
+        prov_src.startswith("profile ")
+        and not base_src.startswith("profile ")
+        and _endpoints._endpoint_is_local(cfg.base_url)
+    )
+    if base_src != "default" and not inherited_local:
+        return
+    try:
+        from .. import providers as _providers
+        prov = _providers.provider_by_id(prov_name)
+    except Exception:
+        return
+    if prov is None or getattr(prov, "local", False):
+        return
+    url = str(getattr(prov, "base_url_template", "") or "").strip()
+    if not url.startswith("https://") or "{" in url:
+        return
+    cfg.base_url = url
+    cfg.sources["base_url"] = f"provider default ({prov.id})"
+
+
 def load(root: Path | None = None, explicit: Path | None = None,
          use_env: bool = True, profile: str | None = None,
          require_hardware: bool = True, warn_budgets: bool = True,
@@ -806,6 +841,11 @@ def load(root: Path | None = None, explicit: Path | None = None,
     # then api_key_ref, then api_key_keyring, then inline api_key. Runs after
     # env vars so PEDACITO_API_KEY_ENV still beats a named slot.
     _resolve_named_credential(cfg)
+
+    # Resolve canonical HTTPS base_url when a hosted provider label is set
+    # without an explicit base_url (e.g. provider = "deepseek" / "anthropic"),
+    # so hosted-only onboarding never falls back to http://localhost:1234/v1.
+    _resolve_hosted_provider_base_url(cfg)
 
     # Tiered local MoE servers (Strata/Avalon) reason before they answer:
     # floor their output budgets and pin one stream. Hosted APIs with a
