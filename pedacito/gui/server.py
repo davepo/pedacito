@@ -615,13 +615,12 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "SAMEORIGIN")
             self.send_header("Content-Security-Policy", PREVIEW_CSP)
-            if preview_asset_cors and p.suffix.lower() in PREVIEW_ASSET_CORS_EXTS:
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
-            elif opaque_cors:
+            if opaque_cors:
                 self.send_header("Vary", "Origin")
                 if (self.headers.get("Origin") or "") == "null":
                     self.send_header("Access-Control-Allow-Origin", "null")
+                    if preview_asset_cors and p.suffix.lower() in PREVIEW_ASSET_CORS_EXTS:
+                        self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
             self.end_headers()
             self.wfile.write(data)
         except _CLIENT_DISCONNECT:

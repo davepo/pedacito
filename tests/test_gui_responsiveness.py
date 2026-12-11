@@ -138,7 +138,7 @@ def test_terminal_batches_lines_and_caps_replay():
 
 def test_foldmsg_memoizes_line_count():
     chat = _read("views/chat.js")
-    assert "useMemo(() => (m.text ? m.text.split('\\n').length : 0), [m.rev])" in chat
+    assert "useMemo(() => (shownText ? shownText.split('\\n').length : 0), [shownText])" in chat
 
 
 def test_reload_shortcut_handles_f5_and_ctrl_r():

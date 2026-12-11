@@ -332,9 +332,10 @@ def run_planned(root: Path, cfg, client, idx, task: str, *, apply: bool,
     # finish cleanly". Only when nothing remains unchecked (every box is done
     # or a terminal failure) and at least one edit landed.
     if code and cfg._plan_landed_edits:
-        remaining = sum(1 for ln in loop.read_plan(plan_path)
-                        if loop._is_unchecked(ln))
-        if not remaining:
+        plan_lines = loop.read_plan(plan_path)
+        remaining = sum(1 for ln in plan_lines if loop._is_unchecked(ln))
+        failed_boxes = sum(1 for ln in plan_lines if ln.strip().startswith("- [!]"))
+        if not remaining and not failed_boxes:
             print("\n[plan finished: real edits landed and the remaining "
                   "step(s) concluded no change was needed]", file=sys.stderr)
             code = 0

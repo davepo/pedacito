@@ -456,7 +456,7 @@ def test_b33_h529_preview_asset_cors_without_weakening_sandbox(tmp_path, monkeyp
     for rel in ("assets/ship.png", "main.js"):
         st, hdrs, _ = gui.req("GET", f"/preview/{rel}", headers={"Origin": "null"})
         assert st == 200
-        assert hdrs.get("Access-Control-Allow-Origin") == "*"
+        assert hdrs.get("Access-Control-Allow-Origin") == "null"
         assert hdrs.get("Cross-Origin-Resource-Policy") == "cross-origin"
         csp = hdrs.get("Content-Security-Policy", "")
         assert "sandbox allow-scripts" in csp
