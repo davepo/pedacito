@@ -23,11 +23,11 @@ const PERM_LABELS = {
 const PERM_TIMEOUT_S = 120;
 const PERM_DIFF_CLIP = 30;
 let permModal = null, permShownId = '';
-let permCountdownTimer = null, permKeydown = null;
+let permCountdownTimer = null, permKeydown = null, permResolvedId = '';
 
 function stopPermExtras() {
   if (permCountdownTimer) { clearInterval(permCountdownTimer); permCountdownTimer = null; }
-  if (permKeydown) { document.removeEventListener('keydown', permKeydown); permKeydown = null; }
+  if (permKeydown) { document.removeEventListener('keydown', permKeydown, true); permKeydown = null; }
 }
 
 // Line-numbered diff with an expand/collapse toggle (GUI-05): raise the view
@@ -76,8 +76,10 @@ function renderPermDiff(diffText) {
 }
 
 function decidePermission(id, decision) {
-  if (permModal) { const m = permModal; permModal = null; permShownId = ''; m.close(); }
+  if (id && permResolvedId === id && permModal) return;
+  if (id && permModal && permShownId === id) permResolvedId = id;
   stopPermExtras();
+  if (permModal) { const m = permModal; permModal = null; permShownId = ''; m.close(); }
   // A remote/PWA session approves/denies through the remote permission endpoint
   // (read-only mode still permits it); the local GUI uses the loopback route.
   const path = PDC.remote ? '/api/remote/permission' : '/api/permission/decide';
@@ -97,33 +99,43 @@ function syncPermissionModal(s) {
   const pp = s.pending_permission || null;
   if (pp && pp.id !== permShownId) {          // a new request: open the modal
     permShownId = pp.id;
+    permResolvedId = '';
     showPermissionModal(pp, s);
   } else if (!pp && permShownId) {            // answered/timed out: close it
     permShownId = '';
-    if (permModal) { const m = permModal; permModal = null; m.close(); }
+    permResolvedId = '';
     stopPermExtras();
+    if (permModal) { const m = permModal; permModal = null; m.close(); }
   }
 }
 
 // The four-tier buttons shared by the standard categories: Allow Once, Allow
 // for Session, Allow for Project (when a scoped pattern/root applies), and
 // Always Allow (with a global-config warning badge for shell/package install).
+// Security approval verbs stay strictly literal (never persona-relabelled).
 function standardButtons(pp, btn) {
   const buttons = [
-    btn(PDC.t('gui.perm.allow_once', null, 'Allow Once'), 'allow_once', { primary: true }),
-    btn(PDC.t('gui.perm.allow_session', null, 'Allow for Session'), 'allow_session', {}),
+    btn(PDC.t('gui.perm.allow_once', null, 'Allow Once'), 'allow_once',
+      { primary: true, noPicard: true, noPersona: true, title: 'Shortcut: Y' }),
+    btn(PDC.t('gui.perm.allow_session', null, 'Allow for Session'), 'allow_session',
+      { noPicard: true, noPersona: true, title: 'Shortcut: S' }),
   ];
   if (pp.suggested_pattern && pp.project_root) {
     buttons.push(btn(PDC.t('gui.perm.allow_project', { pattern: pp.suggested_pattern },
-      "Allow '" + pp.suggested_pattern + "' in this project"), 'allow_project', {}));
+      "Allow '" + pp.suggested_pattern + "' in this project"), 'allow_project',
+      { noPicard: true, noPersona: true, title: 'Shortcut: P' }));
   }
   buttons.push(btn(PDC.t('gui.perm.allow_always', null, 'Always Allow'),
-    'allow_always', {}));
-  buttons.push(btn(PDC.t('gui.perm.deny', null, 'Deny & Redirect'), 'deny', { danger: true }));
+    'allow_always', { noPicard: true, noPersona: true }));
+  buttons.push(btn(PDC.t('gui.perm.deny', null, 'Deny & Redirect'), 'deny',
+    { danger: true, noPicard: true, noPersona: true, title: 'Shortcut: N or Esc' }));
   return buttons;
 }
 
 function showPermissionModal(pp, s) {
+  stopPermExtras();
+  if (permModal) { const prev = permModal; permModal = null; prev.close(); }
+  permResolvedId = '';
   const cat = pp.category || '';
   const isExtWrite = cat === 'external_write';
   const isLocalSvc = cat === 'local_service';
@@ -214,64 +226,85 @@ function showPermissionModal(pp, s) {
         'This changes a global setting that applies to every project.') }));
   }
 
-  // Live countdown + queue count ("1 of N pending").
+  let resolved = false;
+  const choose = (decision) => {
+    if (resolved) return;
+    resolved = true;
+    permResolvedId = pp.id;
+    stopPermExtras();
+    PDC.decidePermission(pp.id, decision);
+  };
+
+  // Live countdown + queue count ("1 of N pending") + shortcut legend.
   const totalPending = Math.max(1, Number(s.pending_permission_count) || 1);
-  const queueLine = h('div', { style: 'display:flex;gap:8px;align-items:center;margin-top:8px;font-size:11.5px' },
+  const canProjectAllow = !isExtWrite && !isLocalSvc && !!(pp.suggested_pattern && pp.project_root);
+  const shortcutHint = canProjectAllow
+    ? 'Shortcuts: Y = Allow Once \u00B7 S = Session \u00B7 P = Project \u00B7 N / Esc = Deny'
+    : 'Shortcuts: Y = Allow Once \u00B7 S = Session \u00B7 N / Esc = Deny';
+  const queueLine = h('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;font-size:11.5px' },
     h('span', { style: 'color:var(--muted)', class: 'perm-countdown', text: '' }),
     totalPending > 1 ? h('span', { style: 'color:var(--muted)', text: ' \u00B7 '
       + PDC.t('gui.perm.queue_count', { current: 1, total: totalPending },
-          '1 of ' + totalPending + ' pending') }) : null);
+          '1 of ' + totalPending + ' pending') }) : null,
+    h('span', { style: 'color:var(--muted);margin-left:auto', text: shortcutHint }));
 
   const body = h('div', { class: 'perm' }, children, queueLine);
   const btn = (label, decision, extra) => Object.assign(
-    { label: label, stay: true,
-      onclick: () => { PDC.decidePermission(pp.id, decision); return false; } },
+    { label: label, stay: true, noPicard: true, noPersona: true,
+      onclick: () => { choose(decision); return false; } },
     extra || {});
 
   let buttons;
   if (isExtWrite) {
     buttons = [
       btn(PDC.t('gui.perm.external_write.allow_once', null, 'Allow This Edit'),
-        'allow_once', { primary: true }),
+        'allow_once', { primary: true, title: 'Shortcut: Y' }),
     ];
     if (!pp.always_allow_blocked) {
       buttons.push(btn(
         PDC.t('gui.perm.external_write.allow_session', null, 'Allow Folder for Session'),
-        'allow_session', {}));
+        'allow_session', { title: 'Shortcut: S' }));
       buttons.push(btn(
         PDC.t('gui.perm.external_write.allow_always', null, 'Always Allow Folder'),
         'allow_always', {}));
     }
     buttons.push(btn(PDC.t('gui.perm.deny', null, 'Deny & Redirect'),
-      'deny', { danger: true }));
+      'deny', { danger: true, title: 'Shortcut: N or Esc' }));
   } else if (isLocalSvc) {
     buttons = [
       btn(PDC.t('gui.perm.local_service.allow_once', null, 'Allow Once'),
-        'allow_once', { primary: true }),
+        'allow_once', { primary: true, title: 'Shortcut: Y' }),
       btn(PDC.t('gui.perm.local_service.allow_session', null, 'Allow for Session'),
-        'allow_session', {}),
+        'allow_session', { title: 'Shortcut: S' }),
       btn(PDC.t('gui.perm.deny', null, 'Deny & Redirect'),
-        'deny', { danger: true }),
+        'deny', { danger: true, title: 'Shortcut: N or Esc' }),
     ];
   } else {
     buttons = standardButtons(pp, btn);
   }
 
-  // Keyboard shortcuts: Y = Allow Once, S = Session, N/Esc = Deny (GUI-05).
+  // Keyboard shortcuts (capture phase so background inputs never swallow Y/S/P/N/Esc
+  // and matched keys never fall through to a deny/close handler):
+  // Y = Allow Once, S = Session, P = Project (when shown), N/Esc = Deny.
   permKeydown = (e) => {
-    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
-    const t = (e.target && e.target.tagName) || '';
-    if (t === 'INPUT' || t === 'TEXTAREA') return;
+    if (resolved || !permModal || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+    const target = e.target;
+    const t = (target && target.tagName) || '';
+    if (target && target.closest && target.closest('.modal')
+        && (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT')) return;
     const k = (e.key || '').toLowerCase();
-    if (k === 'y') { e.preventDefault(); PDC.decidePermission(pp.id, 'allow_once'); }
-    else if (k === 's') { e.preventDefault(); PDC.decidePermission(pp.id, 'allow_session'); }
-    else if (k === 'n' || k === 'escape') { e.preventDefault(); PDC.decidePermission(pp.id, 'deny'); }
+    if (k === 'y') { e.preventDefault(); e.stopPropagation(); choose('allow_once'); }
+    else if (k === 's') { e.preventDefault(); e.stopPropagation(); choose('allow_session'); }
+    else if (k === 'p' && canProjectAllow) { e.preventDefault(); e.stopPropagation(); choose('allow_project'); }
+    else if (k === 'n' || k === 'escape') { e.preventDefault(); e.stopPropagation(); choose('deny'); }
   };
-  document.addEventListener('keydown', permKeydown);
+  document.addEventListener('keydown', permKeydown, true);
 
   permModal = PDC.modal('Permission requested', body, buttons,
     { narrow: !(isExtWrite && pp.diff_preview), locked: true,
       onClose: () => { permModal = null; permShownId = ''; stopPermExtras(); } });
+  const primaryBtn = permModal && permModal.box && permModal.box.querySelector('.modal-foot button.primary');
+  if (primaryBtn && primaryBtn.focus) primaryBtn.focus();
 
   // Live 120s countdown inside the modal (the modal's box is the first .modal).
   let remaining = PERM_TIMEOUT_S;

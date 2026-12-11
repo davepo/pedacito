@@ -703,7 +703,12 @@ def _refactor_rename(q, body):
 
 @post("/api/stop")
 def _stop(q, body):
-    return 200, {"ok": jobs.stop_job()}
+    sid, err = gui_core.resolve_post_session(body)
+    if err is not None:
+        return err
+    force = bool((body or {}).get("force"))
+    with gui_core.use_session_scope(sid):
+        return 200, {"ok": jobs.stop_job(force=force)}
 
 @post("/api/steer")
 def _steer(q, body):
@@ -751,12 +756,27 @@ def _permission_decide(q, body):
 
 @post("/api/restore")
 def _restore(q, body):
+    body = body or {}
+    snap_id = str(body.get("snapshot") or body.get("id")
+                  or body.get("checkpoint") or "").strip()
     root = _effective_root()
     ok, reason = workspace.check_maintenance_safe(
         root, action="restore", force=bool(body.get("force")))
     if not ok:
         return 409, {"ok": False, "detail": reason}
-    ok, detail = jobs.restore_snapshot(str(body.get("snapshot", "")))
+    if snap_id:
+        is_cp = snap_id == "__external__" or snap_id.startswith("cp_")
+        if not is_cp and root is not None:
+            try:
+                checkpoints_mod.resolve_id(root, snap_id)
+                is_cp = True
+            except checkpoints_mod.CheckpointError:
+                is_cp = False
+        if is_cp:
+            cp_handler = POST_ROUTES.get("/api/checkpoints/restore")
+            if cp_handler is not None:
+                return cp_handler(q, {**body, "id": snap_id})
+    ok, detail = jobs.restore_snapshot(snap_id)
     return (200 if ok else 400), {"ok": ok, "detail": detail}
 
 post("/api/undo")(_restore)

@@ -71,6 +71,14 @@ STATIC_TYPES = {".html": "text/html", ".css": "text/css",
                 ".ico": "image/x-icon",
                 ".webmanifest": "application/manifest+json"}
 
+# Read-only project assets served under /preview/* that receive safe CORS/CORP
+# headers so sandboxed preview canvases (`img.crossOrigin = 'anonymous'`) can
+# inspect pixels without adding `allow-same-origin` to the iframe.
+PREVIEW_ASSET_CORS_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg",
+    ".js", ".mjs", ".css", ".json", ".wav", ".mp3", ".ogg",
+})
+
 CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; "
        "script-src 'self'; connect-src 'self'; img-src 'self' data:; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
@@ -535,10 +543,12 @@ class _Handler(BaseHTTPRequestHandler):
         previewed. Relative asset links inside the page resolve back through
         /preview/ as well.
 
-        The iframe's opaque origin sends `Origin: null` on its module-script
-        fetches, so that one origin is answered with `ACAO: null` (never `*`,
-        which would let any website read project files from this port)."""
-        self._serve_project_asset(rel, opaque_cors=True)
+        Read-only preview assets (images, scripts, styles, JSON, audio) also
+        get `ACAO: *` + `CORP: cross-origin` so sandboxed canvases using
+        `crossOrigin = 'anonymous'` can draw and inspect pixels safely without
+        weakening same-origin API isolation."""
+        self._serve_project_asset(rel, opaque_cors=True,
+                                  preview_asset_cors=True)
 
     def _runner_preview(self, rel: str) -> None:
         """The Run tab's preview endpoint, with the same path-traversal gate
@@ -548,7 +558,8 @@ class _Handler(BaseHTTPRequestHandler):
         same `Origin: null` CORS answer as /preview/ to load cleanly."""
         self._serve_project_asset(rel, opaque_cors=True)
 
-    def _serve_project_asset(self, rel: str, opaque_cors: bool = False) -> None:
+    def _serve_project_asset(self, rel: str, opaque_cors: bool = False,
+                             preview_asset_cors: bool = False) -> None:
         root = STATE.root
         if root is None:
             self._send(404, b"no project open", "text/plain")
@@ -596,7 +607,10 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "SAMEORIGIN")
             self.send_header("Content-Security-Policy", PREVIEW_CSP)
-            if opaque_cors:
+            if preview_asset_cors and p.suffix.lower() in PREVIEW_ASSET_CORS_EXTS:
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
+            elif opaque_cors:
                 self.send_header("Vary", "Origin")
                 if (self.headers.get("Origin") or "") == "null":
                     self.send_header("Access-Control-Allow-Origin", "null")

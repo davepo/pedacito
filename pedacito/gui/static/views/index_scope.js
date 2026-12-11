@@ -270,6 +270,7 @@ function openIndexScopeModal() {
     { label: tt('close', null, 'Close'), onclick: () => {} },
     {
       label: tt('apply', null, 'Apply & Reindex'), primary: true, stay: true,
+      noPicard: true, noPersona: true,
       title: tt('apply_title', null, 'Save .pedacitoignore and rebuild the structural index (no model calls)'),
       onclick: () => apply(),
     },

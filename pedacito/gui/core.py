@@ -883,6 +883,9 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
     tier, then the same name heuristic `config.load` uses. `specialties` is the
     explicit list, or what the model card detected when the config left it
     empty."""
+    from .. import imagegen as imagegen_mod
+    from .. import providers as providers_mod
+
     calibration = calibration or {}
     out: list[dict] = []
     for name in sorted((cfg.profiles or {}) if cfg is not None else {}):
@@ -902,16 +905,66 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
         if not specialties:
             choices = cal.get("card_choices") or {}
             specialties = choices.get("specialties") or ()
-        is_img = bool(cal.get("is_image_model"))
+        model_id = str(body.get("model")
+                       or (cfg.model if cfg is not None else "") or "")
+        body_base = str(body.get("base_url") or "")
+        body_provider = str(body.get("provider") or body.get("server_type") or "")
+        cfg_base = str((cfg.base_url if cfg is not None else "") or "")
+        cfg_provider = str((getattr(cfg, "provider", "")
+                            if cfg is not None else "") or "")
+        # H5-23: when a profile names a hosted provider without overriding
+        # base_url, do NOT inherit a local active profile's base_url.
+        if body_base:
+            base_url = body_base
+            provider = body_provider or cfg_provider
+            is_hosted = not config_mod._endpoint_is_local(base_url, provider)
+        elif body_provider:
+            if not providers_mod.is_local_runtime_label(body_provider):
+                base_url = ""
+                provider = body_provider
+                is_hosted = True
+            else:
+                base_url = cfg_base
+                provider = body_provider
+                is_hosted = not config_mod._endpoint_is_local(base_url, provider)
+        else:
+            base_url = cfg_base
+            provider = cfg_provider
+            if base_url or provider:
+                is_hosted = not config_mod._endpoint_is_local(base_url, provider)
+            else:
+                is_hosted = bool(cal.get("is_hosted"))
+
+        modality = str(
+            body.get("modality")
+            or (getattr(cfg, "modality", "")
+                if cfg is not None and name == cfg.active_profile else "")
+            or ""
+        ).strip().lower()
+        recipe = str(body.get("recipe") or cal.get("recipe") or "").strip().lower()
+        labels = body.get("labels") or cal.get("labels")
+        is_img = bool(
+            modality == "image"
+            or imagegen_mod.is_image_model(
+                model_id,
+                labels=labels,
+                recipe=recipe or None,
+                modality=modality or None,
+            )
+            or (cal.get("is_image_model") and modality not in ("text", "audio", "embedding"))
+        )
+        if not is_img and modality not in ("text", "audio", "embedding"):
+            low_model = model_id.lower()
+            is_vl = any(vl in low_model for vl in imagegen_mod._VISION_LANG_MARKERS)
+            if not is_vl and any(tok in low_model for tok in ("image", "flux", "sd-cpp", "sdcpp")):
+                is_img = True
         out.append({
             "name": name,
-            "model": str(body.get("model")
-                         or (cfg.model if cfg is not None else "") or ""),
-            "base_url": str(body.get("base_url")
-                            or (cfg.base_url if cfg is not None else "") or ""),
+            "model": model_id,
+            "base_url": base_url,
             "tier": tier,
             "specialties": [str(t) for t in specialties],
-            "is_hosted": bool(cal.get("is_hosted")),
+            "is_hosted": bool(is_hosted),
             "is_image_model": is_img,
             "modality": "image" if is_img else "text",
             "calibrated": bool(cal.get("calibrated")),
@@ -2207,6 +2260,16 @@ class State:
         tab without lock-ordering risk; each read is a single atomic load."""
         if self.pending_permission is not None or self._perm_slots:
             return "waiting_permission"
+        rv = self.review
+        if rv is not None and not rv.outcome and not rv.done.is_set():
+            return "waiting_review"
+        rq = self.review_queue
+        if rq is not None:
+            try:
+                if rq.pending_reviews():
+                    return "waiting_review"
+            except Exception:
+                pass
         job = self.job
         if job is not None and job.active:
             return "running"
@@ -2929,6 +2992,8 @@ class State:
             root = self.root
             session_allow = sorted(self.session_allow)
             run_allow = sorted(self.run_allow)
+        if cfg is None:
+            cfg = self.global_config()
         read_roots = [str(r) for r in (getattr(cfg, "allowed_read_roots", ()) or ())]
         write_roots = [str(r) for r in (getattr(cfg, "allowed_write_roots", ()) or ())]
         grants: list[dict] = []
@@ -2957,15 +3022,31 @@ class State:
         if not value:
             return False, "give a folder path"
         try:
-            resolved = Path(value).expanduser().resolve()
+            raw_path = Path(value).expanduser()
+            resolved = raw_path.resolve()
         except (OSError, ValueError):
             return False, f"cannot resolve path: {value}"
         if not resolved.is_absolute():
             return False, "the path must be absolute"
+        # H5-33: hard-refuse host-denylisted, overly broad, or sensitive paths
+        # (including symlinks resolving into them and `/etc` / `/root`) BEFORE
+        # persisting to user config.
+        for candidate in (raw_path, resolved):
+            blocked, reason = security.is_host_denylisted(candidate)
+            if blocked:
+                return False, f"Refusing denylisted host path '{resolved}': {reason}"
+            if security.is_overly_broad_root(candidate):
+                return False, f"Refusing overly broad root '{resolved}'"
+            if security.is_sensitive_path(candidate):
+                return False, f"Refusing sensitive/credential path '{resolved}'"
+        if resolved.as_posix().rstrip("/") in ("/etc", "/private/etc", "/root", "/var/root"):
+            return False, f"Refusing protected system directory '{resolved}'"
         key = "allowed_read_roots" if kind == "read" else "allowed_write_roots"
         with self.lock:
             cfg = self.cfg
-            current = list(getattr(cfg, key, ()) or ())
+        if cfg is None:
+            cfg = self.global_config()
+        current = list(getattr(cfg, key, ()) or ())
         entry = resolved.as_posix()
         if entry in current:
             return True, ""
@@ -2977,8 +3058,11 @@ class State:
             logger.debug("Could not persist %s: %s", key, exc)
             return False, str(exc)
         with self.lock:
-            if cfg is not None:
-                setattr(cfg, key, tuple(new_list))
+            if self.cfg is not None:
+                setattr(self.cfg, key, tuple(new_list))
+            if self._global_cfg is not None:
+                setattr(self._global_cfg, key, tuple(new_list))
+            self._global_cfg_stamp = None
         self.bus.publish("status")
         return True, ""
 
@@ -2999,7 +3083,9 @@ class State:
             key_name = "allowed_read_roots" if kind == "read" else "allowed_write_roots"
             with self.lock:
                 cfg = self.cfg
-                current = list(getattr(cfg, key_name, ()) or ())
+            if cfg is None:
+                cfg = self.global_config()
+            current = list(getattr(cfg, key_name, ()) or ())
             new_list = [r for r in current if str(r).rstrip("/") != value.rstrip("/")]
             if len(new_list) == len(current):
                 return True, ""
@@ -3010,8 +3096,11 @@ class State:
                 logger.debug("Could not persist %s: %s", key_name, exc)
                 return False, str(exc)
             with self.lock:
-                if cfg is not None:
-                    setattr(cfg, key_name, tuple(new_list))
+                if self.cfg is not None:
+                    setattr(self.cfg, key_name, tuple(new_list))
+                if self._global_cfg is not None:
+                    setattr(self._global_cfg, key_name, tuple(new_list))
+                self._global_cfg_stamp = None
             self.bus.publish("status")
             return True, ""
         return False, f"unknown kind: {kind}"
@@ -3900,6 +3989,12 @@ class State:
                 ("calibration",) + extras_key, _build_calibration))
                 if lite else _build_calibration())
         details = profile_catalog(cfg, calibration)
+        for item in details:
+            pname = item.get("name")
+            if pname in calibration and isinstance(calibration[pname], dict):
+                calibration[pname]["is_hosted"] = bool(item.get("is_hosted"))
+                calibration[pname]["is_image_model"] = bool(item.get("is_image_model"))
+                calibration[pname]["modality"] = item.get("modality", "text")
         recent = (list(_cached_status_extra(("recent",) + extras_key,
                                             load_recent))
                   if lite else load_recent())
