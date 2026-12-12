@@ -442,6 +442,7 @@ const RT = {
   sessionEpoch: 0,
   lastJobId: 0,
   lastEndedJob: null,
+  handledEndedJobId: 0,
   lastReviewKey: '',
   lastFilesSig: '',
   lastNewRoot: null,
@@ -761,6 +762,9 @@ RT.adoptNewProject = adoptNewProject;
 RT.bindCoreSseHandlers = function bindCoreSseHandlers(on) {
   on('hardware', (ev) => PDC.setMemory(ev.memory));
   on('job', (e) => {
+    if (e && e.state === 'start') {
+      if (!e.job || !RT.lastEndedJob || e.job !== RT.lastEndedJob.id) RT.lastEndedJob = null;
+    }
     if (e && e.state === 'end') {
       RT.lastEndedJob = {
         id: e.job || 0,
@@ -775,7 +779,8 @@ RT.bindCoreSseHandlers = function bindCoreSseHandlers(on) {
 
 function resolveTerminalStatus(s, prevJob) {
   if (!s || typeof s !== 'object') return 'done';
-  const ended = (RT.lastEndedJob && RT.lastEndedJob.id && RT.lastEndedJob.id === RT.lastJobId)
+  const refId = RT.lastJobId || (RT.lastEndedJob && RT.lastEndedJob.id) || 0;
+  const ended = (!s.job && RT.lastEndedJob && (!RT.lastEndedJob.id || !refId || RT.lastEndedJob.id === refId))
     ? RT.lastEndedJob : null;
   const raw = String(
     s.terminal_status
@@ -789,7 +794,7 @@ function resolveTerminalStatus(s, prevJob) {
     if (raw === 'failed' || raw === 'cancelled' || raw === 'partial' || raw === 'blocked') return raw;
     if (raw === 'done' || raw === 'completed' || raw === 'success' || raw === 'ok') {
       if (!s.error && !s.last_job_error && !(ended && ended.error)
-          && !(prevJob && prevJob.cancelled) && !s.cancelled) return 'done';
+          && !(prevJob && prevJob.cancelled) && !s.cancelled && s.last_job_done !== false) return 'done';
     }
   }
   if ((prevJob && prevJob.cancelled) || s.cancelled) return 'cancelled';
@@ -866,6 +871,14 @@ function applyStatus(s) {
   const rkey = s.review ? s.review.id + ':' + s.review.outcome : '';
   if (rkey !== RT.lastReviewKey) { RT.lastReviewKey = rkey; loadReview(); }
   const j = s.job;
+  if (j && j.id) {
+    if (RT.lastEndedJob && RT.lastEndedJob.id && RT.lastEndedJob.id !== j.id) RT.lastEndedJob = null;
+    if (RT.handledEndedJobId === j.id) RT.handledEndedJobId = 0;
+  }
+  if ((s.root || '') !== (prev.root || '')) {
+    RT.lastEndedJob = null;
+    RT.handledEndedJobId = 0;
+  }
   if (S.rateLimit && j && j.id !== S.rateLimit.jobId) S.rateLimit = null;
   if (s.new_project_root && s.new_project_root !== RT.lastNewRoot) {
     if (RT.lastNewRoot === null) RT.lastNewRoot = s.new_project_root;
@@ -874,10 +887,15 @@ function applyStatus(s) {
   if (s.plan) applyPlanPayload(s.plan);
   else if (j && (j.kind === 'auto' || j.kind === 'task')) loadPlan();
   if (j && j.id !== RT.lastJobId) loadPlan();
-  const endedTermStatus = (!j && RT.lastJobId) ? resolveTerminalStatus(s, prev && prev.job) : '';
+  const endedJobId = RT.lastJobId || (RT.lastEndedJob && RT.lastEndedJob.id) || 0;
+  const justEnded = !j && (
+    RT.lastJobId > 0
+    || (RT.lastEndedJob && RT.lastEndedJob.id && RT.lastEndedJob.id !== RT.handledEndedJobId)
+  );
+  const endedTermStatus = justEnded ? resolveTerminalStatus(s, prev && prev.job) : '';
   const endedAlert = endedTermStatus ? terminalStatusAlert(endedTermStatus) : null;
-  if (!j && RT.lastJobId) {
-    RT.lastEndedJob = null;
+  if (justEnded) {
+    if (endedJobId) RT.handledEndedJobId = endedJobId;
     if (!s.error && (endedTermStatus === 'failed' || endedTermStatus === 'partial' || endedTermStatus === 'blocked')) {
       PDC.toast(endedAlert.title, true);
     }
@@ -890,7 +908,7 @@ function applyStatus(s) {
         PDC.t('gui.alerts.perm_title', null, 'Pedacito: Permission needed'),
         PDC.t('gui.alerts.perm_body', null, PDC.lang === 'es' ? 'Abre la pesta\u00f1a para revisar.' : 'Open the tab to review.')
       );
-    } else if (!j && RT.lastJobId && endedAlert) {
+    } else if (justEnded && endedAlert) {
       setTitleAttention(endedAlert.badge);
       fireWebNotification(
         endedAlert.title,
@@ -900,7 +918,7 @@ function applyStatus(s) {
       );
     }
   }
-  if (!j && RT.lastJobId) {
+  if (justEnded) {
     collapseDone(); loadPlan(); loadReview();
     if (S.ws.tab === 'files') loadFiles();
     if (S.ws.tab === 'backups') loadBackups();
@@ -913,7 +931,7 @@ function applyStatus(s) {
     S.ui.planGenerating = false;
     S.ui.planGenFrom = null;
   }
-  if (!j && S.ui.planGenerating && RT.lastJobId) {
+  if (justEnded && S.ui.planGenerating) {
     S.ui.planGenerating = false;
     S.ui.planGenFrom = null;
   }
@@ -974,6 +992,9 @@ function switchGuiSession(sid, opts) {
   }
   if (RT.es) { RT.es.close(); RT.es = null; }
   RT.sessionEpoch++;
+  RT.lastJobId = 0;
+  RT.lastEndedJob = null;
+  RT.handledEndedJobId = 0;
   S.activeSessionId = next;
   try { sessionStorage.setItem('pedacito_active_session', next); } catch (e) {}
   S.ui.pendingProfile = null;
@@ -2175,7 +2196,9 @@ function TopBar() {
   const eng = s.engine || {};
   const teleVisible = Boolean((s.root && s.telemetry && s.telemetry.context_tokens) || s.job || (s.llm_call && s.llm_call.started));
   const rawPhase = eng.phase || (j ? 'gather' : 'idle');
-  const termStatus = (!j && rawPhase === 'done') ? resolveTerminalStatus(s, null) : '';
+  const termStatus = (!j && (rawPhase === 'done' || s.terminal_status || RT.lastEndedJob))
+    ? resolveTerminalStatus(s, null)
+    : '';
   const phase = (termStatus && termStatus !== 'done') ? termStatus : rawPhase;
   const phaseName = {
     idle: PDC.t('gui.phase.idle', null, 'Idle'),
@@ -2833,4 +2856,4 @@ window.addEventListener('storage', (e) => {
 })();
 
 
-export { $, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, clear, clearHow, composerHeightNow, consolidateSession, copyText, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, helpClose, helpToggle, imageGenDialog, inputEl, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, stop, stopButtonLabel, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, useForceStopReady, writeDraft };
+export { $, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, clear, clearHow, composerHeightNow, consolidateSession, copyText, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, helpClose, helpToggle, imageGenDialog, inputEl, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, resolveTerminalStatus, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, stop, stopButtonLabel, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, useForceStopReady, writeDraft };

@@ -115,6 +115,12 @@ def test_review_js_static_hardening_contracts():
     assert ".finally(" in src
     # EN/ES parity for new UI strings
     assert "PDC.lang === 'es'" in src
+    # W030 staged-tree binding in openGitDialog
+    assert "staged_tree" in src
+    assert "expected_staged_tree" in src
+    assert "gitDriftBanner" in src
+    assert "gitCommitBtn" in src
+    assert "gitDraftBtn" in src
     # Preserve existing dogfood slice contract: decide -> const editBox
     d_start = src.index("function decide(action)")
     d_end = src.index("const editBox", d_start)
@@ -607,3 +613,110 @@ def test_playwright_w029_deletion_only_hunks_and_w013_unicode_rtl_copy(gui, tmp_
         finally:
             browser.close()
     assert errors == [], errors
+
+
+# --------------------------------------------------------------------------- #
+# W030: Git commit staged-tree binding & 409 drift refresh (Playwright E2E)   #
+# --------------------------------------------------------------------------- #
+
+@requires_pw
+def test_playwright_w030_git_commit_staged_tree_binding_and_409_drift_refresh(gui, tmp_path):
+    import subprocess
+    from playwright.sync_api import sync_playwright
+
+    status, _ = gui.post("/api/settings/setup", {
+        "base_url": "http://127.0.0.1:8080/v1",
+        "model": "demo-model",
+        "vram_gb": "8",
+    })
+    assert status == 200
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=tmp_path, check=True)
+    (tmp_path / "a.txt").write_text("one\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.txt"], cwd=tmp_path, check=True)
+
+    with core.STATE.lock:
+        core.STATE.root = tmp_path
+        core.STATE.cfg = Config(model="")
+
+    commit_requests: list[dict] = []
+    errors: list[str] = []
+    base = f"http://127.0.0.1:{gui.port}/"
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1360, "height": 860})
+            page.on("pageerror", lambda err: errors.append(f"pageerror: {err}"))
+            page.on(
+                "console",
+                lambda msg: errors.append(f"console: {msg.text}")
+                if msg.type == "error"
+                else None,
+            )
+
+            def _capture_commit(route):
+                raw = route.request.post_data or "{}"
+                try:
+                    commit_requests.append(json.loads(raw))
+                except json.JSONDecodeError:
+                    commit_requests.append({"_raw": raw})
+                route.continue_()
+
+            page.route("**/api/git/commit", _capture_commit)
+            page.goto(base, wait_until="domcontentloaded", timeout=15000)
+            page.wait_for_selector("#gitBtn:not([disabled])", state="visible", timeout=15000)
+            page.click("#gitBtn")
+
+            page.wait_for_selector(".git-dialog #gitDraftBtn", state="visible", timeout=10000)
+            assert "a.txt" in page.locator(".git-dialog").inner_text()
+
+            # Draft message captures staged_tree and branch from preview response
+            page.click("#gitDraftBtn")
+            page.wait_for_function(
+                "() => { const ta = document.querySelector('.git-dialog textarea'); return ta && ta.value.trim().length > 0; }",
+                timeout=5000,
+            )
+            page.locator(".git-dialog textarea").fill("feat: add a.txt")
+
+            # Collaborator stages b.txt externally after preview!
+            (tmp_path / "b.txt").write_text("two\n", encoding="utf-8")
+            subprocess.run(["git", "add", "b.txt"], cwd=tmp_path, check=True)
+
+            # Click Commit -> must forward staged_tree + branch and get 409 drift!
+            page.click("#gitCommitBtn")
+            page.wait_for_selector("#gitDriftBanner", state="visible", timeout=5000)
+
+            # Verify commit payload carried staged_tree & branch
+            non_draft_reqs = [r for r in commit_requests if not r.get("draft_only")]
+            assert len(non_draft_reqs) == 1, commit_requests
+            assert non_draft_reqs[0].get("staged_tree"), non_draft_reqs
+            assert non_draft_reqs[0].get("branch"), non_draft_reqs
+
+            # No commit landed on 409!
+            head_proc = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=tmp_path, capture_output=True)
+            assert head_proc.returncode != 0
+
+            # Dialog refreshed staged status to show BOTH a.txt and b.txt and preserved message
+            page.wait_for_function(
+                "() => { const dlg = document.querySelector('.git-dialog'); return dlg && dlg.textContent.includes('b.txt'); }",
+                timeout=5000,
+            )
+            assert page.locator(".git-dialog textarea").input_value() == "feat: add a.txt"
+            assert "Confirm" in page.locator("#gitCommitBtn").inner_text()
+
+            # Explicit confirmation click now commits the refreshed staged tree
+            page.click("#gitCommitBtn")
+            page.wait_for_selector("#gitDriftBanner", state="detached", timeout=5000)
+            head_proc2 = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=tmp_path, capture_output=True)
+            assert head_proc2.returncode == 0
+            non_draft_reqs2 = [r for r in commit_requests if not r.get("draft_only")]
+            assert len(non_draft_reqs2) == 2
+            assert non_draft_reqs2[1]["staged_tree"] != non_draft_reqs2[0]["staged_tree"]
+            page.close()
+        finally:
+            browser.close()
+    unexpected = [e for e in errors if "409 (Conflict)" not in e]
+    assert unexpected == [], unexpected

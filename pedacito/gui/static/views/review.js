@@ -864,6 +864,9 @@ function openGitDialog() {
   const stageAll = h('input', { type: 'checkbox' });
   const banner = h('div', { class: 'note-box err', style: 'display:none' });
   let status = null;
+  let previewTree = null;
+  let previewBranch = null;
+  let driftWarning = '';
   let busy = false;
 
   const showBanner = (findings) => {
@@ -886,12 +889,23 @@ function openGitDialog() {
       return false;
     }
     status = j;
+    if (j.staged_tree) previewTree = j.staged_tree;
+    if (typeof j.branch === 'string') previewBranch = j.branch;
     showBanner(j.findings);
     render();
     return true;
   };
 
-  const reload = () => PDC.api('/api/git/status').then(apply,
+  const reload = (opts) => PDC.api('/api/git/status').then((j) => {
+    if (j && j.ok) {
+      if (!(opts && opts.keepDrift)) driftWarning = '';
+      if (opts && Object.prototype.hasOwnProperty.call(opts, 'tree')) previewTree = opts.tree;
+      else previewTree = j.staged_tree || null;
+      if (opts && Object.prototype.hasOwnProperty.call(opts, 'branch')) previewBranch = opts.branch;
+      else previewBranch = typeof j.branch === 'string' ? j.branch : null;
+    }
+    return apply(j);
+  },
     () => {
       clear(body);
       body.appendChild(h('div', { class: 'note-box err',
@@ -903,7 +917,12 @@ function openGitDialog() {
     busy = true;
     PDC.api(path, payload).then((j) => {
       busy = false;
-      if (clearMessage && j && j.ok) msg.value = '';
+      if (j && j.ok) {
+        driftWarning = '';
+        previewTree = j.staged_tree || null;
+        previewBranch = typeof j.branch === 'string' ? j.branch : null;
+        if (clearMessage) msg.value = '';
+      }
       apply(j);
     }, () => {
       busy = false;
@@ -914,17 +933,50 @@ function openGitDialog() {
   const doCommit = (allowSecrets) => {
     if (busy) return;
     const message = String(msg.value || '').trim();
-    busy = true;
-    PDC.api('/api/git/commit', {
+    const payload = {
       message: message,
       allow_secrets: !!allowSecrets,
       stage_all: !!stageAll.checked,
-    }).then((j) => {
+    };
+    if (!stageAll.checked && previewTree !== null) {
+      payload.staged_tree = previewTree;
+      payload.expected_staged_tree = previewTree;
+    }
+    if (previewBranch !== null) {
+      payload.branch = previewBranch;
+      payload.expected_branch = previewBranch;
+    }
+    busy = true;
+    PDC.api('/api/git/commit', payload).then((j) => {
       busy = false;
       if (j && j.ok) {
+        driftWarning = '';
+        previewTree = j.staged_tree || null;
+        previewBranch = typeof j.branch === 'string' ? j.branch : previewBranch;
         msg.value = '';
         PDC.toast('Committed ' + String(j.commit || '').slice(0, 12) + ' \u2014 nothing was pushed.');
         apply(j);
+        return;
+      }
+      if (j && (j._status === 409 || j.stale)) {
+        const es = PDC.lang === 'es';
+        const fallbackDrift = es
+          ? 'Los archivos preparados cambiaron desde la vista previa. Revisa los archivos preparados y hallazgos actualizados abajo y vuelve a confirmar Commit.'
+          : 'Staged files changed since preview. Review the refreshed staged files and findings below, then confirm Commit again.';
+        driftWarning = (j.detail ? j.detail + ' ' : '') + fallbackDrift;
+        const nextTree = j.staged_tree || null;
+        const nextBranch = typeof j.branch === 'string' ? j.branch : previewBranch;
+        previewTree = nextTree;
+        previewBranch = nextBranch;
+        if (status) {
+          status.findings = j.findings || status.findings || [];
+          status.has_secrets = !!j.has_secrets;
+          if (typeof j.branch === 'string') status.branch = j.branch;
+        }
+        render();
+        showBanner(j.findings);
+        PDC.toast(j.detail || fallbackDrift, true);
+        reload({ keepDrift: true, tree: nextTree, branch: nextBranch });
         return;
       }
       const detail = String((j && j.detail) || 'Commit failed.');
@@ -951,7 +1003,16 @@ function openGitDialog() {
         PDC.toast((j && j.detail) || 'Could not draft a commit message.', true);
         return;
       }
+      driftWarning = '';
+      previewTree = j.staged_tree || null;
+      previewBranch = typeof j.branch === 'string' ? j.branch : previewBranch;
       msg.value = j.message || '';
+      if (status) {
+        status.findings = j.findings || [];
+        status.has_secrets = !!j.has_secrets;
+        if (typeof j.branch === 'string') status.branch = j.branch;
+      }
+      render();
       showBanner(j.findings);
       PDC.toast('Draft message ready \u2014 review it before committing.');
     }, () => {
@@ -985,6 +1046,14 @@ function openGitDialog() {
         text: status.dirty ? 'uncommitted changes' : 'clean' }),
       h('button', { class: 'small', text: '\u21BB', title: 'reload git status',
         onclick: reload })));
+    if (driftWarning) {
+      body.appendChild(h('div', {
+        class: 'note-box err',
+        id: 'gitDriftBanner',
+        role: 'alert',
+        text: driftWarning,
+      }));
+    }
     body.appendChild(banner);
     showBanner(status.findings);
 
@@ -1021,10 +1090,14 @@ function openGitDialog() {
     commitBox.appendChild(h('div', { class: 'small-text muted',
       text: 'Commit message (scan runs again before the commit)' }));
     commitBox.appendChild(msg);
+    const commitLabel = driftWarning
+      ? PDC.t('gui.git.confirm_commit', null,
+          PDC.lang === 'es' ? 'Confirmar y hacer commit' : 'Confirm & Commit')
+      : PDC.picardText('Commit');
     const tools = h('div', { class: 'row', style: 'margin-top:6px' },
       h('label', { class: 'chk' }, stageAll, 'stage all'),
-      h('button', { class: 'small', text: 'Draft message', onclick: draft }),
-      h('button', { class: 'small primary', text: PDC.picardText('Commit'),
+      h('button', { class: 'small', id: 'gitDraftBtn', text: 'Draft message', onclick: draft }),
+      h('button', { class: 'small primary', id: 'gitCommitBtn', text: commitLabel,
         title: PDC.picardTitle('Commit') || null,
         onclick: () => doCommit(false) }));
     commitBox.appendChild(tools);

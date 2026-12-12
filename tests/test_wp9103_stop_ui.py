@@ -122,11 +122,27 @@ def test_stop_ui_static_contracts():
     assert "Checking model server..." in ws
     assert "PDC.lang === 'es'" in ws
 
-    # W089 + W020 in app.js
+    # W089 + W020 in app.js & plan.js
     assert "resolveTerminalStatus" in app
+    assert "resolveTerminalStatus" in pl
     assert "terminal_status" in app
+    assert "last_job_done" in app
     assert "sanitizeDesktopBody" in app
     assert "PDC.lang === 'es'" in app
+    assert "planTermBadge" in pl
+    # Ensure RT.lastEndedJob is NOT wiped in applyStatus before components render
+    assert_block_start = app.index("const justEnded = !j && (")
+    assert_block_end = app.index("if (document.hidden)", assert_block_start)
+    assert "RT.lastEndedJob = null" not in app[assert_block_start:assert_block_end]
+
+    # W022 in plan.js
+    assert "/api/plan" in pl
+    assert "expected_version" in pl
+    assert "planConflictBanner" in pl
+    assert "planCompareBtn" in pl
+    assert "planReloadDiskBtn" in pl
+    assert "planOverwriteBtn" in pl
+    assert "PDC.lang === 'es'" in pl
 
 
 # --------------------------------------------------------------------------- #
@@ -581,3 +597,198 @@ def test_playwright_hidden_tab_terminal_status_notifications_w089_and_w020(gui, 
             assert not errors, errors
         finally:
             browser.close()
+
+
+@requires_pw
+def test_playwright_w089_real_backend_nonzero_auto_failed(gui, tmp_path):
+    """Verify W089 against the REAL /api/state + SSE backend (no /api/state route mock)."""
+    from playwright.sync_api import sync_playwright
+
+    proj = _setup_project(gui, tmp_path)
+    plan_file = proj / "PLAN.md"
+    plan_file.write_text("# Plan\n\n- [ ] failing step\n", encoding="utf-8")
+    with core.STATE.lock:
+        core.STATE.plan_path = plan_file
+
+    base = f"http://127.0.0.1:{gui.port}/"
+    errors: list[str] = []
+    allow_finish = threading.Event()
+    job_started = threading.Event()
+
+    def _auto_nonzero_worker(j: core.Job):
+        with core.STATE.lock:
+            core.STATE.phase = "gather"
+        job_started.set()
+        allow_finish.wait(timeout=5.0)
+        with core.STATE.lock:
+            core.STATE.phase = "done"
+        j.terminal_status = "failed"
+        core.STATE.end_job(j, "")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = _open_page(browser, base, errors)
+            page.evaluate("""() => {
+              window.__NOTIFS__ = [];
+              Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+              window.Notification = function(title, opts) {
+                window.__NOTIFS__.push({ title, body: (opts && opts.body) || '' });
+              };
+              window.Notification.permission = 'granted';
+              window.PDC.S.ui.webAlerts = true;
+            }""")
+
+            job = jobs.spawn("auto", "Nonzero Auto test", _auto_nonzero_worker)
+            assert job is not None
+            assert job_started.wait(5.0)
+            page.wait_for_function(
+                "(id) => window.PDC.S.status.job && window.PDC.S.status.job.id === id",
+                arg=job.id,
+                timeout=5000,
+            )
+
+            before_n = page.evaluate("() => window.__NOTIFS__.length")
+            allow_finish.set()
+            assert job.done_event.wait(5.0)
+
+            page.wait_for_function(
+                "(n) => !window.PDC.S.status.job && window.__NOTIFS__.length > n",
+                arg=before_n,
+                timeout=5000,
+            )
+            page.wait_for_function(
+                "() => document.querySelector('#phaseChip')?.textContent?.trim() === 'Failed'",
+                timeout=5000,
+            )
+
+            # Verify TopBar, ActivityPane, PlanPane, title badge, and desktop notification
+            assert page.locator("#phaseChip").text_content().strip() == "Failed"
+            assert page.locator("#activityPanel .panel-head .chip b").text_content().strip() == "failed"
+            assert page.locator("#activityPanel .eng-bar .phase").text_content().strip() == "failed"
+            assert page.locator("#planTermBadge").text_content().strip() == "Failed"
+
+            notifs = page.evaluate("() => window.__NOTIFS__")
+            last = notifs[-1]
+            assert "Run failed" in last["title"], last
+            assert "Run finished" not in last["title"], last
+            assert "Done" not in last["title"], last
+            doc_title = page.evaluate("() => document.title")
+            assert doc_title.startswith("\u26A0 "), doc_title
+            page.close()
+
+            # Fresh page (no RT.lastEndedJob in memory): verify last_job_done === false fallback
+            page2 = _open_page(browser, base, errors)
+            page2.route(
+                "**/api/state*",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({
+                        "session_id": "gui-default",
+                        "root": str(proj),
+                        "job": None,
+                        "error": "",
+                        "terminal_status": "",
+                        "last_job_done": False,
+                        "engine": {"phase": "done"},
+                        "threads": [],
+                        "gui_sessions": [],
+                    }),
+                ),
+            )
+            page2.evaluate("() => window.PDC.refreshState()")
+            page2.wait_for_function(
+                "() => document.querySelector('#phaseChip')?.textContent?.trim() === 'Failed'",
+                timeout=5000,
+            )
+            assert page2.locator("#activityPanel .eng-bar .phase").text_content().strip() == "failed"
+            assert page2.locator("#planTermBadge").text_content().strip() == "Failed"
+            page2.close()
+        finally:
+            allow_finish.set()
+            browser.close()
+    assert not errors, errors
+
+
+@requires_pw
+def test_playwright_w022_plan_editor_stale_save_retains_draft_and_compares(gui, tmp_path):
+    """Verify W022: PLAN.md modified externally while GUI editor is open triggers 409,
+    retains user draft, compares disk vs draft, and supports reload & explicit overwrite."""
+    from playwright.sync_api import sync_playwright
+
+    proj = _setup_project(gui, tmp_path)
+    plan_file = proj / "PLAN.md"
+    v1_text = "# Plan\n\n- [ ] v1 task\n"
+    v2_disk = "# Plan\n\n- [ ] external disk v2\n"
+    v3_disk = "# Plan\n\n- [ ] external disk v3\n"
+    draft_text = "# Plan\n\n- [ ] user unsaved draft\n"
+    plan_file.write_text(v1_text, encoding="utf-8")
+    with core.STATE.lock:
+        core.STATE.plan_path = plan_file
+
+    base = f"http://127.0.0.1:{gui.port}/"
+    errors: list[str] = []
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = _open_page(browser, base, errors)
+            page.wait_for_selector("#planEditBtn", state="visible", timeout=10000)
+
+            # Open editor on v1
+            page.click("#planEditBtn")
+            page.wait_for_selector("#planEdit", state="visible", timeout=5000)
+            assert page.locator("#planEdit").input_value() == v1_text
+
+            # User writes unsaved draft
+            page.locator("#planEdit").fill(draft_text)
+
+            # External editor updates PLAN.md on disk
+            plan_file.write_text(v2_disk, encoding="utf-8")
+
+            # User clicks Save -> hits real POST /api/plan -> 409 stale conflict
+            page.click("#planSaveBtn")
+            page.wait_for_selector("#planConflictBanner", state="visible", timeout=5000)
+
+            # Editor MUST stay open with user's exact unsaved draft intact, disk untouched
+            assert page.locator("#planEdit").is_visible()
+            assert page.locator("#planEdit").input_value() == draft_text
+            assert plan_file.read_text(encoding="utf-8") == v2_disk
+
+            # Comparison panel shows BOTH disk and draft versions
+            page.wait_for_selector("#planConflictCompare", state="visible", timeout=5000)
+            assert "external disk v2" in page.locator("#planConflictDisk").inner_text()
+            assert "user unsaved draft" in page.locator("#planConflictDraft").inner_text()
+
+            # Compare toggle hides & restores comparison
+            page.click("#planCompareBtn")
+            page.wait_for_selector("#planConflictCompare", state="detached", timeout=5000)
+            page.click("#planCompareBtn")
+            page.wait_for_selector("#planConflictCompare", state="visible", timeout=5000)
+
+            # Explicit Overwrite commits user's draft cleanly
+            page.click("#planOverwriteBtn")
+            page.wait_for_selector("#planEdit", state="hidden", timeout=5000)
+            assert page.locator("#planConflictBanner").count() == 0
+            assert plan_file.read_text(encoding="utf-8") == draft_text
+
+            # Second flow: test Reload disk version after 409
+            page.click("#planEditBtn")
+            page.wait_for_selector("#planEdit", state="visible", timeout=5000)
+            page.locator("#planEdit").fill("# Plan\n\n- [ ] draft to discard\n")
+            plan_file.write_text(v3_disk, encoding="utf-8")
+            page.click("#planSaveBtn")
+            page.wait_for_selector("#planConflictBanner", state="visible", timeout=5000)
+
+            page.click("#planReloadDiskBtn")
+            page.wait_for_selector("#planConflictBanner", state="detached", timeout=5000)
+            assert page.locator("#planEdit").input_value() == v3_disk
+            page.click("#planSaveBtn")
+            page.wait_for_selector("#planEdit", state="hidden", timeout=5000)
+            assert plan_file.read_text(encoding="utf-8") == v3_disk
+            page.close()
+        finally:
+            browser.close()
+    unexpected = [e for e in errors if "409 (Conflict)" not in e]
+    assert unexpected == [], unexpected
