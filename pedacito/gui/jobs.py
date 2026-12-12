@@ -145,6 +145,20 @@ def _uninterruptible(fn, *args, **kwargs):
             continue
 
 
+def _owns_state(target_state, job: Job | None) -> bool:
+    """True while `job` still owns the single job slot on `target_state`.
+
+    A force-detached worker (job A) that finishes late must never release a
+    lock, restore shared client/agent/cfg state, fold telemetry, append a
+    phantom message or flush a thread that a newer job (B) owns. Every
+    late-callback side effect in the worker is gated on this identity check.
+    """
+    if target_state is None or job is None:
+        return False
+    with target_state.lock:
+        return getattr(target_state, "job", None) is job
+
+
 # --- running jobs -------------------------------------------------------------
 
 STALL_NOTE_AFTER_S = 45.0
@@ -152,7 +166,8 @@ _STALL_POLL_S = 5.0
 
 
 def _waiting_on_human(target_state) -> bool:
-    """True while a Permission or Review modal is open waiting for human input."""
+    """True while a Permission, Review or Question modal is open waiting for
+    human input."""
     if target_state is None:
         return False
     if getattr(target_state, "pending_permission", None) is not None:
@@ -160,6 +175,12 @@ def _waiting_on_human(target_state) -> bool:
     if getattr(target_state, "_perm_slots", None):
         return True
     if getattr(target_state, "pending_review", None) is not None:
+        return True
+    # An open QuestionCard parks the worker on `_answers` until the user picks
+    # an answer (or it times out). It is human-waiting, not a model stall.
+    if getattr(target_state, "question_mid", 0):
+        return True
+    if getattr(target_state, "_answers", None):
         return True
     rv = getattr(target_state, "review", None)
     if rv is not None and not getattr(rv, "outcome", ""):
@@ -173,6 +194,29 @@ def _waiting_on_human(target_state) -> bool:
         except Exception:
             pass
     return False
+
+
+# Job kinds that never wait on the model (they drive index/config/local work):
+# the stall watcher must stay silent for these instead of claiming the model is
+# hung. Phase values that mean the worker is running local tools/tests, not
+# waiting on a model reply.
+_NON_LLM_KINDS = frozenset({"project", "index", "check", "calibrate",
+                            "benchmark", "campaign"})
+_LOCAL_TOOL_PHASES = frozenset({"verify", "repair", "tests", "test"})
+
+
+def _is_llm_wait_phase(job: Job | None, target_state) -> bool:
+    """True when the active job is genuinely waiting on a model reply (the
+    only state where a stall message is honest). Non-LLM jobs and active
+    local tool/test execution never qualify."""
+    if job is None or not job.active:
+        return False
+    if job.kind not in RUN_KINDS or job.kind in _NON_LLM_KINDS:
+        return False
+    phase = str(getattr(target_state, "phase", "") or "").strip()
+    if phase in _LOCAL_TOOL_PHASES:
+        return False
+    return True
 
 
 def stall_status(job: Job | None, llm_call: dict | None, now: float) -> str:
@@ -202,8 +246,15 @@ _MANUAL_FORCE_CANCEL_S = 2.0
 
 def _watch_stall(job: Job, target_state) -> None:
     """Keep a silent job visible: publish `stall_status` into the session's
-    note (carried by /api/state) and the transcript while the job is quiet."""
+    note (carried by /api/state) and ONE in-place transcript row while the job
+    is quiet, strictly for LLM-waiting phases.
+
+    Non-LLM jobs (project/index/check/calibrate/benchmark) and active local
+    tool/test execution never show a "waiting on model" stall. The message is
+    updated in-place (`set_message`) instead of appending a new chat row and
+    flushing the thread to disk every 5 seconds."""
     noted = ""
+    stall_mid = 0
     was_waiting = False
     while job.active:
         done_ev = getattr(job, "done_event", None)
@@ -221,6 +272,7 @@ def _watch_stall(job: Job, target_state) -> None:
         try:
             now = time.time()
             publish_clear = False
+            text = None
             with target_state.lock:
                 if _waiting_on_human(target_state):
                     was_waiting = True
@@ -236,16 +288,30 @@ def _watch_stall(job: Job, target_state) -> None:
                         prev_reset = float(
                             getattr(job, "stall_reset_at", 0.0) or 0.0)
                         job.stall_reset_at = max(prev_reset, now)
-                    text = stall_status(
-                        job, dict(target_state.llm_call or {}), now)
-                    if text != noted:
-                        target_state.note = text
+                    if not _is_llm_wait_phase(job, target_state):
+                        # An index/calibrate/benchmark/tool/test phase: stay
+                        # silent, and drop any stale stall note.
+                        text = None
+                        if noted and target_state.note == noted:
+                            target_state.note = ""
+                            noted = ""
+                            publish_clear = True
+                    else:
+                        text = stall_status(
+                            job, dict(target_state.llm_call or {}), now)
+                        if text != noted:
+                            target_state.note = text
             if publish_clear:
                 target_state.bus.publish("status")
             if text is None or text == noted:
                 continue
             if text:
-                target_state.add_message("system", text, kind="stall")
+                if stall_mid:
+                    # One row, updated in place -- no 5s append + disk flush.
+                    target_state.set_message(stall_mid, text=text, kind="stall")
+                else:
+                    msg = target_state.add_message("system", text, kind="stall")
+                    stall_mid = int((msg or {}).get("id") or 0)
             target_state.bus.publish("status")
             noted = text
         except (OSError, ValueError, RuntimeError, AttributeError) as exc:
@@ -436,21 +502,26 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             try:
                 fn(job)
             except KeyboardInterrupt:
-                STATE.add_message(
-                    "system", "Stopped. Anything already written can be "
-                    "undone with Restore (project menu).", kind="cancelled")
+                job.terminal_status = "cancelled"
+                if _owns_state(target_state, job):
+                    target_state.add_message(
+                        "system", "Stopped. Anything already written can be "
+                        "undone with Restore (project menu).", kind="cancelled")
             except CancelledError:
                 # A streamed call aborted through its cancel_event (the clean
                 # path Stop uses); show the user-facing stop state instead of
                 # an opaque transport error.
                 job.stop_reason = job.stop_reason or "Stopped by user"
                 job.stream_phase = "stopped"
-                STATE.add_message(
-                    "system", "Stopped by user. Anything already written can "
-                    "be undone with Restore (project menu).",
-                    kind="cancelled")
+                job.terminal_status = "cancelled"
+                if _owns_state(target_state, job):
+                    target_state.add_message(
+                        "system", "Stopped by user. Anything already written can "
+                        "be undone with Restore (project menu).",
+                        kind="cancelled")
             except RateLimitPausedError as e:
                 err = str(e)
+                job.terminal_status = "blocked"
                 fields = {
                     "provider": e.provider,
                     "retry_after_s": e.retry_after_s,
@@ -469,49 +540,67 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                     }
                     _PARKED_RATE_LIMITS[sid] = parked_record
                 reset_label = time.strftime("%H:%M:%S", time.localtime(reset_at))
-                STATE.add_message(
-                    "system",
-                    f"Rate limited by {e.provider or 'provider'}; task "
-                    f"paused until {reset_label}."
-                    + (" Auto-resume is enabled." if fields["auto_resume"]
-                       else " Enable auto-resume to continue automatically."),
-                    kind="rate_limit_pause")
-                try:
-                    target_state.bus.publish("rate_limit_pause", **fields)
-                except (OSError, ValueError, RuntimeError, AttributeError) as exc:
-                    logger.debug("Could not publish rate-limit pause event: %s", exc)
-                    pass
+                if _owns_state(target_state, job):
+                    target_state.add_message(
+                        "system",
+                        f"Rate limited by {e.provider or 'provider'}; task "
+                        f"paused until {reset_label}."
+                        + (" Auto-resume is enabled." if fields["auto_resume"]
+                           else " Enable auto-resume to continue automatically."),
+                        kind="rate_limit_pause")
+                    try:
+                        target_state.bus.publish("rate_limit_pause", **fields)
+                    except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+                        logger.debug("Could not publish rate-limit pause event: %s", exc)
+                        pass
             except (ConfigError, LLMError) as e:
                 err = str(e)
-                STATE.add_message("error", err)
-                record_turn_failure(error=err)
+                job.terminal_status = "failed"
+                if _owns_state(target_state, job):
+                    target_state.add_message("error", err)
+                    record_turn_failure(error=err)
             except SystemExit as e:
                 # index.build signals a fatal condition (e.g. the model cannot
                 # respond) with SystemExit. It is a BaseException, so without
                 # this handler it would kill the worker thread silently and
                 # leave the page stuck with no error shown.
                 err = str(e).strip() or "The job stopped before finishing."
-                STATE.add_message("error", err)
-                record_turn_failure(error=err)
+                job.terminal_status = "failed"
+                if _owns_state(target_state, job):
+                    target_state.add_message("error", err)
+                    record_turn_failure(error=err)
             except Exception as e:  # surface it in the UI, keep the server up
                 traceback.print_exc()
                 err = f"{type(e).__name__}: {e}"
-                STATE.add_message("error", err)
-                # E-03: keep a bounded stderr tail in the ledger so a follow-up
-                # question sees the actual exception, not just its class name.
-                stderr_tail = traceback.format_exc()
-                record_turn_failure(error=err, stderr=stderr_tail)
+                job.terminal_status = "failed"
+                if _owns_state(target_state, job):
+                    target_state.add_message("error", err)
+                    # E-03: keep a bounded stderr tail in the ledger so a
+                    # follow-up question sees the actual exception, not just
+                    # its class name.
+                    stderr_tail = traceback.format_exc()
+                    record_turn_failure(error=err, stderr=stderr_tail)
         except KeyboardInterrupt:
             pass            # a Stop that arrived after the job body finished
         finally:
             job.telemetry = _uninterruptible(events_mod.end_run)
+            # One canonical terminal outcome (W089): a nonzero Auto exit was
+            # already stored on `job.terminal_status` by run_auto; here the
+            # cancelled/error handlers above fill the rest, and end_job's
+            # fallback covers a plain clean return.
+            if not job.terminal_status:
+                job.terminal_status = (
+                    "cancelled" if job.cancelled else
+                    "failed" if err else "success")
             _uninterruptible(_notify_job, job, err, run_cfg,
                              Path(str(root or "")).name, sid)
             # H4: fold the per-job client's usage/cache telemetry back into the
             # session's shared client so /api/state reflects real calls, tokens,
-            # cost and a warm cache TTL the moment the run settles.
-            _uninterruptible(_merge_client_usage, STATE.client, job.client)
-            _uninterruptible(STATE.end_job, job, err)
+            # cost and a warm cache TTL the moment the run settles. A detached
+            # worker must never fold stale telemetry into a newer job's client.
+            if _owns_state(target_state, job):
+                _uninterruptible(_merge_client_usage, STATE.client, job.client)
+                _uninterruptible(STATE.end_job, job, err)
             if parked_record is not None:
                 with _PARKED_RATE_LIMITS_LOCK:
                     if _PARKED_RATE_LIMITS.get(sid) is parked_record:
@@ -521,8 +610,10 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             # A user Stop/Cancel or job error leaves the queue intact: never
             # auto-fire into a cancelled or failed run (the queued items stay
             # for the user to edit, resume or clear).
-            if (not err and not job.cancel_event.is_set()
-                    and job.stream_phase != "stopped"):
+            if (_owns_state(target_state, job) and not err
+                    and not job.cancel_event.is_set()
+                    and job.stream_phase != "stopped"
+                    and job.terminal_status == "success"):
                 nxt = target_state.pop_next_prompt()
                 if nxt is not None:
                     spawned = _uninterruptible(
@@ -537,8 +628,10 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             # the post-run memory now, not at its next poll.
             _uninterruptible(_push_hardware)
             # the turn is over: the thread on disk must match what the user
-            # just saw, including anything the throttled saves held back
-            _uninterruptible(STATE.save_active_thread, force=True)
+            # just saw, including anything the throttled saves held back. A
+            # detached worker must not flush a newer turn's thread, either.
+            if _owns_state(target_state, job):
+                _uninterruptible(STATE.save_active_thread, force=True)
             _uninterruptible(run_bus.close)
 
     with session_ctx.use_session(run_ctx):
@@ -844,8 +937,10 @@ def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
         return
     try:
         from .. import notify as notify_mod
+        status = str(getattr(job, "terminal_status", "") or "")
         event = ("budget" if "budget exceeded" in err
-                 else "failed" if err else "done")
+                 else "failed" if err or status in ("failed", "blocked", "partial")
+                 else "done")
         detail = err or job.title
         note = notify_mod.make_notification(
             event, detail, session_id=sid, project=project)
@@ -1351,8 +1446,16 @@ class _Feed:
 
 
 @contextmanager
-def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
-    """Attach the page to a client/config for the length of one job."""
+def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
+            target_state=None):
+    """Attach the page to a client/config for the length of one job.
+
+    `target_state` is the `State` this job was spawned on (defaults to the
+    current `STATE`). It gates the teardown so a force-detached worker that
+    unwinds after a newer job claimed the slot never releases the newer job's
+    workspace lock nor restores the shared client/agent/cfg it no longer owns.
+    """
+    target_state = target_state if target_state is not None else STATE
     cfg, client, root = p.cfg, p.client, p.root
     if cfg is not None and cfg is STATE.cfg:
         cfg = session_ctx.clone_config(cfg)
@@ -1493,11 +1596,16 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
                 else:
                     cfg.__dict__[k] = v
 
-        _uninterruptible(_restore_session)
+        owns = _owns_state(target_state, job)
+        if owns:
+            _uninterruptible(_restore_session)
         # WP-8102 (F11): release the per-job client's transport session so a
         # long-lived GUI never leaks socket pools. Never touches STATE.client.
         _uninterruptible(_close_client, client)
-        if held:
+        # A detached worker (job A) must never release a lock owned by a newer
+        # job (B) running on the same root; only the job that still owns the
+        # slot may unwind the workspace lock.
+        if held and owns:
             _uninterruptible(workspace.release_lock, root)
 
 
@@ -2044,10 +2152,12 @@ def run_calibrate(job: Job, opts: dict) -> None:
                           require_hardware=False, warn_budgets=False)
     label = name or cfg.active_profile or "the current config"
     if imagegen.profile_is_image_model(cfg):
+        cfg._cancel_event = job.cancel_event
         STATE.add_message(
             "system", f"Probing image profile '{label}' \u2014 {cfg.model} at "
             f"{cfg.base_url} (1-call image check).", kind="calibrating")
-        card = modelcard.calibrate_image_model(cfg, verbose=True)
+        card = modelcard.calibrate_image_model(
+            cfg, verbose=True, cancel_event=job.cancel_event)
         path = modelcard.save_card(card)
         m = card.get("measured") or {}
         if m.get("image_ok"):
@@ -2155,7 +2265,8 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                     job.title = (f"probing image {n} "
                                  f"({idx + 1}/{len(todo)})")
                 try:
-                    card = modelcard.calibrate_image_model(cfg, verbose=True)
+                    card = modelcard.calibrate_image_model(
+                        cfg, verbose=True, cancel_event=job.cancel_event)
                     path = modelcard.save_card(card)
                     done += 1
                     m = card.get("measured") or {}
@@ -3055,6 +3166,7 @@ def run_auto(job: Job, opts: dict) -> None:
     if apply:
         blocked = _escalation_blocked(cfg, root, opts, "auto")
         if blocked:
+            job.terminal_status = "blocked"
             STATE.add_message("assistant", blocked, kind="error", level="warn",
                               **_route_fields(opts))
             return
@@ -3151,10 +3263,15 @@ def run_auto(job: Job, opts: dict) -> None:
             **_route_fields(opts))
     # E-03: persist a compact turn-failure ledger (exit code + gate blockers)
     # so a follow-up question in the same thread sees exactly why Auto stopped.
+    # W089: a nonzero Auto exit is a FAILED run -- never reported (or queued)
+    # as success. Record the canonical verdict before the worker settles.
     if code != 0:
+        job.terminal_status = "failed"
         record_turn_failure(
             exit_code=code, plan_issues=gate_issues,
             error=f"Auto stopped: {done}/{total} task(s) done.")
+    elif apply and done and total and done < total:
+        job.terminal_status = "partial"
     _security_post_run(root, cfg, files=changed or None)
 
 
@@ -3277,6 +3394,7 @@ def run_new(job: Job, opts: dict) -> None:
             "\u201cBuild\u201d to create the project.", kind="result",
             level="info", stats=_usage_stats(client))
     elif code != 0:
+        job.terminal_status = "failed"
         STATE.add_message(
             "assistant", "The build finished with failures \u2014 see the "
             "terminal.", kind="result", level="warn",

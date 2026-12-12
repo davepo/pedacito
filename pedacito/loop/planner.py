@@ -16,7 +16,7 @@ from .. import fileio
 from .. import instructions as instructions_mod
 from .. import prompts as prompts_mod
 from .. import workspace
-from ..llm import LLMError
+from ..llm import CancelledError, LLMError, RunCancelledError
 from .types import TaskResult, _snapshot_stats, _task_stats, LoopServices
 
 
@@ -1258,6 +1258,10 @@ def _architect_client(cfg, editor):
         client = LLMClient(new_cfg)
         client.check(warn=False)
         client.warmup()
+    except (CancelledError, RunCancelledError, KeyboardInterrupt):
+        # Pressing Stop must never be read as "the architect is unavailable"
+        # and silently start a fallback model run.
+        raise
     except LLMError as e:
         print(f"[hybrid] architect '{model}' is unavailable "
               f"({str(e).splitlines()[0][:100]}); the editor runs alone",
@@ -1343,6 +1347,9 @@ def _hybrid_stage1(root, cfg, client, agent, idx, task):
              {"role": "user", "content": user}],
             max_tokens=int(getattr(cfg, "max_tokens_plan", 2000) or 2000),
             stream=False, cancel_event=getattr(cfg, "_cancel_event", None))
+    except (CancelledError, RunCancelledError, KeyboardInterrupt):
+        # A Stop must propagate, never degrade into an editor-only fallback.
+        raise
     except LLMError as e:
         print(f"[hybrid] architect planning failed "
               f"({str(e).splitlines()[0][:100]}); the editor runs alone",

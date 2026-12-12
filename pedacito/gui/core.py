@@ -820,6 +820,11 @@ class Job:
         self.tool_timeline: list[dict] = []
         self.subagents: list[dict] = []
         self.stall_reset_at = 0.0
+        # Canonical terminal outcome of this job, set once the worker settles:
+        # "success" | "failed" | "cancelled" | "partial" | "blocked" ("" while
+        # still running). History, notifications and queue draining read this
+        # single field so a nonzero Auto exit is never mistaken for success.
+        self.terminal_status = ""
         # A completed `new` job reports the project it created, so the page
         # can adopt the workspace without a manual refresh (see end_job).
         self.project_root = ""
@@ -2613,15 +2618,27 @@ class State:
                 job.stream_phase = "stopped"
             if error:
                 self.error = error
+            # Canonical terminal outcome (W089): the worker sets
+            # `job.terminal_status` explicitly (nonzero Auto -> "failed"); this
+            # is the fallback for every other job so history/notifications/
+            # queue draining see one true verdict.
+            if not job.terminal_status:
+                job.terminal_status = ("cancelled" if job.cancelled
+                                       else "failed" if error else "success")
             self.last_job_error = str(error or "")
-            self.last_job_done = not error and not job.cancelled
+            # A nonzero Auto exit (W089) is a failed run even with no error
+            # string: the tab badge and attention state must never call it done.
+            self.last_job_done = (
+                not error and not job.cancelled
+                and job.terminal_status not in ("failed", "blocked", "partial"))
             self.updated_at = time.time()
             if job.kind in RUN_KINDS:
                 self.phase = "done"    # the panel keeps the finished run's feed
             if job.kind == "new" and job.project_root:
                 self.new_project_root = job.project_root
         self.bus.publish("job", job=job.id, state="end", kind=job.kind,
-                         error=error, project_root=job.project_root)
+                         error=error, project_root=job.project_root,
+                         terminal_status=job.terminal_status)
 
     def cancel_waiters(self, reason: str = "Stopped by user") -> None:
         """Immediately wake all blocked wait events (_perm_slots, _answers,
@@ -2668,10 +2685,11 @@ class State:
             self.llm_call = {}
             self.last_job_error = reason or "Stopped by user (worker detached)."
             self.last_job_done = False
+            job.terminal_status = "cancelled"
             self.updated_at = time.time()
             if job.kind in RUN_KINDS:
                 self.phase = "done"
-        if root is not None:
+        if root is not None and self.job is None:
             try:
                 workspace.release_lock(root)
             except Exception:
@@ -4559,6 +4577,7 @@ class State:
                         "cancelled": job.cancelled,
                         "cancelled_at": float(getattr(job, "cancelled_at", 0.0) or 0.0),
                         "stop_reason": job.stop_reason,
+                        "terminal_status": getattr(job, "terminal_status", "") or "",
                         "project_root": job.project_root,
                         "live_reasoning": job.live_reasoning[-MAX_LITE_LIVE_CHARS:],
                         "live_content": job.live_content[-MAX_LITE_LIVE_CHARS:],
@@ -4577,6 +4596,7 @@ class State:
                         "cancelled": job.cancelled,
                         "cancelled_at": float(getattr(job, "cancelled_at", 0.0) or 0.0),
                         "stop_reason": job.stop_reason,
+                        "terminal_status": getattr(job, "terminal_status", "") or "",
                         "project_root": job.project_root,
                         "live_reasoning": job.live_reasoning,
                         "live_content": job.live_content,

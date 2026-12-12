@@ -2077,12 +2077,24 @@ def _mean_sd(vals: list) -> tuple[float, float]:
     return mean, statistics.stdev(vals)
 
 
-def _repeat(probe, repeats: int, *args):
+def _repeat(probe, repeats: int, *args, cancel_event=None):
     """Run `probe(*args)` `repeats` times; each call returns `(value, ...,
-    notes)`. Returns (per-position value lists, flattened notes)."""
+    notes)`. Returns (per-position value lists, flattened notes). A set
+    `cancel_event` aborts the batch between probes (Stop must not wait out a
+    full calibration suite)."""
     cols: list[list] = []
     notes: list[str] = []
+    if cancel_event is None and args:
+        # The probe's first arg is the client; honour its cancellation token
+        # (or its config's) so a GUI Stop aborts a long calibration batch.
+        cancel_event = getattr(args[0], "cancel_event", None)
+        if cancel_event is None and args[0] is not None:
+            cancel_event = getattr(getattr(args[0], "cfg", None),
+                                   "_cancel_event", None)
     for _ in range(repeats):
+        if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+            from .llm import CancelledError
+            raise CancelledError("calibration cancelled (Stop pressed)")
         out = probe(*args)
         vals = list(out[:-1])
         if not cols:
@@ -2101,7 +2113,7 @@ def _store(measured: dict, name: str, values: list) -> None:
     measured[f"{name}_sd"] = round(sd, 2)
 
 
-def calibrate_image_model(cfg, verbose: bool = True) -> dict:
+def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
     """Calibrate an image-generator profile with ONE lightweight probe.
 
     A single `generate_image` call ("solid blue square on white background",
@@ -2127,7 +2139,7 @@ def calibrate_image_model(cfg, verbose: bool = True) -> dict:
         with tempfile.TemporaryDirectory(prefix="pedacito-image-") as td:
             result = imagegen.generate_image(
                 cfg, "solid blue square on white background",
-                size="512x512", steps=4, root=td)
+                size="512x512", steps=4, root=td, cancel_event=cancel_event)
             ok = bool(result.get("ok"))
             fmt = str(result.get("format") or "")
             width = int(result.get("width") or 0)
@@ -2159,19 +2171,24 @@ def calibrate_image_model(cfg, verbose: bool = True) -> dict:
 
 
 def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
-              repeats: int | None = None) -> dict:
+              repeats: int | None = None, cancel_event=None) -> dict:
     """Run the suite and return the card (not saved; see `save_card`).
 
     Each skill probe runs `repeats` times (default 3, or 1 for `quick`) so the
     card records a mean and spread instead of one noisy sample; `choose()`
-    reads the means."""
+    reads the means. A set `cancel_event` (or the client's) aborts between
+    probes so Stop never waits out the whole suite."""
     from .config import _endpoint_is_local, is_hosted, is_local_moe
+
+    cancel_event = (cancel_event if cancel_event is not None
+                    else getattr(client, "cancel_event", None))
 
     # An image-generator profile has no chat/edit surface: run the image probe
     # instead of the text-LLM suite (the `client` is never used).
     from . import imagegen
     if imagegen.profile_is_image_model(cfg):
-        return calibrate_image_model(cfg, verbose=verbose)
+        return calibrate_image_model(cfg, verbose=verbose,
+                                     cancel_event=cancel_event)
 
     if repeats is None:
         repeats = 1 if quick else 3

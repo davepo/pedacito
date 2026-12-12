@@ -35,7 +35,7 @@ from pathlib import Path
 from . import fileio, index_store, testlinks
 from .chunker import Chunk, chunk_source
 from .imports import raw_imports
-from .llm import LLMError, ModelLoadError, estimate_tokens
+from .llm import CancelledError, LLMError, ModelLoadError, estimate_tokens
 from .references import chunk_reference
 from .select import (
     CODE_EXTS,
@@ -311,6 +311,9 @@ class Index:
         # `close()` releases; load/save use short-lived stores instead, so this
         # is usually None.
         self._store = None
+        # Optional cancellation token checked between files during save/save_files
+        # (the GUI sets it to the active job's cancel_event before a long refresh).
+        self.cancel_event = None
         self._build_symbol_caches()
 
     # ------------------------------------------------------------- lookups
@@ -994,7 +997,9 @@ class Index:
             for old_rel in store.list_files():
                 if old_rel not in current_files:
                     store.remove_file(old_rel)
-            store.upsert_files_batch(records)
+            store.upsert_files_batch(records,
+                                     cancel_event=getattr(self, "cancel_event",
+                                                          None))
         try:
             (self.root / INDEX_DIR / INDEX_FILE).unlink(missing_ok=True)
         except OSError:
@@ -1022,7 +1027,8 @@ class Index:
             return self.save()
         with index_store.IndexStore(self.root) as store:
             if records:
-                store.upsert_files_batch(records)
+                store.upsert_files_batch(
+                    records, cancel_event=getattr(self, "cancel_event", None))
             for rel in removed:
                 store.delete_file(rel)
         try:
@@ -1546,6 +1552,8 @@ def _summarise_units(idx: "Index", todo: list[Chunk], client, cfg, cache: dict,
     lock = threading.Lock()
 
     def work(group: list[Chunk]) -> list[str]:
+        if _cancel_set(cfg):
+            raise CancelledError("index build cancelled (Stop pressed)")
         if len(group) == 1:
             c = group[0]
             return [_ask(client, cfg, SUMMARY_SYSTEM, _unit_prompt(c, cfg),
@@ -1581,6 +1589,9 @@ def _summarise_units(idx: "Index", todo: list[Chunk], client, cfg, cache: dict,
     try:
         if workers == 1:
             for i, group in enumerate(groups, 1):
+                if _cancel_set(cfg):
+                    raise CancelledError(
+                        "index build cancelled (Stop pressed)")
                 if verbose:
                     print(f"  [{i}/{len(groups)}] {group[0].key}"
                           + (f" (+{len(group) - 1})" if len(group) > 1 else ""),
@@ -1627,6 +1638,22 @@ def indexable_exts(cfg) -> set[str]:
     return exts
 
 
+def _cancel_set(cfg) -> bool:
+    """True when the run's cancellation token is set (read off the config)."""
+    source = getattr(cfg, "_cancel_event", None)
+    if source is None:
+        return False
+    checker = getattr(source, "is_set", None)
+    try:
+        if callable(checker):
+            return bool(checker())
+        if callable(source):
+            return bool(source())
+        return bool(source)
+    except Exception:
+        return False
+
+
 def build(paths: list[str], cfg, client=None, root: Path | None = None,
           summarise: bool = True, verbose: bool = True,
           matcher: Matcher | None = None, resummarise: bool = False) -> Index:
@@ -1645,6 +1672,11 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
     """
     root = (root or Path.cwd()).resolve()
     matcher = matcher if matcher is not None else Matcher.from_files(root)
+
+    def _cancel():
+        # Checked between files so a Stop aborts a long build promptly.
+        if _cancel_set(cfg):
+            raise CancelledError("index build cancelled (Stop pressed)")
 
     files = select(paths, root, matcher, indexable_exts(cfg))
     # BUG-03: `select()` already drops sensitive files, but `build` re-checks
@@ -1683,6 +1715,7 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
     stats_by_rel: dict[str, list] = {}
     max_code = _max_code_bytes(cfg)
     for f, rel in kept:
+        _cancel()
         raw: bytes | None = None
         st = file_stat(f)
         try:
@@ -1759,6 +1792,7 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
 
     # file summaries first: they carry the tier-0 map
     for rel in idx.files:
+        _cancel()
         if rel not in skeletons or rel in idx.file_summaries:
             continue   # skipped reference file, or already loaded from the cache
         skel, key = skeletons[rel]

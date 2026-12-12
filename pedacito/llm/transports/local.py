@@ -20,7 +20,7 @@ from ..diagnostics import (
     _omit_hosted_temp,
     _positive_int,
 )
-from ..errors import LLMError
+from ..errors import CancelledError, LLMError
 from ..routing import _api_key, _is_local_server, _server_root, requests
 from ..tokens import (
     _PROBE_SCHEMA,
@@ -535,6 +535,9 @@ class _LocalTransportMixin:
         # latency plus a billed round-trip. Skip it entirely.
         if not _is_local_server(self.cfg):
             return
+        # A Stop that landed before warmup must not kick off a load.
+        if self._cancel_requested():
+            raise CancelledError("warmup cancelled (Stop pressed)")
         state = self.loaded_models()
         if state is not None:
             resident = [m for m, st in state.items() if st == "loaded"]
@@ -650,6 +653,9 @@ class _LocalTransportMixin:
                  {"model": self.cfg.model, "prompt": sample,
                   "add_special_tokens": False}),
                 (root + "/tokenize", {"content": sample})):
+            if self._cancel_requested():
+                raise CancelledError(
+                    "tokenizer calibration cancelled (Stop pressed)")
             try:
                 r = requests.post(url, headers=self.headers, json=payload,
                                   timeout=10)
@@ -751,6 +757,9 @@ class _LocalTransportMixin:
     def check(self, warn: bool = True) -> str:
         """Verify the server is reachable and return its comma-joined model ids;
         with `warn`, print a warning if the configured model is not listed."""
+        # A Stop must abort a hung probe immediately, before any network call.
+        if self._cancel_requested():
+            raise CancelledError("model check cancelled (Stop pressed)")
         from ... import transport_anthropic, transport_gemini, transport_openai
         native_anth = transport_anthropic.is_anthropic_native(self.cfg)
         native_gem = transport_gemini.is_gemini_native(self.cfg)
@@ -771,7 +780,15 @@ class _LocalTransportMixin:
             headers = self.headers
         r = None
         try:
+            # Re-check after the native-endpoint detection above; register the
+            # in-flight response so `cancel()` can close its socket mid-request.
+            if self._cancel_requested():
+                raise CancelledError("model check cancelled (Stop pressed)")
             r = requests.get(url, headers=headers, timeout=15)
+            with self._active_response_lock:
+                self._active_response = r
+            if self._cancel_requested():
+                raise CancelledError("model check cancelled (Stop pressed)")
             r.raise_for_status()
             payload = r.json()
             if native_gem and isinstance(payload, dict) and "models" in payload:
@@ -843,6 +860,9 @@ class _LocalTransportMixin:
                 "    `pedacito config --check` to test it."
             ) from e
         finally:
+            with self._active_response_lock:
+                if self._active_response is r:
+                    self._active_response = None
             if r is not None:
                 _close(r)
         if warn and self.cfg.model not in ids:

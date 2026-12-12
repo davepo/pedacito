@@ -596,10 +596,16 @@ class IndexStore(SQLiteStore):
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                 ("updated_at", str(time.time())))
 
-    def upsert_files_batch(self, records: list[dict[str, Any]]) -> int:
+    def upsert_files_batch(self, records: list[dict[str, Any]],
+                           cancel_event=None) -> int:
         count = 0
         with self.write_transaction():
             for rec in records:
+                if cancel_event is not None and \
+                        getattr(cancel_event, "is_set", lambda: False)():
+                    from .llm.errors import CancelledError
+                    raise CancelledError(
+                        "index save cancelled (Stop pressed)")
                 self._conn.execute(
                     "DELETE FROM files WHERE rel = ?", (rec["rel"],))
                 self._conn.execute(

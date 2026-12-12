@@ -281,7 +281,6 @@ class RunCoordinator:
         scaffold_build = bool(answer_system)
         if scaffold_build:
             stop_on_fail = False
-        import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
 
         if getattr(cfg, "safe_mode", False):
             from .. import config as config_mod
@@ -327,10 +326,35 @@ class RunCoordinator:
             if gate_code is not None:
                 return gate_code
 
+        try:
+            return self._run_loop_body(
+                root, cfg, client, idx, plan_path, apply, verify,
+                repair_rounds, max_tasks, max_minutes, stop_on_fail,
+                answer_system, auto_install, goal, on_task, strict,
+                verify_final, validate_plan, pinned, scaffold_build)
+        finally:
+            # Always restore the run-scoped blackboard, baselines and pin
+            # overrides on cancel, error or exit, so a later run (or a sibling
+            # surface sharing this config) never inherits a leaked run state.
+            for attr in ("_auto_step", "_static_baseline", "_contract_baseline",
+                         "_frontend_baseline", "_lang_baseline",
+                         "_plan_pending_files", "_pinned_refs"):
+                try:
+                    cfg.__dict__.pop(attr, None)
+                except Exception:
+                    pass
+
+    def _run_loop_body(
+        self, root, cfg, client, idx, plan_path, apply, verify,
+        repair_rounds, max_tasks, max_minutes, stop_on_fail,
+        answer_system, auto_install, goal, on_task, strict,
+        verify_final, validate_plan, pinned, scaffold_build,
+    ) -> int:
         attempted = 0
         done = 0
         failed = 0
         strict_bad = False
+        import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
         # TUI-01/P3-01: a bounded final repair pass re-attempts the tasks a
         # scaffold build left marked [!]. Capped by the configured repair
         # rounds (never more than one extra shot per failed task). A plain
@@ -1682,9 +1706,6 @@ class RunCoordinator:
                       f"{'passed' if ok else 'FAILED'}",
                 "INFO" if ok else "ERROR")
 
-        cfg._auto_step = 0
-        cfg._static_baseline = None
-        cfg._contract_baseline = None
         if ratchet_on:
             try:
                 ratchet_mod.prune(
