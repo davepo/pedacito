@@ -672,9 +672,8 @@ class _Handler(BaseHTTPRequestHandler):
                     if len(data) > MAX_PREVIEW_ASSET_BYTES:
                         self._send(413, b"file too large", "text/plain")
                         return
-                    notice_fn = globals().get("with_preview_notices")
-                    if callable(notice_fn):
-                        data = notice_fn(data, lang=STATE.user_language())
+                    from .routes.preview import with_preview_notices as _with_preview_notices
+                    data = _with_preview_notices(data, lang=STATE.user_language())
                     data = _with_storage_shim(data)
                     self._send_preview_headers(
                         ctype, len(data), ext,

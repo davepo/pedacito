@@ -1012,17 +1012,6 @@ def _resolve_file_detailed(token: str, files: list[str]
     return None, "unresolved", sorted(suggestions)
 
 
-def _resolve_file(token: str, files: list[str]) -> str | None:
-    """Resolve a typed file reference to one indexed/workspace path.
-
-    Exact relative paths, unique basenames, unique path suffixes, and unique
-    extensionless stems win. Ambiguous duplicate basenames and near-misses
-    return None rather than silently substituting the wrong file (LH5).
-    """
-    path, status, _candidates = _resolve_file_detailed(token, files)
-    return path if status == "ok" else None
-
-
 _SYMBOL_CACHE_MAX = 512
 _SYMBOL_CACHE: OrderedDict[str, tuple[tuple, list]] = OrderedDict()
 _SYMBOL_CACHE_LOCK = threading.Lock()
@@ -1392,12 +1381,6 @@ def _resolve_token_detailed(
                 + (f" (did you mean: {', '.join(file_candidates[:3])}?)"
                    if file_candidates else ".")),
     )
-
-
-def _resolve_token(token: str, raw_token: str, index_or_root
-                   ) -> list[PinnedContext]:
-    pins, _issue = _resolve_token_detailed(token, raw_token, index_or_root)
-    return pins
 
 
 def _decorator_spans(prompt: str) -> list[tuple[int, int]]:
