@@ -30,6 +30,7 @@ Supports direct upgrades from any prior Pedacito release (``v0.2.0`` through
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -372,6 +373,7 @@ def _sqlite_wal_backup(src_db: Path, dst_db: Path) -> None:
     _ensure_restricted_file(dst_path)
 
 
+@functools.lru_cache(maxsize=1)
 def _fts5_supported() -> bool:
     conn = sqlite3.connect(":memory:")
     try:
@@ -609,25 +611,25 @@ def _inspect_sqlite_readonly(db_path: Path) -> tuple[sqlite3.Connection | None, 
         return None, str(exc)
 
 
-def _probe_sqlite_index_details(db_path: Path) -> tuple[bool, dict[str, Any]]:
+def _probe_sqlite_index_details(
+    db_path: Path,
+    *,
+    quick_check: bool = True,
+) -> tuple[bool, dict[str, Any]]:
     """Inspect ``index.db`` read-only, verifying tables, indexes, and FTS5."""
     conn, err = _inspect_sqlite_readonly(db_path)
     if conn is None:
         return False, {"error": err or "unreadable"}
     try:
-        qc = conn.execute("PRAGMA quick_check").fetchone()
-        if not qc or str(qc[0]).lower() != "ok":
-            return False, {"error": f"quick_check={qc!r}"}
-        tables = {
-            str(r[0]) for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
-            ).fetchall()
-        }
-        indexes = {
-            str(r[0]) for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'index'"
-            ).fetchall()
-        }
+        if quick_check:
+            qc = conn.execute("PRAGMA quick_check").fetchone()
+            if not qc or str(qc[0]).lower() != "ok":
+                return False, {"error": f"quick_check={qc!r}"}
+        rows = conn.execute(
+            "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view', 'index')"
+        ).fetchall()
+        tables = {str(r[1]) for r in rows if r[0] in ("table", "view")}
+        indexes = {str(r[1]) for r in rows if r[0] == "index"}
         missing_tables = [t for t in REQUIRED_INDEX_DB_TABLES if t not in tables]
         missing_indexes = [i for i in REQUIRED_INDEX_DB_INDEXES if i not in indexes]
         if missing_tables:
@@ -641,9 +643,29 @@ def _probe_sqlite_index_details(db_path: Path) -> tuple[bool, dict[str, Any]]:
         ).fetchone()
         schema_ver = int(schema_row[0]) if schema_row else 0
         user_ver = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+        has_fts = "chunks_fts" in tables
+        from . import index_store
+
+        if not quick_check:
+            needs_fts = _fts5_supported() and not has_fts
+            needs_upgrade = bool(
+                missing_indexes
+                or schema_ver < index_store.INDEX_DB_SCHEMA_VERSION
+                or user_ver < index_store.INDEX_DB_USER_VERSION
+                or needs_fts
+            )
+            return True, {
+                "schema_version": schema_ver,
+                "user_version": user_ver,
+                "missing_indexes": missing_indexes,
+                "has_fts": has_fts,
+                "needs_fts": needs_fts,
+                "needs_upgrade": needs_upgrade,
+                "quick_check_skipped": True,
+            }
+
         file_count = int(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
         chunk_count = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
-        has_fts = "chunks_fts" in tables
         fts_count = 0
         fts_usable = False
         if has_fts:
@@ -657,7 +679,6 @@ def _probe_sqlite_index_details(db_path: Path) -> tuple[bool, dict[str, Any]]:
         needs_fts = _fts5_supported() and (
             not fts_usable or (chunk_count > 0 and fts_count < chunk_count)
         )
-        from . import index_store
         needs_upgrade = bool(
             missing_indexes
             or schema_ver < index_store.INDEX_DB_SCHEMA_VERSION
@@ -681,7 +702,7 @@ def _probe_sqlite_index_details(db_path: Path) -> tuple[bool, dict[str, Any]]:
         conn.close()
 
 
-def detect_index_format(root: Path) -> ArtifactStatus:
+def detect_index_format(root: Path, *, quick_check: bool = True) -> ArtifactStatus:
     """Detect project index format independently (JSON-era, SQLite-era, mixed, missing)."""
     ped_dir = Path(root) / ".pedacito"
     json_path = ped_dir / "index.json"
@@ -719,7 +740,7 @@ def detect_index_format(root: Path) -> ArtifactStatus:
             details={"json": json_details, "json_path": str(json_path)},
         )
 
-    db_valid, db_details = _probe_sqlite_index_details(db_path)
+    db_valid, db_details = _probe_sqlite_index_details(db_path, quick_check=quick_check)
     if has_json and has_db:
         return ArtifactStatus(
             kind="index",
@@ -754,24 +775,24 @@ def detect_index_format(root: Path) -> ArtifactStatus:
     )
 
 
-def _probe_sqlite_sessions_details(db_path: Path) -> tuple[bool, dict[str, Any]]:
+def _probe_sqlite_sessions_details(
+    db_path: Path,
+    *,
+    quick_check: bool = True,
+) -> tuple[bool, dict[str, Any]]:
     conn, err = _inspect_sqlite_readonly(db_path)
     if conn is None:
         return False, {"error": err or "unreadable"}
     try:
-        qc = conn.execute("PRAGMA quick_check").fetchone()
-        if not qc or str(qc[0]).lower() != "ok":
-            return False, {"error": f"quick_check={qc!r}"}
-        tables = {
-            str(r[0]) for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
-            ).fetchall()
-        }
-        indexes = {
-            str(r[0]) for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'index'"
-            ).fetchall()
-        }
+        if quick_check:
+            qc = conn.execute("PRAGMA quick_check").fetchone()
+            if not qc or str(qc[0]).lower() != "ok":
+                return False, {"error": f"quick_check={qc!r}"}
+        rows = conn.execute(
+            "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view', 'index')"
+        ).fetchall()
+        tables = {str(r[1]) for r in rows if r[0] in ("table", "view")}
+        indexes = {str(r[1]) for r in rows if r[0] == "index"}
         for core_tbl in ("schema_meta", "sessions", "branches", "turns"):
             if core_tbl not in tables:
                 return False, {"error": f"missing core table {core_tbl}"}
@@ -791,13 +812,37 @@ def _probe_sqlite_sessions_details(db_path: Path) -> tuple[bool, dict[str, Any]]
         ).fetchone()
         schema_ver = int(row[0]) if row else 0
         user_ver = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+        has_fts = "turns_fts" in tables
+        from . import session_store
+
+        if not quick_check:
+            needs_fts = _fts5_supported() and not has_fts
+            needs_upgrade = bool(
+                missing_cols
+                or missing_tables
+                or missing_indexes
+                or schema_ver < session_store.SCHEMA_VERSION
+                or user_ver < session_store.USER_VERSION
+                or needs_fts
+            )
+            return True, {
+                "schema_version": schema_ver,
+                "user_version": user_ver,
+                "missing_columns": missing_cols,
+                "missing_tables": missing_tables,
+                "missing_indexes": missing_indexes,
+                "has_fts": has_fts,
+                "needs_fts": needs_fts,
+                "needs_upgrade": needs_upgrade,
+                "quick_check_skipped": True,
+            }
+
         sessions_count = int(
             conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
         )
         turns_count = int(
             conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
         )
-        has_fts = "turns_fts" in tables
         fts_count = 0
         fts_usable = False
         if has_fts:
@@ -811,7 +856,6 @@ def _probe_sqlite_sessions_details(db_path: Path) -> tuple[bool, dict[str, Any]]
         needs_fts = _fts5_supported() and (
             not fts_usable or (turns_count > 0 and fts_count < turns_count)
         )
-        from . import session_store
         needs_upgrade = bool(
             missing_cols
             or missing_tables
@@ -839,7 +883,8 @@ def _probe_sqlite_sessions_details(db_path: Path) -> tuple[bool, dict[str, Any]]
 
 
 def detect_sessions_format(root: Path | None, *,
-                           user_state_dir: Path | None = None) -> ArtifactStatus:
+                           user_state_dir: Path | None = None,
+                           quick_check: bool = True) -> ArtifactStatus:
     """Detect project (or global) session history format independently."""
     if root is None:
         if user_state_dir is None:
@@ -871,7 +916,7 @@ def detect_sessions_format(root: Path | None, *,
             details={"markdown_count": len(md_files), "markdown_files": md_files[:20]},
         )
 
-    db_valid, db_details = _probe_sqlite_sessions_details(db_path)
+    db_valid, db_details = _probe_sqlite_sessions_details(db_path, quick_check=quick_check)
     if not db_valid:
         return ArtifactStatus(
             kind="sessions",
@@ -1092,6 +1137,7 @@ def detect_workspace_artifacts(
     user_config: Path | None = None,
     cards_path: Path | None = None,
     plan_file: str = "PLAN.md",
+    quick_check: bool = True,
 ) -> WorkspaceDetection:
     """Detect every user- and project-level artifact's actual format independently."""
     from . import config as config_mod
@@ -1112,7 +1158,9 @@ def detect_workspace_artifacts(
         empty_ckpt = ArtifactStatus(kind="checkpoints", path=None, format="missing")
         empty_plan = ArtifactStatus(kind="plans", path=None, format="missing")
         empty_bak = ArtifactStatus(kind="backups", path=None, format="missing")
-        sess_status = detect_sessions_format(None, user_state_dir=config_mod.USER_STATE_DIR)
+        sess_status = detect_sessions_format(
+            None, user_state_dir=config_mod.USER_STATE_DIR, quick_check=quick_check
+        )
         user_journal = _read_journal(_migration_dir_for_user(u_cfg.parent))
         pending = (
             user_journal
@@ -1139,8 +1187,8 @@ def detect_workspace_artifacts(
     proj_status.kind = "project_config"
 
     proj_state_status = detect_project_state_config(r)
-    idx_status = detect_index_format(r)
-    sess_status = detect_sessions_format(r)
+    idx_status = detect_index_format(r, quick_check=quick_check)
+    sess_status = detect_sessions_format(r, quick_check=quick_check)
     ckpt_status = detect_checkpoints_format(r)
     plan_status = detect_plans_format(r, plan_file=plan_file)
     bak_status = detect_backups_format(r)
@@ -2512,7 +2560,11 @@ def detect_and_migrate_workspace(
 
     plan_file = str(getattr(cfg, "auto_plan_file", "PLAN.md") or "PLAN.md")
     before = detect_workspace_artifacts(
-        root, user_config=u_cfg, cards_path=c_path, plan_file=plan_file
+        root,
+        user_config=u_cfg,
+        cards_path=c_path,
+        plan_file=plan_file,
+        quick_check=bool(refresh_index),
     )
 
     if dry_run:
@@ -2532,12 +2584,18 @@ def detect_and_migrate_workspace(
     warnings: list[str] = []
 
     # 1. Calibration cards: flag incompatible cards instead of deleting/crashing
-    cards_res = migrate_calibration_cards(c_path, dry_run=False)
-    if cards_res["changed"]:
-        migrated.append(str(c_path))
-        if cards_res["backup"]:
-            backups.append(cards_res["backup"])
-    recalibration_needed = cards_res["recalibration_needed"]
+    if before.calibration_cards.needs_migration or before.calibration_cards.format in (
+        "corrupt",
+        "needs_recalibration",
+    ):
+        cards_res = migrate_calibration_cards(c_path, dry_run=False)
+        if cards_res["changed"]:
+            migrated.append(str(c_path))
+            if cards_res["backup"]:
+                backups.append(cards_res["backup"])
+        recalibration_needed = cards_res["recalibration_needed"]
+    else:
+        recalibration_needed = []
 
     # 2. User / project config validation check (pre-parse migration happens on load)
     for label_key, cfg_status in (("user_config", before.user_config),
@@ -2549,7 +2607,7 @@ def detect_and_migrate_workspace(
                 artifact=cfg_status.path,
                 phase=label_key,
             )
-        if cfg_status.path and cfg_status.format in ("legacy_toml", "toml", "modern_toml"):
+        if cfg_status.path and cfg_status.format == "legacy_toml":
             try:
                 raw_text = Path(cfg_status.path).read_bytes()
                 if raw_text.startswith(b"\xef\xbb\xbf"):
@@ -2571,28 +2629,42 @@ def detect_and_migrate_workspace(
             migrated.extend(idx_res.migrated_artifacts)
             retired.extend(idx_res.retired_artifacts)
             backups.extend(idx_res.backups)
-        elif before.index.format in ("sqlite", "sqlite_needs_upgrade", "sqlite_corrupt"):
+        elif before.index.format in ("sqlite_needs_upgrade", "sqlite_corrupt") or (
+            before.index.format == "sqlite" and refresh_index
+        ):
             idx_res = migrate_sqlite_index(r, cfg, refresh=refresh_index)
             migrated.extend(idx_res.migrated_artifacts)
             retired.extend(idx_res.retired_artifacts)
             backups.extend(idx_res.backups)
 
-        sess_res = migrate_sessions_db(r)
-        if sess_res["changed"]:
-            migrated.append(str(r / ".pedacito" / "sessions.db"))
-            if sess_res["backup"]:
-                backups.append(sess_res["backup"])
+        if before.sessions.needs_migration or before.sessions.format in (
+            "sqlite_needs_upgrade",
+            "sqlite_corrupt",
+        ):
+            sess_res = migrate_sessions_db(r)
+            if sess_res["changed"]:
+                migrated.append(str(r / ".pedacito" / "sessions.db"))
+                if sess_res["backup"]:
+                    backups.append(sess_res["backup"])
     else:
-        sess_res = migrate_sessions_db(None)
-        if sess_res["changed"]:
-            migrated.append(str(before.sessions.path or "sessions.db"))
-            if sess_res["backup"]:
-                backups.append(sess_res["backup"])
+        if before.sessions.needs_migration or before.sessions.format in (
+            "sqlite_needs_upgrade",
+            "sqlite_corrupt",
+        ):
+            sess_res = migrate_sessions_db(None)
+            if sess_res["changed"]:
+                migrated.append(str(before.sessions.path or "sessions.db"))
+                if sess_res["backup"]:
+                    backups.append(sess_res["backup"])
 
-    after = detect_workspace_artifacts(
-        root, user_config=u_cfg, cards_path=c_path, plan_file=plan_file
-    )
     changed = bool(migrated or retired)
+    after = (
+        detect_workspace_artifacts(
+            root, user_config=u_cfg, cards_path=c_path, plan_file=plan_file
+        )
+        if changed
+        else before
+    )
     return MigrationResult(
         ok=True,
         changed=changed,

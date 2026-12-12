@@ -540,7 +540,7 @@ def _get_index(args, cfg, client, rebuild: bool, summarise: bool = True):
     # current). Best-effort: a migration failure must never abort the command.
     try:
         from .. import migrations as migrations_mod
-        migrations_mod.detect_and_migrate_workspace(root, cfg)
+        migrations_mod.detect_and_migrate_workspace(root, cfg, refresh_index=False)
     except Exception as exc:
         print(f"[warn] workspace migration skipped ({root}): {exc}",
               file=sys.stderr)

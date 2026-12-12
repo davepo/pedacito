@@ -682,3 +682,190 @@ def test_corrupt_sqlite_index_error_names_artifact_and_preserves_original(tmp_pa
     assert bak.is_file()
     if os.name == "posix":
         assert stat.S_IMODE(bak.stat().st_mode) == 0o600
+
+
+# ---------------------------------------------------------------------------
+# 7. Gate G2 Repair 2: fast no-op open (< 5 ms / < 25 ms @ 500 files),
+#    0 PRAGMA quick_check calls, and 0 spurious backups on normal edits
+# ---------------------------------------------------------------------------
+
+class _CountingConnProxy:
+    """Read-only proxy around sqlite3.Connection that counts PRAGMA quick_check calls."""
+
+    def __init__(self, real_conn: sqlite3.Connection, counter: list[int]) -> None:
+        self._real = real_conn
+        self._counter = counter
+
+    def execute(self, sql: str, *args, **kwargs):
+        if "quick_check" in str(sql).lower():
+            self._counter[0] += 1
+        return self._real.execute(sql, *args, **kwargs)
+
+    def close(self) -> None:
+        return self._real.close()
+
+    def __getattr__(self, name: str):
+        return getattr(self._real, name)
+
+
+def _count_backup_files(root: Path) -> list[Path]:
+    bdir = root / ".pedacito" / "migrations" / "backups"
+    if not bdir.exists():
+        return []
+    return [p for p in bdir.rglob("*") if p.is_file()]
+
+
+def test_noop_open_and_normal_file_edits_create_zero_backups_and_zero_quick_checks(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from pedacito.cli import common as cli_mod
+    from pedacito.gui import jobs as gui_jobs
+
+    monkeypatch.setattr(config_mod, "USER_CONFIG", tmp_path / "home" / "config.toml")
+    monkeypatch.setattr(config_mod, "USER_STATE_DIR", tmp_path / "home" / "state")
+
+    root = tmp_path / "proj_noop"
+    _write_file(root, "a.py", "def alpha():\n    return 1\n")
+    _write_file(root, "b.py", "def beta():\n    return 2\n")
+    cfg = Config()
+    cfg.log_events = False
+    cfg.log_sessions = False
+    idx = index_mod.build([str(root)], cfg, client=None, root=root, summarise=False, verbose=False)
+    idx.save()
+    with session_store.SessionStore(root) as sstore:
+        sstore.create_session(title="Existing Session")
+
+    qc_count = [0]
+    orig_inspect = migrations._inspect_sqlite_readonly
+
+    def wrapped_inspect(db_path: Path):
+        conn, err = orig_inspect(db_path)
+        if conn is None:
+            return None, err
+        return _CountingConnProxy(conn, qc_count), err
+
+    monkeypatch.setattr(migrations, "_inspect_sqlite_readonly", wrapped_inspect)
+
+    # Normal file edits: edit a.py, delete b.py, add c.py
+    _write_file(root, "a.py", "def alpha_v2():\n    return 10\n")
+    (root / "b.py").unlink()
+    _write_file(root, "c.py", "def gamma():\n    return 3\n")
+
+    # 1. Direct detect_and_migrate_workspace(refresh_index=False): 0 backups, 0 quick_check
+    res = migrations.detect_and_migrate_workspace(root, cfg, refresh_index=False)
+    assert res.ok is True
+    assert res.changed is False
+    assert res.backups == []
+    assert qc_count[0] == 0
+    assert _count_backup_files(root) == []
+
+    # 2. cli_mod._get_index() after edits: refreshes disk changes, 0 backups, 0 quick_check
+    args = SimpleNamespace(paths=[str(root)], root=str(root), no_gitignore=False, exclude=[], include=[])
+    loaded = cli_mod._get_index(args, cfg, None, rebuild=False, summarise=False)
+    assert loaded is not None
+    assert "a.py" in loaded.files and "c.py" in loaded.files and "b.py" not in loaded.files
+    assert loaded.find_symbol("alpha_v2")
+    assert loaded.find_symbol("gamma")
+    assert qc_count[0] == 0
+    assert _count_backup_files(root) == []
+
+    # 3. gui_jobs.open_project() after another edit: refreshes disk changes, 0 backups, 0 quick_check
+    _write_file(root, "a.py", "def alpha_v3():\n    return 30\n")
+    monkeypatch.setattr(gui_jobs, "_probe_server", lambda *_a, **_kw: None)
+    monkeypatch.setattr(gui_jobs, "_sync_index_watcher", lambda *_a, **_kw: None)
+    monkeypatch.setattr(gui_jobs, "remember_recent", lambda *_a, **_kw: None)
+    monkeypatch.setattr(gui_jobs, "saved_thread_profile", lambda *_a, **_kw: "")
+    monkeypatch.setattr(gui_jobs.cli_mod, "_config", lambda _args: cfg)
+    monkeypatch.setattr(gui_jobs.cli_mod, "_root", lambda _args: root.resolve())
+    prev_root = gui_jobs.STATE.root
+    try:
+        gui_jobs.open_project(str(root), "", announce=False)
+        assert gui_jobs.STATE.idx is not None
+        assert gui_jobs.STATE.idx.find_symbol("alpha_v3")
+    finally:
+        gui_jobs.STATE.root = prev_root
+        gui_jobs.STATE.idx = None
+    assert qc_count[0] == 0
+    assert _count_backup_files(root) == []
+
+
+def test_populated_500_file_noop_open_and_one_edit_get_index_budget(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from pedacito.cli import common as cli_mod
+    from scripts.bench_index_scale import _call_heavy_module_source
+
+    monkeypatch.setattr(config_mod, "USER_CONFIG", tmp_path / "home" / "config.toml")
+    monkeypatch.setattr(config_mod, "USER_STATE_DIR", tmp_path / "home" / "state")
+
+    root = tmp_path / "proj_500"
+    root.mkdir(parents=True, exist_ok=True)
+    for i in range(505):
+        (root / f"mod_{i:06d}.py").write_text(
+            _call_heavy_module_source(i, 21, 5), encoding="utf-8"
+        )
+
+    cfg = Config()
+    cfg.log_events = False
+    cfg.log_sessions = False
+    idx = index_mod.build([str(root)], cfg, client=None, root=root, summarise=False, verbose=False)
+    idx.save()
+    with session_store.SessionStore(root) as sstore:
+        sstore.create_session(title="Scale Session")
+
+    qc_count = [0]
+    orig_inspect = migrations._inspect_sqlite_readonly
+
+    def wrapped_inspect(db_path: Path):
+        conn, err = orig_inspect(db_path)
+        if conn is None:
+            return None, err
+        return _CountingConnProxy(conn, qc_count), err
+
+    monkeypatch.setattr(migrations, "_inspect_sqlite_readonly", wrapped_inspect)
+
+    # Measure no-op open check
+    t0 = time.perf_counter()
+    res = migrations.detect_and_migrate_workspace(root, cfg, refresh_index=False)
+    noop_ms = (time.perf_counter() - t0) * 1000.0
+    assert res.ok is True
+    assert res.changed is False
+    assert res.backups == []
+    assert qc_count[0] == 0
+    assert noop_ms < 25.0, f"detect_and_migrate_workspace(refresh_index=False) took {noop_ms:.2f} ms"
+
+    # Mutate 1 file and measure full _get_index() (migration check + Index.load + _refresh)
+    (root / "mod_000000.py").write_text(
+        _call_heavy_module_source(0, 21, 5)
+        + "\ndef edited_once() -> int:\n    return helper_call_0(1)\n",
+        encoding="utf-8",
+    )
+    args = SimpleNamespace(paths=[str(root)], root=str(root), no_gitignore=False, exclude=[], include=[])
+    t1 = time.perf_counter()
+    loaded = cli_mod._get_index(args, cfg, None, rebuild=False, summarise=False)
+    get_index_ms = (time.perf_counter() - t1) * 1000.0
+    assert loaded is not None
+    assert loaded.find_symbol("edited_once")
+    assert qc_count[0] == 0
+    assert _count_backup_files(root) == []
+    assert get_index_ms < 250.0, f"_get_index() after 1 edit took {get_index_ms:.2f} ms"
+
+
+def test_v081_missing_fk_index_still_upgrades_when_refresh_index_false(tmp_path, monkeypatch):
+    monkeypatch.setattr(config_mod, "USER_CONFIG", tmp_path / "home" / "config.toml")
+    root, db_path = _make_v081_sqlite_workspace(tmp_path / "proj_v081_fast")
+
+    res = migrations.detect_and_migrate_workspace(root, refresh_index=False)
+    assert res.ok is True
+    assert res.changed is True
+    assert res.backups
+    assert _count_backup_files(root)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        idx_names = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "idx_chunk_calls_chunk_id" in idx_names
+    finally:
+        conn.close()

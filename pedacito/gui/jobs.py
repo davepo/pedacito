@@ -1819,7 +1819,7 @@ def open_project(path: str, profile: str, announce: bool = True,
     # current). Best-effort: a migration failure must never abort opening.
     try:
         from .. import migrations as migrations_mod
-        migrations_mod.detect_and_migrate_workspace(root, cfg)
+        migrations_mod.detect_and_migrate_workspace(root, cfg, refresh_index=False)
     except Exception as exc:
         logger.warning("Workspace migration skipped on open (%s): %s", root, exc)
 
