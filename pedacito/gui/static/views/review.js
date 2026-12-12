@@ -3,7 +3,7 @@
 // Review diff drawer, checkpoints/undo and the arena modal.
 
 import { html, render, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
-import { PDC, S, add, clear, diffMode, emit, h, job, loadFiles, loadRunnerTargets, refreshState, setPromptDraft, setView } from '../app.js';
+import { PDC, S, add, clear, copyText, diffMode, emit, h, job, loadFiles, loadRunnerTargets, refreshState, setPromptDraft, setView } from '../app.js';
 import { ArtifactsPane } from './artifacts.js';
 
 function hselOf(rel) {
@@ -14,11 +14,14 @@ function hselOf(rel) {
 
 function fileHunks(rel) {
   const f = ((S.review && S.review.files) || []).find((x) => x.rel === rel);
-  return (f && f.hunks) || [];
+  if (f && Array.isArray(f.hunks) && f.hunks.length) return f.hunks;
+  if (S.diff && S.diffRel === rel && Array.isArray(S.diff.hunks)) return S.diff.hunks;
+  return [];
 }
 
 
 function toggleHunk(rel, idx, on) {
+  if (S.ui.reviewBusy) return;
   const hunks = fileHunks(rel);
   if (!hunks.length) return;
   const cur = hselOf(rel);
@@ -32,11 +35,110 @@ function toggleHunk(rel, idx, on) {
 
 
 function toggleFileSel(rel, on) {
+  if (S.ui.reviewBusy) return;
   S.sel[rel] = on;
   if (on) delete S.hsel[rel]; else S.hsel[rel] = [];
   emit();
 }
 
+
+let _commentSeq = 0;
+
+function hashStr(str) {
+  const s = String(str == null ? '' : str);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= (c + i) & 0xffff;
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+}
+
+function computeRevisionToken(rid, rel, diff) {
+  if (!diff) return String(rid || '') + ':' + String(rel || '') + ':empty';
+  const hunksSig = (diff.hunks || []).map((hk) => (
+    [hk.index, hk.a_start, hk.a_count, hk.b_start, hk.b_count, hk.added, hk.removed].join(',')
+  )).join(';');
+  const afterHash = hashStr(diff.after || '');
+  const rowsSig = hashStr((diff.rows || []).map((r) => (
+    r[0] === 'skip' ? ('S:' + r[1]) : (r[0] + ':' + (r[2] || '') + '\u0000' + (r[4] || ''))
+  )).join('\n'));
+  return String(rid || '') + ':' + String(rel || '') + ':' + afterHash + ':' + rowsSig + ':' + hashStr(hunksSig);
+}
+
+function buildHunkAnchor(hunk, rows) {
+  const rlist = Array.isArray(rows) ? rows : [];
+  const indices = Array.isArray(hunk && hunk.rows) ? hunk.rows : [];
+  const hunkRows = [];
+  if (indices.length) {
+    indices.forEach((ri) => { if (rlist[ri]) hunkRows.push(rlist[ri]); });
+  } else if (hunk && hunk.index != null) {
+    rlist.forEach((r) => { if (r && r[0] !== 'skip' && r[8] === hunk.index) hunkRows.push(r); });
+  }
+  const changedLines = [];
+  let firstChangedIdx = -1;
+  let lastChangedIdx = -1;
+  hunkRows.forEach((r, idx) => {
+    const kind = r[0];
+    if (kind === 'replace') {
+      if (firstChangedIdx < 0) firstChangedIdx = idx;
+      lastChangedIdx = idx;
+      changedLines.push('~:' + (r[2] || '') + '\u0000' + (r[4] || ''));
+    } else if (kind === 'delete') {
+      if (firstChangedIdx < 0) firstChangedIdx = idx;
+      lastChangedIdx = idx;
+      changedLines.push('-:' + (r[2] || ''));
+    } else if (kind === 'insert') {
+      if (firstChangedIdx < 0) firstChangedIdx = idx;
+      lastChangedIdx = idx;
+      changedLines.push('+:' + (r[4] || ''));
+    }
+  });
+  const ctxBefore = firstChangedIdx > 0
+    ? hunkRows.slice(Math.max(0, firstChangedIdx - 3), firstChangedIdx)
+        .filter((r) => r[0] === 'equal')
+        .map((r) => String(r[2] || ''))
+    : [];
+  const ctxAfter = lastChangedIdx >= 0
+    ? hunkRows.slice(lastChangedIdx + 1, lastChangedIdx + 4)
+        .filter((r) => r[0] === 'equal')
+        .map((r) => String(r[2] || ''))
+    : [];
+  let preview = '';
+  for (let i = 0; i < hunkRows.length; i++) {
+    const r = hunkRows[i];
+    if (r[0] === 'insert' && String(r[4] || '').trim()) { preview = '+ ' + String(r[4]).trim(); break; }
+    if (r[0] === 'replace' && String(r[4] || r[2] || '').trim()) { preview = '~ ' + String(r[4] || r[2]).trim(); break; }
+    if (r[0] === 'delete' && String(r[2] || '').trim()) { preview = '- ' + String(r[2]).trim(); break; }
+  }
+  if (!preview && changedLines.length) preview = changedLines[0].replace('\u0000', ' -> ');
+  const header = '@@ -' + (hunk.a_start || 0) + ',' + (hunk.a_count || 0)
+    + ' +' + (hunk.b_start || 0) + ',' + (hunk.b_count || 0) + ' @@';
+  const changedDigest = hashStr(changedLines.join('\n'));
+  const fullDigest = hashStr([
+    'B:' + ctxBefore.join('\n'),
+    'C:' + changedLines.join('\n'),
+    'A:' + ctxAfter.join('\n'),
+  ].join('\n---\n'));
+  return {
+    index: hunk.index,
+    aStart: hunk.a_start,
+    aCount: hunk.a_count,
+    bStart: hunk.b_start,
+    bCount: hunk.b_count,
+    header,
+    preview: preview.slice(0, 120),
+    changedLines,
+    ctxBefore,
+    ctxAfter,
+    changedDigest,
+    fullDigest,
+  };
+}
 
 function reviewCommentsMap(rid) {
   if (!S.ui.reviewComments) S.ui.reviewComments = {};
@@ -45,53 +147,298 @@ function reviewCommentsMap(rid) {
   return S.ui.reviewComments[key];
 }
 
-function getHunkComment(rid, rel, hunkIdx) {
-  const byFile = reviewCommentsMap(rid)[rel];
-  return (byFile && byFile[String(hunkIdx)]) || '';
+function fileCommentList(rid, rel) {
+  const map = reviewCommentsMap(rid);
+  const entry = map[rel];
+  if (Array.isArray(entry)) return entry;
+  if (entry && typeof entry === 'object') {
+    const migrated = [];
+    Object.keys(entry).sort((a, b) => Number(a) - Number(b)).forEach((hk) => {
+      const txt = String(entry[hk] || '');
+      if (txt.trim()) {
+        migrated.push({
+          id: 'hc_legacy_' + (++_commentSeq),
+          file: rel,
+          text: txt,
+          hunkIndex: Number(hk),
+          originalHunkIndex: Number(hk),
+          stale: false,
+          staleReason: '',
+          revToken: '',
+          anchor: null,
+        });
+      }
+    });
+    map[rel] = migrated;
+    return migrated;
+  }
+  map[rel] = [];
+  return map[rel];
 }
 
-function setHunkComment(rid, rel, hunkIdx, text) {
-  const map = reviewCommentsMap(rid);
-  if (!map[rel]) map[rel] = {};
+function getHunkCommentRecord(rid, rel, hunkIdx) {
+  const list = fileCommentList(rid, rel);
+  return list.find((c) => !c.stale && c.hunkIndex === hunkIdx) || null;
+}
+
+function getHunkComment(rid, rel, hunkIdx) {
+  const rec = getHunkCommentRecord(rid, rel, hunkIdx);
+  return rec ? rec.text : '';
+}
+
+function setHunkComment(rid, rel, hunkIdx, text, diff) {
+  const list = fileCommentList(rid, rel);
+  const idx = list.findIndex((c) => !c.stale && c.hunkIndex === hunkIdx);
   const val = String(text || '');
-  if (val.trim()) map[rel][String(hunkIdx)] = val;
-  else delete map[rel][String(hunkIdx)];
+  if (!val.trim()) {
+    if (idx >= 0) list.splice(idx, 1);
+    emit();
+    return;
+  }
+  const activeDiff = diff || (S.diff && S.diffRel === rel ? S.diff : null);
+  const hunks = (activeDiff && activeDiff.hunks) || fileHunks(rel);
+  const hunk = hunks.find((hk) => hk.index === hunkIdx) || null;
+  const existing = idx >= 0 ? list[idx] : null;
+  const anchor = (hunk && activeDiff)
+    ? buildHunkAnchor(hunk, activeDiff.rows)
+    : (existing ? existing.anchor : null);
+  const revToken = activeDiff ? computeRevisionToken(rid, rel, activeDiff) : (existing ? existing.revToken : '');
+  const next = {
+    id: existing ? existing.id : ('hc_' + (++_commentSeq) + '_' + (anchor ? anchor.changedDigest.slice(0, 8) : hunkIdx)),
+    file: rel,
+    text: val,
+    hunkIndex: hunkIdx,
+    originalHunkIndex: existing ? existing.originalHunkIndex : hunkIdx,
+    stale: false,
+    staleReason: '',
+    revToken,
+    anchor,
+  };
+  if (idx >= 0) list[idx] = next;
+  else list.push(next);
   emit();
+}
+
+function _contextScore(a, b) {
+  if (!a || !b) return 0;
+  let score = 0;
+  const ab = a.ctxBefore || [], bb = b.ctxBefore || [];
+  const aa = a.ctxAfter || [], ba = b.ctxAfter || [];
+  for (let i = 0; i < Math.min(ab.length, bb.length); i++) {
+    if (ab[ab.length - 1 - i] === bb[bb.length - 1 - i]) score += 1;
+  }
+  for (let i = 0; i < Math.min(aa.length, ba.length); i++) {
+    if (aa[i] === ba[i]) score += 1;
+  }
+  return score;
+}
+
+function reanchorFileComments(rid, rel, diff) {
+  const list = fileCommentList(rid, rel);
+  if (!list.length || !diff) return false;
+  const revToken = computeRevisionToken(rid, rel, diff);
+  if (list.every((c) => c.revToken === revToken)) return false;
+
+  const anchors = (diff.hunks || []).map((hk) => buildHunkAnchor(hk, diff.rows));
+  const claimed = new Set();
+  const openHC = S.ui.openHunkComment;
+
+  list.forEach((c) => {
+    if (c.revToken === revToken) {
+      if (!c.stale && c.hunkIndex != null) claimed.add(c.hunkIndex);
+      return;
+    }
+    const prevIdx = c.hunkIndex;
+    let best = null;
+
+    if (c.anchor) {
+      const avail = anchors.filter((a) => !claimed.has(a.index));
+      // 1. Exact full context + changed lines match
+      const fullMatches = avail.filter((a) => a.fullDigest === c.anchor.fullDigest);
+      if (fullMatches.length) {
+        fullMatches.sort((x, y) => (
+          (Math.abs((x.bStart || 0) - (c.anchor.bStart || 0)) + Math.abs(x.index - (c.originalHunkIndex || 0)))
+          - (Math.abs((y.bStart || 0) - (c.anchor.bStart || 0)) + Math.abs(y.index - (c.originalHunkIndex || 0)))
+        ));
+        best = fullMatches[0];
+      } else if (c.anchor.changedLines && c.anchor.changedLines.length) {
+        // 2. Exact changed lines match (even when context shifted or nearby hunks split/merged)
+        const changedMatches = avail.filter((a) => a.changedDigest === c.anchor.changedDigest);
+        if (changedMatches.length) {
+          changedMatches.sort((x, y) => {
+            const scDiff = _contextScore(y, c.anchor) - _contextScore(x, c.anchor);
+            if (scDiff !== 0) return scDiff;
+            return Math.abs((x.bStart || 0) - (c.anchor.bStart || 0)) - Math.abs((y.bStart || 0) - (c.anchor.bStart || 0));
+          });
+          best = changedMatches[0];
+        }
+      }
+    }
+
+    if (best) {
+      c.hunkIndex = best.index;
+      c.stale = false;
+      c.staleReason = '';
+      c.revToken = revToken;
+      c.anchor = best;
+      claimed.add(best.index);
+      if (openHC && openHC.rel === rel && openHC.hunk === prevIdx) {
+        S.ui.openHunkComment = { rel, hunk: best.index };
+      }
+    } else {
+      if (openHC && openHC.rel === rel && openHC.hunk === prevIdx) {
+        S.ui.openHunkComment = null;
+      }
+      c.hunkIndex = null;
+      c.stale = true;
+      c.staleReason = anchors.length
+        ? PDC.t('gui.diff.stale_changed', null,
+            PDC.lang === 'es'
+              ? 'El bloque cambió o se dividió tras recalcular el diff; vuelve a anclarlo o descártalo antes de enviar.'
+              : 'Hunk changed or split after re-diff; re-attach or discard before submitting.')
+        : PDC.t('gui.diff.stale_removed', null,
+            PDC.lang === 'es'
+              ? 'El cambio original ya no está presente en el diff.'
+              : 'Original change is no longer present in the diff.');
+      c.revToken = revToken;
+    }
+  });
+  return true;
+}
+
+function reattachComment(rid, rel, commentId, targetHunkIdx, diff) {
+  const list = fileCommentList(rid, rel);
+  const c = list.find((x) => x.id === commentId);
+  if (!c) return;
+  const activeDiff = diff || (S.diff && S.diffRel === rel ? S.diff : null);
+  const hunks = (activeDiff && activeDiff.hunks) || fileHunks(rel);
+  const hunk = hunks.find((hk) => hk.index === Number(targetHunkIdx));
+  if (!hunk) return;
+  // Remove any existing anchored comment on targetHunkIdx to avoid slot collision, or merge text
+  const existingIdx = list.findIndex((x) => x.id !== commentId && !x.stale && x.hunkIndex === hunk.index);
+  if (existingIdx >= 0) {
+    const merged = (list[existingIdx].text || '').trim();
+    if (merged && merged !== c.text.trim()) {
+      c.text = merged + '\n' + c.text;
+    }
+    list.splice(existingIdx, 1);
+  }
+  c.hunkIndex = hunk.index;
+  c.stale = false;
+  c.staleReason = '';
+  if (activeDiff) {
+    c.anchor = buildHunkAnchor(hunk, activeDiff.rows);
+    c.revToken = computeRevisionToken(rid, rel, activeDiff);
+  }
+  emit();
+}
+
+function discardComment(rid, rel, commentId) {
+  const list = fileCommentList(rid, rel);
+  const idx = list.findIndex((x) => x.id === commentId);
+  if (idx >= 0) {
+    list.splice(idx, 1);
+    emit();
+  }
 }
 
 function listReviewComments(rid) {
   const map = reviewCommentsMap(rid);
   const out = [];
   Object.keys(map).sort().forEach((rel) => {
-    const byHunk = map[rel] || {};
-    Object.keys(byHunk).sort((a, b) => Number(a) - Number(b)).forEach((hk) => {
-      const txt = String(byHunk[hk] || '').trim();
-      if (txt) out.push({ file: rel, hunk: Number(hk), text: txt });
+    const list = fileCommentList(rid, rel);
+    const sorted = list.slice().sort((a, b) => {
+      const ai = a.stale ? 1e9 + (a.originalHunkIndex || 0) : (a.hunkIndex || 0);
+      const bi = b.stale ? 1e9 + (b.originalHunkIndex || 0) : (b.hunkIndex || 0);
+      return ai - bi;
+    });
+    sorted.forEach((c) => {
+      const txt = String(c.text || '').trim();
+      if (!txt) return;
+      out.push({
+        id: c.id,
+        file: rel,
+        hunk: c.stale ? null : c.hunkIndex,
+        original_hunk: c.originalHunkIndex,
+        stale: !!c.stale,
+        rev_token: c.revToken || '',
+        anchor_digest: c.anchor ? c.anchor.changedDigest : '',
+        anchor_header: c.anchor ? c.anchor.header : '',
+        anchor_preview: c.anchor ? c.anchor.preview : '',
+        text: txt,
+      });
     });
   });
   return out;
 }
 
-function requestRevision() {
+function getStaleComments(rid) {
+  return listReviewComments(rid).filter((c) => c.stale);
+}
+
+function isAlreadyResolvedResponse(j) {
+  if (!j) return false;
+  if (j.already_resolved === true || j.code === 'already_resolved') return true;
+  if (j.conflict) return false;
+  const detail = String(j.detail || '');
+  return /already[_\s-]*(resolved|closed|decided|applied|rejected)|no longer valid|can'?t be (reloaded|edited)/i.test(detail);
+}
+
+function hasUnsavedEditDraft() {
+  if (!S.editing) return false;
+  const ed = S.ui.editDraft;
+  const cur = editBox.current ? editBox.current.value : (ed ? ed.text : '');
+  const base = ed ? (ed.baseAfter || '') : ((S.diff && S.diff.after) || '');
+  return cur !== base;
+}
+
+function reanchorOtherCommentedFiles(rid, activeRel) {
+  const map = reviewCommentsMap(rid);
+  Object.keys(map).forEach((rel) => {
+    if (rel === activeRel) return;
+    const list = fileCommentList(rid, rel);
+    if (!list.length) return;
+    PDC.api('/api/review/file?id=' + encodeURIComponent(rid) + '&rel=' + encodeURIComponent(rel)).then((d) => {
+      if (d && d._status === 200 && S.review && S.review.id === rid) {
+        if (reanchorFileComments(rid, rel, d)) emit();
+      }
+    }).catch(() => {});
+  });
+}
+
+function _submitRequestRevision(comments) {
   if (!S.review || S.ui.reviewBusy) return;
-  const comments = listReviewComments(S.review.id);
-  if (!comments.length) {
-    PDC.toast(PDC.t('gui.diff.need_comment', null, 'Add at least one hunk comment before requesting a revision.'), true);
-    return;
-  }
+  const rid = S.review.id;
+  const payloadComments = comments.map((c) => ({
+    file: c.file,
+    hunk: c.stale ? null : c.hunk,
+    original_hunk: c.original_hunk,
+    stale: !!c.stale,
+    rev_token: c.rev_token || '',
+    anchor_digest: c.anchor_digest || '',
+    text: c.stale
+      ? ('[Stale — originally Hunk #' + ((c.original_hunk || 0) + 1) + '] ' + c.text)
+      : c.text,
+  }));
   S.ui.reviewBusy = true;
   emit();
   PDC.api('/api/review/request-revision', {
-    id: S.review.id,
-    comments: comments,
+    id: rid,
+    comments: payloadComments,
   }).then((j) => {
-    S.ui.reviewBusy = false;
     if (!j || !j.ok) {
-      PDC.toast((j && j.detail) || PDC.t('gui.diff.revision_failed', null, 'Could not request revision.'), true);
-      emit();
+      const detail = (j && j.detail) || PDC.t('gui.diff.revision_failed', null, 'Could not request revision.');
+      if (isAlreadyResolvedResponse(j) || (j && j._status === 404)) {
+        S.ui.reviewConflict = '';
+        PDC.toast(detail, true);
+        loadReview(true);
+        refreshState();
+        return;
+      }
+      PDC.toast(detail, true);
       return;
     }
-    if (S.ui.reviewComments) delete S.ui.reviewComments[String(S.review.id)];
+    if (S.ui.reviewComments) delete S.ui.reviewComments[String(rid)];
     S.ui.openHunkComment = null;
     S.ui.reviewConflict = '';
     PDC.toast(j.queued
@@ -101,10 +448,65 @@ function requestRevision() {
     refreshState();
     setView('chat');
   }).catch((err) => {
-    S.ui.reviewBusy = false;
     PDC.toast((err && err.message) || PDC.t('gui.diff.revision_failed', null, 'Could not request revision.'), true);
+  }).finally(() => {
+    S.ui.reviewBusy = false;
     emit();
   });
+}
+
+function requestRevision() {
+  if (!S.review || S.ui.reviewBusy) return;
+  if (S.editing) {
+    if (hasUnsavedEditDraft()) {
+      PDC.toast(PDC.t('gui.diff.save_or_discard_first', null,
+        PDC.lang === 'es'
+          ? 'Guarda o descarta tus cambios sin guardar primero.'
+          : 'Click "\u2716 Show diff" to save or discard your edit first.'), true);
+      return;
+    }
+    S.editing = false;
+    S.ui.editDraft = null;
+    S.ui.editError = '';
+  }
+  const comments = listReviewComments(S.review.id);
+  if (!comments.length) {
+    PDC.toast(PDC.t('gui.diff.need_comment', null, 'Add at least one hunk comment before requesting a revision.'), true);
+    return;
+  }
+  const stale = comments.filter((c) => c.stale);
+  if (stale.length) {
+    const body = h('div', { style: 'display:flex;flex-direction:column;gap:8px' },
+      h('p', {
+        style: 'margin:0',
+        text: PDC.t('gui.diff.stale_modal_intro', { count: stale.length },
+          PDC.lang === 'es'
+            ? stale.length + ' comentario(s) quedaron desactualizados al cambiar el diff y ya no están anclados a un bloque:'
+            : stale.length + ' comment(s) became stale after the diff changed and are no longer anchored to a hunk:'),
+      }),
+      h('ul', { style: 'margin:0;padding-left:18px;font-size:12.5px' },
+        stale.map((sc) => h('li', {
+          text: sc.file + ' (Hunk #' + ((sc.original_hunk || 0) + 1) + '): ' + sc.text,
+        }))),
+    );
+    PDC.modal(
+      PDC.t('gui.diff.stale_modal_title', null,
+        PDC.lang === 'es' ? 'Comentarios desactualizados' : 'Stale review comments'),
+      body,
+      [
+        { label: PDC.t('gui.cancel', null, PDC.lang === 'es' ? 'Cancelar' : 'Cancel') },
+        {
+          label: PDC.t('gui.diff.send_unanchored', null,
+            PDC.lang === 'es' ? 'Enviar sin anclaje' : 'Send as unanchored'),
+          primary: true,
+          onclick: () => { _submitRequestRevision(comments); },
+        },
+      ],
+      { narrow: true }
+    );
+    return;
+  }
+  _submitRequestRevision(comments);
 }
 
 
@@ -115,10 +517,24 @@ function loadReview(force) {
     const changed = meta ? (!!force || isNew || meta.outcome !== S.review.outcome)
                          : !!S.review;
     S.review = meta;
-    if (!meta) { S.diff = null; S.editing = false; S.ui.reviewConflict = ''; emit(); return; }
+    if (!meta) {
+      S.diff = null;
+      S.editing = false;
+      S.ui.editDraft = null;
+      S.ui.editError = '';
+      S.ui.reviewConflict = '';
+      emit();
+      return;
+    }
     if (!changed) { emit(); return; }
-    S.editing = false;
-    S.editAfterLoad = false;
+    if (isNew || !meta.pending) {
+      S.editing = false;
+      S.editAfterLoad = false;
+      S.ui.editDraft = null;
+      S.ui.editError = '';
+    } else if (!S.editing) {
+      S.editAfterLoad = false;
+    }
     if (isNew || meta.outcome) {
       S.sel = {};
       S.hsel = {};
@@ -133,7 +549,7 @@ function loadReview(force) {
         if (Array.isArray(S.hsel[f.rel])) {
           const valid = new Set((f.hunks || []).map((hk) => hk.index));
           const kept = S.hsel[f.rel].filter((idx) => valid.has(idx));
-          if (kept.length && kept.length < valid.size) nextHsel[f.rel] = kept;
+          if (kept.length < valid.size) nextHsel[f.rel] = kept;
         }
       });
       S.sel = nextSel;
@@ -154,13 +570,23 @@ function loadReview(force) {
 
 function loadDiffFile(rel) {
   if (!S.review) return;
+  const rid = S.review.id;
   S.diffRel = rel; S.diff = null; S.ui.folds = {};
   emit();
-  PDC.api('/api/review/file?id=' + S.review.id + '&rel=' + encodeURIComponent(rel)).then((d) => {
+  PDC.api('/api/review/file?id=' + rid + '&rel=' + encodeURIComponent(rel)).then((d) => {
     S.diff = d._status === 200 ? d : null;
+    if (S.diff && S.review && S.review.id === rid) {
+      reanchorFileComments(rid, rel, S.diff);
+    }
     if (S.editAfterLoad) {                // the \u270E on a file-strip row
       S.editAfterLoad = false;
-      S.editing = !!S.diff;
+      if (S.diff) {
+        S.ui.editDraft = { rid, rel, baseAfter: S.diff.after || '', text: S.diff.after || '' };
+        S.ui.editError = '';
+        S.editing = true;
+      } else {
+        S.editing = false;
+      }
     }
     emit();
   });
@@ -169,13 +595,27 @@ function loadDiffFile(rel) {
 
 function reloadReview() {
   if (!S.review || S.ui.reviewBusy) return;
+  if (S.editing && hasUnsavedEditDraft()) {
+    PDC.toast(PDC.t('gui.diff.save_or_discard_first', null,
+      PDC.lang === 'es'
+        ? 'Guarda o descarta tus cambios sin guardar antes de recargar.'
+        : 'Save or discard your unsaved edits before reloading.'), true);
+    return;
+  }
+  const rid = S.review.id;
   S.ui.reviewBusy = true;
   emit();
-  PDC.api('/api/review/reload', { id: S.review.id }).then((j) => {
-    S.ui.reviewBusy = false;
+  PDC.api('/api/review/reload', { id: rid }).then((j) => {
     if (!j || !j.ok) {
-      PDC.toast((j && j.detail) || PDC.t('gui.diff.reload_failed', null, 'Could not reload review from disk.'), true);
-      emit();
+      const detail = (j && j.detail) || PDC.t('gui.diff.reload_failed', null, 'Could not reload review from disk.');
+      if (isAlreadyResolvedResponse(j) || (j && j._status === 404)) {
+        S.ui.reviewConflict = '';
+        PDC.toast(detail, true);
+        loadReview(true);
+        refreshState();
+        return;
+      }
+      PDC.toast(detail, true);
       return;
     }
     S.ui.reviewConflict = '';
@@ -184,10 +624,12 @@ function reloadReview() {
       ? PDC.t('gui.diff.reloaded_n', { n: count }, 'Re-diffed ' + count + ' modified file(s) against disk.')
       : PDC.t('gui.diff.reloaded', null, 'Review refreshed against current disk state.'));
     loadReview(true);
+    reanchorOtherCommentedFiles(rid, S.diffRel);
     refreshState();
   }).catch((err) => {
-    S.ui.reviewBusy = false;
     PDC.toast((err && err.message) || PDC.t('gui.diff.reload_failed', null, 'Could not reload review from disk.'), true);
+  }).finally(() => {
+    S.ui.reviewBusy = false;
     emit();
   });
 }
@@ -217,24 +659,41 @@ function decide(action) {
   emit();
   PDC.api('/api/review/decide', { id: S.review.id, action: action, files: files,
                                   accepted_hunks: acceptedHunks }).then((j) => {
-    S.ui.reviewBusy = false;
-    if (j.ok) {
+    if (j && j.ok) {
       S.ui.reviewConflict = '';
       PDC.toast(action === 'apply' ? j.detail || 'Changes written.' : 'Rejected. No files were changed.');
-    } else {
-      const detail = j.detail || 'failed';
-      const isConflict = !!j.conflict || /changed on disk|was created by something else|\(deleted\)/i.test(detail);
-      if (isConflict) {
-        S.ui.reviewConflict = detail;
-        S.ui.diffOpen = true;
-      }
-      PDC.toast(detail, true);
+      loadReview(true); refreshState();
+      return;
     }
+    const detail = (j && j.detail) || 'failed';
+    const resolved = isAlreadyResolvedResponse(j);
+    const isConflict = !resolved && (!!(j && j.conflict) || /changed on disk|was created by something else|\(deleted\)/i.test(detail));
+    if (resolved) {
+      S.ui.reviewConflict = '';
+      S.editing = false;
+      S.ui.editDraft = null;
+      S.ui.editError = '';
+      PDC.toast(detail && detail !== 'failed' && detail !== 'bad response'
+        ? detail
+        : PDC.t('gui.diff.already_resolved', null,
+            PDC.lang === 'es'
+              ? 'Esta revisión ya fue resuelta; actualizando estado.'
+              : 'This review was already resolved; refreshing state.'), true);
+      loadReview(true); refreshState();
+      return;
+    }
+    if (isConflict) {
+      S.ui.reviewConflict = detail;
+      S.ui.diffOpen = true;
+    }
+    PDC.toast(detail, true);
     loadReview(); refreshState();
   }).catch((err) => {
-    S.ui.reviewBusy = false;
     PDC.toast((err && err.message) || 'failed', true);
     loadReview(); refreshState();
+  }).finally(() => {
+    S.ui.reviewBusy = false;
+    emit();
   });
 }
 
@@ -242,21 +701,90 @@ function decide(action) {
 const editBox = { current: null };
 
 
-function toggleEdit() {
-  if (!S.review || !S.diff) return;
-  if (!S.editing) { S.editing = true; emit(); return; }
-  const text = editBox.current ? editBox.current.value : S.diff.after;
-  PDC.api('/api/review/rediff', { id: S.review.id, rel: S.diffRel, text: text }).then((d) => {
+function saveEdit(opts) {
+  if (!S.review || !S.diff || !S.editing || S.ui.editSaving) return Promise.resolve(false);
+  const rid = S.review.id;
+  const rel = S.diffRel;
+  const saved = S.ui.editDraft;
+  const fallback = (saved && saved.rid === rid && saved.rel === rel) ? saved.text : (S.diff.after || '');
+  const baseAfter = (saved && saved.rid === rid && saved.rel === rel) ? saved.baseAfter : (S.diff.after || '');
+  const text = editBox.current ? editBox.current.value : fallback;
+  S.ui.editDraft = { rid, rel, baseAfter, text };
+  S.ui.editSaving = true;
+  S.ui.editError = '';
+  emit();
+
+  return PDC.api('/api/review/rediff', { id: rid, rel: rel, text: text }).then((d) => {
+    if (!d || d._status !== 200 || d.ok === false) {
+      const detail = (d && d.detail) || PDC.t('gui.diff.edit_save_failed', null,
+        PDC.lang === 'es' ? 'No se pudieron guardar los cambios.' : 'Could not save your edits.');
+      S.editing = true;
+      S.ui.editDraft = { rid, rel, baseAfter, text };
+      S.ui.editError = detail;
+      if (isAlreadyResolvedResponse(d)) {
+        S.ui.reviewConflict = '';
+        PDC.toast(detail, true);
+        loadReview(true);
+        refreshState();
+        return false;
+      }
+      PDC.toast(detail, true);
+      return false;
+    }
     S.editing = false;
-    if (d._status === 200) {
-      S.diff = d;
-      // A hand edit re-segments the file: refresh hunks, drop any stale
-      // hunk selection (it referred to the old segmentation).
-      delete S.hsel[S.diffRel];
-      S.review.files.forEach((f) => { if (f.rel === S.diffRel) { f.added = d.added; f.removed = d.removed; f.edited = true; f.hunks = d.hunks || []; } });
-    } else PDC.toast(d.detail || 'could not update', true);
+    S.ui.editDraft = null;
+    S.ui.editError = '';
+    S.diff = d;
+    // A hand edit re-segments the file: refresh hunks, drop any stale
+    // hunk selection (it referred to the old segmentation).
+    delete S.hsel[rel];
+    if (S.review && Array.isArray(S.review.files)) {
+      S.review.files.forEach((f) => {
+        if (f.rel === rel) {
+          f.added = d.added;
+          f.removed = d.removed;
+          f.edited = true;
+          f.hunks = d.hunks || [];
+        }
+      });
+    }
+    reanchorFileComments(rid, rel, d);
+    if (opts && typeof opts.onSuccess === 'function') opts.onSuccess(d);
+    return true;
+  }).catch((err) => {
+    const detail = (err && err.message) || PDC.t('gui.diff.edit_save_failed', null,
+      PDC.lang === 'es' ? 'No se pudieron guardar los cambios.' : 'Could not save your edits.');
+    S.editing = true;
+    S.ui.editDraft = { rid, rel, baseAfter, text };
+    S.ui.editError = detail;
+    PDC.toast(detail, true);
+    return false;
+  }).finally(() => {
+    S.ui.editSaving = false;
     emit();
   });
+}
+
+
+function discardEdit() {
+  S.editing = false;
+  S.ui.editDraft = null;
+  S.ui.editError = '';
+  emit();
+}
+
+
+function toggleEdit() {
+  if (!S.review || !S.diff || S.ui.editSaving) return;
+  if (!S.editing) {
+    const baseAfter = S.diff.after || '';
+    S.ui.editDraft = { rid: S.review.id, rel: S.diffRel, baseAfter, text: baseAfter };
+    S.ui.editError = '';
+    S.editing = true;
+    emit();
+    return;
+  }
+  saveEdit();
 }
 
 
@@ -860,15 +1388,19 @@ function setDiffMode(m) {
 
 
 function markedCells(text, spans) {
-  if (!spans || !spans.length) return [text];
+  const s = String(text == null ? '' : text);
+  if (!spans || !spans.length) return [s];
+  const cps = Array.from(s);
   const out = [];
   let pos = 0;
-  spans.forEach((s, i) => {
-    if (s[0] > pos) out.push(text.slice(pos, s[0]));
-    out.push(html`<mark key=${i}>${text.slice(s[0], s[1])}</mark>`);
-    pos = s[1];
+  spans.forEach((sp, i) => {
+    const a = Math.max(pos, Math.min(cps.length, Number(sp[0]) || 0));
+    const b = Math.max(a, Math.min(cps.length, Number(sp[1]) || 0));
+    if (a > pos) out.push(cps.slice(pos, a).join(''));
+    if (b > a) out.push(html`<mark key=${i}>${cps.slice(a, b).join('')}</mark>`);
+    pos = b;
   });
-  if (pos < text.length) out.push(text.slice(pos));
+  if (pos < cps.length) out.push(cps.slice(pos).join(''));
   return out;
 }
 
@@ -876,7 +1408,7 @@ function markedCells(text, spans) {
 function codeLine(kind, no, cells, show, key) {
   return html`<div key=${key} class=${'l ' + kind} hidden=${!show}>
     <span class="n">${no == null ? '' : String(no)}</span>
-    <span class="t">${cells}</span>
+    <span class="t" dir="auto" style="unicode-bidi:isolate">${cells}</span>
   </div>`;
 }
 
@@ -886,7 +1418,7 @@ function uniLine(kind, no, cells, show, key) {   // unified row with +/\u2212 ma
   return html`<div key=${key} class=${'l u ' + kind} hidden=${!show}>
     <span class="n">${no == null ? '' : String(no)}</span>
     <span class="pm">${pm}</span>
-    <span class="t">${cells}</span>
+    <span class="t" dir="auto" style="unicode-bidi:isolate">${cells}</span>
   </div>`;
 }
 
@@ -898,6 +1430,16 @@ function setReviewTab(tab) {
 
 function ReviewPane() {
   const tab = S.ui.reviewTab === 'artifacts' ? 'artifacts' : 'diff';
+  useEffect(() => {
+    const onBeforeUnload = (e) => {
+      if (hasUnsavedEditDraft()) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
   return html`
     <div class="review-pane">
       <div class="review-tabs" role="tablist">
@@ -917,6 +1459,9 @@ function DiffPane() {
   const unified = S.ui.diffMode === 'unified';
   const oldRef = useRef(null), newRef = useRef(null);
   const [editDraft, setEditDraft] = useState('');
+  const activeDraft = (S.editing && S.ui.editDraft && R && S.ui.editDraft.rid === R.id && S.ui.editDraft.rel === S.diffRel)
+    ? S.ui.editDraft.text
+    : editDraft;
   useEffect(() => {                       // keep the two panes in step
     const a = oldRef.current, b = newRef.current;
     if (!a || !b) return;
@@ -925,32 +1470,26 @@ function DiffPane() {
     a.addEventListener('scroll', sa); b.addEventListener('scroll', sb);
     return () => { a.removeEventListener('scroll', sa); b.removeEventListener('scroll', sb); };
   }, [D, S.diffRel, S.editing]);
-  useEffect(() => {                       // fill the editor when entering it
-    if (S.editing) {
-      const next = (D && D.after) || '';
-      setEditDraft(next);
-      if (editBox.current) editBox.current.value = next;
+  useEffect(() => {                       // fill the editor when entering it without clobbering unsaved draft
+    if (!S.editing) return;
+    const rid = R ? R.id : '';
+    const rel = S.diffRel || '';
+    const saved = S.ui.editDraft;
+    const hasMatch = !!(saved && saved.rid === rid && saved.rel === rel);
+    const next = hasMatch ? saved.text : ((D && D.after) || '');
+    if (!hasMatch && D && R) {
+      S.ui.editDraft = { rid, rel, baseAfter: D.after || '', text: next };
     }
-  }, [S.editing, D]);
+    setEditDraft(next);
+    if (editBox.current && editBox.current.value !== next) editBox.current.value = next;
+  }, [S.editing, S.diffRel, R && R.id, D]);
   useEffect(() => {                       // keep textarea synced across split/unified toggle
-    if (S.editing && editBox.current && editBox.current.value !== editDraft) {
-      editBox.current.value = editDraft;
+    if (S.editing && editBox.current && editBox.current.value !== activeDraft) {
+      editBox.current.value = activeDraft;
     }
-  }, [unified, S.editing]);
-  useEffect(() => {
-    if (!S.editing) return undefined;
-    const onBeforeUnload = (e) => {
-      const cur = editBox.current ? editBox.current.value : editDraft;
-      if (D && cur !== (D.after || '')) {
-        e.preventDefault();
-        e.returnValue = '';
-      }
-    };
-    window.addEventListener('beforeunload', onBeforeUnload);
-    return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [S.editing, D, editDraft]);
+  }, [unified, S.editing, activeDraft]);
   const switchDiffFile = useCallback((rel, editAfter) => {
-    if (!R) return;
+    if (!R || S.ui.reviewBusy || S.ui.editSaving) return;
     if (rel === S.diffRel) {
       if (editAfter && !S.editing && S.diff) toggleEdit();
       return;
@@ -960,10 +1499,15 @@ function DiffPane() {
       loadDiffFile(rel);
       return;
     }
-    const currentText = editBox.current ? editBox.current.value : editDraft;
-    const dirty = D && currentText !== (D.after || '');
+    const currentText = editBox.current ? editBox.current.value : activeDraft;
+    const baseAfter = (S.ui.editDraft && S.ui.editDraft.rid === R.id && S.ui.editDraft.rel === S.diffRel)
+      ? S.ui.editDraft.baseAfter
+      : ((D && D.after) || '');
+    const dirty = currentText !== baseAfter;
     if (!dirty) {
       S.editing = false;
+      S.ui.editDraft = null;
+      S.ui.editError = '';
       S.editAfterLoad = !!editAfter;
       loadDiffFile(rel);
       return;
@@ -975,26 +1519,54 @@ function DiffPane() {
         { label: 'Cancel' },
         { label: 'Discard', danger: true, onclick: () => {
           S.editing = false;
+          S.ui.editDraft = null;
+          S.ui.editError = '';
           S.editAfterLoad = !!editAfter;
           loadDiffFile(rel);
         } },
         { label: 'Save & switch', primary: true, onclick: () => {
+          if (S.ui.editSaving) return;
+          S.ui.editDraft = { rid: R.id, rel: fromRel, baseAfter: baseAfter, text: currentText };
+          S.ui.editSaving = true;
+          S.ui.editError = '';
+          emit();
           PDC.api('/api/review/rediff', { id: R.id, rel: fromRel, text: currentText }).then((d) => {
-            S.editing = false;
-            if (d._status === 200) {
+            if (d && d._status === 200 && d.ok !== false) {
+              S.editing = false;
+              S.ui.editDraft = null;
+              S.ui.editError = '';
               const item = (S.review && S.review.files || []).find((x) => x.rel === fromRel);
               if (item) { item.added = d.added; item.removed = d.removed; item.edited = true; item.hunks = d.hunks || []; }
               delete S.hsel[fromRel];   // re-segmented: old hunk choices are stale
+              reanchorFileComments(R.id, fromRel, d);
               S.editAfterLoad = !!editAfter;
               loadDiffFile(rel);
             } else {
-              PDC.toast(d.detail || 'could not update', true);
-              emit();
+              const detail = (d && d.detail) || PDC.t('gui.diff.edit_save_failed', null,
+                PDC.lang === 'es' ? 'No se pudieron guardar los cambios.' : 'Could not save your edits.');
+              S.editing = true;
+              S.ui.editDraft = { rid: R.id, rel: fromRel, baseAfter: baseAfter, text: currentText };
+              S.ui.editError = detail;
+              PDC.toast(detail, true);
+              if (isAlreadyResolvedResponse(d)) {
+                loadReview(true);
+                refreshState();
+              }
             }
+          }).catch((err) => {
+            const detail = (err && err.message) || PDC.t('gui.diff.edit_save_failed', null,
+              PDC.lang === 'es' ? 'No se pudieron guardar los cambios.' : 'Could not save your edits.');
+            S.editing = true;
+            S.ui.editDraft = { rid: R.id, rel: fromRel, baseAfter: baseAfter, text: currentText };
+            S.ui.editError = detail;
+            PDC.toast(detail, true);
+          }).finally(() => {
+            S.ui.editSaving = false;
+            emit();
           });
         } },
       ], { narrow: true });
-  }, [R, D, editDraft]);
+  }, [R, D, activeDraft]);
   useEffect(() => {
     if (!R || !R.files || R.files.length < 2) return;
     const onKey = (e) => {
@@ -1018,9 +1590,10 @@ function DiffPane() {
   const canSelect = !!(pending && R.partial_ok);
   const hselSig = JSON.stringify(pending ? hselOf(S.diffRel) : (R && R.accepted_hunks && R.accepted_hunks[S.diffRel]));
   const openHC = S.ui.openHunkComment || null;
-  const fileComments = (R && reviewCommentsMap(R.id)[S.diffRel]) || {};
-  const commentSig = JSON.stringify([openHC, fileComments]);
+  const fileComments = (R && fileCommentList(R.id, S.diffRel)) || [];
+  const commentSig = JSON.stringify([openHC, fileComments.map((c) => [c.id, c.hunkIndex, c.stale, c.text, c.revToken])]);
   const allComments = R ? listReviewComments(R.id) : [];
+  const staleComments = allComments.filter((c) => c.stale);
   const { oldRows, newRows, uniRows } = useMemo(() => {
     const oldR = [], newR = [], uniR = [];
     const rows = (D && D.rows) || [];
@@ -1051,22 +1624,30 @@ function DiffPane() {
         const h = hunks[hi];
         const hOn = hsel === null || hsel.indexOf(h.index) >= 0;
         const range = '@@ -' + h.a_start + ',' + h.a_count + ' +' + h.b_start + ',' + h.b_count + ' @@';
-        const savedCmt = R ? getHunkComment(R.id, S.diffRel, h.index) : '';
+        const savedRec = R ? getHunkCommentRecord(R.id, S.diffRel, h.index) : null;
+        const savedCmt = savedRec ? savedRec.text : '';
+        const reanchoredNote = (savedRec && savedRec.originalHunkIndex !== h.index)
+          ? ('Re-anchored from Hunk #' + (savedRec.originalHunkIndex + 1))
+          : '';
         const isEditingCmt = !!(pending && openHC && openHC.rel === S.diffRel && openHC.hunk === h.index);
         const toggleCmt = () => {
           if (isEditingCmt) S.ui.openHunkComment = null;
           else S.ui.openHunkComment = { rel: S.diffRel, hunk: h.index };
           emit();
         };
-        const mkH = (off) => html`<div key=${key + off} class=${'hunk-head' + (!hOn ? ' off' : '')}>
-          ${canSelect ? html`<input type="checkbox" checked=${hOn}
+        const mkH = (off) => html`<div key=${key + off} class=${'hunk-head' + (!hOn ? ' off' : '')}
+                                       data-hunk=${h.index} data-pane=${off}>
+          ${canSelect ? html`<input type="checkbox" class="hunk-chk" data-hunk=${h.index}
+            checked=${hOn} disabled=${!!S.ui.reviewBusy}
+            aria-label=${PDC.t('gui.diff.hunk', { n: h.index + 1 }, 'Hunk ' + (h.index + 1))}
             title=${PDC.t('gui.diff.hunk_title', null, 'accept this hunk only')}
             onChange=${(e) => toggleHunk(S.diffRel, h.index, e.target.checked)} />` : null}
           <span>${PDC.t('gui.diff.hunk', { n: h.index + 1 }, 'Hunk ' + (h.index + 1))}</span>
           <span class="hunk-range">${range}</span>
           ${pending && off !== 'a' ? html`
             <button type="button" class=${'ghost small hunk-cmt-btn' + (savedCmt.trim() ? ' has' : '')}
-                    title=${PDC.t('gui.diff.hunk_comment_title', null, 'Add inline review comment for this hunk')}
+                    data-hunk=${h.index}
+                    title=${reanchoredNote || PDC.t('gui.diff.hunk_comment_title', null, 'Add inline review comment for this hunk')}
                     onClick=${toggleCmt}>
               ${savedCmt.trim()
                 ? '\uD83D\uDCAC ' + PDC.t('gui.diff.edit_comment', null, 'Comment')
@@ -1076,21 +1657,21 @@ function DiffPane() {
         </div>`;
         oldR.push(mkH('a')); newR.push(mkH('b')); uniR.push(mkH('u'));
         if (pending && (isEditingCmt || savedCmt.trim())) {
-          const mkCmtBox = (off) => html`<div key=${key + 'cmt' + off} class="hunk-cmt-box">
+          const mkCmtBox = (off) => html`<div key=${key + 'cmt' + off} class="hunk-cmt-box" data-hunk=${h.index}>
             ${isEditingCmt ? html`
-              <textarea rows="2" class="hunk-cmt-input"
+              <textarea rows="2" class="hunk-cmt-input" dir="auto"
                         placeholder=${PDC.t('gui.diff.hunk_comment_ph', null, 'Describe the revision you want for this hunk\u2026')}
                         value=${savedCmt}
-                        onInput=${(e) => setHunkComment(R.id, S.diffRel, h.index, e.target.value)}></textarea>
+                        onInput=${(e) => setHunkComment(R.id, S.diffRel, h.index, e.target.value, D)}></textarea>
               <div class="row" style="gap:6px;justify-content:flex-end;margin-top:4px">
-                <button type="button" class="small" onClick=${() => { setHunkComment(R.id, S.diffRel, h.index, ''); S.ui.openHunkComment = null; emit(); }}>
+                <button type="button" class="small" onClick=${() => { setHunkComment(R.id, S.diffRel, h.index, '', D); S.ui.openHunkComment = null; emit(); }}>
                   ${PDC.t('gui.clear', null, 'Clear')}</button>
                 <button type="button" class="small primary" onClick=${() => { S.ui.openHunkComment = null; emit(); }}>
                   ${PDC.t('common.done', null, 'Done')}</button>
               </div>`
-            : html`<div class="hunk-cmt-preview" onClick=${toggleCmt}>
+            : html`<div class="hunk-cmt-preview" title=${reanchoredNote || ''} onClick=${toggleCmt}>
                 <span class="tag">${PDC.t('gui.diff.comment_tag', null, 'Note')}</span>
-                <span>${savedCmt}</span>
+                <span dir="auto" style="unicode-bidi:isolate">${savedCmt}</span>
               </div>`}
           </div>`;
           newR.push(mkCmtBox('b'));
@@ -1118,7 +1699,7 @@ function DiffPane() {
       }
     });
     return { oldRows: oldR, newRows: newR, uniRows: uniR };
-  }, [D, S.diffRel, foldSig, hselSig, canSelect, commentSig]);
+  }, [D, S.diffRel, foldSig, hselSig, canSelect, commentSig, S.ui.reviewBusy]);
 
   if (!R) {
     return html`
@@ -1154,6 +1735,11 @@ function DiffPane() {
     });
     return (anyPartial && tot > 0) ? ('accepted ' + acc + ' of ' + tot + ' hunks') : '';
   })();
+  const copyTargetText = () => {
+    if (!D) return;
+    const txt = S.editing ? (editBox.current ? editBox.current.value : activeDraft) : (D.after || '');
+    copyText(String(txt || ''));
+  };
   return html`
     <div class="diffwrap">
       <div id="reviewBar">
@@ -1172,21 +1758,25 @@ function DiffPane() {
             <button class=${'small' + (unified ? ' on' : '')} onClick=${() => setDiffMode('unified')}>${PDC.t('gui.diff.unified', null, 'Unified')}</button>
           </span>
           ${pending ? html`
-            <button class="small" id="editBtn" hidden=${!R.partial_ok} disabled=${!!S.ui.reviewBusy}
+            <button class="small" id="editBtn" hidden=${!R.partial_ok} disabled=${!!S.ui.reviewBusy || !!S.ui.editSaving}
                     title=${PDC.t('gui.diff.edit_title', null, 'edit the proposed code for the selected file by hand before accepting')}
-                    onClick=${toggleEdit}>${S.editing ? '\u2716 ' + PDC.t('gui.diff.show_diff', null, 'Show diff') : '\u270E ' + PDC.t('gui.diff.edit_proposed', null, 'Edit proposed')}</button>
-            <button class="small" id="reloadReviewBtn" disabled=${!!S.ui.reviewBusy}
+                    onClick=${toggleEdit}>${S.ui.editSaving
+                      ? PDC.t('gui.diff.saving', null, PDC.lang === 'es' ? 'Guardando\u2026' : 'Saving\u2026')
+                      : (S.editing ? '\u2716 ' + PDC.t('gui.diff.show_diff', null, 'Show diff') : '\u270E ' + PDC.t('gui.diff.edit_proposed', null, 'Edit proposed'))}</button>
+            <button class="small" id="reloadReviewBtn" disabled=${!!S.ui.reviewBusy || !!S.ui.editSaving}
                     title=${PDC.t('gui.diff.reload_title', null, 'recompute diffs against current files on disk')}
                     onClick=${reloadReview}>\u21BB ${PDC.t('gui.diff.reload', null, 'Reload / Re-diff')}</button>
             ${allComments.length ? html`
-              <button class="small" id="requestRevisionBtn" disabled=${!!S.ui.reviewBusy}
+              <button class="small" id="requestRevisionBtn" disabled=${!!S.ui.reviewBusy || !!S.ui.editSaving}
+                      data-stale-count=${staleComments.length}
                       title=${PDC.t('gui.diff.request_revision_title', null, 'Reject this patch and send your inline hunk comments for a targeted revision')}
                       onClick=${requestRevision}>
                 \u270E ${PDC.t('gui.diff.request_revision', { count: allComments.length }, 'Request Revision (' + allComments.length + ')')}
+                ${staleComments.length ? html` <span class="tag" style="margin-left:4px;color:var(--warning)">${staleComments.length} ${PDC.t('gui.diff.stale_tag', null, PDC.lang === 'es' ? 'desact.' : 'stale')}</span>` : null}
               </button>` : null}
-            <button class="small danger" id="rejectReviewBtn" disabled=${!!S.ui.reviewBusy}
+            <button class="small danger" id="rejectReviewBtn" disabled=${!!S.ui.reviewBusy || !!S.ui.editSaving}
                     onClick=${() => decide('reject')}>${R.files.length > 1 ? PDC.t('gui.diff.reject_all', null, 'Reject all') : PDC.t('gui.diff.reject', null, 'Reject')}</button>
-            <button class="small primary" id="acceptReviewBtn" disabled=${!!S.ui.reviewBusy || nSel === 0}
+            <button class="small primary" id="acceptReviewBtn" disabled=${!!S.ui.reviewBusy || !!S.ui.editSaving || nSel === 0}
                     title=${PDC.picardTitle(acceptLabel) || null}
                     onClick=${() => decide('apply')}>${S.ui.reviewBusy ? PDC.t('gui.diff.applying', null, 'Applying\u2026') : PDC.picardText(acceptLabel)}</button>` : null}
         </div>
@@ -1196,16 +1786,70 @@ function DiffPane() {
           <span>${S.ui.reviewConflict}</span>
           <button class="small primary" disabled=${!!S.ui.reviewBusy} onClick=${reloadReview}>\u21BB ${PDC.t('gui.diff.reload', null, 'Reload / Re-diff')}</button>
         </div>` : null}
+      ${pending && S.editing && S.ui.editError ? html`
+        <div class="review-conflict" id="editErrorBanner" role="alert" style="border-color:var(--danger);background:color-mix(in srgb, var(--del-bg) 12%, var(--surface))">
+          <span>${S.ui.editError}</span>
+          <span class="row" style="gap:6px">
+            <button type="button" class="small" id="discardEditBtn" disabled=${!!S.ui.editSaving} onClick=${discardEdit}>
+              ${PDC.t('gui.diff.discard_edits', null, PDC.lang === 'es' ? 'Descartar cambios' : 'Discard edits')}
+            </button>
+            <button type="button" class="small primary" id="retryEditSaveBtn" disabled=${!!S.ui.editSaving} onClick=${() => saveEdit()}>
+              ${S.ui.editSaving
+                ? PDC.t('gui.diff.saving', null, PDC.lang === 'es' ? 'Guardando\u2026' : 'Saving\u2026')
+                : ('\u21BB ' + PDC.t('gui.diff.retry', null, PDC.lang === 'es' ? 'Reintentar' : 'Retry'))}
+            </button>
+          </span>
+        </div>` : null}
+      ${pending && staleComments.length ? html`
+        <div class="review-conflict" id="staleCommentsBanner" data-stale-count=${staleComments.length} role="alert"
+             style="flex-direction:column;align-items:stretch;gap:6px">
+          <b>${PDC.t('gui.diff.stale_comments_title', { count: staleComments.length },
+            PDC.lang === 'es'
+              ? 'Comentarios desactualizados (' + staleComments.length + ') \u2014 vuelve a anclar o descarta antes de solicitar revisi\u00f3n:'
+              : 'Stale review comments (' + staleComments.length + ') \u2014 re-attach or discard before requesting revision:')}</b>
+          ${staleComments.map((sc) => html`
+            <div key=${sc.id} class="stale-comment-item" data-stale="true" data-stale-id=${sc.id}
+                 style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:4px 6px;border-radius:5px;background:var(--surface)">
+              <div style="display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 200px">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px">
+                  <span class="tag stale-tag" style="color:var(--warning);border-color:var(--warning)">${PDC.t('gui.diff.stale_tag', null, PDC.lang === 'es' ? 'Desactualizado' : 'Stale')}</span>
+                  <bdi dir="auto" style="font-family:var(--mono)">${sc.file}</bdi>
+                  <span class="muted small-text">${PDC.t('gui.diff.originally_hunk', { n: (sc.original_hunk || 0) + 1 },
+                    PDC.lang === 'es' ? 'Originalmente bloque #' + ((sc.original_hunk || 0) + 1) : 'Originally Hunk #' + ((sc.original_hunk || 0) + 1))}</span>
+                  ${sc.anchor_preview ? html`<code class="small-text muted" dir="auto">${sc.anchor_preview}</code>` : null}
+                </div>
+                <div dir="auto" style="font-size:12.5px;white-space:pre-wrap">${sc.text}</div>
+              </div>
+              <div class="row" style="gap:6px;flex:none">
+                ${sc.file === S.diffRel && D && (D.hunks || []).length ? html`
+                  <select class="small stale-reattach-sel" value=""
+                          aria-label=${PDC.t('gui.diff.reattach_hunk', null, PDC.lang === 'es' ? 'Anclar a bloque' : 'Attach to hunk')}
+                          onChange=${(e) => { if (e.target.value !== '') reattachComment(R.id, sc.file, sc.id, Number(e.target.value), D); }}>
+                    <option value="">${PDC.t('gui.diff.reattach_hunk', null, PDC.lang === 'es' ? 'Anclar a bloque\u2026' : 'Attach to hunk\u2026')}</option>
+                    ${D.hunks.map((hk) => html`
+                      <option key=${hk.index} value=${hk.index}>
+                        ${PDC.t('gui.diff.hunk', { n: hk.index + 1 }, 'Hunk ' + (hk.index + 1))} (+${hk.added}/-${hk.removed})
+                      </option>`)}
+                  </select>` : (sc.file !== S.diffRel ? html`
+                  <button type="button" class="small" onClick=${() => switchDiffFile(sc.file, false)}>
+                    ${PDC.t('gui.diff.view_file', null, PDC.lang === 'es' ? 'Ver archivo' : 'View file')}
+                  </button>` : null)}
+                <button type="button" class="small danger stale-discard-btn" onClick=${() => discardComment(R.id, sc.file, sc.id)}>
+                  ${PDC.t('gui.diff.discard_comment', null, PDC.lang === 'es' ? 'Descartar' : 'Discard')}
+                </button>
+              </div>
+            </div>`)}
+        </div>` : null}
       <div id="fileStrip">
         ${R.files.map((f) => html`
           <div key=${f.rel} class=${'fileitem' + (f.rel === S.diffRel ? ' on' : '') + (f.source ? ' source' : '')}
                title=${f.message || ''} onClick=${() => switchDiffFile(f.rel, false)}>
             ${pending && R.partial_ok && !f.source ? html`
-              <input type="checkbox" checked=${S.sel[f.rel] !== false} title="include in Accept"
+              <input type="checkbox" checked=${S.sel[f.rel] !== false} disabled=${!!S.ui.reviewBusy} title="include in Accept"
                      ref=${(el) => { if (el) { const hs = hselOf(f.rel); el.indeterminate = S.sel[f.rel] !== false && hs !== null && hs.length > 0; } }}
                      onclick=${(e) => e.stopPropagation()}
                      onchange=${(e) => toggleFileSel(f.rel, e.target.checked)} />` : null}
-            <span>${f.rel}</span>
+            <bdi dir="auto">${f.rel}</bdi>
             ${(f.clauses || []).map((c) => html`
               <span key=${c} class="clause" title=${(R.clause_texts || {})[c] || c}>${c}</span>`)}
             ${f.edited ? html`<span class="muted">(edited)</span>` : null}
@@ -1221,7 +1865,7 @@ function DiffPane() {
             })()}
             <span class="a">+${f.added}</span><span class="r">\u2212${f.removed}</span>
             ${pending && !f.source && R.partial_ok ? html`
-              <button class="fedit" title="edit this file's proposed code"
+              <button class="fedit" title="edit this file's proposed code" disabled=${!!S.ui.reviewBusy || !!S.ui.editSaving}
                       onClick=${(e) => {
                         e.stopPropagation();
                         switchDiffFile(f.rel, true);
@@ -1231,12 +1875,29 @@ function DiffPane() {
       ${!D ? html`<div class="tip">${R.files.length ? 'Loading\u2026' : 'No files in this review.'}</div>` : (unified ? html`
         <div id="panes" class="unified">
           <div class="pane">
-            <div class="pane-head"><span>${S.diffRel}</span><span>\u2212${D.removed} / +${D.added} lines</span></div>
+            <div class="pane-head">
+              <bdi dir="auto">${S.diffRel}</bdi>
+              <span class="row" style="gap:8px;align-items:center">
+                <span>\u2212${D.removed} / +${D.added} lines</span>
+                <button type="button" class="ghost small" id="copyTargetBtn"
+                        title=${PDC.t('gui.diff.copy_target_title', null, PDC.lang === 'es' ? 'Copiar texto actualizado del archivo' : 'Copy updated file text')}
+                        onClick=${copyTargetText}>${PDC.t('gui.msg.copy', null, 'Copy')}</button>
+              </span>
+            </div>
             <div class="code" hidden=${S.editing}>${uniRows}</div>
-            <textarea id="editBox" spellcheck="false" hidden=${!S.editing}
-                      value=${editDraft}
-                      onInput=${(e) => setEditDraft(e.target.value)}
-                      ref=${(el) => { editBox.current = el; if (el && S.editing && el.value !== editDraft) el.value = editDraft; }}></textarea>
+            <textarea id="editBox" dir="auto" spellcheck="false" hidden=${!S.editing} disabled=${!!S.ui.editSaving}
+                      value=${activeDraft}
+                      onInput=${(e) => {
+                        const v = e.target.value;
+                        setEditDraft(v);
+                        if (R) {
+                          const base = (S.ui.editDraft && S.ui.editDraft.rid === R.id && S.ui.editDraft.rel === S.diffRel)
+                            ? S.ui.editDraft.baseAfter
+                            : ((D && D.after) || '');
+                          S.ui.editDraft = { rid: R.id, rel: S.diffRel, baseAfter: base, text: v };
+                        }
+                      }}
+                      ref=${(el) => { editBox.current = el; if (el && S.editing && el.value !== activeDraft) el.value = activeDraft; }}></textarea>
           </div>
         </div>` : html`
         <div id="panes">
@@ -1245,16 +1906,33 @@ function DiffPane() {
             <div class="code" ref=${oldRef}>${oldRows}</div>
           </div>
           <div class="pane">
-            <div class="pane-head"><span>Updated code</span><span>+${D.added} lines</span></div>
+            <div class="pane-head">
+              <span>Updated code</span>
+              <span class="row" style="gap:8px;align-items:center">
+                <span>+${D.added} lines</span>
+                <button type="button" class="ghost small" id="copyTargetBtn"
+                        title=${PDC.t('gui.diff.copy_target_title', null, PDC.lang === 'es' ? 'Copiar texto actualizado del archivo' : 'Copy updated file text')}
+                        onClick=${copyTargetText}>${PDC.t('gui.msg.copy', null, 'Copy')}</button>
+              </span>
+            </div>
             <div class="code" ref=${newRef} hidden=${S.editing}>${newRows}</div>
-            <textarea id="editBox" spellcheck="false" hidden=${!S.editing}
-                      value=${editDraft}
-                      onInput=${(e) => setEditDraft(e.target.value)}
-                      ref=${(el) => { editBox.current = el; if (el && S.editing && el.value !== editDraft) el.value = editDraft; }}></textarea>
+            <textarea id="editBox" dir="auto" spellcheck="false" hidden=${!S.editing} disabled=${!!S.ui.editSaving}
+                      value=${activeDraft}
+                      onInput=${(e) => {
+                        const v = e.target.value;
+                        setEditDraft(v);
+                        if (R) {
+                          const base = (S.ui.editDraft && S.ui.editDraft.rid === R.id && S.ui.editDraft.rel === S.diffRel)
+                            ? S.ui.editDraft.baseAfter
+                            : ((D && D.after) || '');
+                          S.ui.editDraft = { rid: R.id, rel: S.diffRel, baseAfter: base, text: v };
+                        }
+                      }}
+                      ref=${(el) => { editBox.current = el; if (el && S.editing && el.value !== activeDraft) el.value = activeDraft; }}></textarea>
           </div>
         </div>`)}
     </div>`;
 }
 
 
-export { hselOf, fileHunks, toggleHunk, toggleFileSel, loadReview, loadDiffFile, reloadReview, decide, editBox, toggleEdit, cpTime, fetchCheckpoints, loadCheckpoints, restoreCheckpoint, branchFromCheckpoint, openGitDialog, openCheckpointsDialog, openArena, setDiffMode, markedCells, codeLine, uniLine, DiffPane, ReviewPane };
+export { hselOf, fileHunks, toggleHunk, toggleFileSel, buildHunkAnchor, computeRevisionToken, reanchorFileComments, listReviewComments, getStaleComments, requestRevision, isAlreadyResolvedResponse, hasUnsavedEditDraft, loadReview, loadDiffFile, reloadReview, decide, editBox, saveEdit, discardEdit, toggleEdit, cpTime, fetchCheckpoints, loadCheckpoints, restoreCheckpoint, branchFromCheckpoint, openGitDialog, openCheckpointsDialog, openArena, setDiffMode, markedCells, codeLine, uniLine, DiffPane, ReviewPane };
