@@ -57,18 +57,31 @@ const WHZ = {
 function wizardLocal(ctx) {
   const url = h('input', { type: 'text', value: 'http://localhost:1234/v1', class: 'grow' });
   const model = h('input', { type: 'text', value: '', class: 'grow', list: 'modelOptions', placeholder: 'model id as the server reports it' });
-  const vram = h('input', { type: 'number', value: '', placeholder: 'GB of GPU VRAM' });
+  const detectedVram = _localGpuVramGb();
+  const vram = h('input', {
+    type: 'number',
+    min: '1',
+    step: '1',
+    required: true,
+    value: detectedVram ? String(detectedVram) : '',
+    placeholder: detectedVram ? (detectedVram + ' GB (auto-detected)') : 'GB of GPU VRAM (required, e.g. 8)',
+  });
   const list = h('datalist', { id: 'modelOptions' });
   const found = h('div', { class: 'row', style: 'margin-top:6px' });
   const status = h('div', { class: 'muted small-text', style: 'margin-top:6px' });
+  let saving = false;
   function probe() {
+    status.className = 'muted small-text';
     status.textContent = 'Testing\u2026';
     PDC.api('/api/settings/models', { base_url: url.value, api_key: '' }).then((j) => {
       PDC.clear(list);
-      if (!j.ok) { status.textContent = '\u2717 ' + j.error; return; }
-      j.models.forEach((m) => { list.appendChild(h('option', { value: m })); });
-      if (j.models.length && !model.value) model.value = j.models[0];
-      status.textContent = '\u2713 reachable \u2014 ' + j.models.length + ' model(s): ' + j.models.slice(0, 6).join(', ');
+      if (!j || !j.ok) { status.textContent = '\u2717 ' + ((j && j.error) || 'probe failed'); return; }
+      (j.models || []).forEach((m) => { list.appendChild(h('option', { value: m })); });
+      if (j.models && j.models.length && !model.value) model.value = j.models[0];
+      status.textContent = '\u2713 reachable \u2014 ' + (j.models || []).length + ' model(s): ' + (j.models || []).slice(0, 6).join(', ');
+    }).catch(() => {
+      status.className = 'note-box err';
+      status.textContent = '\u2717 Could not reach the GUI server.';
     });
   }
   function discover() {
@@ -76,7 +89,7 @@ function wizardLocal(ctx) {
     found.appendChild(h('span', { class: 'muted small-text', text: 'Looking for LM Studio and Ollama\u2026' }));
     PDC.api('/api/settings/discover', {}).then((j) => {
       PDC.clear(found);
-      if (!j.servers.length) {
+      if (!j || !j.servers || !j.servers.length) {
         found.appendChild(h('span', { class: 'muted small-text', text: 'No local server found; enter its URL.' }));
         return;
       }
@@ -93,22 +106,52 @@ function wizardLocal(ctx) {
           },
         }));
       });
+    }).catch(() => {
+      PDC.clear(found);
+      found.appendChild(h('span', { class: 'muted small-text', text: 'Could not search local servers.' }));
     });
   }
+  const createBtn = h('button', {
+    class: 'primary',
+    text: ctx.createConfigLabel(),
+    title: ctx.createConfigTitle(),
+    onclick: () => {
+      if (saving) return;
+      const u = String(url.value || '').trim();
+      const m = String(model.value || '').trim();
+      const rawVram = String(vram.value || '').trim();
+      const vramNum = Number(rawVram);
+      if (!u || !m) {
+        status.className = 'note-box err';
+        status.textContent = PDC.lang === 'es'
+          ? 'Indica la URL del servidor y el nombre del modelo.'
+          : 'Enter the server URL and the model name.';
+        return;
+      }
+      if (!rawVram || !Number.isInteger(vramNum) || vramNum < 1) {
+        status.className = 'note-box err';
+        status.textContent = PDC.lang === 'es'
+          ? 'Indica vram_gb en GB enteros (p. ej. 8, 12, 24) para ajustar el contexto local.'
+          : 'Enter vram_gb as whole gigabytes (e.g. 8, 12, 24) so local context sizing works.';
+        vram.focus();
+        return;
+      }
+      status.className = 'muted small-text';
+      status.textContent = '';
+      saving = true;
+      createBtn.disabled = true;
+      Promise.resolve(ctx.save({ base_url: u, model: m, vram_gb: vramNum }, '/api/settings/setup', 'Config created.'))
+        .catch(() => {})
+        .finally(() => { saving = false; createBtn.disabled = false; });
+    },
+  });
   return h('div', { class: 'form' },
     h('label', { text: 'Server URL' }), h('div', { class: 'row' }, url, h('button', { text: 'Test', onclick: probe }), h('button', { text: 'Find servers', onclick: discover })),
     h('label', { text: '' }), found,
     h('label', { text: 'Model' }), h('div', { class: 'row' }, model, list),
     h('label', { text: 'vram_gb' }), vram,
     status,
-    h('div', { class: 'row', style: 'margin-top:12px' }, h('button', {
-      class: 'primary',
-      text: ctx.createConfigLabel(),
-      title: ctx.createConfigTitle(),
-      onclick: () => {
-        ctx.save({ base_url: url.value, model: model.value, vram_gb: vram.value }, '/api/settings/setup', 'Config created.');
-      },
-    })));
+    h('div', { class: 'row', style: 'margin-top:12px' }, createBtn));
 }
 
 function whzPreset() {
@@ -140,58 +183,60 @@ function whzTest(ctx) {
     preset_id: WHZ.preset, base_url: WHZ.base, api_key: WHZ.key,
     api_key_env: WHZ.env, file: 'user',
   }).then((j) => {
-    WHZ.busy = false; WHZ.tested = true;
+    WHZ.tested = true;
     WHZ.ok = !!(j && j.ok);
     WHZ.err = WHZ.ok ? '' : (j && (j.error || j.detail)) || 'the provider rejected the key';
+  }).catch(() => {
+    WHZ.tested = true;
+    WHZ.ok = false;
+    WHZ.err = 'The GUI server did not answer.';
+  }).finally(() => {
+    WHZ.busy = false;
     ctx.render();
   });
 }
 
 function whzCreate(ctx) {
   if (WHZ.busy) return;
-  WHZ.busy = true; WHZ.err = ''; ctx.render();
+  const baseUrl = String(WHZ.base || '').trim();
+  const model = String(WHZ.model || '').trim();
+  if (!baseUrl || !model) {
+    WHZ.err = PDC.lang === 'es'
+      ? 'Indica la URL base del proveedor y el id del modelo.'
+      : 'Give the provider base URL and the model name.';
+    ctx.render();
+    return;
+  }
+  const key = String(WHZ.key || '').trim();
+  const env = key ? '' : String(WHZ.env || '').trim();
   const credId = (WHZ.preset === 'custom' ? 'custom' : WHZ.preset) + ':first_run';
-  const base = {
-    base_url: WHZ.base, model: WHZ.model,
+  const payload = {
+    preset_id: WHZ.preset,
+    base_url: baseUrl,
+    model,
     provider: (whzPreset() || {}).provider || '',
-    api_key_env: WHZ.key ? '' : WHZ.env,
+    api_key_env: env,
+    api_key: key,
+    credential_id: key ? credId : '',
+    verify: !!key,
   };
-  function finish(j) {
-    WHZ.busy = false;
-    if (!j || !j.ok) { WHZ.err = (j && j.detail) || 'could not create the config'; ctx.render(); return; }
+  WHZ.busy = true; WHZ.err = ''; ctx.render();
+  PDC.api('/api/settings/setup-hosted', payload).then((j) => {
+    if (!j || !j.ok) {
+      WHZ.tested = !!key;
+      WHZ.ok = false;
+      WHZ.err = (j && (j.detail || j.error)) || 'could not create the config';
+      return;
+    }
+    WHZ.key = '';
+    WHZ.err = '';
     ctx.applySavedData(j);
     PDC.toast('Hosted provider configured.');
     PDC.refreshState();
-  }
-  function create() { return PDC.api('/api/settings/setup-hosted', base); }
-  if (!WHZ.key) {
-    create().then(finish, (e) => {
-      WHZ.busy = false;
-      WHZ.err = (e && e.message) || 'could not create the config';
-      ctx.render();
-    });
-    return;
-  }
-  PDC.api('/api/settings/credentials', {
-    id: credId, provider: (whzPreset() || {}).provider || WHZ.preset,
-    label: 'First-run hosted key', billing_mode: 'payg',
-    store: 'keyring', secret: WHZ.key,
-  }).then((j) => {
-    if (!j || !j.ok) {
-      WHZ.busy = false;
-      WHZ.err = (j && j.detail) || 'could not store the key';
-      ctx.render();
-      return;
-    }
-    base.api_key_ref = credId;
-    create().then(finish, (e) => {
-      WHZ.busy = false;
-      WHZ.err = (e && e.message) || 'could not create the config';
-      ctx.render();
-    });
-  }, (e) => {
+  }).catch((e) => {
+    WHZ.err = (e && e.message) || 'could not create the config';
+  }).finally(() => {
     WHZ.busy = false;
-    WHZ.err = (e && e.message) || 'could not store the key';
     ctx.render();
   });
 }
@@ -223,9 +268,15 @@ function wizardHosted(ctx) {
     placeholder: 'env var holding the key, e.g. DEEPSEEK_API_KEY',
   });
   eIn.addEventListener('input', () => { WHZ.env = eIn.value.trim(); });
-  const status = h('div', { class: 'muted small-text', style: 'margin-top:6px' });
-  if (WHZ.tested) {
-    status.textContent = WHZ.ok ? '\u2713 Connected \u2014 the key works.' : '\u2717 ' + WHZ.err;
+  const hasErr = !!(WHZ.err || (WHZ.tested && !WHZ.ok));
+  const status = h('div', {
+    class: hasErr ? 'note-box err' : 'muted small-text',
+    style: 'margin-top:6px',
+  });
+  if (WHZ.err) {
+    status.textContent = '\u2717 ' + WHZ.err;
+  } else if (WHZ.tested) {
+    status.textContent = WHZ.ok ? '\u2713 Connected \u2014 the key works.' : '\u2717 the provider rejected the key';
   }
   return h('div', { class: 'form' },
     h('label', { text: 'Provider' }), psel,
@@ -343,9 +394,11 @@ function hcProbe(hcRender) {
     preset_id: HC.preset, base_url: String(HC.base).trim(),
     api_key: HC.key, api_key_env: HC.env, file: 'user',
   }).then((j) => {
-    HC.busy = false;
-    if (j._status === 400) {
-      HC.err = j.detail || 'the GUI server refused the probe'; hcRender(); return;
+    if (!j) {
+      HC.err = 'The GUI server did not answer.'; return;
+    }
+    if (j._status === 400 || (!j.ok && !Array.isArray(j.models))) {
+      HC.err = j.detail || j.error || 'the GUI server refused the probe'; return;
     }
     HC.probed = true;
     HC.verified = !!j.ok;
@@ -363,6 +416,10 @@ function hcProbe(hcRender) {
     });
     const first = hcPicked()[0];
     if (first) HC.def = first.id;
+  }).catch(() => {
+    HC.err = 'The GUI server did not answer.';
+  }).finally(() => {
+    HC.busy = false;
     hcRender();
   });
 }
@@ -562,6 +619,7 @@ function calChips(cal) {
 }
 
 function doScan(render) {
+  if (SCAN.busy) return;
   SCAN.busy = true; SCAN.err = ''; SCAN.rows = []; SCAN.collapsed = false;
   SCAN.collapsedGroups = {}; SCAN.apiKey = {}; render();
   const body = {};
@@ -569,8 +627,7 @@ function doScan(render) {
   if (extra) body.urls = [extra];
   if (SCAN.vram) body.vram_gb = parseFloat(SCAN.vram) || 0;
   PDC.api('/api/models/scan', body).then((j) => {
-    SCAN.busy = false;
-    if (!j.ok) { SCAN.err = 'Scan failed: ' + (j.detail || 'bad response'); render(); return; }
+    if (!j || !j.ok) { SCAN.err = 'Scan failed: ' + ((j && j.detail) || 'bad response'); return; }
     const seenRow = {};
     SCAN.rows = (j.models || []).filter((r) => {
       const rk = rowKey(r);
@@ -590,6 +647,10 @@ function doScan(render) {
       const first = SCAN.rows.filter((r) => SCAN.pick[rowKey(r)])[0];
       if (first) SCAN.def = rowKey(first);
     }
+  }).catch(() => {
+    SCAN.err = 'Scan failed: the GUI server did not answer.';
+  }).finally(() => {
+    SCAN.busy = false;
     render();
   });
 }
@@ -638,10 +699,11 @@ function doImport(ctx) {
     PDC.toast('Profile names may use letters, digits, - and _: ' + bad.map((m) => '"' + m.profile_name + '"').join(', '), true);
     return;
   }
+  if (SCAN.importing) return;
   SCAN.importing = true; ctx.render();
   PDC.api('/api/models/import', { models: list }).then((j) => {
     SCAN.importing = false;
-    if (!j.ok) { SCAN.err = 'Import failed: ' + (j.detail || 'bad response'); ctx.render(); return; }
+    if (!j || !j.ok) { SCAN.err = 'Import failed: ' + ((j && j.detail) || 'bad response'); ctx.render(); return; }
     const done = {};
     (j.imported || []).concat(j.skipped || []).forEach((nm) => { done[nm] = 1; });
     SCAN.rows.forEach((r) => {
@@ -658,6 +720,10 @@ function doImport(ctx) {
       + ((j.skipped || []).length ? ', ' + j.skipped.length + ' already there' : '')
       + (j.default_profile ? '; default is "' + j.default_profile + '"' : ''));
     PDC.refreshState();
+  }).catch(() => {
+    SCAN.importing = false;
+    SCAN.err = 'Import failed: the GUI server did not answer.';
+    ctx.render();
   });
 }
 
@@ -913,19 +979,58 @@ function credDelete(id, render) {
       if (!j || !j.ok) { PDC.toast((j && j.detail) || 'could not delete', true); return; }
       CRED.data = j; PDC.toast('Credential deleted.');
       render();
+    }).catch(() => PDC.toast('Could not reach the GUI server.', true));
+  });
+}
+
+function promptSecret(title, okLabel, placeholder) {
+  return new Promise((resolve) => {
+    let done = false;
+    const inp = h('input', {
+      type: 'password',
+      value: '',
+      class: 'grow mono',
+      autocomplete: 'off',
+      spellcheck: false,
+      placeholder: placeholder || '',
     });
+    const m = PDC.modal(title || 'Enter secret', h('div', { class: 'row' }, inp), [
+      {
+        label: PDC.personaLabel ? PDC.personaLabel('cancel', 'Cancel') : 'Cancel',
+        title: PDC.picardTitle ? (PDC.picardTitle('Cancel') || null) : null,
+        onclick: () => { if (!done) { done = true; resolve(null); } },
+      },
+      {
+        label: PDC.picardText ? PDC.picardText(okLabel || 'OK') : (okLabel || 'OK'),
+        title: PDC.picardTitle ? PDC.picardTitle(okLabel || 'OK') : null,
+        primary: true,
+        onclick: () => { if (!done) { done = true; resolve(inp.value.trim()); } },
+      },
+    ], { narrow: true, onClose: () => { if (!done) resolve(null); } });
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (!done) {
+          done = true;
+          const v = inp.value.trim();
+          m.close();
+          resolve(v);
+        }
+      }
+    });
+    setTimeout(() => { inp.focus(); }, 30);
   });
 }
 
 function credRotate(id, render) {
-  if (!PDC.prompt) { PDC.toast('Rotation needs the prompt helper.', true); return; }
-  PDC.prompt('New API key for "' + id + '" (stored in the OS keyring):', true).then((v) => {
+  if (!PDC.modal) { PDC.toast('Rotation needs the modal helper.', true); return; }
+  promptSecret('New API key for "' + id + '" (stored in the OS keyring):', 'Rotate', 'Paste new API key').then((v) => {
     if (v === null) return;
     PDC.api('/api/settings/credentials', { id, store: 'keyring', secret: v, file: 'user' }).then((j) => {
       if (!j || !j.ok) { PDC.toast((j && j.detail) || 'could not rotate', true); return; }
       CRED.data = j; PDC.toast('Key rotated.');
       render();
-    });
+    }).catch(() => PDC.toast('Could not reach the GUI server.', true));
   });
 }
 
@@ -1066,11 +1171,16 @@ function autotuneTab(ctx) {
     text: TUNE.busy ? 'Computing\u2026' : (TUNE.result ? 'Update preview' : 'Preview recommendation'),
     disabled: TUNE.busy,
     onclick: () => {
+      if (TUNE.busy) return;
       TUNE.busy = true; TUNE.err = ''; ctx.render();
       PDC.api('/api/settings/autotune', tunePayload()).then((j) => {
-        TUNE.busy = false;
-        if (!j.ok) { TUNE.err = j.detail || 'the server refused the request'; TUNE.result = null; }
+        if (!j || !j.ok) { TUNE.err = (j && j.detail) || 'the server refused the request'; TUNE.result = null; }
         else TUNE.result = j;
+      }).catch(() => {
+        TUNE.err = 'The GUI server did not answer.';
+        TUNE.result = null;
+      }).finally(() => {
+        TUNE.busy = false;
         ctx.render();
       });
     },
@@ -1103,19 +1213,23 @@ function autotuneTab(ctx) {
     h('button', {
       class: 'primary',
       text: 'Apply Recommended Universal Settings',
-      disabled: !changed.length,
+      disabled: !changed.length || TUNE.busy,
       onclick: () => {
+        if (TUNE.busy) return;
         PDC.confirm('Write these ' + changed.length + ' universal settings into the user config?\n\nThe file as it stands is kept as config.toml.bak first. Profile-level overrides keep winning over these values.', 'Apply it').then((ok) => {
           if (!ok) return;
-          TUNE.busy = true; ctx.render();
+          TUNE.busy = true; TUNE.err = ''; ctx.render();
           PDC.api('/api/settings/autotune', tunePayload({ apply: true })).then((j) => {
-            TUNE.busy = false;
-            if (!j.ok) { TUNE.err = j.detail || 'the server refused the request'; ctx.render(); return; }
+            if (!j || !j.ok) { TUNE.err = (j && j.detail) || 'the server refused the request'; return; }
             if (j.payload) ctx.applyPayload(j.payload);
             TUNE.result = null;
-            ctx.render();
             PDC.toast('Universal settings applied (' + (j.changes || []).length + ' written).');
             PDC.refreshState();
+          }).catch(() => {
+            TUNE.err = 'The GUI server did not answer.';
+          }).finally(() => {
+            TUNE.busy = false;
+            ctx.render();
           });
         });
       },

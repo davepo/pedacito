@@ -793,21 +793,26 @@ def _check_model(q, body):
     return _busy_reply(jobs.spawn("check", "checking model", jobs.check_model))
 
 def _reload_after_settings() -> dict:
-    """Re-resolve the open project's config so a saved change applies now."""
-    with STATE.lock:
-        root, profile = STATE.root, STATE.profile_request
-    if root is None:
-        return {"reloaded": False}
-    job = jobs.spawn("project", "applying settings",
-                     lambda j: jobs.open_project(str(root), profile,
-                                                 announce=False, job=j))
-    return {"reloaded": bool(job),
-            "reload_pending": job is None}
+    """Re-resolve the live config in place so saved settings apply immediately
+    without spawning a `"project"` job, refreshing the index, or wiping
+    ``STATE.review`` or ``STATE.plan_path``."""
+    return jobs.reload_config_in_place(preserve_profile_request=True)
+
 
 def _settings_write(fn):
     def route(q, body):
         try:
             data = fn(body)
+        except settings_api.RawConfigConflictError as e:
+            return 409, {
+                "ok": False,
+                "stale": True,
+                "detail": str(e),
+                "expected_revision": e.expected_revision,
+                "current_revision": e.current_revision,
+                "current_text": e.current_text,
+                "submitted_text": e.submitted_text,
+            }
         except ConfigError as e:
             return 400, {"ok": False, "detail": str(e)}
         return 200, {"ok": True, **data, **_reload_after_settings()}
@@ -824,8 +829,16 @@ post("/api/settings/profile")(_settings_write(
         dict(b.get("values") or {}), str(b.get("source", "")))))
 
 post("/api/settings/raw")(_settings_write(
-    lambda b: settings_api.save_raw(b.get("file", "user"),
-                                    str(b.get("text", "")))))
+    lambda b: settings_api.save_raw(
+        b.get("file", "user"),
+        str(b.get("text", "")),
+        expected_revision=(
+            str(b.get("revision") if "revision" in b else b.get("expected_revision") or "")
+            if ("revision" in b or "expected_revision" in b)
+            else None
+        ),
+        force=bool(b.get("force", False)),
+    )))
 
 post("/api/settings/setup")(_settings_write(
     lambda b: settings_api.create_user_config(
@@ -834,9 +847,16 @@ post("/api/settings/setup")(_settings_write(
 
 post("/api/settings/setup-hosted")(_settings_write(
     lambda b: settings_api.create_hosted_config(
-        str(b.get("base_url", "")).strip(), str(b.get("model", "")).strip(),
-        str(b.get("provider", "")).strip(), str(b.get("api_key_env", "")).strip(),
-        str(b.get("api_key_ref", "")).strip())))
+        str(b.get("base_url", "")).strip(),
+        str(b.get("model", "")).strip(),
+        str(b.get("provider", "")).strip(),
+        str(b.get("api_key_env", "")).strip(),
+        str(b.get("api_key_ref", "")).strip(),
+        api_key=str(b.get("api_key", "")).strip(),
+        preset_id=str(b.get("preset_id", "")).strip(),
+        credential_id=str(b.get("credential_id", "")).strip(),
+        verify=bool(b.get("verify", False)),
+    )))
 
 post("/api/settings/trust")(_settings_write(
     lambda b: settings_api.trust_project_config()))

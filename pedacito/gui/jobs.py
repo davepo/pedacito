@@ -2143,6 +2143,161 @@ def open_project(path: str, profile: str, announce: bool = True,
                           needs_index=idx is None)
 
 
+def _client_identity(cfg) -> tuple:
+    """Fields that determine whether an existing LLMClient instance can be reused
+    after an in-place config reload."""
+    if cfg is None:
+        return ()
+    return (
+        str(getattr(cfg, "model", "") or ""),
+        str(getattr(cfg, "base_url", "") or ""),
+        str(getattr(cfg, "provider", "") or ""),
+        str(getattr(cfg, "api_key", "") or ""),
+        str(getattr(cfg, "api_key_env", "") or ""),
+        str(getattr(cfg, "api_key_keyring", "") or ""),
+        str(getattr(cfg, "api_key_ref", "") or ""),
+    )
+
+
+def reload_config_in_place(
+    profile: str | None = None,
+    *,
+    preserve_profile_request: bool = True,
+) -> dict:
+    """Reload ``STATE.cfg`` in place without spawning a ``"project"`` job,
+    without refreshing the index, and without wiping ``STATE.review`` or
+    ``STATE.plan_path``.
+
+    ``STATE.client`` is swapped ONLY when the model, endpoint, or credential
+    identity actually changed; otherwise the existing client is retained with
+    its ``cfg`` updated.
+    """
+    from .. import config as config_mod
+
+    with STATE.lock:
+        root = STATE.root
+        old_cfg = STATE.cfg
+        old_client = STATE.client
+        old_agent = STATE.agent
+        old_idx = STATE._idx if hasattr(STATE, "_idx") else STATE.idx
+        old_req = STATE.profile_request
+        override = STATE.thinking_override
+        STATE._user_cfg_stamp = None
+        STATE._user_raw_prefs = None
+        STATE._global_cfg_stamp = None
+        STATE._global_cfg = None
+        STATE._user_cfg = None
+
+    target_profile = (
+        old_req if (profile is None and preserve_profile_request)
+        else str(profile or "").strip()
+    )
+
+    if root is None:
+        if old_cfg is not None or not preserve_profile_request:
+            try:
+                new_cfg = config_mod.load(
+                    root=None,
+                    profile=target_profile or None,
+                    require_hardware=False,
+                    warn_budgets=False,
+                    upgrade_user_config=False,
+                )
+            except ConfigError:
+                new_cfg = None
+            if new_cfg is not None:
+                if override is not None:
+                    apply_thinking_override(new_cfg, override)
+                need_swap = (
+                    old_client is not None
+                    and _client_identity(old_cfg) != _client_identity(new_cfg)
+                )
+                new_client = LLMClient(new_cfg) if need_swap else old_client
+                if not need_swap and old_client is not None:
+                    old_client.cfg = new_cfg
+                with STATE.lock:
+                    if STATE.root is None:
+                        STATE.cfg = new_cfg
+                        STATE.client = new_client
+                        if need_swap:
+                            STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
+                        if not preserve_profile_request:
+                            STATE.profile_request = target_profile
+            elif not preserve_profile_request:
+                with STATE.lock:
+                    if STATE.root is None:
+                        STATE.cfg = None
+                        STATE.client = None
+                        STATE.agent = None
+                        STATE.profile_request = target_profile
+                        STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
+        return {"reloaded": False}
+
+    used_profile = target_profile
+    args = args_for(str(root), used_profile)
+    try:
+        new_cfg = config_mod.load(
+            root=root,
+            profile=used_profile or None,
+            require_hardware=False,
+            warn_budgets=False,
+            upgrade_user_config=False,
+        )
+    except ConfigError:
+        if used_profile:
+            used_profile = ""
+            args = args_for(str(root), "")
+            try:
+                new_cfg = config_mod.load(
+                    root=root,
+                    profile=None,
+                    require_hardware=False,
+                    warn_budgets=False,
+                    upgrade_user_config=False,
+                )
+            except ConfigError:
+                return {"reloaded": False, "reload_pending": False}
+        else:
+            return {"reloaded": False, "reload_pending": False}
+
+    if override is not None:
+        apply_thinking_override(new_cfg, override)
+
+    need_swap = (
+        old_client is None
+        or _client_identity(old_cfg) != _client_identity(new_cfg)
+    )
+    if need_swap:
+        new_client = LLMClient(new_cfg)
+        new_agent = Agent(old_idx, new_client, new_cfg) if old_idx is not None else None
+    else:
+        new_client = old_client
+        if new_client is not None:
+            new_client.cfg = new_cfg
+        if old_agent is not None:
+            new_agent = old_agent
+            new_agent.cfg = new_cfg
+        else:
+            new_agent = Agent(old_idx, new_client, new_cfg) if old_idx is not None else None
+
+    with STATE.lock:
+        STATE.args = args
+        STATE.cfg = new_cfg
+        STATE.client = new_client
+        STATE.agent = new_agent
+        if preserve_profile_request:
+            STATE.profile_request = used_profile
+        else:
+            STATE.profile_request = used_profile
+        if need_swap:
+            STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
+    try:
+        STATE.bus.publish("status", profile=new_cfg.active_profile, model=new_cfg.model)
+    except Exception:
+        pass
+    return {"reloaded": True, "reload_pending": False}
+
+
 def switch_profile(profile: str) -> dict:
     """Switch the active profile IN PLACE, synchronously.
 
@@ -2270,10 +2425,19 @@ def check_model(job: Job) -> None:
             pass
     with STATE.lock:
         job.client = client
-    loaded = client.check(warn=False)
-    if job.cancel_event.is_set():
-        raise CancelledError("Stopped by user")
-    client.warmup()
+    try:
+        loaded = client.check(warn=False)
+        if job.cancel_event.is_set():
+            raise CancelledError("Stopped by user")
+        client.warmup()
+    except LLMError as exc:
+        err_line = str(exc).splitlines()[0][:200] if str(exc) else "model check failed"
+        with STATE.lock:
+            if STATE.job is None or STATE.job is job:
+                STATE.model_checked = True
+                STATE.model_ok = False
+                STATE.model_status = f"model check failed: {err_line}"
+        raise
     if job.cancel_event.is_set():
         raise CancelledError("Stopped by user")
     with STATE.lock:
