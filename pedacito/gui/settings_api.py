@@ -54,6 +54,25 @@ def _read_text(path: Path) -> str:
         return ""
 
 
+def _harden_user_paths() -> None:
+    """Enforce the shared-machine permission floor (W071): ``0o700`` on the
+    user config dir and state dir, ``0o600`` on ``config.toml`` and its
+    ``.bak``. Never downgrades a more restrictive mode, and is a harmless
+    no-op where ``os.chmod`` has no POSIX modes (Windows)."""
+    for directory in (USER_CONFIG.parent, config_mod.USER_STATE_DIR):
+        try:
+            if directory.exists():
+                os.chmod(directory, 0o700)
+        except OSError:
+            pass
+    for path in (USER_CONFIG, Path(str(USER_CONFIG) + ".bak")):
+        try:
+            if path.exists():
+                os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
 def write_config(path: Path, text: str) -> None:
     """Validate, back up the old file as `<name>.bak`, and write atomically."""
     if text.startswith(fileio.BOM):
@@ -67,6 +86,8 @@ def write_config(path: Path, text: str) -> None:
             except OSError:
                 pass
         fileio.write_bytes(path, text.encode("utf-8"))
+        if path.resolve() == USER_CONFIG.resolve():
+            _harden_user_paths()
 
 
 def _mask(body: dict) -> dict:

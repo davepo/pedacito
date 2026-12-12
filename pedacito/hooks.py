@@ -130,9 +130,16 @@ def fire(cfg, root, event: str, **fields) -> HookResult:
     stdin = safety.redact(json.dumps(payload, default=str))
     timeout = max(1, int(getattr(cfg, "hook_timeout", 10) or 10))
     contexts: list[str] = []
+    is_pre = event.startswith("pre_")
     for command in cmds:
         argv = _argv(command, payload)
         if not argv:
+            if is_pre:
+                # A pre-hook we cannot even parse must fail closed: the
+                # protected operation is refused rather than run unguarded.
+                return HookResult("deny",
+                                  f"denied: could not parse pre-hook "
+                                  f"`{safety.redact(command)}`")
             print(f"[hook] {event}: could not parse `{safety.redact(command)}`",
                   file=sys.stderr)
             continue
@@ -142,10 +149,24 @@ def fire(cfg, root, event: str, **fields) -> HookResult:
                 max_output=4000, stdin_text=stdin,
                 env=dict(safety.child_env(cfg), PEDACITO_EVENT=event))
         except Exception as e:              # a hook must never kill a run
+            if is_pre:
+                # FAIL CLOSED (W071): a pre-hook that fails to spawn must
+                # refuse the protected operation, never allow it unguarded.
+                return HookResult(
+                    "deny",
+                    f"denied: pre-hook `{safety.redact(command)}` failed to "
+                    f"start ({safety.redact(str(e))})")
             print(f"[hook] {event}: `{safety.redact(command)}` failed "
                   f"({safety.redact(str(e))})", file=sys.stderr)
             continue
         if stopped:
+            if is_pre:
+                # FAIL CLOSED (W071): a pre-hook that times out (or is
+                # otherwise stopped) must refuse the protected operation.
+                return HookResult(
+                    "deny",
+                    f"denied: pre-hook `{safety.redact(command)}` stopped "
+                    f"({stopped}) after {timeout}s")
             print(f"[hook] {event}: `{safety.redact(command)}` stopped ({stopped}) after "
                   f"{timeout}s", file=sys.stderr)
             continue

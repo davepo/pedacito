@@ -16,19 +16,35 @@ from . import security
 MAX_MANAGED_POLICY_BYTES = 1_000_000
 
 
-def managed_policy_path() -> Path:
-    """Return the managed policy location for this host.
+def system_managed_policy_path() -> Path:
+    """The system-wide managed policy location (no env-var override).
 
-    ``PEDACITO_MANAGED_POLICY`` is an explicit administrator override. The
-    platform defaults follow the system-wide configuration locations.
+    On Windows this is ``%PROGRAMDATA%\\pedacito\\managed_policy.toml``; on
+    POSIX hosts it is ``/etc/pedacito/managed_policy.toml``.
     """
-    override = os.environ.get("PEDACITO_MANAGED_POLICY", "").strip()
-    if override:
-        return Path(override).expanduser()
     if os.name == "nt":
         program_data = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
         return program_data / "pedacito" / "managed_policy.toml"
     return Path(os.sep) / "etc" / "pedacito" / "managed_policy.toml"
+
+
+def managed_policy_path() -> Path:
+    """Return the managed policy location for this host.
+
+    A system-wide ``managed_policy.toml`` (``/etc/pedacito/`` or
+    ``%PROGRAMDATA%\\pedacito\\``) is an administrator-controlled ceiling and
+    is always authoritative: an unprivileged ``PEDACITO_MANAGED_POLICY``
+    env-var override must never bypass it (W071). The env override is honoured
+    only when no system policy file exists, so a test harness or a host that
+    keeps its managed policy elsewhere can still point at it.
+    """
+    system = system_managed_policy_path()
+    if system.is_file():
+        return system
+    override = os.environ.get("PEDACITO_MANAGED_POLICY", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return system
 
 
 def load_managed_policy() -> dict[str, Any]:
@@ -66,4 +82,5 @@ def load_managed_policy() -> dict[str, Any]:
     return parsed
 
 
-__all__ = ["managed_policy_path", "load_managed_policy"]
+__all__ = ["managed_policy_path", "system_managed_policy_path",
+           "load_managed_policy"]

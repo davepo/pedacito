@@ -234,6 +234,13 @@ def save_user_language(lang: str) -> dict:
     tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
     try:
         tmp.write_text(new_text, encoding="utf-8")
+        # The user config may hold credentials: never leave it looser than
+        # 0o600 (W071). `os.replace` keeps the temp file's mode, so chmod
+        # before swapping the path onto the final inode.
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, path)
     finally:
         try:

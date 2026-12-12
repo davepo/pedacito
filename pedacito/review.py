@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import html
 import inspect
+import ipaddress
 import json
 import logging
 import re
@@ -33,6 +34,7 @@ from difflib import SequenceMatcher
 from http.server import BaseHTTPRequestHandler
 from itertools import accumulate
 from pathlib import Path
+from urllib.parse import urlparse
 
 from . import fileio, safety, security, session_ctx
 from .index import state_dir
@@ -1376,19 +1378,59 @@ def build_page(diffs: list[FileDiff], task: str, model: str, profile: str,
 </html>"""
 
 
+def _loopback_hostname(value: str) -> bool:
+    """True only when `value` is a loopback hostname/IP (no port): `localhost`,
+    `127.0.0.1`, `::1`, or any ``127.0.0.0/8`` address."""
+    h = str(value or "").strip().strip("[]").strip().lower().rstrip(".")
+    if not h:
+        return False
+    if h in ("localhost", "ip6-localhost", "ip6-loopback"):
+        return True
+    h = h.partition("%")[0]                 # drop an IPv6 zone id (fe80::1%eth0)
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _host_header_hostname(value: str) -> str:
+    """The hostname part of a ``Host`` header: ``127.0.0.1:8080`` ->
+    ``127.0.0.1``, ``[::1]:8080`` -> ``::1``, ``localhost:8080`` ->
+    ``localhost``. An unbracketed IPv6 (multiple colons, no brackets) has no
+    unambiguous hostname and returns ``""``."""
+    v = str(value or "").strip()
+    if not v:
+        return ""
+    if v.startswith("["):
+        end = v.find("]")
+        if end == -1:
+            return ""
+        return v[1:end]
+    if v.count(":") == 1:
+        return v.rsplit(":", 1)[0]
+    return v
+
+
 def request_allowed(handler, post: bool) -> bool:
     """Guard for the loopback servers against DNS rebinding and cross-site
-    requests: Host must be this server, Origin (if sent) must match, and POSTs
-    must be JSON (a cross-site page cannot send that without a CORS preflight)."""
-    port = handler.server.server_address[1]
-    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
-    if (handler.headers.get("Host") or "").lower() not in hosts:
+    requests: the ``Host`` header must name a loopback host with *any* port
+    (so ``ssh -L`` / Docker ``-p`` port translation is accepted), ``Origin``
+    (if sent) must be loopback, and POSTs must be JSON (a cross-site page
+    cannot send that without a CORS preflight)."""
+    hostname = _host_header_hostname(handler.headers.get("Host") or "")
+    if not _loopback_hostname(hostname):
         return False
     if not post:
         return True
     origin = handler.headers.get("Origin")
-    if origin and origin.lower() not in {f"http://{h}" for h in hosts}:
-        return False
+    if origin:
+        try:
+            parsed = urlparse(str(origin).strip())
+        except ValueError:
+            return False
+        if parsed.scheme not in ("http", "https") \
+                or not _loopback_hostname(parsed.hostname or ""):
+            return False
     ctype = (handler.headers.get("Content-Type") or "").split(";")[0]
     return ctype.strip().lower() == "application/json"
 
