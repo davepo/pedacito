@@ -60,6 +60,9 @@ DEFAULT_IGNORE = [
     "env/", "node_modules/",
     ".mypy_cache/", ".pytest_cache/", ".ruff_cache/", ".tox/",
     ".pedacito/", "build/", "dist/", "*.egg-info/",
+    # Game-engine build/cache trees (Godot, Unity, Unreal).
+    "Library/", "Temp/", "Obj/", "Intermediate/", "Saved/",
+    "DerivedDataCache/", "Binaries/", ".godot/",
     # pytest's per-run temp tree (BUG-009): never index or checkpoint it.
     "pytest-of-*/",
     # Pedacito's own files.
@@ -89,16 +92,71 @@ RUBY_EXTS = {".rb"}
 COMPILED_EXTS = {".go", ".rs", ".java", ".c", ".h", ".cc", ".cpp", ".cxx",
                  ".hpp", ".hh", ".cs", ".php", ".kt", ".kts", ".swift",
                  ".scala", ".lua"}
+# Game-dev, shader, scientific, web/mobile, and DevOps/schema code files
+# (parsed via tree-sitter when available, else structural reference chunking).
+GAME_SHADER_EXTS = {".gd", ".glsl", ".vert", ".frag", ".wgsl", ".hlsl", ".gdshader"}
+SCIENTIFIC_EXTS = {".f90", ".f95", ".f", ".cu", ".cuh", ".jl", ".r"}
+WEB_MOBILE_EXTS = {".vue", ".svelte", ".astro", ".dart", ".zig", ".ex", ".exs", ".hs", ".ml"}
+DEVOPS_EXTS = {".cmake", ".tf", ".hcl", ".proto", ".graphql", ".prisma",
+               ".ps1", ".bash", ".zsh", ".ksh", ".bat"}
 
-CODE_EXTS = PY_EXTS | JS_TS_EXTS | RUBY_EXTS | COMPILED_EXTS
+CODE_EXTS = (
+    PY_EXTS | JS_TS_EXTS | RUBY_EXTS | COMPILED_EXTS
+    | GAME_SHADER_EXTS | SCIENTIFIC_EXTS | WEB_MOBILE_EXTS | DEVOPS_EXTS
+)
+
+# Bounded text Unity scene/prefab/meta/asset files (binary assets skipped).
+UNITY_TEXT_EXTS = frozenset({".unity", ".prefab", ".meta", ".asset"})
+
+# Extensionless / special build filenames supported without requiring a suffix match.
+EXTENSIONLESS_NAMES = frozenset({"dockerfile", "makefile", "cmakelists.txt"})
 
 # Indexed structurally (references.py): readable and greppable, with the map
 # showing their shape (CSV columns, JSON keys, markdown headings).
 REFERENCE_EXTS = {
     ".md", ".rst", ".txt", ".csv", ".tsv", ".json", ".toml",
     ".yaml", ".yml", ".ini", ".cfg", ".conf", ".env", ".sql", ".sh",
-    ".html", ".htm", ".xhtml", ".css",
+    ".html", ".htm", ".xhtml", ".css", ".scss", ".less",
+    ".tscn", ".tres", ".tex", ".bib", ".xml", ".svg",
+    *UNITY_TEXT_EXTS,
 }
+
+
+_HARD_PRUNE_DIRS = frozenset({".git", ".pedacito", "node_modules"})
+
+
+def _negation_targets_dir(pat: str, dir_only: bool, anchored: bool,
+                          parts: list[str]) -> bool:
+    """True when a negation pattern explicitly targets `parts` (a directory
+    path split on `/`) or a subtree beneath it."""
+    if dir_only and not anchored:
+        return any(fnmatch.fnmatch(seg, pat) for seg in parts)
+    if anchored:
+        pat_parts = pat.split("/")
+        for i in range(min(len(pat_parts), len(parts))):
+            if pat_parts[i] == "**":
+                return True
+            if not fnmatch.fnmatch(parts[i], pat_parts[i]):
+                return False
+        return True
+    if pat.startswith("**/"):
+        rest = pat[3:]
+        if "/" in rest:
+            rest_parts = rest.split("/")
+            for start in range(len(parts)):
+                matched = True
+                for j in range(min(len(rest_parts), len(parts) - start)):
+                    if rest_parts[j] == "**":
+                        return True
+                    if not fnmatch.fnmatch(parts[start + j], rest_parts[j]):
+                        matched = False
+                        break
+                if matched:
+                    return True
+        return False
+    # Bare unanchored file negation (e.g. `!.env.example`, `!.gitkeep`) never
+    # un-prunes an excluded directory.
+    return False
 
 
 class Matcher:
@@ -188,11 +246,10 @@ class Matcher:
 
     def _verdict(self, rel: str) -> bool | None:
         """Last matching rule's verdict, or None when no rule matched."""
-        verdict = None
-        for pat, negate, dir_only, anchored in self.rules:
+        for pat, negate, dir_only, anchored in reversed(self.rules):
             if self._hit(rel, pat, dir_only, anchored):
-                verdict = not negate
-        return verdict
+                return not negate
+        return None
 
     def excluded(self, rel: str) -> bool:
         """True if the project-relative path `rel` is excluded."""
@@ -207,25 +264,29 @@ class Matcher:
 
     def prunable_dir(self, rel_dir: str) -> bool:
         """True when nothing beneath directory `rel_dir` can be selected, so a
-        walk may skip it without listing it. Conservative: any negation rule
-        that could re-include a path under it (unanchored, or anchored at or
-        below this directory) keeps the directory walkable."""
+        walk may skip it without listing it.
+
+        Hard-prunes `.git`, `.pedacito`, and `node_modules` unless explicitly
+        targeted by a negation matching that directory prefix; unanchored
+        file negations (e.g. `!.env.example`, `!.gitkeep`) never collapse
+        directory pruning."""
         rel_dir = rel_dir.replace("\\", "/").strip("/")
-        if not rel_dir or not self.excluded(rel_dir + "/_"):
+        if not rel_dir:
             return False
-        prefix = rel_dir + "/"
-        rule_sets = [self.rules[self._default_count:]] \
-            + [sub.rules for _b, sub in self.scoped]
-        for rules in rule_sets:
-            for pat, negate, _dir_only, anchored in rules:
-                if not negate:
-                    continue
-                if not anchored:
-                    # `!.env.example` style: could match at any depth
-                    return False
-                if pat.startswith(prefix) or prefix.startswith(pat + "/") \
-                        or any(ch in pat.split("/")[0] for ch in "*?["):
-                    return False
+        parts = rel_dir.split("/")
+        hard_pruned = any(part in _HARD_PRUNE_DIRS for part in parts)
+        if not hard_pruned and not self.excluded(rel_dir + "/_"):
+            return False
+        for pat, negate, dir_only, anchored in self.rules[self._default_count:]:
+            if negate and _negation_targets_dir(pat, dir_only, anchored, parts):
+                return False
+        for base, sub in self.scoped:
+            if rel_dir.startswith(base + "/"):
+                sub_parts = rel_dir[len(base) + 1:].split("/")
+                for pat, negate, dir_only, anchored in sub.rules:
+                    if negate and _negation_targets_dir(
+                            pat, dir_only, anchored, sub_parts):
+                        return False
         return True
 
 
@@ -296,6 +357,25 @@ def _walk(path: Path, matcher: "Matcher | None" = None,
     return sorted(files)
 
 
+def is_text_unity_asset(path: Path, max_bytes: int = 2_000_000) -> bool:
+    """True when a Unity asset (`.unity`, `.prefab`, `.meta`, `.asset`) is a
+    bounded UTF-8/YAML text file rather than a binary blob."""
+    try:
+        st = path.stat()
+        if st.st_size > max_bytes:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return False
+    if b"\x00" in head:
+        return False
+    for byte in head:
+        if byte < 32 and byte not in (9, 10, 13):
+            return False
+    return True
+
+
 def select(paths: list[str], root: Path, matcher: Matcher,
            exts: set[str]) -> list[Path]:
     """Expand files/directories into a filtered, deduplicated file list.
@@ -311,6 +391,11 @@ def select(paths: list[str], root: Path, matcher: Matcher,
     root_r = Path(root).resolve()
 
     def keep(f: Path, explicit: bool) -> None:
+        suffix = f.suffix.lower()
+        if not _selectable_suffix(f.name, suffix, exts):
+            return
+        if suffix in UNITY_TEXT_EXTS and not is_text_unity_asset(f):
+            return
         r = f.resolve()
         if r in seen:
             return
@@ -319,8 +404,6 @@ def select(paths: list[str], root: Path, matcher: Matcher,
         except ValueError:
             # BUG-02: a file outside `root` must never be selected under a fake
             # root-relative basename (`f.name`). Skip it cleanly.
-            return
-        if not _selectable_suffix(f.name, f.suffix.lower(), exts):
             return
         # A secret/credential file is never selected, whatever the extension
         # filter or a `!.env` style re-inclusion says.
@@ -344,12 +427,18 @@ def select(paths: list[str], root: Path, matcher: Matcher,
 
 def _selectable_suffix(name: str, suffix: str, exts: set[str]) -> bool:
     """Whether a file named `name` with `suffix` may be selected even when its
-    extension is not in `exts`: the documented env templates (`.env.example`,
-    `.env.sample`, `.env.template`, `.env.dist`, `.env.defaults`) and public
-    keys (`*.pub`) that are NOT sensitive (BUG-19)."""
-    if suffix in exts:
+    extension is not in `exts`: extensionless build files (`Dockerfile`,
+    `Makefile`, `CMakeLists.txt`), `extra_extensions` filename entries, the
+    documented env templates (`.env.example`, `.env.sample`, `.env.template`,
+    `.env.dist`, `.env.defaults`) and public keys (`*.pub`) that are NOT
+    sensitive (BUG-19)."""
+    if suffix and suffix in exts:
         return True
     low = name.lower()
+    if low in exts:
+        return True
+    if low in EXTENSIONLESS_NAMES and (CODE_EXTS <= exts or REFERENCE_EXTS <= exts):
+        return True
     if low in security.ENV_TEMPLATE_NAMES:
         return True
     if suffix == ".pub" and not security.is_sensitive_path(low):
@@ -500,7 +589,7 @@ def index_scope_tree(root: Path, *, max_depth: int = 3) -> dict:
             elif entry.is_file(follow_symlinks=False):
                 node["files"] += 1
                 suffix = os.path.splitext(entry.name)[1].lower()
-                if suffix not in indexable:
+                if not _selectable_suffix(entry.name, suffix, indexable):
                     continue
                 if matcher.excluded(child_rel):
                     continue
@@ -791,7 +880,10 @@ def _read_lines(root: Path | None, rel: str) -> list[str]:
 
 
 def _has_known_extension(token: str) -> bool:
-    suffix = Path(token).suffix.lower()
+    p = Path(token)
+    if p.name.lower() in EXTENSIONLESS_NAMES:
+        return True
+    suffix = p.suffix.lower()
     return suffix in CODE_EXTS or suffix in REFERENCE_EXTS or suffix in {
         ".md", ".html", ".yaml", ".yml", ".toml", ".json", ".csv",
         ".txt", ".rst", ".css", ".scss", ".less",

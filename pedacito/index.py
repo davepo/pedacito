@@ -37,7 +37,16 @@ from .chunker import Chunk, chunk_source
 from .imports import raw_imports
 from .llm import LLMError, ModelLoadError, estimate_tokens
 from .references import chunk_reference
-from .select import CODE_EXTS, PY_EXTS, REFERENCE_EXTS, Matcher, select
+from .select import (
+    CODE_EXTS,
+    EXTENSIONLESS_NAMES,
+    PY_EXTS,
+    REFERENCE_EXTS,
+    UNITY_TEXT_EXTS,
+    Matcher,
+    is_text_unity_asset,
+    select,
+)
 
 logger = logging.getLogger(__name__)
 _BEST_EFFORT_ERRORS = (
@@ -1355,11 +1364,66 @@ def _decode_bytes(raw: bytes) -> str:
     return text
 
 
+DEFAULT_MAX_CODE_BYTES = 1_000_000
+
+
+def _max_code_bytes(cfg) -> int:
+    try:
+        val = int(getattr(cfg, "max_code_bytes", 0) or 0)
+    except (TypeError, ValueError):
+        val = 0
+    return val if val > 0 else DEFAULT_MAX_CODE_BYTES
+
+
+def _oversized_code_chunks(rel: str, path: Path, size: int, suffix: str) -> list[Chunk]:
+    """Bounded header chunk for multi-megabyte generated code files so AST /
+    tree-sitter parsing never stalls or OOMs."""
+    preview = ""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(1024).decode("utf-8", "replace")
+        lines = head.splitlines()
+        if lines:
+            preview = lines[0][:160]
+    except OSError:
+        pass
+    ext_label = suffix.lstrip(".") or "file"
+    sig = f"{ext_label}, {size // 1024}KB (too large to index; use grep or read)"
+    digest = hashlib.sha256(f"{rel}:{size}:{sig}".encode("utf-8", "replace")).hexdigest()[:16]
+    return [Chunk(
+        file=rel,
+        qualname="content",
+        kind="reference",
+        start=1,
+        end=0,
+        signature=sig,
+        docline=preview,
+        source="",
+        sha=digest,
+    )]
+
+
 def _chunk_with_imports(rel: str, path: Path, cfg, raw: bytes | None = None
                         ) -> tuple[list[Chunk], list[str]]:
     """(chunks, full import specifiers) for one file; one read and one AST
     parse of the file."""
     suffix = path.suffix.lower()
+    if suffix in UNITY_TEXT_EXTS:
+        max_ref = int(getattr(cfg, "max_reference_bytes", 2_000_000) or 2_000_000)
+        if not is_text_unity_asset(path, max_ref):
+            return [], []
+    is_code_ast = suffix in PY_EXTS or _ts_available_for(suffix)
+    if is_code_ast:
+        max_code = _max_code_bytes(cfg)
+        if raw is not None:
+            size = len(raw)
+        else:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+        if size > max_code:
+            return _oversized_code_chunks(rel, path, size, suffix), []
     if suffix in PY_EXTS:
         src = _decode_bytes(raw) if raw is not None else fileio.read_text(path)
         tree = ast.parse(src)
@@ -1533,11 +1597,21 @@ def _summarise_units(idx: "Index", todo: list[Chunk], client, cfg, cache: dict,
 
 def indexable_exts(cfg) -> set[str]:
     """The file extensions `build` selects: code, plus reference material and
-    any extra extensions the config enables."""
+    any extra extensions (or extensionless filenames) the config enables."""
     exts = set(CODE_EXTS)
     if cfg.include_references:
         exts |= set(REFERENCE_EXTS)
-    exts |= {e if e.startswith(".") else "." + e for e in cfg.extra_extensions}
+    for raw_ext in cfg.extra_extensions:
+        item = str(raw_ext or "").strip()
+        if not item:
+            continue
+        low = item.lower()
+        if item.startswith("."):
+            exts.add(low)
+        elif low in EXTENSIONLESS_NAMES or "." in item or item[:1].isupper():
+            exts.add(low)
+        else:
+            exts.add("." + low)
     return exts
 
 
@@ -1595,14 +1669,18 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
     imports_by_file: dict[str, list[str]] = {}
     hashes_by_rel: dict[str, str] = {}
     stats_by_rel: dict[str, list] = {}
+    max_code = _max_code_bytes(cfg)
     for f, rel in kept:
         raw: bytes | None = None
+        st = file_stat(f)
         try:
             # One read per code file: Python and tree-sitter files are fully
             # read anyway, so read them once here and reuse the bytes for both
             # chunking and the content hash (the reference path hashes on
             # demand). Matches `reindex_file`'s single-read pattern.
-            if f.suffix.lower() in PY_EXTS or _ts_available_for(f.suffix.lower()):
+            suffix = f.suffix.lower()
+            if (suffix in PY_EXTS or _ts_available_for(suffix)) and (
+                    st is None or st[1] <= max_code):
                 raw = f.read_bytes()
             got, imps = _chunk_with_imports(rel, f, cfg, raw=raw)
             chunks.extend(got)
@@ -1617,7 +1695,6 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
             hashlib.sha256(raw).hexdigest()[:16] if raw is not None
             else file_hash(f)
         )
-        st = file_stat(f)
         if st is not None:
             stats_by_rel[rel] = st
 
@@ -1719,8 +1796,10 @@ def _reindex_file_into(index: Index, rel: str, cfg) -> bool:
     path = root / rel
     suffix = path.suffix.lower()
     raw: bytes | None = None
+    st = file_stat(path)
     try:
-        if suffix in PY_EXTS or _ts_available_for(suffix):
+        if (suffix in PY_EXTS or _ts_available_for(suffix)) and (
+                st is None or st[1] <= _max_code_bytes(cfg)):
             raw = path.read_bytes()
         new, imports = _chunk_with_imports(rel, path, cfg, raw=raw)
     except (SyntaxError, OSError, UnicodeError) as e:
@@ -1732,7 +1811,6 @@ def _reindex_file_into(index: Index, rel: str, cfg) -> bool:
                    if c.summary}
     digest = (hashlib.sha256(raw).hexdigest()[:16] if raw is not None
               else file_hash(path))
-    st = file_stat(path)
     # WP-8102: the whole in-memory mutation is one critical section so a
     # concurrent reader/watcher never observes a half-updated file.
     with index._lock:

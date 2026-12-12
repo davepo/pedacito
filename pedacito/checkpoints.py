@@ -64,6 +64,8 @@ EXCLUDED_DIRS = frozenset({
     ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".nox",
     ".idea", ".vscode", ".next", ".nuxt", ".output", ".turbo",
     ".gradle", "target", "vendor", "Pods", "Carthage",
+    "Library", "Temp", "Obj", "Intermediate", "Saved",
+    "DerivedDataCache", "Binaries", ".godot",
 })
 
 # pytest's per-run temp tree is a PREFIX (`pytest-of-<user>`), not a fixed
@@ -81,6 +83,11 @@ BINARY_EXTS = frozenset({
     ".exe", ".dll", ".so", ".dylib", ".a", ".o", ".obj", ".pyc", ".pyo",
     ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp3", ".mp4", ".webm",
     ".ogg", ".wav", ".mov", ".avi", ".mkv", ".sqlite", ".db", ".wasm",
+    # Game, scientific, and ML binary/columnar artifacts.
+    ".uasset", ".fbx", ".glb", ".dds", ".ktx2",
+    ".h5", ".hdf5", ".nc", ".npy", ".npz", ".fits", ".vtk",
+    ".safetensors", ".gguf", ".pt", ".pth", ".ckpt", ".onnx",
+    ".parquet", ".arrow",
 })
 
 MAX_BINARY_BYTES = 2_000_000       # "binary artifacts over 2MB" are skipped
