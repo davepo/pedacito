@@ -382,48 +382,22 @@ def test_playwright_non_llm_jobs_honest_phase_labels(gui, tmp_path):
         try:
             page = _open_page(browser, base, errors)
             for idx, (kind, label) in enumerate(expected, start=1):
-                page.evaluate(
-                    """({ id, kind }) => {
-                      const s = Object.assign({}, window.PDC.S.status, {
-                        job: {
-                          id, kind, title: kind + ' job',
-                          started: Date.now() / 1000,
-                          cancelled: false, cancelled_at: 0,
-                          live_reasoning: '', live_content: '',
-                          live_tokens: 0, live_tok_per_sec: 0,
-                          stream_phase: '', tool_timeline: [], subagents: [],
-                        },
-                      });
-                      window.PDC.S.status = s;
-                      window.PDC.applyStatus ? window.PDC.applyStatus(s) : null;
-                    }""",
-                    {"id": idx, "kind": kind},
-                )
-                # Trigger re-render via applyStatus or emit via state snapshot
-                page.evaluate(
-                    """({ id, kind }) => {
-                      window.PDC.S.status.job = {
-                        id, kind, title: kind + ' job',
-                        started: Date.now() / 1000,
-                        cancelled: false, cancelled_at: 0,
-                        live_reasoning: '', live_content: '',
-                        live_tokens: 0, live_tok_per_sec: 0,
-                        stream_phase: '', tool_timeline: [], subagents: [],
-                      };
-                      // Nudge a lightweight state render by clicking toggle twice or dispatching resize
-                      const btn = document.querySelector('#liveStreamDrawer .live-toggle');
-                      if (btn) { btn.click(); btn.click(); }
-                    }""",
-                    {"id": idx, "kind": kind},
-                )
-                page.wait_for_function(
-                    "(want) => document.querySelector('#liveStreamDrawer .live-phase')?.textContent?.includes(want)",
-                    arg=label,
-                    timeout=5000,
-                )
-                drawer_text = page.locator("#liveStreamDrawer").inner_text()
-                assert "Waiting for the model..." not in drawer_text, (kind, drawer_text)
-                assert "0 tok" not in drawer_text, (kind, drawer_text)
+                _job, release = _spawn_stuck_job(kind, f"{kind} job")
+                try:
+                    page.wait_for_function(
+                        "(want) => document.querySelector('#liveStreamDrawer .live-phase')?.textContent?.includes(want)",
+                        arg=label,
+                        timeout=5000,
+                    )
+                    drawer_text = page.locator("#liveStreamDrawer").inner_text()
+                    assert "Waiting for the model..." not in drawer_text, (kind, drawer_text)
+                    assert "0 tok" not in drawer_text, (kind, drawer_text)
+                finally:
+                    release.set()
+                    page.wait_for_function(
+                        "() => !(window.PDC && window.PDC.S && window.PDC.S.status && window.PDC.S.status.job)",
+                        timeout=5000,
+                    )
             assert not errors, errors
         finally:
             browser.close()
