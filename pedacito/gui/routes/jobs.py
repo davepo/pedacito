@@ -885,6 +885,36 @@ def _restore(q, body):
 
 post("/api/undo")(_restore)
 
+def _plan_content_token(path) -> str:
+    """A stable content-hash version token for a plan file ('' when absent).
+
+    The token is the SHA-256 of the file's raw bytes, so a Save can detect a
+    stale client edit against the exact bytes it loaded."""
+    import hashlib
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _plan_atomic_write(path: Path, text: str) -> None:
+    """Atomically replace `path` with `text` (temp file + ``os.replace``)."""
+    data = str(text).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".pedacito-tmp",
+                               dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 @post("/api/plan")
 def _plan_save(q, body):
     job = STATE.job
@@ -894,9 +924,49 @@ def _plan_save(q, body):
     if not info["exists"]:
         return 404, {"ok": False, "detail": "There is no plan file yet."}
     with STATE.lock:
-        path = STATE.plan_path or (STATE.root / STATE.cfg.auto_plan_file)
-    Path(path).write_text(str(body.get("text", "")), encoding="utf-8")
-    return 200, {"ok": True}
+        root = STATE.root
+        cfg = STATE.cfg
+        path = STATE.plan_path
+        if path is None and root is not None and cfg is not None:
+            path = root / getattr(cfg, "auto_plan_file", "PLAN.md")
+    if root is None or cfg is None or path is None:
+        return 409, {"ok": False, "detail": _plan_message("no_project")}
+    # Ownership: the plan must resolve inside the project root.
+    try:
+        path = security.resolve_safe_path(root, path)
+    except (security.SecurityError, OSError, ValueError) as exc:
+        return 400, {"ok": False,
+                     "detail": _plan_message("invalid_path", reason=exc)}
+    text = str(body.get("text") or "")
+    expected = body.get("version") or body.get("expected_version")
+    # Check project, ownership and the expected version under the mutation
+    # lock, then write atomically so a concurrent Save can never interleave a
+    # half-written plan with a version check.
+    with STATE.lock:
+        current = _plan_content_token(path)
+        if expected is not None and str(expected) != current:
+            try:
+                current_text = path.read_text(encoding="utf-8",
+                                              errors="replace")
+            except OSError:
+                current_text = ""
+            return 409, {
+                "ok": False,
+                "stale": True,
+                "detail": ("The plan changed since you loaded it. Merge your "
+                           "edits with the current version and try again."),
+                "current_version": current,
+                "expected_version": str(expected),
+                "current_text": current_text,
+                "submitted_text": text,
+            }
+        try:
+            _plan_atomic_write(path, text)
+        except OSError as exc:
+            return 500, {"ok": False,
+                         "detail": _plan_message("save_failed", reason=exc)}
+        new_version = _plan_content_token(path)
+    return 200, {"ok": True, "version": new_version}
 
 @post("/api/plan/revise")
 def _plan_revise(q, body):

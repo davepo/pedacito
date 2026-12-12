@@ -37,6 +37,33 @@ def _git_draft_client():
     except Exception:
         return None, cfg
 
+
+# Serialises the staged-tree revalidation + commit so a concurrent stage/commit
+# cannot slip a change between the `git write-tree` check and `git commit`.
+_git_mutation_lock = threading.Lock()
+
+
+def _git_write_tree(root: Path) -> str:
+    """The exact staged tree hash (`git write-tree`) of the current index."""
+    resolved = gitops._require_repo(root)
+    proc = gitops._git(resolved, "write-tree")
+    if proc.returncode != 0:
+        raise gitops.GitOpsError(
+            gitops._output(proc) or "`git write-tree` failed.")
+    return (proc.stdout or "").strip()
+
+
+def _git_current_branch(root: Path) -> str:
+    """The current branch name, or '' on a detached HEAD.
+
+    ``git symbolic-ref --short HEAD`` also works on an unborn branch (no
+    commits yet), where ``git rev-parse --abbrev-ref HEAD`` errors."""
+    resolved = gitops._require_repo(root)
+    proc = gitops._git(resolved, "symbolic-ref", "--short", "HEAD")
+    if proc.returncode == 0:
+        return (proc.stdout or "").strip()
+    return ""
+
 @get("/api/git/status")
 def _git_status(q, body=None):
     """Branch, dirty state, per-file diffs and the staged secret scan."""
@@ -74,7 +101,13 @@ def _git_unstage(q, body):
 
 @post("/api/git/commit")
 def _git_commit(q, body):
-    """Draft a message (`draft_only`) or commit the staged change."""
+    """Draft a message (`draft_only`) or commit the staged change.
+
+    The draft preview returns the exact staged tree hash (`git write-tree`)
+    and branch. The commit revalidates the exact staged tree + branch under a
+    lock and refuses a stale preview (a collaborator staged more files since)
+    with a 409, refreshing findings instead of committing unreviewed staged
+    files (W030)."""
     root = _project_root()
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
@@ -83,29 +116,57 @@ def _git_commit(q, body):
         try:
             message = gitops.draft_commit_message(root, client=client, cfg=cfg)
             findings = gitops.scan_staged_secrets(root)
+            staged_tree = _git_write_tree(root)
+            branch = _git_current_branch(root)
         except (gitops.GitOpsError, OSError) as e:
             return 400, {"ok": False, "detail": str(e)}
         return 200, {
             "ok": True,
             "message": message,
+            "staged_tree": staged_tree,
+            "branch": branch,
             "findings": [finding.to_dict() for finding in findings],
             "has_secrets": bool(findings),
         }
     message = str(body.get("message") or "").strip()
-    try:
-        if not message:
-            client, cfg = _git_draft_client()
-            message = gitops.draft_commit_message(root, client=client, cfg=cfg)
-        result = gitops.create_commit(
-            root, message,
-            stage_all=bool(body.get("stage_all")),
-            allow_secrets=bool(body.get("allow_secrets")))
-        status = _git_status_payload(root)
-        return 200, {**status, **result,
-                     "findings": status["findings"],
-                     "has_secrets": status["has_secrets"]}
-    except (gitops.GitOpsError, security.SecurityError, OSError) as e:
-        return 400, {"ok": False, "detail": str(e)}
+    with _git_mutation_lock:
+        try:
+            expected_tree = body.get("staged_tree")
+            expected_branch = body.get("branch")
+            if expected_tree is not None or expected_branch is not None:
+                current_tree = _git_write_tree(root)
+                current_branch = _git_current_branch(root)
+                drifted = (
+                    (expected_tree is not None
+                     and str(expected_tree) != current_tree)
+                    or (expected_branch is not None
+                        and str(expected_branch) != current_branch))
+                if drifted:
+                    findings = gitops.scan_staged_secrets(root)
+                    return 409, {
+                        "ok": False,
+                        "stale": True,
+                        "detail": ("The staged change drifted since the "
+                                   "preview; re-review before committing."),
+                        "staged_tree": current_tree,
+                        "branch": current_branch,
+                        "findings": [f.to_dict() for f in findings],
+                        "has_secrets": bool(findings),
+                    }
+            if not message:
+                client, cfg = _git_draft_client()
+                message = gitops.draft_commit_message(
+                    root, client=client, cfg=cfg)
+            result = gitops.create_commit(
+                root, message,
+                stage_all=bool(body.get("stage_all")),
+                allow_secrets=bool(body.get("allow_secrets")))
+            status = _git_status_payload(root)
+            return 200, {**status, **result,
+                         "findings": status["findings"],
+                         "has_secrets": status["has_secrets"]}
+        except (gitops.GitOpsError, security.SecurityError, OSError) as e:
+            return 400, {"ok": False, "detail": str(e)}
 
 @post("/api/git/branch")
 def _git_branch(q, body):

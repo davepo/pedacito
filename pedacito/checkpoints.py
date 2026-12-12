@@ -94,7 +94,7 @@ MAX_BINARY_BYTES = 2_000_000       # "binary artifacts over 2MB" are skipped
 MAX_TEXT_BYTES = 8_000_000         # sanity cap for very large text files
 MAX_LABEL = 200
 
-MODES = ("task", "auto", "new", "manual", "restore")
+MODES = ("task", "auto", "new", "manual", "restore", "cancelled")
 
 
 @contextmanager
@@ -1073,10 +1073,60 @@ def ensure_pre_run_checkpoint(root, label: str = "pre-run",
                         live = dict(iter_workspace_files(root))
                         if not _changed_paths(head_map, live):
                             return dict(head)
-            return create_checkpoint(root, label, mode=mode, wal_id=wal_id,
-                                     require_complete=True)
+            entry = create_checkpoint(root, label, mode=mode, wal_id=wal_id,
+                                      require_complete=True)
+            _mark_pre_run(root, str(entry.get("id") or ""))
+            entry["pre_run"] = True
+            return entry
     except (OSError, CheckpointError):
         return None
+
+
+def _mark_pre_run(root, checkpoint_id: str) -> None:
+    """Stamp a freshly created pre-run checkpoint as a run baseline.
+
+    ``undo_last_run`` uses the flag to tell a pre-run baseline (a run was
+    interrupted before recording its post checkpoint) from a completed run's
+    post checkpoint, so a cancelled run's partial edits revert to the baseline
+    itself instead of jumping to the baseline's parent -- the *previous*
+    completed run (WP-9103.6)."""
+    if not checkpoint_id:
+        return
+    with _ckpt_index_lock(root):
+        data = _load_index(root)
+        entry = _find_entry(data, checkpoint_id)
+        if entry is not None:
+            entry["pre_run"] = True
+            _save_index(root, data)
+
+
+def record_cancelled_checkpoint(root, label: str = "cancelled run",
+                                mode: str = "cancelled",
+                                wal_id: str = "") -> dict | None:
+    """Record a `cancelled` partial-edit checkpoint after a run is interrupted
+    mid-write (WP-9103.6).
+
+    The new checkpoint snapshots the current (partially edited) workspace with
+    the run's ``pre`` baseline as its parent, so ``undo_last_run`` reverts ONLY
+    the cancelled run's partial edits back to that baseline without a false
+    clobber error. A clean cancellation (no tracked file actually changed) is a
+    no-op and returns ``None`` -- there is nothing to revert.
+    """
+    root = Path(root).resolve()
+    data = _load_index(root)
+    head_id = str(data.get("head_id") or "")
+    if not head_id:
+        return None
+    try:
+        head_map = _checkpoint_snapshot_map(root, head_id)
+    except CheckpointError:
+        head_map = None
+    if head_map is None:
+        return None
+    live = dict(iter_workspace_files(root))
+    if not _changed_paths(head_map, live):
+        return None
+    return create_checkpoint(root, label, mode=mode, wal_id=wal_id)
 
 
 class CheckpointList(list):
@@ -1558,7 +1608,13 @@ def undo_last_run(root, force: bool = False) -> dict:
     head = _find_entry(data, data.get("head_id") or "")
     if head is None:
         head = data["checkpoints"][-1]
-    git_warning = _undo_git_head_warning(root, dict(head))
+    head_entry = dict(head)
+    head_mode = str(head_entry.get("mode") or "")
+    # A `cancelled` partial-edit checkpoint, or a pre-run baseline with no post
+    # checkpoint, marks an interrupted run. Undo then reverts ONLY that run's
+    # partial edits, never the PREVIOUS completed run (WP-9103.6).
+    interrupted = head_mode == "cancelled" or bool(head_entry.get("pre_run"))
+    git_warning = _undo_git_head_warning(root, head_entry)
     if git_warning and not force:
         # BUG-019: revert a pending external backup even when a moved git HEAD
         # blocks the workspace undo -- the external file sits outside the repo,
@@ -1575,26 +1631,35 @@ def undo_last_run(root, force: bool = False) -> dict:
             "hint": "re-run with --force to revert anyway, or `pedacito "
                     "checkout` to restore a chosen checkpoint.",
         }
-    warning = _undo_clobber_warning(root, dict(head))
-    if warning and not force:
-        # BUG-019: same as the git-HEAD case -- the external file is outside
-        # the repo, so reverting it never clobbers in-repo workspace changes.
-        ext = _undo_pending_external_backup(root)
-        if ext.get("ok"):
-            return _external_only_undo(
-                ext, note=f"workspace undo skipped: {warning}")
-        return {
-            "ok": False,
-            "detail": warning,
-            "clobber": True,
-            "hint": "pass --force to revert anyway, or `pedacito checkout` to "
-                    "restore a chosen checkpoint.",
-        }
-    target = str(head.get("parent_id") or head.get("id"))
+    if interrupted:
+        # Revert the interrupted run's partial edits to its pre-run baseline:
+        # a `cancelled` checkpoint's parent IS that baseline, while a pre-run
+        # baseline reverts to itself. `--force` must never jump past this to
+        # the baseline's parent (the previous completed run).
+        target = (str(head_entry.get("parent_id") or head_entry.get("id"))
+                  if head_mode == "cancelled"
+                  else str(head_entry.get("id")))
+    else:
+        warning = _undo_clobber_warning(root, head_entry)
+        if warning and not force:
+            # BUG-019: same as the git-HEAD case -- the external file is outside
+            # the repo, so reverting it never clobbers in-repo workspace changes.
+            ext = _undo_pending_external_backup(root)
+            if ext.get("ok"):
+                return _external_only_undo(
+                    ext, note=f"workspace undo skipped: {warning}")
+            return {
+                "ok": False,
+                "detail": warning,
+                "clobber": True,
+                "hint": "pass --force to revert anyway, or `pedacito checkout` to "
+                        "restore a chosen checkpoint.",
+            }
+        target = str(head_entry.get("parent_id") or head_entry.get("id"))
     result = restore_checkpoint(root, target)
     result["undone_to"] = target
-    result["from"] = str(head.get("id") or "")
-    result["from_label"] = str(head.get("label") or "")
+    result["from"] = str(head_entry.get("id") or "")
+    result["from_label"] = str(head_entry.get("label") or "")
     # WP-8501: revert the most recent approved external file edit in the same
     # step, so a broken host-app config is fixed by the one `/undo`.
     ext = _undo_pending_external_backup(root)
