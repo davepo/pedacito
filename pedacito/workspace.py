@@ -755,9 +755,12 @@ def _process_start_time_ps(pid: int) -> float:
     import subprocess
     import datetime as _dt
     try:
+        env = dict(os.environ)
+        env["LC_ALL"] = "C"
         out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
                              shell=False, capture_output=True, text=True,
-                             encoding="utf-8", errors="replace", timeout=2.0)
+                             encoding="utf-8", errors="replace", env=env,
+                             timeout=2.0)
         text = (out.stdout or "").strip()
         if not text:
             return 0.0

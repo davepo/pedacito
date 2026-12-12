@@ -74,7 +74,8 @@ def _git(root: Path, args: list[str], timeout: int = 60) -> str:
     if not shutil.which("git"):
         raise WorktreeError("git is not installed or not on PATH")
     try:
-        p = subprocess.run(["git", *args], cwd=str(root), check=False,
+        p = subprocess.run(["git", "-c", "core.quotepath=false", *args],
+                           cwd=str(root), check=False,
                            capture_output=True, text=True,
                            encoding="utf-8", errors="replace",
                            timeout=timeout)
@@ -91,7 +92,8 @@ def _git_raw(root: Path, args: list[str], timeout: int = 60) -> str:
     if not shutil.which("git"):
         raise WorktreeError("git is not installed or not on PATH")
     try:
-        p = subprocess.run(["git", *args], cwd=str(root), check=False,
+        p = subprocess.run(["git", "-c", "core.quotepath=false", *args],
+                           cwd=str(root), check=False,
                            capture_output=True, text=True,
                            encoding="utf-8", errors="replace",
                            timeout=timeout)
@@ -102,6 +104,23 @@ def _git_raw(root: Path, args: list[str], timeout: int = 60) -> str:
             ((p.stdout or "") + (p.stderr or "")).strip()
             or f"git exited {p.returncode}")
     return p.stdout or ""
+
+
+def _git_bytes(root: Path, args: list[str], timeout: int = 60) -> bytes:
+    """Binary `_git_raw` preserving exact CRLF and non-ASCII patch bytes."""
+    if not shutil.which("git"):
+        raise WorktreeError("git is not installed or not on PATH")
+    try:
+        p = subprocess.run(["git", "-c", "core.quotepath=false", *args],
+                           cwd=str(root), check=False,
+                           capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise WorktreeError(f"git failed: {e}") from e
+    if p.returncode != 0:
+        out = ((p.stdout or b"").decode("utf-8", "replace")
+               + (p.stderr or b"").decode("utf-8", "replace")).strip()
+        raise WorktreeError(out or f"git exited {p.returncode}")
+    return p.stdout or b""
 
 
 def _root(root) -> Path:
@@ -151,7 +170,7 @@ def create(root, name: str, base: str = "HEAD",
     if (dest / ".git").exists():
         return dest
 
-    carried_diff = ""
+    carried_diff = b""
     carried_untracked: list[str] = []
     if policy != "ignore" and is_dirty(root):
         files = dirty_files(root)
@@ -162,7 +181,7 @@ def create(root, name: str, base: str = "HEAD",
                 + ", ".join(files[:20])
                 + (f" (+{len(files) - 20} more)" if len(files) > 20 else ""))
         if policy == "carry_over":
-            carried_diff = _git_raw(root, ["diff", "HEAD"])
+            carried_diff = _git_bytes(root, ["diff", "--binary", "HEAD"])
             carried_untracked = _untracked_files(root)
         else:                          # stash
             _git(root, ["stash", "push", "-u", "-m",
@@ -348,18 +367,19 @@ def _untracked_files(root: Path) -> list[str]:
     return [ln for ln in out.splitlines() if ln.strip()]
 
 
-def _apply_patch(dest: Path, diff: str) -> None:
-    """Apply a tracked diff (via stdin, preserving line endings) in `dest`."""
-    if not diff.strip():
+def _apply_patch(dest: Path, diff: str | bytes) -> None:
+    """Apply a tracked diff (via stdin in binary mode, preserving CRLF and
+    non-ASCII paths) in `dest`."""
+    raw = diff if isinstance(diff, bytes) else (diff or "").encode("utf-8")
+    if not raw.strip():
         return
     p = subprocess.run(
-        ["git", "apply", "--whitespace=nowarn"],
-        cwd=str(dest), input=diff, capture_output=True, text=True,
-        encoding="utf-8", errors="replace", timeout=60)
+        ["git", "-c", "core.quotepath=false", "apply", "--whitespace=nowarn"],
+        cwd=str(dest), input=raw, capture_output=True, timeout=60)
     if p.returncode != 0:
-        raise WorktreeError(
-            ((p.stdout or "") + (p.stderr or "")).strip()
-            or f"git apply exited {p.returncode}")
+        err = ((p.stdout or b"").decode("utf-8", "replace")
+               + (p.stderr or b"").decode("utf-8", "replace")).strip()
+        raise WorktreeError(err or f"git apply exited {p.returncode}")
 
 
 def _cleanup_partial(root: Path, dest: Path, branch: str) -> None:
@@ -431,7 +451,7 @@ def create_session_worktree(
         raise WorktreeError("worktree name is empty")
     policy = str(dirty_policy or "refuse").strip().lower()
 
-    carried_diff = ""
+    carried_diff = b""
     carried_untracked: list[str] = []
     stash_ref = ""
     carried = False
@@ -445,7 +465,7 @@ def create_session_worktree(
                 + (f" (+{len(files) - 20} more)" if len(files) > 20 else ""))
         if policy == "carry_over":
             carried = True
-            carried_diff = _git_raw(repo, ["diff", "HEAD"])
+            carried_diff = _git_bytes(repo, ["diff", "--binary", "HEAD"])
             carried_untracked = _untracked_files(repo)
         elif policy == "stash":
             stash_ref = _git(

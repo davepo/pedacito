@@ -1764,13 +1764,15 @@ def _single_daemon_action(server: dict, action: str,
                           model: str) -> tuple[bool, str, str]:
     """vLLM / MLX-LM: one model per process, no native load/unload API.
 
-    A clean no-op with a reason, so cross-server eviction and the GUI/TUI
-    never invent an endpoint for these runtimes. A configured ``unload_cmd``
-    still runs through the normal hook fallback when one is set."""
+    A clean no-op with a reason when no lifecycle hook is configured, so
+    cross-server eviction and the GUI/TUI never invent an endpoint for these
+    runtimes. When ``load_cmd`` / ``unload_cmd`` is set, return ``ok=False`` so
+    ``_server_action`` executes the configured hook instead of shadowing it."""
     kind = _kind_for("", str(server.get("kind") or server.get("provider")
                              or ""), str(server.get("base_url") or ""))
     label = {"vllm": "vLLM", "mlx-lm": "MLX-LM"}.get(kind, kind or "daemon")
-    return (True, "none",
+    has_hook = bool(str(server.get(f"{action}_cmd") or "").strip())
+    return (not has_hook, "none",
             f"{label} serves a single model per process and has no "
             f"{action} API; stop the process to release it")
 
@@ -1826,12 +1828,13 @@ def _server_action(server, action: str, model: str, config) -> dict:
         ok, method, detail = _single_daemon_action(server, action, model)
     else:
         ok, method, detail = _generic_action(server, action, model)
-    hook = str(server.get(f"{action}_cmd") or "")
-    if not ok and hook:
+    hook = str(server.get(f"{action}_cmd") or "").strip()
+    if hook and (not ok or kind in _single_daemon_kinds()):
         hook_ok, hook_detail = _run_hook(hook, server, model, config)
         if hook_ok:
             ok, method, detail = True, f"command {action}_cmd", hook_detail
         else:
+            ok = False
             detail = f"{detail}; {action}_cmd failed: {hook_detail}"
     return {
         "ok": bool(ok),

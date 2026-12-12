@@ -13,7 +13,9 @@ LF text, and writes restore the original style.
 
 from __future__ import annotations
 
+import difflib
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -51,43 +53,155 @@ def _os_replace(src: str | os.PathLike, dst: str | os.PathLike) -> None:
     os.replace(src, dst)   # final attempt; a real error propagates
 
 
+_BOM_FOR_ENCODING = {
+    "utf-8": b"\xef\xbb\xbf",
+    "utf-16-le": b"\xff\xfe",
+    "utf-16-be": b"\xfe\xff",
+}
+_EOL_RE = re.compile(r"\r\n|\n|\r")
+
+
+def _has_nul_code_unit(payload: bytes) -> bool:
+    return any(payload[i] == 0 and payload[i + 1] == 0
+               for i in range(0, len(payload) - 1, 2))
+
+
+def _is_plausible_utf16(payload: bytes, *, little_endian: bool) -> bool:
+    if len(payload) % 2 != 0:
+        return False
+    if _has_nul_code_unit(payload):
+        return False
+    if not payload:
+        return True
+    if little_endian:
+        low_zeros = payload[0::2].count(0)
+        high_zeros = payload[1::2].count(0)
+        if low_zeros > 0 and high_zeros == 0 and payload[0] == 0 and all(
+                b in (9, 10, 13) or 32 <= b < 127 for b in payload[1:]):
+            return False
+    else:
+        high_zeros = payload[0::2].count(0)
+        low_zeros = payload[1::2].count(0)
+        if low_zeros > 0 and high_zeros == 0 and all(
+                b in (9, 10, 13) or 32 <= b < 127 or b == 0 for b in payload):
+            return False
+    return True
+
+
+def _detect_bom_encoding(raw: bytes) -> tuple[str, bool, bytes]:
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return "utf-8", True, raw[3:]
+    if raw.startswith(b"\xff\xfe") and not raw.startswith(b"\xff\xfe\x00\x00"):
+        payload = raw[2:]
+        if _is_plausible_utf16(payload, little_endian=True):
+            return "utf-16-le", True, payload
+        return "utf-8", False, raw
+    if raw.startswith(b"\xfe\xff"):
+        payload = raw[2:]
+        if _is_plausible_utf16(payload, little_endian=False):
+            return "utf-16-be", True, payload
+        return "utf-8", False, raw
+    return "utf-8", False, raw
+
+
+def _split_lines_with_eols(text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    lines: list[str] = []
+    eols: list[str] = []
+    pos = 0
+    for m in _EOL_RE.finditer(text):
+        lines.append(text[pos:m.start()])
+        eols.append(m.group(0))
+        pos = m.end()
+    lines.append(text[pos:])
+    eols.append("")
+    return tuple(lines), tuple(eols)
+
+
+def _apply_mixed_eols(text: str, style: TextStyle) -> str:
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    new_lines = norm.split("\n")
+    orig_lines = style._orig_lines
+    orig_eols = style._orig_eols
+    if orig_lines is None or orig_eols is None:
+        return norm.replace("\n", style.newline) if style.newline != "\n" else norm
+    sm = difflib.SequenceMatcher(None, orig_lines, new_lines, autojunk=False)
+    out_parts: list[str] = []
+    last_idx = len(new_lines) - 1
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for offset in range(j2 - j1):
+                j = j1 + offset
+                i = i1 + offset
+                out_parts.append(new_lines[j])
+                if j < last_idx:
+                    out_parts.append(orig_eols[i] or style.newline)
+        elif tag == "replace":
+            for offset in range(j2 - j1):
+                j = j1 + offset
+                i = i1 + offset
+                out_parts.append(new_lines[j])
+                if j < last_idx:
+                    eol = orig_eols[i] if i < i2 and orig_eols[i] else style.newline
+                    out_parts.append(eol)
+        elif tag == "insert":
+            for j in range(j1, j2):
+                out_parts.append(new_lines[j])
+                if j < last_idx:
+                    out_parts.append(style.newline)
+    return "".join(out_parts)
+
+
 class TextStyle:
-    """Records a file's line-ending convention and BOM presence."""
+    """Records a file's line-ending convention, BOM presence, and encoding."""
 
-    __slots__ = ("bom", "newline")
+    __slots__ = ("bom", "newline", "encoding", "_orig_lines", "_orig_eols")
 
-    def __init__(self, newline: str = "\n", bom: bool = False):
+    def __init__(self, newline: str = "\n", bom: bool = False,
+                 encoding: str = "utf-8",
+                 _orig_lines: tuple[str, ...] | None = None,
+                 _orig_eols: tuple[str, ...] | None = None):
         self.newline = newline      # "\n", "\r\n" or "\r"
-        self.bom = bom              # a UTF-8 byte-order mark led the file
+        self.bom = bom              # a BOM led the file
+        self.encoding = encoding    # "utf-8", "utf-16-le", or "utf-16-be"
+        self._orig_lines = _orig_lines
+        self._orig_eols = _orig_eols
 
     def __repr__(self) -> str:
         nl = {"\r\n": "CRLF", "\n": "LF", "\r": "CR"}.get(self.newline, repr(self.newline))
-        return f"<{nl}{' +BOM' if self.bom else ''}>"
+        enc = f" {self.encoding}" if self.encoding != "utf-8" else ""
+        return f"<{nl}{' +BOM' if self.bom else ''}{enc}>"
 
 
 def detect(raw: bytes) -> TextStyle:
-    """Inspect raw file bytes and return their line-ending style and BOM flag."""
-    crlf = raw.count(b"\r\n")
-    lf = raw.count(b"\n") - crlf
-    cr = raw.count(b"\r") - crlf
+    """Inspect raw file bytes and return their line-ending style, BOM, and encoding."""
+    encoding, bom, payload = _detect_bom_encoding(raw)
+    decoded = payload.decode(encoding, "replace")
+    orig_lines, orig_eols = _split_lines_with_eols(decoded)
+    crlf = orig_eols.count("\r\n")
+    lf = orig_eols.count("\n")
+    cr = orig_eols.count("\r")
     if crlf and crlf >= lf and crlf >= cr:
         nl = "\r\n"
     elif cr and cr > lf:
         nl = "\r"
     else:
         nl = "\n"
-    return TextStyle(nl, raw.startswith(b"\xef\xbb\xbf"))
+    distinct_eols = {e for e in orig_eols if e}
+    if len(distinct_eols) > 1:
+        return TextStyle(nl, bom, encoding=encoding,
+                         _orig_lines=orig_lines, _orig_eols=orig_eols)
+    return TextStyle(nl, bom, encoding=encoding)
 
 
 def read(path: Path, errors: str = "replace") -> tuple[str, TextStyle]:
     """Read a file and return (text normalised to LF, its original style)."""
     raw = Path(path).read_bytes()
     style = detect(raw)
-    text = raw.decode("utf-8", errors)
+    _enc, _bom, payload = _detect_bom_encoding(raw)
+    text = payload.decode(style.encoding, errors)
     if text.startswith(BOM):
         text = text[1:]
-    if style.newline != "\n":
-        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     return text, style
 
 
@@ -101,8 +215,10 @@ def read_lines(path: Path) -> list[str]:
     return read_text(path).split("\n")
 
 
-# Bounded LRU keyed by (path, mtime_ns, size) for the scan-heavy paths (grep
-# sweeps, call-site peeks) that re-read the same files step after step.
+# Bounded LRU keyed by (normcase(path), st_dev, st_ino, mtime_ns, size) for
+# scan-heavy paths (grep sweeps, call-site peeks) that re-read the same files
+# step after step. Including (st_dev, st_ino) ensures case-sensitive names
+# (`Foo` vs `foo`) never collide even across mixed-sensitivity volumes.
 # Callers that must see the newest bytes (tool_read, the edit path) use
 # read_lines() directly.
 _LINE_CACHE: OrderedDict[tuple, tuple[list[str], int]] = OrderedDict()
@@ -120,7 +236,13 @@ def read_lines_cached(path: Path) -> list[str]:
         st = p.stat()
     except OSError:
         return read_lines(p)          # let the caller see the real error
-    key = (str(p), st.st_mtime_ns, st.st_size)
+    key = (
+        os.path.normcase(str(p)),
+        getattr(st, "st_dev", 0),
+        getattr(st, "st_ino", 0),
+        st.st_mtime_ns,
+        st.st_size,
+    )
     with _LINE_CACHE_LOCK:
         hit = _LINE_CACHE.get(key)
         if hit is not None:
@@ -199,12 +321,17 @@ def write(path: Path, text: str, style: TextStyle | None = None, *,
     `follow_symlinks` is forwarded to `write_bytes` (default: replace a
     symlink itself rather than writing through it)."""
     style = style or TextStyle()
-    out = text
-    if style.newline != "\n":
-        out = out.replace("\n", style.newline)
-    data = out.encode("utf-8")
+    if getattr(style, "_orig_lines", None) is not None \
+            and getattr(style, "_orig_eols", None) is not None:
+        out = _apply_mixed_eols(text, style)
+    else:
+        out = text
+        if style.newline != "\n":
+            out = out.replace("\n", style.newline)
+    enc = getattr(style, "encoding", "utf-8") or "utf-8"
+    data = out.encode(enc)
     if style.bom:
-        data = b"\xef\xbb\xbf" + data
+        data = _BOM_FOR_ENCODING.get(enc, b"\xef\xbb\xbf") + data
     write_bytes(path, data, follow_symlinks=follow_symlinks)
 
 
