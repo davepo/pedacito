@@ -59,8 +59,17 @@ STATIC = Path(__file__).parent / "static"
 MAX_BODY = 60 * 1024 * 1024
 MAX_VIEW_BYTES = 600_000
 MAX_PREVIEW_ASSET_BYTES = 25 * 1024 * 1024
+MAX_LARGE_PREVIEW_ASSET_BYTES = 256 * 1024 * 1024
+PREVIEW_STREAM_CHUNK_BYTES = 256 * 1024
 MAX_SCAN_FILES = 4000          # workspace scan cap for the Files tab
 MAX_BACKUPS = 20
+
+# Approved preview build asset extensions (e.g. WebAssembly modules & game/web
+# engine asset packs) allowed to stream past MAX_PREVIEW_ASSET_BYTES up to
+# MAX_LARGE_PREVIEW_ASSET_BYTES in bounded chunks without buffering whole files.
+LARGE_PREVIEW_ASSET_EXTS = frozenset({
+    ".wasm", ".pck", ".data", ".unityweb", ".pak", ".mem", ".bundle", ".assets",
+})
 
 # Explicit allowlist of served types (everything under STATIC/ is still
 # directory-contained below). vendor.js is the vendored preact+htm bundle and
@@ -69,7 +78,7 @@ STATIC_TYPES = {".html": "text/html", ".css": "text/css",
                 ".js": "application/javascript", ".mjs": "application/javascript",
                 ".json": "application/json", ".svg": "image/svg+xml",
                 ".woff2": "font/woff2", ".png": "image/png",
-                ".ico": "image/x-icon",
+                ".ico": "image/x-icon", ".wasm": "application/wasm",
                 ".webmanifest": "application/manifest+json"}
 
 # Read-only project assets served under /preview/* that receive safe CORS/CORP
@@ -78,6 +87,7 @@ STATIC_TYPES = {".html": "text/html", ".css": "text/css",
 PREVIEW_ASSET_CORS_EXTS = frozenset({
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg",
     ".js", ".mjs", ".css", ".json", ".wav", ".mp3", ".ogg",
+    ".wasm", ".pck", ".data",
 })
 
 CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -89,12 +99,13 @@ CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; "
 # allow-scripts allow-forms allow-modals;` (no `allow-same-origin`), so a
 # previewed page runs in an opaque origin even when opened in a new tab. Its
 # CSP is separate from the app's own: inline scripts still work (static pages
-# keep them inline) but eval is refused. A POST from the sandbox arrives with
+# keep them inline) and `'wasm-unsafe-eval'` enables WebAssembly execution
+# without allowing JS `eval()`. A POST from the sandbox arrives with
 # `Origin: null`, which `security.post_origin_allowed` rejects.
 PREVIEW_CSP = ("sandbox allow-scripts allow-forms allow-modals; "
                "default-src 'self' data: blob:; "
                "style-src 'self' 'unsafe-inline'; "
-               "script-src 'self' 'unsafe-inline'; "
+               "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
                "img-src 'self' data: blob:; "
                "media-src 'self' data: blob:; "
                "connect-src 'self' data: blob:; "
@@ -586,6 +597,24 @@ class _Handler(BaseHTTPRequestHandler):
         same `Origin: null` CORS answer as /preview/ to load cleanly."""
         self._serve_project_asset(rel, opaque_cors=True)
 
+    def _send_preview_headers(self, ctype: str, length: int, ext: str, *,
+                              opaque_cors: bool = False,
+                              preview_asset_cors: bool = False) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Content-Security-Policy", PREVIEW_CSP)
+        if opaque_cors:
+            self.send_header("Vary", "Origin")
+            if (self.headers.get("Origin") or "") == "null":
+                self.send_header("Access-Control-Allow-Origin", "null")
+                if preview_asset_cors and ext in PREVIEW_ASSET_CORS_EXTS:
+                    self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
+        self.end_headers()
+
     def _serve_project_asset(self, rel: str, opaque_cors: bool = False,
                              preview_asset_cors: bool = False) -> None:
         root = STATE.root
@@ -606,43 +635,67 @@ class _Handler(BaseHTTPRequestHandler):
         if security.is_sensitive_path(p):
             self._send(403, b"sensitive file", "text/plain")
             return
-        ctype = (STATIC_TYPES.get(p.suffix.lower())
+        ext = p.suffix.lower()
+        ctype = (STATIC_TYPES.get(ext)
                  or mimetypes.guess_type(p.name)[0]
                  or "application/octet-stream")
-        if ctype.startswith("text/") or ctype.endswith("javascript") \
-                or ctype in ("image/svg+xml", "application/json",
-                             "application/wasm"):
+        if ext == ".wasm" or ctype == "application/wasm":
+            # Exact application/wasm MIME without a charset parameter.
+            ctype = "application/wasm"
+        elif ctype.startswith("text/") or ctype.endswith("javascript") \
+                or ctype in ("image/svg+xml", "application/json"):
             ctype += "; charset=utf-8"
+        limit = (MAX_LARGE_PREVIEW_ASSET_BYTES
+                 if (opaque_cors and ext in LARGE_PREVIEW_ASSET_EXTS)
+                 else MAX_PREVIEW_ASSET_BYTES)
         try:
-            if p.stat().st_size > MAX_PREVIEW_ASSET_BYTES:
-                self._send(413, b"file too large", "text/plain")
-                return
-            with p.open("rb") as fh:
-                data = fh.read(MAX_PREVIEW_ASSET_BYTES + 1)
+            fh = p.open("rb")
         except OSError:
             self._send(404, b"not found", "text/plain")
             return
-        if len(data) > MAX_PREVIEW_ASSET_BYTES:
-            self._send(413, b"file too large", "text/plain")
-            return
-        if opaque_cors and ctype.startswith("text/html"):
-            data = _with_storage_shim(data)
         try:
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-Frame-Options", "SAMEORIGIN")
-            self.send_header("Content-Security-Policy", PREVIEW_CSP)
-            if opaque_cors:
-                self.send_header("Vary", "Origin")
-                if (self.headers.get("Origin") or "") == "null":
-                    self.send_header("Access-Control-Allow-Origin", "null")
-                    if preview_asset_cors and p.suffix.lower() in PREVIEW_ASSET_CORS_EXTS:
-                        self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
-            self.end_headers()
-            self.wfile.write(data)
+            with fh:
+                try:
+                    st_size = os.fstat(fh.fileno()).st_size
+                except OSError:
+                    self._send(404, b"not found", "text/plain")
+                    return
+                if st_size > limit:
+                    self._send(413, b"file too large", "text/plain")
+                    return
+                if opaque_cors and ctype.startswith("text/html"):
+                    try:
+                        data = fh.read(MAX_PREVIEW_ASSET_BYTES + 1)
+                    except OSError:
+                        self._send(404, b"not found", "text/plain")
+                        return
+                    if len(data) > MAX_PREVIEW_ASSET_BYTES:
+                        self._send(413, b"file too large", "text/plain")
+                        return
+                    notice_fn = globals().get("with_preview_notices")
+                    if callable(notice_fn):
+                        data = notice_fn(data, lang=STATE.user_language())
+                    data = _with_storage_shim(data)
+                    self._send_preview_headers(
+                        ctype, len(data), ext,
+                        opaque_cors=opaque_cors,
+                        preview_asset_cors=preview_asset_cors)
+                    self.wfile.write(data)
+                    return
+                self._send_preview_headers(
+                    ctype, st_size, ext,
+                    opaque_cors=opaque_cors,
+                    preview_asset_cors=preview_asset_cors)
+                remaining = st_size
+                while remaining > 0:
+                    try:
+                        chunk = fh.read(min(PREVIEW_STREAM_CHUNK_BYTES, remaining))
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
         except _CLIENT_DISCONNECT:
             return
 

@@ -110,19 +110,225 @@ def _runner_exec(q, body):
         return 400, {"ok": False, "detail": str(e)}
     return 200, result
 
+_PREVIEW_INSPECT_MAX_BYTES = 512 * 1024
+_PREVIEW_INSPECT_MAX_FILES = 100
+_PREVIEW_STORAGE_RE = re.compile(
+    r"\b(?:localStorage|sessionStorage|indexedDB|document\.cookie)\b|<form\b",
+    re.IGNORECASE,
+)
+_HTML_BODY_OPEN_RE = re.compile(rb"<body\b[^>]*>", re.IGNORECASE)
+_HTML_BODY_CLOSE_RE = re.compile(rb"</body>", re.IGNORECASE)
+
+
+def _sandbox_storage_notice(lang: str = "en") -> str:
+    norm = i18n.normalize_lang(lang or "en")
+    if norm == "es":
+        return (
+            "Almacenamiento temporal del entorno aislado: los datos del "
+            "navegador (localStorage, sessionStorage, cookies) en esta vista "
+            "previa son efímeros y solo en memoria; recargar o cerrar la vista "
+            "no conserva almacenamiento duradero de producción."
+        )
+    return (
+        "Temporary sandbox storage: browser storage (localStorage, "
+        "sessionStorage, cookies) in this preview is ephemeral and in-memory "
+        "only — refreshing or closing does not persist durable production "
+        "storage."
+    )
+
+
+def _cdn_blocked_notice(urls: list[str], lang: str = "en") -> str:
+    norm = i18n.normalize_lang(lang or "en")
+    shown = ", ".join(urls[:4])
+    if len(urls) > 4:
+        shown += f" (+{len(urls) - 4})"
+    if norm == "es":
+        return (
+            f"El entorno aislado de vista previa sin conexión bloqueó "
+            f"dependencias externas de CDN ({shown}). Usa archivos locales del "
+            f"proyecto."
+        )
+    return (
+        f"Offline preview sandbox blocked external CDN dependency ({shown}). "
+        f"Bundle or serve local project assets instead."
+    )
+
+
+def _is_external_cdn_url(raw_url: str) -> bool:
+    url = str(raw_url or "").strip()
+    if not url:
+        return False
+    low = url.lower()
+    if low.startswith(("http://", "https://")):
+        parsed = urlparse(url)
+    elif url.startswith("//") and not url.startswith("///"):
+        parsed = urlparse("https:" + url)
+    else:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False
+    return host not in ("127.0.0.1", "localhost", "::1")
+
+
+def inspect_preview_html(source: bytes | str, lang: str = "en") -> dict:
+    """Inspect a previewed HTML page for blocked external CDN dependencies
+    (W070) and browser-storage/form usage requiring temporary sandbox
+    disclosure (W099)."""
+    from html.parser import HTMLParser
+
+    text = (
+        source.decode("utf-8", errors="replace")
+        if isinstance(source, (bytes, bytearray))
+        else str(source or "")
+    )
+    blocked_cdns: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    class _TagScanner(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+
+        def handle_starttag(self, tag, attrs):
+            t = str(tag or "").lower()
+            if t not in ("script", "link"):
+                return
+            attr_map = {str(k or "").lower(): (str(v or "").strip() if v is not None else "")
+                        for k, v in attrs}
+            attr_name = "src" if t == "script" else "href"
+            url = attr_map.get(attr_name, "")
+            if not _is_external_cdn_url(url):
+                return
+            key = (t, url)
+            if key in seen:
+                return
+            seen.add(key)
+            entry = {"tag": t, "attr": attr_name, "url": url}
+            if t == "link" and attr_map.get("rel"):
+                entry["rel"] = attr_map["rel"]
+            blocked_cdns.append(entry)
+
+    try:
+        _TagScanner().feed(text)
+        _TagScanner().close()
+    except Exception:
+        pass
+
+    uses_storage = bool(_PREVIEW_STORAGE_RE.search(text))
+    storage_notice = _sandbox_storage_notice(lang)
+    notices: list[dict] = []
+    if blocked_cdns:
+        urls = [item["url"] for item in blocked_cdns]
+        notices.append({
+            "code": "W070",
+            "kind": "blocked_cdn",
+            "urls": urls,
+            "message": _cdn_blocked_notice(urls, lang),
+        })
+    if uses_storage:
+        notices.append({
+            "code": "W099",
+            "kind": "temporary_storage",
+            "message": storage_notice,
+        })
+    return {
+        "blocked_cdns": blocked_cdns,
+        "uses_storage": uses_storage,
+        "storage_notice": storage_notice,
+        "notices": notices,
+    }
+
+
+def with_preview_notices(data: bytes, lang: str = "en") -> bytes:
+    """Inject a non-intrusive offline sandbox notice banner into previewed HTML
+    when external CDN dependencies are blocked (W070) or browser storage/forms
+    are present (W099). Pages with neither are returned untouched."""
+    import html as html_mod
+
+    info = inspect_preview_html(data, lang=lang)
+    notices = info.get("notices") or []
+    if not notices:
+        return data
+    codes = ",".join(str(n["code"]) for n in notices)
+    parts = [html_mod.escape(str(n["message"])) for n in notices]
+    norm = i18n.normalize_lang(lang or "en")
+    dismiss_label = "Cerrar aviso" if norm == "es" else "Dismiss"
+    banner = (
+        f'<div id="pedacito-preview-notice" data-pedacito-preview-notice="true" '
+        f'data-notice-codes="{html_mod.escape(codes, quote=True)}" role="status" '
+        f'style="position:sticky;top:0;z-index:2147483647;'
+        f'font-family:system-ui,-apple-system,sans-serif;font-size:12px;'
+        f'line-height:1.4;padding:6px 10px;background:#fef3c7;color:#78350f;'
+        f'border-bottom:1px solid #f59e0b;display:flex;gap:8px;'
+        f'align-items:center;justify-content:space-between;">'
+        f'<span>{" ".join(parts)}</span>'
+        f'<button type="button" aria-label="{html_mod.escape(dismiss_label, quote=True)}" '
+        f'onclick="var p=this.parentNode;if(p&&p.parentNode)p.parentNode.removeChild(p);" '
+        f'style="background:transparent;border:1px solid #d97706;color:#78350f;'
+        f'border-radius:4px;padding:1px 6px;cursor:pointer;font-size:11px;">'
+        f'{html_mod.escape(dismiss_label)}</button></div>'
+    ).encode("utf-8")
+    body_open = _HTML_BODY_OPEN_RE.search(data)
+    if body_open:
+        return data[:body_open.end()] + banner + data[body_open.end():]
+    body_close = _HTML_BODY_CLOSE_RE.search(data)
+    if body_close:
+        return data[:body_close.start()] + banner + data[body_close.start():]
+    return data + banner
+
+
 @get("/api/preview")
 def _preview_list(q, body=None):
     """The HTML pages the Live Preview tab can frame ([] when no project is
     open). Reuses the Files-tab listing so newly written pages show up too."""
-    if STATE.root is None:
-        return 200, {"files": []}
+    try:
+        lang = STATE.user_language()
+    except Exception:
+        lang = "en"
+    storage_notice = _sandbox_storage_notice(lang)
+    root = STATE.root
+    if root is None:
+        return 200, {
+            "files": [],
+            "blocked_cdns": {},
+            "storage_pages": [],
+            "notices": {},
+            "sandbox_storage_notice": storage_notice,
+        }
     try:
         listing = project_files()
     except Exception:
         listing = {"files": []}
-    files = [f for f in listing.get("files", [])
-             if str(f).lower().endswith((".html", ".htm"))]
-    return 200, {"files": sorted(files)}
+    files = sorted(
+        f for f in listing.get("files", [])
+        if str(f).lower().endswith((".html", ".htm"))
+    )
+    blocked_cdns: dict[str, list[dict[str, str]]] = {}
+    storage_pages: list[str] = []
+    notices: dict[str, list[dict]] = {}
+    for rel in files[:_PREVIEW_INSPECT_MAX_FILES]:
+        p = _within(root, rel)
+        if p is None or not p.is_file() or security.is_sensitive_path(p):
+            continue
+        try:
+            with p.open("rb") as fh:
+                raw = fh.read(_PREVIEW_INSPECT_MAX_BYTES)
+        except OSError:
+            continue
+        info = inspect_preview_html(raw, lang=lang)
+        if info["blocked_cdns"]:
+            blocked_cdns[rel] = info["blocked_cdns"]
+        if info["uses_storage"]:
+            storage_pages.append(rel)
+        if info["notices"]:
+            notices[rel] = info["notices"]
+    return 200, {
+        "files": files,
+        "blocked_cdns": blocked_cdns,
+        "storage_pages": storage_pages,
+        "notices": notices,
+        "sandbox_storage_notice": storage_notice,
+    }
 
 @get("/api/fs")
 def _fs(q, body=None):
