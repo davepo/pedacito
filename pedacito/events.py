@@ -818,21 +818,26 @@ def prune(root, keep: int, current: Path | None = None) -> int:
     return removed
 
 
-def load(root, limit_files: int = 5) -> list[dict]:
+def load(root, limit_files: int = 5, max_events: int = 20000) -> list[dict]:
     """Events from the newest `limit_files` files, oldest first (for eval
-    reports and `config --cost`)."""
+    reports and `config --cost`), bounded to `max_events` records."""
     d = Path(root) / ".pedacito" / EVENT_DIR
     if not d.is_dir():
         return []
     out: list[dict] = []
+    cap = max(1, int(max_events or 20000))
     for p in sorted(d.glob("*.jsonl"), key=lambda p: p.name)[-limit_files:]:
         try:
-            for line in p.read_text(encoding="utf-8").splitlines():
-                if line.strip():
+            with p.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
                     try:
                         out.append(json.loads(line))
                     except ValueError:
-                        pass
+                        continue
+                    if len(out) >= cap:
+                        return out
         except OSError:
             continue
     return out

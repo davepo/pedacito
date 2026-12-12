@@ -181,18 +181,21 @@ _EXCLUDED_PAYLOAD = {"seq", "t", "kind", "category", "session_id"}
 def _read_events(path: Path) -> list[dict]:
     out: list[dict] = []
     try:
-        text = fileio.read_text(path, errors="replace")
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh):
+                if idx >= _MAX_EVENTS_PER_FILE:
+                    break
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    # Tolerate incomplete final record on mid-write rotation (W088).
+                    continue
+                if isinstance(rec, dict):
+                    out.append(rec)
     except OSError:
         return out
-    for line in text.splitlines()[:_MAX_EVENTS_PER_FILE]:
-        if not line.strip():
-            continue
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(rec, dict):
-            out.append(rec)
     return out
 
 
@@ -526,6 +529,11 @@ def _build_spans(events, result, run_key: str, meta: dict | None,
         start_ms = round((_as_float(ev.get("t")) - base_t) * 1000.0, 3)
         children.append((ev, kind, name, start_ms))
 
+    # Reserve one slot each for the root turn span and the autopsy span, then
+    # cap only the middle (event-derived) spans BEFORE running secret redaction.
+    child_cap = max(0, MAX_SPANS - 2)
+    children = children[:child_cap]
+
     child_spans: list[TraceSpan] = []
     # WP-9009: a real incrementing `turn_index` per LLM turn (each `call` /
     # `llm_start` opens a new turn), instead of hardcoding every span to 0.
@@ -561,11 +569,7 @@ def _build_spans(events, result, run_key: str, meta: dict | None,
             payload=_span_payload(ev),
         ))
 
-    # Reserve one slot each for the root turn span and the autopsy span, then
-    # cap only the middle (event-derived) spans so both bookends always survive
-    # a run that exceeds MAX_SPANS.
-    child_cap = max(0, MAX_SPANS - 2)
-    spans = [root] + child_spans[:child_cap]
+    spans = [root] + child_spans
     spans.append(_autopsy_span(result, run_key, root_id, len(spans), total_ms))
     return spans
 

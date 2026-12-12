@@ -1326,6 +1326,13 @@ def _match_score(query: str, text: str) -> float:
         pos += 1
     else:
         return 34.0
+    # Prefilter before SequenceMatcher: ratio >= 0.55 is impossible if
+    # length ratio or character-set overlap is below threshold.
+    lq, lt = len(q), len(t)
+    if (2 * min(lq, lt)) / (lq + lt) < 0.55:
+        return 0.0
+    if (2 * len(set(q) & set(t))) / (lq + lt) < 0.30:
+        return 0.0
     ratio = difflib.SequenceMatcher(None, q, t).ratio()
     return ratio * 40.0 if ratio >= 0.55 else 0.0
 
@@ -1342,7 +1349,10 @@ def suggest_context(index_or_root, query: str = "", limit: int = 20) -> list[dic
         limit = max(1, min(50, int(limit or 20)))
     except (TypeError, ValueError):
         limit = 20
-    files = _workspace_files(root, index)
+    if index is not None and getattr(index, "files", None):
+        files = sorted(index.files)
+    else:
+        files = _workspace_files(root, index)
 
     scored: list[tuple[float, int, dict]] = []
     for rel in files:

@@ -236,11 +236,63 @@ def _deps(q, body=None):
                  "extras": [deps_mod.status_to_dict(s)
                             for s in deps_mod.all_extras_status()]}
 
+_DEPS_LOCK = threading.Lock()
+_DEPS_STATE: dict = {
+    "running": False,
+    "name": "",
+    "argv": [],
+    "lines": [],
+    "ok": None,
+    "returncode": None,
+    "detail": "",
+    "started_at": 0.0,
+    "finished_at": 0.0,
+    "cancel": None,
+}
+
+
+def _deps_status_snapshot() -> dict:
+    with _DEPS_LOCK:
+        running = bool(_DEPS_STATE["running"])
+        started = float(_DEPS_STATE["started_at"] or 0.0)
+        lines = list(_DEPS_STATE["lines"])
+        return {
+            "ok": True,
+            "running": running,
+            "name": _DEPS_STATE["name"],
+            "argv": list(_DEPS_STATE["argv"]),
+            "lines": lines,
+            "output": "\n".join(lines),
+            "done": (not running) and started > 0.0,
+            "success": _DEPS_STATE["ok"],
+            "returncode": _DEPS_STATE["returncode"],
+            "detail": _DEPS_STATE["detail"],
+            "started_at": started,
+            "finished_at": float(_DEPS_STATE["finished_at"] or 0.0),
+        }
+
+
+@get("/api/deps/status")
+def _deps_status(q, body=None):
+    return 200, _deps_status_snapshot()
+
+
+@post("/api/deps/cancel")
+def _deps_cancel(q, body=None):
+    with _DEPS_LOCK:
+        running = bool(_DEPS_STATE["running"])
+        cancel = _DEPS_STATE.get("cancel")
+        if running and cancel is not None:
+            cancel.set()
+            return 200, {"ok": True, "cancelled": True}
+    return 200, {"ok": True, "cancelled": False}
+
+
 @post("/api/deps/install")
 def _deps_install(q, body=None):
-    """Install one extra. Confirmation-gated in the Settings dialog: the page
-    asks the user to confirm, then posts `{name, confirm: true}`. `dry_run`
-    returns the argv list without running it. Never runs a shell."""
+    """Install one extra asynchronously. Confirmation-gated in Settings:
+    the page asks the user to confirm, then posts `{name, confirm: true}`.
+    `dry_run` returns the argv list without running it. Never runs a shell."""
     from .. import deps as deps_mod
     body = body or {}
     name = str(body.get("name") or "").strip().lower()
@@ -251,9 +303,61 @@ def _deps_install(q, body=None):
     confirm = bool(body.get("confirm"))
     dry_run = bool(body.get("dry_run"))
     timeout_s = int(body.get("timeout_s") or 300) or 300
-    result = deps_mod.install_extra(name, confirm=confirm, dry_run=dry_run,
-                                    timeout_s=timeout_s)
-    return 200, {"ok": result["ok"], **result}
+    if dry_run or not confirm:
+        result = deps_mod.install_extra(name, confirm=confirm, dry_run=dry_run,
+                                        timeout_s=timeout_s)
+        return 200, {"ok": result["ok"], **result}
+
+    status = deps_mod.extra_status(name)
+    argv = list(status.install_argv)
+    cancel = threading.Event()
+    with _DEPS_LOCK:
+        if _DEPS_STATE["running"]:
+            return 409, {"ok": False,
+                         "detail": "An extra installation is already running."}
+        _DEPS_STATE.update({
+            "running": True,
+            "name": name,
+            "argv": argv,
+            "lines": [],
+            "ok": None,
+            "returncode": None,
+            "detail": "",
+            "started_at": time.time(),
+            "finished_at": 0.0,
+            "cancel": cancel,
+        })
+
+    def _on_line(line: str) -> None:
+        with _DEPS_LOCK:
+            _DEPS_STATE["lines"].append(str(line))
+            if len(_DEPS_STATE["lines"]) > 2000:
+                del _DEPS_STATE["lines"][:-2000]
+
+    def _worker() -> None:
+        code = 1
+        detail = ""
+        try:
+            code = update_mod.run_upgrade(
+                argv, on_line=_on_line,
+                timeout=float(timeout_s), cancel=cancel)
+            if code != 0:
+                detail = ("Installation cancelled." if cancel.is_set()
+                          else f"Install failed (exit {code}).")
+        except Exception as exc:
+            detail = str(exc)
+        finally:
+            with _DEPS_LOCK:
+                _DEPS_STATE["running"] = False
+                _DEPS_STATE["ok"] = (code == 0 and not cancel.is_set())
+                _DEPS_STATE["returncode"] = code
+                _DEPS_STATE["detail"] = detail
+                _DEPS_STATE["finished_at"] = time.time()
+                _DEPS_STATE["cancel"] = None
+
+    threading.Thread(target=_worker, daemon=True,
+                     name=f"deps-install-{name}").start()
+    return 200, {"ok": True, "started": True, "name": name, "argv": argv}
 
 UPDATE_RUN_TIMEOUT = 600.0
 

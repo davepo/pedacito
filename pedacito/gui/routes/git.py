@@ -8,10 +8,19 @@ from . import get, post
 from ._context import *  # noqa: F403
 
 def _git_status_payload(root: Path) -> dict:
-    status = gitops.status_hunks(root)
+    resolved = gitops._require_repo(root)
+    proc = gitops._git(resolved, "status", "--porcelain=v1", "-b")
+    if proc.returncode != 0:
+        raise gitops.GitOpsError(gitops._output(proc) or "`git status` failed.")
+    parsed = gitops._parse_status(proc.stdout or "")
+    dirty = bool(parsed["staged"] or parsed["unstaged"]
+                 or parsed["untracked"] or parsed["conflicts"])
     findings = gitops.scan_staged_secrets(root)
     return {
-        **status,
+        "ok": True,
+        "root": str(resolved),
+        **parsed,
+        "dirty": dirty,
         "findings": [finding.to_dict() for finding in findings],
         "has_secrets": bool(findings),
     }

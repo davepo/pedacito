@@ -1180,6 +1180,45 @@ function loadDeps(DEPS, render) {
   });
 }
 
+function pollDepsStatus(DEPS, render) {
+  if (DEPS._pollTimer) return;
+  const tick = () => {
+    PDC.api('/api/deps/status').then((st) => {
+      if (!st || !st.ok) return;
+      DEPS.lines = st.lines || [];
+      if (st.running) {
+        DEPS.installing = st.name || DEPS.installing || 'extra';
+        DEPS._pollTimer = setTimeout(tick, 500);
+        render();
+        return;
+      }
+      DEPS._pollTimer = null;
+      const wasInstalling = DEPS.installing;
+      DEPS.installing = '';
+      if (st.done && wasInstalling) {
+        if (st.success) {
+          DEPS.data = null;
+          loadDeps(DEPS, render);
+          PDC.toast('Installed \u201c' + (st.name || wasInstalling) + '\u201d.');
+        } else {
+          DEPS.err = st.detail || ('Install of \u201c' + (st.name || wasInstalling) + '\u201d failed.');
+        }
+      }
+      render();
+    }, () => {
+      DEPS._pollTimer = null;
+    });
+  };
+  tick();
+}
+
+function cancelExtra(DEPS, render) {
+  PDC.api('/api/deps/cancel', {}).then(() => {
+    DEPS.err = 'Cancelling\u2026';
+    render();
+  });
+}
+
 function installExtra(DEPS, name, render) {
   const status = DEPS.data.filter((s) => s.name === name)[0] || {};
   const argv = (status.install_argv || []).join(' ');
@@ -1189,8 +1228,12 @@ function installExtra(DEPS, name, render) {
     ' into the ' + (status.install_method || 'pip') + ' environment.',
     'Install', true).then((ok) => {
       if (!ok) return;
-      DEPS.installing = name; DEPS.err = ''; render();
+      DEPS.installing = name; DEPS.err = ''; DEPS.lines = []; render();
       PDC.api('/api/deps/install', { name, confirm: true }).then((j) => {
+        if (j && j.ok && j.started) {
+          pollDepsStatus(DEPS, render);
+          return;
+        }
         DEPS.installing = '';
         if (j && j.ok) { DEPS.data = null; loadDeps(DEPS, render); PDC.toast('Installed \u201c' + name + '\u201d.'); }
         else { DEPS.err = (j && (j.detail || j.error)) || ('Install of \u201c' + name + '\u201d failed.'); render(); }
@@ -1208,6 +1251,10 @@ function previewExtra(name) {
 
 function depsSection(DEPS, render) {
   if (!DEPS.loaded && !DEPS.busy) loadDeps(DEPS, render);
+  if (!DEPS.statusChecked) {
+    DEPS.statusChecked = true;
+    pollDepsStatus(DEPS, render);
+  }
   const extras = DEPS.data || [];
   const rows = extras.map((s) => {
     const installed = s.installed;
@@ -1239,6 +1286,14 @@ function depsSection(DEPS, render) {
           (extras[0] ? extras[0].install_method : 'pip') + ' with the command shown; nothing runs until you confirm.',
       })),
     h('div', { style: 'margin-top:8px' }, rows),
+    DEPS.installing
+      ? h('div', { style: 'margin-top:8px; display:flex; align-items:center; gap:8px' },
+          h('span', { class: 'small-text muted', text: 'Installing \u201c' + DEPS.installing + '\u201d\u2026' }),
+          h('button', { class: 'small', text: 'Cancel', onclick: () => cancelExtra(DEPS, render) }))
+      : null,
+    (DEPS.lines && DEPS.lines.length)
+      ? h('pre', { class: 'note-box mono small-text', style: 'max-height:180px; overflow:auto; margin-top:8px', text: DEPS.lines.join('\n') })
+      : null,
     DEPS.err ? h('div', { class: 'note-box err', text: DEPS.err }) : null);
 }
 

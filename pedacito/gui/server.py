@@ -284,6 +284,9 @@ def read_project_file(rel: str) -> dict:
             "truncated": truncated}
 
 
+_PROJECT_FILES_CACHE: dict[str, tuple[str, dict]] = {}
+
+
 def project_files() -> dict:
     """The FILES tab list: the index's files when one is loaded, unioned with
     a bounded workspace scan (honouring `.pedacitoignore`/`.gitignore`) so
@@ -297,6 +300,10 @@ def project_files() -> dict:
     out = {"sig": sig, "indexed": indexed, "files": indexed, "truncated": False}
     if root is None or not root.is_dir():
         return out
+    cache_key = str(root)
+    cached = _PROJECT_FILES_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig and len(cached[1].get("indexed", [])) == len(indexed):
+        return dict(cached[1])
     matcher = Matcher.from_files(root)
     if args is not None:
         matcher.extend(args.exclude or [])
@@ -322,7 +329,8 @@ def project_files() -> dict:
                 stop = True
                 break
     out["files"] = sorted(found)
-    return out
+    _PROJECT_FILES_CACHE[cache_key] = (sig, out)
+    return dict(out)
 
 
 def backup_snapshots() -> list:
@@ -430,6 +438,12 @@ for (_method, _path), _handler in _route_handlers.items():
         get(_path)(_handler)
     elif _method == "POST" and _path not in POST_ROUTES:
         post(_path)(_handler)
+
+from .routes import jobs as _jobs_routes  # noqa: E402
+if "/api/deps/status" not in GET_ROUTES:
+    get("/api/deps/status")(_jobs_routes._deps_status)
+if "/api/deps/cancel" not in POST_ROUTES:
+    post("/api/deps/cancel")(_jobs_routes._deps_cancel)
 
 
 # --- the handler ------------------------------------------------------------------

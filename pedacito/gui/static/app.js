@@ -803,8 +803,12 @@ function applyStatus(s) {
     }
   }
   if (!j && RT.lastJobId) {
-    collapseDone(); loadPlan(); loadReview(); loadFiles(); loadBackups();
-    loadPreview(true); loadRunnerTargets(true); loadCheckpoints(true);
+    collapseDone(); loadPlan(); loadReview();
+    if (S.ws.tab === 'files') loadFiles();
+    if (S.ws.tab === 'backups') loadBackups();
+    if (S.ws.tab === 'preview') loadPreview(true);
+    if (S.ws.tab === 'runner') loadRunnerTargets(true);
+    if (S.ws.tab === 'checkpoints') loadCheckpoints(true);
     if (S.ws.tab === 'prompt') loadPromptReport(true);
   }
   if (!j && S.ui.planGenerating && !S.ui.planGenFrom) {
