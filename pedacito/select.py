@@ -1114,7 +1114,9 @@ def _session_pin(raw_token: str, session_ref: str, root: Path | None
             if not global_db.exists():
                 continue
         try:
-            with session_store.SessionStore(base) as store:
+            # WP-9101: read-only open -- a session pin only reads, so it must
+            # never run DDL/migrations or create an empty sessions.db.
+            with session_store.SessionStore(base, read_only=True) as store:
                 rec = store.get_session(session_ref)
                 if rec is None:
                     continue

@@ -2478,9 +2478,8 @@ def _cmd_rename(args) -> int:
                 cfg = Config()
                 cfg.log_events = False
                 cfg.log_sessions = False
-                for rel in res["files_modified"]:
-                    index_mod.reindex_file(idx, rel, cfg, save=False)
-                idx.save()
+                # WP-9101: batched reindex + single incremental save_files().
+                index_mod.reindex_files(idx, res["files_modified"], cfg)
                 print(f"index refreshed in place: {len(res['files_modified'])} "
                       "file(s)")
         except Exception as e:                 # a stale index is not fatal
@@ -2619,14 +2618,18 @@ def _cmd_codemod(args) -> int:
             refresh = Config()
             refresh.log_events = False
             refresh.log_sessions = False
+            # WP-9101: batched reindex + single incremental save_files().
+            touched = []
             for rel in result.changed:
                 if (root / rel).is_file():
                     index_mod.reindex_file(live, rel, refresh, save=False)
+                    touched.append(rel)
                 else:
                     # move_file deletes its source; drop that entry instead
                     # of trying to re-index a path that no longer exists.
                     live.forget(rel)
-            live.save()
+                    touched.append(rel)
+            live.save_files(touched)
             print(i18n.t("cli.codemod.index_refreshed",
                          count=len(result.changed)))
     except Exception as exc:                 # a stale index is not fatal

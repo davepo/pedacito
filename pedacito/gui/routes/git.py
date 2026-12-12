@@ -123,7 +123,8 @@ def _reindex_after_restore(restored, deleted) -> None:
             idx = index_mod.reindex_file(idx, rel, cfg, save=False)
         for rel in deleted:
             idx.forget(rel)
-        idx.save()
+        # WP-9101: batched incremental persistence (never a full rewrite).
+        idx.save_files(list(restored) + list(deleted))
         with STATE.lock:
             STATE.idx = idx
             STATE.index_gen += 1

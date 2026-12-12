@@ -3856,12 +3856,18 @@ class State:
         if busy or idx is None or cfg is None:
             return
         from .. import index as index_mod  # lazy: core loads before index
+        # WP-9101: batched incremental persistence (one save_files, never a
+        # full rewrite or N per-file commits).
+        ok_rels = []
         for rel in rels:
             try:
-                index_mod.reindex_file(idx, rel, cfg)
+                if index_mod._reindex_file_into(idx, rel, cfg):
+                    ok_rels.append(rel)
             except (OSError, ValueError, RuntimeError) as exc:
                 logger.debug("Could not reindex moved file %s: %s", rel, exc)
                 pass        # a moved/deleted file re-indexes on the next run
+        if ok_rels:
+            index_mod.save_files(ok_rels)
         with self.lock:
             self.index_gen += 1
         self.apply_index(idx)

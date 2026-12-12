@@ -650,7 +650,9 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
         if added:
             _note_mutation(cfg, *added)
         if changed or missing or added:
-            index.save()
+            # WP-9101: batched incremental persistence (never a full rewrite).
+            index.save_files(
+                changed + missing + added + list(index.refreshed_stat_files))
             bits = []
             if changed:
                 bits.append(f"{len(changed)} changed")

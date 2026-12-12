@@ -168,7 +168,7 @@ def snapshot(root, *, patterns: tuple[str, ...] = ("*",),
     A ``os.scandir`` walk that never follows symlinks/junctions, skips the
     fixed ignored dirs and the ``ignore`` globs, and drops sensitive files.
     """
-    root = Path(root)
+    root = Path(root).resolve()
     patterns = tuple(patterns) or DEFAULT_PATTERNS
     ignore = tuple(ignore) or ()
     out: dict[str, tuple[int, int]] = {}
@@ -188,13 +188,21 @@ def snapshot(root, *, patterns: tuple[str, ...] = ("*",),
                 continue
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    # Resolved root-containment: refuse a directory that
-                    # resolves outside the project before recursing into it.
-                    if not security.safe_tree_path(root, entry.path):
+                    child = Path(entry.path)
+                    # Resolved root-containment: resolve the child ONCE against
+                    # the pre-resolved root (instead of calling
+                    # security.safe_tree_path, which re-resolves root per
+                    # directory) and refuse a directory that resolves outside
+                    # the project before recursing into it.
+                    try:
+                        resolved = child.resolve()
+                    except (OSError, RuntimeError, ValueError):
+                        continue
+                    if resolved != root and not resolved.is_relative_to(root):
                         continue
                     if name in IGNORED_DIRS or _matches_any(name, ignore):
                         continue
-                    stack.append(Path(entry.path))
+                    stack.append(child)
                     continue
             except OSError:
                 continue

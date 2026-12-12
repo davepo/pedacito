@@ -288,6 +288,11 @@ class Index:
         # set by stale() when stat entries were refreshed without content
         # changes; callers persist the index so the next run skips the hashes
         self.stats_refreshed = False
+        # the exact rel paths whose [mtime_ns, size] was refreshed by stale()
+        # without a content change (stat-only updates). Callers persist ONLY
+        # these (plus changed/missing/added) via save_files() instead of a
+        # full save().
+        self.refreshed_stat_files: list[str] = []
         # bumped by every mutation; derived caches key off it
         self.generation = 0
         # (file::qualname) of units whose summary predates their last edit
@@ -415,8 +420,9 @@ class Index:
 
         A file whose recorded [mtime_ns, size] still matches is skipped
         without hashing. When only the stat differs (a touch) the file is
-        hashed and, if unchanged, its stat entry is refreshed and
-        `stats_refreshed` is set.
+        hashed and, if unchanged, its stat entry is refreshed: the exact path
+        is recorded in `refreshed_stat_files` (and the `stats_refreshed`
+        flag is set) so the caller persists just those entries.
 
         WP-9004: the exists/stat/hash I/O runs OUTSIDE `self._lock` (a
         full-repo SHA pass must not block every reader and mutation); the
@@ -443,12 +449,14 @@ class Index:
                 refreshed[rel] = stat_now
         with self._lock:
             self.stats_refreshed = False
+            self.refreshed_stat_files = []
             for rel, stat_now in refreshed.items():
                 # Skip entries re-indexed since the snapshot: their fresh
                 # stat must not be overwritten with the older reading.
                 if self.file_stats.get(rel) == stats.get(rel):
                     self.file_stats[rel] = stat_now
                     self.stats_refreshed = True
+                    self.refreshed_stat_files.append(rel)
         return changed, missing
 
     def is_reference(self, rel: str) -> bool:
@@ -978,16 +986,20 @@ class Index:
         with self._lock:
             records = self._store_records()
             current_files = {r["rel"] for r in records}
-            with index_store.IndexStore(self.root) as store:
-                for old_rel in store.list_files():
-                    if old_rel not in current_files:
-                        store.remove_file(old_rel)
-                store.upsert_files_batch(records)
-            try:
-                (self.root / INDEX_DIR / INDEX_FILE).unlink(missing_ok=True)
-            except OSError:
-                pass
-            return self.root / INDEX_DIR / index_store.INDEX_DB_FILE
+        # WP-9101: release Index._lock before SQLite I/O (matching save_files)
+        # so concurrent readers (/api/state, find_symbol) never block on disk
+        # writes. The snapshot (`records` / `current_files`) is taken under the
+        # lock; the store write below runs unlocked.
+        with index_store.IndexStore(self.root) as store:
+            for old_rel in store.list_files():
+                if old_rel not in current_files:
+                    store.remove_file(old_rel)
+            store.upsert_files_batch(records)
+        try:
+            (self.root / INDEX_DIR / INDEX_FILE).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return self.root / INDEX_DIR / index_store.INDEX_DB_FILE
 
     def save_files(self, rels) -> Path:
         """Incremental persistence (WP-9004 / ARCH-20): write ONLY the given

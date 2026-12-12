@@ -744,6 +744,7 @@ class MultiRepoWorkspace:
                 self._indexes[alias] = idx
             if not newly_built:
                 changed, missing = idx.stale()
+                refreshed = list(idx.refreshed_stat_files)
                 for rel in missing:
                     idx.forget(rel)
                 for rel in changed:
@@ -760,10 +761,13 @@ class MultiRepoWorkspace:
                             path.resolve().relative_to(root.path).as_posix())
                     except (OSError, ValueError):
                         continue
-                for rel in sorted(current_files - set(idx.files)):
+                added = sorted(current_files - set(idx.files))
+                for rel in added:
                     index_mod.reindex_file(idx, rel, self.cfg, save=False)
-                # Persist removals, content updates, and stat-only refreshes.
-                idx.save()
+                # WP-9101: persist removals, content updates, and stat-only
+                # refreshes incrementally -- never a full rewrite.
+                if changed or missing or added or refreshed:
+                    idx.save_files(changed + missing + added + refreshed)
             out[alias] = idx
         return out
 
@@ -777,7 +781,12 @@ class MultiRepoWorkspace:
         """
         from .imports import qualify_key
 
-        indexes = self.index_all()
+        # WP-9101: answer from the already-loaded indexes; never trigger a full
+        # index_all() (re-stat + re-chunk + save every repo) just to look a
+        # symbol up. index_all() runs only when nothing has been loaded yet.
+        indexes = self._indexes
+        if not indexes:
+            indexes = self.index_all()
         aliases = [repo] if repo else sorted(indexes)
         out: list[tuple[str, "Chunk"]] = []
         for alias in aliases:

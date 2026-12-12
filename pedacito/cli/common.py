@@ -413,9 +413,10 @@ def _refresh(idx, args, cfg, root: Path, verbose: bool = True):
     survive by content hash, so only changed parts lose theirs.
     """
     changed, missing = idx.stale()
-    # stale() may refresh recorded [mtime, size] entries; persist them so the
-    # next run can skip the hashes.
-    stats_dirty = idx.stats_refreshed
+    # stale() may refresh recorded [mtime, size] entries; persist ONLY those
+    # (plus changed/missing/added) so the next run can skip the hashes without
+    # rewriting every unchanged file in the repo.
+    refreshed_stat_files = list(idx.refreshed_stat_files)
     for rel in missing:
         idx.forget(rel)
     for rel in changed:
@@ -426,16 +427,34 @@ def _refresh(idx, args, cfg, root: Path, verbose: bool = True):
     if cfg.include_references:
         exts |= set(REFERENCE_EXTS)
     exts |= {e if e.startswith(".") else "." + e for e in cfg.extra_extensions}
+    select_paths = _project_paths(args, root)
     on_disk = set()
-    for f in select(_project_paths(args, root), root,
-                    _matcher(args, root), exts):
+    for f in select(select_paths, root, _matcher(args, root), exts):
         try:
             on_disk.add(f.resolve().relative_to(root).as_posix())
         except ValueError:
             on_disk.add(f.name)
     added = sorted(on_disk - set(idx.files))
 
-    if verbose and (changed or missing or added):
+    # WP-9101: files that still exist but are no longer selected (an ignore or
+    # extension rule changed) must be dropped so the index matches a clean
+    # rebuild. Check against the whole root so a subpath refresh (e.g. `ask
+    # tests/foo.py`) never forgets files merely outside its requested scope.
+    full_root = all(Path(p).resolve() == root for p in select_paths)
+    still_selected = on_disk if full_root else set()
+    if not full_root:
+        for f in select([str(root)], root, _matcher(args, root), exts):
+            try:
+                still_selected.add(f.resolve().relative_to(root).as_posix())
+            except ValueError:
+                pass
+    now_ignored = []
+    for rel in sorted(set(idx.files) - still_selected):
+        if (root / rel).exists():
+            idx.forget(rel)
+            now_ignored.append(rel)
+
+    if verbose and (changed or missing or added or now_ignored):
         bits = []
         if changed:
             bits.append(f"{len(changed)} changed")
@@ -443,6 +462,8 @@ def _refresh(idx, args, cfg, root: Path, verbose: bool = True):
             bits.append(f"{len(missing)} removed")
         if added:
             bits.append(f"{len(added)} new")
+        if now_ignored:
+            bits.append(f"{len(now_ignored)} ignored")
         print(f"  index refreshed ({', '.join(bits)})", file=sys.stderr)
 
     # Splice new files in rather than rebuilding, which would discard every
@@ -453,8 +474,11 @@ def _refresh(idx, args, cfg, root: Path, verbose: bool = True):
         print("  new files need summaries: run `pedacito index` when convenient",
               file=sys.stderr)
 
-    if changed or missing or added or stats_dirty:
-        idx.save()
+    if changed or missing or added or refreshed_stat_files or now_ignored:
+        # WP-9101: incremental persistence -- rewrite only the files that
+        # actually changed (plus stat-only refreshes), never the whole repo.
+        idx.save_files(changed + missing + added + refreshed_stat_files
+                       + now_ignored)
     return idx
 
 
