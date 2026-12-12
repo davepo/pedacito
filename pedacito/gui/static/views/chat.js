@@ -3,9 +3,252 @@
 // Chat transcript, message cards and the composer.
 
 import { html, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
-import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, btwClose, btwToggle, callSettings, composerHeightNow, copyText, dismissUpdateReminder, dragComposer, emit, h, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, switchToTaskMode, toggleComposer, useForceStopReady, writeDraft } from '../app.js';
+import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, lsSet, md, opt, refreshState, registerPendingAttach, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
 import { AGENT_ACTIVE, agentsDialog } from './agents.js';
 import { decide, reloadReview } from './review.js';
+import { openProject, startNewProject } from './workspace.js';
+
+const MAX_COMPOSE_TEXT_CHARS = 60000;
+const MAX_GUI_BODY_BYTES = 60 * 1024 * 1024;
+
+function looksLikeScratchpadEdit(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return false;
+  if (/^\/(?:ask|how)\b/i.test(text)) return false;
+  if (/^\/(?:task|auto|plan)\b/i.test(text)) return true;
+  const low = text.toLowerCase();
+  if (/^\s*¿/.test(text)) return false;
+  if (/(?:^|\b)(?:what\s+if|what\s+is|what\s+are|how\s+does|how\s+do|how\s+to|why\s+does|why\s+is|explain|describe|tell\s+me\s+about|qu[eé]\s+es|c[oó]mo\s+funciona|por\s+qu[eé]|expl[ií]ca(?:me)?|cu[eé]ntame)(?!\w)/i.test(low)) {
+    return false;
+  }
+  if (/\?\s*$/.test(text) && !/^\s*(?:please\s+)?(?:add|create|implement|fix|update|edit|change|write|remove|delete|rename|move|refactor|build|apply|patch|modify|arregla|corrige|agrega|a[ñn]ade|crea|implementa|actualiza|edita|cambia|escribe|elimina|borra)\b/i.test(low)) {
+    return false;
+  }
+  if (/(?:^|\b)(?:do\s+not|don't|dont|never|without)\s+(?:change|edit|modify|touch|write|delete|remove|run)\b/i.test(low)
+      || /(?:^|\b)(?:no\s+(?:cambies|modifiques|edites|toques|escribas|borres|elimines)|sin\s+(?:modificar|editar|cambiar|tocar)|s[oó]lo\s+explica)\b/i.test(low)) {
+    return false;
+  }
+  return /^\s*(?:please\s+)?(?:add|create|implement|fix|update|edit|change|write|remove|delete|rename|move|refactor|build|apply|patch|modify|replace|wire|integrate|migrate|install|make\s+a\s+plan|plan\s+(?:the|a|how)|arregla|corrige|agrega|a[ñn]ade|crea|implementa|actualiza|edita|cambia|escribe|elimina|borra|renombra|mueve|refactoriza|construye|aplica|modifica|mejora|ajusta|planifica|[h]az(?:me)?\s+un\s+plan)\b/i.test(low);
+}
+
+function askScratchpadProjectChoice(draftText) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const es = PDC.lang === 'es';
+    const msg = es
+      ? 'No hay ningún proyecto abierto en el Scratchpad. Abre una carpeta de proyecto o crea un proyecto nuevo para editar código (tu borrador se conservará).'
+      : 'No project is open in Scratchpad. Open a project folder or create a new project to edit files — your draft will be kept.';
+    PDC.modal(
+      es ? 'Se requiere un proyecto para editar' : 'Project needed for edits',
+      h('div', {}, h('p', { style: 'margin:0', text: msg })),
+      [
+        { label: PDC.personaLabel('cancel', 'Cancel'), onclick: () => done('cancel') },
+        { label: es ? 'Preguntar solo lectura' : 'Ask read-only', onclick: () => done('ask') },
+        { label: es ? 'Crear proyecto…' : 'Create project…', onclick: () => done('new') },
+        { label: es ? 'Abrir proyecto…' : 'Open project…', primary: true, onclick: () => done('open') },
+      ],
+      { wide: true, onClose: () => done('cancel') }
+    );
+  }).then((choice) => {
+    if (choice === 'new') { startNewProject(); return 'handled'; }
+    if (choice === 'open') {
+      PDC.browse({
+        title: PDC.t('gui.browse_dialog_title', null, 'Choose a project folder'),
+        start: '',
+        pickLabel: PDC.t('gui.browse_pick', null, 'Open this folder'),
+        onPick: (p) => {
+          if (!p) return;
+          RT.pendingCarryDraft = { targetRoot: p, text: draftText };
+          openProject(p, S.ui.pendingProfile || '');
+        },
+      });
+      return 'handled';
+    }
+    if (choice === 'ask') return 'ask';
+    return 'cancel';
+  });
+}
+
+function composeTextPreview(text, attachments) {
+  const parts = [];
+  const t = String(text || '').trim();
+  if (t) parts.push(t);
+  const files = [];
+  (attachments || []).forEach((a) => {
+    if (!a || a.kind === 'image') return;
+    const name = String(a.name || 'attachment');
+    const body = String(a.text || '').trim();
+    if (body) {
+      parts.push('--- attached file: ' + name + ' ---\n' + body);
+      files.push({ name, chars: body.length, lines: body.split(/\r?\n/).length });
+    }
+  });
+  const combined = parts.join('\n\n');
+  const totalChars = combined.length;
+  const retainedText = combined.slice(0, MAX_COMPOSE_TEXT_CHARS);
+  const retainedLines = retainedText ? retainedText.split(/\r?\n/).length : 0;
+  const totalLines = combined ? combined.split(/\r?\n/).length : 0;
+  return {
+    combined,
+    totalChars,
+    retainedChars: Math.min(totalChars, MAX_COMPOSE_TEXT_CHARS),
+    droppedChars: Math.max(0, totalChars - MAX_COMPOSE_TEXT_CHARS),
+    retainedLines,
+    totalLines,
+    droppedLines: Math.max(0, totalLines - retainedLines),
+    files,
+  };
+}
+
+function askTruncatedInputDecision(preview) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const es = PDC.lang === 'es';
+    const pct = preview.totalChars > 0
+      ? Math.max(1, Math.round((preview.retainedChars / preview.totalChars) * 100))
+      : 100;
+    const fileSummary = (preview.files || []).map((f) =>
+      f.name + ': ' + PDC.fmtInt(f.chars) + ' chars, ' + PDC.fmtInt(f.lines) + (es ? ' filas/líneas' : ' lines')
+    ).join('\n');
+    const body = h('div', {},
+      h('p', {
+        style: 'margin:0 0 8px',
+        text: es
+          ? 'La entrada combinada tiene ' + PDC.fmtInt(preview.totalChars) + ' caracteres y supera el límite de ' + PDC.fmtInt(MAX_COMPOSE_TEXT_CHARS) + ' caracteres.'
+          : 'Combined input is ' + PDC.fmtInt(preview.totalChars) + ' characters, which exceeds the ' + PDC.fmtInt(MAX_COMPOSE_TEXT_CHARS) + '-character send limit.',
+      }),
+      h('div', { class: 'note-box small-text', style: 'margin:0 0 8px;white-space:pre-wrap' },
+        (es ? 'Rango retenido: caracteres 1–' : 'Retained range: characters 1\u2013')
+        + PDC.fmtInt(preview.retainedChars) + ' / ' + PDC.fmtInt(preview.totalChars)
+        + ' (~' + pct + '%, '
+        + (es ? 'líneas 1–' : 'lines 1\u2013') + PDC.fmtInt(preview.retainedLines) + ' / ' + PDC.fmtInt(preview.totalLines)
+        + ').\n'
+        + (es ? 'Omitidos al final: ' : 'Omitted trailing content: ')
+        + PDC.fmtInt(preview.droppedChars) + ' chars (' + PDC.fmtInt(preview.droppedLines)
+        + (es ? ' líneas).' : ' lines).')
+        + (fileSummary ? '\n\n' + fileSummary : '')
+      ),
+      h('p', {
+        class: 'muted small-text',
+        style: 'margin:0',
+        text: es
+          ? 'Las filas o líneas finales (como el cierre de un CSV) NO llegarán al modelo si se recorta. Cancela para reducir la entrada o usa análisis local exacto.'
+          : 'Trailing rows/lines (such as the end of a CSV) will NOT be seen by the model if clipped. Cancel to narrow the input or analyze the full file locally.',
+      })
+    );
+    PDC.modal(
+      es ? 'Entrada supera el límite de 60.000 caracteres' : 'Input exceeds 60,000-character limit',
+      body,
+      [
+        { label: es ? 'Cancelar y reducir entrada' : 'Cancel & narrow input', primary: true, onclick: () => done(false) },
+        { label: es ? 'Enviar recortado (primeros 60.000 chars)' : 'Send clipped (first 60,000 chars)', danger: true, onclick: () => done(true) },
+      ],
+      { wide: true, onClose: () => done(false) }
+    );
+  });
+}
+
+function profileSupportsVision(s, profileName) {
+  s = s || S.status || {};
+  const prof = String(profileName || s.profile || s.default_profile || '').trim();
+  const cal = (s.calibration || {})[prof] || {};
+  const cat = (s.profile_catalog || {})[prof]
+    || (Array.isArray(s.profile_details) ? s.profile_details.find((d) => d && d.name === prof) : null)
+    || {};
+  const model = String((s.profile_models || {})[prof] || cat.model || s.model || '').trim();
+  if (cal.is_image_model || cat.is_image_model || cal.modality === 'image' || cat.modality === 'image') {
+    return { ok: false, reason: 'image_generator', model, profile: prof };
+  }
+  if (typeof cat.vision === 'boolean') return { ok: cat.vision, reason: cat.vision ? 'catalog' : 'text_only', model, profile: prof };
+  if (typeof cal.vision === 'boolean') return { ok: cal.vision, reason: cal.vision ? 'calibration' : 'text_only', model, profile: prof };
+  const caps = cal.capabilities || cat.capabilities || (cal.card_choices && cal.card_choices.capabilities) || null;
+  if (caps && typeof caps.images === 'boolean') return { ok: caps.images, reason: caps.images ? 'capabilities' : 'text_only', model, profile: prof };
+  if (typeof cal.images === 'boolean') return { ok: cal.images, reason: cal.images ? 'capabilities' : 'text_only', model, profile: prof };
+  const specs = Array.isArray(cat.specialties) ? cat.specialties : [];
+  if (specs.some((x) => /vision|multimodal/i.test(String(x)))) return { ok: true, reason: 'specialty', model, profile: prof };
+  const hay = (model + ' ' + prof).toLowerCase();
+  const VISION_RE = /(?:^|[-_/.:\s])(vl|vision|multimodal|pixtral|llava|internvl|minicpm-[ov]|gemma-?3|gemma-?4|gpt-4o|gpt-4\.1|gpt-5|o3|o4|claude-3|claude-sonnet-4|claude-opus-4|claude-haiku-4|gemini-1\.5|gemini-2|gemini-3|qwen[\d.]*-vl|llama-3\.2-\d+b-vision|llama-4)(?=$|[-_/.:\s0-9])/i;
+  if (VISION_RE.test(hay)) return { ok: true, reason: 'model_name', model, profile: prof };
+  if (model || prof) return { ok: false, reason: 'text_only', model, profile: prof };
+  return { ok: false, reason: 'unknown', model, profile: prof };
+}
+
+function wireAttachmentItem(a) {
+  if (!a || typeof a !== 'object') return a;
+  if (a.kind === 'image') {
+    const out = {
+      kind: 'image',
+      name: String(a.name || 'image.png'),
+      mime: String(a.mime || 'image/png'),
+      bytes: Number(a.bytes || 0),
+    };
+    if (a.data_b64) out.data_b64 = a.data_b64;
+    else if (a.data_url) {
+      const idx = String(a.data_url).indexOf(',');
+      out.data_b64 = idx >= 0 ? String(a.data_url).slice(idx + 1) : String(a.data_url);
+    }
+    if (a.thumb) out.thumb = a.thumb;
+    return out;
+  }
+  return { name: String(a.name || 'attachment'), text: String(a.text || '') };
+}
+
+function estimateJsonBytes(obj) {
+  try {
+    const json = JSON.stringify(obj);
+    if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(json).length;
+    return json.length * 2;
+  } catch (e) { return 0; }
+}
+
+function hasRedactedPlaceholder(text) {
+  return /\[REDACTED\]|<REDACTED_SECRET>|\*\*\*REDACTED\*\*\*/.test(String(text || ''));
+}
+
+function restoreRedactedQueueText(editedText, displayText, rawText) {
+  const edited = String(editedText == null ? '' : editedText);
+  const display = String(displayText == null ? '' : displayText);
+  const raw = String(rawText == null ? '' : rawText);
+  if (!raw || !hasRedactedPlaceholder(edited)) return edited;
+  const rx = /(\[REDACTED\]|<REDACTED_SECRET>|\*\*\*REDACTED\*\*\*)/g;
+  let m, last = 0;
+  const parts = [];
+  while ((m = rx.exec(display)) !== null) {
+    parts.push({ literal: display.slice(last, m.index), placeholder: m[0] });
+    last = m.index + m[0].length;
+  }
+  const tail = display.slice(last);
+  if (!parts.length) return edited;
+  let rawPos = 0;
+  const secretValues = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const lit = parts[i].literal;
+    const hit = lit ? raw.indexOf(lit, rawPos) : rawPos;
+    if (hit < 0) return edited;
+    const secretStart = hit + lit.length;
+    let secretEnd = raw.length;
+    if (i + 1 < parts.length) {
+      const nextLit = parts[i + 1].literal;
+      const nextHit = nextLit ? raw.indexOf(nextLit, secretStart) : -1;
+      if (nextHit < 0) return edited;
+      secretEnd = nextHit;
+      rawPos = nextHit;
+    } else if (tail) {
+      const tailHit = raw.lastIndexOf(tail);
+      if (tailHit < secretStart) return edited;
+      secretEnd = tailHit;
+    }
+    secretValues.push({ placeholder: parts[i].placeholder, secret: raw.slice(secretStart, secretEnd) });
+  }
+  let idx = 0;
+  return edited.replace(rx, (ph) => {
+    while (idx < secretValues.length && secretValues[idx].placeholder !== ph) idx += 1;
+    if (idx < secretValues.length) return secretValues[idx++].secret;
+    return ph;
+  });
+}
 
 let inputEl = null;
 
@@ -92,7 +335,28 @@ function makeImageThumb(dataUrl, maxDim) {
 }
 
 
+let attachSeq = 0;
+
+function _replacePendingSlot(seq, nextItem) {
+  const idx = S.attachments.findIndex((a) => a && a._seq === seq);
+  if (idx >= 0) {
+    S.attachments[idx] = nextItem;
+    return true;
+  }
+  return false;
+}
+
+function _removePendingSlot(seq) {
+  const idx = S.attachments.findIndex((a) => a && a._seq === seq);
+  if (idx >= 0) {
+    S.attachments.splice(idx, 1);
+    return true;
+  }
+  return false;
+}
+
 function attachFiles(files) {
+  const origin = captureComposerOrigin();
   let imgCount = S.attachments.filter((a) => a && a.kind === 'image').length;
   Array.prototype.forEach.call(files || [], (f) => {
     const detectedMime = inferImageMime(f);
@@ -108,34 +372,89 @@ function attachFiles(files) {
         return;
       }
       imgCount += 1;
+      const seq = ++attachSeq;
+      const fname = f.name || ('image.' + (detectedMime.split('/')[1] || 'png'));
+      const placeholder = {
+        kind: 'image',
+        _pending: true,
+        _seq: seq,
+        name: fname,
+        mime: detectedMime,
+        bytes: f.size || 0,
+      };
+      S.attachments.push(placeholder);
+      emit();
       const reader = new FileReader();
+      const pendingInfo = { reader, scopeKey: origin.scopeKey, name: fname, cancelled: false };
+      registerPendingAttach(seq, pendingInfo);
       reader.onload = () => {
+        unregisterPendingAttach(seq);
+        if (pendingInfo.cancelled || !isComposerOriginMatch(origin)) return;
         const dataUrl = String(reader.result || '');
-        if (!dataUrl.startsWith('data:')) return;
+        if (!dataUrl.startsWith('data:')) {
+          _removePendingSlot(seq);
+          emit();
+          return;
+        }
         const comma = dataUrl.indexOf(',');
         const dataB64 = comma >= 0 ? dataUrl.slice(comma + 1) : '';
+        // I2: store ONE image representation (data_b64, never duplicate data_url).
         const item = {
           kind: 'image',
-          name: f.name || ('image.' + (detectedMime.split('/')[1] || 'png')),
+          name: fname,
           mime: detectedMime,
-          data_url: dataUrl,
           data_b64: dataB64,
           bytes: f.size || 0,
           thumb: ''
         };
-        S.attachments.push(item);
+        if (!_replacePendingSlot(seq, item)) return;
         emit();
         makeImageThumb(dataUrl, 72).then((thumb) => {
+          if (pendingInfo.cancelled || !isComposerOriginMatch(origin)) return;
           if (thumb) { item.thumb = thumb; emit(); }
         });
+      };
+      reader.onerror = () => {
+        unregisterPendingAttach(seq);
+        if (!pendingInfo.cancelled && isComposerOriginMatch(origin)) {
+          _removePendingSlot(seq);
+          emit();
+        }
+      };
+      reader.onabort = () => {
+        unregisterPendingAttach(seq);
+        if (!pendingInfo.cancelled && isComposerOriginMatch(origin)) {
+          _removePendingSlot(seq);
+          emit();
+        }
       };
       reader.readAsDataURL(f);
       return;
     }
     if (f.size > 400000) { PDC.toast(f.name + ' is larger than 400 KB.', true); return; }
+    const seq = ++attachSeq;
+    const fname = f.name || 'attachment';
+    S.attachments.push({ _pending: true, _seq: seq, name: fname, text: '' });
+    emit();
+    const pendingInfo = { reader: null, scopeKey: origin.scopeKey, name: fname, cancelled: false };
+    registerPendingAttach(seq, pendingInfo);
     f.text().then((t) => {
-      if (t.indexOf('\u0000') >= 0) { PDC.toast(f.name + ' looks binary.', true); return; }
-      S.attachments.push({ name: f.name, text: t }); emit();
+      unregisterPendingAttach(seq);
+      if (pendingInfo.cancelled || !isComposerOriginMatch(origin)) return;
+      if (t.indexOf('\u0000') >= 0) {
+        _removePendingSlot(seq);
+        PDC.toast(fname + ' looks binary.', true);
+        emit();
+        return;
+      }
+      _replacePendingSlot(seq, { name: fname, text: t });
+      emit();
+    }, () => {
+      unregisterPendingAttach(seq);
+      if (!pendingInfo.cancelled && isComposerOriginMatch(origin)) {
+        _removePendingSlot(seq);
+        emit();
+      }
     });
   });
 }
@@ -284,10 +603,12 @@ function MsgCopyButton({ text }) {
   useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
   if (!text) return null;
   const onCopy = () => {
-    copyText(String(text || ''));
-    setCopied(true);
-    if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => setCopied(false), 1400);
+    Promise.resolve(copyText(String(text || ''))).then((ok) => {
+      if (!ok) { setCopied(false); return; }
+      setCopied(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 1400);
+    });
   };
   return html`<button type="button" class="ghost small msg-copy-btn"
     title=${PDC.t('gui.msg.copy_title', null, 'Copy message text')}
@@ -394,9 +715,11 @@ function ToolTimelineCard({ item }) {
   const onCopy = (e) => {
     e.stopPropagation();
     const text = [item.tool, item.args_preview, item.output_preview].filter(Boolean).join('\n');
-    copyText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1300);
+    Promise.resolve(copyText(text)).then((ok) => {
+      if (!ok) { setCopied(false); return; }
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1300);
+    });
   };
   return html`
     <details class=${'inline-tool-card st-' + st}>
@@ -813,7 +1136,7 @@ function undoRefine() {
 
 function toggleCreative() {
   S.creative = !S.creative;
-  try { localStorage.setItem('pedacito_creative', S.creative ? '1' : '0'); } catch (e) {}
+  lsSet('pedacito_creative', S.creative ? '1' : '0');
   emit();
 }
 
@@ -823,9 +1146,11 @@ let ctxSuggestTimer = 0;
 
 function contextMention(text, caret) {
   const before = String(text || '').slice(0, caret == null ? String(text || '').length : caret);
-  const m = before.match(/(^|[\s([{,;:])@([A-Za-z0-9_./:\\-]*)$/);
+  const qm = before.match(/(^|[\s([{,;:])@"([^"\n]*)$/);
+  if (qm) return { query: qm[2], start: qm.index + qm[1].length, end: caret, quoted: true };
+  const m = before.match(/(^|[\s([{,;:])@([^\s\]\)},;"']*)$/);
   if (!m) return null;
-  return { query: m[2], start: m.index + m[1].length, end: caret };
+  return { query: m[2], start: m.index + m[1].length, end: caret, quoted: false };
 }
 
 
@@ -854,12 +1179,59 @@ function requestContextSuggest(text, caret) {
 }
 
 
+function formatPinnedToken(rawInsert) {
+  const s = String(rawInsert || '').trim();
+  const bare = s.replace(/^@/, '').replace(/^"([\s\S]*)"$/, '$1');
+  if (!bare) return '';
+  if (/[\s\u00a0]/.test(bare)) return '@"' + bare.replace(/"/g, '\\"') + '"';
+  return '@' + bare;
+}
+
+function escapeRegExp(s) {
+  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripPinnedTokenFromText(text, pin) {
+  let out = String(text || '');
+  if (!pin || !out) return out;
+  const raw = String(pin.insert || pin.label || '').trim().replace(/^@/, '').replace(/^"([\s\S]*)"$/, '$1');
+  const candidates = [];
+  if (pin.insertedToken) candidates.push(String(pin.insertedToken));
+  if (raw) {
+    candidates.push('@"' + raw.replace(/"/g, '\\"') + '"');
+    candidates.push('@' + raw);
+  }
+  const seen = new Set();
+  for (let i = 0; i < candidates.length; i += 1) {
+    const tok = candidates[i];
+    if (!tok || seen.has(tok)) continue;
+    seen.add(tok);
+    const rx = new RegExp('(^|[\\s(\\[\\{,;:])' + escapeRegExp(tok) + '(?=$|[\\s)\\]\\},;:.!?])', 'g');
+    let hit = false;
+    out = out.replace(rx, (m, lead) => {
+      hit = true;
+      return lead;
+    });
+    if (hit) {
+      out = out.replace(/ {2,}/g, (spaces, idx, full) => {
+        const lineStart = full.lastIndexOf('\n', idx - 1) + 1;
+        return idx === lineStart ? spaces : ' ';
+      });
+      out = out.replace(/^ +(?=\S)/, '');
+      out = out.replace(/[ \t]+$/g, '');
+      break;
+    }
+  }
+  return out;
+}
+
 function insertPinned(item) {
   const ta = inputEl || $('input');
   const st = S.ui.suggest;
   if (!ta || !st) return;
   const text = ta.value || '';
-  const token = String(item.insert || ('@' + item.label)) + ' ';
+  const formatted = formatPinnedToken(item.insert || ('@' + item.label));
+  const token = formatted + ' ';
   const before = text.slice(0, st.start), after = text.slice(st.end);
   ta.value = before + token + after;
   const pos = (before + token).length;
@@ -871,14 +1243,39 @@ function insertPinned(item) {
   S.ui.suggestSeq = (S.ui.suggestSeq || 0) + 1;
   if (!S.pinned.some((p) => p.insert === item.insert)) {
     S.pinned.push({ kind: item.kind, label: item.label,
-                    insert: item.insert, detail: item.detail || '' });
+                    insert: item.insert, insertedToken: formatted,
+                    detail: item.detail || '' });
   }
   emit();
 }
 
 
 function removePinned(i) {
-  S.pinned.splice(i, 1);
+  const removed = S.pinned.splice(i, 1)[0];
+  if (removed) {
+    const ta = inputEl || $('input');
+    const cur = ta ? ta.value : (S.drafts[S.mode] || '');
+    const next = stripPinnedTokenFromText(cur, removed);
+    if (next !== cur) {
+      if (ta) ta.value = next;
+      S.drafts[S.mode] = next;
+      writeDraft(next);
+    }
+  }
+  emit();
+}
+
+function clearPinned() {
+  const list = S.pinned.slice();
+  S.pinned = [];
+  if (list.length) {
+    const ta = inputEl || $('input');
+    let cur = ta ? ta.value : (S.drafts[S.mode] || '');
+    list.forEach((pin) => { cur = stripPinnedTokenFromText(cur, pin); });
+    if (ta) ta.value = cur;
+    S.drafts[S.mode] = cur;
+    writeDraft(cur);
+  }
   emit();
 }
 
@@ -998,45 +1395,123 @@ function queueEndpoint(action, body) {
   return PDC.api('/api/sessions/' + encodeURIComponent(S.activeSessionId) + '/queue',
                  Object.assign({ action: action }, body || {}));
 }
-function queuePrompt() {
+let queueInFlight = false;
+
+async function queuePrompt() {
   const text = (S.drafts[S.mode] || '').trim();
+  if (handleSideCommand(text)) return;
+  if (queueInFlight) return;
+  if ((S.attachments || []).some((a) => a && a._pending)) {
+    PDC.toast(PDC.t('gui.attach.pending', null, 'Wait for attachments to finish loading.'), true);
+    return;
+  }
   if (!text && !S.attachments.length) { PDC.toast(PDC.t('gui.queue.empty', null, 'Type a follow-up prompt first.'), true); return; }
   // Preserve the user's chosen mode verbatim: never coerce New/unknown modes to
   // Task. The server refuses modes it cannot queue (with a visible, recoverable
   // error), and a rejected item stays editable in the composer.
   const mode = MODES[S.mode] ? MODES[S.mode].api : S.mode;
   const pinned = (S.pinned || []).map((p) => p.insert || p.label).filter(Boolean)
-    .map((s) => String(s).replace(/^@/, ''));
-  const attachments = (S.attachments || []).slice();
+    .map((s) => String(s).replace(/^@/, '').replace(/^"([\s\S]*)"$/, '$1'));
+  const attachments = (S.attachments || []).map(wireAttachmentItem);
+  const profile = S.ui.pendingProfile !== null ? S.ui.pendingProfile : (S.status.profile || '');
+  if (attachments.some((a) => a && a.kind === 'image')) {
+    const vis = profileSupportsVision(S.status, profile);
+    if (!vis.ok) {
+      const es = PDC.lang === 'es';
+      PDC.toast(es
+        ? 'El perfil "' + (vis.profile || vis.model || 'actual') + '" es solo de texto y no admite im\u00e1genes.'
+        : 'Profile "' + (vis.profile || vis.model || 'current') + '" is text-only and does not support images.', true);
+      return;
+    }
+  }
   // Preserve every composer option (Plan-only, verification command, limits,
   // creative, pins, attachments) so a queued follow-up keeps user intent.
   const options = {};
   (OPTS[S.mode] || []).forEach((d) => { options[d.k] = opt(S.mode, d.k); });
   if (S.mode === 'plan') { options.plan_only = true; options.apply = false; }
   if (S.mode === 'auto') { options.plan_only = !!options.plan_only; options.apply = !options.plan_only; }
-  const profile = S.ui.pendingProfile !== null ? S.ui.pendingProfile : (S.status.profile || '');
-  queueEndpoint('enqueue', {
-    text: text || '(attached files)',
+  const payload = {
+    text: S.drafts[S.mode] ? String(S.drafts[S.mode]) : '(attached files)',
     mode: mode,
     pinned: pinned,
     attachments: attachments,
     creative: !!S.creative,
     options: options,
     profile: profile,
-  }).then((j) => {
-    if (!j.ok) { PDC.toast(j.detail || 'Could not queue the prompt.', true); return; }
-    S.drafts[S.mode] = '';
-    writeDraft('');
-    S.attachments = [];
-    if (inputEl) inputEl.value = '';
+  };
+  if (estimateJsonBytes(payload) > MAX_GUI_BODY_BYTES) {
+    PDC.toast(PDC.lang === 'es'
+      ? 'La solicitud en cola supera el l\u00edmite de 60 MiB.'
+      : 'Queued request exceeds the 60 MiB limit.', true);
+    return;
+  }
+  queueInFlight = true;
+  const capturedScope = currentScope();
+  const capturedEpoch = RT.sessionEpoch;
+  const capturedRev = RT.composerRev;
+  try {
+    const textPreview = composeTextPreview(text, attachments);
+    if (textPreview.totalChars > MAX_COMPOSE_TEXT_CHARS) {
+      const proceed = await askTruncatedInputDecision(textPreview);
+      if (!proceed) return;
+      payload.options.acknowledge_truncation = true;
+    }
+    const rawText = payload.text;
+    const j = await queueEndpoint('enqueue', payload);
+    if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not queue the prompt.', true); return; }
+    if (j.item && j.item.id) RT.rawQueueTexts.set(j.item.id, rawText);
+    clearScopedDraft(capturedScope);
+    if (RT.sessionEpoch === capturedEpoch && RT.composerRev === capturedRev) {
+      S.drafts[S.mode] = '';
+      if (inputEl) inputEl.value = '';
+      S.attachments = [];
+      S.pinned = [];
+    }
     refreshState();
-  });
+  } finally {
+    queueInFlight = false;
+  }
 }
 function editQueuedPrompt(item) {
-  PDC.prompt(PDC.t('gui.queue.edit_prompt', null, 'Edit queued prompt'), item.text || '').then((text) => {
-    if (text == null) return;
-    queueEndpoint('edit', { item_id: item.id, text: text }).then((j) => {
+  const displayText = item.text || '';
+  const rawText = RT.rawQueueTexts.get(item.id) || '';
+  const hasRedacted = hasRedactedPlaceholder(displayText);
+  const es = PDC.lang === 'es';
+  const note = hasRedacted
+    ? (rawText
+        ? (es ? 'Las porciones redactadas se conservan autom\u00e1ticamente al guardar.'
+              : 'Redacted portions are preserved automatically on save.')
+        : (es ? 'Contiene texto redactado del servidor: sustituye el marcador si editas esa parte o cancela.'
+              : 'Contains server-redacted segments: replace the placeholder if changing that part, or cancel.'))
+    : '';
+  PDC.prompt(
+    PDC.t('gui.queue.edit_prompt', null, 'Edit queued prompt'),
+    displayText,
+    PDC.t('common.save', null, 'Save'),
+    '',
+    {
+      multiline: true,
+      preserveWhitespace: true,
+      note: note,
+      validate: (nextVal) => {
+        if (!String(nextVal || '').trim()) {
+          return es ? 'El texto no puede estar vac\u00edo.' : 'Prompt text cannot be empty.';
+        }
+        if (hasRedacted && !rawText && nextVal !== displayText && hasRedactedPlaceholder(nextVal)) {
+          return es
+            ? 'No se puede sobrescribir una porci\u00f3n redactada con su marcador tras recargar.'
+            : 'Cannot overwrite redacted portions with display placeholders after reload.';
+        }
+        return '';
+      },
+    }
+  ).then((edited) => {
+    if (edited == null) return;
+    if (edited === displayText) return;
+    const finalText = rawText ? restoreRedactedQueueText(edited, displayText, rawText) : edited;
+    queueEndpoint('edit', { item_id: item.id, text: finalText }).then((j) => {
       if (!j.ok) PDC.toast(j.detail || 'Could not edit the queued prompt.', true);
+      else RT.rawQueueTexts.set(item.id, finalText);
       refreshState();
     });
   });
@@ -1044,12 +1519,14 @@ function editQueuedPrompt(item) {
 function cancelQueuedPrompt(item) {
   queueEndpoint('cancel', { item_id: item.id }).then((j) => {
     if (!j.ok) PDC.toast(j.detail || 'Could not cancel the queued prompt.', true);
+    else if (item && item.id) RT.rawQueueTexts.delete(item.id);
     refreshState();
   });
 }
 function clearQueuedPrompts() {
   queueEndpoint('clear').then((j) => {
     if (!j.ok) PDC.toast(j.detail || 'Could not clear the queue.', true);
+    else RT.rawQueueTexts.clear();
     refreshState();
   });
 }
@@ -1209,6 +1686,24 @@ function VoiceMic(props) {
   const [st, setSt] = useState({ available: false, recording: false, busy: false });
   const live = useRef(null);
   const alive = useRef(true);
+  const voiceTokenRef = useRef(0);
+  const sRoot = (S.status && S.status.root) || '';
+  const sThread = (S.status && S.status.active_thread_id) || '';
+
+  const abortActiveCapture = () => {
+    voiceTokenRef.current += 1;
+    const cap = live.current;
+    live.current = null;
+    if (cap) {
+      cap.aborted = true;
+      clearTimeout(cap.timer);
+      try { cap.recorder.onstop = null; } catch (e) {}
+      try { cap.recorder.stop(); } catch (e) { /* already inactive */ }
+      try { cap.stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+    }
+    if (alive.current) setSt((x) => (x.recording || x.busy ? { ...x, recording: false, busy: false } : x));
+  };
+
   useEffect(() => {
     alive.current = true;
     PDC.api('/api/voice/status', undefined, 'GET').then((j) => {
@@ -1216,19 +1711,22 @@ function VoiceMic(props) {
     }).catch(() => {});
     return () => {
       alive.current = false;
-      const cap = live.current;
-      live.current = null;
-      if (cap) {
-        clearTimeout(cap.timer);
-        try { cap.recorder.stop(); } catch (e) { /* already inactive */ }
-        cap.stream.getTracks().forEach((t) => t.stop());
-      }
+      abortActiveCapture();
     };
   }, []);
 
+  // I1: Switching conversations/projects/threads/mode aborts active dictation,
+  // closes mic tracks, clears the mic indicator, and drops pending transcriptions.
+  useEffect(() => {
+    abortActiveCapture();
+  }, [S.activeSessionId, sRoot, sThread, S.mode]);
+
   const finish = async (cap) => {
-    cap.stream.getTracks().forEach((t) => t.stop());
-    if (!alive.current) return;
+    try { cap.stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+    if (!alive.current || cap.aborted || cap.token !== voiceTokenRef.current || !isComposerOriginMatch(cap.origin)) {
+      if (alive.current && !cap.aborted) setSt((x) => ({ ...x, recording: false, busy: false }));
+      return;
+    }
     try {
       if (!cap.chunks.length) {
         PDC.toast(PDC.t('gui.voice.no_audio', null, 'No audio was captured.'), true);
@@ -1236,17 +1734,20 @@ function VoiceMic(props) {
       }
       const blob = new Blob(cap.chunks, { type: cap.recorder.mimeType || 'audio/webm' });
       const audio = await blobToWavBase64(blob);
+      if (!alive.current || cap.aborted || cap.token !== voiceTokenRef.current || !isComposerOriginMatch(cap.origin)) return;
       const j = await PDC.api('/api/voice/transcribe', {
         audio, sample_rate: DICTATION_RATE, channels: 1 }, 'POST');
-      if (!alive.current) return;
+      if (!alive.current || cap.aborted || cap.token !== voiceTokenRef.current || !isComposerOriginMatch(cap.origin)) return;
       const text = String((j && j.text) || '').trim();
       if (j && j.ok && text) insertDictation(text);
       else if (j && j.ok) PDC.toast(PDC.t('gui.voice.no_speech', null, 'No speech was recognized.'), true);
       else PDC.toast(PDC.t('gui.voice.failed', null, 'Dictation failed.') + ' ' + String((j && j.error) || ''), true);
     } catch (e) {
-      if (alive.current) PDC.toast(PDC.t('gui.voice.failed', null, 'Dictation failed.'), true);
+      if (alive.current && !cap.aborted && cap.token === voiceTokenRef.current && isComposerOriginMatch(cap.origin)) {
+        PDC.toast(PDC.t('gui.voice.failed', null, 'Dictation failed.'), true);
+      }
     } finally {
-      if (alive.current) setSt((x) => ({ ...x, busy: false }));
+      if (alive.current && cap.token === voiceTokenRef.current) setSt((x) => ({ ...x, busy: false }));
     }
   };
 
@@ -1265,6 +1766,8 @@ function VoiceMic(props) {
       PDC.toast(PDC.t('gui.voice.unsupported', null, 'Microphone capture is not supported in this window.'), true);
       return;
     }
+    const token = ++voiceTokenRef.current;
+    const origin = captureComposerOrigin();
     let stream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -1275,16 +1778,19 @@ function VoiceMic(props) {
         : PDC.t('gui.voice.no_mic', null, 'No microphone is available.'), true);
       return;
     }
-    if (!alive.current) { stream.getTracks().forEach((t) => t.stop()); return; }
+    if (!alive.current || token !== voiceTokenRef.current || !isComposerOriginMatch(origin)) {
+      try { stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+      return;
+    }
     let recorder;
     try {
       recorder = new MediaRecorder(stream);
     } catch (e) {
-      stream.getTracks().forEach((t) => t.stop());
+      try { stream.getTracks().forEach((t) => t.stop()); } catch (err) {}
       PDC.toast(PDC.t('gui.voice.unsupported', null, 'Microphone capture is not supported in this window.'), true);
       return;
     }
-    const cap = { recorder, stream, chunks: [], timer: 0 };
+    const cap = { recorder, stream, chunks: [], timer: 0, token, origin, aborted: false };
     recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size) cap.chunks.push(ev.data); };
     live.current = cap;
     recorder.start();
@@ -1311,6 +1817,7 @@ function Composer() {
   const s = S.status, j = job(), m = MODES[S.mode] || MODES['auto-route'];
   const taRef = useRef(null);
   const dragDepthRef = useRef(0);
+  const composingRef = useRef(false);
   const histRef = useRef({ index: -1, savedDraft: '' });
   const [menuOpen, setMenuOpen] = useState(false);
   const forceStopReady = useForceStopReady(j);
@@ -1372,7 +1879,7 @@ function Composer() {
     S.ui.modeConfirm = null;               // a mode switch drops the choice
     if (k !== 'auto') S.ui.modeCheck = null;
     else scheduleModeCheck(S.drafts.auto || '');
-    try { localStorage.setItem('pedacito_mode', k); } catch (e) {}
+    lsSet('pedacito_mode', k);
     writeDraft(S.drafts[k] || '');
     S.ui.optsOpen = false;
     emit();
@@ -1533,8 +2040,8 @@ function Composer() {
         })()}
       </div>
       <p id="modeHint">
-        ${!s.root && (S.mode === 'task' || S.mode === 'auto' || S.mode === 'plan' || S.mode === 'auto-route') ? PDC.t('gui.composer.open_project_first', null, 'Open a project first. ') : null}
-        ${!s.root && S.mode === 'explain'
+        ${!s.root && (S.mode === 'task' || S.mode === 'auto' || S.mode === 'plan') ? PDC.t('gui.composer.open_project_first', null, 'Open a project first. ') : null}
+        ${!s.root && (S.mode === 'explain' || S.mode === 'auto-route')
           ? html`${PDC.t('gui.composer.scratchpad_prefix', null, 'Workspace: ')}<b>${PDC.t('gui.composer.scratchpad_name', null, 'Scratchpad (no project open)')}</b> \u2014 ${PDC.t('gui.composer.scratchpad_runs_on', null, 'answers run on ')}<b>${s.model || PDC.t('gui.composer.selected_profile', null, 'the selected profile')}</b>. `
           : null}
         ${!s.root && S.mode === 'new' ? PDC.t('gui.composer.new_becomes_ws', null, 'The new project becomes your workspace when it is created. ') : null}
@@ -1544,6 +2051,27 @@ function Composer() {
               <button class="small" disabled=${!!j} onClick=${() => confirmAiSummaries()}>${PDC.t('gui.composer.ai_summaries', null, 'AI summaries\u2026')}</button>`
           : PDC.t('gui.mode.' + S.mode + '.hint', null, m.hint)}
       </p>
+      ${S.ui.storageDenied ? html`
+        <div id="storageDeniedNotice" class="note-box small-text" role="status">
+          ${PDC.t('gui.composer.storage_denied', null,
+            PDC.lang === 'es'
+              ? 'El almacenamiento del navegador est\u00e1 desactivado \u2014 los borradores y opciones funcionan solo en memoria y no persistir\u00e1n al recargar.'
+              : 'Browser storage is disabled \u2014 drafts and options work in memory for this tab only and will not persist after reload.')}
+        </div>` : null}
+      ${S.ui.steerFailure ? html`
+        <div id="steerRetryBar" class="note-box small-text row" role="alert">
+          <span class="grow">${S.ui.steerFailure.detail || (PDC.lang === 'es' ? 'No se entreg\u00f3 la nota.' : 'Steering note was not delivered.')}</span>
+          <button type="button" class="small primary" disabled=${!!S.ui.steeringBusy} onClick=${retrySteer}>
+            ${S.ui.steerFailure.jobEnded
+              ? (PDC.lang === 'es' ? 'Enviar ahora' : 'Send now')
+              : (PDC.lang === 'es' ? 'Reintentar' : 'Retry')}</button>
+          <button type="button" class="ghost small" onClick=${() => { S.ui.steerFailure = null; emit(); }}>\u2715</button>
+        </div>` : null}
+      ${S.ui.cancelledAttachNotice ? html`
+        <div id="attachCancelledNotice" class="note-box small-text row" role="status">
+          <span class="grow">${S.ui.cancelledAttachNotice}</span>
+          <button type="button" class="ghost small" onClick=${consumeCancelledAttachNotice}>\u2715</button>
+        </div>` : null}
       ${planning ? html`<p id="planHint" title=${PDC.t('gui.plan_hint', null, PLAN_HINT)}>${PDC.t('gui.plan_hint', null, PLAN_HINT)}</p>` : null}
       ${S.mode === 'new' ? html`<div id="newProjectRow">
         <label for="newProjectPath">${PDC.t('gui.composer.new_dir_label', null, 'Target directory for new project')}</label>
@@ -1567,15 +2095,35 @@ function Composer() {
       </div>` : null}
       <div id="attachRow">
         ${S.attachments.map((a, i) => a && a.kind === 'image' ? html`
-          <span key=${i} class="attach attach-img">
-            <img class="attach-thumb" src=${a.data_url || a.thumb || ''} alt=${a.name || 'image'} />
-            <span class="attach-name">${a.name}</span>
-            <button title=${PDC.t('gui.attach.remove', null, 'remove')} onClick=${() => { S.attachments.splice(i, 1); emit(); }}>\u2715</button>
+          <span key=${a._seq || i} class="attach attach-img">
+            ${a._pending
+              ? html`<span class="muted small-text">\u23F3</span>`
+              : html`<img class="attach-thumb" src=${a.data_url || a.thumb || (a.data_b64 ? 'data:' + (a.mime || 'image/png') + ';base64,' + a.data_b64 : '')} alt=${a.name || 'image'} />`}
+            <span class="attach-name">${a.name}${a._pending ? ' \u2026' : ''}</span>
+            <button title=${PDC.t('gui.attach.remove', null, 'remove')} onClick=${() => {
+              if (a && a._seq) unregisterPendingAttach(a._seq);
+              S.attachments.splice(i, 1);
+              emit();
+            }}>\u2715</button>
           </span>` : html`
-          <span key=${i} class="attach">\uD83D\uDCCE ${a.name} \u00B7 ${PDC.fmtInt((a.text || '').length)} chars
-            <button title=${PDC.t('gui.attach.remove', null, 'remove')} onClick=${() => { S.attachments.splice(i, 1); emit(); }}>\u2715</button>
+          <span key=${a._seq || i} class="attach">\uD83D\uDCCE ${a.name} \u00B7 ${a._pending ? '\u2026' : PDC.fmtInt((a.text || '').length) + ' chars'}
+            <button title=${PDC.t('gui.attach.remove', null, 'remove')} onClick=${() => {
+              if (a && a._seq) unregisterPendingAttach(a._seq);
+              S.attachments.splice(i, 1);
+              emit();
+            }}>\u2715</button>
           </span>`)}
       </div>
+      ${(() => {
+        const preview = composeTextPreview(S.drafts[S.mode] || '', S.attachments);
+        if (preview.totalChars <= MAX_COMPOSE_TEXT_CHARS) return null;
+        return html`
+          <div id="attachLimitWarn" class="note-box small-text" role="status">
+            ${PDC.lang === 'es'
+              ? '\u26A0 La entrada combinada (' + PDC.fmtInt(preview.totalChars) + ' chars) supera el l\u00edmite de 60.000 chars: se pedir\u00e1 confirmaci\u00f3n antes de enviar.'
+              : '\u26A0 Combined input (' + PDC.fmtInt(preview.totalChars) + ' chars) exceeds the 60,000-char limit \u2014 confirmation or narrowing will be required before sending.'}
+          </div>`;
+      })()}
       ${S.pinned.length ? html`
         <div id="pinnedRow" title="Explicit context pinned for this session (also sent as request pins)">
           <span class="pinned-title">\uD83D\uDCCC Pinned</span>
@@ -1585,12 +2133,14 @@ function Composer() {
               ${p.kind === 'symbol' ? '\u0192' : '\u25A4'} ${p.label}
               <button title="unpin" onClick=${() => removePinned(i)}>\u2715</button>
             </span>`)}
-          <button class="pin-clear" title="unpin everything" onClick=${() => { S.pinned = []; emit(); }}>clear</button>
+          <button class="pin-clear" title="unpin everything" onClick=${clearPinned}>clear</button>
         </div>` : null}
       <textarea id="input" rows="3" spellcheck="true" ref=${taRef}
                 placeholder=${j ? (steerable ? PDC.t('gui.composer.steer_ph', null, 'Type a note to steer the model (Enter)\u2026') : PDC.t('gui.composer.queue_ph', null, 'Type a follow-up to queue (Enter)\u2026')) : PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph)}
                 disabled=${!!(j && j.cancelled && !forceStopReady)}
                 onpaste=${handlePromptPaste}
+                oncompositionstart=${() => { composingRef.current = true; }}
+                oncompositionend=${() => { composingRef.current = false; }}
                 oninput=${(e) => {
                   histRef.current.index = -1;
                   S.drafts[S.mode] = e.target.value;
@@ -1606,6 +2156,9 @@ function Composer() {
                 }}
                 onblur=${() => setTimeout(() => { if (S.ui.suggest) clearContextSuggest(); if (S.ui.slashSuggest) clearSlashSuggest(); }, 180)}
                 onkeydown=${(e) => {
+                  // W011: commit IME composition before any autocomplete/submit key handling.
+                  const isIme = !!(e.isComposing || (e.nativeEvent && e.nativeEvent.isComposing) || e.keyCode === 229 || composingRef.current);
+                  if (isIme) return;
                   const sg = S.ui.suggest;
                   if (sg && sg.items.length) {
                     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -1682,10 +2235,13 @@ function Composer() {
                       }
                     }
                   }
-                  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                  if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault(); clearContextSuggest();
                     histRef.current.index = -1;
-                    if (j && !steerable) queuePrompt();
+                    if (handleSideCommand(e.currentTarget.value)) return;
+                    const curJob = job();
+                    const curSteerable = !!(curJob && curJob.kind === 'task' && S.status && S.status.allow_steering);
+                    if (curJob && !curSteerable) queuePrompt();
                     else send();
                   }
                 }} />
@@ -1817,4 +2373,4 @@ function OptField(props) {
 }
 
 
-export { inputEl, stick, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, inferImageMime, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, confirmAiSummaries, QuestionCard, ReviewCard, HandoffButtons, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, openRulesDialog, Composer, OptField };
+export { inputEl, stick, MAX_COMPOSE_TEXT_CHARS, MAX_GUI_BODY_BYTES, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, inferImageMime, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, confirmAiSummaries, QuestionCard, ReviewCard, HandoffButtons, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, clearPinned, openRulesDialog, Composer, OptField, looksLikeScratchpadEdit, askScratchpadProjectChoice, composeTextPreview, askTruncatedInputDecision, profileSupportsVision, wireAttachmentItem, estimateJsonBytes, hasRedactedPlaceholder, restoreRedactedQueueText };
