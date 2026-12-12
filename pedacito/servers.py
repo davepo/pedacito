@@ -697,7 +697,7 @@ def get_hardware_memory(meminfo_path=None, drm_root=None) -> dict:
                 unified = True
                 cards = [{"card": "unified0", "total_gb": budget,
                           "used_gb": 0.0, "percent": 0.0}]
-        elif sys.platform.startswith("win") or os.name == "nt":
+        elif sys.platform.startswith("win"):
             win_total, win_avail = _windows_ram_gb()
             if win_total > 0:
                 ram_total, ram_available = win_total, win_avail
