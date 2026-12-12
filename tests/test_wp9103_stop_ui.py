@@ -323,7 +323,9 @@ def test_playwright_keyboard_esc_stop_and_force_stop_under_1s(gui, tmp_path):
                         "() => document.querySelector('#sendBtn')?.textContent?.trim() === 'Stopping\\u2026'",
                         timeout=1000,
                     )
-                    page.wait_for_timeout(120)
+                    deadline = time.monotonic() + 1.0
+                    while not stop_events and time.monotonic() < deadline:
+                        page.wait_for_timeout(30)
                     assert len(stop_events) == 1, f"expected 1 stop call on Esc, got {stop_events}"
                     assert (stop_events[0][0] - t0) < 1.0
                     assert stop_events[0][1] == {}

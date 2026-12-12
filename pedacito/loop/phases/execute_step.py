@@ -1131,6 +1131,14 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             # CancelledError/RunCancelledError and a KeyboardInterrupt from the
             # Stop thread are both user cancellations, not failures.
             status = "cancelled"
+            if pre_entry is not None and getattr(cfg, "checkpoints", True):
+                try:
+                    from ... import checkpoints as _ckpts
+                    _ckpts.record_cancelled_checkpoint(
+                        root, f"cancelled: {task[:60]}", mode="cancelled",
+                    )
+                except Exception:
+                    pass
         else:
             status = "failed"
         _svc._journal_close(cfg, status=status)
