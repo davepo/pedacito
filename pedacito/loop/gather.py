@@ -1269,11 +1269,19 @@ def run_gather(agent, task: str, verbose: bool = True,
     # never subject to automatic scoring/eviction.
     agent.pinned_items = []
     agent.pinned_context = ""
+    agent.pin_issues = []
+    agent.pin_unpinned = []
+    agent.pin_disclosure = ""
     try:
-        pins = select_mod.parse_pinned_references(task, agent.index)
         refs = [str(ref).strip() for ref in
                 (getattr(agent.cfg, "_pinned_refs", ()) or ())
                 if str(ref).strip()]
+        unpinned_refs = [str(ref).strip() for ref in
+                         (getattr(agent.cfg, "_unpinned_refs", ()) or ())
+                         if str(ref).strip()]
+        inserted_refs = [str(ref).strip() for ref in
+                         (getattr(agent.cfg, "_inserted_pin_refs", ()) or ())
+                         if str(ref).strip()]
         # `skill:NAME` refs are the manual `/skill NAME` (TUI) and
         # "Use in next task" (GUI) injection. They ride the same
         # pinned-context block as @file/@symbol, resolved here where the
@@ -1283,8 +1291,16 @@ def run_gather(agent, task: str, verbose: bool = True,
                       if ref.lower().startswith("skill:")]
         file_refs = [ref for ref in refs
                      if not ref.lower().startswith("skill:")]
-        pins.extend(select_mod.resolve_pinned_references(
-            file_refs, agent.index))
+        resolution = select_mod.resolve_prompt_pins(
+            task, agent.index,
+            explicit_refs=file_refs,
+            unpinned_refs=unpinned_refs,
+            inserted_refs=inserted_refs,
+        )
+        pins = list(resolution.pins)
+        agent.pin_issues = list(resolution.issues)
+        agent.pin_unpinned = list(resolution.unpinned)
+        agent.pin_disclosure = str(resolution.disclosure or "")
         for ref in skill_refs:
             name = ref.split(":", 1)[1].strip()
             if not name:
@@ -1298,10 +1314,26 @@ def run_gather(agent, task: str, verbose: bool = True,
             pins.append(select_mod.PinnedContext(
                 raw_token=ref, kind="skill",
                 path=str(info.get("source") or ""),
-                symbol_name=name.strip().lower(), content=body))
+                symbol_name=name.strip().lower(), content=body,
+                source="skill"))
         agent.pinned_items = select_mod._dedupe_pins(pins)
     except Exception:
         agent.pinned_items = []
+    if agent.pin_issues:
+        issue_note = select_mod.format_pin_issues(agent.pin_issues)
+        print(issue_note, file=sys.stderr)
+        agent._emit(
+            "pinned_issues",
+            issues=[{"raw_token": i.raw_token, "token": i.token,
+                     "reason": i.reason, "candidates": list(i.candidates),
+                     "detail": i.detail}
+                    for i in agent.pin_issues])
+    if agent.pin_unpinned:
+        print(agent.pin_disclosure, file=sys.stderr)
+        agent._emit(
+            "pinned_unpinned",
+            paths=list(agent.pin_unpinned),
+            disclosure=agent.pin_disclosure)
     if agent.pinned_items:
         agent.pinned_context = select_mod.render_pinned_context(
             agent.pinned_items)
@@ -1311,7 +1343,8 @@ def run_gather(agent, task: str, verbose: bool = True,
             "pinned_context", summary=summary,
             items=[{"kind": p.kind, "path": p.path,
                     "symbol": p.symbol_name,
-                    "start": p.start_line, "end": p.end_line}
+                    "start": p.start_line, "end": p.end_line,
+                    "source": getattr(p, "source", "typed")}
                    for p in agent.pinned_items])
     hint = {"flat": FLAT_HINT, "cards": CARDS_HINT,
             "ranked": RANKED_HINT}.get(tier, DIRS_HINT)
@@ -1483,11 +1516,17 @@ def run_gather(agent, task: str, verbose: bool = True,
     if nested_notes:
         nested_section = ("### Path-Scoped Instructions\n\n"
                           + nested_notes + "\n\n")
+    # LH1: bounded, active-branch prior conversation context (token-budgeted
+    # upstream in conversation_ctx.py; empty on Turn 1 -> 0 tokens).
+    conv_ctx = str(getattr(agent.cfg, "_conversation_context", "") or "").strip()
+    conv_section = (conv_ctx + "\n\n") if conv_ctx else ""
     user0 = (lead + "\n\n" if lead else "") \
         + pinned_section \
         + f"PROJECT MAP\n\n{repo_map}\n\n" \
         + (examples + "\n\n" if examples else "") \
-        + nested_section + f"TASK\n{task}"
+        + nested_section \
+        + conv_section \
+        + f"TASK\n{task}"
     # E-03: a follow-up turn in the same thread carries the prior turn's
     # failure ledger as a compact `[Prior turn outcome]` note. It is redacted
     # upstream and capped at ~800 chars, so it never bloats small-model
@@ -1496,6 +1535,13 @@ def run_gather(agent, task: str, verbose: bool = True,
     if prior_failure:
         prior_failure = prior_failure[:800]
         user0 += "\n\n[Prior turn outcome]\n" + prior_failure
+    if conv_section:
+        prompt_inspect_mod.note_section(
+            "user0:conversation-context", conv_section,
+            reason="bounded active-branch conversation continuity (LH1)")
+    else:
+        prompt_inspect_mod.note_disabled(
+            "user0:conversation-context", "no prior conversation context")
     if lead:
         prompt_inspect_mod.note_section(
             "user0:lead", lead + "\n\n", reason="git/index orientation")
@@ -2816,6 +2862,12 @@ def run_gather(agent, task: str, verbose: bool = True,
     # evidence and can never drop it.
     if agent.pinned_context:
         new_items = [agent.pinned_context] + new_items
+    if conv_ctx:
+        # Include bounded conversation continuity in `gathered_source` so a
+        # rebuilt answer (`answer_rebuild`) sees it too; `answer_continue`
+        # ignores `gathered_source` and reuses `agent._messages`, so there is
+        # zero duplication.
+        new_items = [conv_ctx] + new_items
     agent.gathered_source = "\n\n".join(new_items)
     agent._emit("gather_done", steps=step, files_read=len(spans),
                folds=agent.fold_count, lossy=agent._lossy,

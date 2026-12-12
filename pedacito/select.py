@@ -792,10 +792,19 @@ def update_pedacitoignore(root: Path, *, add_ignores=(), remove_ignores=(),
 # (and an API client's `pinned` list) into resolved, already-read spans that
 # the gather and answer phases place ahead of every automatically chosen item.
 
-# A mention starts at a boundary, so `user@example.com` is not one. The body
-# accepts relative paths, qualnames and `file.py:symbol`; trailing sentence
-# punctuation is trimmed after the match.
-_MENTION_RE = re.compile(r"(?<![\w.])@([A-Za-z0-9_][A-Za-z0-9_./:\\-]*)")
+# A mention starts at a boundary, so `user@example.com` is not one. Supports:
+# - Quoted paths containing spaces/Unicode/dots: `@"src/mi módulo.py"`,
+#   `@"src/mi módulo.py":symbol`, `@'docs/my file.md'`
+# - Unquoted relative paths, Unicode paths, leading-dot configs, qualnames,
+#   and `file.py:symbol`: `@docs/設計.md`, `@.editorconfig`, `@Class.method`
+# Trailing sentence punctuation is trimmed after an unquoted match.
+_MENTION_RE = re.compile(
+    r'(?<![\w.])@(?:'
+    r'"([^"\r\n]+)"(?::([^\s"\'`()\[\]{}<>,;!?]+))?'
+    r"|'([^'\r\n]+)'(?::([^\s\"'`()\[\]{}<>,;!?]+))?"
+    r'|([^\s"\'`()\[\]{}<>,;!?]+)'
+    r')'
+)
 # `@session:<id>` / `session:<id>` pin a distilled closed-session summary.
 # Session ids are `ses_<32 hex>`; a unique prefix (>= 3 chars) is accepted.
 _SESSION_TOKEN_RE = re.compile(r"^session:([A-Za-z0-9_-]{3,64})$", re.I)
@@ -804,6 +813,26 @@ _PY_FENCE_RE = re.compile(r"```(?:python|py|python3|py3)\b[^\n]*\n(.*?)```",
 _TRAILING_PUNCT = ".,;!?)]}>\"'`"
 _MAX_PIN_SCAN_FILES = 4000
 _MAX_SYMBOL_SCAN_FILES = 500
+_NEEDS_QUOTE_RE = re.compile(r'[\s"\'`()\[\]{}<>,;!?]')
+
+
+def format_pin_token(ref: str) -> str:
+    """Canonical unambiguous `@` mention token for `ref` (LH5).
+
+    Paths containing spaces or delimiter characters are wrapped in `@"..."`;
+    ordinary ASCII/Unicode/leading-dot paths use `@path`.
+    """
+    text = str(ref or "").strip()
+    if text.startswith("@"):
+        text = text[1:].strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        text = text[1:-1]
+    if not text:
+        return ""
+    if _NEEDS_QUOTE_RE.search(text):
+        escaped = text.replace('"', '\\"')
+        return f'@"{escaped}"'
+    return f"@{text}"
 
 
 @dataclass
@@ -817,12 +846,34 @@ class PinnedContext:
     """
 
     raw_token: str
-    kind: str                    # "file" | "symbol" | "session"
+    kind: str                    # "file" | "symbol" | "session" | "skill"
     path: str                    # project-relative, POSIX ("" for a session)
     symbol_name: str = ""
     start_line: int = 0
     end_line: int = 0
     content: str = ""
+    source: str = "typed"        # "typed" | "pill" | "inserted" | "skill"
+
+
+@dataclass(frozen=True)
+class PinIssue:
+    """One unresolved, ambiguous, or refused `@` pin reference (LH5)."""
+
+    raw_token: str
+    token: str
+    reason: str                  # "ambiguous" | "unresolved" | "sensitive"
+    candidates: tuple[str, ...] = ()
+    detail: str = ""
+
+
+@dataclass
+class PinResolution:
+    """Complete result of resolving prompt + explicit + unpinned references."""
+
+    pins: list[PinnedContext]
+    issues: list[PinIssue]
+    unpinned: list[str]
+    disclosure: str = ""
 
 
 def _split_root_index(index_or_root) -> tuple[Path | None, object | None]:
@@ -861,6 +912,8 @@ def _workspace_files(root: Path | None, index=None) -> list[str]:
         ]
         for name in sorted(filenames):
             rel = f"{base}/{name}" if base else name
+            if security.is_sensitive_path(rel):
+                continue
             if matcher.excluded(rel):
                 continue
             found.add(rel)
@@ -890,55 +943,84 @@ def _has_known_extension(token: str) -> bool:
     }
 
 
+def _resolve_file_detailed(token: str, files: list[str]
+                           ) -> tuple[str | None, str, list[str]]:
+    """Resolve a typed file reference without accidental fuzzy substitution.
+
+    Returns ``(path, status, candidates)`` where ``status`` is one of:
+    - ``"ok"``: exact relative path, unique basename, unique path suffix, or
+      unique basename stem (e.g. ``gui`` -> ``gui.py``).
+    - ``"ambiguous"``: multiple matching files (``candidates`` lists them).
+    - ``"unresolved"``: no exact/unique match (``candidates`` holds optional
+      close-match suggestions for reporting only, never substituted).
+    """
+    norm = fileio.normalise_rel(token).strip("/")
+    want = norm.lower()
+    if not want or not files:
+        return None, "unresolved", []
+
+    # 1. Exact relative path (case-exact first, then case-insensitive).
+    exact_cs = [f for f in files if f == norm]
+    if len(exact_cs) == 1:
+        return exact_cs[0], "ok", []
+    exact_ci = [f for f in files if f.lower() == want]
+    if len(exact_ci) == 1:
+        return exact_ci[0], "ok", []
+    if len(exact_ci) > 1:
+        return None, "ambiguous", sorted(exact_ci)
+
+    # 2. If the token includes a directory separator, only path-suffix matches
+    # are eligible (never silently collapse `x/util.py` to `y/util.py`).
+    if "/" in want:
+        suffix = [f for f in files if f.lower().endswith("/" + want)]
+        if len(suffix) == 1:
+            return suffix[0], "ok", []
+        if len(suffix) > 1:
+            return None, "ambiguous", sorted(suffix)
+        close = difflib.get_close_matches(want, [f.lower() for f in files],
+                                          n=3, cutoff=0.72)
+        suggestions = [f for f in files if f.lower() in close]
+        return None, "unresolved", sorted(suggestions)
+
+    # 3. Bare filename: unique basename match.
+    base_hits = [f for f in files if f.rsplit("/", 1)[-1].lower() == want]
+    if len(base_hits) == 1:
+        return base_hits[0], "ok", []
+    if len(base_hits) > 1:
+        return None, "ambiguous", sorted(base_hits)
+
+    # 4. Bare extensionless stem (e.g. `@gui` -> `gui.py`), only when unique
+    # and the token has no dot (so `@.editorconfig` or `@missing.py` never
+    # matches by stem).
+    if "." not in want:
+        stem_hits = [
+            f for f in files
+            if os.path.splitext(f.rsplit("/", 1)[-1])[0].lower() == want
+        ]
+        if len(stem_hits) == 1:
+            return stem_hits[0], "ok", []
+        if len(stem_hits) > 1:
+            return None, "ambiguous", sorted(stem_hits)
+
+    # 5. Never silently substitute a fuzzy match; return suggestions only.
+    close_base = difflib.get_close_matches(
+        want, [f.rsplit("/", 1)[-1].lower() for f in files],
+        n=3, cutoff=0.75)
+    suggestions = [
+        f for f in files if f.rsplit("/", 1)[-1].lower() in close_base
+    ]
+    return None, "unresolved", sorted(suggestions)
+
+
 def _resolve_file(token: str, files: list[str]) -> str | None:
     """Resolve a typed file reference to one indexed/workspace path.
 
-    Exact relative paths and unique basenames win. A case-insensitive prefix
-    or close match is accepted only when it identifies exactly one file, so a
-    bare `@__init__.py` never silently picks one package's file.
+    Exact relative paths, unique basenames, unique path suffixes, and unique
+    extensionless stems win. Ambiguous duplicate basenames and near-misses
+    return None rather than silently substituting the wrong file (LH5).
     """
-    want = fileio.normalise_rel(token).lower().strip("/")
-    if not want or not files:
-        return None
-    exact = [f for f in files if f.lower() == want]
-    if exact:
-        return exact[0]
-
-    base = want.rsplit("/", 1)[-1]
-    base_hits = [f for f in files if f.rsplit("/", 1)[-1].lower() == base]
-    if len(base_hits) == 1:
-        return base_hits[0]
-
-    suffix = [f for f in files if f.lower().endswith("/" + want)]
-    if len(suffix) == 1:
-        return suffix[0]
-
-    prefix = [f for f in files if f.lower().startswith(want)]
-    if len(prefix) == 1:
-        return prefix[0]
-
-    base_prefix = [
-        f for f in files if f.rsplit("/", 1)[-1].lower().startswith(base)
-    ]
-    if len(base_prefix) == 1:
-        return base_prefix[0]
-
-    # Fuzzy fallbacks: only an unambiguous close match is useful. Paths are
-    # tried first, then basenames (the way a person types `@gui.py`).
-    close = difflib.get_close_matches(want, [f.lower() for f in files],
-                                      n=2, cutoff=0.72)
-    if len(close) == 1:
-        for f in files:
-            if f.lower() == close[0]:
-                return f
-    close_base = difflib.get_close_matches(
-        base, [f.rsplit("/", 1)[-1].lower() for f in files],
-        n=2, cutoff=0.75)
-    if len(close_base) == 1:
-        for f in files:
-            if f.rsplit("/", 1)[-1].lower() == close_base[0]:
-                return f
-    return None
+    path, status, _candidates = _resolve_file_detailed(token, files)
+    return path if status == "ok" else None
 
 
 _SYMBOL_CACHE_MAX = 512
@@ -1134,57 +1216,188 @@ def _session_pin(raw_token: str, session_ref: str, root: Path | None
     return []
 
 
-def _trim_token(token: str) -> str:
+def _trim_token(token: str, *, quoted: bool = False) -> str:
     token = (token or "").strip()
+    if quoted:
+        return token
     while token and token[-1] in _TRAILING_PUNCT:
         token = token[:-1]
     return token
 
 
-def _resolve_token(token: str, raw_token: str, index_or_root
-                   ) -> list[PinnedContext]:
-    root, index = _split_root_index(index_or_root)
-    files = _workspace_files(root, index)
-    token = _trim_token(token)
-    if not token:
+def _unquote_pin_ref(value: str) -> tuple[str, bool]:
+    """Strip optional leading `@` and surrounding quotes from a pin ref."""
+    text = str(value or "").strip()
+    if text.startswith("@"):
+        text = text[1:].strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        inner = text[1:-1].replace('\\"', '"').replace("\\'", "'")
+        return inner.strip(), True
+    # Handle `"path with spaces.py":symbol`
+    if text.startswith(('"', "'")):
+        q = text[0]
+        end = text.find(q, 1)
+        if end > 1:
+            head = text[1:end].replace('\\"', '"').replace("\\'", "'")
+            tail = text[end + 1:]
+            if tail.startswith(":"):
+                return f"{head}:{_trim_token(tail[1:])}", True
+            return head.strip(), True
+    return _trim_token(text), False
+
+
+def _extract_mentions(prompt: str) -> list[tuple[str, str, bool]]:
+    """Extract ``(token, raw_token, quoted)`` mentions from `prompt`.
+
+    Ignores email addresses and Python decorators inside fenced code blocks.
+    """
+    text = str(prompt or "")
+    if not text:
         return []
+    ignored = _decorator_spans(text)
+    out: list[tuple[str, str, bool]] = []
+    for match in _MENTION_RE.finditer(text):
+        if any(a <= match.start() < b for a, b in ignored):
+            continue
+        if match.group(1) is not None:
+            path_part = match.group(1).replace('\\"', '"').strip()
+            sym_part = _trim_token(match.group(2) or "")
+            token = f"{path_part}:{sym_part}" if sym_part else path_part
+            raw = f'@"{path_part}"' + (f":{sym_part}" if sym_part else "")
+            quoted = True
+        elif match.group(3) is not None:
+            path_part = match.group(3).replace("\\'", "'").strip()
+            sym_part = _trim_token(match.group(4) or "")
+            token = f"{path_part}:{sym_part}" if sym_part else path_part
+            raw = f"@'{path_part}'" + (f":{sym_part}" if sym_part else "")
+            quoted = True
+        else:
+            token = _trim_token(match.group(5) or "")
+            raw = "@" + token if token else ""
+            quoted = False
+        if not token or not token.strip("."):
+            continue
+        out.append((token, raw, quoted))
+    return out
+
+
+def _resolve_token_detailed(
+    token: str,
+    raw_token: str,
+    index_or_root,
+    *,
+    files: list[str] | None = None,
+    source: str = "typed",
+) -> tuple[list[PinnedContext], PinIssue | None]:
+    root, index = _split_root_index(index_or_root)
+    if files is None:
+        files = _workspace_files(root, index)
+    token = (token or "").strip()
+    if not token or not token.strip("."):
+        return [], None
 
     session_match = _SESSION_TOKEN_RE.match(token)
     if session_match:
-        return _session_pin(raw_token, session_match.group(1), root)
+        pins = _session_pin(raw_token, session_match.group(1), root)
+        if pins:
+            for p in pins:
+                p.source = source
+            return pins, None
+        return [], PinIssue(
+            raw_token=raw_token, token=token, reason="unresolved",
+            detail=f"Session reference {raw_token} was not found.",
+        )
+
+    # Refuse sensitive/secret paths explicitly before file lookup.
+    norm_check = fileio.normalise_rel(token.split(":", 1)[0]).strip("/")
+    if norm_check and security.is_sensitive_path(norm_check):
+        return [], PinIssue(
+            raw_token=raw_token, token=token, reason="sensitive",
+            detail=f"Refused sensitive path {raw_token} (secret/credential file).",
+        )
 
     # `file.py:symbol` -- scope the symbol lookup to that file.
     if ":" in token:
         left, right = token.split(":", 1)
-        rel = _resolve_file(left, files)
-        if rel:
+        rel, status, candidates = _resolve_file_detailed(left, files)
+        if status == "ok" and rel:
             if not right.strip():
-                return [_file_pin(raw_token, rel, root)]
+                pin = _file_pin(raw_token, rel, root)
+                pin.source = source
+                return [pin], None
             hits = _symbol_hits(right.strip(), rel, root, index)
             pins = [p for c in hits
                     for p in [_symbol_pin(raw_token, right.strip(), c, root)]
                     if p is not None]
-            return pins or [_file_pin(raw_token, rel, root)]
+            if pins:
+                for p in pins:
+                    p.source = source
+                return pins, None
+            pin = _file_pin(raw_token, rel, root)
+            pin.source = source
+            return [pin], None
+        if status == "ambiguous":
+            return [], PinIssue(
+                raw_token=raw_token, token=token, reason="ambiguous",
+                candidates=tuple(candidates),
+                detail=(f"Ambiguous file reference {raw_token}; specify an "
+                        f"exact relative path ({', '.join(candidates[:5])})."),
+            )
+        return [], PinIssue(
+            raw_token=raw_token, token=token, reason="unresolved",
+            candidates=tuple(candidates),
+            detail=f"Unresolved reference {raw_token}.",
+        )
 
-    file_rel = _resolve_file(token, files)
+    file_rel, file_status, file_candidates = _resolve_file_detailed(token, files)
     hits = _symbol_hits(token, None, root, index)
-    file_like = ("/" in token or "\\" in token
-                 or _has_known_extension(token)
-                 or (file_rel is not None
-                     and token.lower() == file_rel.lower()))
+    file_like = (
+        "/" in token
+        or "\\" in token
+        or token.startswith(".")
+        or _has_known_extension(token)
+        or (file_rel is not None and token.lower() == file_rel.lower())
+    )
     if hits and not file_like:
         pins = [p for c in hits
                 for p in [_symbol_pin(raw_token, token, c, root)]
                 if p is not None]
         if pins:
-            return pins
-    if file_rel:
-        return [_file_pin(raw_token, file_rel, root)]
+            for p in pins:
+                p.source = source
+            return pins, None
+    if file_status == "ok" and file_rel:
+        pin = _file_pin(raw_token, file_rel, root)
+        pin.source = source
+        return [pin], None
+    if file_status == "ambiguous":
+        return [], PinIssue(
+            raw_token=raw_token, token=token, reason="ambiguous",
+            candidates=tuple(file_candidates),
+            detail=(f"Ambiguous file reference {raw_token}; specify an exact "
+                    f"relative path ({', '.join(file_candidates[:5])})."),
+        )
     if hits:
-        return [p for c in hits
+        pins = [p for c in hits
                 for p in [_symbol_pin(raw_token, token, c, root)]
                 if p is not None]
-    return []
+        if pins:
+            for p in pins:
+                p.source = source
+            return pins, None
+    return [], PinIssue(
+        raw_token=raw_token, token=token, reason="unresolved",
+        candidates=tuple(file_candidates),
+        detail=(f"Unresolved reference {raw_token}"
+                + (f" (did you mean: {', '.join(file_candidates[:3])}?)"
+                   if file_candidates else ".")),
+    )
+
+
+def _resolve_token(token: str, raw_token: str, index_or_root
+                   ) -> list[PinnedContext]:
+    pins, _issue = _resolve_token_detailed(token, raw_token, index_or_root)
+    return pins
 
 
 def _decorator_spans(prompt: str) -> list[tuple[int, int]]:
@@ -1217,51 +1430,176 @@ def _dedupe_pins(pins: list[PinnedContext]) -> list[PinnedContext]:
     return out
 
 
+def _normalize_unpinned_set(values, files: list[str]) -> tuple[set[str], list[str]]:
+    """Resolve explicit unpin entries to normalized path keys and display paths."""
+    if isinstance(values, str):
+        values = [values]
+    keys: set[str] = set()
+    labels: list[str] = []
+    for raw in values or ():
+        if isinstance(raw, dict):
+            raw = (raw.get("path") or raw.get("file")
+                   or raw.get("insert") or raw.get("label") or "")
+        tok, _quoted = _unquote_pin_ref(str(raw or ""))
+        if not tok:
+            continue
+        path_part = tok.split(":", 1)[0]
+        rel, status, _cands = _resolve_file_detailed(path_part, files)
+        chosen = rel if status == "ok" and rel else fileio.normalise_rel(path_part).strip("/")
+        key = fileio.path_key(chosen)
+        if key:
+            keys.add(key)
+        tok_key = fileio.path_key(fileio.normalise_rel(tok).strip("/"))
+        if tok_key:
+            keys.add(tok_key)
+        if chosen and chosen not in labels:
+            labels.append(chosen)
+    return keys, labels
+
+
+def resolve_prompt_pins(
+    prompt: str,
+    index_or_root,
+    *,
+    explicit_refs=(),
+    unpinned_refs=(),
+    inserted_refs=(),
+) -> PinResolution:
+    """Resolve prompt `@` mentions and explicit pill pins with LH5 semantics.
+
+    - Supports `@"src/mi módulo.py"`, `@docs/設計.md`, `@.editorconfig`, and
+      exact relative paths for duplicate basenames without fuzzy substitution.
+    - Distinguishes intentionally typed mentions (`source="typed"`) from
+      UI-inserted pin tokens (`source="inserted"`) and pill refs (`source="pill"`).
+    - Explicit unpin (`unpinned_refs`) removes forced inclusion for that file
+      and records a disclosure that ordinary authorized retrieval can still
+      find the file if needed.
+    - Reports unresolved, ambiguous, and sensitive references in `issues`.
+    """
+    root, index = _split_root_index(index_or_root)
+    files = _workspace_files(root, index)
+
+    unpinned_keys, unpinned_labels = _normalize_unpinned_set(unpinned_refs, files)
+    inserted_keys, _ = _normalize_unpinned_set(inserted_refs, files)
+
+    def _is_unpinned(pin: PinnedContext) -> bool:
+        if not unpinned_keys:
+            return False
+        if pin.path and fileio.path_key(pin.path) in unpinned_keys:
+            return True
+        tok, _q = _unquote_pin_ref(pin.raw_token)
+        if tok and fileio.path_key(fileio.normalise_rel(tok).strip("/")) in unpinned_keys:
+            return True
+        return False
+
+    pins: list[PinnedContext] = []
+    issues: list[PinIssue] = []
+    seen_issues: set[tuple[str, str]] = set()
+    removed_unpinned: list[str] = []
+
+    def _record_issue(issue: PinIssue | None) -> None:
+        if issue is None:
+            return
+        ikey = (issue.reason, issue.token.lower())
+        if ikey not in seen_issues:
+            seen_issues.add(ikey)
+            issues.append(issue)
+
+    # 1. Prompt mentions (`source="typed"` unless matched in `inserted_refs`).
+    for token, raw_token, _quoted in _extract_mentions(prompt):
+        norm_tok = fileio.path_key(fileio.normalise_rel(token.split(":", 1)[0]).strip("/"))
+        src = "inserted" if (inserted_keys and norm_tok in inserted_keys) else "typed"
+        resolved, issue = _resolve_token_detailed(
+            token, raw_token, index_or_root, files=files, source=src)
+        if resolved:
+            for p in resolved:
+                if _is_unpinned(p):
+                    if p.path and p.path not in removed_unpinned:
+                        removed_unpinned.append(p.path)
+                else:
+                    pins.append(p)
+        elif issue is not None:
+            # If an explicitly unpinned inserted token doesn't resolve, skip noise.
+            if not (src == "inserted" and norm_tok in unpinned_keys):
+                _record_issue(issue)
+
+    # 2. Explicit pill / API refs (`source="pill"`).
+    if isinstance(explicit_refs, str):
+        explicit_refs = [explicit_refs]
+    for value in explicit_refs or ():
+        if isinstance(value, dict):
+            value = (value.get("insert") or value.get("label")
+                     or value.get("path") or value.get("file") or "")
+        token, _quoted = _unquote_pin_ref(str(value or ""))
+        if not token:
+            continue
+        raw_token = format_pin_token(token) or ("@" + token)
+        resolved, issue = _resolve_token_detailed(
+            token, raw_token, index_or_root, files=files, source="pill")
+        if resolved:
+            for p in resolved:
+                if _is_unpinned(p):
+                    if p.path and p.path not in removed_unpinned:
+                        removed_unpinned.append(p.path)
+                else:
+                    pins.append(p)
+        else:
+            _record_issue(issue)
+
+    # Track all explicitly unpinned files (including those removed before
+    # resolution so the caller always gets the disclosure).
+    for lbl in unpinned_labels:
+        if lbl not in removed_unpinned:
+            removed_unpinned.append(lbl)
+
+    disclosure = ""
+    if removed_unpinned:
+        disclosure = (
+            "Explicitly unpinned (removed from forced context; ordinary "
+            "authorized retrieval can still read these files if needed): "
+            + ", ".join(removed_unpinned)
+        )
+
+    return PinResolution(
+        pins=_dedupe_pins(pins),
+        issues=issues,
+        unpinned=removed_unpinned,
+        disclosure=disclosure,
+    )
+
+
+def format_pin_issues(issues: list[PinIssue]) -> str:
+    """Human-readable summary of unresolved/ambiguous/sensitive `@` pins."""
+    if not issues:
+        return ""
+    lines = ["Pin reference notice:"]
+    for issue in issues:
+        lines.append(f"- {issue.detail or issue.raw_token}")
+    return "\n".join(lines)
+
+
 def parse_pinned_references(prompt: str, index_or_root
                             ) -> list[PinnedContext]:
     """Resolve `@file` and `@symbol` mentions in `prompt`.
 
-    Files match an exact relative path, a unique basename, or an unambiguous
-    case-insensitive prefix/fuzzy match. Symbols match an exact qualname
-    (`Class.method`, `file.py:symbol`) or a unique indexed member name.
-    Email addresses (`name@domain.com`) and decorator lines inside fenced
-    Python blocks are ignored. Resolution order follows the prompt, and each
-    resolved item is deduplicated by (kind, path, symbol, line span).
+    Supports unambiguous `@"src/mi módulo.py"`, `@docs/設計.md`, `@.editorconfig`,
+    exact relative paths, unique basenames, and AST symbols (`Class.method`,
+    `file.py:symbol`). Email addresses (`name@domain.com`) and decorator lines
+    inside fenced Python blocks are ignored. Resolution order follows the
+    prompt, and each resolved item is deduplicated by (kind, path, symbol,
+    line span).
     """
-    text = str(prompt or "")
-    if not text:
-        return []
-    ignored = _decorator_spans(text)
-    pins: list[PinnedContext] = []
-    for match in _MENTION_RE.finditer(text):
-        if any(a <= match.start() < b for a, b in ignored):
-            continue
-        token = _trim_token(match.group(1))
-        if not token:
-            continue
-        pins.extend(_resolve_token(token, "@" + token, index_or_root))
-    return _dedupe_pins(pins)
+    return resolve_prompt_pins(prompt, index_or_root).pins
 
 
 def resolve_pinned_references(values, index_or_root) -> list[PinnedContext]:
     """Resolve an explicit `pinned` request list (`["@a.py", "Class.run"]`).
 
     A dict item from the GUI's autocomplete uses its `insert`, `label` or
-    `path` field. Leading `@` is optional; order is preserved and duplicate
-    resolutions collapse.
+    `path` field. Leading `@` and surrounding quotes are optional; order is
+    preserved and duplicate resolutions collapse.
     """
-    if isinstance(values, str):
-        values = [values]
-    pins: list[PinnedContext] = []
-    for value in values or ():
-        if isinstance(value, dict):
-            value = (value.get("insert") or value.get("label")
-                     or value.get("path") or value.get("file") or "")
-        token = _trim_token(str(value or "").strip().lstrip("@").strip())
-        if not token:
-            continue
-        pins.extend(_resolve_token(token, "@" + token, index_or_root))
-    return _dedupe_pins(pins)
+    return resolve_prompt_pins("", index_or_root, explicit_refs=values).pins
 
 
 def render_pinned_context(pins) -> str:

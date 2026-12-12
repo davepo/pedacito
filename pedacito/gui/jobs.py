@@ -1958,37 +1958,172 @@ def _extract_images(opts: dict) -> list[dict]:
     return imagegen_mod.normalize_image_attachments(raw)
 
 
-def compose(text: str, attachments: list | None) -> str:
-    """The typed text plus any attached text files, capped to a sane size."""
-    parts = [(text or "").strip()]
+def inspect_text_attachments(text: str, attachments: list | None, *,
+                             max_chars: int = MAX_TEXT_CHARS) -> dict:
+    """Measure combined prompt + text attachments before sending (P2).
+
+    Returns exact char/line counts, whether clipping would occur, the exact
+    retained range (`retained_chars`, `retained_lines`), and per-attachment
+    clipping status so callers never silently clip oversized inputs.
+    """
+    typed = (text or "").strip()
+    parts: list[tuple[str, str]] = []
+    if typed:
+        parts.append(("(prompt)", typed))
     for a in attachments or []:
-        if _is_image_item(a):
+        if not isinstance(a, dict) or _is_image_item(a):
             continue
         name = str(a.get("name") or "attachment")
         body = str(a.get("text") or "").strip()
         if body:
-            parts.append(f"--- attached file: {name} ---\n{body}")
-    out = "\n\n".join(p for p in parts if p)
-    if len(out) > MAX_TEXT_CHARS:
-        STATE.add_message("system", f"Input truncated from {len(out):,} to "
-                          f"{MAX_TEXT_CHARS:,} characters.")
-        out = out[:MAX_TEXT_CHARS]
-    return out
+            parts.append((name, f"--- attached file: {name} ---\n{body}"))
+    combined = "\n\n".join(body for _name, body in parts)
+    total_chars = len(combined)
+    total_lines = combined.count("\n") + 1 if combined else 0
+    exceeds = total_chars > max_chars
+
+    clipped_files: list[dict] = []
+    cursor = 0
+    for idx_part, (name, body) in enumerate(parts):
+        if idx_part > 0:
+            cursor += 2  # "\n\n"
+        start = cursor
+        end = start + len(body)
+        cursor = end
+        if name == "(prompt)":
+            continue
+        kept_end = min(end, max_chars)
+        kept = max(0, kept_end - start)
+        if kept < len(body):
+            clipped_files.append({
+                "name": name,
+                "total_chars": len(body),
+                "retained_chars": kept,
+                "omitted_chars": len(body) - kept,
+                "omitted_completely": kept == 0,
+            })
+
+    retained_prefix = combined[:max_chars] if exceeds else combined
+    return {
+        "combined": combined,
+        "total_chars": total_chars,
+        "total_lines": total_lines,
+        "max_chars": max_chars,
+        "exceeds": exceeds,
+        "retained_chars": len(retained_prefix),
+        "retained_lines": (retained_prefix.count("\n") + 1
+                           if retained_prefix else 0),
+        "omitted_chars": max(0, total_chars - len(retained_prefix)),
+        "omitted_lines": max(
+            0, total_lines - (retained_prefix.count("\n") + 1
+                              if retained_prefix else 0)),
+        "clipped_files": clipped_files,
+    }
+
+
+def compose(text: str, attachments: list | None, *,
+            allow_truncate: bool = False,
+            max_chars: int = MAX_TEXT_CHARS) -> str:
+    """The typed text plus any attached text files, with P2 size honesty.
+
+    Never silently clips oversized attachments after submission: when combined
+    text exceeds `max_chars`, raises `ConfigError` disclosing the exact
+    retained range and affected files unless `allow_truncate=True` was
+    explicitly confirmed. When truncation is explicitly confirmed, appends an
+    unmistakable retained-range disclosure to the prompt so the model never
+    computes whole-dataset answers from a clipped prefix.
+    """
+    info = inspect_text_attachments(text, attachments, max_chars=max_chars)
+    out = info["combined"]
+    if not info["exceeds"]:
+        return out
+
+    affected = ", ".join(f["name"] for f in info["clipped_files"]) or "input"
+    if not allow_truncate:
+        raise ConfigError(
+            f"Combined text/attachments ({info['total_chars']:,} chars, "
+            f"{info['total_lines']:,} lines) exceed the {max_chars:,}-character "
+            f"inline limit (affected: {affected}). Only chars 1-"
+            f"{info['retained_chars']:,} (lines 1-{info['retained_lines']:,} "
+            f"of {info['total_lines']:,}) would be retained, omitting "
+            f"{info['omitted_chars']:,} chars. Refusing silent truncation so "
+            "whole-file/whole-dataset conclusions are never computed from a "
+            "clipped prefix: narrow the input, reference the full local file "
+            "on disk for exact analysis, or explicitly confirm truncation "
+            "(allow_truncate=True)."
+        )
+
+    # Explicitly confirmed lossy send: cut on a clean line boundary and append
+    # an explicit retained-range banner visible to both user and model.
+    banner_reserve = 260
+    keep_limit = max(200, max_chars - banner_reserve)
+    clipped = out[:keep_limit]
+    nl = clipped.rfind("\n")
+    if nl > keep_limit // 2:
+        clipped = clipped[:nl]
+    kept_chars = len(clipped)
+    kept_lines = clipped.count("\n") + 1 if clipped else 0
+    omitted_chars = max(0, info["total_chars"] - kept_chars)
+    omitted_lines = max(0, info["total_lines"] - kept_lines)
+    notice = (
+        f"[ATTACHMENT TRUNCATED: kept chars 1-{kept_chars:,} "
+        f"(lines 1-{kept_lines:,} of {info['total_lines']:,}; omitted "
+        f"{omitted_chars:,} chars / {omitted_lines:,} lines; affected: "
+        f"{affected}). Do NOT treat this prefix as the complete file or "
+        "compute whole-dataset totals from it.]"
+    )
+    STATE.add_message("system", notice)
+    return clipped + "\n\n" + notice
 
 
 def _echo_user(mode: str, text: str, attachments: list | None,
-               opts: dict | None = None, images: list | None = None) -> None:
+               opts: dict | None = None, images: list | None = None,
+               job: Job | None = None) -> str:
+    """Record the user prompt once and return its canonical turn ID (LH1)."""
+    from .. import conversation_ctx as conv_ctx_mod
+
     if opts is not None and opts.get("_echoed"):
-        return                      # already recorded synchronously by spawn
+        explicit = conv_ctx_mod.normalize_turn_id(opts.get("turn_id"))
+        if explicit:
+            return explicit
+        if job is not None:
+            jid = conv_ctx_mod.normalize_turn_id(
+                getattr(job, "submission_turn_id", ""))
+            if jid:
+                return jid
+        last_echoed = conv_ctx_mod.normalize_turn_id(
+            getattr(STATE, "_last_echoed_turn_id", ""))
+        if last_echoed:
+            return last_echoed
+        # Fallback when a caller manually added the user row and set _echoed.
+        snap = STATE.messages_snapshot()
+        for m in reversed(snap):
+            if str(m.get("role") or "") == "user":
+                return conv_ctx_mod.normalize_turn_id(
+                    m.get("turn_id") or m.get("id"))
+        return ""
     # E-08: persist the FULL prompt text (the UI collapses long messages
     # visually); truncation here used to destroy prompt history for replay.
     shown = text
     combined = list(attachments or ()) + list(images or ())
-    STATE.add_message("user", shown, mode=mode, attachments=[
+    msg = STATE.add_message("user", shown, mode=mode, attachments=[
         _attachment_summary(a) for a in combined if isinstance(a, dict)])
+    turn_id = conv_ctx_mod.normalize_turn_id(
+        msg.get("turn_id") or msg.get("id") if isinstance(msg, dict) else "")
+    try:
+        STATE._last_echoed_turn_id = turn_id
+    except (AttributeError, TypeError):
+        pass
+    active_job = job if job is not None else getattr(STATE, "job", None)
+    if active_job is not None and turn_id:
+        try:
+            active_job.submission_turn_id = turn_id
+        except (AttributeError, TypeError):
+            pass
+    return turn_id
 
 
-def echo_submission(mode: str, body: dict) -> None:
+def echo_submission(mode: str, body: dict) -> str:
     """Record the submitted prompt before the worker thread starts.
 
     The job functions also call `_echo_user`, but they see the `_echoed`
@@ -2000,10 +2135,10 @@ def echo_submission(mode: str, body: dict) -> None:
     plan_file = str(body.get("plan_file") or "").strip()
     if not text.strip() and not attachments and not images and not (
             mode == "auto" and plan_file):
-        return
+        return ""
     shown = text or (f"plan: {plan_file}" if mode == "auto" and plan_file
                      else "")
-    _echo_user(mode, shown, attachments, images=images)
+    return _echo_user(mode, shown, attachments, images=images)
 
 
 # --- project ------------------------------------------------------------------
@@ -2992,14 +3127,9 @@ def _apply_security_choices(cfg, opts: dict) -> None:
         pass
 
 
-def _set_pinned_refs(cfg, opts: dict) -> None:
-    """Attach the composer's explicit pinned context to this run.
-
-    The prompt's own `@file`/`@symbol` mentions are parsed by the agent; this
-    list carries the Pinned pills (and API clients' `pinned` payload) so a
-    pin survives even when the visible prompt text no longer shows the token.
-    """
-    values = opts.get("pinned") or []
+def _extract_pin_list(values) -> list[str]:
+    if not values:
+        return []
     if isinstance(values, dict):
         values = [values]
     refs: list[str] = []
@@ -3010,11 +3140,131 @@ def _set_pinned_refs(cfg, opts: dict) -> None:
         text = str(value or "").strip().lstrip("@").strip()
         if text and text not in refs:
             refs.append(text)
+    return refs
+
+
+def _set_pinned_refs(cfg, opts: dict) -> None:
+    """Attach the composer's explicit pinned/unpinned context to this run (LH5).
+
+    The prompt's own `@file`/`@symbol` mentions are parsed by the agent; this
+    list carries the Pinned pills (and API clients' `pinned` payload) plus any
+    explicitly unpinned paths (`unpinned`) and UI-inserted pin tokens
+    (`inserted_pins`) so removing a pill removes forced inclusion cleanly.
+    """
+    refs = _extract_pin_list(opts.get("pinned"))
+    unpinned = _extract_pin_list(opts.get("unpinned"))
+    inserted = _extract_pin_list(opts.get("inserted_pins"))
     try:
         cfg._pinned_refs = refs
+        cfg._unpinned_refs = unpinned
+        cfg._inserted_pin_refs = inserted
     except (AttributeError, TypeError, ValueError) as exc:
         logger.debug("Could not pin GUI references: %s", exc)
         pass
+
+
+def _report_pin_preflight(prompt: str, index_or_root, cfg) -> None:
+    """Surface unresolved/ambiguous `@` pins and explicit-unpin disclosures
+    cleanly before execution (LH5)."""
+    if index_or_root is None:
+        return
+    try:
+        from .. import select as select_mod
+        file_refs = [
+            ref for ref in (getattr(cfg, "_pinned_refs", ()) or ())
+            if not str(ref).strip().lower().startswith("skill:")
+        ]
+        res = select_mod.resolve_prompt_pins(
+            prompt, index_or_root,
+            explicit_refs=file_refs,
+            unpinned_refs=getattr(cfg, "_unpinned_refs", ()) or (),
+            inserted_refs=getattr(cfg, "_inserted_pin_refs", ()) or (),
+        )
+        if res.issues:
+            STATE.add_message("system", select_mod.format_pin_issues(res.issues),
+                              kind="pin_notice")
+        if res.disclosure:
+            STATE.add_message("system", res.disclosure, kind="pin_notice")
+    except Exception as exc:
+        logger.debug("Pin preflight notice skipped: %s", exc)
+
+
+def _active_session_store_ref() -> tuple[str, str]:
+    """Return ``(session_store_id, active_branch)`` for the active GUI thread."""
+    try:
+        with STATE.lock:
+            tid = getattr(STATE, "thread_id", "")
+            threads = getattr(STATE, "threads", None) or {}
+            rec = threads.get(tid) if isinstance(threads, dict) else None
+            if isinstance(rec, dict):
+                sid = str(rec.get("session_store_id") or "").strip()
+                branch = str(rec.get("active_branch") or "").strip()
+                return sid, branch
+    except Exception:
+        pass
+    return "", ""
+
+
+def _attach_conversation_context(
+    cfg,
+    *,
+    root,
+    current_turn_id: str = "",
+    purpose: str = "prompt",
+    client=None,
+    opts: dict | None = None,
+):
+    """Build and attach LH1 bounded, branch-aware conversation context to `cfg`."""
+    from .. import conversation_ctx as conv_ctx_mod
+    from .. import session_store
+
+    sid, branch = _active_session_store_ref()
+    if opts:
+        sid = str(opts.get("session_store_id") or sid or "").strip()
+        branch = str(opts.get("branch_name") or branch or "").strip()
+
+    prior_snapshot = STATE.messages_snapshot()
+    ctx = None
+    if root is not None and sid:
+        try:
+            with session_store.SessionStore(root, read_only=True) as store:
+                ctx = conv_ctx_mod.build_context(
+                    prior_messages=prior_snapshot,
+                    store=store,
+                    session_id=sid,
+                    branch_name=branch,
+                    current_turn_id=current_turn_id,
+                    cfg=cfg,
+                    client=client,
+                    purpose=purpose,
+                )
+        except Exception as exc:
+            logger.debug("SessionStore context read skipped: %s", exc)
+            ctx = None
+
+    if ctx is None:
+        ctx = conv_ctx_mod.build_context(
+            prior_messages=prior_snapshot,
+            branch_name=branch,
+            current_turn_id=current_turn_id,
+            cfg=cfg,
+            client=client,
+            purpose=purpose,
+        )
+    try:
+        cfg._conversation_context = ctx.prompt_block
+        cfg._conversation_ctx_meta = {
+            "included_turn_ids": list(ctx.included_turn_ids),
+            "excluded_turn_ids": list(ctx.excluded_turn_ids),
+            "token_estimate": ctx.token_estimate,
+            "token_budget": ctx.token_budget,
+            "compacted": ctx.compacted,
+            "branch_name": ctx.branch_name,
+            "session_id": ctx.session_id,
+        }
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return ctx
 
 
 _EXECUTION_MODES = ("two_phase", "interleaved", "auto")
@@ -3119,13 +3369,16 @@ def run_task(job: Job, opts: dict) -> None:
     _ensure_index(job)
     p = _project()
     images = _extract_images(opts)
-    task = compose(opts.get("text", ""), opts.get("attachments"))
+    allow_truncate = bool(opts.get("allow_truncate") or opts.get("confirm_truncate"))
+    task = compose(opts.get("text", ""), opts.get("attachments"),
+                   allow_truncate=allow_truncate)
     if not task and images:
         task = "Inspect the attached image(s)."
     if not task:
         raise ConfigError("Describe the change you want first.")
-    _echo_user("task", opts.get("text", "") or task, opts.get("attachments"),
-               opts, images=images)
+    current_turn_id = _echo_user("task", opts.get("text", "") or task,
+                                 opts.get("attachments"), opts, images=images,
+                                 job=job)
     write = opts.get("write", "review")
     reviewing, apply = write == "review", write == "apply"
     plan_pref = opts.get("plan", "auto")
@@ -3133,9 +3386,13 @@ def run_task(job: Job, opts: dict) -> None:
     cfg, client, root = p.cfg, p.client, p.root
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
+    _report_pin_preflight(task, p.idx or root, cfg)
     _apply_execution_mode(cfg, opts)
-    # E-03: a follow-up task in the same thread sees the prior failure ledger.
+    # E-03 + LH1: carry prior failure ledger AND bounded active-branch history.
     _begin_turn(cfg)
+    _attach_conversation_context(
+        cfg, root=root, current_turn_id=current_turn_id,
+        purpose="prompt", client=client, opts=opts)
     blocked = _escalation_blocked(cfg, root, opts, "task")
     if blocked:
         STATE.add_message("assistant", blocked, kind="error", level="warn",
@@ -3290,10 +3547,13 @@ def run_explain(job: Job, opts: dict) -> None:
     With no project open this becomes the standalone Ask: answer the prompt
     directly with the selected global profile instead of refusing. The state
     payload marks the session as the scratchpad until a project is opened."""
-    from .. import imagegen as imagegen_mod
+    from .. import conversation_ctx as conv_ctx_mod
+    from .. import session_store as session_store_mod
 
     images = _extract_images(opts)
-    question = compose(opts.get("text", ""), opts.get("attachments"))
+    allow_truncate = bool(opts.get("allow_truncate") or opts.get("confirm_truncate"))
+    question = compose(opts.get("text", ""), opts.get("attachments"),
+                       allow_truncate=allow_truncate)
     if not question and images:
         question = "Describe the attached image(s)."
     if not question:
@@ -3304,35 +3564,66 @@ def run_explain(job: Job, opts: dict) -> None:
         p = _global_project(str(opts.get("profile") or ""))
     else:
         p = _project()
-    _echo_user("explain", opts.get("text", "") or question,
-               opts.get("attachments"), opts, images=images)
+    current_turn_id = _echo_user(
+        "explain", opts.get("text", "") or question,
+        opts.get("attachments"), opts, images=images, job=job)
     _set_pinned_refs(p.cfg, opts)
+    if p.agent is not None:
+        _report_pin_preflight(question, p.idx or p.root, p.cfg)
     _record_resolved_route(p.cfg, "ask")
     # E-03: a follow-up question in the same thread sees the prior failure.
     prior_note = _begin_turn(p.cfg)
     if prior_note:
         question = question + "\n\n[Prior turn outcome]\n" + prior_note
+    if p.agent is not None:
+        _attach_conversation_context(
+            p.cfg, root=p.root, current_turn_id=current_turn_id,
+            purpose="prompt", client=p.client, opts=opts)
     _evict_other_servers(p.cfg)
     with session(p, job, interactive=False, lock=False) as feed:
         p.client.warmup()
         if p.agent is not None:
-            answer = explain_mod.answer(p.agent, question, verbose=True,
-                                        stream=True, images=images or None)
+            answer = explain_mod.answer(
+                p.agent, question, verbose=True, stream=True,
+                images=images or None,
+                conversation_context=getattr(
+                    p.cfg, "_conversation_context", ""))
         else:
             p.client.site = "answer"
-            # CORE-05: the Scratchpad Ask keeps real multi-turn memory --
-            # prior user/assistant turns ride along (bounded to ~12 turns), so
-            # a follow-up question in the same chat is answered in context.
-            history = model_transcript_snapshot(STATE.messages_snapshot())
-            prior = [m for m in history
-                     if str(m.get("role") or "") in ("user", "assistant")
-                     and str(m.get("text") or "").strip()][-12:]
-            user_content = imagegen_mod.make_multimodal_content(question, images)
-            messages = [{"role": "system", "content": SCRATCH_SYSTEM}]
-            for m in prior:
-                messages.append({"role": str(m.get("role") or "user"),
-                                 "content": str(m.get("text") or "")})
-            messages.append({"role": "user", "content": user_content})
+            # LH1: build a single bounded active-branch context BEFORE the
+            # current submission, deduplicated strictly by turn ID (never by
+            # text), and append the new multimodal user turn ONCE.
+            sid, branch = _active_session_store_ref()
+            sid = str(opts.get("session_store_id") or sid or "").strip()
+            branch = str(opts.get("branch_name") or branch or "").strip()
+            prior_snap = STATE.messages_snapshot()
+            messages = None
+            if sid:
+                try:
+                    with session_store_mod.SessionStore(None, read_only=True) as store:
+                        messages, _ctx = conv_ctx_mod.build_scratchpad_messages(
+                            SCRATCH_SYSTEM, question,
+                            images=images,
+                            prior_messages=prior_snap,
+                            store=store,
+                            session_id=sid,
+                            branch_name=branch,
+                            current_turn_id=current_turn_id,
+                            cfg=p.cfg,
+                            client=p.client,
+                        )
+                except Exception:
+                    messages = None
+            if messages is None:
+                messages, _ctx = conv_ctx_mod.build_scratchpad_messages(
+                    SCRATCH_SYSTEM, question,
+                    images=images,
+                    prior_messages=prior_snap,
+                    branch_name=branch,
+                    current_turn_id=current_turn_id,
+                    cfg=p.cfg,
+                    client=p.client,
+                )
             answer = p.client.chat(
                 messages,
                 max_tokens=p.cfg.max_tokens_answer, stream=True)
@@ -3438,7 +3729,9 @@ def run_auto(job: Job, opts: dict) -> None:
     _ensure_index(job)
     p = _project()
     images = _extract_images(opts)
-    goal = compose(opts.get("text", ""), opts.get("attachments"))
+    allow_truncate = bool(opts.get("allow_truncate") or opts.get("confirm_truncate"))
+    goal = compose(opts.get("text", ""), opts.get("attachments"),
+                   allow_truncate=allow_truncate)
     plan_file = (opts.get("plan_file") or "").strip()
     if not goal and not plan_file:
         raise ConfigError("Give a goal, attach a spec, or choose a plan file.")
@@ -3453,8 +3746,9 @@ def run_auto(job: Job, opts: dict) -> None:
         raise ConfigError(
             f"Refusing sensitive plan file `{plan_target}` (secret/credential "
             "material cannot be used as a plan).")
-    _echo_user("auto", opts.get("text", "") or goal or f"plan: {plan_file}",
-               opts.get("attachments"), opts)
+    current_turn_id = _echo_user(
+        "auto", opts.get("text", "") or goal or f"plan: {plan_file}",
+        opts.get("attachments"), opts, job=job)
     # Applying is the default: the GUI behaves like `pedacito auto --apply`
     # unless the user explicitly ticked "Plan only".
     apply = not auto_plan_only(opts)
@@ -3478,9 +3772,14 @@ def run_auto(job: Job, opts: dict) -> None:
         STATE.plan_path = plan_path
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
+    if goal:
+        _report_pin_preflight(goal, p.idx or root, cfg)
     _apply_execution_mode(cfg, opts)
-    # E-03: a follow-up Auto turn in the same thread sees the prior failure.
+    # E-03 + LH1: carry prior failure ledger AND bounded active-branch history.
     _begin_turn(cfg)
+    _attach_conversation_context(
+        cfg, root=root, current_turn_id=current_turn_id,
+        purpose="prompt", client=client, opts=opts)
     if apply:
         blocked = _escalation_blocked(cfg, root, opts, "auto")
         if blocked:

@@ -518,16 +518,67 @@ def build_system_prompt(cfg, schemas: list[dict], *, native: bool,
 
 
 def build_first_user(agent, task: str) -> str:
-    """The first user turn: repo map (when the index has one) plus the task."""
+    """The first user turn: explicit pins, repo map, bounded prior conversation
+    context (LH1), and the task."""
+    from . import select as select_mod
+
+    cfg = getattr(agent, "cfg", None)
+    parts: list[str] = []
+
+    # LH5: resolve explicit @-mentions and pill pins, honoring explicit unpins
+    # and recording unresolved/ambiguous issues before execution.
+    pinned_context = ""
+    index_or_root = getattr(agent, "index", None)
+    if index_or_root is not None:
+        try:
+            refs = [str(ref).strip() for ref in
+                    (getattr(cfg, "_pinned_refs", ()) or ())
+                    if str(ref).strip()
+                    and not str(ref).strip().lower().startswith("skill:")]
+            unpinned_refs = [str(ref).strip() for ref in
+                             (getattr(cfg, "_unpinned_refs", ()) or ())
+                             if str(ref).strip()]
+            inserted_refs = [str(ref).strip() for ref in
+                             (getattr(cfg, "_inserted_pin_refs", ()) or ())
+                             if str(ref).strip()]
+            resolution = select_mod.resolve_prompt_pins(
+                task, index_or_root,
+                explicit_refs=refs,
+                unpinned_refs=unpinned_refs,
+                inserted_refs=inserted_refs,
+            )
+            agent.pinned_items = list(resolution.pins)
+            agent.pin_issues = list(resolution.issues)
+            agent.pin_unpinned = list(resolution.unpinned)
+            agent.pin_disclosure = str(resolution.disclosure or "")
+            if resolution.pins:
+                pinned_context = select_mod.render_pinned_context(
+                    resolution.pins)
+            agent.pinned_context = pinned_context
+        except Exception:
+            pinned_context = ""
+    if pinned_context:
+        parts.append("### Explicitly Pinned Context\n\n" + pinned_context)
+
     repo_map = ""
     try:
         repo_map = agent._map(task)[0] or ""
     except Exception:
         repo_map = ""
-    parts = []
     if repo_map.strip():
         parts.append("REPOSITORY MAP:\n" + repo_map.strip())
+
+    # LH1: bounded active-branch conversation context (subordinate to policy).
+    conv_ctx = str(getattr(cfg, "_conversation_context", "") or "").strip()
+    if conv_ctx:
+        parts.append(conv_ctx)
+
     parts.append("TASK:\n" + task.strip())
+
+    prior_failure = str(getattr(cfg, "_prior_turn_failure", "") or "").strip()
+    if prior_failure:
+        parts.append("[Prior turn outcome]\n" + prior_failure[:800])
+
     return "\n\n".join(parts)
 
 
