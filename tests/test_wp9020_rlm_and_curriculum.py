@@ -111,7 +111,7 @@ def test_budget_token_and_cost_caps_fail_closed_after_call():
 
 def test_budget_deadline_and_cancel():
     budget = rlm_exec.RlmBudget(timeout_s=0.001)
-    time.sleep(0.005)
+    time.sleep(0.05)
     with pytest.raises(rlm_exec.RlmBudgetError):
         budget.pre_call(1, 10, 100, {})
     budget2 = rlm_exec.RlmBudget()

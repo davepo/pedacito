@@ -609,7 +609,8 @@ def _seatbelt_canonical(p: Path) -> str:
 
 def seatbelt_profile(root: Path, network: bool, extra_rw: list[Path], *,
                      mode: str = "workspace-write",
-                     allowed_loopback_ports: tuple[int, ...] = ()) -> str:
+                     allowed_loopback_ports: tuple[int, ...] = (),
+                     allow_loopback_bind: bool = False) -> str:
     """The Seatbelt profile (last matching rule wins)."""
     # `/private/tmp` and `/private/var/folders` are always writable; in
     # `read-only` mode they are the ONLY writable trees (the project and
@@ -628,6 +629,12 @@ def seatbelt_profile(root: Path, network: bool, extra_rw: list[Path], *,
         # reachable, and no broad `(allow network*)` is ever emitted.
         for port in allowed_loopback_ports:
             lines.append(f'(allow network-outbound (remote tcp "localhost:{port}"))')
+        # Opt-in background dev servers (`processes.start` / `serve`) need to
+        # bind and accept on localhost while outbound network stays denied
+        # (matching Linux `bwrap --unshare-net` loopback parity).
+        if allow_loopback_bind and mode != "read-only":
+            lines.append('(allow network-bind (local ip "localhost:*"))')
+            lines.append('(allow network-inbound (local ip "localhost:*"))')
     lines.append("(deny file-write*)")
     lines.append("(allow file-write* "
                  + " ".join(f"(subpath {_sbpl(str(p))})" for p in writable)
@@ -653,14 +660,16 @@ def seatbelt_profile(root: Path, network: bool, extra_rw: list[Path], *,
 
 def _prefix(backend: str, root: Path, network: bool, extra_rw: list[Path],
             mode: str = "workspace-write",
-            allowed_loopback_ports: tuple[int, ...] = ()) -> list[str]:
+            allowed_loopback_ports: tuple[int, ...] = (),
+            allow_loopback_bind: bool = False) -> list[str]:
     if backend == "bwrap":
         return _bwrap_args(root, network, extra_rw, mode=mode)
     # `--` ends sandbox-exec's own options, so an argv[0] starting with `-`
     # can never be read as a Seatbelt flag.
     return ["sandbox-exec", "-p",
             seatbelt_profile(root, network, extra_rw, mode=mode,
-                             allowed_loopback_ports=allowed_loopback_ports),
+                             allowed_loopback_ports=allowed_loopback_ports,
+                             allow_loopback_bind=allow_loopback_bind),
             "--"]
 
 
@@ -796,6 +805,7 @@ def wrap(
     *,
     extra_rw_paths: tuple[Path | str, ...] | list[Path | str] = (),
     allowed_loopback_ports: tuple[int, ...] | list[int] = (),
+    allow_loopback_bind: bool = False,
 ) -> tuple[list[str], str]:
     """(argv to run, note). The note is '' when unsandboxed, else a short
     description the caller can show the model on failure.
@@ -905,5 +915,6 @@ def wrap(
                 note + _loopback_fallback_note(scope.allowed_loopback_ports))
     return (_prefix(backend, root, net, extra + list(scope.extra_rw_paths),
                     mode=mode,
-                    allowed_loopback_ports=scope.allowed_loopback_ports)
+                    allowed_loopback_ports=scope.allowed_loopback_ports,
+                    allow_loopback_bind=allow_loopback_bind)
             + argv, note)
