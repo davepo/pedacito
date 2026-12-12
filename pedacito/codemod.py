@@ -3227,14 +3227,14 @@ def _recipe_remove_param(root, request, loaded, source, options, *, cfg,
 
     def check_call(call: ast.Call, recv_off: int = 0) -> ast.AST | None:
         if kwonly_index is not None:
-            for keyword in call.keywords:
-                if keyword.arg is None:
+            for kwarg in call.keywords:
+                if kwarg.arg is None:
                     raise _Refuse(
                         f"refused: a call at line {call.lineno} uses "
                         "**kwargs; the keyword-only argument cannot be "
                         "mapped provably")
-                if keyword.arg == name:
-                    return keyword
+                if kwarg.arg == name:
+                    return kwarg
             return None
         err = _call_positional_count_ok(call)
         if err:

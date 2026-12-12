@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,11 +31,22 @@ def test_daemon_spawn_prompt_clears_a_poisoned_cancel_event(tmp_path):
     srv = daemon.DaemonServer(state_dir=tmp_path / "state")
     root = tmp_path / "p"
     root.mkdir()
+    started = threading.Event()
+    release = threading.Event()
+
+    def runner(ctx, task, apply_, pinned=None):
+        started.set()
+        release.wait(timeout=5)
+        return {"reply": "done"}
+
+    srv._runner = runner
     ws = srv.create_session(root)
     ws.ctx.cancel_event.set()           # a prior cancel poisoned the event
     srv._spawn_prompt(ws, "next task", False)
+    assert started.wait(timeout=5)
     assert not ws.ctx.cancel_event.is_set()
     assert ws.state == "running"
+    release.set()
     srv.stop()
 
 

@@ -378,7 +378,7 @@ _MAX_MESSAGE = 500
 _TASK_LINE_RE = re.compile(
     r"^(\s*(?:[-*]|\d+\.)\s*)\[([ xX!\-])\]\s*(.*)$")
 _FILE_TOKEN_RE = re.compile(
-    r"(?:/|\.{1,2}[\\/]|\.?[\w@])[\w@./\\\-]*")
+    r"(?:[A-Za-z]:[\\/]|/|\.{1,2}[\\/]|\.?[\w@])[\w@./\\\-]*")
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 _BACKTICK_RE = re.compile(r"`([^`\n]{1,160})`")
 _FILE_EXTS = {str(e).lower() for e in (set(CODE_EXTS) | set(REFERENCE_EXTS))}

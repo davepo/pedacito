@@ -122,6 +122,7 @@ def test_five_builtin_packs_en_es_labels_and_trademark_free():
 def test_user_packs_load_from_user_config_only_and_strip_unsafe_fields(tmp_path, monkeypatch):
     user_cfg = tmp_path / "user_cfg"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(user_cfg))
+    monkeypatch.setenv("APPDATA", str(user_cfg))
     user_personas = user_cfg / "pedacito" / "personas"
     user_personas.mkdir(parents=True)
 

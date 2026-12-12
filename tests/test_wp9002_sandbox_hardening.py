@@ -121,12 +121,13 @@ def test_main_parent_forks_and_cleans_up_private_tmp(monkeypatch, tmp_path):
     monkeypatch.setattr(sandbox_linux, "_parse_argv", lambda a: parsed)
     monkeypatch.setattr(sandbox_linux.tempfile, "mkdtemp",
                         lambda *a, **k: str(tmp_path / "pvt"))
-    monkeypatch.setattr(sandbox_linux.os, "fork", lambda: 12345)
+    monkeypatch.setattr(sandbox_linux.os, "fork", lambda: 12345, raising=False)
     events = []
     monkeypatch.setattr(sandbox_linux.os, "waitpid",
-                        lambda pid, opts: events.append("waitpid") or (pid, 0))
+                        lambda pid, opts: events.append("waitpid") or (pid, 0),
+                        raising=False)
     monkeypatch.setattr(sandbox_linux.os, "waitstatus_to_exitcode",
-                        lambda st: 0)
+                        lambda st: 0, raising=False)
     monkeypatch.setattr(sandbox_linux.shutil, "rmtree",
                         lambda p, **k: events.append(("rmtree", p)))
     exits = []
@@ -148,11 +149,11 @@ def test_main_parent_translates_signal_to_128_plus_sig(monkeypatch, tmp_path):
     monkeypatch.setattr(sandbox_linux, "_parse_argv", lambda a: parsed)
     monkeypatch.setattr(sandbox_linux.tempfile, "mkdtemp",
                         lambda *a, **k: str(tmp_path / "pvt"))
-    monkeypatch.setattr(sandbox_linux.os, "fork", lambda: 12345)
+    monkeypatch.setattr(sandbox_linux.os, "fork", lambda: 12345, raising=False)
     monkeypatch.setattr(sandbox_linux.os, "waitpid",
-                        lambda pid, opts: (pid, 0))
+                        lambda pid, opts: (pid, 0), raising=False)
     monkeypatch.setattr(sandbox_linux.os, "waitstatus_to_exitcode",
-                        lambda st: -9)
+                        lambda st: -9, raising=False)
     monkeypatch.setattr(sandbox_linux.shutil, "rmtree", lambda p, **k: None)
     exits = []
 
@@ -171,13 +172,14 @@ def test_main_child_applies_landlock_and_execs(monkeypatch):
     monkeypatch.setattr(sandbox_linux, "_parse_argv", lambda a: parsed)
     monkeypatch.setattr(sandbox_linux.tempfile, "mkdtemp",
                         lambda *a, **k: "/tmp/pvt")
-    monkeypatch.setattr(sandbox_linux.os, "fork", lambda: 0)
+    monkeypatch.setattr(sandbox_linux.os, "fork", lambda: 0, raising=False)
     applied = []
     monkeypatch.setattr(sandbox_linux, "apply_landlock",
                         lambda *a, **k: applied.append(k.get("private_tmp")))
     execed = []
     monkeypatch.setattr(sandbox_linux.os, "execvp",
-                        lambda prog, args: execed.append((prog, tuple(args))))
+                        lambda prog, args: execed.append((prog, tuple(args))),
+                        raising=False)
     exited = []
 
     def fake_exit(code):
@@ -451,8 +453,9 @@ def test_probe_cache_keyed_by_cwd(monkeypatch, tmp_path):
 
 
 def test_probe_cache_and_noticed_are_lock_protected():
-    assert isinstance(sandbox._probe_cache_lock, threading.Lock)
-    assert isinstance(sandbox._noticed_lock, threading.Lock)
+    lock_type = type(threading.Lock())
+    assert isinstance(sandbox._probe_cache_lock, lock_type)
+    assert isinstance(sandbox._noticed_lock, lock_type)
 
 
 # --------------------------------------------------------------------------- #
@@ -527,10 +530,11 @@ def test_restore_medium_integrity_paths_restores_exact_set(monkeypatch):
 
 def test_collect_relabeled_handles_list_and_bool():
     b = set()
-    sandbox_win._collect_relabeled(["a", "b"], Path("/root"), b)
+    root = Path("/root")
+    sandbox_win._collect_relabeled(["a", "b"], root, b)
     assert b == {"a", "b"}
-    sandbox_win._collect_relabeled(True, Path("/root"), b)
-    assert "/root" in b
+    sandbox_win._collect_relabeled(True, root, b)
+    assert str(root) in b
 
 
 def test_write_all_chunks_large_input(monkeypatch):

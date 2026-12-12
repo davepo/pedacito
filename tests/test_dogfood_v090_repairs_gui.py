@@ -1,6 +1,7 @@
 """Regression tests for v0.9.0 Dogfood Repair Batch 2 (GUI/routing/preview/campaign)."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -75,9 +76,14 @@ def test_h533_add_external_root_refuses_denylisted_and_sensitive_paths(
         d.mkdir(parents=True, exist_ok=True)
     bashrc.write_text("export FOO=1\n", encoding="utf-8")
     symlink_ssh = tmp_path / "harmless_link"
-    symlink_ssh.symlink_to(ssh_dir)
+    has_symlink = True
+    try:
+        symlink_ssh.symlink_to(ssh_dir, target_is_directory=True)
+    except OSError:
+        has_symlink = False
 
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
     cfg_path = tmp_path / "user_config.toml"
@@ -85,7 +91,12 @@ def test_h533_add_external_root_refuses_denylisted_and_sensitive_paths(
     monkeypatch.setattr(config_mod, "USER_CONFIG", cfg_path)
     monkeypatch.setattr(settings_api, "USER_CONFIG", cfg_path)
 
-    for bad in (ssh_dir, aws_dir, gnupg_dir, bashrc, symlink_ssh, fake_home, Path("/etc")):
+    sys_dir = (Path(os.environ.get("SystemRoot", r"C:\Windows"))
+               if os.name == "nt" else Path("/etc"))
+    bad_paths = [ssh_dir, aws_dir, gnupg_dir, bashrc, fake_home, sys_dir]
+    if has_symlink:
+        bad_paths.append(symlink_ssh)
+    for bad in bad_paths:
         status, body = gui.post("/api/external/roots", {
             "action": "add",
             "kind": "read",
