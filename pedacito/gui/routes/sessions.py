@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
+import uuid
+
 from . import get, post
 from ._context import *  # noqa: F403
+from ..core import MAX_QUEUED_PROMPTS
 
 def _daemon_sessions() -> list:
     """Live daemon sessions, or [] when no daemon is running. Never raises and
@@ -314,6 +317,89 @@ def _sessions_queue_get(sid: str):
     return 200, {"ok": True, "session_id": sid,
                  "queue": target.list_prompt_queue()}
 
+_QUEUEABLE_MODES = frozenset({"auto-route", "ask", "task", "auto", "plan"})
+
+
+def _normalize_queue_mode(mode) -> str:
+    """Canonical queued mode; `explain`/`ask` are read-only Q&A. Raises
+    ``ValueError`` for anything else -- a queued request is NEVER silently
+    coerced to Task, and `new` (a workspace switch, not a follow-up) is refused
+    visibly (WP-9103 item 7)."""
+    mode = str(mode or "task").strip().lower() or "task"
+    if mode == "explain":
+        mode = "ask"
+    if mode not in _QUEUEABLE_MODES:
+        raise ValueError(
+            f"Unsupported queued mode {mode!r}. Use Ask, Task, Auto or Plan.")
+    return mode
+
+
+def _validate_queue_attachments(attachments) -> None:
+    """Reject invalid image attachments at enqueue with a recoverable error.
+
+    Reuses the same strict image splitter dispatch runs, so a queued request
+    can never hold a broken image that later disappears silently."""
+    jobs._split_queued_attachments(list(attachments or []))
+
+
+def _queue_options(options, mode: str) -> dict:
+    """The complete, JSON-safe option set carried by one queued request.
+
+    ``plan`` is always read-only; ``auto`` canonicalises ``plan_only``/``apply``
+    at enqueue so dispatch can never flip a Plan-only request back to writing."""
+    out: dict = {}
+    for key, value in (options or {}).items():
+        if value is None:
+            continue
+        if isinstance(value, (str, int, float, bool)):
+            out[str(key)] = value
+        elif isinstance(value, (list, tuple)):
+            out[str(key)] = [v for v in value
+                             if isinstance(v, (str, int, float, bool))]
+    if mode == "plan":
+        out["plan_only"] = True
+        out["apply"] = False
+    elif mode == "auto":
+        out["plan_only"] = bool(out.get("plan_only"))
+        out["apply"] = not out["plan_only"]
+    return out
+
+
+def _enqueue_immutable(target, sid: str, text: str, mode: str, body: dict) -> dict:
+    """Enqueue ONE complete, immutable request in a single locked operation.
+
+    Bound to project/root, session, thread and active profile (the context
+    fingerprint), plus the full option set, pins and validated attachments.
+    Nothing is published before the whole item is in place, so a finishing
+    worker can never take a half-built request."""
+    pinned = [str(p) for p in (body.get("pinned") or []) if p]
+    attachments = [dict(a) for a in (body.get("attachments") or [])
+                   if isinstance(a, dict)]
+    creative = bool(body.get("creative", False))
+    options = _queue_options(body.get("options") or {}, mode)
+    profile = str(body.get("profile") or "").strip()
+    context = jobs.queue_context_fingerprint(target)
+    with target.lock:
+        if len(target.prompt_queue) >= MAX_QUEUED_PROMPTS:
+            raise QueueFullError(
+                f"Queue is full ({MAX_QUEUED_PROMPTS} prompts).")
+        item = {
+            "id": f"q_{uuid.uuid4().hex[:8]}",
+            "text": text,
+            "mode": mode,
+            "created_at": time.time(),
+            "pinned": pinned,
+            "attachments": attachments,
+            "creative": creative,
+            "options": options,
+            "profile": profile,
+            "context": context,
+        }
+        target.prompt_queue.append(item)
+    target._publish_queue()
+    return target._queue_item_view(item)
+
+
 def _sessions_queue_post(sid: str, body: dict):
     """`POST /api/sessions/<id>/queue`: enqueue (default) / edit / cancel / clear."""
     target = REGISTRY.get(sid, create=False)
@@ -323,15 +409,18 @@ def _sessions_queue_post(sid: str, body: dict):
         or "enqueue"
     if action == "enqueue":
         text = str((body or {}).get("text") or "").strip()
-        if not text:
-            return 400, {"ok": False, "detail": "A non-empty text is required."}
-        mode = str((body or {}).get("mode") or "task").strip().lower() or "task"
-        pinned = (body or {}).get("pinned") or []
+        attachments = list((body or {}).get("attachments") or [])
+        if not text and not attachments:
+            return 400, {"ok": False,
+                         "detail": "A non-empty prompt or an attachment is "
+                                   "required."}
         try:
-            item = target.enqueue_prompt(text, mode=mode, pinned=pinned)
+            mode = _normalize_queue_mode((body or {}).get("mode"))
+            _validate_queue_attachments(attachments)
+            item = _enqueue_immutable(target, sid, text, mode, body or {})
         except QueueFullError as exc:
             return 429, {"ok": False, "detail": str(exc)}
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             return 400, {"ok": False, "detail": str(exc)}
         return 200, {"ok": True, "session_id": sid, "item": item,
                      "queue": target.list_prompt_queue()}

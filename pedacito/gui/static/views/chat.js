@@ -1001,16 +1001,28 @@ function queueEndpoint(action, body) {
 function queuePrompt() {
   const text = (S.drafts[S.mode] || '').trim();
   if (!text && !S.attachments.length) { PDC.toast(PDC.t('gui.queue.empty', null, 'Type a follow-up prompt first.'), true); return; }
-  const mode = S.mode === 'new' ? 'task' : S.mode;
+  // Preserve the user's chosen mode verbatim: never coerce New/unknown modes to
+  // Task. The server refuses modes it cannot queue (with a visible, recoverable
+  // error), and a rejected item stays editable in the composer.
+  const mode = MODES[S.mode] ? MODES[S.mode].api : S.mode;
   const pinned = (S.pinned || []).map((p) => p.insert || p.label).filter(Boolean)
     .map((s) => String(s).replace(/^@/, ''));
   const attachments = (S.attachments || []).slice();
+  // Preserve every composer option (Plan-only, verification command, limits,
+  // creative, pins, attachments) so a queued follow-up keeps user intent.
+  const options = {};
+  (OPTS[S.mode] || []).forEach((d) => { options[d.k] = opt(S.mode, d.k); });
+  if (S.mode === 'plan') { options.plan_only = true; options.apply = false; }
+  if (S.mode === 'auto') { options.plan_only = !!options.plan_only; options.apply = !options.plan_only; }
+  const profile = S.ui.pendingProfile !== null ? S.ui.pendingProfile : (S.status.profile || '');
   queueEndpoint('enqueue', {
     text: text || '(attached files)',
     mode: mode,
     pinned: pinned,
     attachments: attachments,
     creative: !!S.creative,
+    options: options,
+    profile: profile,
   }).then((j) => {
     if (!j.ok) { PDC.toast(j.detail || 'Could not queue the prompt.', true); return; }
     S.drafts[S.mode] = '';

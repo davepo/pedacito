@@ -606,24 +606,11 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                     if _PARKED_RATE_LIMITS.get(sid) is parked_record:
                         parked_record["ready"] = True
                 _arm_parked_rate_limit(sid)
-            # Auto-fire the next queued prompt once this run settled cleanly.
-            # A user Stop/Cancel or job error leaves the queue intact: never
-            # auto-fire into a cancelled or failed run (the queued items stay
-            # for the user to edit, resume or clear).
-            if (_owns_state(target_state, job) and not err
-                    and not job.cancel_event.is_set()
-                    and job.stream_phase != "stopped"
-                    and job.terminal_status == "success"):
-                nxt = target_state.pop_next_prompt()
-                if nxt is not None:
-                    spawned = _uninterruptible(
-                        _dispatch_queued_prompt, target_state, nxt)
-                    if spawned is None:
-                        # A concurrent spawn() claimed the slot in the brief
-                        # gap after end_job(): put the item back at the head
-                        # so it is never silently lost.
-                        with target_state.lock:
-                            target_state.prompt_queue.insert(0, nxt)
+            # Auto-fire the next queued prompt ONLY when this run settled as a
+            # clean success (WP-9103 item 7). A Stop (cancelled), a failed Auto,
+            # a blocked or a partial run never auto-drains: the queued items stay
+            # for the user to edit, resume or clear.
+            _uninterruptible(_drain_queue, target_state, job)
             # The run may have loaded/evicted models: let the topbar chip see
             # the post-run memory now, not at its next poll.
             _uninterruptible(_push_hardware)
@@ -646,7 +633,9 @@ def spawn(kind: str, title: str, fn, *, echo=None,
 
 
 def _split_queued_attachments(raw_attachments: list) -> tuple[list[dict], list[dict]]:
-    """Separate queued text attachments from image attachments safely."""
+    """Separate queued text attachments from image attachments and validate all
+    images. Raises ``ValueError``/``OSError`` on an invalid image so dispatch can
+    surface a clear recoverable error instead of silently dropping it."""
     text_items: list[dict] = []
     raw_images: list[dict] = []
     for item in raw_attachments or []:
@@ -664,35 +653,156 @@ def _split_queued_attachments(raw_attachments: list) -> tuple[list[dict], list[d
             text_items.append(item)
     images: list[dict] = []
     if raw_images:
-        try:
-            from .. import imagegen as imagegen_mod
-            images = imagegen_mod.normalize_image_attachments(raw_images)
-            for norm, raw in zip(images, raw_images):
-                thumb = raw.get("thumb")
-                if isinstance(thumb, str) and thumb.startswith("data:image/"):
-                    norm["thumb"] = thumb[:40_000]
-        except Exception:
-            images = []
+        from .. import imagegen as imagegen_mod
+        images = imagegen_mod.normalize_image_attachments(raw_images)
+        for norm, raw in zip(images, raw_images):
+            thumb = raw.get("thumb")
+            if isinstance(thumb, str) and thumb.startswith("data:image/"):
+                norm["thumb"] = thumb[:40_000]
     return text_items, images
 
 
-def _dispatch_queued_prompt(target_state, nxt: dict) -> None:
+def queue_context_fingerprint(target_state) -> dict:
+    """The context a queued request is bound to at enqueue (WP-9103 item 7):
+    project root, session, thread and active profile. Compared at drain time so
+    a drifted target pauses instead of running against the wrong project/thread
+    or profile."""
+    with target_state.lock:
+        root = str(target_state.root) if target_state.root else ""
+        sid = str(getattr(target_state, "session_id", "") or "")
+        tid = str(getattr(target_state, "thread_id", "") or "")
+        req = str(getattr(target_state, "profile_request", "") or "")
+        cfg = target_state.cfg
+        active = str(getattr(cfg, "active_profile", "") or "") \
+            if cfg is not None else ""
+    return {"root": root, "session_id": sid, "thread_id": tid,
+            "profile": req or active}
+
+
+def _queue_drift_reason(target_state, nxt: dict) -> str:
+    """A human-readable reason the queued item must NOT run against the current
+    context, or "" when it still matches the enqueue-time fingerprint."""
+    ctx = nxt.get("context")
+    if not ctx:
+        # A legacy item (enqueued without a fingerprint) has no context to
+        # compare: leave it to fire, matching the pre-fingerprint behaviour.
+        return ""
+    if not isinstance(ctx, dict):
+        return ""
+    now = queue_context_fingerprint(target_state)
+    if ctx.get("session_id") and str(ctx.get("session_id")) != now["session_id"]:
+        return "the session changed since this prompt was queued"
+    if str(ctx.get("root") or "") != now["root"]:
+        return "the project changed since this prompt was queued"
+    if ctx.get("thread_id") and str(ctx.get("thread_id")) != now["thread_id"]:
+        return "the thread changed since this prompt was queued"
+    if str(ctx.get("profile") or "") != now["profile"]:
+        return "the active profile changed since this prompt was queued"
+    return ""
+
+
+def _pending_review_open(target_state) -> bool:
+    """True while a diff review is open and unsigned -- never auto-drain past it."""
+    if target_state is None:
+        return False
+    with target_state.lock:
+        rv = target_state.review
+        rq = getattr(target_state, "review_queue", None)
+    if rv is not None and not getattr(rv, "outcome", ""):
+        return True
+    if rq is not None:
+        pending_fn = getattr(rq, "pending_reviews", None)
+        if callable(pending_fn):
+            try:
+                if pending_fn():
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def _pause_queued(target_state, nxt: dict, reason: str) -> None:
+    """Retain the queued item visibly at the head and tell the user why."""
+    with target_state.lock:
+        target_state.prompt_queue.insert(0, nxt)
+    try:
+        target_state.add_message(
+            "system",
+            f"Queued prompt paused: {reason}. It stays in the queue and will "
+            "run once the context matches again.", kind="queue_paused")
+    except Exception:
+        pass
+    target_state._publish_queue()
+
+
+def _drop_queued_error(target_state, nxt: dict, detail: str) -> None:
+    """Consume a queued item that can never run, with a clear visible error."""
+    try:
+        target_state.add_message(
+            "error", f"A queued prompt could not run: {detail}")
+    except Exception:
+        pass
+    target_state._publish_queue()
+
+
+def _drain_queue(target_state, job: Job) -> None:
+    """Drain the next queued prompt iff `job` settled as a clean success.
+
+    The single canonical terminal outcome gates draining: only
+    ``terminal_status == "success"`` auto-fires the queue. A Stop (``cancelled``),
+    a failed Auto (``failed``), a rate-limit pause (``blocked``) or a ``partial``
+    run leaves the queue untouched. `_dispatch_queued_prompt` owns retention
+    (drift / pending-review pause and slot-contention re-insert), so a ``None``
+    result needs no re-insert here."""
+    if not _owns_state(target_state, job):
+        return
+    if job.terminal_status != "success":
+        return
+    nxt = target_state.pop_next_prompt()
+    if nxt is not None:
+        _dispatch_queued_prompt(target_state, nxt)
+
+
+def _dispatch_queued_prompt(target_state, nxt: dict):
     """Auto-fire one queued prompt on ``target_state`` after a clean settle.
 
-    Runs inside the just-finished worker's ``session_ctx.use_session(run_ctx)``
-    context, so ``STATE`` (and therefore ``spawn``) still resolve to this tab;
-    the runner itself re-binds a fresh context for the new job. The text is
-    the raw user intent (never redacted before it reaches the model); it was
-    redacted on every outbound copy while it sat in the queue.
-    """
-    raw_mode = str(nxt.get("mode") or "task").strip().lower() or "task"
+    The queued item is an immutable request (WP-9103 item 7): text, mode,
+    validated attachments, pins, creative flag, the complete option set and the
+    enqueue-time context fingerprint all ride one record. It dispatches with the
+    SAME routing, permission, outbound, review and budget checks as a direct
+    Send by rebuilding `opts` exactly as `routes.jobs._run_impl` does and calling
+    the same ``run_*`` functions.
+
+    Returns the spawned ``Job``, or ``None`` when the item was not dispatched
+    (paused for a changed context or an open diff review, re-queued after slot
+    contention, or consumed after an unrecoverable validation error). On ``None``
+    the item is already retained or consumed -- callers must not re-insert."""
+    drift = _queue_drift_reason(target_state, nxt)
+    if drift:
+        _pause_queued(target_state, nxt, drift)
+        return None
+    if _pending_review_open(target_state):
+        _pause_queued(target_state, nxt, "a diff review is pending")
+        return None
+
+    raw_mode = str(nxt.get("mode") or "").strip().lower()
     text = str(nxt.get("text") or "").strip()
     attachments_raw = list(nxt.get("attachments") or [])
     if not text and not attachments_raw:
-        return
+        _drop_queued_error(target_state, nxt, "the prompt is empty")
+        return None
+    try:
+        text_attachments, images = _split_queued_attachments(attachments_raw)
+    except (ValueError, OSError) as exc:
+        # Invalid image attachments are never dropped silently: surface a
+        # clear, recoverable error instead.
+        _drop_queued_error(target_state, nxt, str(exc))
+        return None
+
     pinned = list(nxt.get("pinned") or [])
     creative = bool(nxt.get("creative", False))
-    text_attachments, images = _split_queued_attachments(attachments_raw)
+    options = dict(nxt.get("options") or {})
+
     route_meta: dict = {}
     if raw_mode in ("auto-route", "plan"):
         from .. import intent_router
@@ -716,16 +826,25 @@ def _dispatch_queued_prompt(target_state, nxt: dict) -> None:
         if decision.resolved_route == "plan":
             route_meta["plan_only"] = True
     else:
-        mode = raw_mode
-    if mode not in ("task", "explain", "ask", "auto", "new"):
-        mode = "task"
-    fn = {"task": run_task, "explain": run_explain, "ask": run_explain,
-          "auto": run_auto, "new": run_new}[mode]
+        # ask/explain are read-only Q&A; unknown modes are refused, never
+        # silently coerced to task.
+        mode = {"ask": "explain", "explain": "explain"}.get(raw_mode, raw_mode)
+
+    fn_map = {"task": run_task, "explain": run_explain, "auto": run_auto}
+    if mode not in fn_map:
+        _drop_queued_error(target_state, nxt,
+                           f"unsupported queued mode {raw_mode!r}")
+        return None
+    fn = fn_map[mode]
+    kind = {"task": "task", "explain": "explain", "auto": "auto"}[mode]
     title = {"task": "running queued task", "explain": "answering queued prompt",
-             "ask": "answering queued prompt", "auto": "running queued auto",
-             "new": "creating project"}[mode]
-    kind = mode if mode in ("task", "explain", "auto", "new") else "task"
+             "auto": "running queued auto"}[mode]
+
+    # Rebuild opts exactly as a direct Send would (see routes.jobs._run_impl),
+    # carrying the complete stored options (plan_only, verification command,
+    # limits, creative, pins, validated attachments) through the same run_*.
     opts = {
+        **options,
         "text": text,
         "pinned": pinned,
         "attachments": text_attachments,
@@ -735,15 +854,23 @@ def _dispatch_queued_prompt(target_state, nxt: dict) -> None:
         **route_meta,
     }
     if mode == "auto":
-        opts.setdefault("plan_only", False)
-        opts["apply"] = not bool(opts["plan_only"])
-    return spawn(kind, title, lambda job: fn(job, opts),
-                 echo=lambda: echo_submission(kind, {
-                     "text": text,
-                     "pinned": pinned,
-                     "attachments": text_attachments,
-                     "images": images,
-                 }))
+        # NEVER default a queued Auto to apply when Plan only was requested.
+        opts["plan_only"] = auto_plan_only(opts)
+        opts["apply"] = not opts["plan_only"]
+
+    spawned = spawn(kind, title, lambda job: fn(job, opts),
+                    echo=lambda: echo_submission(kind, {
+                        "text": text,
+                        "pinned": pinned,
+                        "attachments": text_attachments,
+                        "images": images,
+                    }))
+    if spawned is None:
+        # A concurrent spawn() claimed the slot in the brief gap after
+        # end_job(): put the item back at the head so it is never lost.
+        with target_state.lock:
+            target_state.prompt_queue.insert(0, nxt)
+    return spawned
 
 
 def _route_fields(opts: dict) -> dict:

@@ -829,20 +829,6 @@ class _Handler(BaseHTTPRequestHandler):
                     body = {}
                 code, obj = self._scoped_route(
                     query, _sessions_route, "POST", url.path, query, body)  # noqa: F821
-                if (code == 200 and url.path.endswith("/queue")
-                        and isinstance(obj, dict) and isinstance(obj.get("item"), dict)
-                        and ("attachments" in body or "creative" in body)):
-                    sid_q = self._resolve_request_session(query)
-                    with gui_core.use_session_scope(sid_q):
-                        target = REGISTRY.resolve()
-                        updated = target.attach_queued_extras(
-                            str(obj["item"].get("id") or ""),
-                            attachments=body.get("attachments"),
-                            creative=body.get("creative"),
-                        )
-                        if updated is not None:
-                            obj["item"] = updated
-                            obj["queue"] = target.list_prompt_queue()
                 self._json(code, obj)
                 return
             route = POST_ROUTES.get(url.path)
