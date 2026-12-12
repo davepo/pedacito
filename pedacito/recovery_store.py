@@ -21,9 +21,16 @@ from __future__ import annotations
 import hashlib
 import os
 import threading
+from collections import OrderedDict
 from pathlib import Path
 
 _SHA256_RE_LEN = 64
+
+# Upper bound on the process-local FileLock registry. A long-lived process that
+# touches many distinct lock files must not grow `_states` without bound; idle
+# entries (depth == 0, no fd) are evicted least-recently-used-first once the
+# cap is exceeded.
+FILELOCK_MAX_STATES = 1024
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -47,6 +54,20 @@ def _object_path(objects: Path, sha: str) -> Path:
     return objects / sha[:2] / sha
 
 
+def _fsync_dir(path: Path) -> None:
+    """Best-effort directory fsync (POSIX); a no-op where unsupported."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 class FileLock:
     """A cross-process advisory file lock plus in-process re-entrancy.
 
@@ -62,9 +83,12 @@ class FileLock:
     This is the fix for the single-process-global lock the checkpoint store
     used to hold: two unrelated projects each get their own lock file, so they
     never serialize on each other.
+
+    The registry is bounded: idle entries (released, no fd) are evicted
+    least-recently-used-first once it exceeds ``FILELOCK_MAX_STATES``.
     """
 
-    _states: dict[str, "_FileLockState"] = {}
+    _states: "OrderedDict[str, _FileLockState]" = OrderedDict()
     _guard = threading.Lock()
 
     def __init__(self, path: str | Path):
@@ -76,7 +100,28 @@ class FileLock:
             state = self._states.get(key)
             if state is None:
                 state = self._states[key] = _FileLockState(key, self.path)
+            else:
+                self._states.move_to_end(key)
+            self._evict_idle()
             return state
+
+    @classmethod
+    def _evict_idle(cls) -> None:
+        """Drop idle registry entries when over the cap (called under `_guard`).
+
+        Only depth-0, fd-less entries are removed, so an in-use lock is never
+        evicted out from under an active acquisition."""
+        while len(cls._states) > FILELOCK_MAX_STATES:
+            evicted = False
+            for key in list(cls._states.keys()):
+                if len(cls._states) <= FILELOCK_MAX_STATES:
+                    return
+                state = cls._states.get(key)
+                if state is not None and state.depth == 0 and state.fd is None:
+                    cls._states.pop(key, None)
+                    evicted = True
+            if not evicted:
+                break
 
     def acquire(self) -> None:
         self._state().acquire()
@@ -225,18 +270,59 @@ class RecoveryStore:
                 raise
         return sha
 
+    def put_many(self, datas) -> list[str]:
+        """Store many blobs content-addressed, batched under one lock.
+
+        Deduplicates (existing blobs are reused), writes each new blob
+        atomically (temp + fsync + ``os.replace``), and fsyncs each touched
+        shard directory ONCE after all its entries are in place -- the
+        durability of the directory entry is what a per-file ``put`` cannot
+        amortise. Returns the SHA-256 of each input in order.
+        """
+        blobs = [(sha256_bytes(data), data) for data in datas]
+        touched_shards: set[Path] = set()
+        with self.lock:
+            for sha, data in blobs:
+                dest = self.object_path(sha)
+                if dest.is_file():
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dest.with_name(dest.name + ".tmp-" + str(os.getpid()))
+                try:
+                    with open(tmp, "wb") as fh:
+                        fh.write(data)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp, dest)
+                    touched_shards.add(dest.parent)
+                except BaseException:
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+                    raise
+            # One directory fsync per shard, after all its entries are renamed
+            # in: a single fsync amortises the durability barrier across the
+            # batch.
+            for shard in touched_shards:
+                _fsync_dir(shard)
+        return [sha for sha, _ in blobs]
+
     def get(self, sha: str) -> bytes:
         """Read a blob, verifying its SHA-256 before returning it.
 
         Raises ``KeyError`` when the blob is absent and ``OSError`` when it
         cannot be read; raises ``ValueError`` when the stored bytes no longer
         match the digest (tamper / truncation).
+
+        Lock-free: blobs are immutable (written once via temp + ``os.replace``)
+        and every read re-verifies the SHA-256, so a concurrent writer can
+        never hand back a torn or partial blob.
         """
         if not is_sha256(sha):
             raise KeyError(sha)
         path = self.object_path(sha)
-        with self.lock:
-            data = path.read_bytes()
+        data = path.read_bytes()
         if sha256_bytes(data) != sha:
             raise ValueError(
                 f"recovery blob {sha} failed its integrity check "
@@ -268,15 +354,18 @@ class RecoveryStore:
         with self.lock:
             try:
                 path.unlink()
-                return True
+                removed = True
             except OSError:
-                return False
-        # Prune the now-empty two-char shard directory (best effort).
-        try:
-            path.parent.rmdir()
-        except OSError:
-            pass
-        return True
+                removed = False
+        if removed:
+            # Prune the now-empty two-char shard directory (best effort):
+            # `rmdir` only removes an empty directory, so a shard that still
+            # holds sibling blobs is left untouched.
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
+        return removed
 
     def blobs(self) -> list[str]:
         """Every SHA-256 digest currently stored (sorted)."""

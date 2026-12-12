@@ -133,7 +133,7 @@ def _sessions_tree(q, body=None):
     from .. import session_store
     root = _project_root()
     try:
-        with session_store.SessionStore(root) as store:
+        with session_store.SessionStore(root, read_only=True) as store:
             sid = str((q.get("id") or q.get("session") or [""])[0] or "")
             sessions = store.list_sessions(limit=100)
             tree = ""
@@ -184,7 +184,7 @@ def _sessions_handoff(sid: str, body: dict):
                      "detail": "target_mode must be 'task' or 'auto'."}
     root = _project_root()
     try:
-        with session_store.SessionStore(root) as store:
+        with session_store.SessionStore(root, read_only=True) as store:
             rec = store.get_session(sid)
             if rec is None:
                 return 404, {"ok": False, "detail": f"no such session {sid!r}"}
@@ -216,7 +216,7 @@ def _sessions_search(query, body=None):
         hits: list[dict] = []
         seen: set[tuple] = set()
         for r in roots:
-            with session_store.SessionStore(r) as store:
+            with session_store.SessionStore(r, read_only=True) as store:
                 for h in store.search(q, limit=100, include_archived=archived,
                                       git_branch=branch, pr_url=pr):
                     key = (h.session_id, h.turn_id, h.role)
@@ -375,10 +375,10 @@ def _sessions_import_summary(sid: str, body: dict):
     limit = (body or {}).get("max_chars", session_store.SUMMARY_DEFAULT_CHARS)
     root = _project_root()
     try:
-        with session_store.SessionStore(root) as store:
+        with session_store.SessionStore(root, read_only=True) as store:
             res = store.distill_summary(sid, max_chars=limit)
         if not res.get("ok"):
-            with session_store.SessionStore(None) as store:
+            with session_store.SessionStore(None, read_only=True) as store:
                 res = store.distill_summary(sid, max_chars=limit)
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
@@ -482,7 +482,7 @@ def _sessions_export(sid: str, query):
         fmt = "md"
     root = _project_root()
     try:
-        with session_store.SessionStore(root) as store:
+        with session_store.SessionStore(root, read_only=True) as store:
             sess = store.get_session(sid)
             if sess is None:
                 return 404, {"ok": False, "detail": f"no such session {sid!r}"}

@@ -32,6 +32,7 @@ lazily by ``Index.hydrate`` when a unit is actually read.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import sqlite3
@@ -113,7 +114,24 @@ CREATE TABLE IF NOT EXISTS chunk_calls (
 );
 
 CREATE INDEX IF NOT EXISTS idx_chunk_calls_name ON chunk_calls(call_name);
+CREATE INDEX IF NOT EXISTS idx_chunk_calls_chunk_id ON chunk_calls(chunk_id);
 """
+
+# Every index the cascade-delete / caller-lookup hot paths depend on. A
+# populated DB opened writable must gain any missing one without wiping data,
+# even when `meta.schema_version` already matches (v0.8.1/v0.9.0 both report
+# INDEX_DB_SCHEMA_VERSION == 1 but predate `idx_chunk_calls_chunk_id`).
+_REQUIRED_INDEXES = (
+    "idx_chunks_file",
+    "idx_chunks_qualname",
+    "idx_chunks_qualname_lower",
+    "idx_chunk_calls_name",
+    "idx_chunk_calls_chunk_id",
+)
+
+# Core tables the schema must carry (checked so a partially-built DB still
+# re-runs `_SCHEMA_SQL` instead of being treated as up-to-date).
+_REQUIRED_TABLES = ("meta", "files", "chunks", "chunk_calls")
 
 
 @dataclass(frozen=True)
@@ -148,6 +166,18 @@ def _loads(raw: str | None) -> list[Any]:
         return []
 
 
+@functools.lru_cache(maxsize=1)
+def _redact_impl() -> tuple[Any, Any]:
+    """Resolve ``(safety.redact, security.redact_secrets_in_text)`` once.
+
+    Lazily imported and cached so the per-chunk insert loop never re-imports
+    the security stack: the ``from . import safety, security`` that used to run
+    on every ``_redact`` call (3x per chunk) is hoisted out of the hot loop.
+    """
+    from . import safety, security
+    return safety.redact, security.redact_secrets_in_text
+
+
 class IndexStore(SQLiteStore):
     """Thread-safe SQLite WAL + FTS5 backing store at ``<root>/.pedacito/index.db``."""
 
@@ -163,23 +193,88 @@ class IndexStore(SQLiteStore):
             self._detect_fts_read_only()
             return
         with self._lock:
-            self._conn.executescript(_SCHEMA_SQL)
+            # Guard the DDL/meta writes: a no-op reopen of an up-to-date
+            # database must not take a page-1 write lock (or rewrite the
+            # user_version / meta rows). The schema is (re)applied -- and any
+            # missing required index created without wiping data -- only when
+            # the version, root or an index is actually absent. This is what
+            # lets a populated v0.8.1/v0.9.0 DB (schema_version == 1 but no
+            # `idx_chunk_calls_chunk_id`) self-heal on its next writable open.
+            if not self._schema_is_current():
+                self._conn.executescript(_SCHEMA_SQL)
             self._create_fts()
             self._backfill_fts()
-            self._conn.execute(
-                f"PRAGMA user_version = {INDEX_DB_USER_VERSION}")
+            self._ensure_meta()
+            self._conn.commit()
+
+    def _required_indexes_present(self) -> bool:
+        """Whether every index the hot paths depend on already exists."""
+        try:
+            existing = {
+                row[0] for row in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'index'"
+                ).fetchall()
+            }
+        except sqlite3.Error:
+            return False
+        return all(idx in existing for idx in _REQUIRED_INDEXES)
+
+    def _schema_is_current(self) -> bool:
+        """True when the DB already matches the expected schema version,
+        user_version, root and required tables/indexes (no DDL/meta writes
+        needed)."""
+        try:
+            uv = int(self._conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+        except (sqlite3.Error, TypeError, ValueError):
+            return False
+        if uv != INDEX_DB_USER_VERSION:
+            return False
+        try:
+            tables = {
+                row[0] for row in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+        except sqlite3.Error:
+            return False
+        if not all(t in tables for t in _REQUIRED_TABLES):
+            return False
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        if row is None or str(row[0]) != str(INDEX_DB_SCHEMA_VERSION):
+            return False
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = 'root'").fetchone()
+        if row is None or str(row[0]) != str(self.root):
+            return False
+        return self._required_indexes_present()
+
+    def _ensure_meta(self) -> None:
+        """Stamp `user_version` / `meta` only when they differ (a no-op reopen
+        must not rewrite page 1)."""
+        uv = int(self._conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+        if uv != INDEX_DB_USER_VERSION:
+            self._conn.execute(f"PRAGMA user_version = {INDEX_DB_USER_VERSION}")
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        if row is None or str(row[0]) != str(INDEX_DB_SCHEMA_VERSION):
             self._conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                 ("schema_version", str(INDEX_DB_SCHEMA_VERSION)))
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = 'root'").fetchone()
+        if row is None or str(row[0]) != str(self.root):
             self._conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                 ("root", str(self.root)))
-            self._conn.commit()
 
     def _detect_fts_read_only(self) -> None:
         """Whether the existing database carries a usable ``chunks_fts``
         (no writes): the table must exist AND this SQLite build must be able
         to query the fts5 module."""
+        if self._missing:
+            self._fts5_enabled = False
+            return
         try:
             row = self._conn.execute(
                 "SELECT name FROM sqlite_master"
@@ -285,8 +380,8 @@ class IndexStore(SQLiteStore):
         if not text:
             return text
         try:
-            from . import safety, security
-            return security.redact_secrets_in_text(safety.redact(text))
+            safe_redact, secret_redact = _redact_impl()
+            return secret_redact(safe_redact(text))
         except (ImportError, OSError, ValueError, TypeError, RuntimeError) as exc:
             logger.debug("Full index-store redaction failed: %s", exc)
             try:
@@ -446,7 +541,14 @@ class IndexStore(SQLiteStore):
 
     # -- writes -----------------------------------------------------------
     def _insert_chunks(self, rel: str, chunks: list[Chunk]) -> None:
-        cur = self._conn
+        """Insert a file's chunks and their ``chunk_calls`` rows.
+
+        Hot path: reads ``cursor.lastrowid`` (no per-chunk
+        ``SELECT last_insert_rowid()``), batches every ``chunk_calls`` row into
+        one ``executemany``, and hoists the secret-redactor imports out of the
+        per-chunk loop via the cached ``_redact_impl``."""
+        cur = self._conn.cursor()
+        calls_rows: list[tuple[str, int]] = []
         for c in chunks:
             cur.execute(
                 "INSERT INTO chunks"
@@ -461,11 +563,13 @@ class IndexStore(SQLiteStore):
                  _dumps(c.calls), _dumps(c.imports), _dumps(c.members),
                  " ".join(c.lex or []), c.parent, c.part_of, c.part,
                  c.sha, self._redact(c.summary)))
-            chunk_id = cur.execute("SELECT last_insert_rowid()").fetchone()[0]
+            chunk_id = cur.lastrowid
             for name in c.calls:
-                cur.execute(
-                    "INSERT INTO chunk_calls(call_name, chunk_id) VALUES (?, ?)",
-                    (name, chunk_id))
+                calls_rows.append((name, chunk_id))
+        if calls_rows:
+            cur.executemany(
+                "INSERT INTO chunk_calls(call_name, chunk_id) VALUES (?, ?)",
+                calls_rows)
 
     def upsert_file(
         self,
@@ -479,50 +583,47 @@ class IndexStore(SQLiteStore):
         file_summary: str = "",
         is_reference: bool = False,
     ) -> None:
-        with self._lock:
-            with self._conn:
-                self._conn.execute("DELETE FROM files WHERE rel = ?", (rel,))
-                self._conn.execute(
-                    "INSERT INTO files(rel, hash, mtime_ns, size, is_reference,"
-                    " summary, imports_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (rel, file_hash, int(mtime_ns), int(size),
-                     1 if is_reference else 0, self._redact(file_summary),
-                     _dumps(imports)))
-                self._insert_chunks(rel, list(chunks))
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-                    ("updated_at", str(time.time())))
+        with self.write_transaction():
+            self._conn.execute("DELETE FROM files WHERE rel = ?", (rel,))
+            self._conn.execute(
+                "INSERT INTO files(rel, hash, mtime_ns, size, is_reference,"
+                " summary, imports_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (rel, file_hash, int(mtime_ns), int(size),
+                 1 if is_reference else 0, self._redact(file_summary),
+                 _dumps(imports)))
+            self._insert_chunks(rel, list(chunks))
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                ("updated_at", str(time.time())))
 
     def upsert_files_batch(self, records: list[dict[str, Any]]) -> int:
         count = 0
-        with self._lock:
-            with self._conn:
-                for rec in records:
-                    self._conn.execute(
-                        "DELETE FROM files WHERE rel = ?", (rec["rel"],))
-                    self._conn.execute(
-                        "INSERT INTO files(rel, hash, mtime_ns, size,"
-                        " is_reference, summary, imports_json)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (rec["rel"], rec.get("file_hash", ""),
-                         int(rec.get("mtime_ns", 0)), int(rec.get("size", 0)),
-                         1 if rec.get("is_reference") else 0,
-                         self._redact(rec.get("file_summary", "")),
-                         _dumps(rec.get("imports", []))))
-                    self._insert_chunks(rec["rel"], list(rec.get("chunks", [])))
-                    count += 1
+        with self.write_transaction():
+            for rec in records:
                 self._conn.execute(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-                    ("updated_at", str(time.time())))
+                    "DELETE FROM files WHERE rel = ?", (rec["rel"],))
+                self._conn.execute(
+                    "INSERT INTO files(rel, hash, mtime_ns, size,"
+                    " is_reference, summary, imports_json)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (rec["rel"], rec.get("file_hash", ""),
+                     int(rec.get("mtime_ns", 0)), int(rec.get("size", 0)),
+                     1 if rec.get("is_reference") else 0,
+                     self._redact(rec.get("file_summary", "")),
+                     _dumps(rec.get("imports", []))))
+                self._insert_chunks(rec["rel"], list(rec.get("chunks", [])))
+                count += 1
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                ("updated_at", str(time.time())))
         return count
 
     def remove_file(self, rel: str) -> None:
-        with self._lock:
-            with self._conn:
-                self._conn.execute("DELETE FROM files WHERE rel = ?", (rel,))
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-                    ("updated_at", str(time.time())))
+        with self.write_transaction():
+            self._conn.execute("DELETE FROM files WHERE rel = ?", (rel,))
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                ("updated_at", str(time.time())))
 
     def delete_file(self, rel: str) -> None:
         """Alias of :meth:`remove_file` (the incremental-save vocabulary)."""

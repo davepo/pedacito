@@ -60,7 +60,7 @@ def _suggest_sessions(fragment, root, limit: int = 20) -> list[dict]:
     out: list[dict] = []
     seen: set[str] = set()
     try:
-        with session_store.SessionStore(root) as store:
+        with session_store.SessionStore(root, read_only=True) as store:
             for rec in store.list_sessions(limit=100):
                 if rec.session_id in seen:
                     continue
