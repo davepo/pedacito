@@ -2,7 +2,7 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
-## v0.9.0 — 2026-12-10
+## v0.9.0 — 2026-12-11
 
 Release delivering **v0.9.0**, the largest capability and hardening pass since the modular rewrite. Four waves land together: security, sandboxes, recovery and SQLite; the dual-loop runtime, calibration and local multi-level thinking; broker-backed permissions, named credentials, index scope and the CLI/TUI/GUI/PySide6 overhaul; and the agent-quality wave with Persona Packs, Eval Harness v3, the grounding gate, bounded RLM composition, `pdc evolve` and structural decomposition. Core installs remain pure Python 3.11+, and every optional backend (keyring, desktop shell, voice, trace) stays strictly lazy-loaded.
 
@@ -28,7 +28,8 @@ Release delivering **v0.9.0**, the largest capability and hardening pass since t
 - **Unified redacted `SessionStore` (`pedacito/session_store.py`)**: GUI, TUI and CLI share one redacted history with an interactive Sessions view, branch tree and turn-failure ledger.
 - **Named multi-key provider credentials (`pedacito/secrets_store.py`)**: labeled slots per provider (for example `deepseek:coding_plan` and `deepseek:payg`) live in the OS keyring or an environment variable, never in `config.toml`; `[credentials.<id>]` is a `USER_ONLY_FIELDS` table.
 - **Index scope and `.git/info/exclude` (`pedacito/select.py`)**: a folder-tree picker with per-folder counts, ignored reasons and token weight writes `.pedacitoignore`; `pdc index scope list|add|remove|init-defaults` and a gitops artifact guard keep Pedacito artifacts out of `.gitignore`.
-- **CLI, TUI, GUI and PySide6 overhaul**: bare `pdc` launch, grouped help, `pdc init`, `doctor --fix`, curated MCP importers/recipes, a non-blocking TUI with safe Ctrl+C, live streaming/reasoning and honest telemetry, the Command Palette (`Ctrl/Cmd+K`), inline Reasoning and Tool-call cards, the streaming Runner drawer, the Workspace file tree and viewer, Markdown with syntax highlighting, diff hunk comments and Request Revision, External Roots & Grants, custom `/` slash templates, and CORS/Wayland/desktop fixes.
+- **CLI, TUI, GUI and PySide6 overhaul**: bare `pdc` launch, grouped help, `pdc init`, `doctor --fix`, curated MCP importers/recipes, a non-blocking TUI with safe Ctrl+C, live streaming/reasoning and honest telemetry, the Command Palette (`Ctrl/Cmd+K`), inline Reasoning and Tool-call cards, the streaming Runner drawer, the Workspace file tree and viewer, Markdown with syntax highlighting, diff hunk comments and Request Revision, External Roots & Grants, custom `/` slash templates, CORS/Wayland/desktop fixes, network-first PWA shell (`pedacito-shell-v3`), and the unified **Frameless Ocean & Mint** vector/desktop icon pack (`pedacito.svg`/`png`/`ico`/`icns`).
+- **Cross-OS & hosted-only onboarding polish**: hosted profiles specifying a known `provider` without an explicit `base_url` automatically resolve their canonical HTTPS endpoint; Windows drive-letter paths work across plan checks and spec discovery; macOS Seatbelt permits `localhost` bind/accept for opt-in `serve` dev servers while keeping outbound network denied.
 
 ### Agent Quality, Evaluation & Evolution (Wave 4, WP-9017–WP-9023)
 
