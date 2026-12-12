@@ -249,10 +249,12 @@ def test_packaging_wcag_aaa_and_quality_gate():
         tok = themes.BUILTIN_THEMES[name]
         assert themes.contrast_ratio(tok["text"], tok["bg"]) >= 7.0
 
-    # Full quality gate passes 4/4 (allow headroom for xdist / Windows NTFS CI).
+    # Full quality gate passes 4/4 (allow headroom for xdist / Windows NTFS
+    # Defender contention; dedicated CI `quality-gates` runs uncontended).
+    mult = "10.0" if sys.platform == "win32" else "3.0"
     proc = subprocess.run(
         [PY, str(REPO_ROOT / "scripts" / "quality_gate.py"),
-         "--all", "--json", "--multiplier", "3.0"],
+         "--all", "--json", "--multiplier", mult],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
