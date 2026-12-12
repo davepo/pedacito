@@ -24,6 +24,7 @@ import pytest
 from pedacito import index as index_mod
 from pedacito import index_store
 from pedacito import modelcard
+from pedacito import workspace
 from pedacito.cli import common as cli_common
 from pedacito.gui import core, jobs
 from pedacito.llm import CancelledError
@@ -130,6 +131,116 @@ def test_end_job_defaults_cancelled_to_cancelled(monkeypatch):
     assert job_a.terminal_status == "cancelled"
     end = [kw for t, kw in events if t == "job"]
     assert end and end[-1]["terminal_status"] == "cancelled"
+
+
+def test_force_stop_releases_real_workspace_lock_for_next_job(tmp_path):
+    """Real (unmocked) ProjectLockManager: Force Stop frees the workspace lock
+    immediately so Job B acquires cleanly, and Worker A's late unwind must
+    never release Job B's distinct token."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    st = _fresh_state()
+    st.root = root
+    job_a = _job("auto")
+    job_a.cancelled = True            # force_end requires the cancelled flag
+    st.job = job_a
+    cfg = SimpleNamespace(allow_steering=False, redact_secrets=True,
+                          log_events=False)
+    client = _fake_client(cfg)
+    p = SimpleNamespace(cfg=cfg, client=client, root=root, agent=None)
+
+    # Worker A claims the real run.lock via session().
+    cm = jobs.session(p, job_a, interactive=False, lock=True, target_state=st)
+    cm.__enter__()
+    assert job_a.lock_owner is not None
+    assert workspace._DEFAULT_LOCK_MANAGER.is_locked(root)
+
+    # Force Stop on the HTTP thread releases the lock immediately.
+    assert st.force_end_cancelled_job(job_a) is True
+    assert not workspace._DEFAULT_LOCK_MANAGER.is_locked(root)
+
+    # Job B acquires cleanly (no ProjectBusy).
+    owner_b = workspace.acquire_lock(root, return_owner=True)
+    assert owner_b is not None
+
+    # Worker A finishes unwinding; it must not touch Job B's lock.
+    cm.__exit__(None, None, None)
+    assert workspace._DEFAULT_LOCK_MANAGER.is_locked(root)
+
+    workspace.release_lock(root, owner=owner_b)
+    assert not workspace._DEFAULT_LOCK_MANAGER.is_locked(root)
+
+
+def test_open_project_sets_cancel_event_before_refresh(monkeypatch, tmp_path):
+    """`cfg._cancel_event` is attached before `_refresh` so a force-detached
+    open can abort mid-refresh instead of overwriting a newer job later."""
+    st = _fresh_state()
+    job = _job("project")
+    st.job = job
+    monkeypatch.setattr(jobs, "STATE", st)
+    root = tmp_path / "proj"
+    root.mkdir()
+    cfg = SimpleNamespace(manage_gitignore=False, create_ignore_file=False)
+    idx = index_mod.Index(root, [])
+    seen = {}
+    monkeypatch.setattr(jobs.cli_mod, "_config", lambda args: cfg)
+    monkeypatch.setattr(jobs.cli_mod, "_root", lambda args: root)
+    monkeypatch.setattr(jobs.workspace, "ensure", lambda *a, **k: None)
+    monkeypatch.setattr("pedacito.migrations.detect_and_migrate_workspace",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(jobs.index_mod.Index, "load", lambda r: idx)
+
+    def fake_refresh(idx, args, cfg, root, verbose=False):
+        seen["cancel"] = getattr(cfg, "_cancel_event", None)
+        raise CancelledError("stop")
+
+    monkeypatch.setattr(jobs.cli_mod, "_refresh", fake_refresh)
+    with pytest.raises(CancelledError):
+        jobs.open_project(str(root), "default", job=job)
+    assert seen["cancel"] is job.cancel_event
+
+
+def test_open_project_detached_worker_does_not_overwrite_state(
+        monkeypatch, tmp_path):
+    """A force-detached open_project() worker must not overwrite the newer
+    job's cfg/client/idx/agent once it has lost the slot."""
+    st = _fresh_state()
+    job_a = _job("project")
+    job_b = _job("project")
+    st.job = job_a
+    monkeypatch.setattr(jobs, "STATE", st)
+    root = tmp_path / "proj"
+    root.mkdir()
+    cfg = SimpleNamespace(manage_gitignore=False, create_ignore_file=False)
+    idx = index_mod.Index(root, [])
+    fake_client = _fake_client(cfg)
+    fake_agent = _fake_agent(fake_client)
+    monkeypatch.setattr(jobs.cli_mod, "_config", lambda args: cfg)
+    monkeypatch.setattr(jobs.cli_mod, "_root", lambda args: root)
+    monkeypatch.setattr(st, "set_root", lambda *a, **k: None)
+    monkeypatch.setattr(jobs.workspace, "ensure", lambda *a, **k: None)
+    monkeypatch.setattr("pedacito.migrations.detect_and_migrate_workspace",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(jobs.index_mod.Index, "load", lambda r: idx)
+
+    def fake_refresh(idx, args, cfg, root, verbose=False):
+        st.job = job_b          # a newer job claims the slot mid-open
+        return idx
+
+    monkeypatch.setattr(jobs.cli_mod, "_refresh", fake_refresh)
+    monkeypatch.setattr(jobs, "LLMClient", lambda cfg: fake_client)
+    monkeypatch.setattr(jobs, "Agent", lambda idx, client, cfg: fake_agent)
+    monkeypatch.setattr(jobs, "_sync_index_watcher", lambda idx, cfg: None)
+    monkeypatch.setattr(jobs, "remember_recent", lambda root: None)
+    monkeypatch.setattr(jobs, "_probe_server", lambda client, cfg: None)
+    monkeypatch.setattr(st, "apply_index", lambda idx: None)
+
+    jobs.open_project(str(root), "default", announce=False, job=job_a)
+
+    assert st.cfg is None            # the detached worker wrote nothing
+    assert st.client is None
+    assert st.idx is None
+    assert st.agent is None
 
 
 # --- 2. honest stall messaging ------------------------------------------------
@@ -420,9 +531,61 @@ def test_coordinator_run_restores_cfg_attrs_on_cancel(monkeypatch, tmp_path):
     with pytest.raises(CancelledError):
         coord.run()
     for attr in ("_auto_step", "_static_baseline", "_contract_baseline",
-                 "_frontend_baseline", "_lang_baseline", "_plan_pending_files",
-                 "_pinned_refs"):
+                 "_frontend_baseline", "_lang_baseline", "_plan_pending_files"):
         assert not hasattr(cfg, attr), attr
+    # _pinned_refs is restored to its pre-run value, never popped.
+    assert cfg._pinned_refs == ["old.py"]
+
+
+def test_coordinator_restores_preexisting_pinned_refs(monkeypatch, tmp_path):
+    cfg = SimpleNamespace()
+    cfg._pinned_refs = ["keep_pin.py"]
+
+    coord = coordinator_mod.RunCoordinator(
+        tmp_path, cfg, object(), None, tmp_path / "plan.md",
+        validate_plan=False, pinned=["@new.py"])
+
+    def boom(*a, **k):
+        raise CancelledError("stop")
+
+    monkeypatch.setattr(coord, "_run_loop_body", boom)
+    with pytest.raises(CancelledError):
+        coord.run()
+    # A pre-existing _pinned_refs is restored, not popped to None.
+    assert cfg._pinned_refs == ["keep_pin.py"]
+
+
+def test_coordinator_restores_protected_paths(monkeypatch, tmp_path):
+    cfg = SimpleNamespace(protected_paths=("keep.py",))
+
+    coord = coordinator_mod.RunCoordinator(
+        tmp_path, cfg, object(), None, tmp_path / "plan.md",
+        validate_plan=False)
+
+    def boom(*a, **k):
+        # _run_loop_body appends PLAN.md to protected_paths, then cancels.
+        cfg.protected_paths = cfg.protected_paths + ("PLAN.md",)
+        raise CancelledError("stop")
+
+    monkeypatch.setattr(coord, "_run_loop_body", boom)
+    with pytest.raises(CancelledError):
+        coord.run()
+    assert cfg.protected_paths == ("keep.py",)
+
+
+def test_coordinator_restores_on_gate_early_return(monkeypatch, tmp_path):
+    cfg = SimpleNamespace(protected_paths=("keep.py",))
+    cfg._pinned_refs = ["keep_pin.py"]
+
+    coord = coordinator_mod.RunCoordinator(
+        tmp_path, cfg, object(), None, tmp_path / "plan.md",
+        validate_plan=True, pinned=["@new.py"])
+    monkeypatch.setattr("pedacito.plan.gate_plan", lambda *a, **k: 2)
+    # The gate blocks the run before the try/finally's body even starts; the
+    # early `return gate_code` must still restore the pre-run state.
+    assert coord.run() == 2
+    assert cfg._pinned_refs == ["keep_pin.py"]
+    assert cfg.protected_paths == ("keep.py",)
 
 
 # --- 6. nonzero Auto is a failure (W089) ---------------------------------------
@@ -443,3 +606,47 @@ def test_end_job_reports_nonzero_auto_as_failed(monkeypatch):
     assert st.last_job_done is False
     end = [kw for t, kw in events if t == "job"]
     assert end and end[-1]["terminal_status"] == "failed"
+
+
+def test_w089_attention_state_failed_on_nonzero_auto(monkeypatch):
+    """A nonzero Auto exit (terminal_status="failed", err="") must report
+    "failed" in attention_state, never "idle"."""
+    st = _fresh_state()
+    job = _job("auto")
+    job.terminal_status = "failed"
+    st.job = job
+    st.end_job(job, "")          # err == "" -- no error string
+    assert st.last_job_error == ""
+    assert st.last_job_done is False
+    assert st.last_job_terminal_status == "failed"
+    assert st.attention_state() == "failed"
+
+
+def test_w089_status_exposes_terminal_status_and_last_job_done(monkeypatch):
+    """State.status() exposes top-level terminal_status and last_job_done in
+    both the full and lite payloads (not only inside the transient job_payload).
+    """
+    st = _fresh_state()
+    job = _job("auto")
+    job.terminal_status = "failed"
+    st.job = job
+    st.end_job(job, "")
+    for lite in (True, False):
+        snap = st.status(lite=lite)
+        assert snap["terminal_status"] == "failed"
+        assert snap["last_job_done"] is False
+
+
+def test_force_end_cancelled_job_publishes_terminal_status(monkeypatch):
+    """force_end_cancelled_job's SSE job-end event carries terminal_status."""
+    st = _fresh_state()
+    job = _job("auto")
+    job.cancelled = True
+    st.job = job
+    events = []
+    monkeypatch.setattr(st.bus, "publish",
+                        lambda type_, **kw: events.append((type_, kw)))
+    assert st.force_end_cancelled_job(job) is True
+    assert st.last_job_terminal_status == "cancelled"
+    end = [kw for t, kw in events if t == "job"]
+    assert end and end[-1]["terminal_status"] == "cancelled"

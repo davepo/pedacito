@@ -1350,13 +1350,16 @@ _LOCK_TLS = threading.local()
 
 
 def acquire_lock(root, *, mode: str = "exclusive", session_id: str = "",
-                 wait_timeout: float = 0.0) -> Path:
+                 wait_timeout: float = 0.0, return_owner: bool = False):
     """Claim `<root>/.pedacito/run.lock` for this process (see
     `ProjectLockManager`). Two different threads or sessions cannot both hold
     an exclusive lock: the second raises `ProjectBusy` (or waits when
     `wait_timeout > 0`). Returns the lock file path for backwards
-    compatibility; a stale lock (dead pid, or a live pid whose creation time
-    no longer matches) is taken over."""
+    compatibility (the explicit `LockOwner` token instead when `return_owner`
+    is set, so a different thread -- e.g. the HTTP handler releasing a worker's
+    lock on Force Stop -- can later release this exact owner); a stale lock
+    (dead pid, or a live pid whose creation time no longer matches) is taken
+    over."""
     path = _lock_path(root)
     owner = _DEFAULT_LOCK_MANAGER.acquire(
         root, mode=mode, session_id=session_id, wait_timeout=wait_timeout)
@@ -1369,11 +1372,17 @@ def acquire_lock(root, *, mode: str = "exclusive", session_id: str = "",
     # into two TLS entries, leaking the release.
     key = _norm_path_key(path)
     held.setdefault(key, []).append(owner)
-    return path
+    return owner if return_owner else path
 
 
-def release_lock(root) -> None:
-    """Release this thread's most recent `acquire_lock` on `root`."""
+def release_lock(root, owner: LockOwner | None = None) -> None:
+    """Release this thread's most recent `acquire_lock` on `root`, or the
+    explicit `owner` token when given (so a different thread can release a
+    worker's lock cleanly). With an explicit token, the manager releases that
+    exact owner and the thread-local stack is left untouched."""
+    if owner is not None:
+        _DEFAULT_LOCK_MANAGER.release(root, owner)
+        return
     path = _lock_path(root)
     key = _norm_path_key(path)
     held = getattr(_LOCK_TLS, "owners", {})

@@ -282,6 +282,14 @@ class RunCoordinator:
         if scaffold_build:
             stop_on_fail = False
 
+        # WP-9103 3A-B3: snapshot the run-scoped state this method mutates
+        # BEFORE any mutation or early return (including the `gate_code` return
+        # below), so a cancelled or gate-blocked run never leaks `PLAN.md` into
+        # `cfg.protected_paths` nor pops a pre-existing `cfg._pinned_refs`.
+        _MISSING = object()
+        saved_protected = cfg.__dict__.get("protected_paths", _MISSING)
+        saved_pinned = cfg.__dict__.get("_pinned_refs", _MISSING)
+
         if getattr(cfg, "safe_mode", False):
             from .. import config as config_mod
             config_mod.apply_safe_mode(cfg)
@@ -289,56 +297,74 @@ class RunCoordinator:
             verify = ""
             auto_install = False
 
-        if pinned is not None:
-            cfg._pinned_refs = [str(p).lstrip("@").strip()
-                                for p in pinned if str(p).strip()]
-        elif goal:
-            # An Auto goal's @file/@symbol mentions apply to every generated task,
-            # even when the planner shortens a task title and drops them.
-            try:
-                from .. import select as select_mod
-                refs = [str(p).lstrip("@").strip()
-                        for p in (getattr(cfg, "_pinned_refs", None) or ())
-                        if str(p).strip()]
-                for pin in select_mod.parse_pinned_references(
-                        goal, idx if idx is not None else root):
-                    ref = pin.symbol_name if pin.kind == "symbol" else pin.path
-                    if ref and ref not in refs:
-                        refs.append(ref)
-                cfg._pinned_refs = refs
-            except Exception:
-                pass
-
-        # WP-4104C: validate the checklist at the actual execution boundary, before
-        # any task can write. Warnings are logged only; a definite plan error stops
-        # the run, and an unreadable/escaping plan is invalid (exit 2).
-        if validate_plan:
-            try:
-                from .. import plan as plan_mod
-                gate_code = plan_mod.gate_plan(root, Path(plan_path), idx, cfg=cfg)
-            except Exception as exc:      # validation must not become a new failure
-                gate_code = None
+        try:
+            if pinned is not None:
+                cfg._pinned_refs = [str(p).lstrip("@").strip()
+                                    for p in pinned if str(p).strip()]
+            elif goal:
+                # An Auto goal's @file/@symbol mentions apply to every generated
+                # task, even when the planner shortens a task title and drops them.
                 try:
-                    workspace.log_event(root, f"plan check skipped: "
-                                              f"{type(exc).__name__}", "WARN")
+                    from .. import select as select_mod
+                    refs = [str(p).lstrip("@").strip()
+                            for p in (getattr(cfg, "_pinned_refs", None) or ())
+                            if str(p).strip()]
+                    for pin in select_mod.parse_pinned_references(
+                            goal, idx if idx is not None else root):
+                        ref = pin.symbol_name if pin.kind == "symbol" else pin.path
+                        if ref and ref not in refs:
+                            refs.append(ref)
+                    cfg._pinned_refs = refs
                 except Exception:
                     pass
-            if gate_code is not None:
-                return gate_code
 
-        try:
+            # WP-4104C: validate the checklist at the actual execution boundary,
+            # before any task can write. Warnings are logged only; a definite
+            # plan error stops the run, and an unreadable/escaping plan is
+            # invalid (exit 2).
+            if validate_plan:
+                try:
+                    from .. import plan as plan_mod
+                    gate_code = plan_mod.gate_plan(root, Path(plan_path), idx,
+                                                   cfg=cfg)
+                except Exception as exc:  # validation must not become a new failure
+                    gate_code = None
+                    try:
+                        workspace.log_event(root, f"plan check skipped: "
+                                                  f"{type(exc).__name__}", "WARN")
+                    except Exception:
+                        pass
+                if gate_code is not None:
+                    return gate_code
+
             return self._run_loop_body(
                 root, cfg, client, idx, plan_path, apply, verify,
                 repair_rounds, max_tasks, max_minutes, stop_on_fail,
                 answer_system, auto_install, goal, on_task, strict,
                 verify_final, validate_plan, pinned, scaffold_build)
         finally:
-            # Always restore the run-scoped blackboard, baselines and pin
-            # overrides on cancel, error or exit, so a later run (or a sibling
-            # surface sharing this config) never inherits a leaked run state.
+            # Restore `protected_paths` and `_pinned_refs` to their pre-run
+            # value (or drop them when they were absent), then drop the
+            # remaining run-scoped blackboard/baseline attributes, so a later
+            # run (or a sibling surface sharing this config) never inherits a
+            # leaked run state.
+            if saved_protected is _MISSING:
+                cfg.__dict__.pop("protected_paths", None)
+            else:
+                try:
+                    cfg.protected_paths = saved_protected
+                except Exception:
+                    pass
+            if saved_pinned is _MISSING:
+                cfg.__dict__.pop("_pinned_refs", None)
+            else:
+                try:
+                    cfg._pinned_refs = saved_pinned
+                except Exception:
+                    pass
             for attr in ("_auto_step", "_static_baseline", "_contract_baseline",
                          "_frontend_baseline", "_lang_baseline",
-                         "_plan_pending_files", "_pinned_refs"):
+                         "_plan_pending_files"):
                 try:
                     cfg.__dict__.pop(attr, None)
                 except Exception:

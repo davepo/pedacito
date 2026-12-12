@@ -834,6 +834,13 @@ class Job:
         # Per-run trace key (H3): every turn gets its own event-log session key
         # so the Execution Trace Inspector shows one run per turn.
         self.run_id = ""
+        # Workspace lock ownership (WP-9103 3A-B1): the explicit `LockOwner`
+        # token this job acquired, and the root it was acquired on. Pop-and-
+        # release is atomic (under State.lock) so the HTTP thread's Force Stop
+        # and this worker's `session()` teardown can never double-release, and
+        # a late worker can never release a newer job's distinct token.
+        self.lock_owner = None
+        self.lock_root = None
 
 
 class Review:
@@ -1348,6 +1355,10 @@ class State:
         self.title = ""
         self.last_job_error = ""
         self.last_job_done = False
+        # The last finished job's canonical terminal outcome (W089): persisted
+        # after `job_payload` empties so /api/state, the tab badge and the
+        # hidden-tab notification still see "failed"/"cancelled"/"success".
+        self.last_job_terminal_status = ""
         self.updated_at = 0.0
         # Root of the last completed `new` job: /api/state carries it so a
         # page that missed the SSE job-end event still adopts the project.
@@ -2573,6 +2584,7 @@ class State:
             self.job = Job(self._job_counter, kind, title)
             self.error, self.note = "", ""
             self.last_job_error, self.last_job_done = "", False
+            self.last_job_terminal_status = ""
             self.updated_at = time.time()
             # "Allow for Run" grants are scoped to one run; a leftover modal
             # from a cancelled job must never block the next one.
@@ -2631,6 +2643,7 @@ class State:
             self.last_job_done = (
                 not error and not job.cancelled
                 and job.terminal_status not in ("failed", "blocked", "partial"))
+            self.last_job_terminal_status = job.terminal_status
             self.updated_at = time.time()
             if job.kind in RUN_KINDS:
                 self.phase = "done"    # the panel keeps the finished run's feed
@@ -2678,7 +2691,6 @@ class State:
         with self.lock:
             if self.job is not job or not job.active or not job.cancelled:
                 return False
-            root = self.root
             self.job = None
             job.active = False
             job.done_event.set()
@@ -2686,12 +2698,21 @@ class State:
             self.last_job_error = reason or "Stopped by user (worker detached)."
             self.last_job_done = False
             job.terminal_status = "cancelled"
+            self.last_job_terminal_status = job.terminal_status
             self.updated_at = time.time()
             if job.kind in RUN_KINDS:
                 self.phase = "done"
-        if root is not None and self.job is None:
+            # Atomically pop this job's workspace lock token so THIS HTTP thread
+            # releases the worker's lock right now (Job B can start immediately)
+            # and the late-unwinding worker can never release it again -- nor
+            # release a newer job's distinct token.
+            lock_root = job.lock_root
+            lock_owner = job.lock_owner
+            job.lock_root = None
+            job.lock_owner = None
+        if lock_owner is not None and lock_root is not None:
             try:
-                workspace.release_lock(root)
+                workspace.release_lock(lock_root, owner=lock_owner)
             except Exception:
                 pass
         self.cancel_waiters(reason or "Stopped by user")
@@ -2700,7 +2721,8 @@ class State:
                          kind="cancelled")
         self.bus.publish("job", job=job.id, state="end", kind=job.kind,
                          error=reason or "Stopped by user",
-                         project_root=job.project_root)
+                         project_root=job.project_root,
+                         terminal_status=job.terminal_status)
         return True
 
     def attention_state(self) -> str:
@@ -2724,6 +2746,10 @@ class State:
         if job is not None and job.active:
             return "running"
         if self.last_job_error:
+            return "failed"
+        # W089: a nonzero Auto exit ends with `err == ""` but
+        # `terminal_status == "failed"` -- the badge must still read failed.
+        if self.last_job_terminal_status == "failed":
             return "failed"
         if self.last_job_done:
             return "done"
@@ -4636,6 +4662,11 @@ class State:
                 "index_time": meta["time"],
                 "files_sig": self.files_signature(),
                 "job": job_payload,
+                # W089: canonical last-run outcome persisted after `job_payload`
+                # empties -- the top bar, activity pane, tab badge and hidden-tab
+                # notification read these on every /api/state poll (full + lite).
+                "terminal_status": self.last_job_terminal_status,
+                "last_job_done": self.last_job_done,
                 # Live LLM heartbeat ({provider, model, phase, started} while
                 # a request is in flight, else {}): the pulsing indicator.
                 "llm_call": dict(self.llm_call),

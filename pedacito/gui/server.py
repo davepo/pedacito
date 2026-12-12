@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import base64
 import dataclasses
+import hashlib
 import json
 import mimetypes
 import os
@@ -371,7 +372,7 @@ def plan_payload() -> dict:
         path = cand if cand.exists() else None
     if path is None:
         return {"path": "", "exists": False, "text": "", "tasks": [],
-                "mtime": 0}
+                "mtime": 0, "version": ""}
     resolved = Path(path).resolve()
     try:
         st = resolved.stat()
@@ -382,9 +383,13 @@ def plan_payload() -> dict:
             return dict(hit)          # shallow copy; callers never mutate it
         text = resolved.read_text(encoding="utf-8", errors="replace")
         mtime = st.st_mtime_ns
+        # W022: the exact SHA-256 content-hash version token the plan editor
+        # sends back on Save, so a stale edit is detected against the bytes the
+        # editor actually loaded (matches `routes/jobs._plan_content_token`).
+        version = hashlib.sha256(resolved.read_bytes()).hexdigest()
     except OSError:
         return {"path": str(path), "exists": False, "text": "", "tasks": [],
-                "mtime": 0}
+                "mtime": 0, "version": ""}
     shown = str(path)
     if root is not None:
         try:
@@ -392,7 +397,8 @@ def plan_payload() -> dict:
         except ValueError:
             pass
     payload = {"path": shown, "exists": True, "text": text,
-               "tasks": jobs.parse_plan(text), "mtime": mtime}
+               "tasks": jobs.parse_plan(text), "mtime": mtime,
+               "version": version}
     with _plan_cache_lock:
         _plan_cache[key] = payload
         if len(_plan_cache) > 8:

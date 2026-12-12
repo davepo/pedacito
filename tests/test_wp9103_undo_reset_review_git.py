@@ -357,6 +357,24 @@ def test_w022_plan_save_rejects_stale_version(gui):
     assert (root / "PLAN.md").read_text(encoding="utf-8") == "v2\n"
 
 
+def test_w022_plan_payload_returns_version(gui):
+    """GET /api/plan (plan_payload) returns the exact SHA-256 content `version`
+    token, so the plan editor can send it back on Save to detect staleness."""
+    from pedacito.gui import core
+    root = gui.tmp / "proj"
+    root.mkdir()
+    plan_text = "# Plan\n\nGoal: build it\n\n- [ ] task\n"
+    (root / "PLAN.md").write_text(plan_text, encoding="utf-8")
+    core.STATE.root = root
+    core.STATE.cfg = SimpleNamespace(auto_plan_file="PLAN.md")
+    core.STATE.plan_path = root / "PLAN.md"
+    core.STATE.job = None
+
+    status, body = gui.get("/api/plan")
+    assert status == 200 and body["exists"], body
+    assert body["version"] == _plan_token(plan_text)
+
+
 # ---------------------------------------------------------------------------
 # W030: git commit rejects a stale staged-tree after collaborator drift
 # ---------------------------------------------------------------------------

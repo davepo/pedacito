@@ -1328,6 +1328,11 @@ class _Feed:
     def _emit_clean(self, text: str) -> None:
         if not text:
             return
+        # WP-9103 3A-B2: a force-detached streaming worker that wakes up after
+        # a newer job claimed the slot must not append to the newer job's
+        # transcript or terminal.
+        if not _owns_state(STATE, self.job):
+            return
         site = getattr(self.client, "site", "") or "answer"
         if not self.stream_mid or site != self.stream_site:
             msg = STATE.add_message("stream", "", site=site, job=self.job.id)
@@ -1675,8 +1680,10 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
     try:
         if lock:
             try:
-                workspace.acquire_lock(root)
+                owner = workspace.acquire_lock(root, return_owner=True)
                 held = True
+                job.lock_owner = owner
+                job.lock_root = root
             except workspace.ProjectBusy as e:
                 raise ConfigError(str(e)) from e
         yield feed
@@ -1730,10 +1737,18 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
         # long-lived GUI never leaks socket pools. Never touches STATE.client.
         _uninterruptible(_close_client, client)
         # A detached worker (job A) must never release a lock owned by a newer
-        # job (B) running on the same root; only the job that still owns the
-        # slot may unwind the workspace lock.
-        if held and owns:
-            _uninterruptible(workspace.release_lock, root)
+        # job (B) running on the same root. Atomically pop THIS job's exact
+        # `LockOwner` token: either this worker releases it here, or
+        # `force_end_cancelled_job()` already did on the HTTP thread -- never
+        # both, and never Job B's distinct token.
+        if held:
+            with target_state.lock:
+                owner = job.lock_owner
+                lock_root = job.lock_root
+                job.lock_owner = None
+                job.lock_root = None
+            if owner is not None and lock_root is not None:
+                _uninterruptible(workspace.release_lock, lock_root, owner=owner)
 
 
 _MISSING = object()
@@ -2053,6 +2068,13 @@ def open_project(path: str, profile: str, announce: bool = True,
     args = args_for(str(p), active_profile)
     cfg = cli_mod._config(args)
     root = cli_mod._root(args)
+    with STATE.lock:
+        active_job = job if job is not None else (
+            STATE.job if STATE.job is not None and STATE.job.active else None)
+    # WP-9103 3A-B2: propagate the job's Stop token BEFORE `_refresh` so a
+    # force-detached open can abort mid-refresh instead of overwriting later.
+    if active_job is not None:
+        cfg._cancel_event = active_job.cancel_event
     if (preloaded_records is not None
             and core_mod.threads_dir(p).resolve() == core_mod.threads_dir(root).resolve()):
         STATE.set_root(root, thread_records=preloaded_records)
@@ -2075,38 +2097,42 @@ def open_project(path: str, profile: str, announce: bool = True,
 
     client = LLMClient(cfg)
     with STATE.lock:
-        active_job = job if job is not None else (
-            STATE.job if STATE.job is not None and STATE.job.active else None)
         if active_job is not None:
             active_job.client = client
             if hasattr(client, "cancel_event"):
                 client.cancel_event = active_job.cancel_event
     agent = Agent(idx, client, cfg) if idx is not None else None
 
-    with STATE.lock:
-        STATE.args, STATE.cfg = args, cfg
-        STATE.client, STATE.idx, STATE.agent = client, idx, agent
-        STATE.profile_request = active_profile or ""
-        STATE.thinking_override = None
-        STATE.index_gen += 1
-        STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
-        STATE.review = None
-        STATE.plan_path = None
-        STATE.last_auto = {}
-        STATE.last_resolved_route = ""
-        # A project that opts out of update checks must not keep showing the
-        # startup check's banner (pedacito.update).
-        if not update_mod.updates_enabled(cfg):
-            STATE.update = None
-    STATE.apply_index(idx)
-    _sync_index_watcher(idx, cfg)
-    remember_recent(str(root))
+    # WP-9103 3A-B2: a force-detached open_project() worker (job A) that wakes
+    # up after a newer job (B) claimed the slot must never overwrite B's
+    # cfg/client/idx/agent/review or append a phantom "Opened ..." message.
+    owns = _owns_state(STATE, active_job) if active_job is not None else True
+    if owns:
+        with STATE.lock:
+            STATE.args, STATE.cfg = args, cfg
+            STATE.client, STATE.idx, STATE.agent = client, idx, agent
+            STATE.profile_request = active_profile or ""
+            STATE.thinking_override = None
+            STATE.index_gen += 1
+            STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
+            STATE.review = None
+            STATE.plan_path = None
+            STATE.last_auto = {}
+            STATE.last_resolved_route = ""
+            # A project that opts out of update checks must not keep showing the
+            # startup check's banner (pedacito.update).
+            if not update_mod.updates_enabled(cfg):
+                STATE.update = None
+        STATE.apply_index(idx)
+        _sync_index_watcher(idx, cfg)
+        remember_recent(str(root))
     if active_job is not None and active_job.cancel_event.is_set():
         raise CancelledError("Stopped by user")
-    _probe_server(client, cfg)
+    if owns:
+        _probe_server(client, cfg)
     if active_job is not None and active_job.cancel_event.is_set():
         raise CancelledError("Stopped by user")
-    if announce:
+    if announce and owns:
         bits = [f"model {cfg.model}"]
         if cfg.active_profile:
             bits.insert(0, f"profile {cfg.active_profile}")
@@ -2686,16 +2712,17 @@ def build_index(job: Job, summarise: bool = True) -> None:
                     setattr(obj, name, value)
                 else:
                     obj.__dict__.pop(name, None)
-    with STATE.lock:
-        STATE.idx = idx
-        STATE.agent = Agent(idx, p.client, p.cfg)
-        STATE.index_gen += 1
-    STATE.apply_index(idx)
-    if not idx.files:
-        STATE.add_message("system", EMPTY_INDEX_MESSAGE, kind="indexed")
-    else:
-        STATE.add_message("system", f"Indexed {len(idx.chunks)} units across "
-                          f"{len(idx.files)} files.", kind="indexed")
+    if _owns_state(STATE, job):
+        with STATE.lock:
+            STATE.idx = idx
+            STATE.agent = Agent(idx, p.client, p.cfg)
+            STATE.index_gen += 1
+        STATE.apply_index(idx)
+        if not idx.files:
+            STATE.add_message("system", EMPTY_INDEX_MESSAGE, kind="indexed")
+        else:
+            STATE.add_message("system", f"Indexed {len(idx.chunks)} units across "
+                              f"{len(idx.files)} files.", kind="indexed")
 
 
 def _undo_external_writes(root) -> list[str]:
@@ -3353,53 +3380,60 @@ def run_auto(job: Job, opts: dict) -> None:
     # U-03: surface the exact `gate_plan()` blockers in the result card (and
     # the Plan tab banner) instead of a bare "see the Plan tab and terminal".
     gate_issues = list(getattr(cfg, "_last_gate_issues", None) or [])
-    with STATE.lock:
-        STATE.plan_issues = [_plan_issue_dict(i) for i in gate_issues]
-    if not apply and code == 0:
-        STATE.add_message(
-            "assistant", f"Plan ready: {total} task(s). Review or edit it in "
-            "the Plan tab, then run it.", kind="plan_ready", level="info",
-            auto=True, files=[], **_route_fields(opts))
-    else:
-        text = (f"Auto finished: {done}/{total} task(s) done."
-                if code == 0 else
-                f"Auto stopped: {done}/{total} task(s) done; see the Plan "
-                "tab and terminal.")
-        if gate_issues and code != 0:
-            shown_issues = gate_issues[:6]
-            lines = []
-            for i in shown_issues:
-                lines.append(_plan_issue_line(i))
-            text += ("\n\nPlan check blocked execution:\n"
-                     + "\n".join(lines))
-            if len(gate_issues) > len(shown_issues):
-                text += f"\n- ... and {len(gate_issues) - len(shown_issues)} more"
-        if changed:
-            shown = changed[:40]
-            text += (f"\n\nApplied changes to {len(changed)} file(s):\n"
-                     + "\n".join(f"- {name}" for name in shown))
-            if len(changed) > len(shown):
-                text += f"\n- ... and {len(changed) - len(shown)} more"
-        elif apply and code == 0:
-            text += "\n\nNo files were changed."
-        STATE.add_message(
-            "assistant", text, kind="result",
-            level="ok" if code == 0 else "warn", auto=True,
-            files=changed, changed=changed, git=git_status,
-            stats=_usage_stats(client), **_job_inline_meta(job),
-            **_route_fields(opts))
-    # E-03: persist a compact turn-failure ledger (exit code + gate blockers)
-    # so a follow-up question in the same thread sees exactly why Auto stopped.
     # W089: a nonzero Auto exit is a FAILED run -- never reported (or queued)
-    # as success. Record the canonical verdict before the worker settles.
+    # as success. Record the canonical verdict before the worker settles, even
+    # when the worker has lost its slot (the verdict belongs to the job, not
+    # the shared STATE).
     if code != 0:
         job.terminal_status = "failed"
-        record_turn_failure(
-            exit_code=code, plan_issues=gate_issues,
-            error=f"Auto stopped: {done}/{total} task(s) done.")
     elif apply and done and total and done < total:
         job.terminal_status = "partial"
-    _security_post_run(root, cfg, files=changed or None)
+    # WP-9103 3A-B2: a force-detached worker (job A) must never overwrite a
+    # newer job's (B) plan issues, transcript, failure ledger or security
+    # banner once it has lost the single job slot.
+    if _owns_state(STATE, job):
+        with STATE.lock:
+            STATE.plan_issues = [_plan_issue_dict(i) for i in gate_issues]
+        if not apply and code == 0:
+            STATE.add_message(
+                "assistant", f"Plan ready: {total} task(s). Review or edit it in "
+                "the Plan tab, then run it.", kind="plan_ready", level="info",
+                auto=True, files=[], **_route_fields(opts))
+        else:
+            text = (f"Auto finished: {done}/{total} task(s) done."
+                    if code == 0 else
+                    f"Auto stopped: {done}/{total} task(s) done; see the Plan "
+                    "tab and terminal.")
+            if gate_issues and code != 0:
+                shown_issues = gate_issues[:6]
+                lines = []
+                for i in shown_issues:
+                    lines.append(_plan_issue_line(i))
+                text += ("\n\nPlan check blocked execution:\n"
+                         + "\n".join(lines))
+                if len(gate_issues) > len(shown_issues):
+                    text += f"\n- ... and {len(gate_issues) - len(shown_issues)} more"
+            if changed:
+                shown = changed[:40]
+                text += (f"\n\nApplied changes to {len(changed)} file(s):\n"
+                         + "\n".join(f"- {name}" for name in shown))
+                if len(changed) > len(shown):
+                    text += f"\n- ... and {len(changed) - len(shown)} more"
+            elif apply and code == 0:
+                text += "\n\nNo files were changed."
+            STATE.add_message(
+                "assistant", text, kind="result",
+                level="ok" if code == 0 else "warn", auto=True,
+                files=changed, changed=changed, git=git_status,
+                stats=_usage_stats(client), **_job_inline_meta(job),
+                **_route_fields(opts))
+        # E-03: persist a compact turn-failure ledger (exit code + gate blockers)
+        # so a follow-up question in the same thread sees exactly why Auto stopped.
+        if code != 0:
+            record_turn_failure(
+                exit_code=code, plan_issues=gate_issues,
+                error=f"Auto stopped: {done}/{total} task(s) done.")
+        _security_post_run(root, cfg, files=changed or None)
 
 
 def _int_or_none(value) -> int | None:
