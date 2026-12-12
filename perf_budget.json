@@ -41,6 +41,14 @@
       "max_ms": 100,
       "median_of": 3
     },
+    "populated_refresh_500_files_ms": {
+      "max_ms": 250,
+      "median_of": 3
+    },
+    "populated_full_save_500_files_ms": {
+      "max_ms": 5000,
+      "median_of": 3
+    },
     "lean_prompt_max_tokens": {
       "max_tokens": 1450
     },

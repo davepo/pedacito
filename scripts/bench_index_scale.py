@@ -1,38 +1,28 @@
 #!/usr/bin/env python3
-"""WP-6001 scale benchmark: SQLite FTS5 index build / incremental reindex /
-query latency and peak memory.
+"""WP-9101 scale benchmark: SQLite FTS5 index build, full save, populated
+incremental ``_refresh()``, FTS5 query latency, negation pruning, and peak memory.
 
 Pure Python 3.11+ stdlib + existing pedacito dependencies (zero Node.js).
 
 Usage:
+    python scripts/bench_index_scale.py --json
     python scripts/bench_index_scale.py --files 1000 --json
-    python scripts/bench_index_scale.py --files 100000 --json   # release soak
-
-Generates ``--files`` synthetic Python modules under a temp dir, builds the
-index (which writes ``.pedacito/index.db``), then measures:
-
-* ``cold_build_ms``      -- full cold build (chunk + SQLite FTS5 write).
-* ``incremental_file_ms``-- one-file incremental AST reindex (chunk + parse).
-* ``fts_query_p50_ms`` / ``fts_query_p95_ms`` -- SQLite FTS5 query latency.
-* ``peak_memory_mb``     -- tracemalloc peak during the cold build.
-
-The temp dir is removed on exit; the SQLite connection is always closed before
-cleanup so Windows never hits a locked ``index.db`` / ``.db-wal`` / ``.db-shm``.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import resource
+import sqlite3
 import sys
 import tempfile
 import time
 import tracemalloc
 from pathlib import Path
+from types import SimpleNamespace
 
-# Make the checkout's `pedacito` package importable even when this script is
-# run by path from another working directory (an editable install elsewhere
-# must not shadow the modules under test).
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -49,21 +39,56 @@ def _percentile(samples: list[float], p: float) -> float:
     return ordered[lo] + (ordered[hi] - ordered[lo]) * frac
 
 
-def _module_source(i: int) -> str:
-    return (
-        f'"""Synthetic module {i} for the index-scale benchmark."""\n\n'
-        f"def fn_{i}(x: int) -> int:\n"
-        f"    return x + {i}\n\n"
-        f"class Worker_{i}:\n"
-        f"    def run(self, value: int) -> int:\n"
-        f"        return fn_{i}(value)\n\n"
-        f"def helper_{i}(y: str) -> str:\n"
-        f"    return y.strip() + '_{i}'\n"
-    )
+def _call_heavy_module_source(file_idx: int, num_funcs: int, calls_per_fn: int) -> str:
+    lines = [
+        f'"""Synthetic call-heavy module {file_idx}."""',
+        "",
+        "def _base_helper(v: int) -> int:",
+        "    return v + 1",
+        "",
+    ]
+    for fn_idx in range(num_funcs):
+        lines.append(f"def fn_{file_idx}_{fn_idx}(x: int) -> int:")
+        lines.append("    acc = x")
+        for c_idx in range(calls_per_fn):
+            lines.append(f"    acc = helper_call_{c_idx}(acc)")
+        lines.append("    return _base_helper(acc)")
+        lines.append("")
+    return "\n".join(lines)
 
 
-def run(n: int) -> dict:
+def _temp_base_dir() -> str | None:
+    opencode_tmp = Path("/tmp/opencode")
+    if opencode_tmp.is_dir():
+        return str(opencode_tmp)
+    return None
+
+
+def _db_counts(db_path: Path) -> dict[str, int]:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        files = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        chunk_calls = conn.execute("SELECT COUNT(*) FROM chunk_calls").fetchone()[0]
+        return {
+            "files": int(files),
+            "chunks": int(chunks),
+            "chunk_calls": int(chunk_calls),
+        }
+    finally:
+        conn.close()
+
+
+def run_corpus(
+    *,
+    label: str,
+    num_files: int,
+    num_funcs: int,
+    calls_per_fn: int,
+    add_gitignore_negation: bool = True,
+) -> dict:
     from pedacito import index as index_mod
+    from pedacito.cli import common as cli_mod
     from pedacito.config import Config
     from pedacito.index_store import IndexStore
 
@@ -71,79 +96,164 @@ def run(n: int) -> dict:
     cfg.log_events = False
     cfg.log_sessions = False
 
-    with tempfile.TemporaryDirectory(prefix="pdc-bench-index-") as td:
+    with tempfile.TemporaryDirectory(
+        prefix=f"pdc-bench-{label}-",
+        dir=_temp_base_dir(),
+    ) as td:
         root = Path(td)
         t_gen = time.perf_counter()
-        for i in range(n):
+        for i in range(num_files):
             (root / f"mod_{i:06d}.py").write_text(
-                _module_source(i), encoding="utf-8")
+                _call_heavy_module_source(i, num_funcs, calls_per_fn),
+                encoding="utf-8",
+            )
+
+        if add_gitignore_negation:
+            (root / ".gitignore").write_text(
+                "node_modules/\n.godot/\n!.env.example\n",
+                encoding="utf-8",
+            )
+            (root / ".env.example").write_text("API_KEY=placeholder\n", encoding="utf-8")
+            for ignored_dir in (".git", "node_modules", ".godot"):
+                d = root / ignored_dir
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "should_not_be_indexed.py").write_text(
+                    "def ignored_fn():\n    return 42\n",
+                    encoding="utf-8",
+                )
+
         gen_ms = (time.perf_counter() - t_gen) * 1000.0
 
-        # Cold build (writes index.db) while tracing peak memory.
         tracemalloc.start()
-        t0 = time.perf_counter()
-        idx = index_mod.build([str(root)], cfg, root=root, summarise=False,
-                              verbose=False)
-        cold_ms = (time.perf_counter() - t0) * 1000.0
+        t_build = time.perf_counter()
+        idx = index_mod.build([str(root)], cfg, root=root, summarise=False, verbose=False)
+        cold_build_ms = (time.perf_counter() - t_build) * 1000.0
+
+        t_save = time.perf_counter()
+        idx.save()
+        full_save_ms = (time.perf_counter() - t_save) * 1000.0
+
         _current, peak_bytes = tracemalloc.get_traced_memory()
-        peak_mb = peak_bytes / (1024.0 * 1024.0)
+        tracemalloc_peak_mib = peak_bytes / (1024.0 * 1024.0)
         tracemalloc.stop()
 
-        # One-file incremental AST reindex (save=False: measure parse+chunk).
-        rel = "mod_000000.py"
-        (root / rel).write_text(
-            _module_source(0) + "\ndef edited_once() -> None:\n    return None\n",
-            encoding="utf-8")
-        t0 = time.perf_counter()
-        index_mod.reindex_file(idx, rel, cfg, save=False)
-        incr_ms = (time.perf_counter() - t0) * 1000.0
+        rss_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
 
-        # SQLite FTS5 query latency (p50 / p95).
-        queries = ("worker run", "helper strip", "fn value", "module synthetic")
+        counts = _db_counts(root / ".pedacito" / "index.db")
+
+        # Verify ignored directories were NOT traversed despite !.env.example
+        indexed_paths = {getattr(f, "path", str(f)) for f in idx.files}
+        ignored_traversed = [
+            p for p in indexed_paths
+            if any(part in p for part in (".git/", "node_modules/", ".godot/", "should_not_be_indexed.py"))
+        ]
+        ignored_dirs_pruned = len(ignored_traversed) == 0
+
+        # Populated incremental cli_mod._refresh() (1 file modified + 1 file stat-touched)
+        mod_file = root / "mod_000000.py"
+        mod_file.write_text(
+            _call_heavy_module_source(0, num_funcs, calls_per_fn)
+            + "\ndef edited_once() -> int:\n    return helper_call_0(1)\n",
+            encoding="utf-8",
+        )
+        touch_file = root / "mod_000001.py"
+        st = touch_file.stat()
+        os.utime(touch_file, (st.st_atime + 1.0, st.st_mtime + 1.0))
+
+        args = SimpleNamespace(no_index=False, rebuild=False)
+        t_refresh = time.perf_counter()
+        idx = cli_mod._refresh(idx, args, cfg, root, verbose=False)
+        populated_refresh_ms = (time.perf_counter() - t_refresh) * 1000.0
+
+        # FTS5 search latency and non-empty ranked results
+        queries = ("helper_call_0", "fn_0_0", "_base_helper", "edited_once")
         latencies: list[float] = []
+        fts_result_counts: dict[str, int] = {}
         with IndexStore(root) as store:
             for q in queries:
-                store.search_fts(q)
-            for i in range(40):
+                res = store.search_fts(q)
+                fts_result_counts[q] = len(res)
+            for i in range(20):
                 q = queries[i % len(queries)]
-                t0 = time.perf_counter()
+                t_q = time.perf_counter()
                 store.search_fts(q)
-                latencies.append((time.perf_counter() - t0) * 1000.0)
+                latencies.append((time.perf_counter() - t_q) * 1000.0)
 
     return {
-        "files": n,
+        "label": label,
+        "target_files": num_files,
+        "actual_counts": counts,
         "fixture_gen_ms": round(gen_ms, 2),
-        "cold_build_ms": round(cold_ms, 2),
-        "incremental_file_ms": round(incr_ms, 3),
+        "cold_build_ms": round(cold_build_ms, 2),
+        "full_save_ms": round(full_save_ms, 2),
+        "populated_refresh_ms": round(populated_refresh_ms, 2),
         "fts_query_p50_ms": round(_percentile(latencies, 50.0), 3),
         "fts_query_p95_ms": round(_percentile(latencies, 95.0), 3),
-        "peak_memory_mb": round(peak_mb, 2),
+        "fts_result_counts": fts_result_counts,
+        "fts_all_non_empty": all(v > 0 for v in fts_result_counts.values()),
+        "tracemalloc_peak_mib": round(tracemalloc_peak_mib, 2),
+        "rss_peak_mib": round(rss_mib, 2),
+        "ignored_dirs_pruned": ignored_dirs_pruned,
+        "ignored_traversed": ignored_traversed,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--files", type=int, default=1000,
-                        help="synthetic modules to index (default 1000; "
-                             "100000 for the release soak)")
-    parser.add_argument("--json", action="store_true",
-                        help="emit a single JSON object")
+    parser.add_argument(
+        "--files",
+        type=int,
+        default=None,
+        help="run a single custom corpus with N files (default: run both 500+ and 900-file corpora)",
+    )
+    parser.add_argument("--json", action="store_true", help="emit JSON")
     args = parser.parse_args(argv)
 
-    if args.files < 1:
-        parser.error("--files must be >= 1")
+    if args.files is not None:
+        if args.files < 1:
+            parser.error("--files must be >= 1")
+        result = run_corpus(
+            label=f"custom_{args.files}",
+            num_files=args.files,
+            num_funcs=22,
+            calls_per_fn=5,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(json.dumps(result, indent=2))
+        return 0
 
-    result = run(args.files)
+    corpus_500 = run_corpus(
+        label="corpus_500_plus",
+        num_files=520,
+        num_funcs=22,
+        calls_per_fn=5,
+        add_gitignore_negation=True,
+    )
+    corpus_900 = run_corpus(
+        label="corpus_900",
+        num_files=900,
+        num_funcs=25,
+        calls_per_fn=6,
+        add_gitignore_negation=True,
+    )
+    payload = {
+        "schema_version": 1,
+        "corpora": {
+            "500_plus": corpus_500,
+            "900": corpus_900,
+        },
+    }
     if args.json:
-        print(json.dumps(result, indent=2))
+        print(json.dumps(payload, indent=2))
     else:
-        print(f"files:                {result['files']}")
-        print(f"fixture gen:          {result['fixture_gen_ms']} ms")
-        print(f"cold build:           {result['cold_build_ms']} ms")
-        print(f"incremental 1-file:   {result['incremental_file_ms']} ms")
-        print(f"FTS5 query p50:       {result['fts_query_p50_ms']} ms")
-        print(f"FTS5 query p95:       {result['fts_query_p95_ms']} ms")
-        print(f"peak memory:          {result['peak_memory_mb']} MB")
+        for key, c in payload["corpora"].items():
+            print(f"[{key}] files={c['actual_counts']['files']} chunks={c['actual_counts']['chunks']} "
+                  f"chunk_calls={c['actual_counts']['chunk_calls']} "
+                  f"full_save_ms={c['full_save_ms']} populated_refresh_ms={c['populated_refresh_ms']} "
+                  f"fts_p50_ms={c['fts_query_p50_ms']} rss_mib={c['rss_peak_mib']} "
+                  f"pruned={c['ignored_dirs_pruned']}")
     return 0
 
 
