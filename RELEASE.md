@@ -10,7 +10,7 @@ publish sequence.
 |---|---|
 | Release branch | `v0.9.0-dev` (WP-9001–WP-9023: security/sandboxes/recovery/SQLite; dual-loop runtime, calibration and local multi-level thinking; broker permissions, named credentials, index scope and the CLI/TUI/GUI/PySide6 overhaul; Persona Packs, Eval Harness v3, grounding gate, bounded RLM composition, `pdc evolve` and structural decomposition) |
 | Version in the tree | `0.9.0` in `pyproject.toml` and `pedacito/__init__.py` (bump both together in this release; see step 2) |
-| CHANGELOG | `## v0.9.0 — 2026-12-10` covers all four v0.9.0 waves (WP-9001–WP-9023) |
+| CHANGELOG | `## v0.9.0 — 2026-12-11` covers all four v0.9.0 waves (WP-9001–WP-9023) |
 | Merged to `main`, tagged, built for upload, or published | No. Each of these happens only after the release is approved (steps 1, 5, 6 and 9 below) |
 
 Check PyPI and `git tag --list` before quoting what is published. This file
