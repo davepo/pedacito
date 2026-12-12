@@ -43,7 +43,7 @@ from ..config import (Config, ConfigError, REFERENCE_TEMPLATE, TEMPLATE,
                      is_project_config_path, load as load_config,
                      write_template)
 from ..llm import LLMClient, LLMError, estimate_tokens
-from ..select import CODE_EXTS, REFERENCE_EXTS, Matcher, is_venv_dir, select
+from ..select import Matcher, is_venv_dir, select
 
 
 
@@ -422,11 +422,10 @@ def _refresh(idx, args, cfg, root: Path, verbose: bool = True):
     for rel in changed:
         idx = index_mod.reindex_file(idx, rel, cfg, save=False)
 
-    # Files added since the last index.
-    exts = set(CODE_EXTS)
-    if cfg.include_references:
-        exts |= set(REFERENCE_EXTS)
-    exts |= {e if e.startswith(".") else "." + e for e in cfg.extra_extensions}
+    # Files added since the last index. indexable_exts(cfg) normalises
+    # extensionless `extra_extensions` (e.g. "Justfile" -> "justfile") exactly
+    # like a clean build, so an incremental refresh never drops them.
+    exts = index_mod.indexable_exts(cfg)
     select_paths = _project_paths(args, root)
     on_disk = set()
     for f in select(select_paths, root, _matcher(args, root), exts):
@@ -536,6 +535,15 @@ def _get_index(args, cfg, client, rebuild: bool, summarise: bool = True):
     """Load and refresh the project's index, or build it if none exists or
     `rebuild` is set."""
     root = _root(args)
+    # WP-9101: auto-migrate a legacy JSON-era index or outdated
+    # sessions/calibration state on open (idempotent, fast no-op when already
+    # current). Best-effort: a migration failure must never abort the command.
+    try:
+        from .. import migrations as migrations_mod
+        migrations_mod.detect_and_migrate_workspace(root, cfg)
+    except Exception as exc:
+        print(f"[warn] workspace migration skipped ({root}): {exc}",
+              file=sys.stderr)
     if not rebuild:
         existing = index_mod.Index.load(root)
         if existing is not None:

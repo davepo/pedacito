@@ -1814,6 +1814,15 @@ def open_project(path: str, profile: str, announce: bool = True,
     STATE.set_root(root)            # adopt + auto-detect any existing index
     workspace.ensure(root, cfg.manage_gitignore, cfg.create_ignore_file)
 
+    # WP-9101: auto-migrate a legacy JSON-era index or outdated
+    # sessions/calibration state on open (idempotent, fast no-op when already
+    # current). Best-effort: a migration failure must never abort opening.
+    try:
+        from .. import migrations as migrations_mod
+        migrations_mod.detect_and_migrate_workspace(root, cfg)
+    except Exception as exc:
+        logger.warning("Workspace migration skipped on open (%s): %s", root, exc)
+
     idx = index_mod.Index.load(root)
     if idx is not None:
         idx = cli_mod._refresh(idx, args, cfg, root, verbose=False)

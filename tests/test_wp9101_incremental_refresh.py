@@ -15,6 +15,7 @@ Covers the observable behaviour of the incremental-save work:
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import threading
@@ -25,11 +26,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from pedacito import config as config_mod
 from pedacito import index as index_mod
 from pedacito import index_store
 from pedacito import index_watcher
 from pedacito.cli import common as cli_common
 from pedacito.config import Config
+from pedacito.gui.core import State
 from pedacito.index_store import IndexStore
 from pedacito.multi_repo import MultiRepoWorkspace
 from pedacito.select import Matcher
@@ -273,3 +276,101 @@ def test_index_watcher_batches_deletes_and_upserts_in_one_transaction(tmp_path):
             {"new_thing"}
         assert {c.qualname for c in store.get_chunks_for_file("c.py")} == \
             {"added_fn"}
+
+
+# ---------------------------------------------------------------------------
+# 6. Gate G repair regressions (1C): reindex_written, extensionless
+#    extra_extensions, and auto-migration on open.
+# ---------------------------------------------------------------------------
+
+def test_reindex_written_accepts_review_without_active_job(tmp_path):
+    idx, cfg = _project(tmp_path, {"keep.py": "def keep():\n    return 1\n"})
+    (tmp_path / "keep.py").write_text("def keep():\n    return 42\n",
+                                      encoding="utf-8")
+
+    state = State(load_global_threads=False)
+    state.root = tmp_path
+    state.idx = idx
+    state.cfg = cfg
+    state.job = None
+
+    # Before the fix this raised AttributeError: module 'pedacito.index'
+    # has no attribute 'save_files'.
+    state.reindex_written(["keep.py"])
+
+    assert state.index_gen == 1
+    # The edited file was actually re-chunked in place ...
+    assert idx.file_hashes["keep.py"] == index_mod.file_hash(tmp_path / "keep.py")
+    # ... and persisted, so a reload sees the new content.
+    reloaded = index_mod.Index.load(tmp_path)
+    assert reloaded is not None
+    assert reloaded.file_hashes["keep.py"] == index_mod.file_hash(
+        tmp_path / "keep.py")
+
+
+def test_refresh_preserves_extensionless_extra_extensions(tmp_path):
+    (tmp_path / "Justfile").write_text("default:\n\techo hi\n",
+                                       encoding="utf-8")
+    (tmp_path / "a.py").write_text("def f():\n    return 1\n",
+                                    encoding="utf-8")
+    cfg = Config()
+    cfg.extra_extensions = ("Justfile",)
+    idx = index_mod.build([str(tmp_path)], cfg, client=None, root=tmp_path,
+                          summarise=False, verbose=False)
+    assert "Justfile" in idx.files
+    assert "a.py" in idx.files
+
+    cli_common._refresh(idx, _args(tmp_path), cfg, tmp_path, verbose=False)
+
+    # An incremental refresh must NOT drop the extensionless extra extension.
+    assert "Justfile" in idx.files
+    assert "a.py" in idx.files
+    reloaded = index_mod.Index.load(tmp_path)
+    assert reloaded is not None and "Justfile" in reloaded.files
+
+
+def _legacy_json_workspace(root: Path) -> Path:
+    """A v0.2.0-v0.5.4 style workspace holding only a legacy ``index.json``."""
+    py = root / "src" / "calc.py"
+    py.parent.mkdir(parents=True, exist_ok=True)
+    py.write_text("def add_numbers(a, b):\n    return a + b\n",
+                  encoding="utf-8")
+    payload = {
+        "version": 1,
+        "root": str(root),
+        "file_summaries": {"src/calc.py": "Legacy summary."},
+        "file_hashes": {"src/calc.py": index_mod.file_hash(py)},
+        "file_stats": {},
+        "file_imports": {"src/calc.py": []},
+        "chunks": [],
+    }
+    p = root / ".pedacito" / "index.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(payload), encoding="utf-8")
+    return root
+
+
+def test_open_legacy_json_workspace_auto_migrates_and_is_idempotent(
+    tmp_path, monkeypatch
+):
+    # Keep migration's user-level reads (config, calibration cards) inside tmp.
+    monkeypatch.setattr(config_mod, "USER_CONFIG",
+                        tmp_path / "home" / "config.toml")
+    root = _legacy_json_workspace(tmp_path / "proj")
+    args = _args(root)
+    cfg = Config()
+
+    idx = cli_common._get_index(args, cfg, None, rebuild=False,
+                                summarise=False)
+
+    # Opening the legacy JSON-only project migrated it automatically.
+    assert (root / ".pedacito" / "index.db").is_file()
+    assert not (root / ".pedacito" / "index.json").exists()
+    assert idx is not None and "src/calc.py" in idx.files
+
+    # Second open is a clean, idempotent no-op.
+    idx2 = cli_common._get_index(args, cfg, None, rebuild=False,
+                                 summarise=False)
+    assert idx2 is not None and "src/calc.py" in idx2.files
+    assert not (root / ".pedacito" / "index.json").exists()
+    assert (root / ".pedacito" / "index.db").is_file()

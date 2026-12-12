@@ -3867,7 +3867,7 @@ class State:
                 logger.debug("Could not reindex moved file %s: %s", rel, exc)
                 pass        # a moved/deleted file re-indexes on the next run
         if ok_rels:
-            index_mod.save_files(ok_rels)
+            idx.save_files(ok_rels)
         with self.lock:
             self.index_gen += 1
         self.apply_index(idx)
