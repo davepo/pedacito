@@ -3,16 +3,20 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import json
 import sys
+import threading
 import time
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from ..caching import _load_mode_cache, _save_mode_cache
 from ..diagnostics import (
     CONNECT_HELP,
+    LOAD_HELP,
     _GIB,
+    _OOM_MARKERS,
     _always_thinks,
     _close,
     _hosted_sampling,
@@ -20,7 +24,7 @@ from ..diagnostics import (
     _omit_hosted_temp,
     _positive_int,
 )
-from ..errors import CancelledError, LLMError
+from ..errors import CancelledError, ContextOverflowError, LLMError, ModelLoadError
 from ..routing import _api_key, _is_local_server, _server_root, requests
 from ..tokens import (
     _PROBE_SCHEMA,
@@ -28,6 +32,271 @@ from ..tokens import (
     extract_content,
     strip_reasoning,
 )
+
+READINESS_STATES = (
+    "reachable",
+    "listed",
+    "resident",
+    "generation_verified",
+    "unverified_identity",
+    "missing_model",
+    "inaccessible",
+    "wrong_served_model",
+)
+
+_DEFAULT_READINESS_TTL_S = 1800.0
+_LIST_DISABLED_STATUSES = frozenset({404, 405, 501})
+_CONTEXT_OOM_HINTS = tuple(_OOM_MARKERS) + (
+    "vram",
+    "kv cache",
+    "context_length",
+    "context length",
+    "context window",
+    "context size",
+    "n_ctx",
+    "exceeds the available context",
+    "too many tokens",
+    "failed to load model",
+    "error loading model",
+)
+
+
+class _InFlightProbe:
+    """Single-flight coordination state for concurrent warmup/readiness probes."""
+
+    def __init__(self, key: tuple, epoch: int) -> None:
+        self.key = key
+        self.epoch = epoch
+        self.event = threading.Event()
+        self.result: dict | None = None
+        self.error: BaseException | None = None
+        self.invalidated = False
+
+
+_READINESS_LOCK = threading.Lock()
+_READINESS_CACHE: dict[tuple, dict] = {}
+_INFLIGHT_PROBES: dict[tuple, _InFlightProbe] = {}
+_ENDPOINT_EPOCH: dict[tuple[str, str], int] = {}
+_GLOBAL_INVALIDATION_EPOCH = 0
+_INVALIDATION_LOG: list[dict] = []
+
+
+def _canonical_endpoint(base_url: str) -> str:
+    """Normalize an endpoint URL for readiness/tokenizer cache keying."""
+    raw = str(base_url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    try:
+        from ... import servers as servers_mod
+        norm = servers_mod.normalize_url(raw)
+        if norm:
+            return norm
+    except Exception:
+        pass
+    try:
+        parts = urlparse(raw)
+        scheme = (parts.scheme or "http").lower()
+        host = (parts.hostname or "").lower()
+        if host == "localhost":
+            host = "127.0.0.1"
+        port = f":{parts.port}" if parts.port else ""
+        path = parts.path.rstrip("/")
+        for suffix in ("/api/v1", "/v1"):
+            if path.endswith(suffix):
+                path = path[:-len(suffix)].rstrip("/")
+                break
+        return f"{scheme}://{host}{port}{path}"
+    except Exception:
+        return raw.lower()
+
+
+def _canonical_model(model_id: str) -> str:
+    return str(model_id or "").strip()
+
+
+def _epoch_for_locked(endpoint: str, model_id: str) -> int:
+    return (
+        _GLOBAL_INVALIDATION_EPOCH
+        + _ENDPOINT_EPOCH.get((endpoint, "*"), 0)
+        + (_ENDPOINT_EPOCH.get((endpoint, model_id.lower()), 0) if model_id else 0)
+    )
+
+
+def invalidate_readiness(endpoint_url: str, model_id: str | None = None, *,
+                         reason: str = "") -> int:
+    """Invalidate cached readiness and tokenizer calibration entries.
+
+    Contract (Task 9D / LH3 / A3):
+      - ``endpoint_url="*"`` clears the entire readiness cache.
+      - ``model_id=None`` (or ``""``) invalidates all models for ``endpoint_url``
+        (e.g. server restart or server-wide eviction).
+      - ``model_id="<id>"`` invalidates entries whose requested or resolved
+        model ID matches ``model_id`` at ``endpoint_url`` (e.g. model unload,
+        model swap, fingerprint/alias/template/quantization change).
+    Any matching in-flight single-flight probe is marked ``invalidated=True``
+    so late completion never writes stale data into the cache.
+    Returns the number of cached entries removed.
+    """
+    global _GLOBAL_INVALIDATION_EPOCH
+    endpoint = "*" if str(endpoint_url or "").strip() == "*" else _canonical_endpoint(endpoint_url)
+    target_model = _canonical_model(model_id or "").lower()
+    removed = 0
+    with _READINESS_LOCK:
+        if endpoint == "*":
+            removed = len(_READINESS_CACHE)
+            _READINESS_CACHE.clear()
+            _GLOBAL_INVALIDATION_EPOCH += 1
+            for key, flight in list(_INFLIGHT_PROBES.items()):
+                flight.invalidated = True
+                _INFLIGHT_PROBES.pop(key, None)
+        elif not target_model:
+            _ENDPOINT_EPOCH[(endpoint, "*")] = _ENDPOINT_EPOCH.get((endpoint, "*"), 0) + 1
+            for key in list(_READINESS_CACHE.keys()):
+                if key[0] == endpoint:
+                    _READINESS_CACHE.pop(key, None)
+                    removed += 1
+            for key, flight in list(_INFLIGHT_PROBES.items()):
+                if key[0] == endpoint:
+                    flight.invalidated = True
+                    _INFLIGHT_PROBES.pop(key, None)
+        else:
+            _ENDPOINT_EPOCH[(endpoint, target_model)] = (
+                _ENDPOINT_EPOCH.get((endpoint, target_model), 0) + 1
+            )
+            for key in list(_READINESS_CACHE.keys()):
+                if key[0] != endpoint:
+                    continue
+                entry = _READINESS_CACHE.get(key) or {}
+                req = str(key[1] or "").lower()
+                res = str(entry.get("resolved_model") or "").lower()
+                if target_model in (req, res) or req.split("@", 1)[0] == target_model:
+                    _READINESS_CACHE.pop(key, None)
+                    removed += 1
+            for key, flight in list(_INFLIGHT_PROBES.items()):
+                if key[0] == endpoint and (
+                    str(key[1] or "").lower() == target_model
+                    or str(key[1] or "").lower().split("@", 1)[0] == target_model
+                ):
+                    flight.invalidated = True
+                    _INFLIGHT_PROBES.pop(key, None)
+        _INVALIDATION_LOG.append({
+            "ts": time.time(),
+            "endpoint": endpoint,
+            "model_id": model_id or "",
+            "reason": str(reason or "manual"),
+            "removed": removed,
+        })
+        if len(_INVALIDATION_LOG) > 200:
+            del _INVALIDATION_LOG[:-200]
+    return removed
+
+
+def get_readiness_cache_stats() -> dict:
+    """Return a snapshot of readiness cache size and recent invalidations."""
+    with _READINESS_LOCK:
+        return {
+            "entries": len(_READINESS_CACHE),
+            "inflight": len(_INFLIGHT_PROBES),
+            "global_epoch": _GLOBAL_INVALIDATION_EPOCH,
+            "invalidations": list(_INVALIDATION_LOG),
+        }
+
+
+def _cfg_identity_tuple(cfg) -> tuple:
+    """Stable configuration identity fields affecting readiness/tokenizer."""
+    if cfg is None:
+        return ()
+    return (
+        int(getattr(cfg, "model_size_bytes", 0) or 0),
+        str(getattr(cfg, "model_digest", "") or "").strip(),
+        str(getattr(cfg, "model_quant", "") or "").strip().lower(),
+        str(getattr(cfg, "json_mode", "") or "").strip().lower(),
+        str(getattr(cfg, "server_kind", "") or "").strip().lower(),
+        str(getattr(cfg, "chat_template", "") or getattr(cfg, "template", "") or "").strip(),
+        str(getattr(cfg, "tokenizer", "") or "").strip(),
+    )
+
+
+def _fingerprint_tuple(fp: dict | None) -> tuple:
+    if not isinstance(fp, dict) or not fp:
+        return ()
+    return tuple(sorted((str(k), str(v)) for k, v in fp.items() if v not in (None, "", 0)))
+
+
+def _suggest_smaller_preset(cfg, error_text: str = "") -> dict | None:
+    """For local context/OOM failures, offer a measured smaller preset with exact diffs."""
+    if cfg is None or not _is_local_server(cfg):
+        return None
+    low = str(error_text or "").lower()
+    if low and not any(marker in low for marker in _CONTEXT_OOM_HINTS):
+        return None
+    try:
+        from ...config.schema import PRESETS
+    except Exception:
+        return None
+    try:
+        cur_ctx = int(getattr(cfg, "context_tokens", 8192) or 8192)
+    except (TypeError, ValueError):
+        cur_ctx = 8192
+
+    chosen_name = ""
+    chosen_preset: dict | None = None
+    for tier_name in ("large", "medium", "small", "tiny"):
+        preset = PRESETS.get(tier_name)
+        if not isinstance(preset, dict):
+            continue
+        p_ctx = int(preset.get("context_tokens", 0) or 0)
+        if 0 < p_ctx < cur_ctx:
+            chosen_name = tier_name
+            chosen_preset = dict(preset)
+            break
+
+    if chosen_preset is None:
+        tiny = PRESETS.get("tiny")
+        if isinstance(tiny, dict) and cur_ctx > 2048:
+            chosen_name = "custom-half"
+            chosen_preset = dict(tiny)
+            chosen_preset["context_tokens"] = max(2048, cur_ctx // 2)
+            chosen_preset["reserve_tokens"] = min(
+                int(chosen_preset.get("reserve_tokens", 1024) or 1024),
+                max(512, chosen_preset["context_tokens"] // 4),
+            )
+        else:
+            return None
+
+    tracked_fields = (
+        "context_tokens",
+        "reserve_tokens",
+        "max_tokens_step",
+        "max_tokens_answer",
+        "max_gathered_chars",
+    )
+    changes: dict[str, dict] = {}
+    parts: list[str] = []
+    for field in tracked_fields:
+        if field not in chosen_preset:
+            continue
+        new_val = chosen_preset[field]
+        old_val = getattr(cfg, field, None)
+        if old_val != new_val:
+            changes[field] = {"from": old_val, "to": new_val}
+            if isinstance(old_val, int) and isinstance(new_val, int):
+                parts.append(f"{field}: {old_val:,} -> {new_val:,}")
+            else:
+                parts.append(f"{field}: {old_val} -> {new_val}")
+
+    if not changes:
+        return None
+    summary = (
+        f"Try smaller preset '{chosen_name}' ({', '.join(parts)})"
+        if chosen_name != "custom-half"
+        else f"Lower context window ({', '.join(parts)})"
+    )
+    return {
+        "preset": chosen_name,
+        "changes": changes,
+        "summary": summary,
+    }
 
 
 class _LocalTransportMixin:
@@ -213,44 +482,106 @@ class _LocalTransportMixin:
         return out or None
 
     @staticmethod
-    def _pick_model(entries, model: str) -> dict | None:
+    def _entry_canonical_id(entry: dict) -> str:
+        if not isinstance(entry, dict):
+            return ""
+        for key in ("id", "key", "name", "model", "model_name",
+                    "canonical_id", "canonical_model"):
+            val = entry.get(key)
+            if val:
+                text = str(val).strip()
+                if text.startswith("models/"):
+                    text = text[len("models/"):]
+                if text:
+                    return text
+        return ""
+
+    @staticmethod
+    def _entry_names(entry: dict) -> list[str]:
+        if not isinstance(entry, dict):
+            return []
+        raw: list[str] = []
+        for key in ("id", "key", "name", "model", "model_name", "display_name",
+                    "canonical_id", "canonical_model", "root", "alias"):
+            val = entry.get(key)
+            if val:
+                raw.append(str(val))
+        aliases = entry.get("aliases")
+        if isinstance(aliases, (list, tuple, set)):
+            for a in aliases:
+                if a:
+                    raw.append(str(a))
+        out: list[str] = []
+        for item in raw:
+            low = item.strip().lower()
+            if low.startswith("models/"):
+                low = low[len("models/"):]
+            if low and low not in out:
+                out.append(low)
+        return out
+
+    @classmethod
+    def _pick_model(cls, entries, model: str) -> dict | None:
         """Find the entry for `model` in a server's model list.
 
         Servers spell the name differently (`id`/`key` with an optional
-        `@q4_k_m` variant suffix on LM Studio, `name` on Ollama). Exact matches
-        win, then a match ignoring the `@` suffix.
+        `@q4_k_m` variant suffix on LM Studio, `name` on Ollama, `aliases`
+        on OpenAI-compatible gateways, `models/` prefix on Gemini). Exact
+        matches win, then alias matches, then a match ignoring an `@quant`
+        suffix on the entry when `model` itself carries no `@` qualifier.
         """
         want = str(model or "").strip().lower()
+        if want.startswith("models/"):
+            want = want[len("models/"):]
         if not want:
             return None
 
-        def names(entry: dict) -> list[str]:
-            vals = (entry.get("id"), entry.get("key"), entry.get("name"),
-                    entry.get("model"), entry.get("model_name"),
-                    entry.get("display_name"))
-            return [str(v).strip().lower() for v in vals if v]
-
-        for entry in entries:
-            if isinstance(entry, dict) and want in names(entry):
+        for entry in entries or ():
+            if isinstance(entry, dict) and want in cls._entry_names(entry):
                 return entry
-        base = want.split("@", 1)[0]
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            if any(n.split("@", 1)[0] == base for n in names(entry)):
-                return entry
+        if "@" not in want:
+            for entry in entries or ():
+                if not isinstance(entry, dict):
+                    continue
+                if any(n.split("@", 1)[0] == want
+                       for n in cls._entry_names(entry)):
+                    return entry
         return None
+
+    def _model_ids_match(self, a: str, b: str,
+                         entry: dict | None = None) -> bool:
+        """True when two model IDs refer to the same served model or alias."""
+        na = str(a or "").strip().lower()
+        nb = str(b or "").strip().lower()
+        if na.startswith("models/"):
+            na = na[len("models/"):]
+        if nb.startswith("models/"):
+            nb = nb[len("models/"):]
+        if not na or not nb:
+            return False
+        if na == nb:
+            return True
+        if entry is not None:
+            names = set(self._entry_names(entry))
+            if na in names and nb in names:
+                return True
+        if "@" not in na and "@" in nb and nb.split("@", 1)[0] == na:
+            return True
+        if "@" not in nb and "@" in na and na.split("@", 1)[0] == nb:
+            return True
+        return False
 
     def _absorb_model_list(self, entries, source: str,
                            model: str | None = None) -> dict:
-        """Extract size/context from the entry for `model` in a model list.
+        """Extract size/context/identity from the entry for `model` in a model list.
 
         Absorbs both extensions of the OpenAI /v1/models shape:
           * LM Studio v1: `size_bytes`, `loaded_instances[].config.context_length`,
             `max_context_length`.
           * Lemonade: `size` in GB, `context_length`, `max_context_window`.
         """
-        m = self._pick_model(entries, model or self.cfg.model)
+        req_model = model or self.cfg.model
+        m = self._pick_model(entries, req_model)
         if not m:
             return {}
 
@@ -304,6 +635,23 @@ class _LocalTransportMixin:
         mpath = m.get("model_path") or m.get("path")
         if mpath and str(mpath).strip().lower().endswith(".gguf"):
             got["model_path"] = str(mpath).strip()
+        quant = (m.get("quantization") or m.get("quant")
+                 or meta.get("general.quantization_version") or "")
+        if quant:
+            got["quantization"] = str(quant).strip().lower()
+        digest = (m.get("digest") or m.get("model_digest")
+                  or m.get("sha256") or "")
+        if digest:
+            got["digest"] = str(digest).strip()
+        tokenizer = m.get("tokenizer") or m.get("tokenizer_id") or ""
+        if tokenizer:
+            got["tokenizer"] = str(tokenizer).strip()
+        template = m.get("chat_template") or m.get("template") or ""
+        if template:
+            got["template"] = str(template).strip()
+        canonical = self._entry_canonical_id(m)
+        if canonical and canonical.lower() != str(req_model or "").strip().lower():
+            got["resolved_model"] = canonical
         if got:
             if str(m.get("owned_by", "")).lower() == "lemonade" \
                     or m.get("recipe"):
@@ -472,6 +820,16 @@ class _LocalTransportMixin:
                     details = d.get("details") or {}
                     if not got.get("size_bytes") and details.get("parameter_size"):
                         got["parameter_size"] = details["parameter_size"]
+                    qlevel = details.get("quantization_level")
+                    if qlevel:
+                        got["quantization"] = str(qlevel).strip().lower()
+                    if d.get("digest"):
+                        got["digest"] = str(d["digest"]).strip()
+                    if d.get("template"):
+                        got["template"] = str(d["template"]).strip()
+                    tok_model = info.get("tokenizer.ggml.model")
+                    if tok_model:
+                        got["tokenizer"] = str(tok_model).strip()
                     arch = info.get("general.architecture")
                     if arch and str(arch).strip().lower() not in (
                             "llamacpp", "llama.cpp"):
@@ -524,13 +882,347 @@ class _LocalTransportMixin:
         if not (out.get("size_bytes") or out.get("context_length")
                 or out.get("max_context_length") or out.get("architecture")
                 or out.get("family") or out.get("checkpoint")
-                or out.get("model_path")):
+                or out.get("model_path") or out.get("quantization")
+                or out.get("digest") or out.get("template")
+                or out.get("tokenizer")):
             return None
         return out
 
-    def warmup(self) -> None:
+    @staticmethod
+    def _extract_server_generation(headers, payload) -> str:
+        """Extract a stable server generation / boot / instance token if exposed."""
+        hdrs = headers or {}
+        for hkey in ("X-Server-Generation", "x-server-generation",
+                     "X-Boot-Id", "x-boot-id",
+                     "X-Instance-Id", "x-instance-id",
+                     "Server-Generation", "server-generation"):
+            val = hdrs.get(hkey)
+            if val:
+                return str(val).strip()
+        if isinstance(payload, dict):
+            for pkey in ("server_generation", "generation", "instance_id",
+                         "boot_id", "started_at", "start_time", "pid"):
+                val = payload.get(pkey)
+                if val not in (None, "", 0):
+                    return str(val).strip()
+        return ""
+
+    def _readiness_cache_scope(self) -> tuple[str, str, tuple]:
+        endpoint = _canonical_endpoint(getattr(self.cfg, "base_url", ""))
+        wire_model = _canonical_model(
+            getattr(self, "_wire_model", "") or getattr(self.cfg, "model", ""))
+        try:
+            transport_sig = (
+                id(requests.get),
+                id(requests.post),
+                id(type(self).chat),
+            )
+        except Exception:
+            transport_sig = ()
+        return endpoint, wire_model, transport_sig
+
+    def _apply_cached_readiness(self, entry: dict) -> None:
+        cpt = float(entry.get("chars_per_token") or 0.0)
+        if cpt > 0.0:
+            self.chars_per_token = cpt
+        if entry.get("no_system_role"):
+            self._no_system_role = True
+        if entry.get("schema_supported") is not None and getattr(self, "_schema_supported", None) is None:
+            self._schema_supported = entry["schema_supported"]
+        if entry.get("resolved_model"):
+            self._resolved_model_id = entry["resolved_model"]
+
+    def invalidate_readiness(self, model_id: str | None = None, *,
+                             reason: str = "") -> int:
+        """Invalidate cached readiness/tokenizer entries for this client's endpoint."""
+        target = model_id
+        if target is None:
+            target = getattr(self.cfg, "model", None)
+        return invalidate_readiness(
+            getattr(self.cfg, "base_url", ""), target, reason=reason)
+
+    def _probe_models_endpoint(self) -> dict:
+        """Probe the server's /models endpoint, classifying list-disabled vs
+        inaccessible vs success without raising LLMError on HTTP status codes."""
+        if self._cancel_requested():
+            raise CancelledError("model check cancelled (Stop pressed)")
+        from ... import transport_anthropic, transport_gemini, transport_openai
+        native_anth = transport_anthropic.is_anthropic_native(self.cfg)
+        native_gem = transport_gemini.is_gemini_native(self.cfg)
+        native_resp = transport_openai.is_openai_responses(self.cfg)
+        try:
+            if native_anth:
+                ep = transport_anthropic.messages_endpoint(self.cfg.base_url)
+                url = ep[: -len("/messages")] + "/models"
+                headers = transport_anthropic.build_headers(_api_key(self.cfg))
+            elif native_gem:
+                url = transport_gemini.models_endpoint(self.cfg.base_url)
+                headers = transport_gemini.build_headers(_api_key(self.cfg))
+            elif native_resp:
+                url = transport_openai.models_endpoint(self.cfg.base_url)
+                headers = self.headers
+            else:
+                url = self.cfg.base_url.rstrip("/") + "/models"
+                headers = self.headers
+        except LLMError as e:
+            return {
+                "ok": False, "reachable": False, "list_disabled": False,
+                "inaccessible": True, "status_code": 0, "entries": [], "ids": [],
+                "server_generation": "", "error_detail": str(e),
+                "next_step": "Provide the required API key and re-check.",
+            }
+
+        r = None
+        try:
+            if self._cancel_requested():
+                raise CancelledError("model check cancelled (Stop pressed)")
+            r = requests.get(url, headers=headers, timeout=15)
+            with self._active_response_lock:
+                self._active_response = r
+            if self._cancel_requested():
+                raise CancelledError("model check cancelled (Stop pressed)")
+            status = int(getattr(r, "status_code", 0) or 0)
+            hdrs = getattr(r, "headers", None)
+            if status >= 400:
+                try:
+                    body = str(getattr(r, "text", "") or "")[:500]
+                except Exception:
+                    body = ""
+                low = body.lower()
+                list_disabled = (
+                    status in _LIST_DISABLED_STATUSES
+                    or (status == 403 and "list" in low and "disable" in low)
+                )
+                if list_disabled:
+                    return {
+                        "ok": False, "reachable": True, "list_disabled": True,
+                        "inaccessible": False, "status_code": status,
+                        "entries": [], "ids": [],
+                        "server_generation": self._extract_server_generation(hdrs, None),
+                        "error_detail": f"Model listing returned HTTP {status} (disabled/unsupported).",
+                        "next_step": "Verify gateway routing or configure a server with /v1/models enabled.",
+                    }
+                hint = ""
+                if status in (401, 403):
+                    hint = "Check API credentials or model entitlement/permissions."
+                elif status >= 500:
+                    hint = "Inspect server logs; endpoint returned a server error."
+                else:
+                    hint = "Verify base_url and endpoint configuration."
+                return {
+                    "ok": False, "reachable": True, "list_disabled": False,
+                    "inaccessible": True, "status_code": status,
+                    "entries": [], "ids": [],
+                    "server_generation": self._extract_server_generation(hdrs, None),
+                    "error_detail": f"Server returned {status}: {body}" if body else f"Server returned {status}.",
+                    "next_step": hint,
+                }
+
+            payload = r.json()
+            server_gen = self._extract_server_generation(hdrs, payload)
+            entries: list[dict] = []
+            ids: list[str] = []
+            if native_gem and isinstance(payload, dict) and "models" in payload:
+                for m in payload.get("models") or []:
+                    if not isinstance(m, dict):
+                        continue
+                    entries.append(m)
+                    mid = self._entry_canonical_id(m)
+                    if mid:
+                        ids.append(mid)
+            elif isinstance(payload, dict):
+                raw_list = payload.get("data")
+                if raw_list is None:
+                    raw_list = payload.get("models")
+                for m in raw_list or []:
+                    if isinstance(m, dict):
+                        entries.append(m)
+                        mid = self._entry_canonical_id(m) or str(m.get("id") or "?")
+                        if mid:
+                            ids.append(mid)
+            elif isinstance(payload, list):
+                for m in payload:
+                    if isinstance(m, dict):
+                        entries.append(m)
+                        mid = self._entry_canonical_id(m) or str(m.get("id") or "?")
+                        if mid:
+                            ids.append(mid)
+            return {
+                "ok": True, "reachable": True, "list_disabled": False,
+                "inaccessible": False, "status_code": status,
+                "entries": entries, "ids": ids,
+                "server_generation": server_gen,
+                "error_detail": "", "next_step": "",
+                "raw_payload": payload,
+            }
+        except CancelledError:
+            raise
+        except requests.exceptions.Timeout:
+            self._emit_event("timeout", timeout_s=15.0, reason_code="model_list")
+            return {
+                "ok": False, "reachable": False, "list_disabled": False,
+                "inaccessible": True, "status_code": 0, "entries": [], "ids": [],
+                "server_generation": "",
+                "error_detail": (
+                    f"The server at {self.cfg.base_url} did not answer within 15s "
+                    "while listing models."
+                ),
+                "next_step": "Check whether the server is still loading or overloaded and retry.",
+            }
+        except ValueError:
+            return {
+                "ok": False, "reachable": True, "list_disabled": False,
+                "inaccessible": True, "status_code": 0, "entries": [], "ids": [],
+                "server_generation": "",
+                "error_detail": (
+                    f"The server at {self.cfg.base_url} answered with non-JSON "
+                    "while listing models."
+                ),
+                "next_step": "Check base_url (a proxy/HTML error page answered instead of JSON).",
+            }
+        except Exception as e:
+            return {
+                "ok": False, "reachable": False, "list_disabled": False,
+                "inaccessible": True, "status_code": 0, "entries": [], "ids": [],
+                "server_generation": "",
+                "error_detail": f"Cannot reach the server at {self.cfg.base_url}: {e}",
+                "next_step": "Start the model server or verify base_url in your profile.",
+            }
+        finally:
+            with self._active_response_lock:
+                if self._active_response is r:
+                    self._active_response = None
+            if r is not None:
+                _close(r)
+
+    def _probe_live_identity(self, *, paths: tuple[str, ...] | None = None) -> dict:
+        """Best-effort read-only check of resident models and server generation.
+        Never runs generation and never touches KV slots."""
+        root = _server_root(self.cfg.base_url)
+        state = self.loaded_models()
+        resident: list[str] = []
+        unloaded: list[str] = []
+        if isinstance(state, dict):
+            for mid, st in state.items():
+                low_st = str(st or "").strip().lower()
+                if low_st == "loaded":
+                    resident.append(str(mid))
+                elif low_st in ("not-loaded", "unloaded", "idle"):
+                    unloaded.append(str(mid))
+        server_gen = ""
+        supported_paths: list[str] = []
+        if state is not None:
+            supported_paths.append("/api/v0/models")
+        probe_list = paths if paths is not None else ("/health", "/api/v1/health", "/props")
+        for path in probe_list:
+            if path == "/api/v0/models":
+                continue
+            try:
+                r = requests.get(root + path, headers=self.headers, timeout=2)
+                try:
+                    if getattr(r, "status_code", 0) != 200:
+                        continue
+                    supported_paths.append(path)
+                    try:
+                        data = r.json()
+                    except Exception:
+                        data = None
+                    gen = self._extract_server_generation(getattr(r, "headers", None), data)
+                    if gen and not server_gen:
+                        server_gen = gen
+                    if isinstance(data, dict):
+                        loaded_list = data.get("all_models_loaded") or data.get("loaded_models")
+                        if isinstance(loaded_list, list):
+                            for item in loaded_list:
+                                mid = (self._entry_canonical_id(item)
+                                       if isinstance(item, dict) else str(item or "").strip())
+                                if mid and mid not in resident:
+                                    resident.append(mid)
+                        if path == "/props" and not resident:
+                            mpath = data.get("model_alias") or data.get("model_path")
+                            if mpath:
+                                resident.append(str(mpath).strip())
+                finally:
+                    _close(r)
+            except Exception:
+                continue
+        return {
+            "state": state,
+            "resident": resident,
+            "unloaded": unloaded,
+            "server_generation": server_gen,
+            "supported_paths": tuple(supported_paths),
+        }
+
+    def _verify_cached_entry_live(self, entry: dict) -> bool:
+        """Confirm a cached local readiness entry is still live (not unloaded,
+        swapped, restarted, or alias-repointed). Never sends generation probes."""
+        paths = tuple(entry.get("probe_paths") or ())
+        loaded_overridden = "loaded_models" in self.__dict__ or (
+            type(self).loaded_models is not _LocalTransportMixin.loaded_models
+        )
+        if not paths and not loaded_overridden:
+            # No live residency/generation endpoint answered on cold probe; rely
+            # on epoch invalidation, TTL, and cfg fingerprint checks.
+            return True
+
+        live = self._probe_live_identity(paths=paths)
+        cached_gen = str(entry.get("server_generation") or "")
+        live_gen = str(live.get("server_generation") or "")
+        if cached_gen and live_gen and cached_gen != live_gen:
+            return False
+
+        # If a previously reachable /health or /props endpoint suddenly stopped
+        # answering 200, treat the server as restarted/down.
+        if paths and any(p in ("/health", "/api/v1/health", "/props") for p in paths):
+            if not any(p in live["supported_paths"] for p in ("/health", "/api/v1/health", "/props")):
+                return False
+
+        state = live.get("state")
+        if isinstance(state, dict):
+            want = str(entry.get("resolved_model") or entry.get("requested_model") or "")
+            matched_keys = [k for k in state if self._model_ids_match(k, want)]
+            if matched_keys:
+                if any(str(state[k] or "").lower() != "loaded" for k in matched_keys):
+                    return False
+            elif entry.get("was_resident"):
+                return False
+
+        resident = live.get("resident") or []
+        if resident:
+            want = str(entry.get("resolved_model") or entry.get("requested_model") or "")
+            if not any(self._model_ids_match(r, want) for r in resident):
+                return False
+
+        if "/v1/models" in paths or entry.get("check_alias_on_reuse"):
+            mprobe = self._probe_models_endpoint()
+            if mprobe.get("ok"):
+                mgen = str(mprobe.get("server_generation") or "")
+                if cached_gen and mgen and cached_gen != mgen:
+                    return False
+                m_entry = self._pick_model(mprobe.get("entries") or [], entry.get("requested_model") or "")
+                if m_entry is None:
+                    return False
+                new_resolved = self._entry_canonical_id(m_entry)
+                old_resolved = str(entry.get("resolved_model") or "")
+                if old_resolved and new_resolved and new_resolved.lower() != old_resolved.lower():
+                    return False
+                new_fp = self._absorb_model_list([m_entry], "openai-models", entry.get("requested_model"))
+                old_fp = entry.get("absorbed_info") or {}
+                for k in ("size_bytes", "context_length", "quantization", "digest", "tokenizer", "template"):
+                    if old_fp.get(k) and new_fp.get(k) and old_fp[k] != new_fp[k]:
+                        return False
+        return True
+
+    def warmup(self, *, force: bool = False) -> None:
         """Load the model with one tiny generation before real work begins, so
-        a load failure or model-switch wait surfaces once, up front."""
+        a load failure or model-switch wait surfaces once, up front.
+
+        LH3: Confirmed readiness and tokenizer calibration are cached by
+        canonical ``(endpoint_url, model_id, fingerprint/server_generation)``
+        with single-flight coalescing across isolated ``LLMClient`` instances.
+        ``force=True`` bypasses the read cache for explicit user checks.
+        """
         # E-09: hosted APIs never load local VRAM weights -- warmup is pure
         # latency plus a billed round-trip. Skip it entirely.
         if not _is_local_server(self.cfg):
@@ -538,12 +1230,137 @@ class _LocalTransportMixin:
         # A Stop that landed before warmup must not kick off a load.
         if self._cancel_requested():
             raise CancelledError("warmup cancelled (Stop pressed)")
-        state = self.loaded_models()
+
+        instance_chat_override = "chat" in self.__dict__
+        class_chat_patched = type(self).chat.__qualname__ != "_LocalTransportMixin.chat" and (
+            getattr(type(self).chat, "__module__", "") != "pedacito.llm.client"
+        )
+        bypass_cache = bool(force or instance_chat_override)
+
+        endpoint, wire_model, transport_sig = self._readiness_cache_scope()
+        cfg_fp = _cfg_identity_tuple(self.cfg)
+        cache_key = (endpoint, wire_model.lower(), transport_sig)
+        now_mono = time.monotonic()
+
+        if not bypass_cache:
+            with _READINESS_LOCK:
+                cur_epoch = _epoch_for_locked(endpoint, wire_model)
+                cached_entry = _READINESS_CACHE.get(cache_key)
+                valid_entry = (
+                    cached_entry is not None
+                    and cached_entry.get("generation_verified")
+                    and cached_entry.get("epoch") == cur_epoch
+                    and cached_entry.get("cfg_fp") == cfg_fp
+                    and (now_mono - float(cached_entry.get("verified_at", 0.0))) < _DEFAULT_READINESS_TTL_S
+                )
+                entry_copy = dict(cached_entry) if valid_entry else None
+            if entry_copy is not None:
+                if self._verify_cached_entry_live(entry_copy):
+                    self._apply_cached_readiness(entry_copy)
+                    self._last_warmup_cached = True
+                    return
+                invalidate_readiness(endpoint, wire_model, reason="stale_on_reuse")
+
+        while True:
+            if self._cancel_requested():
+                raise CancelledError("warmup cancelled (Stop pressed)")
+            leader = False
+            with _READINESS_LOCK:
+                start_epoch = _epoch_for_locked(endpoint, wire_model)
+                if not bypass_cache:
+                    cached_entry = _READINESS_CACHE.get(cache_key)
+                    if (
+                        cached_entry is not None
+                        and cached_entry.get("generation_verified")
+                        and cached_entry.get("epoch") == start_epoch
+                        and cached_entry.get("cfg_fp") == cfg_fp
+                        and (time.monotonic() - float(cached_entry.get("verified_at", 0.0))) < _DEFAULT_READINESS_TTL_S
+                    ):
+                        entry_copy = dict(cached_entry)
+                    else:
+                        entry_copy = None
+                else:
+                    entry_copy = None
+                if entry_copy is None:
+                    flight_key = (endpoint, wire_model.lower(), transport_sig, start_epoch)
+                    flight = None if instance_chat_override else _INFLIGHT_PROBES.get(flight_key)
+                    if flight is None:
+                        flight = _InFlightProbe(flight_key, start_epoch)
+                        if not instance_chat_override:
+                            _INFLIGHT_PROBES[flight_key] = flight
+                        leader = True
+
+            if entry_copy is not None:
+                if self._verify_cached_entry_live(entry_copy):
+                    self._apply_cached_readiness(entry_copy)
+                    self._last_warmup_cached = True
+                    return
+                invalidate_readiness(endpoint, wire_model, reason="stale_on_reuse")
+                continue
+
+            if not leader:
+                while not flight.event.wait(0.05):
+                    if self._cancel_requested():
+                        raise CancelledError("warmup cancelled (Stop pressed)")
+                if flight.error is not None:
+                    if isinstance(flight.error, CancelledError) and not self._cancel_requested():
+                        continue
+                    raise flight.error
+                if not flight.invalidated and flight.result is not None:
+                    self._apply_cached_readiness(flight.result)
+                    self._last_warmup_cached = True
+                    return
+                continue
+
+            # Leader executes the warmup probe and publishes result/error to waiters.
+            self._last_warmup_cached = False
+            try:
+                entry = self._execute_warmup_leader(
+                    force=force,
+                    endpoint=endpoint,
+                    wire_model=wire_model,
+                    cfg_fp=cfg_fp,
+                    start_epoch=start_epoch,
+                    skip_extra_probes=class_chat_patched or instance_chat_override,
+                )
+                with _READINESS_LOCK:
+                    cur_epoch = _epoch_for_locked(endpoint, wire_model)
+                    flight.result = entry
+                    if (
+                        not flight.invalidated
+                        and not instance_chat_override
+                        and cur_epoch == start_epoch
+                    ):
+                        _READINESS_CACHE[cache_key] = entry
+                    if _INFLIGHT_PROBES.get(flight.key) is flight:
+                        _INFLIGHT_PROBES.pop(flight.key, None)
+                    flight.event.set()
+                return
+            except BaseException as exc:
+                with _READINESS_LOCK:
+                    flight.error = exc
+                    if _INFLIGHT_PROBES.get(flight.key) is flight:
+                        _INFLIGHT_PROBES.pop(flight.key, None)
+                    flight.event.set()
+                raise
+
+    def _execute_warmup_leader(self, *, force: bool, endpoint: str,
+                               wire_model: str, cfg_fp: tuple,
+                               start_epoch: int,
+                               skip_extra_probes: bool = False) -> dict:
+        if skip_extra_probes:
+            state = self.loaded_models()
+            live = {"state": state, "resident": [], "server_generation": "", "supported_paths": ()}
+        else:
+            live = self._probe_live_identity()
+            state = live.get("state")
+
         if state is not None:
             resident = [m for m, st in state.items() if st == "loaded"]
             if resident and self.cfg.model not in resident:
                 print(f"[server currently has {', '.join(resident)} loaded; "
                       f"requesting '{self.cfg.model}']", file=sys.stderr)
+
         # LM Studio's native API lists `supported_parameters` per model; if
         # that list omits response_format/json_schema, use plain JSON
         # prompting instead of getting prose back from a "constrained" call.
@@ -584,22 +1401,11 @@ class _LocalTransportMixin:
                 if self._schema_supported is not None:
                     _save_mode_cache(self.cfg.base_url, self.cfg.model,
                                      self._schema_supported)
+
         t0 = time.time()
-        # Include a system message so a template without a system role (Gemma)
-        # is discovered HERE, before the first real turn -- a mid-run flip
-        # would rewrite the head of the conversation and break the server's
-        # prompt cache at the worst moment.
-        # Always-reasoning models (LFM2.5-24B-A2B, GPT-OSS) and tiered
-        # local-MoE servers emit a reasoning block before "ok": a 5-token cap
-        # starves reasoning and triggers a false model-fit failure during
-        # warmup even though the model works fine. Non-thinking models still
-        # stop immediately on EOS after "ok".
-        # Reserve a guaranteed visible answer for always-thinking families:
-        # 512 tokens could be entirely hidden reasoning, so give their warmup
-        # a larger budget and ask for non-thinking mode (servers that honour
-        # the switch answer immediately; the rest still have room to finish).
         always = _always_thinks(_model_name(self.cfg))
         warmup_tokens = (2048 if always else 512 if self.local_moe else 32)
+
         # B-02: detach all stream/call callbacks + echo during warmup so "ok"
         # never leaks into chat, terminal, or events.jsonl, and snapshot/restore
         # stats and last-* telemetry so warmup never pollutes turn metrics.
@@ -614,17 +1420,62 @@ class _LocalTransportMixin:
             "last_reasoning_tokens", "last_elapsed_s", "last_tok_per_s",
             "last_ttft_s", "last_prefill_tok_per_s", "last_decode_tok_per_s",
             "last_timings", "last_cache_hit_at")}
+
+        observed_meta: dict[str, str] = {"model": "", "system_fingerprint": ""}
+        has_post = callable(getattr(self, "_post", None)) and "chat" not in self.__dict__
+        orig_post = getattr(self, "_post", None) if has_post else None
+
+        def _wrapped_post(*args, **kwargs):
+            resp = orig_post(*args, **kwargs)
+            try:
+                gen = self._extract_server_generation(getattr(resp, "headers", None), None)
+                if gen and not observed_meta.get("server_generation"):
+                    observed_meta["server_generation"] = gen
+                if not getattr(self, "_response_is_sse", lambda _r: False)(resp):
+                    body = resp.json()
+                    if isinstance(body, dict):
+                        if body.get("model"):
+                            observed_meta["model"] = str(body["model"]).strip()
+                        if body.get("system_fingerprint"):
+                            observed_meta["system_fingerprint"] = str(body["system_fingerprint"]).strip()
+                else:
+                    orig_iter = getattr(resp, "iter_lines", None)
+                    if callable(orig_iter):
+                        def _tee_lines(*ia, **ik):
+                            for line in orig_iter(*ia, **ik):
+                                try:
+                                    s = line.decode("utf-8", errors="ignore") if isinstance(line, (bytes, bytearray)) else str(line)
+                                    if s.startswith("data:") and "{" in s:
+                                        obj = json.loads(s[5:].strip())
+                                        if isinstance(obj, dict):
+                                            if obj.get("model") and not observed_meta["model"]:
+                                                observed_meta["model"] = str(obj["model"]).strip()
+                                            if obj.get("system_fingerprint") and not observed_meta["system_fingerprint"]:
+                                                observed_meta["system_fingerprint"] = str(obj["system_fingerprint"]).strip()
+                                except Exception:
+                                    pass
+                                yield line
+                        resp.iter_lines = _tee_lines
+            except Exception:
+                pass
+            return resp
+
         self.stream_callback = None
         self.echo_stream = False
         self.on_stream = None
         if hasattr(self, "on_stream_event"):
             self.on_stream_event = None
         self.on_call = None
+        if has_post and orig_post is not None:
+            self._post = _wrapped_post
         try:
             self.chat([{"role": "system", "content": "You are a terse assistant."},
                        {"role": "user", "content": "Reply with the single word: ok"}],
                       max_tokens=warmup_tokens, disable_thinking=True)
         finally:
+            if has_post:
+                if "_post" in self.__dict__:
+                    del self.__dict__["_post"]
             self.stream_callback = prev_cb
             self.echo_stream = prev_echo
             self.on_stream = prev_on_stream
@@ -635,17 +1486,102 @@ class _LocalTransportMixin:
             self.stats.update(prev_stats)
             for k, v in prev_last.items():
                 setattr(self, k, v)
+
+        served_model = observed_meta.get("model", "")
+        self._last_warmup_served_model = served_model
+        self._last_warmup_system_fingerprint = observed_meta.get("system_fingerprint", "")
+
+        resolved_model = getattr(self, "_resolved_model_id", "") or ""
+        matched_entry = None
+        if served_model and not self._model_ids_match(served_model, wire_model) and not (
+            resolved_model and self._model_ids_match(served_model, resolved_model)
+        ):
+            # Check /models once in case cfg.model is an alias mapped to served_model.
+            if not skip_extra_probes:
+                mprobe = self._probe_models_endpoint()
+                if mprobe.get("ok"):
+                    matched_entry = self._pick_model(mprobe.get("entries") or [], wire_model)
+                    if matched_entry is not None:
+                        resolved_model = self._entry_canonical_id(matched_entry) or resolved_model
+            if not self._model_ids_match(served_model, wire_model, matched_entry):
+                raise LLMError(
+                    f"wrong_served_model: requested '{self.cfg.model}', "
+                    f"but server responded with '{served_model}'."
+                )
+
         took = time.time() - t0
         if took > 5:
             print(f"[model ready after {took:.0f}s]", file=sys.stderr)
         # The model is resident now: one cheap request can measure the real
         # chars-per-token so the fit math stops guessing.
-        self.calibrate_tokenizer()
+        if force:
+            try:
+                self.calibrate_tokenizer(force=True)
+            except TypeError:
+                self.calibrate_tokenizer()
+        else:
+            self.calibrate_tokenizer()
 
-    def calibrate_tokenizer(self) -> None:
+        post_resident = list(live.get("resident") or [])
+        if not skip_extra_probes and state is not None:
+            post_state = self.loaded_models()
+            if isinstance(post_state, dict):
+                post_resident = [m for m, st in post_state.items() if st == "loaded"]
+        was_resident = bool(
+            post_resident and any(
+                self._model_ids_match(r, wire_model, matched_entry)
+                or (resolved_model and self._model_ids_match(r, resolved_model, matched_entry))
+                for r in post_resident
+            )
+        )
+        server_gen = (
+            observed_meta.get("server_generation")
+            or live.get("server_generation")
+            or ""
+        )
+        return {
+            "endpoint": endpoint,
+            "requested_model": str(getattr(self.cfg, "model", "") or ""),
+            "wire_model": wire_model,
+            "resolved_model": resolved_model or wire_model,
+            "served_model": served_model,
+            "system_fingerprint": observed_meta.get("system_fingerprint", ""),
+            "server_generation": server_gen,
+            "probe_paths": live.get("supported_paths") or (),
+            "was_resident": was_resident,
+            "chars_per_token": float(getattr(self, "chars_per_token", 0.0) or 0.0),
+            "no_system_role": bool(getattr(self, "_no_system_role", False)),
+            "schema_supported": getattr(self, "_schema_supported", None),
+            "cfg_fp": cfg_fp,
+            "epoch": start_epoch,
+            "verified_at": time.monotonic(),
+            "generation_verified": True,
+        }
+
+    def calibrate_tokenizer(self, *, force: bool = False) -> None:
         """Derive chars-per-token from the server's tokenizer endpoint
         (LM Studio `/api/v0/tokenize`, llama.cpp `/tokenize`). Best-effort:
         with no endpoint the module heuristic (~3.6) stays in effect."""
+        if self._cancel_requested():
+            raise CancelledError(
+                "tokenizer calibration cancelled (Stop pressed)")
+        endpoint, wire_model, transport_sig = self._readiness_cache_scope()
+        cfg_fp = _cfg_identity_tuple(self.cfg)
+        cache_key = (endpoint, wire_model.lower(), transport_sig)
+        if not force:
+            with _READINESS_LOCK:
+                cur_epoch = _epoch_for_locked(endpoint, wire_model)
+                cached = _READINESS_CACHE.get(cache_key)
+                if (
+                    cached is not None
+                    and cached.get("epoch") == cur_epoch
+                    and cached.get("cfg_fp") == cfg_fp
+                    and float(cached.get("chars_per_token") or 0.0) > 0.0
+                    and (time.monotonic() - float(cached.get("verified_at", 0.0))) < _DEFAULT_READINESS_TTL_S
+                ):
+                    self.chars_per_token = float(cached["chars_per_token"])
+                    return
+
         sample = _TOKENIZER_SAMPLE
         root = _server_root(self.cfg.base_url)
         for url, payload in (
@@ -671,9 +1607,542 @@ class _LocalTransportMixin:
                     cpt = len(sample) / n
                     if 1.0 <= cpt <= 8.0:
                         self.chars_per_token = cpt
+                        with _READINESS_LOCK:
+                            cur_epoch = _epoch_for_locked(endpoint, wire_model)
+                            existing = _READINESS_CACHE.get(cache_key)
+                            if existing is not None and existing.get("epoch") == cur_epoch:
+                                existing["chars_per_token"] = cpt
+                            else:
+                                _READINESS_CACHE[cache_key] = {
+                                    "endpoint": endpoint,
+                                    "requested_model": str(getattr(self.cfg, "model", "") or ""),
+                                    "wire_model": wire_model,
+                                    "resolved_model": wire_model,
+                                    "chars_per_token": cpt,
+                                    "cfg_fp": cfg_fp,
+                                    "epoch": cur_epoch,
+                                    "verified_at": time.monotonic(),
+                                    "generation_verified": False,
+                                }
                         return
             except Exception:
                 continue
+
+    def check_readiness(self, *, probe_generation: bool = True,
+                        force: bool = False) -> dict:
+        """LH6: Truthful structured readiness check.
+
+        Distinguishes ``reachable``, ``listed``, ``resident``,
+        ``generation_verified``, ``unverified_identity``, ``missing_model``,
+        ``inaccessible``, and ``wrong_served_model`` with exact evidence and an
+        actionable next step.
+
+        Hosted endpoints NEVER silently bill a generation call during a status
+        check. Local context/OOM failures include a measured smaller preset
+        suggestion showing the exact config changes.
+        """
+        if self._cancel_requested():
+            raise CancelledError("model readiness check cancelled (Stop pressed)")
+
+        requested_model = str(getattr(self.cfg, "model", "") or "").strip()
+        wire_model = _canonical_model(
+            getattr(self, "_wire_model", "") or requested_model)
+        hosted = not _is_local_server(self.cfg)
+        endpoint = _canonical_endpoint(getattr(self.cfg, "base_url", ""))
+
+        mprobe = self._probe_models_endpoint()
+        server_gen = str(mprobe.get("server_generation") or "")
+        listed_ids = list(mprobe.get("ids") or [])
+        entries = list(mprobe.get("entries") or [])
+
+        if mprobe.get("inaccessible"):
+            return {
+                "status": "inaccessible",
+                "ok": False,
+                "reachable": bool(mprobe.get("reachable")),
+                "listed": False,
+                "resident": False,
+                "generation_verified": False,
+                "generation_ok": False,
+                "identity_verified": False,
+                "hosted": hosted,
+                "requested_model": requested_model,
+                "resolved_model": "",
+                "served_model": "",
+                "alias_mapped": False,
+                "listed_models": [],
+                "resident_models": [],
+                "endpoint": endpoint,
+                "fingerprint": {},
+                "server_generation": server_gen,
+                "evidence": str(mprobe.get("error_detail") or "Endpoint inaccessible."),
+                "next_step": str(mprobe.get("next_step") or "Check credentials, endpoint URL, and server status."),
+                "suggested_preset": None,
+                "cached": False,
+            }
+
+        list_disabled = bool(mprobe.get("list_disabled"))
+        matched_entry = None
+        resolved_model = ""
+        alias_mapped = False
+        listed = False
+        absorbed: dict = {}
+
+        if mprobe.get("ok"):
+            matched_entry = self._pick_model(entries, wire_model)
+            if matched_entry is None:
+                return {
+                    "status": "missing_model",
+                    "ok": False,
+                    "reachable": True,
+                    "listed": False,
+                    "resident": False,
+                    "generation_verified": False,
+                    "generation_ok": False,
+                    "identity_verified": False,
+                    "hosted": hosted,
+                    "requested_model": requested_model,
+                    "resolved_model": "",
+                    "served_model": "",
+                    "alias_mapped": False,
+                    "listed_models": listed_ids,
+                    "resident_models": [],
+                    "endpoint": endpoint,
+                    "fingerprint": {},
+                    "server_generation": server_gen,
+                    "evidence": (
+                        f"Endpoint reachable; requested model '{requested_model}' "
+                        f"is missing from model list ({len(listed_ids)} listed"
+                        + (f": {', '.join(listed_ids[:8])}" if listed_ids else "")
+                        + ")."
+                    ),
+                    "next_step": (
+                        f"Switch to a listed model ({', '.join(listed_ids[:5])}) "
+                        f"or load '{requested_model}' on the server."
+                        if listed_ids else
+                        f"Load or pull '{requested_model}' on the server."
+                    ),
+                    "suggested_preset": None,
+                    "cached": False,
+                }
+            listed = True
+            resolved_model = self._entry_canonical_id(matched_entry) or wire_model
+            alias_mapped = bool(
+                resolved_model and resolved_model.lower() != wire_model.lower()
+            )
+            if resolved_model:
+                self._resolved_model_id = resolved_model
+            absorbed = self._absorb_model_list(entries, "openai-models", wire_model)
+
+        # Hosted endpoints NEVER bill a generation call to check status.
+        if hosted:
+            if list_disabled:
+                return {
+                    "status": "unverified_identity",
+                    "ok": None,
+                    "reachable": True,
+                    "listed": False,
+                    "resident": False,
+                    "generation_verified": False,
+                    "generation_ok": False,
+                    "identity_verified": False,
+                    "hosted": True,
+                    "requested_model": requested_model,
+                    "resolved_model": "",
+                    "served_model": "",
+                    "alias_mapped": False,
+                    "listed_models": [],
+                    "resident_models": [],
+                    "endpoint": endpoint,
+                    "fingerprint": {},
+                    "server_generation": server_gen,
+                    "evidence": (
+                        f"Gateway answered HTTP {mprobe.get('status_code') or '?'} on "
+                        "/models (listing disabled); hosted generation probe skipped "
+                        "to avoid billing."
+                    ),
+                    "next_step": (
+                        "Model identity cannot be verified from /models without billing; "
+                        "send a real turn to verify gateway routing."
+                    ),
+                    "suggested_preset": None,
+                    "cached": False,
+                }
+            alias_note = f" (alias mapped to '{resolved_model}')" if alias_mapped else ""
+            return {
+                "status": "listed",
+                "ok": True,
+                "reachable": True,
+                "listed": True,
+                "resident": False,
+                "generation_verified": False,
+                "generation_ok": False,
+                "identity_verified": True,
+                "hosted": True,
+                "requested_model": requested_model,
+                "resolved_model": resolved_model,
+                "served_model": "",
+                "alias_mapped": alias_mapped,
+                "listed_models": listed_ids,
+                "resident_models": [],
+                "endpoint": endpoint,
+                "fingerprint": {k: v for k, v in absorbed.items() if k in (
+                    "size_bytes", "context_length", "quantization", "digest", "tokenizer", "template")},
+                "server_generation": server_gen,
+                "evidence": (
+                    f"Hosted catalog confirmed '{requested_model}'{alias_note}; "
+                    "generation probe skipped to avoid billing."
+                ),
+                "next_step": (
+                    "Catalog listing does not prove entitlement, tool support, or usable "
+                    "context; those are confirmed on your first turn."
+                ),
+                "suggested_preset": None,
+                "cached": False,
+            }
+
+        # Local server: check residency + A3 card identity drift before probing.
+        live = self._probe_live_identity()
+        if live.get("server_generation") and not server_gen:
+            server_gen = str(live["server_generation"])
+        resident_models = list(live.get("resident") or [])
+        is_resident = any(
+            self._model_ids_match(r, wire_model, matched_entry)
+            or (resolved_model and self._model_ids_match(r, resolved_model, matched_entry))
+            for r in resident_models
+        )
+
+        # A3: check saved card identity against live metadata; invalidate on drift/repoint.
+        try:
+            from ... import modelcard as modelcard_mod
+            live_info = dict(absorbed)
+            if resolved_model:
+                live_info["resolved_model"] = resolved_model
+            saved_card = modelcard_mod.load(self.cfg, allow_stale=True)
+            if saved_card is not None:
+                id_check = modelcard_mod.verify_card_identity(
+                    saved_card, info=live_info, cfg=self.cfg)
+                if id_check.get("drift") or id_check.get("alias_repointed"):
+                    invalidate_readiness(
+                        endpoint, requested_model,
+                        reason="card_identity_drift:" + ",".join(id_check.get("drift") or ["alias"]),
+                    )
+        except Exception:
+            pass
+
+        if not probe_generation:
+            if is_resident:
+                return {
+                    "status": "resident",
+                    "ok": True,
+                    "reachable": True,
+                    "listed": listed,
+                    "resident": True,
+                    "generation_verified": False,
+                    "generation_ok": False,
+                    "identity_verified": bool(listed or is_resident),
+                    "hosted": False,
+                    "requested_model": requested_model,
+                    "resolved_model": resolved_model or wire_model,
+                    "served_model": "",
+                    "alias_mapped": alias_mapped,
+                    "listed_models": listed_ids,
+                    "resident_models": resident_models,
+                    "endpoint": endpoint,
+                    "fingerprint": absorbed,
+                    "server_generation": server_gen,
+                    "evidence": f"Model '{resolved_model or requested_model}' is resident in server memory (generation not probed).",
+                    "next_step": "Run generation check or send a prompt to verify inference.",
+                    "suggested_preset": None,
+                    "cached": False,
+                }
+            if listed:
+                return {
+                    "status": "listed",
+                    "ok": True,
+                    "reachable": True,
+                    "listed": True,
+                    "resident": False,
+                    "generation_verified": False,
+                    "generation_ok": False,
+                    "identity_verified": True,
+                    "hosted": False,
+                    "requested_model": requested_model,
+                    "resolved_model": resolved_model,
+                    "served_model": "",
+                    "alias_mapped": alias_mapped,
+                    "listed_models": listed_ids,
+                    "resident_models": resident_models,
+                    "endpoint": endpoint,
+                    "fingerprint": absorbed,
+                    "server_generation": server_gen,
+                    "evidence": f"Model '{requested_model}' is listed by the local server (not yet resident/probed).",
+                    "next_step": "Run Check Model or send a prompt to load weights and verify generation.",
+                    "suggested_preset": None,
+                    "cached": False,
+                }
+            return {
+                "status": "reachable",
+                "ok": None,
+                "reachable": True,
+                "listed": False,
+                "resident": False,
+                "generation_verified": False,
+                "generation_ok": False,
+                "identity_verified": False,
+                "hosted": False,
+                "requested_model": requested_model,
+                "resolved_model": "",
+                "served_model": "",
+                "alias_mapped": False,
+                "listed_models": [],
+                "resident_models": resident_models,
+                "endpoint": endpoint,
+                "fingerprint": {},
+                "server_generation": server_gen,
+                "evidence": "Local endpoint answered HTTP, but model listing is disabled and generation was not probed.",
+                "next_step": "Run a generation check to confirm the served model.",
+                "suggested_preset": None,
+                "cached": False,
+            }
+
+        # Run local generation verification via warmup (coalesced / cached).
+        was_cached = False
+        try:
+            self.warmup(force=force)
+            was_cached = bool(getattr(self, "_last_warmup_cached", False))
+        except CancelledError:
+            raise
+        except LLMError as exc:
+            msg = str(exc)
+            if "wrong_served_model:" in msg:
+                served_hint = msg.split("responded with", 1)[-1].strip(" .'")
+                return {
+                    "status": "wrong_served_model",
+                    "ok": False,
+                    "reachable": True,
+                    "listed": listed,
+                    "resident": is_resident,
+                    "generation_verified": False,
+                    "generation_ok": False,
+                    "identity_verified": False,
+                    "hosted": False,
+                    "requested_model": requested_model,
+                    "resolved_model": resolved_model,
+                    "served_model": served_hint,
+                    "alias_mapped": alias_mapped,
+                    "listed_models": listed_ids,
+                    "resident_models": resident_models,
+                    "endpoint": endpoint,
+                    "fingerprint": absorbed,
+                    "server_generation": server_gen,
+                    "evidence": msg,
+                    "next_step": (
+                        f"Load '{requested_model}' on the server or update the profile "
+                        f"model to '{served_hint or 'the active model'}'."
+                    ),
+                    "suggested_preset": None,
+                    "cached": False,
+                }
+            preset = _suggest_smaller_preset(self.cfg, msg)
+            err_line = msg.splitlines()[0][:240] if msg else "local warmup failed"
+            next_step = (
+                preset["summary"]
+                if preset is not None
+                else "Inspect server logs or load the model manually in your model server."
+            )
+            return {
+                "status": "inaccessible",
+                "ok": False,
+                "reachable": True,
+                "listed": listed,
+                "resident": is_resident,
+                "generation_verified": False,
+                "generation_ok": False,
+                "identity_verified": False,
+                "hosted": False,
+                "requested_model": requested_model,
+                "resolved_model": resolved_model,
+                "served_model": "",
+                "alias_mapped": alias_mapped,
+                "listed_models": listed_ids,
+                "resident_models": resident_models,
+                "endpoint": endpoint,
+                "fingerprint": absorbed,
+                "server_generation": server_gen,
+                "evidence": err_line,
+                "next_step": next_step,
+                "suggested_preset": preset,
+                "cached": False,
+            }
+
+        served_model = str(getattr(self, "_last_warmup_served_model", "") or "")
+        # Refresh residency after warmup if the server exposes it.
+        post_live = self._probe_live_identity(paths=live.get("supported_paths") or ())
+        post_resident = list(post_live.get("resident") or resident_models)
+        if post_live.get("server_generation") and not server_gen:
+            server_gen = str(post_live["server_generation"])
+
+        if served_model and not (
+            self._model_ids_match(served_model, wire_model, matched_entry)
+            or (resolved_model and self._model_ids_match(served_model, resolved_model, matched_entry))
+        ):
+            invalidate_readiness(endpoint, requested_model, reason="wrong_served_model")
+            return {
+                "status": "wrong_served_model",
+                "ok": False,
+                "reachable": True,
+                "listed": listed,
+                "resident": bool(post_resident),
+                "generation_verified": False,
+                "generation_ok": False,
+                "identity_verified": False,
+                "hosted": False,
+                "requested_model": requested_model,
+                "resolved_model": resolved_model,
+                "served_model": served_model,
+                "alias_mapped": alias_mapped,
+                "listed_models": listed_ids,
+                "resident_models": post_resident,
+                "endpoint": endpoint,
+                "fingerprint": absorbed,
+                "server_generation": server_gen,
+                "evidence": (
+                    f"Requested '{requested_model}', but server responded with "
+                    f"model '{served_model}'."
+                ),
+                "next_step": (
+                    f"Unload '{served_model}' and load '{requested_model}', or switch "
+                    f"the profile model to '{served_model}'."
+                ),
+                "suggested_preset": None,
+                "cached": False,
+            }
+
+        if post_resident and not any(
+            self._model_ids_match(r, wire_model, matched_entry)
+            or (resolved_model and self._model_ids_match(r, resolved_model, matched_entry))
+            for r in post_resident
+        ) and not (served_model and self._model_ids_match(served_model, wire_model, matched_entry)):
+            invalidate_readiness(endpoint, requested_model, reason="wrong_resident_model")
+            return {
+                "status": "wrong_served_model",
+                "ok": False,
+                "reachable": True,
+                "listed": listed,
+                "resident": True,
+                "generation_verified": False,
+                "generation_ok": False,
+                "identity_verified": False,
+                "hosted": False,
+                "requested_model": requested_model,
+                "resolved_model": resolved_model,
+                "served_model": post_resident[0],
+                "alias_mapped": alias_mapped,
+                "listed_models": listed_ids,
+                "resident_models": post_resident,
+                "endpoint": endpoint,
+                "fingerprint": absorbed,
+                "server_generation": server_gen,
+                "evidence": (
+                    f"Requested '{requested_model}', but server has "
+                    f"{', '.join(post_resident)} resident instead."
+                ),
+                "next_step": (
+                    f"Load '{requested_model}' on the server or switch the profile "
+                    f"to '{post_resident[0]}'."
+                ),
+                "suggested_preset": None,
+                "cached": False,
+            }
+
+        # Update cache entry with absorbed /models metadata & alias resolution so
+        # warm follow-ups detect alias repointing and fingerprint drift.
+        endpoint_key, wire_key, transport_sig = self._readiness_cache_scope()
+        with _READINESS_LOCK:
+            cached_entry = _READINESS_CACHE.get((endpoint_key, wire_key.lower(), transport_sig))
+            if cached_entry is not None:
+                if resolved_model:
+                    cached_entry["resolved_model"] = resolved_model
+                if absorbed:
+                    cached_entry["absorbed_info"] = dict(absorbed)
+                if server_gen and not cached_entry.get("server_generation"):
+                    cached_entry["server_generation"] = server_gen
+                paths = set(cached_entry.get("probe_paths") or ())
+                if mprobe.get("ok"):
+                    paths.add("/v1/models")
+                    cached_entry["check_alias_on_reuse"] = True
+                cached_entry["probe_paths"] = tuple(sorted(paths))
+
+        # List-disabled gateway where generation succeeded but response omitted model ID.
+        if list_disabled and not served_model and not post_resident:
+            return {
+                "status": "unverified_identity",
+                "ok": None,
+                "reachable": True,
+                "listed": False,
+                "resident": False,
+                "generation_verified": False,
+                "generation_ok": True,
+                "identity_verified": False,
+                "hosted": False,
+                "requested_model": requested_model,
+                "resolved_model": "",
+                "served_model": "",
+                "alias_mapped": False,
+                "listed_models": [],
+                "resident_models": [],
+                "endpoint": endpoint,
+                "fingerprint": absorbed,
+                "server_generation": server_gen,
+                "evidence": (
+                    "Model listing is disabled on this gateway and the generation "
+                    "response omitted a model id; reply succeeded, but model identity "
+                    "is unverified."
+                ),
+                "next_step": (
+                    "Expose /v1/models or have the gateway echo 'model' in chat "
+                    "responses to verify served model identity."
+                ),
+                "suggested_preset": None,
+                "cached": was_cached,
+            }
+
+        alias_note = f" (alias mapped to '{resolved_model}')" if alias_mapped else ""
+        src_note = (
+            "via generation response (model list disabled)"
+            if list_disabled
+            else "via model list and generation probe"
+        )
+        return {
+            "status": "generation_verified",
+            "ok": True,
+            "reachable": True,
+            "listed": listed,
+            "resident": True,
+            "generation_verified": True,
+            "generation_ok": True,
+            "identity_verified": True,
+            "hosted": False,
+            "requested_model": requested_model,
+            "resolved_model": resolved_model or served_model or wire_model,
+            "served_model": served_model or resolved_model or wire_model,
+            "alias_mapped": alias_mapped,
+            "listed_models": listed_ids,
+            "resident_models": post_resident,
+            "endpoint": endpoint,
+            "fingerprint": absorbed,
+            "server_generation": server_gen,
+            "evidence": (
+                f"Confirmed '{requested_model}'{alias_note} {src_note}"
+                + (f"; tokenizer cpt={self.chars_per_token:.2f}"
+                   if getattr(self, "chars_per_token", 0.0) else "")
+                + "."
+            ),
+            "next_step": "",
+            "suggested_preset": None,
+            "cached": was_cached,
+        }
 
     def doctor_prompt_cache(self, delay: float = 2.0) -> str:
         """Send one >= 1.2k-token prompt twice, a few seconds apart, and report

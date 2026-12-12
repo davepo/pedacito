@@ -2548,9 +2548,16 @@ def _probe_server(client, cfg) -> None:
                               "not in its list")
 
 
-def check_model(job: Job) -> None:
-    """Server reachable and the model actually generates (loads it), like
-    `pedacito config --check`."""
+def check_model(job: Job):
+    """LH6: Truthful model readiness check for the GUI model chip.
+
+    Distinguishes ``reachable``, ``listed``, ``resident``,
+    ``generation_verified``, ``unverified_identity``, ``missing_model``,
+    ``inaccessible``, and ``wrong_served_model`` with exact evidence and an
+    actionable next step. Never claims ``reachable and generating`` when hosted
+    warmup was skipped or the requested model identity was not confirmed, and
+    never writes stale green status after a profile switch.
+    """
     p = _project(need_index=False)
     client = _isolated_client(p.client, p.cfg)
     if client is not None:
@@ -2560,28 +2567,172 @@ def check_model(job: Job) -> None:
             pass
     with STATE.lock:
         job.client = client
+
+    start_identity = (
+        str(getattr(p.cfg, "active_profile", "") or ""),
+        str(getattr(p.cfg, "model", "") or ""),
+        str(getattr(p.cfg, "base_url", "") or ""),
+    )
+
     try:
-        loaded = client.check(warn=False)
-        if job.cancel_event.is_set():
-            raise CancelledError("Stopped by user")
-        client.warmup()
+        if callable(getattr(client, "check_readiness", None)):
+            report = client.check_readiness(probe_generation=True, force=True)
+        else:
+            from ..llm.routing import _is_local_server
+            from ..llm.transports.local import _suggest_smaller_preset
+            loaded = client.check(warn=False)
+            if job.cancel_event.is_set():
+                raise CancelledError("Stopped by user")
+            if isinstance(loaded, (list, tuple)):
+                listed_ids = [str(x).strip() for x in loaded if str(x).strip()]
+            else:
+                listed_ids = [s.strip() for s in str(loaded or "").split(",") if s.strip()]
+            req_model = str(getattr(p.cfg, "model", "") or "").strip()
+            want_low = req_model.lower()
+            matched = (
+                not listed_ids
+                or any(
+                    x.lower() == want_low
+                    or ("@" not in want_low and x.lower().split("@", 1)[0] == want_low)
+                    for x in listed_ids
+                )
+            )
+            hosted = not _is_local_server(p.cfg)
+            if listed_ids and not matched:
+                report = {
+                    "status": "missing_model",
+                    "ok": False,
+                    "hosted": hosted,
+                    "requested_model": req_model,
+                    "resolved_model": "",
+                    "alias_mapped": False,
+                    "listed_models": listed_ids,
+                    "evidence": (
+                        f"Endpoint reachable; requested model '{req_model}' is missing "
+                        f"from model list ({', '.join(listed_ids)})."
+                    ),
+                    "next_step": f"Select one of the listed models ({', '.join(listed_ids[:5])}) or load '{req_model}'.",
+                    "suggested_preset": None,
+                }
+            elif hosted:
+                report = {
+                    "status": "listed" if listed_ids else "unverified_identity",
+                    "ok": True if listed_ids else None,
+                    "hosted": True,
+                    "requested_model": req_model,
+                    "resolved_model": req_model if listed_ids else "",
+                    "alias_mapped": False,
+                    "listed_models": listed_ids,
+                    "evidence": (
+                        f"Hosted catalog confirmed '{req_model}'; generation probe skipped to avoid billing."
+                        if listed_ids else
+                        "Hosted endpoint returned an empty model list; generation probe skipped to avoid billing."
+                    ),
+                    "next_step": "Entitlement, tool support, and context are verified on your first turn.",
+                    "suggested_preset": None,
+                }
+            else:
+                try:
+                    client.warmup()
+                except LLMError as exc:
+                    msg = str(exc)
+                    preset = _suggest_smaller_preset(p.cfg, msg)
+                    report = {
+                        "status": "inaccessible",
+                        "ok": False,
+                        "hosted": False,
+                        "requested_model": req_model,
+                        "resolved_model": "",
+                        "alias_mapped": False,
+                        "listed_models": listed_ids,
+                        "evidence": msg.splitlines()[0][:200] if msg else "model check failed",
+                        "next_step": preset["summary"] if preset else "Check server logs or load the model manually.",
+                        "suggested_preset": preset,
+                    }
+                    raise
+                report = {
+                    "status": "generation_verified",
+                    "ok": True,
+                    "hosted": False,
+                    "requested_model": req_model,
+                    "resolved_model": req_model,
+                    "alias_mapped": False,
+                    "listed_models": listed_ids,
+                    "evidence": f"Confirmed '{req_model}' via model list and generation probe.",
+                    "next_step": "",
+                    "suggested_preset": None,
+                }
     except LLMError as exc:
         err_line = str(exc).splitlines()[0][:200] if str(exc) else "model check failed"
         with STATE.lock:
             if STATE.job is None or STATE.job is job:
-                STATE.model_checked = True
-                STATE.model_ok = False
-                STATE.model_status = f"model check failed: {err_line}"
+                cur_cfg = STATE.cfg
+                same_profile = cur_cfg is None or (
+                    str(getattr(cur_cfg, "active_profile", "") or ""),
+                    str(getattr(cur_cfg, "model", "") or ""),
+                    str(getattr(cur_cfg, "base_url", "") or ""),
+                ) == start_identity
+                if same_profile:
+                    STATE.model_checked = True
+                    STATE.model_ok = False
+                    STATE.model_status = f"model check failed: {err_line}"
         raise
+
     if job.cancel_event.is_set():
         raise CancelledError("Stopped by user")
+
+    status = str(report.get("status") or "")
+    listed = report.get("listed_models") or []
+    loaded_str = ", ".join(listed)
+    evidence = str(report.get("evidence") or "")
+    next_step = str(report.get("next_step") or "")
+    req_model = str(report.get("requested_model") or getattr(p.cfg, "model", "") or "")
+    resolved = str(report.get("resolved_model") or req_model)
+    alias_note = f" (alias -> {resolved})" if report.get("alias_mapped") else ""
+
+    if status == "generation_verified":
+        ctx_tokens = int(getattr(p.cfg, "context_tokens", 0) or 0)
+        ctx_src = (getattr(p.cfg, "sources", None) or {}).get("context_tokens", "default")
+        step_cap = int(getattr(p.cfg, "max_tokens_step", 0) or 0)
+        models_part = f" \u00b7 models: {loaded_str}" if loaded_str else ""
+        status_text = (
+            f"reachable and generating \u2014 {req_model}{alias_note} \u00b7 "
+            f"window {ctx_tokens:,} ({ctx_src}) \u00b7 reply cap {step_cap:,}{models_part}"
+        )
+    elif status == "listed":
+        status_text = (
+            f"listed ({'hosted; generation not probed \u2014 no billing' if report.get('hosted') else 'not yet probed'}) "
+            f"\u2014 {evidence}"
+            + (f" {next_step}" if next_step else "")
+        )
+    elif status == "resident":
+        status_text = f"resident (generation not probed) \u2014 {evidence}"
+    elif status == "reachable":
+        status_text = f"reachable (model not verified) \u2014 {evidence}" + (f" Next: {next_step}" if next_step else "")
+    elif status == "unverified_identity":
+        status_text = f"unverified identity \u2014 {evidence}" + (f" Next: {next_step}" if next_step else "")
+    else:
+        status_text = f"{status}: {evidence}" + (f" Next: {next_step}" if next_step else "")
+
     with STATE.lock:
-        STATE.model_checked, STATE.model_ok = True, True
-        STATE.model_status = (
-            f"reachable and generating \u2014 window {p.cfg.context_tokens:,} "
-            f"({p.cfg.sources.get('context_tokens', 'default')}) \u00b7 reply "
-            f"cap {p.cfg.max_tokens_step:,} \u00b7 models: {loaded}")
-    STATE.add_message("system", STATE.model_status, kind="model")
+        if STATE.job is not None and STATE.job is not job:
+            return report
+        cur_cfg = STATE.cfg
+        if cur_cfg is not None:
+            cur_identity = (
+                str(getattr(cur_cfg, "active_profile", "") or ""),
+                str(getattr(cur_cfg, "model", "") or ""),
+                str(getattr(cur_cfg, "base_url", "") or ""),
+            )
+            if cur_identity != start_identity:
+                return report
+        STATE.model_checked = True
+        STATE.model_ok = report.get("ok")
+        STATE.model_status = status_text
+        if report.get("ok") is False:
+            job.terminal_status = "failed"
+    STATE.add_message("system", status_text, kind="model")
+    return report
 
 
 def run_calibrate(job: Job, opts: dict) -> None:
