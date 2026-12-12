@@ -72,7 +72,76 @@ STOP_NO_PROGRESS = "max_no_progress_steps"
 STOP_SECONDS = "max_task_seconds"
 STOP_TOKENS = "max_task_completion_tokens"
 STOP_CANCELLED = "cancelled"
+STOP_TRUNCATED = "truncated"
 STOP_ERROR = "error"
+
+# LH4: Canonical terminal finish reasons normalised across all adapters.
+FINISH_NORMAL = "normal"
+FINISH_OUTPUT_CAP = "output_cap"
+FINISH_INCOMPLETE_STREAM = "incomplete_stream"
+FINISH_REASONING_ONLY = "reasoning_only"
+FINISH_REPEATED_TOKEN = "repeated_token"
+FINISH_CANCELLED = "cancelled"
+
+INCOMPLETE_PROSE_MARKER = "[incomplete: generation truncated before completion]"
+_MAX_TRUNCATION_RETRIES = 2
+
+
+def normalize_finish_reason(raw_reason, *, content: str = "",
+                            tool_calls=(), reasoning: str = "",
+                            reasoning_chars: int = 0) -> str:
+    """Normalise an adapter finish/stop reason to a canonical LH4 terminal state.
+
+    Maps OpenAI (`length`/`stop`/`tool_calls`), Anthropic (`max_tokens`/
+    `end_turn`/`tool_use`), Gemini (`MAX_TOKENS`/`STOP`), llama.cpp (`limit`/
+    `eos`), Responses (`incomplete`/`max_output_tokens`), incomplete streams,
+    repeated-token aborts, cancellations, and reasoning-only outputs onto one
+    of the six ``FINISH_*`` constants.
+    """
+    raw = str(raw_reason or "").strip().lower()
+    has_visible = bool(str(content or "").strip())
+    has_calls = bool(tool_calls)
+    has_reasoning = bool(str(reasoning or "").strip()) or int(reasoning_chars or 0) > 0
+
+    if raw in ("cancelled", "canceled", "abort", "aborted",
+               "user_cancelled", "stop_cancelled"):
+        return FINISH_CANCELLED
+    if (raw in ("repeated_token", "repetition", "repeat",
+                "repetition_abort", "loop_detected", "degenerate_repeat")
+            or "repeat" in raw):
+        return FINISH_REPEATED_TOKEN
+    if (raw in ("incomplete", "incomplete_stream", "stream_error",
+                "stream_truncated", "connection_lost", "eof",
+                "unexpected_eof", "truncated", "partial",
+                "network_error", "timeout")
+            or raw.startswith(("incomplete", "stream_", "truncat"))):
+        return FINISH_INCOMPLETE_STREAM
+    if raw in ("reasoning_only", "thinking_only"):
+        return FINISH_REASONING_ONLY
+    if raw in ("length", "max_tokens", "max_output_tokens", "token_limit",
+               "limit", "output_cap", "output_limit", "model_length"):
+        if not has_visible and not has_calls and has_reasoning:
+            return FINISH_REASONING_ONLY
+        return FINISH_OUTPUT_CAP
+    if not has_visible and not has_calls and has_reasoning:
+        return FINISH_REASONING_ONLY
+    if raw in ("", "stop", "end_turn", "tool_calls", "tool_use",
+               "function_call", "eos", "normal", "complete",
+               "completed", "done"):
+        return FINISH_NORMAL
+    if "error" in raw or "fail" in raw:
+        return FINISH_INCOMPLETE_STREAM
+    return FINISH_NORMAL
+
+
+def _mark_incomplete_prose(text: str, terminal: str) -> str:
+    """Keep visible partial prose and ensure it is explicitly marked incomplete."""
+    body = str(text or "").rstrip()
+    if not body:
+        return f"[incomplete: generation stopped ({terminal}) with no visible output]"
+    if INCOMPLETE_PROSE_MARKER in body or "[incomplete:" in body.lower():
+        return body
+    return f"{body}\n\n{INCOMPLETE_PROSE_MARKER} ({terminal})"
 
 MAX_CALLS_PER_TURN = 8
 MAX_OBSERVATION_CHARS = 12000
@@ -207,6 +276,8 @@ class InterleavedResult:
     folds: int = 0
     seconds: float = 0.0
     applied: bool = True
+    incomplete: bool = False
+    finish_reason: str = ""
 
 
 # =========================================================================
@@ -1006,17 +1077,24 @@ class _ModelIO:
             return ModelTurn()
         usage = raw.get("usage") or {}
         msg = raw
+        choice_finish = ""
         if isinstance(raw.get("choices"), list) and raw["choices"]:
-            msg = (raw["choices"][0] or {}).get("message") or {}
+            ch0 = raw["choices"][0] or {}
+            msg = ch0.get("message") or {}
+            choice_finish = ch0.get("finish_reason") or ""
         content = msg.get("content") or msg.get("text") or ""
         if not isinstance(content, str):
             content = str(content)
+        reasoning = (msg.get("reasoning_content") or msg.get("reasoning")
+                     or raw.get("reasoning_content") or raw.get("reasoning") or "")
         return ModelTurn(
             content=content,
             tool_calls=_calls_from_native(msg.get("tool_calls"), valid, turn),
             usage=usage if isinstance(usage, dict) else {},
-            finish_reason=str(msg.get("finish_reason")
-                              or raw.get("finish_reason") or ""))
+            finish_reason=str(msg.get("finish_reason") or choice_finish
+                              or raw.get("finish_reason")
+                              or raw.get("stop_reason") or ""),
+            reasoning=str(reasoning or ""))
 
     def _json_turn(self, messages, max_tokens, cancel_event, valid) -> ModelTurn:
         chat = self.client.chat
@@ -1024,8 +1102,12 @@ class _ModelIO:
             if cancel_event is not None and _accepts(chat, "cancel_event") else {}
         text = chat(messages, max_tokens, **kw)
         text = text if isinstance(text, str) else str(text or "")
+        finish = str(getattr(self.client, "last_finish_reason", "") or "")
+        if not finish and bool(getattr(self.client, "stream_truncated", False)):
+            finish = "incomplete_stream"
+        reasoning = str(getattr(self.client, "last_reasoning", "") or "")
         return ModelTurn(content=text, tool_calls=parse_text_tool_calls(
-            text, valid))
+            text, valid), finish_reason=finish, reasoning=reasoning)
 
     # --------------------------------------------------- real LLMClient
     def _llm_native(self, messages, tools, max_tokens, cancel_event, valid,
@@ -1065,14 +1147,18 @@ class _ModelIO:
         content = data.get("content") or ""
         calls = _calls_from_native(data.get("tool_calls") or [], valid, turn)
         usage = dict(data.get("usage") or {})
-        finish = data.get("finish_reason") or ""
+        finish = data.get("finish_reason") or data.get("stop_reason") or ""
+        if not finish and bool(getattr(client, "stream_truncated", False)):
+            finish = "incomplete_stream"
         client.last_finish_reason = finish
         if calls and getattr(client, "_native_ok", None) is None:
             client._native_ok = True
         # Carry provider reasoning blocks (signed thinking) forward so the next
         # tool turn can replay them (CORE-02 / ARCH-12).
+        reasoning = str(data.get("reasoning") or data.get("reasoning_content")
+                        or getattr(client, "last_reasoning", "") or "")
         mt = ModelTurn(content=content, tool_calls=calls, usage=usage,
-                       finish_reason=finish)
+                       finish_reason=finish, reasoning=reasoning)
         mt.reasoning_items = list(
             getattr(client, "last_reasoning_items", None) or [])
         return mt
@@ -2186,6 +2272,7 @@ class _Loop:
         self.pre_stop_intercepts = 0       # bounded (max 2) pre-stop gate
         self.text_nudges = 0
         self.envelope_nudges = 0           # bounded (max 1) BUG-010 correction
+        self.truncation_retries = 0        # bounded LH4 regeneration retries
         self.folds = 0
         self.t0 = time.time()
         self._user0 = ""
@@ -2423,7 +2510,13 @@ class _Loop:
             pass
         self._user0 = build_first_user(self.agent, self.task)
         self._start_messages()
-        max_tokens = max(1024, int(getattr(cfg, "max_tokens_answer", 3000) or 3000))
+        ctx = int(getattr(cfg, "context_tokens", 0) or 0)
+        reserve = int(getattr(cfg, "reserve_tokens", 0) or 0)
+        max_tokens = max(256, int(getattr(cfg, "max_tokens_answer", 3000) or 3000))
+        if ctx > 0:
+            headroom = (max(256, ctx - reserve) if ctx > reserve
+                        else max(256, ctx // 2))
+            max_tokens = min(max_tokens, headroom)
         stop = ""
         while True:
             stop = self._lease_stop()
@@ -2439,12 +2532,38 @@ class _Loop:
                 stop, res.error = exc.reason, exc.message
                 break
             self._count_tokens(turn)
+            r_chars = (len(turn.reasoning or "")
+                       or int(getattr(self.agent.client,
+                                      "last_reasoning_chars", 0) or 0))
+            terminal = normalize_finish_reason(
+                turn.finish_reason,
+                content=turn.content,
+                tool_calls=turn.tool_calls,
+                reasoning=turn.reasoning,
+                reasoning_chars=r_chars,
+            )
+            res.finish_reason = terminal
             calls = turn.tool_calls[:MAX_CALLS_PER_TURN]
             self.emit("interleaved_turn", calls=[c.name for c in calls],
                       tokens=self.completion_tokens, mode=self.io.mode,
-                      text=bool(turn.content.strip()))
+                      text=bool(turn.content.strip()),
+                      finish_reason=terminal)
+            if terminal == FINISH_CANCELLED:
+                stop = STOP_CANCELLED
+                break
             if not calls:
-                stop = self._text_only(turn)
+                if terminal in (FINISH_OUTPUT_CAP, FINISH_INCOMPLETE_STREAM,
+                                FINISH_REPEATED_TOKEN, FINISH_REASONING_ONLY):
+                    stop = self._handle_truncated_text(turn, terminal)
+                else:
+                    stop = self._text_only(turn)
+                if stop:
+                    break
+                continue
+            batch_ok, batch_err = self._validate_tool_batch(calls, terminal)
+            if not batch_ok:
+                stop = self._handle_aborted_batch(turn, calls, terminal,
+                                                  batch_err)
                 if stop:
                     break
                 continue
@@ -2569,6 +2688,160 @@ class _Loop:
         if limit and self.no_progress >= limit:
             return STOP_NO_PROGRESS
         return ""
+
+    # ---------------------------------------------- LH4 truncation guards
+    def _validate_tool_batch(self, calls: list[ToolCall],
+                             terminal: str) -> tuple[bool, str]:
+        """Validate an ENTIRE proposed tool call batch before executing any call.
+
+        Returns ``(True, "")`` only when the generation completed normally and
+        every call in the batch has a tool name and valid parsed JSON arguments.
+        Any output-cap, incomplete stream, repeated-token abort, cancellation,
+        or invalid/truncated JSON arguments aborts the whole batch so zero
+        mutating calls execute and no clipped ``finish`` is accepted as success.
+        """
+        if terminal == FINISH_CANCELLED:
+            return False, "generation cancelled before tool execution"
+        if terminal in (FINISH_OUTPUT_CAP, FINISH_INCOMPLETE_STREAM,
+                        FINISH_REPEATED_TOKEN):
+            return (
+                False,
+                f"generation stopped early ({terminal}); proposed tool batch "
+                f"of {len(calls)} call(s) aborted before execution",
+            )
+        for call in calls:
+            if call.error:
+                return (
+                    False,
+                    f"tool call `{call.name or '?'}` ({call.id}) has "
+                    f"invalid/truncated arguments ({call.error}); entire "
+                    f"batch aborted before execution",
+                )
+            if not str(call.name or "").strip():
+                return (
+                    False,
+                    f"tool call ({call.id}) has an empty tool name; entire "
+                    "batch aborted before execution",
+                )
+        return True, ""
+
+    def _has_regeneration_headroom(self) -> bool:
+        """True when context headroom still allows a bounded regeneration turn."""
+        ctx = int(getattr(self.cfg, "context_tokens", 0) or 0)
+        if ctx <= 0:
+            return True
+        min_room = min(512, max(128, ctx // 8))
+        used = self._estimate()
+        if used + min_room >= ctx:
+            self._fold_if_needed(force=True)
+            used = self._estimate()
+        return used + min_room < ctx
+
+    def _handle_aborted_batch(self, turn: ModelTurn, calls: list[ToolCall],
+                              terminal: str, batch_err: str) -> str:
+        """Abort an incomplete/malformed tool batch without executing any call.
+
+        Preserves every tool_call_id in the transcript so committed history
+        stays valid, emits telemetry, and allows bounded regeneration only when
+        budget and context headroom permit.
+        """
+        self.text_nudges = 0
+        self.emit("truncated_turn", terminal=terminal,
+                  finish_reason=turn.finish_reason,
+                  aborted_calls=[c.name for c in calls],
+                  reason=batch_err)
+        full_calls = list(turn.tool_calls)
+        aborted_results: list[str] = []
+        for call in full_calls:
+            if call.error:
+                aborted_results.append(
+                    f"ERROR: truncated/invalid arguments ({call.error}); "
+                    "batch aborted before execution. Re-emit a smaller, "
+                    "complete tool call from the last committed state."
+                )
+            else:
+                aborted_results.append(
+                    f"[aborted: {batch_err}; this call was NOT executed. "
+                    "Re-emit from the last committed state with smaller, "
+                    "complete tool calls.]"
+                )
+        self._append({"turn": turn, "calls": full_calls,
+                      "results": aborted_results,
+                      "content": turn.content})
+        max_retries = (1 if terminal == FINISH_REPEATED_TOKEN
+                       else _MAX_TRUNCATION_RETRIES)
+        can_retry = (self.truncation_retries < max_retries
+                     and not self._lease_stop()
+                     and self._has_regeneration_headroom())
+        if can_retry:
+            self.truncation_retries += 1
+            self.no_progress += 1
+            prog_stop = self._progress_stop()
+            if prog_stop:
+                self.result.incomplete = True
+                self.result.error = f"stopped: {batch_err}"
+                if turn.content.strip():
+                    self.result.summary = _mark_incomplete_prose(
+                        turn.content.strip(), terminal)
+                return STOP_TRUNCATED
+            return ""
+        self.result.incomplete = True
+        self.result.error = f"stopped: {batch_err}"
+        if turn.content.strip():
+            self.result.summary = _mark_incomplete_prose(
+                turn.content.strip(), terminal)
+        return STOP_TRUNCATED
+
+    def _handle_truncated_text(self, turn: ModelTurn, terminal: str) -> str:
+        """Handle a truncated or reasoning-only text turn (no tool calls).
+
+        Never accepts clipped prose or reasoning-only exhaustion as a completed
+        answer; preserves visible partial prose marked incomplete and permits
+        bounded regeneration only when budget and context headroom allow.
+        """
+        partial = turn.content.strip()
+        if terminal == FINISH_REASONING_ONLY:
+            self.emit("reasoning_only", finish_reason=turn.finish_reason,
+                      terminal=terminal)
+        self.emit("truncated_turn", terminal=terminal,
+                  finish_reason=turn.finish_reason,
+                  aborted_calls=[], partial_chars=len(partial))
+        max_retries = (1 if terminal == FINISH_REPEATED_TOKEN
+                       else _MAX_TRUNCATION_RETRIES)
+        can_retry = (self.truncation_retries < max_retries
+                     and not self._lease_stop()
+                     and self._has_regeneration_headroom())
+        if can_retry:
+            self.truncation_retries += 1
+            self.no_progress += 1
+            if terminal == FINISH_REASONING_ONLY:
+                nudge = (
+                    "Your previous reply exhausted the output budget on "
+                    "reasoning with no visible output. Emit ONE concise tool "
+                    "call (or call `finish` with a brief summary) directly."
+                )
+            else:
+                nudge = (
+                    f"Your previous reply was truncated ({terminal}) before "
+                    "completing. Continue concisely from the last complete "
+                    "point, or call `finish` with a brief summary."
+                )
+            self._append({"turn": turn, "calls": [], "results": [],
+                          "content": partial, "nudge": nudge})
+            prog_stop = self._progress_stop()
+            if prog_stop:
+                self.result.incomplete = True
+                self.result.summary = _mark_incomplete_prose(partial, terminal)
+                self.result.error = (
+                    f"stopped: generation truncated ({terminal})")
+                return STOP_TRUNCATED
+            return ""
+        self.result.incomplete = True
+        self._append({"turn": turn, "calls": [], "results": [],
+                      "content": partial})
+        self.result.summary = _mark_incomplete_prose(partial, terminal)
+        self.result.error = f"stopped: generation truncated ({terminal})"
+        return STOP_TRUNCATED
 
     def _run_calls(self, turn: ModelTurn, calls: list[ToolCall]) -> str:
         res = self.result
@@ -2792,13 +3065,15 @@ class _Loop:
                                  f"({getattr(self.cfg, 'max_task_completion_tokens', 0)}) "
                                  "reached",
                     STOP_CANCELLED: "cancelled",
+                    STOP_TRUNCATED: "stopped: generation truncated before completion",
                 }.get(stop, stop)
             if not res.summary:
                 res.summary = self._auto_summary()
         self.emit("finish", ok=res.ok, stop_reason=res.stop_reason,
                   summary=res.summary[:1000], changed_files=res.changed_files,
                   turns=res.turns, tool_calls=res.tool_calls,
-                  applied=ws.apply, error=res.error)
+                  applied=ws.apply, error=res.error,
+                  incomplete=res.incomplete, finish_reason=res.finish_reason)
         return res
 
     def _auto_summary(self) -> str:

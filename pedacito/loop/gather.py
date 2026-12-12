@@ -269,27 +269,45 @@ _WRITE_VERB_ALIASES = {"write": "write", "append": "append",
                        "create_file": "write"}
 
 
-def _write_step_budget(agent, step_schema: dict) -> int:
+def _write_step_budget(agent, step_schema: dict,
+                       messages: list[dict] | None = None) -> int:
     """max_tokens_step for one gather turn, raised for write-capable steps.
 
-    The window-fit inside chat() may still lower it when headroom is truly
-    gone, but it must never be starved below a workable write chunk while the
-    context window allows it (CLI-09 / TUI-04). A whole-file write is raised
-    toward the answer budget, capped by the usable headroom, so one `content`
-    payload fits instead of being force-closed at the schema cap (GUI-01 /
-    TUI-04)."""
+    Clamps both `_WRITE_STEP_TOKEN_FLOOR` and the raised write budget to real
+    available context headroom (accounting for `reserve_tokens`, any active
+    `messages`, and `request_max_tokens_cap`) so tight 4k windows never
+    overflow immediately (CLI-09 / TUI-04 / WP-9105)."""
     budget = int(getattr(agent.cfg, "max_tokens_step", 0) or 0)
     enum = ((step_schema or {}).get("properties", {}).get("action", {})
             .get("enum", []) or [])
+    ctx = int(getattr(agent.cfg, "context_tokens", 0) or 0)
+    reserve = int(getattr(agent.cfg, "reserve_tokens", 0) or 0)
+    headroom = 0
+    if ctx > 0:
+        headroom = (max(128, ctx - reserve) if ctx > reserve
+                    else max(128, ctx // 2))
+        if messages:
+            est = (getattr(getattr(agent, "client", None),
+                           "estimate_tokens", None) or estimate_tokens)
+            prompt_tok = sum(
+                est(str(m.get("content", "") or "")) for m in messages
+                if isinstance(m, dict)
+            ) + len(messages) * 4
+            avail = max(128, ctx - prompt_tok - min(256, max(64, reserve // 4)))
+            headroom = min(headroom, avail)
+        req_cap = int(getattr(agent.cfg, "request_max_tokens_cap", 0) or 0)
+        if req_cap > 0:
+            headroom = min(headroom, req_cap)
     if "write" in enum or "append" in enum:
-        budget = max(budget, _WRITE_STEP_TOKEN_FLOOR)
+        floor = _WRITE_STEP_TOKEN_FLOOR
+        if headroom > 0:
+            floor = min(floor, headroom)
+        budget = max(budget, floor)
         answer = int(getattr(agent.cfg, "max_tokens_answer", 0) or 0)
-        if answer > budget:
-            ctx = int(getattr(agent.cfg, "context_tokens", 0) or 0)
-            reserve = int(getattr(agent.cfg, "reserve_tokens", 0) or 0)
-            headroom = max(0, ctx - reserve) if ctx > reserve else 0
-            if headroom > budget:
-                budget = min(answer, max(budget, headroom))
+        if answer > budget and headroom > budget:
+            budget = min(answer, headroom)
+    if headroom > 0 and budget > headroom:
+        budget = headroom
     return budget
 
 
@@ -1949,7 +1967,7 @@ def run_gather(agent, task: str, verbose: bool = True,
         model_calls += 1
         plain = getattr(agent.cfg, "tool_mode", "grammar") == "plain"
         raw = ""
-        step_budget = _write_step_budget(agent, step_schema)
+        step_budget = _write_step_budget(agent, step_schema, messages=messages)
         try:
             if plain:
                 raw = gclient.chat(messages,

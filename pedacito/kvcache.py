@@ -9,14 +9,14 @@ single calculation both call.
 Evidence precedence:
 
 1. `kv_cache_bytes_per_token`: a measured value; authoritative.
-2. A known model file size: the llama.cpp-style heuristic above, scaled by
-   the K/V cache quantization. This is what `auto_fit` has always used, so
-   results with the knobs unset stay byte-identical.
-3. Architecture metadata (layers, KV heads, head dim): the fallback when no
-   file size is known. Without explicit cache quantization it keeps the
-   profiler's historical weight-quantization convention so existing footprint
-   reports do not drift; with explicit cache quantization it uses the cache
-   bits directly.
+2. Architecture metadata (layers, KV heads, head dim): exact GQA KV formula
+   (`2 * L * H_kv * D`), evaluated before the file-size heuristic so GQA
+   models are not overestimated ~2.5x. Without explicit cache quantization
+   it keeps FP16 (2 bytes/element) unless the caller passes the legacy
+   `weight_bytes_per_param` factor; with explicit cache quantization it uses
+   the cache bits directly.
+3. A known model file size: the llama.cpp-style heuristic fallback when
+   architecture metadata is unavailable, scaled by the K/V cache quantization.
 
 Cache quantization is independent of weight quantization. An unset side is
 f16 (16 bits); f16 is the baseline for relative scaling.
@@ -105,6 +105,22 @@ def kv_bytes_per_token(*, kv_cache_bytes_per_token: int = 0,
         return explicit
 
     bits = _cache_bits(k_cache_quant, v_cache_quant)
+
+    # Evaluate architecture metadata BEFORE the file-size heuristic so GQA
+    # models use exact 2 * L * H_kv * D instead of ~2.5x size_bytes // 32768
+    # overestimates (WP-9105).
+    elements = (2 * max(0, int(n_layers)) * max(0, int(n_kv_heads))
+                * max(0, int(head_dim)))
+    if elements > 0:
+        if bits is None:
+            # No cache quantization known: K/V elements are FP16 (2 bytes) unless
+            # the caller explicitly passes the legacy weight-quantization factor.
+            bpp = 2.0 if weight_bytes_per_param is None else float(
+                weight_bytes_per_param)
+            return int(elements * bpp)
+        k_bits, v_bits = bits
+        return int(elements * (k_bits + v_bits) / F16_BITS)
+
     size_bytes = int(model_size_bytes or 0)
     if size_bytes > 0:
         per_token = max(MIN_HEURISTIC_BYTES,
@@ -117,16 +133,4 @@ def kv_bytes_per_token(*, kv_cache_bytes_per_token: int = 0,
                                 / (2 * F16_BITS)))
         return per_token
 
-    # `elements` counts K and V elements per token: 2 * L * H * D.
-    elements = (2 * max(0, int(n_layers)) * max(0, int(n_kv_heads))
-                * max(0, int(head_dim)))
-    if elements <= 0:
-        return 0
-    if bits is None:
-        # No cache quantization known: K/V elements are FP16 (2 bytes) unless
-        # the caller explicitly passes the legacy weight-quantization factor.
-        bpp = 2.0 if weight_bytes_per_param is None else float(
-            weight_bytes_per_param)
-        return int(elements * bpp)
-    k_bits, v_bits = bits
-    return int(elements * (k_bits + v_bits) / F16_BITS)
+    return 0
