@@ -692,8 +692,9 @@ function ReasoningBlock({ text, ms, live }) {
   const estTokens = Math.max(1, Math.round(raw.length / 4));
   const dur = fmtDurationMs(ms);
   const preRef = useRef(null);
+  const stickRef = useRef(true);
   useEffect(() => {
-    if (live && preRef.current) preRef.current.scrollTop = preRef.current.scrollHeight;
+    if (live && preRef.current && stickRef.current) preRef.current.scrollTop = preRef.current.scrollHeight;
   }, [live, raw.length]);
   return html`
     <details class=${'inline-reason' + (live ? ' live' : '')} open=${!!live}>
@@ -703,7 +704,10 @@ function ReasoningBlock({ text, ms, live }) {
           ~${PDC.fmtInt(estTokens)} ${PDC.t('gui.reason.tokens', null, 'tok')} \u00B7 ${PDC.fmtInt(raw.length)} ${PDC.t('gui.reason.chars', null, 'chars')}${dur ? ' \u00B7 ' + dur : ''}
         </span>
       </summary>
-      <pre class="ir-body" ref=${preRef}>${raw}</pre>
+      <pre class="ir-body" ref=${preRef} onScroll=${(e) => {
+        const el = e.currentTarget;
+        stickRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) < 40;
+      }}>${raw}</pre>
     </details>`;
 }
 
@@ -952,14 +956,18 @@ function FoldMsg(props) {                 // stream / activity transcripts
   const m = props.m;
   const preRef = useRef(null);
   const scrollRafRef = useRef(0);
+  const stickRef = useRef(true);
   if (m.uiOpen === undefined) m.uiOpen = jobActive(m.job);
   const open = m.uiOpen;
   useEffect(() => {
-    if (!open || scrollRafRef.current) return;
+    stickRef.current = true;
+  }, [m.id]);
+  useEffect(() => {
+    if (!open || scrollRafRef.current || !stickRef.current) return;
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = 0;
       const el = preRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
+      if (el && stickRef.current) el.scrollTop = el.scrollHeight;
     });
   }, [m.rev, open]);
   useEffect(() => () => {
@@ -979,7 +987,10 @@ function FoldMsg(props) {                 // stream / activity transcripts
     <div class=${'msg ' + m.role}>
       <details class=${m.role} open=${open} ontoggle=${(e) => { m.uiOpen = e.target.open; }}>
         <summary>${summary}</summary>
-        <pre ref=${preRef}>${shownText}</pre>
+        <pre ref=${preRef} onScroll=${(e) => {
+          const el = e.currentTarget;
+          stickRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) < 40;
+        }}>${shownText}</pre>
       </details>
     </div>`;
 }
@@ -1455,6 +1466,7 @@ async function queuePrompt() {
       const proceed = await askTruncatedInputDecision(textPreview);
       if (!proceed) return;
       payload.options.acknowledge_truncation = true;
+      payload.options.allow_truncate = true;
     }
     const rawText = payload.text;
     const j = await queueEndpoint('enqueue', payload);

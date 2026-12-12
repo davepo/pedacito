@@ -8,10 +8,27 @@ const HISTORY_KEY = 'pedacito_runner_history';
 const MAX_HISTORY = 50;
 const MAX_OUT_CHARS = 200000;
 
-const SENSITIVE_CMD_RE = /(?:--(?:token|password|passwd|secret|api-?key|auth|bearer)(?:=|\s|$)|\b[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|AUTH)[A-Z0-9_]*=\S+|Authorization:\s*Bearer\s+\S+|https?:\/\/[^:\s]+:[^@\s]+@)/i;
+const SENSITIVE_CMD_RE = /(?:--(?:access-?token|refresh-?token|client-?secret|api-?key|token|password|passwd|secret|auth|bearer)(?:=|\s|$)|(?:^|\s)(?:-u(?:\s*|=\s*)|--user(?:=|\s+))["']?[^:\s"']+:[^"'\s]+["']?|\b[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL)[A-Z0-9_]*=\S+|Authorization:\s*(?:Bearer|Basic|Token)\s+[^\s"']+|\bBearer\s+[A-Za-z0-9._~+/=-]{6,}|[a-z][a-z0-9+.-]*:\/\/[^:\s/@]*:[^@\s]+@)/i;
+const SENSITIVE_TOKEN_RE = /\b(?:sk-(?:proj-|ant-|live-|or-v1-|svcacct-)?[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|AIza[0-9A-Za-z_-]{6,}|xox[baprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,})?)\b/;
 
 function isSensitiveCommand(cmd) {
-  return SENSITIVE_CMD_RE.test(String(cmd || ''));
+  const s = String(cmd || '');
+  return SENSITIVE_CMD_RE.test(s) || SENSITIVE_TOKEN_RE.test(s);
+}
+
+function redactCommandForHandoff(cmd) {
+  let s = String(cmd || '');
+  if (!s) return '';
+  s = s.replace(/([a-z][a-z0-9+.-]*:\/\/)([^:\s/@]*):([^@\s]+)@/gi, '$1[REDACTED]:[REDACTED]@');
+  s = s.replace(/((?:^|\s)(?:-u\s*|--user(?:=|\s+)))(["'])[^:\s"']*:[^"']+\2/gi, '$1$2[REDACTED]$2');
+  s = s.replace(/((?:^|\s)(?:-u\s*|--user(?:=|\s+)))[^:\s"']+:[^\s"']+/gi, '$1[REDACTED]');
+  s = s.replace(/(--(?:access-?token|refresh-?token|client-?secret|api-?key|token|password|passwd|secret|auth|bearer)=)(?:"[^"]*"|'[^']*'|\S+)/gi, '$1[REDACTED]');
+  s = s.replace(/(--(?:access-?token|refresh-?token|client-?secret|api-?key|token|password|passwd|secret|auth|bearer)\s+)(?:"[^"]*"|'[^']*'|\S+)/gi, '$1[REDACTED]');
+  s = s.replace(/\b([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL)[A-Z0-9_]*=)(?:"[^"]*"|'[^']*'|\S+)/gi, '$1[REDACTED]');
+  s = s.replace(/\b(Authorization:\s*(?:Bearer|Basic|Token)\s+)[^\s"']+/gi, '$1[REDACTED]');
+  s = s.replace(/\b(Bearer\s+)(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED]');
+  s = s.replace(/\b(?:sk-(?:proj-|ant-|live-|or-v1-|svcacct-)?[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|AIza[0-9A-Za-z_-]{6,}|xox[baprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,})?)\b/g, '[REDACTED]');
+  return s;
 }
 
 function historyStorageKey() {
@@ -19,11 +36,15 @@ function historyStorageKey() {
   return root ? HISTORY_KEY + ':' + root : HISTORY_KEY;
 }
 
-function readHistory() {
-  const key = historyStorageKey();
+function scrubHistoryKey(key) {
   try {
-    const arr = JSON.parse(localStorage.getItem(key) || '[]');
-    if (!Array.isArray(arr)) return [];
+    const raw = localStorage.getItem(key);
+    if (raw == null) return [];
+    const arr = JSON.parse(raw || '[]');
+    if (!Array.isArray(arr)) {
+      try { localStorage.setItem(key, '[]'); } catch (e) {}
+      return [];
+    }
     const safe = arr.filter((x) => typeof x === 'string' && !isSensitiveCommand(x));
     if (safe.length !== arr.length) {
       try { localStorage.setItem(key, JSON.stringify(safe)); } catch (e) {}
@@ -31,6 +52,18 @@ function readHistory() {
     return safe;
   } catch (e) { return []; }
 }
+
+function scrubLegacyHistory() {
+  return scrubHistoryKey(HISTORY_KEY);
+}
+
+function readHistory() {
+  const key = historyStorageKey();
+  if (key !== HISTORY_KEY) scrubLegacyHistory();
+  return scrubHistoryKey(key);
+}
+
+scrubLegacyHistory();
 
 function pushHistory(cmd) {
   const c = String(cmd || '').trim();
@@ -134,7 +167,6 @@ function startRunnerCommand(cmd, timeoutSec) {
     return;
   }
   const startRoot = S.status.root || '';
-  pushHistory(effective);
   const timeout = Math.max(1, Math.min(600, Number(timeoutSec || 60) || 60));
   stopPolling();
   RUNNER.id = '';
@@ -161,6 +193,7 @@ function startRunnerCommand(cmd, timeoutSec) {
       notifyRunner();
       return;
     }
+    pushHistory(effective);
     RUNNER.id = j.id;
     RUNNER.command = j.command || effective;
     notifyRunner();
@@ -233,9 +266,10 @@ function selectedRunnerCommand() {
 function fixRunnerCrash() {
   if (!RUNNER.command) return;
   if (RUNNER.root && S.status.root && RUNNER.root !== S.status.root) return;
+  const safeCommand = redactCommandForHandoff(RUNNER.command);
   const parts = [
     'Fix this crash.', '',
-    'Command: ' + RUNNER.command,
+    'Command: ' + safeCommand,
     'Exit code: ' + (RUNNER.exitCode == null ? '?' : RUNNER.exitCode),
   ];
   if (RUNNER.timedOut) parts.push('The command timed out.');
@@ -274,6 +308,7 @@ function RunnerConsole({ compact }) {
   }
 
   useEffect(() => {
+    scrubLegacyHistory();
     const fn = () => force((x) => x + 1);
     RUNNER.subs.add(fn);
     refreshProcs();
@@ -449,6 +484,7 @@ function openRunnerDrawer() {
     PDC.toast(PDC.t('gui.runner.no_project', null, 'Open a project first.'), true);
     return;
   }
+  scrubLegacyHistory();
   loadRunnerTargets(true);
   const mount = h('div', { class: 'runner-modal-wrap' });
   PDC.modal(
@@ -467,4 +503,4 @@ function openRunnerDrawer() {
   }, 30);
 }
 
-export { RunnerTabView, openRunnerDrawer, loadRunnerTargets, runnerSrc, fixRunnerCrash };
+export { RunnerTabView, openRunnerDrawer, loadRunnerTargets, runnerSrc, fixRunnerCrash, isSensitiveCommand, redactCommandForHandoff };

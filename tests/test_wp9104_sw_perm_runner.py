@@ -265,3 +265,308 @@ def test_w001_w002_w017_w087_g5_runner_drawer(static_server: str):
     assert res["hasTail"] is True
     assert res["preLen"] == 200000
     assert res["betaCleared"] is True
+
+
+def test_w002_w087_runner_post_accept_history_legacy_scrub_and_crash_redaction(static_server: str):
+    """W002/W087: no history before accept, legacy key scrubbed with project open, -u/positional secrets redacted."""
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.goto(f"{static_server}/index.html")
+        res = page.evaluate(
+            """async () => {
+                const { PDC, S } = await import('/app.js');
+                // Seed legacy global key while a project is open
+                S.status.root = '/proj/classA';
+                localStorage.setItem('pedacito_runner_history', JSON.stringify([
+                    'pytest -q',
+                    'deploy --token=OLD_LEAK',
+                    'curl -u user:pass https://example.com',
+                    'cli sk-secret123',
+                    'cli ghp_secretToken99',
+                    'cli AIzaSyAbcdef123456',
+                    'curl -H "Authorization: Bearer tok123456" https://example.com',
+                ]));
+                localStorage.setItem('pedacito_runner_history:/proj/classA', JSON.stringify([
+                    'git status',
+                ]));
+
+                const mod = await import('/views/runner_drawer.js');
+
+                mod.openRunnerDrawer();
+
+                // Legacy key must be scrubbed on load/open even when S.status.root is set
+                const legacyAfterLoad = JSON.parse(localStorage.getItem('pedacito_runner_history') || '[]');
+
+                // Rejected /api/runner/start must NOT push into history
+                PDC.api = (path, body) => {
+                    if (path === '/api/runner/start') {
+                        if (body.command.includes('rejected-cmd')) {
+                            return Promise.resolve({ ok: false, detail: 'denied by policy' });
+                        }
+                        if (body.command.includes('network-drop-cmd')) {
+                            return Promise.reject(new Error('connection dropped'));
+                        }
+                        return Promise.resolve({ ok: true, id: 'run-ok', command: body.command });
+                    }
+                    if (path.startsWith('/api/runner/stream')) {
+                        return Promise.resolve({
+                            ok: true,
+                            chunk: 'boom\\n',
+                            next_offset: 5,
+                            running: false,
+                            exit_code: 1,
+                        });
+                    }
+                    return Promise.resolve({ ok: true });
+                };
+
+                const cmdEl = document.querySelector('#runnerCmdInput');
+                const runBtn = document.querySelector('#runnerRunBtn');
+
+                // 1. Rejected command -> not persisted
+                cmdEl.value = 'echo rejected-cmd';
+                cmdEl.dispatchEvent(new Event('input', { bubbles: true }));
+                await new Promise((r) => setTimeout(r, 30));
+                runBtn.click();
+                await new Promise((r) => setTimeout(r, 60));
+                const histAfterReject = JSON.parse(localStorage.getItem('pedacito_runner_history:/proj/classA') || '[]');
+
+                // 2. Network error command -> not persisted
+                cmdEl.value = 'echo network-drop-cmd';
+                cmdEl.dispatchEvent(new Event('input', { bubbles: true }));
+                await new Promise((r) => setTimeout(r, 30));
+                runBtn.click();
+                await new Promise((r) => setTimeout(r, 60));
+                const histAfterNetErr = JSON.parse(localStorage.getItem('pedacito_runner_history:/proj/classA') || '[]');
+
+                // 3. Accepted safe command -> persisted
+                cmdEl.value = 'pytest tests/test_ok.py';
+                cmdEl.dispatchEvent(new Event('input', { bubbles: true }));
+                await new Promise((r) => setTimeout(r, 30));
+                runBtn.click();
+                await new Promise((r) => setTimeout(r, 80));
+                const histAfterAccept = JSON.parse(localStorage.getItem('pedacito_runner_history:/proj/classA') || '[]');
+
+                // 4. Sensitive commands accepted by runner -> NEVER persisted to history AND redacted in fixRunnerCrash()
+                const sensitiveCmds = [
+                    'curl -u user:pass https://api.example.com/v1',
+                    'curl --user admin:s3cr3t https://api.example.com/v1',
+                    'tool sk-secret123 --flag',
+                    'tool ghp_tokenAbc123',
+                    'tool AIzaSyKey987654',
+                    'curl -H "Bearer bearerTok999" https://api.example.com',
+                    'deploy --token=SUPERSECRET_XYZ --password mypass API_KEY=k123456',
+                ];
+                const crashDrafts = [];
+                for (const sc of sensitiveCmds) {
+                    cmdEl.value = sc;
+                    cmdEl.dispatchEvent(new Event('input', { bubbles: true }));
+                    await new Promise((r) => setTimeout(r, 30));
+                    document.querySelector('#runnerRunBtn').click();
+                    await new Promise((r) => setTimeout(r, 80));
+                    mod.fixRunnerCrash();
+                    crashDrafts.push(S.drafts.task || '');
+                }
+                const histAfterSensitive = JSON.parse(localStorage.getItem('pedacito_runner_history:/proj/classA') || '[]');
+
+                return {
+                    legacyAfterLoad,
+                    histAfterReject,
+                    histAfterNetErr,
+                    histAfterAccept,
+                    histAfterSensitive,
+                    crashDrafts,
+                    sensitiveCheck: sensitiveCmds.map((c) => mod.isSensitiveCommand(c)),
+                    safeCheck: mod.isSensitiveCommand('git push -u origin main'),
+                };
+            }"""
+        )
+        browser.close()
+
+    assert res["legacyAfterLoad"] == ["pytest -q"]
+    assert res["histAfterReject"] == ["git status"]
+    assert res["histAfterNetErr"] == ["git status"]
+    assert res["histAfterAccept"] == ["git status", "pytest tests/test_ok.py"]
+    assert res["histAfterSensitive"] == ["git status", "pytest tests/test_ok.py"]
+    assert all(res["sensitiveCheck"]) is True
+    assert res["safeCheck"] is False
+
+    leaked_tokens = [
+        "user:pass",
+        "admin:s3cr3t",
+        "sk-secret123",
+        "ghp_tokenAbc123",
+        "AIzaSyKey987654",
+        "bearerTok999",
+        "SUPERSECRET_XYZ",
+        "mypass",
+        "k123456",
+    ]
+    for draft in res["crashDrafts"]:
+        assert "[REDACTED]" in draft
+        for secret in leaked_tokens:
+            assert secret not in draft
+
+
+def test_fold_msg_stick_to_bottom_and_idempotency_retry_and_allow_truncate(static_server: str):
+    """Gate H: FoldMsg <40px stickRef, stable idempotency_key on lost-ack retry, and allow_truncate=true."""
+    chat_src = (STATIC_DIR / "views" / "chat.js").read_text(encoding="utf-8")
+    app_src = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    assert "el.scrollHeight - el.scrollTop - el.clientHeight) < 40" in chat_src
+    assert "allow_truncate = true" in chat_src
+    assert "allow_truncate = true" in app_src
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        ctx = browser.new_context()
+        page = ctx.new_page()
+
+        chat_requests: list[dict] = []
+        fail_mode = {"mode": "abort"}
+
+        def handle_route(route):
+            url = route.request.url
+            if "/static/" in url:
+                from urllib.parse import urlparse as _urlparse
+                rel = _urlparse(url).path.split("/static/", 1)[1]
+                target = (STATIC_DIR / rel).resolve()
+                if target.is_file() and (STATIC_DIR.resolve() in target.parents or target == STATIC_DIR.resolve()):
+                    ctype = {
+                        ".js": "application/javascript; charset=utf-8",
+                        ".css": "text/css; charset=utf-8",
+                        ".svg": "image/svg+xml",
+                        ".png": "image/png",
+                        ".html": "text/html; charset=utf-8",
+                    }.get(target.suffix.lower(), "application/octet-stream")
+                    route.fulfill(status=200, content_type=ctype, body=target.read_bytes())
+                    return
+                route.fulfill(status=404, body=b"not found")
+                return
+            if url.endswith("/manifest.webmanifest"):
+                route.fulfill(status=200, content_type="application/json", body='{"name":"pedacito"}')
+                return
+            if "/events" in url:
+                route.fulfill(status=200, content_type="text/event-stream", body=": ok\n\n")
+                return
+            if url.endswith("/api/state") or "/api/state?" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body='{"session_id":"gui-default","root":"","active_thread_id":"t1","profile":"default","default_profile":"default","profiles":["default"],"model":"qwen3","model_ok":true,"needs_setup":false,"job":null,"messages":[],"gui_sessions":[{"session_id":"gui-default","title":"Main","root":""}]}',
+                )
+                return
+            if url.endswith("/api/snapshot") or "/api/snapshot?" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body='{"seq":1,"messages":[],"term":"","status":{"session_id":"gui-default","root":"","active_thread_id":"t1","profile":"default","default_profile":"default","profiles":["default"],"model":"qwen3","model_ok":true,"needs_setup":false,"job":null,"messages":[],"gui_sessions":[{"session_id":"gui-default","title":"Main","root":""}]}}',
+                )
+                return
+            if url.endswith("/api/security/scan"):
+                route.fulfill(status=200, content_type="application/json", body='{"ok":true,"needs_confirmation":false,"findings":[]}')
+                return
+            if url.endswith("/api/chat"):
+                import json as _json
+                body = _json.loads(route.request.post_data or "{}")
+                chat_requests.append(body)
+                if fail_mode["mode"] == "abort":
+                    route.abort("connectionreset")
+                elif fail_mode["mode"] == "err":
+                    route.fulfill(status=502, content_type="application/json", body='{"ok":false,"detail":"bad gateway"}')
+                else:
+                    route.fulfill(status=200, content_type="application/json", body='{"ok":true,"job":1}')
+                return
+            if "/api/" in url:
+                route.fulfill(status=200, content_type="application/json", body='{"ok":true,"catalogs":{"en":{},"es":{}},"themes":{"slate":{}},"commands":[]}')
+                return
+            route.continue_()
+
+        page.route("**/*", handle_route)
+        page.goto(f"{static_server}/index.html", wait_until="domcontentloaded")
+        page.wait_for_function("() => window.PDC && window.PDC.S && window.PDC.S.statusLoaded === true", timeout=10000)
+
+        # 1. Lost-ack retry keeps identical idempotency_key; success clears; editing generates new key
+        page.fill("#input", "Explain async generators")
+        page.click("#sendBtn")
+        page.wait_for_function("() => !document.getElementById('sendBtn').disabled", timeout=5000)
+        assert len(chat_requests) == 1
+        key1 = chat_requests[0]["idempotency_key"]
+
+        # Retry after dropped connection -> SAME idempotency_key
+        fail_mode["mode"] = "err"
+        page.click("#sendBtn")
+        page.wait_for_function("() => !document.getElementById('sendBtn').disabled", timeout=5000)
+        assert len(chat_requests) == 2
+        assert chat_requests[1]["idempotency_key"] == key1
+
+        # Retry after 502 error -> STILL SAME idempotency_key, now succeeds
+        fail_mode["mode"] = "ok"
+        page.click("#sendBtn")
+        page.wait_for_function("() => !document.getElementById('sendBtn').disabled && document.getElementById('input').value === ''", timeout=5000)
+        assert len(chat_requests) == 3
+        assert chat_requests[2]["idempotency_key"] == key1
+
+        # Sending a new draft (even identical text after ack) gets a NEW idempotency_key
+        page.fill("#input", "Explain async generators")
+        page.click("#sendBtn")
+        page.wait_for_function("() => !document.getElementById('sendBtn').disabled && document.getElementById('input').value === ''", timeout=5000)
+        assert len(chat_requests) == 4
+        assert chat_requests[3]["idempotency_key"] != key1
+
+        # Editing draft after a lost ack generates a NEW idempotency_key
+        fail_mode["mode"] = "abort"
+        page.fill("#input", "Draft A")
+        page.click("#sendBtn")
+        page.wait_for_function("() => !document.getElementById('sendBtn').disabled", timeout=5000)
+        key_a = chat_requests[4]["idempotency_key"]
+        page.fill("#input", "Draft A edited")
+        fail_mode["mode"] = "ok"
+        page.click("#sendBtn")
+        page.wait_for_function("() => !document.getElementById('sendBtn').disabled && document.getElementById('input').value === ''", timeout=5000)
+        assert chat_requests[5]["idempotency_key"] != key_a
+
+        # 1b. >60,000 chars "Send clipped" sends both acknowledge_truncation=true and allow_truncate=true
+        page.evaluate("""() => {
+            const big = 'x'.repeat(60100);
+            const ta = document.getElementById('input');
+            ta.value = big;
+            ta.dispatchEvent(new Event('input', { bubbles: true }));
+        }""")
+        page.click("#sendBtn")
+        page.locator('.modal button:has-text("Send clipped")').click()
+        page.wait_for_function("() => !document.getElementById('sendBtn').disabled && document.getElementById('input').value === ''", timeout=5000)
+        assert len(chat_requests) == 7
+        assert chat_requests[6].get("acknowledge_truncation") is True
+        assert chat_requests[6].get("allow_truncate") is True
+
+        # 2. FoldMsg <40px stick-to-bottom check: scrolled-back user is NOT yanked to bottom
+        fold_res = page.evaluate(
+            """async () => {
+                const { S, emit } = await import('/static/app.js');
+                const lines = Array.from({ length: 80 }, (_, i) => 'line ' + i).join('\\n');
+                S.msgs = [{ id: 99, role: 'stream', job: 1, uiOpen: true, rev: 1, text: lines }];
+                S.msgTick++;
+                emit();
+                await new Promise((r) => setTimeout(r, 80));
+
+                const pre = document.querySelector('.msg.stream pre');
+                pre.style.maxHeight = '100px';
+                pre.style.overflow = 'auto';
+                pre.scrollTop = 10;
+                pre.dispatchEvent(new Event('scroll'));
+                await new Promise((r) => setTimeout(r, 30));
+
+                const topBefore = pre.scrollTop;
+                S.msgs = [{ id: 99, role: 'stream', job: 1, uiOpen: true, rev: 2, text: lines + '\\nline 80\\nline 81' }];
+                S.msgTick++;
+                emit();
+                await new Promise((r) => setTimeout(r, 80));
+                const topAfter = pre.scrollTop;
+                return { topBefore, topAfter, scrollHeight: pre.scrollHeight };
+            }"""
+        )
+        browser.close()
+
+    assert fold_res["scrollHeight"] > 200
+    assert fold_res["topAfter"] == fold_res["topBefore"]

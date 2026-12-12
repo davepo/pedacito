@@ -481,6 +481,7 @@ function writeDraft(text) {
   const val = String(text || '');
   if (typeof RT !== 'undefined') {
     RT.composerRev = (RT.composerRev || 0) + 1;
+    pendingSubmit = null;
     if (!RT.identityResolved) {
       RT.dirtyDraftBeforeLoad = true;
       return;
@@ -1211,6 +1212,7 @@ function applyStatus(s) {
     }
     RT.switchingSession = false;
     RT.composerRev++;
+    pendingSubmit = null;
     RT.resolvedIdentity = nextId;
     S.ui.modeCheck = null;
     S.ui.modeConfirm = null;
@@ -1362,6 +1364,7 @@ function switchGuiSession(sid, opts) {
   if (RT.es) { RT.es.close(); RT.es = null; }
   RT.sessionEpoch++;
   RT.composerRev++;
+  pendingSubmit = null;
   RT.switchingSession = true;
   RT.identityResolved = false;
   RT.resolvedIdentity = null;
@@ -1652,6 +1655,21 @@ function handleSideCommand(rawText) {
 
 let sendSeq = 0;
 let sendInFlight = null;
+let pendingSubmit = null;
+
+function pendingSubmitSignature(capturedScope, capturedRev, forceAuto, body) {
+  const sigAttachments = (body.attachments || []).map((a) => (
+    a && a.kind === 'image'
+      ? { kind: a.kind, name: a.name, mime: a.mime, bytes: a.bytes, b64Len: (a.data_b64 || '').length, b64Head: (a.data_b64 || '').slice(0, 64) }
+      : a
+  ));
+  return JSON.stringify({
+    scope: scopeKey(capturedScope),
+    rev: capturedRev,
+    forceAuto: !!forceAuto,
+    body: Object.assign({}, body, { attachments: sigAttachments }),
+  });
+}
 
 function deliverSteer(text) {
   if (!text || S.ui.steeringBusy) return Promise.resolve(false);
@@ -1808,7 +1826,18 @@ async function send(forceAuto) {
     return;
   }
 
-  const idempotencyKey = 'gui-' + Date.now() + '-' + (++sendSeq) + '-' + Math.random().toString(36).slice(2, 8);
+  const capturedScope = currentScope();
+  const capturedEpoch = RT.sessionEpoch;
+  const capturedRev = RT.composerRev;
+  const capturedScopeKey = scopeKey(capturedScope);
+  const baseSig = pendingSubmitSignature(capturedScope, capturedRev, forceAuto, body);
+  const pendingMatch = pendingSubmit
+    && pendingSubmit.scope === capturedScopeKey
+    && pendingSubmit.rev === capturedRev
+    && pendingSubmit.baseSig === baseSig;
+  const idempotencyKey = pendingMatch
+    ? pendingSubmit.key
+    : ('gui-' + Date.now() + '-' + (++sendSeq) + '-' + Math.random().toString(36).slice(2, 8));
   body.idempotency_key = idempotencyKey;
   sendInFlight = { token: idempotencyKey, epoch: RT.sessionEpoch };
   S.ui.preflightBusy = true;
@@ -1820,9 +1849,6 @@ async function send(forceAuto) {
     sendBtn.disabled = true;
     sendBtn.textContent = PDC.t('gui.composer.sending', null, 'Sending\u2026');
   }
-  const capturedScope = currentScope();
-  const capturedEpoch = RT.sessionEpoch;
-  const capturedRev = RT.composerRev;
   try {
     if (effectiveMode === 'auto' && !body.plan_only && !forceAuto && S.ui.autoAck !== text) {
       let mc = S.ui.modeCheck;
@@ -1848,6 +1874,7 @@ async function send(forceAuto) {
       const proceed = await askTruncatedInputDecision(textPreview);
       if (!proceed) return;
       body.acknowledge_truncation = true;
+      body.allow_truncate = true;
     }
 
     const pre = await securityPreflight(body);
@@ -1860,14 +1887,28 @@ async function send(forceAuto) {
       body.prompt = text;
       body.mode = forceAskInScratchpad ? 'ask' : MODES[effectiveMode].api;
     }
-    const r = (effectiveMode === 'auto' && forceAuto)
-      ? await PDC.api('/api/auto', body).then((res) => {
-          if (!res.ok) PDC.toast(res.detail || 'could not start', true);
-          refreshState();
-          return res;
-        })
-      : await startRun(body, viaChat ? '/api/chat' : '/api/run');
+    pendingSubmit = {
+      key: idempotencyKey,
+      scope: capturedScopeKey,
+      rev: capturedRev,
+      baseSig: baseSig,
+    };
+    let r = null;
+    try {
+      r = (effectiveMode === 'auto' && forceAuto)
+        ? await PDC.api('/api/auto', body).then((res) => {
+            if (!res.ok) PDC.toast(res.detail || 'could not start', true);
+            refreshState();
+            return res;
+          })
+        : await startRun(body, viaChat ? '/api/chat' : '/api/run');
+    } catch (e) {
+      PDC.toast(PDC.t('errors.connection_failed', null, 'Could not reach the server.'), true);
+      refreshState();
+      r = null;
+    }
     if (r && r.ok) {
+      if (pendingSubmit && pendingSubmit.key === idempotencyKey) pendingSubmit = null;
       if (effectiveMode === 'new' && body.build !== 'preview') {
         const el = document.getElementById('path');
         if (el && document.activeElement !== el) el.value = body.project;
