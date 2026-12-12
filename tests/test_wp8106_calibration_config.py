@@ -470,7 +470,8 @@ def test_quota_counts_manifest_and_conversation(tmp_path):
     root = tmp_path / "proj"
     root.mkdir()
     _py(root, "a.py", "x = 1\n")
-    cp = checkpoints.create_checkpoint(root, "base", mode="manual")
+    cp = checkpoints.create_checkpoint(root, "base", mode="manual",
+                                       content_addressed=False)
     manifest = checkpoints.snapshot_manifest_path(root, cp["id"])
     assert manifest.is_file()
     # a conversation checkpoint JSON (ask/chat resume record)
@@ -493,7 +494,8 @@ def test_quota_protects_head_manifest(tmp_path):
     root = tmp_path / "proj"
     root.mkdir()
     _py(root, "a.py", "x = 1\n")
-    cp = checkpoints.create_checkpoint(root, "base", mode="manual")
+    cp = checkpoints.create_checkpoint(root, "base", mode="manual",
+                                       content_addressed=False)
     plan = checkpoint_gc.plan_checkpoint_gc(root, 0)
     kept_ids = {t.get("id") for t in plan["protected"]
                 if t["kind"] == "manifest"}

@@ -135,9 +135,11 @@ def test_restore_refuses_a_missing_snapshot(tmp_path):
 
 def test_gc_deletes_snapshot_and_removes_index_entry(tmp_path):
     (tmp_path / "a.txt").write_text("v1\n", encoding="utf-8")
-    cp1 = checkpoints.create_checkpoint(tmp_path, "one", mode="manual")
+    cp1 = checkpoints.create_checkpoint(tmp_path, "one", mode="manual",
+                                        content_addressed=False)
     (tmp_path / "a.txt").write_text("v2\n", encoding="utf-8")
-    cp2 = checkpoints.create_checkpoint(tmp_path, "two", mode="manual")
+    cp2 = checkpoints.create_checkpoint(tmp_path, "two", mode="manual",
+                                        content_addressed=False)
     # Move the head back so cp2 is a non-ancestor branch -> eligible for GC.
     checkpoints._set_head(tmp_path, cp1["id"])
 

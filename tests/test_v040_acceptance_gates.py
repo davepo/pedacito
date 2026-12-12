@@ -680,7 +680,8 @@ class TestGate08SensitiveArtifactZeroLeak:
         assert not (set(SENSITIVE) & listing)
         assert {".env.example", "keys/id_rsa.pub", "app.py"} <= listing
 
-        cp = checkpoints.create_checkpoint(root, "gate8", mode="manual")
+        cp = checkpoints.create_checkpoint(root, "gate8", mode="manual",
+                                           content_addressed=False)
         snap = checkpoints.snapshot_dir(root, cp["id"])
         for rel in SENSITIVE:
             assert not (snap / rel).exists(), f"checkpoint leaked {rel}"

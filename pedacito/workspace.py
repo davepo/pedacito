@@ -488,7 +488,12 @@ def prune(root: Path, keep_sessions: int = 0, keep_backups: int = 0,
         if size > log_max_bytes:
             removed["log_bytes"] = size - log_max_bytes
             if not dry_run:
-                data = lp.read_bytes()[-log_max_bytes:]
+                # Bound the tail read: seek to the last `log_max_bytes` instead
+                # of reading the whole (possibly huge) log into memory
+                # (WP-9102.6).
+                with lp.open("rb") as fh:
+                    fh.seek(size - log_max_bytes)
+                    data = fh.read()
                 nl = data.find(b"\n")
                 lp.write_bytes(data[nl + 1:] if nl >= 0 else data)
     return removed
@@ -818,6 +823,23 @@ _IN_PROC_OWNERS: dict[str, set[str]] = {}
 # unlocks so the last owner's release can verify the on-disk lockfile.
 _IN_PROC_TOKENS: dict[str, set[str]] = {}
 
+# Per-root serialization for the cross-process ``run.lock`` claim. Writing
+# ``run.lock`` fsyncs a temp file and, on contention, probes a foreign pid's
+# start time (``/proc`` or ``ps``). None of that may run under
+# ``ProjectLockManager._cond`` (which every root's acquire shares), so the
+# first-owner claim is serialized per root with its own lock instead
+# (WP-9102.6).
+_CLAIM_GUARD = threading.Lock()
+_CLAIM_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _claim_lock_for(key: str) -> threading.Lock:
+    with _CLAIM_GUARD:
+        lock = _CLAIM_LOCKS.get(key)
+        if lock is None:
+            lock = _CLAIM_LOCKS[key] = threading.Lock()
+        return lock
+
 
 def _safe_int(value, default: int = 0) -> int:
     try:
@@ -1009,10 +1031,13 @@ class ProjectLockManager:
         path.parent.mkdir(parents=True, exist_ok=True)
         key = _lock_key(path)
         pid = os.getpid()
+        # `_process_start_time` reads /proc or runs `ps`; it must never run
+        # under `_cond` (WP-9102.6).
         start = _process_start_time(pid)
         tid = threading.get_ident()
         deadline = (None if wait_timeout <= 0
                     else time.monotonic() + float(wait_timeout))
+        first_token: str | None = None
         with self._cond:
             while True:
                 owners = self._owners.get(key, [])
@@ -1040,8 +1065,12 @@ class ProjectLockManager:
                 if not self._conflicts(owners, mode):
                     token = uuid.uuid4().hex
                     if not owners:
-                        self._write_lockfile(path, pid, start, token,
-                                             session_id, mode, key)
+                        # First in-process owner: the cross-process ``run.lock``
+                        # write (fsync + a possible stale-takeover ps/proc
+                        # probe) must not run under `_cond`. Record the token
+                        # and do the claim below.
+                        first_token = token
+                        break
                     owner = LockOwner(pid, start, token, session_id, mode,
                                       time.time())
                     self._owners.setdefault(key, []).append(
@@ -1056,6 +1085,19 @@ class ProjectLockManager:
                 if remaining <= 0:
                     raise ProjectBusy(reason)
                 self._cond.wait(timeout=min(0.05, remaining))
+
+        # First owner: claim the cross-process lockfile OUTSIDE `_cond`,
+        # serialized per root so two racing threads cannot both write run.lock.
+        token = first_token  # type: ignore[assignment]
+        with _claim_lock_for(key):
+            self._write_lockfile(path, pid, start, token, session_id, mode, key)
+            with self._cond:
+                owner = LockOwner(pid, start, token, session_id, mode,
+                                  time.time())
+                self._owners.setdefault(key, []).append(
+                    _InProcOwner(owner, tid))
+                _register_in_process(key, token)
+                return owner
 
     def _find_reentry(self, owners, session_id: str, tid: int):
         for o in owners:
@@ -1140,6 +1182,14 @@ class ProjectLockManager:
                 return
             # `run.lock` already exists: take it over only when genuinely stale.
             holder = _read_lockfile(path)
+            # A racing first-owner claim in THIS process may already have
+            # written run.lock and registered (the per-root claim lock
+            # serializes the write, but a second thread can arrive after the
+            # first registered). When this process already holds the root
+            # in-process, the on-disk lockfile is already ours.
+            if holder is not None and _safe_int(holder.get("pid"), 0) == pid \
+                    and key is not None and _in_process_holds(key):
+                return
             if holder is not None and not _is_stale(holder, pid, key):
                 raise ProjectBusy(
                     f"another pedacito run (pid {holder.get('pid')}) is using "
@@ -1530,19 +1580,36 @@ def atomic_update_text(
     """Atomically read-modify-write a text file, returning the new text.
 
     Serialised against sibling threads (per-path lock) AND other processes
-    (advisory lock on ``<path>.lock``) for the whole read-modify-write."""
+    (advisory lock on ``<path>.lock``) for the whole read-modify-write.
+
+    A no-op fast path (WP-9102.6): when the updater leaves the content
+    unchanged, the file is not rewritten, no temp file is created, and the
+    ``<path>.lock`` file is not touched, so an idempotent caller (e.g. the
+    ``.git/info/exclude`` registration on every ``open_project``) no longer
+    rewrites the file or its mtime.
+    """
     p = Path(path)
+    with _file_lock(p):
+        try:
+            before = _read_text_retry(p)
+        except FileNotFoundError:
+            before = ""
+        new = updater(before)
+        if not isinstance(new, str):
+            raise TypeError("atomic_update_text updater must return a str")
+        if new == before and p.exists():
+            return new
     with _file_lock(p), _advisory_file_lock(p):
         try:
             text = _read_text_retry(p)
         except FileNotFoundError:
             text = ""
-        text = updater(text)
-        if not isinstance(text, str):
+        new = updater(text)
+        if not isinstance(new, str):
             raise TypeError("atomic_update_text updater must return a str")
         p.parent.mkdir(parents=True, exist_ok=True)
-        fileio.write_bytes(p, text.encode("utf-8"))
-        return text
+        fileio.write_bytes(p, new.encode("utf-8"))
+        return new
 
 
 # ------------------------------------------------------- maintenance lifecycle

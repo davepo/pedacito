@@ -18,7 +18,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pedacito import checkpoints, cli, i18n, journal, workspace
+from pedacito import checkpoints, cli, i18n, journal, recovery_store, workspace
 
 
 @pytest.fixture(autouse=True)
@@ -47,7 +47,10 @@ def _candidate(tmp_path, title="fix parser", session="ses_1", *,
     if checkpoint:
         cp = checkpoints.create_checkpoint(
             root, "baseline",
-            wal_id=task.wal_id if checkpoint_wal is None else checkpoint_wal)
+            wal_id=task.wal_id if checkpoint_wal is None else checkpoint_wal,
+            # These recovery-CLI tests exercise the legacy directory-snapshot
+            # integrity path (missing/changed file, symlink escape, ...).
+            content_addressed=False)
         task.append("checkpoint", checkpoint_id=cp["id"], phase=phase)
     source.write_text("modified\n", encoding="utf-8")
     return root, task, cp
@@ -463,14 +466,16 @@ def test_pre_run_copy_failure_records_no_complete_checkpoint(
     root.mkdir()
     (root / "a.py").write_text("a\n", encoding="utf-8")
     (root / "b.py").write_text("b\n", encoding="utf-8")
-    real_copy = checkpoints.fileio.copy_file_atomic
+    real_put = recovery_store.RecoveryStore.put
 
-    def fail_one(src, dest, **kwargs):
-        if Path(src).name == "b.py":
+    def fail_one(self, data, **kwargs):
+        # Inject a disk-full failure for one file's content-addressed store
+        # write (the default snapshot path), mirroring the legacy copy failure.
+        if data == b"b\n":
             raise OSError("disk full")
-        return real_copy(src, dest, **kwargs)
+        return real_put(self, data, **kwargs)
 
-    monkeypatch.setattr(checkpoints.fileio, "copy_file_atomic", fail_one)
+    monkeypatch.setattr(recovery_store.RecoveryStore, "put", fail_one)
     entry = checkpoints.ensure_pre_run_checkpoint(
         root, "pre-run", wal_id=uuid.uuid4().hex)
 
@@ -486,7 +491,8 @@ def test_genuine_empty_snapshot_is_allowed(tmp_path, capsys):
     root.mkdir()
     task = journal.TaskJournal(root, "empty task", session_id="ses_empty")
     task.append("task_start")
-    cp = checkpoints.create_checkpoint(root, "empty", wal_id=task.wal_id)
+    cp = checkpoints.create_checkpoint(root, "empty", wal_id=task.wal_id,
+                                       content_addressed=False)
     assert cp["snapshot_file_count"] == 0
     assert checkpoints.verify_recovery_snapshot(
         root, cp["id"], task.wal_id) == (True, "")
