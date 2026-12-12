@@ -410,3 +410,78 @@ def test_w030_git_commit_rejects_stale_staged_tree(gui):
     proc = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=root,
                           capture_output=True)
     assert proc.returncode != 0
+
+
+def test_w030_git_status_stage_unstage_return_staged_tree_and_conflict_fallback(gui):
+    from pedacito.gui import core
+    root = gui.tmp / "proj"
+    root.mkdir()
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "t@t")
+    _git(root, "config", "user.name", "t")
+    (root / "init.txt").write_text("base\n", encoding="utf-8")
+    _git(root, "add", "init.txt")
+    _git(root, "commit", "-qm", "init")
+
+    (root / "a.txt").write_text("one\n", encoding="utf-8")
+    (root / "b.txt").write_text("two\n", encoding="utf-8")
+    core.STATE.root = root
+    core.STATE.cfg = SimpleNamespace(model="")
+
+    # 1. GET /api/git/status returns exact write-tree even before any file is staged
+    status_code, st = gui.get("/api/git/status")
+    assert status_code == 200 and st["ok"] is True
+    empty_tree = _git(root, "write-tree")
+    assert empty_tree
+    assert st["staged_tree"] == empty_tree
+
+    # 2. POST /api/git/stage returns updated exact write-tree
+    code, staged = gui.post("/api/git/stage", {"paths": ["a.txt"]})
+    assert code == 200 and staged["ok"] is True
+    tree_a = _git(root, "write-tree")
+    assert tree_a != empty_tree
+    assert staged["staged_tree"] == tree_a
+
+    # External drift after /api/git/stage is rejected with 409 (no draft_only call)
+    (root / "extra.txt").write_text("extra\n", encoding="utf-8")
+    _git(root, "add", "extra.txt")
+    code, body = gui.post("/api/git/commit", {
+        "message": "manual commit",
+        "staged_tree": staged["staged_tree"],
+        "branch": staged["branch"],
+    })
+    assert code == 409
+    assert body.get("stale") is True
+
+    # 3. POST /api/git/unstage returns updated exact write-tree (even down to empty index)
+    code, unstaged = gui.post("/api/git/unstage", {"paths": ["a.txt", "extra.txt"]})
+    assert code == 200 and unstaged["ok"] is True
+    assert unstaged["staged_tree"] == empty_tree
+
+    # External drift after unstaging down to empty index is STILL caught with 409
+    _git(root, "add", "b.txt")
+    code, body = gui.post("/api/git/commit", {
+        "message": "manual commit after unstage",
+        "staged_tree": unstaged["staged_tree"],
+        "branch": unstaged["branch"],
+    })
+    assert code == 409
+    assert body.get("stale") is True
+    # Only the initial commit exists; b.txt was not committed
+    assert _git(root, "rev-list", "--count", "HEAD") == "1"
+
+    # 4. Unmerged conflict entries safely fall back staged_tree to ""
+    _git(root, "reset", "-q", "--hard", "HEAD")
+    main_branch = _git(root, "symbolic-ref", "--short", "HEAD")
+    _git(root, "checkout", "-qb", "side")
+    (root / "init.txt").write_text("side\n", encoding="utf-8")
+    _git(root, "commit", "-qam", "side")
+    _git(root, "checkout", "-q", main_branch)
+    (root / "init.txt").write_text("main\n", encoding="utf-8")
+    _git(root, "commit", "-qam", "main")
+    subprocess.run(["git", "merge", "side"], cwd=root, capture_output=True)
+
+    status_code, conflict_st = gui.get("/api/git/status")
+    assert status_code == 200 and conflict_st["ok"] is True
+    assert "init.txt" in conflict_st["conflicts"]
+    assert conflict_st["staged_tree"] == ""

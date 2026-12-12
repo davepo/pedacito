@@ -16,11 +16,18 @@ def _git_status_payload(root: Path) -> dict:
     dirty = bool(parsed["staged"] or parsed["unstaged"]
                  or parsed["untracked"] or parsed["conflicts"])
     findings = gitops.scan_staged_secrets(root)
+    staged_tree = ""
+    if not parsed["conflicts"]:
+        try:
+            staged_tree = _git_write_tree(resolved)
+        except (gitops.GitOpsError, OSError):
+            staged_tree = ""
     return {
         "ok": True,
         "root": str(resolved),
         **parsed,
         "dirty": dirty,
+        "staged_tree": staged_tree,
         "findings": [finding.to_dict() for finding in findings],
         "has_secrets": bool(findings),
     }

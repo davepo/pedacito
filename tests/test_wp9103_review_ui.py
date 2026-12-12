@@ -720,3 +720,151 @@ def test_playwright_w030_git_commit_staged_tree_binding_and_409_drift_refresh(gu
             browser.close()
     unexpected = [e for e in errors if "409 (Conflict)" not in e]
     assert unexpected == [], unexpected
+
+
+@requires_pw
+def test_playwright_w030_manual_message_and_stage_unstage_drift_409_without_draft(gui, tmp_path):
+    import subprocess
+    from playwright.sync_api import sync_playwright
+
+    status, _ = gui.post("/api/settings/setup", {
+        "base_url": "http://127.0.0.1:8080/v1",
+        "model": "demo-model",
+        "vram_gb": "8",
+    })
+    assert status == 200
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=tmp_path, check=True)
+    (tmp_path / "a.txt").write_text("one\n", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("two\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.txt"], cwd=tmp_path, check=True)
+
+    with core.STATE.lock:
+        core.STATE.root = tmp_path
+        core.STATE.cfg = Config(model="")
+
+    commit_requests: list[dict] = []
+    commit_statuses: list[int] = []
+    status_responses: list[dict] = []
+    stage_responses: list[dict] = []
+    unstage_responses: list[dict] = []
+    errors: list[str] = []
+    base = f"http://127.0.0.1:{gui.port}/"
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1360, "height": 860})
+            page.on("pageerror", lambda err: errors.append(f"pageerror: {err}"))
+            page.on(
+                "console",
+                lambda msg: errors.append(f"console: {msg.text}")
+                if msg.type == "error"
+                else None,
+            )
+
+            def _capture_commit(route):
+                raw = route.request.post_data or "{}"
+                try:
+                    commit_requests.append(json.loads(raw))
+                except json.JSONDecodeError:
+                    commit_requests.append({"_raw": raw})
+                resp = route.fetch()
+                commit_statuses.append(resp.status)
+                route.fulfill(response=resp)
+
+            def _capture_git_json(bucket):
+                def _handler(route):
+                    resp = route.fetch()
+                    try:
+                        bucket.append(resp.json())
+                    except Exception:
+                        pass
+                    route.fulfill(response=resp)
+                return _handler
+
+            page.route("**/api/git/commit", _capture_commit)
+            page.route("**/api/git/status", _capture_git_json(status_responses))
+            page.route("**/api/git/stage", _capture_git_json(stage_responses))
+            page.route("**/api/git/unstage", _capture_git_json(unstage_responses))
+
+            page.goto(base, wait_until="domcontentloaded", timeout=15000)
+            page.wait_for_selector("#gitBtn:not([disabled])", state="visible", timeout=15000)
+            page.click("#gitBtn")
+
+            page.wait_for_selector(".git-dialog #gitCommitBtn", state="visible", timeout=10000)
+            assert status_responses and status_responses[-1].get("staged_tree")
+
+            # Gate G2 scenario: type manual commit message WITHOUT clicking Draft message
+            page.locator(".git-dialog textarea").fill("feat: manual commit a.txt")
+
+            # External collaborator stages extra.txt after Git dialog opened
+            (tmp_path / "extra.txt").write_text("unreviewed\n", encoding="utf-8")
+            subprocess.run(["git", "add", "extra.txt"], cwd=tmp_path, check=True)
+
+            page.click("#gitCommitBtn")
+            page.wait_for_selector("#gitDriftBanner", state="visible", timeout=5000)
+
+            assert commit_statuses == [409]
+            assert all(not r.get("draft_only") for r in commit_requests)
+            assert commit_requests[0].get("staged_tree") == status_responses[0]["staged_tree"]
+            assert commit_requests[0].get("branch") == status_responses[0]["branch"]
+
+            # Nothing was committed on 409 (HEAD still unborn; extra.txt NOT committed)
+            head_proc = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=tmp_path, capture_output=True)
+            assert head_proc.returncode != 0
+
+            # Dialog refreshed to show extra.txt while preserving manual message
+            page.wait_for_function(
+                "() => { const dlg = document.querySelector('.git-dialog'); return dlg && dlg.textContent.includes('extra.txt'); }",
+                timeout=5000,
+            )
+            assert page.locator(".git-dialog textarea").input_value() == "feat: manual commit a.txt"
+
+            # Verify Unstage and Stage keep staged_tree updated rather than resetting it to null
+            page.locator('.git-dialog .cp-file[title="extra.txt"] button', has_text="Unstage").click()
+            page.wait_for_function(
+                "() => !!document.querySelector('.git-dialog .cp-file[title=\"extra.txt\"] button') && document.querySelector('.git-dialog .cp-file[title=\"extra.txt\"] button').textContent === 'Stage'",
+                timeout=5000,
+            )
+            assert unstage_responses and unstage_responses[-1].get("staged_tree")
+
+            page.locator('.git-dialog .cp-file[title="b.txt"] button', has_text="Stage").click()
+            page.wait_for_function(
+                "() => !!document.querySelector('.git-dialog .cp-file[title=\"b.txt\"] button') && document.querySelector('.git-dialog .cp-file[title=\"b.txt\"] button').textContent === 'Unstage'",
+                timeout=5000,
+            )
+            assert stage_responses and stage_responses[-1].get("staged_tree")
+            assert stage_responses[-1]["staged_tree"] != unstage_responses[-1]["staged_tree"]
+
+            # External git add after Stage MUST still trigger 409 drift (proving Stage kept staged_tree bound)
+            subprocess.run(["git", "add", "extra.txt"], cwd=tmp_path, check=True)
+            page.click("#gitCommitBtn")
+            page.wait_for_selector("#gitDriftBanner", state="visible", timeout=5000)
+            assert commit_statuses == [409, 409]
+            assert commit_requests[1].get("staged_tree") == stage_responses[-1]["staged_tree"]
+            head_proc2 = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=tmp_path, capture_output=True)
+            assert head_proc2.returncode != 0
+
+            # Unstage extra.txt again and commit only a.txt + b.txt
+            page.locator('.git-dialog .cp-file[title="extra.txt"] button', has_text="Unstage").click()
+            page.wait_for_selector("#gitDriftBanner", state="detached", timeout=5000)
+            page.click("#gitCommitBtn")
+            page.wait_for_function(
+                "() => { const dlg = document.querySelector('.git-dialog'); return dlg && !dlg.querySelector('.cp-file[title=\"a.txt\"]'); }",
+                timeout=5000,
+            )
+            assert commit_statuses == [409, 409, 200]
+            committed_files = subprocess.run(
+                ["git", "ls-tree", "-r", "--name-only", "HEAD"],
+                cwd=tmp_path, capture_output=True, text=True, check=True,
+            ).stdout.splitlines()
+            assert sorted(committed_files) == ["a.txt", "b.txt"]
+            assert "extra.txt" not in committed_files
+            page.close()
+        finally:
+            browser.close()
+    unexpected = [e for e in errors if "409 (Conflict)" not in e]
+    assert unexpected == [], unexpected

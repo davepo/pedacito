@@ -76,11 +76,17 @@ def test_deps_install_async_duplicate_409_status_and_cancel():
 
 
 def test_git_status_drops_unused_diffs_and_hunks(tmp_path):
-    """_git_status_payload only runs `git status --porcelain=v1 -b`, not `git diff`."""
+    """_git_status_payload only runs `git status` + `git write-tree`, never `git diff`."""
     calls: list[tuple] = []
 
     def fake_git(root, *args):
         calls.append(args)
+        if args and args[0] == "write-tree":
+            return SimpleNamespace(
+                returncode=0,
+                stdout="4b825dc642cb6eb9a060e54bf8d69288fbee4904\n",
+                stderr="",
+            )
         return SimpleNamespace(returncode=0, stdout="## main\n M a.py\n", stderr="")
 
     with patch("pedacito.gitops._require_repo", return_value=tmp_path), \
@@ -90,11 +96,12 @@ def test_git_status_drops_unused_diffs_and_hunks(tmp_path):
 
     assert payload["ok"] is True
     assert payload["dirty"] is True
+    assert payload["staged_tree"] == "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
     assert "staged_diff" not in payload
     assert "unstaged_diff" not in payload
     assert "hunks" not in payload
-    assert len(calls) == 1
-    assert calls[0][0] == "status"
+    assert [c[0] for c in calls] == ["status", "write-tree"]
+    assert all(c[0] != "diff" for c in calls)
 
 
 def test_suggest_context_uses_index_files_without_walking(tmp_path):
