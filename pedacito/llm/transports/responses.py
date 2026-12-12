@@ -105,6 +105,7 @@ class _OpenAIResponsesTransportMixin:
                 self.stats["calls"] += 1
         prompt_est = estimate_messages(msgs, self.estimate_tokens)
         t0 = self._begin_native_call(stream, prompt_est)
+        self.stream_tokens_committed = False
         auth_hint = (
             "OpenAI rejected the credentials\n"
             "  - Set your key via OPENAI_API_KEY (or api_key_env), or api_key / "
@@ -118,7 +119,7 @@ class _OpenAIResponsesTransportMixin:
                 with self._active_response_lock:
                     self._active_response = r
                 if self._response_is_sse(r):
-                    return self._run_native_stream(
+                    return self._run_native_stream_resilient(
                         r,
                         parse_stream_fn=transport_openai.parse_sse_stream,
                         stream_cancelled_cls=transport_openai.StreamCancelled,
@@ -127,7 +128,7 @@ class _OpenAIResponsesTransportMixin:
                             d, native=native, prompt_est=prompt_est, t0=t0),
                         native=native, prompt_est=prompt_est, t0=t0,
                         external_cancel=external_cancel, on_stream=on_stream,
-                        provider_name="OpenAI Responses",
+                        provider_name="OpenAI Responses", stream=False,
                         on_parsed_extra=self._record_responses_state)
                 data = r.json()
             finally:
@@ -141,7 +142,7 @@ class _OpenAIResponsesTransportMixin:
         r = self._native_http_post(url, payload, headers, stream=True,
                                    auth_hint=auth_hint,
                                    trip_circuit=trip_circuit)
-        return self._run_native_stream(
+        return self._run_native_stream_resilient(
             r,
             parse_stream_fn=transport_openai.parse_sse_stream,
             stream_cancelled_cls=transport_openai.StreamCancelled,
@@ -150,7 +151,7 @@ class _OpenAIResponsesTransportMixin:
                 d, native=native, prompt_est=prompt_est, t0=t0),
             native=native, prompt_est=prompt_est, t0=t0,
             external_cancel=external_cancel, on_stream=on_stream,
-            provider_name="OpenAI Responses",
+            provider_name="OpenAI Responses", stream=True,
             on_parsed_extra=self._record_responses_state)
 
     def _consume_openai_responses_data(self, data: dict, *, native: bool,

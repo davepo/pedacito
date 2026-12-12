@@ -1,4 +1,6 @@
 """Streaming, timing, and retry helpers."""
+import json
+import math
 import re
 import sys
 import time
@@ -351,40 +353,319 @@ class _StreamLoopGuard:
                 return True
         return False
 
-def _retry_after(response) -> float | None:
-    """Seconds from a `Retry-After` header, clamped.
+_DURATION_FULL_RE = re.compile(
+    r"(?:\d+(?:\.\d+)?\s*(?:ms|us|µs|ns|[hms])\s*)+",
+    re.IGNORECASE,
+)
+_DURATION_PART_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(ms|us|µs|ns|[hms])",
+    re.IGNORECASE,
+)
+_DURATION_UNIT_SECONDS = {
+    "ns": 1e-9,
+    "us": 1e-6,
+    "µs": 1e-6,
+    "ms": 1e-3,
+    "s": 1.0,
+    "m": 60.0,
+    "h": 3600.0,
+}
+_MAX_COOLDOWN_SECONDS = 86400.0
 
-    Parses both the delta-seconds form (``"3"``) and the HTTP-date form
-    (``"Wed, 21 Oct 2015 07:28:00 GMT"``); an unparseable or absent value
-    returns None."""
+
+def _normalize_now_utc(now_utc: datetime | None = None,
+                       now: float | datetime | None = None) -> datetime:
+    if now_utc is not None:
+        dt = now_utc
+    elif now is not None:
+        if isinstance(now, datetime):
+            dt = now
+        elif isinstance(now, (int, float)) and not isinstance(now, bool):
+            val = float(now)
+            if math.isfinite(val):
+                return datetime.fromtimestamp(val, tz=timezone.utc)
+            dt = datetime.now(timezone.utc)
+        else:
+            dt = datetime.now(timezone.utc)
+    else:
+        dt = datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _parse_duration_seconds(value) -> float | None:
+    """Parse Go/protobuf duration strings (``"6s"``, ``"1m30s"``, ``"250ms"``)
+    or protobuf Duration dicts into non-negative seconds, or None if invalid."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, dict):
+        secs = value.get("seconds")
+        nanos = value.get("nanos", 0)
+        try:
+            s_val = float(secs or 0)
+            n_val = float(nanos or 0) / 1e9
+        except (TypeError, ValueError):
+            return None
+        total = s_val + n_val
+        if not math.isfinite(total) or total < 0:
+            return None
+        return min(total, _MAX_COOLDOWN_SECONDS)
+    text = str(value).strip()
+    if not text or not _DURATION_FULL_RE.fullmatch(text):
+        return None
+    total = 0.0
+    for num_str, unit in _DURATION_PART_RE.findall(text):
+        try:
+            num = float(num_str)
+        except ValueError:
+            return None
+        mult = _DURATION_UNIT_SECONDS.get(unit.lower())
+        if mult is None or not math.isfinite(num) or num < 0:
+            return None
+        total += num * mult
+    if not math.isfinite(total) or total < 0:
+        return None
+    return min(total, _MAX_COOLDOWN_SECONDS)
+
+
+def _parse_iso8601_utc(value, *, now_utc: datetime | None = None,
+                       now: float | datetime | None = None) -> float | None:
+    """Parse an ISO-8601 timestamp into non-negative seconds from ``now``."""
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text or "-" not in text or ":" not in text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
     try:
-        raw = (getattr(response, "headers", None) or {}).get("Retry-After")
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    ref = _normalize_now_utc(now_utc=now_utc, now=now)
+    return max(0.0, min((dt - ref).total_seconds(), _MAX_COOLDOWN_SECONDS))
+
+
+def _parse_reset_value(value, *, now_utc: datetime | None = None,
+                       now: float | datetime | None = None) -> float | None:
+    """Parse a provider reset header value (duration, delta/epoch seconds,
+    ISO-8601 UTC timestamp, or RFC HTTP-date) into non-negative seconds."""
+    if value is None or isinstance(value, bool):
+        return None
+    dur = _parse_duration_seconds(value)
+    if dur is not None:
+        return dur
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+    except ValueError:
+        num = None
+    if num is not None:
+        if not math.isfinite(num) or num < 0:
+            return None
+        ref = _normalize_now_utc(now_utc=now_utc, now=now)
+        if num >= 1_000_000_000_000.0:
+            return max(0.0, min((num / 1000.0) - ref.timestamp(),
+                                _MAX_COOLDOWN_SECONDS))
+        if num >= 1_000_000_000.0:
+            return max(0.0, min(num - ref.timestamp(), _MAX_COOLDOWN_SECONDS))
+        return min(num, _MAX_COOLDOWN_SECONDS)
+    iso = _parse_iso8601_utc(text, now_utc=now_utc, now=now)
+    if iso is not None:
+        return iso
+    return parse_retry_after(text, now_utc=_normalize_now_utc(now_utc=now_utc, now=now))
+
+
+def _lower_headers(response) -> dict[str, str]:
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return {}
+    try:
+        items = headers.items()
     except (TypeError, AttributeError):
-        raw = None
-    if raw is None:
+        return {}
+    out: dict[str, str] = {}
+    for k, v in items:
+        if k is not None and v is not None:
+            out[str(k).strip().lower()] = str(v)
+    return out
+
+
+def _parse_gemini_retry_delay(body) -> float | None:
+    """Extract ``error.details[].retryDelay`` from a Gemini JSON error body."""
+    if body is None:
         return None
-    parsed = parse_retry_after(raw)
-    if parsed is None:
+    data = body
+    if isinstance(data, bytes):
+        data = data.decode("utf-8", "replace")
+    if isinstance(data, str):
+        text = data.strip()
+        if not text or text[0] not in ("{", "["):
+            return None
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict) and "error" in item:
+                data = item
+                break
+        else:
+            return None
+    if not isinstance(data, dict):
         return None
-    return min(parsed, 120.0)
+    err = data.get("error")
+    if not isinstance(err, dict):
+        return None
+    details = err.get("details")
+    if not isinstance(details, list):
+        return None
+    for entry in details:
+        if not isinstance(entry, dict):
+            continue
+        raw = entry.get("retryDelay")
+        if raw is None:
+            raw = entry.get("retry_delay")
+        if raw is None:
+            continue
+        parsed = _parse_duration_seconds(raw)
+        if parsed is None and not isinstance(raw, dict):
+            parsed = parse_retry_after(raw)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _pick_header_bucket_delay(hdrs: dict[str, str],
+                              pairs: tuple[tuple[str, str], ...],
+                              *, now_dt: datetime) -> float | None:
+    exhausted: list[float] = []
+    available: list[float] = []
+    for reset_key, rem_key in pairs:
+        raw_reset = hdrs.get(reset_key)
+        if raw_reset is None:
+            continue
+        parsed = _parse_reset_value(raw_reset, now_utc=now_dt)
+        if parsed is None:
+            continue
+        available.append(parsed)
+        raw_rem = hdrs.get(rem_key)
+        if raw_rem is not None:
+            try:
+                if int(str(raw_rem).strip()) <= 0:
+                    exhausted.append(parsed)
+            except (TypeError, ValueError):
+                pass
+    if exhausted:
+        return max(exhausted)
+    if available:
+        return max(available)
+    return None
+
+
+def parse_provider_reset(response=None, *, body=None,
+                         now: float | datetime | None = None,
+                         now_utc: datetime | None = None) -> float | None:
+    """Parse raw server cooldown seconds from response headers and JSON body.
+
+    Inspects (in order), without applying the 120s inline retry cap:
+    1. Standard ``Retry-After`` (delta-seconds or RFC HTTP-date, case-insensitive).
+    2. Anthropic ``anthropic-ratelimit-tokens-reset`` /
+       ``anthropic-ratelimit-requests-reset`` (ISO-8601 UTC timestamps).
+    3. OpenAI / DeepSeek / OpenRouter / Groq ``x-ratelimit-reset-requests``,
+       ``x-ratelimit-reset-tokens``, and ``x-ratelimit-reset`` (durations
+       such as ``"6s"``, ``"1m30s"``, ``"250ms"``, or Unix epoch seconds).
+    4. Gemini JSON body ``error.details[].retryDelay`` (e.g. ``"37s"``).
+    """
+    now_dt = _normalize_now_utc(now_utc=now_utc, now=now)
+    hdrs = _lower_headers(response) if response is not None else {}
+
+    if "retry-after" in hdrs:
+        parsed = parse_retry_after(hdrs["retry-after"], now_utc=now_dt)
+        if parsed is not None:
+            return parsed
+
+    anthropic_delay = _pick_header_bucket_delay(
+        hdrs,
+        (
+            ("anthropic-ratelimit-tokens-reset", "anthropic-ratelimit-tokens-remaining"),
+            ("anthropic-ratelimit-requests-reset", "anthropic-ratelimit-requests-remaining"),
+            ("anthropic-ratelimit-input-tokens-reset", "anthropic-ratelimit-input-tokens-remaining"),
+            ("anthropic-ratelimit-output-tokens-reset", "anthropic-ratelimit-output-tokens-remaining"),
+        ),
+        now_dt=now_dt,
+    )
+    if anthropic_delay is not None:
+        return anthropic_delay
+
+    openai_delay = _pick_header_bucket_delay(
+        hdrs,
+        (
+            ("x-ratelimit-reset-requests", "x-ratelimit-remaining-requests"),
+            ("x-ratelimit-reset-tokens", "x-ratelimit-remaining-tokens"),
+            ("x-ratelimit-reset", "x-ratelimit-remaining"),
+        ),
+        now_dt=now_dt,
+    )
+    if openai_delay is not None:
+        return openai_delay
+
+    inspect_body = body
+    if inspect_body is None and response is not None:
+        raw_text = getattr(response, "text", None)
+        if isinstance(raw_text, str):
+            inspect_body = raw_text
+    return _parse_gemini_retry_delay(inspect_body)
+
+
+def raw_retry_after(response, body=None, *,
+                    now: float | datetime | None = None,
+                    now_utc: datetime | None = None) -> float | None:
+    """Return raw parsed server cooldown seconds without the 120s inline cap."""
+    return parse_provider_reset(response, body=body, now=now, now_utc=now_utc)
+
+
+def _retry_after(response, body=None, *,
+                 now: float | datetime | None = None,
+                 now_utc: datetime | None = None) -> float | None:
+    """Raw server cooldown seconds from response headers/body (unclamped).
+
+    Parses ``Retry-After`` (delta-seconds or HTTP-date), provider rate-limit
+    reset headers (OpenAI/DeepSeek/OpenRouter/Groq durations/epochs,
+    Anthropic ISO-8601 UTC timestamps), and Gemini ``error.details[].retryDelay``.
+    Does NOT clamp to ``_MAX_INLINE_RATE_WAIT`` (120s), preserving 300s / 1h+
+    cooldowns for pause-vs-inline decisions."""
+    return raw_retry_after(response, body=body, now=now, now_utc=now_utc)
+
 
 def parse_retry_after(value, *, now_utc: datetime | None = None) -> float | None:
     """Parse a ``Retry-After`` value into a non-negative delay in seconds.
 
-    Accepts the delta-seconds form (an integer/float string) and the HTTP-date
-    form (RFC 1123, as produced by ``email.utils``). Returns None for a blank
-    or unparseable value; an HTTP-date in the past yields 0.0.
+    Accepts the delta-seconds form (a non-negative integer/float string) and
+    the HTTP-date form (RFC 1123, as produced by ``email.utils``). Returns None
+    for a blank, negative, non-finite, or unparseable value; an HTTP-date in
+    the past yields 0.0.
     """
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     text = str(value).strip()
     if not text:
         return None
-    # Delta-seconds form first: a bare numeric string.
+    # Delta-seconds form first: a bare non-negative finite numeric string.
     try:
-        return max(0.0, min(float(text), 86400.0))
+        num = float(text)
     except ValueError:
-        pass
+        num = None
+    if num is not None:
+        if not math.isfinite(num) or num < 0:
+            return None
+        return min(num, _MAX_COOLDOWN_SECONDS)
     # HTTP-date form.
     try:
         date = parsedate_to_datetime(text)
@@ -394,41 +675,42 @@ def parse_retry_after(value, *, now_utc: datetime | None = None) -> float | None
         return None
     if date.tzinfo is None:
         date = date.replace(tzinfo=timezone.utc)
-    now = now_utc if now_utc is not None else datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    return max(0.0, min((date - now).total_seconds(), 86400.0))
+    now = _normalize_now_utc(now_utc=now_utc)
+    return max(0.0, min((date - now).total_seconds(), _MAX_COOLDOWN_SECONDS))
+
 
 @dataclass(frozen=True)
 class RetryPolicy:
-    """Bounded exponential backoff with ``Retry-After`` (delta or HTTP-date).
+    """Bounded exponential backoff with ``Retry-After`` (delta, HTTP-date, or
+    provider reset format).
 
     Frozen, so a policy is a small, shareable, hashable value object. A
-    ``Retry-After`` value from the server is honoured as a floor; otherwise the
-    delay is ``base_s * 2**(attempt-1)`` (plus rng jitter) capped at ``cap_s``.
-    ``sleep`` applies the delay cancellably, clamped to a remaining deadline.
+    server-supplied ``retry_after`` value is returned truthfully without
+    clamping to ``cap_s`` so callers can distinguish short inline waits from
+    long pauses; otherwise the delay is ``base_s * 2**(attempt-1)`` (plus rng
+    jitter) capped at ``cap_s``. ``sleep`` applies the delay cancellably,
+    clamped to a remaining deadline.
     """
 
     max_attempts: int = 5
     base_s: float = 2.0
     cap_s: float = 120.0
 
-    def retry_delay(self, attempt: int, retry_after: str | None, *,
-                    now_utc: datetime | None = None, rng=None) -> float:
+    def retry_delay(self, attempt: int, retry_after: str | float | int | None, *,
+                    now_utc: datetime | None = None,
+                    now: float | datetime | None = None, rng=None) -> float:
         """Delay in seconds before the next attempt (1-based `attempt`).
 
-        ``retry_after`` is the raw ``Retry-After`` header (delta-seconds or
-        HTTP-date); when present and parseable it is the whole delay (clamped
-        to ``cap_s``). Otherwise an exponential backoff with bounded jitter is
-        returned. ``rng`` must expose ``uniform(a, b)`` (``random.Random`` or a
-        deterministic fake); a missing rng skips jitter for full determinism.
+        ``retry_after`` is the raw server reset value (delta-seconds, HTTP-date,
+        duration string, or ISO-8601 UTC timestamp); when present and parseable
+        it is returned truthfully (NOT clamped to ``cap_s``). Otherwise an
+        exponential backoff with bounded jitter capped at ``cap_s`` is returned.
         """
         cap = max(0.0, float(self.cap_s or 0.0))
-        if retry_after:
-            server = parse_retry_after(retry_after, now_utc=now_utc)
+        if retry_after is not None and retry_after != "":
+            server = _parse_reset_value(retry_after, now_utc=now_utc, now=now)
             if server is not None:
-                return min(max(0.0, float(server)), cap) if cap else \
-                    max(0.0, float(server))
+                return max(0.0, float(server))
         backoff = float(self.base_s or 0.0) * (2 ** max(0, int(attempt) - 1))
         delay = min(backoff, cap) if cap else backoff
         if rng is not None:
@@ -486,4 +768,4 @@ def dedupe_stream_chunks(chunks, seen_ids=None):
         new.append((key, text))
     return new, seen
 
-__all__ = ['CallTiming', 'RetryPolicy', '_MAX_STREAM_DUP_BLOCKS', '_MAX_STREAM_TOOL_OPENS', '_NATIVE_TOOL_OPEN_RE', '_STREAM_BLOCK_DONE_RE', '_STREAM_BLOCK_MIN_CHARS', '_STREAM_BLOCK_WINDOW', '_STREAM_LIVE_BUFFER', '_STREAM_REPEAT_CHECK_CHARS', '_STREAM_REPEAT_MIN_CYCLE', '_STREAM_REPEAT_MIN_TIMES', '_STREAM_REPEAT_WINDOW', '_STREAM_SPECIAL_STOP_ANY_RE', '_STREAM_SPECIAL_STOP_RUN_RE', '_STREAM_SPECIAL_STOP_TAIL_RE', '_STREAM_SPECIAL_STOP_TOKENS', '_STREAM_SPECIAL_STOP_WINDOW', '_STREAM_THINK_CLOSE', '_STREAM_THINK_CLOSE_RE', '_STREAM_THINK_MAX_TAG', '_STREAM_THINK_OPEN', '_STREAM_THINK_OPEN_RE', '_STREAM_THINK_TAGS', '_StreamLoopGuard', '_StreamThinkSplitter', '_repeat_run', '_retry_after', 'dedupe_stream_chunks', 'parse_retry_after', 'strip_trailing_stop_token_spam', 'timing_record']
+__all__ = ['CallTiming', 'RetryPolicy', '_MAX_STREAM_DUP_BLOCKS', '_MAX_STREAM_TOOL_OPENS', '_NATIVE_TOOL_OPEN_RE', '_STREAM_BLOCK_DONE_RE', '_STREAM_BLOCK_MIN_CHARS', '_STREAM_BLOCK_WINDOW', '_STREAM_LIVE_BUFFER', '_STREAM_REPEAT_CHECK_CHARS', '_STREAM_REPEAT_MIN_CYCLE', '_STREAM_REPEAT_MIN_TIMES', '_STREAM_REPEAT_WINDOW', '_STREAM_SPECIAL_STOP_ANY_RE', '_STREAM_SPECIAL_STOP_RUN_RE', '_STREAM_SPECIAL_STOP_TAIL_RE', '_STREAM_SPECIAL_STOP_TOKENS', '_STREAM_SPECIAL_STOP_WINDOW', '_STREAM_THINK_CLOSE', '_STREAM_THINK_CLOSE_RE', '_STREAM_THINK_MAX_TAG', '_STREAM_THINK_OPEN', '_STREAM_THINK_OPEN_RE', '_STREAM_THINK_TAGS', '_StreamLoopGuard', '_StreamThinkSplitter', '_repeat_run', '_retry_after', 'dedupe_stream_chunks', 'parse_provider_reset', 'parse_retry_after', 'raw_retry_after', 'strip_trailing_stop_token_spam', 'timing_record']
