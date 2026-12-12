@@ -151,6 +151,7 @@ export function CampaignCockpit(container) {
                 goal.value = '';
                 st.campaignId = j.campaign_id;
                 PDC.toast(tt('plan_done', { id: j.campaign_id }, 'Plan saved as ' + j.campaign_id + '. Approve it before running.'));
+                if (j.protected_branch && j.branch_warning) PDC.toast(j.branch_warning);
                 load();
               } else PDC.toast((j && j.detail) || tt('error', null, 'Campaign action failed.'), true);
             });
@@ -184,9 +185,26 @@ export function CampaignCockpit(container) {
     const out = [];
     out.push(PDC.h('div', { class: 'campaign-head' },
       PDC.h('strong', { text: c.campaign_id }), ' ', statusBadge(c.status),
-      PDC.h('span', { class: 'muted small-text', text: ' \u00B7 ' + (c.is_git ? tt('git', null, 'git') : tt('nogit', null, 'non-git')) + ' \u00B7 ' + (c.use_worktrees ? tt('worktrees', null, 'worktrees') : tt('overlay', null, 'serial overlay')) }),
+      PDC.h('span', { class: 'muted small-text', text: ' \u00B7 ' + (c.is_git ? tt('git', null, 'git') : tt('nogit', null, 'non-git'))
+        + (c.is_git && c.current_branch ? ' (' + c.current_branch + ')' : '')
+        + ' \u00B7 ' + (c.use_worktrees ? tt('worktrees', null, 'worktrees') : tt('overlay', null, 'serial overlay'))
+        + (c.planner_profile ? ' \u00B7 ' + tt('planner', null, 'Planner') + ': ' + c.planner_profile : '') }),
       PDC.h('div', { class: 'muted small-text', text: c.goal || '' }),
       PDC.h('div', { class: 'muted small-text', text: tt('live', null, 'live \u00B7 refreshes every few seconds') })));
+
+    const isProtectedBranch = !!(c.is_git && c.use_worktrees && (c.protected_branch || ['main', 'master'].includes(c.current_branch)));
+    if (isProtectedBranch) {
+      const targetBranch = c.suggested_branch || ('campaign/' + c.campaign_id);
+      out.push(PDC.h('div', { class: 'note-box campaign-branch-guide', role: 'status' },
+        PDC.h('div', { text: tt('protected_branch_title', { branch: c.current_branch || 'main' },
+          'Protected branch "' + (c.current_branch || 'main') + '" active') }),
+        PDC.h('div', { class: 'small-text', text: tt('protected_branch_body', { branch: c.current_branch || 'main', target: targetBranch },
+          'Worktree campaigns refuse to merge into protected branch "' + (c.current_branch || 'main') + '". Create and switch to "' + targetBranch + '" before running.') }),
+        PDC.h('div', { class: 'ws-tools' },
+          PDC.h('button', { class: 'small primary', text: tt('create_branch_btn', { branch: targetBranch }, 'Create & checkout ' + targetBranch),
+            onclick: () => call('/api/git/branch', { name: targetBranch, checkout: true },
+              tt('done_branch', { branch: targetBranch }, 'Switched to branch ' + targetBranch + '.')) }))));
+    }
 
     if (st.takeover || c.takeover_wp_id) {
       const wp = st.takeover && st.takeover.wp_id ? st.takeover.wp_id : c.takeover_wp_id;
@@ -243,13 +261,14 @@ export function CampaignCockpit(container) {
     const deps = wp.dependencies || [];
     const locks = wp.mutex_groups || [];
     const leases = wp.leases || [];
+    const workerProfile = wp.assigned_profile || wp.worker_profile || wp.profile || wp.profile_tier || '-';
     return PDC.h('div', { class: 'campaign-wp' + (wp.wp_id === st.selected ? ' on' : ''), 'data-wp': wp.wp_id },
       PDC.h('button', { class: 'campaign-wp-head ghost', 'aria-pressed': wp.wp_id === st.selected ? 'true' : 'false',
         onclick: () => { st.selected = wp.wp_id === st.selected ? '' : wp.wp_id; draw(); } },
         PDC.h('strong', { text: wp.wp_id }), ' ', statusBadge(wp.status),
         wp.title ? PDC.h('span', { class: 'muted small-text', text: ' ' + wp.title }) : null),
       PDC.h('div', { class: 'campaign-chips' },
-        chip(tt('profile', null, 'Profile') + ': ' + (wp.profile_tier || '-')),
+        chip(tt('profile', null, 'Profile') + ': ' + workerProfile),
         deps.length ? chip(tt('deps', null, 'Depends on') + ': ' + deps.join(', ')) : null,
         locks.map((g) => chip('\u26BF ' + g, 'warn')),
         leases.length ? leases.map((l) => chip(tt('lease', null, 'Lease') + ': ' + (l.model_id || '?'), 'info')) : chip(tt('no_lease', null, 'no lease'), 'muted'),
@@ -265,25 +284,29 @@ export function CampaignCockpit(container) {
     const links = wp.links || {};
     const actions = [
       PDC.h('button', { class: 'small', text: tt('act_steer', null, 'Steer'), onclick: () => {
-        const note = window.prompt(tt('steer_prompt', { wp: wid }, 'Steering note for ' + wid), wp.steer_note || '');
-        if (note && note.trim()) call('/api/campaign/steer', { campaign_id: cid, wp_id: wid, note: note.trim() }, tt('done_steer', null, 'Steering note saved.'));
+        PDC.prompt(tt('steer_prompt', { wp: wid }, 'Steering note for ' + wid), wp.steer_note || '').then((note) => {
+          if (note && note.trim()) call('/api/campaign/steer', { campaign_id: cid, wp_id: wid, note: note.trim() }, tt('done_steer', null, 'Steering note saved.'));
+        });
       } }),
       PDC.h('button', { class: 'small', text: tt('act_reassign', null, 'Reassign Profile'), onclick: () => {
-        const profile = window.prompt(tt('reassign_prompt', { wp: wid }, 'Worker profile for ' + wid), wp.profile_tier || '');
-        if (profile && profile.trim()) call('/api/campaign/reassign', { campaign_id: cid, wp_id: wid, profile: profile.trim() }, tt('done_reassign', null, 'Profile reassigned.'));
+        PDC.prompt(tt('reassign_prompt', { wp: wid }, 'Worker profile for ' + wid), wp.profile_tier || '').then((profile) => {
+          if (profile && profile.trim()) call('/api/campaign/reassign', { campaign_id: cid, wp_id: wid, profile: profile.trim() }, tt('done_reassign', null, 'Profile reassigned.'));
+        });
       } }),
       wp.status === 'gated' ? PDC.h('button', { class: 'small primary', text: tt('act_gate_approve', null, 'Approve Gate'),
         onclick: () => call('/api/campaign/gate', { campaign_id: cid, wp_id: wid, decision: 'approve' }, tt('done_gate', null, 'Gate approved.')) }) : null,
       wp.status === 'gated' ? PDC.h('button', { class: 'small danger', text: tt('act_gate_reject', null, 'Reject Gate'),
         onclick: () => {
-          const reason = window.prompt(tt('reject_prompt', { wp: wid }, 'Why reject the gate on ' + wid + '? (optional)'), '');
-          if (reason === null) return;
-          call('/api/campaign/gate', { campaign_id: cid, wp_id: wid, decision: 'reject', reason: reason }, tt('done_gate_reject', null, 'Gate rejected.'));
+          PDC.prompt(tt('reject_prompt', { wp: wid }, 'Why reject the gate on ' + wid + '? (optional)'), '').then((reason) => {
+            if (reason === null) return;
+            call('/api/campaign/gate', { campaign_id: cid, wp_id: wid, decision: 'reject', reason: reason }, tt('done_gate_reject', null, 'Gate rejected.'));
+          });
         } }) : null,
       wp.checkpoint_id ? PDC.h('button', { class: 'small danger', text: tt('act_restore', null, 'Restore Checkpoint'),
         onclick: () => {
-          if (!window.confirm(tt('restore_confirm', { wp: wid }, 'Restore the workspace to the checkpoint taken before ' + wid + ' ran? Files changed since then are overwritten.'))) return;
-          call('/api/campaign/restore', { campaign_id: cid, wp_id: wid }, tt('done_restore', null, 'Workspace restored.'));
+          PDC.confirm(tt('restore_confirm', { wp: wid }, 'Restore the workspace to the checkpoint taken before ' + wid + ' ran? Files changed since then are overwritten.'), tt('act_restore', null, 'Restore Checkpoint'), true).then((ok) => {
+            if (ok) call('/api/campaign/restore', { campaign_id: cid, wp_id: wid }, tt('done_restore', null, 'Workspace restored.'));
+          });
         } }) : null,
       PDC.h('button', { class: 'small primary', text: tt('act_takeover', null, 'Take Over Manually'),
         onclick: () => takeover(cid, wid) }),

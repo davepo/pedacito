@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import copy
 import difflib
+import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -22,6 +24,7 @@ from .. import llm as llm_mod
 from .. import loop
 from .. import memory as memory_mod
 from .. import modelcard
+from .. import personas as personas_mod
 from .. import plan as plan_mod
 from .. import processes
 from .. import profiles as profiles_mod
@@ -40,15 +43,15 @@ from .. import workspace
 from .. import agent as agent_mod
 from . import common as _tui_common
 from .common import sr_rows
-from .common import _FILES_LIMIT, _MAP_FILE_LIMIT, _MAP_SYMBOL_KINDS, _MAP_SYMBOL_LIMIT, _SWAP_ARROW, _active_label, _as_int, _meter, _safe_glyph
+from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _FILES_LIMIT, _MAP_FILE_LIMIT, _MAP_SYMBOL_KINDS, _MAP_SYMBOL_LIMIT, _SWAP_ARROW, _active_label, _as_int, _meter, _safe_glyph
 
 if "/create-skill" not in _tui_common._SLASH_COMMANDS:
     _tui_common._SLASH_COMMANDS.append("/create-skill")
-for _chat_cmd in ("/ask", "/how", "/chat-mode"):
+for _chat_cmd in ("/ask", "/how", "/chat-mode", "/resume", "/copy", "/auth",
+                  "/ignore", "/bell", "/think-view"):
     if _chat_cmd not in _tui_common._SLASH_COMMANDS:
         _tui_common._SLASH_COMMANDS.append(_chat_cmd)
 for _prefix, _completion in (("/as", "/ask "),
-                             ("/ch", "/chat-mode "),
                              ("/ho", "/how ")):
     _tui_common._TAB_PREFIX.setdefault(_prefix, _completion)
 
@@ -68,6 +71,7 @@ Pedacito TUI commands
   /goal <condition>         continuous /goal loop: iterate until the condition
                             holds, with deterministic gates and a bounded budget
   /plan [GOAL|execute]      review a diffable plan, or execute the reviewed plan
+  /plan clear               archive and remove the active plan (U-05)
   /ask QUESTION             read-only Q&A about the code (no edits)
   /chat-mode [MODE]         unified composer mode: auto-route (default), ask,
                             task, auto or plan; shown as the status-bar pill
@@ -106,7 +110,8 @@ Pedacito TUI commands
   /theme high-contrast [on|off]  WCAG AAA contrast for any theme (GUI + TUI)
                             (shared with the GUI Theme Manager)
   /lang [en|es]             switch interface language (F3 toggles EN/ES)
-  /picard [on|off]          toggle Captain Picard Mode ('Make it so.')
+  /persona [ID|list|default]
+                            switch Persona Pack (alias: /picard [on|off])
   /image PROMPT [--out FILE] [--size WxH]
                             generate an image with the configured image profile
   /voice [status|WAV]       report the local voice backend (bare /voice too)
@@ -177,6 +182,16 @@ Pedacito TUI commands
   /clone [TURN]             copy a session's lineage up to TURN into a new id
   /rewind TURN              restore the workspace + transcript to TURN
                             (lockstep with its checkpoint)
+  /resume [ID]              load a stored session into the transcript and
+                            continue from its distilled summary
+  /copy [code]              copy the last assistant reply (or its last code
+                            block) to the clipboard (OSC 52 + OS fallback)
+  /auth [list|delete ID]    manage named credential slots via the OS keyring
+                            (secrets are never printed)
+  /ignore [list|add PATTERN|remove PATTERN|include PATH]
+                            manage .pedacitoignore and reindex the scope
+  /bell [on|off]            terminal attention bell on long-run finish and
+                            permission prompts (on by default)
   /run [CMD]                run the detected entrypoint or CMD, show output
   /fix                      send the last /run crash traceback into a repair
                             task
@@ -272,6 +287,13 @@ Comandos de Pedacito TUI
   /goal <condición>         ciclo continuo /goal: iterar hasta que la condición
                             se cumpla, con puertas deterministas y presupuesto
   /plan [OBJETIVO|execute]  revisar el diff del plan o ejecutar el plan revisado
+  /plan clear               archivar y eliminar el plan activo (U-05)
+  /ask PREGUNTA             preguntas y respuestas de solo lectura sobre el
+                            código (sin ediciones)
+  /chat-mode [MODO]         modo del compositor unificado: auto-route (por
+                            defecto), ask, task, auto o plan; mostrado en la píldora
+  /how PREGUNTA             superposición de ayuda efímera (CLI/GUI/ajustes);
+                            /how reabre, /how clear; nunca entra en la transcripción
   /consolidate /compact     compactar el contexto y guardar un traspaso
   /profile [NOMBRE]         listar perfiles o cambiar a NOMBRE
   /profiles                 listar todos los perfiles configurados
@@ -290,14 +312,21 @@ Comandos de Pedacito TUI
                             (alias /exec-mode; sin argumento muestra el modo
                             activo y el resuelto)
   /servers                  VRAM/RAM en vivo y estado de servidores locales
+  /servers pin|unpin SERVER [MODELO]
+                            fijar/liberar un modelo Lemonade cargado; la
+                            expulsión LRU omite modelos fijados (otros servidores: sin efecto)
   /unload [SERVIDOR]        descargar modelos del servidor local
   /creative [on|off|auto]   modo diseño/creativo para cambios de interfaz
   /theme [NOMBRE]           listar temas de color o cambiar a NOMBRE
   /theme high-contrast [on|off]  contraste WCAG AAA para cualquier tema (GUI + TUI)
   /lang [en|es]             cambiar idioma de la interfaz (F3 alterna EN/ES)
-  /picard [on|off]          activar o desactivar el Modo Capitán Picard ('Hágalo así.')
+  /persona [ID|list|default]
+                            cambiar paquete de persona (alias: /picard [on|off] — 'Hágalo así.')
   /image PROMPT [--out ARCHIVO] [--size WxH]
                             generar una imagen con el perfil de imagen configurado
+  /voice [status|WAV]       informa del backend de voz local (también /voice solo)
+                            o transcribe un WAV local con un backend offline;
+                            /voice help muestra el uso
   /attach [RUTA|list|clear] adjuntar una imagen (PNG/JPEG/WebP/GIF, <=10 MB, máx 4)
                             a la próxima tarea, listar adjuntas o limpiarlas
                             (también detecta @ruta/imagen.png en el prompt)
@@ -321,6 +350,8 @@ Comandos de Pedacito TUI
   /rules [list|set|clear]   ver o editar .pedacito/rules.md
   /security [ack|gitignore] escanear secretos o archivos .env expuestos
   /diff                     estado de git y diff del árbol de trabajo
+  /diff pane|live|off       panel de diff en vivo a pantalla completa (ancho >= 100)
+  /btw PREGUNTA             pregunta lateral efímera; /btw reabre, /btw clear
   /git [status|stage RUTA|unstage RUTA|commit [MSG]|branch NOMBRE]
                             git local guiado: preparar, escanear secretos y
                             confirmar (nunca hace push) o crear una rama
@@ -350,6 +381,16 @@ Comandos de Pedacito TUI
   /clone [TURNO]            copiar el linaje de una sesión hasta TURNO en un id nuevo
   /rewind TURNO             restaurar el espacio de trabajo y la transcripción
                             hasta TURNO (en sincronía con su checkpoint)
+  /resume [ID]              cargar una sesión guardada en la transcripción y
+                            continuar desde su resumen destilado
+  /copy [code]              copiar la última respuesta del asistente (o su
+                            último bloque de código) al portapapeles (OSC 52 + SO)
+  /auth [list|delete ID]    administrar credenciales con nombre vía llavero del
+                            SO (nunca se muestran los secretos)
+  /ignore [list|add PATRÓN|remove PATRÓN|include RUTA]
+                            administrar .pedacitoignore y reindexar el alcance
+  /bell [on|off]            campana de atención del terminal al finalizar una
+                            ejecución larga y en permisos (activada por defecto)
   /run [CMD]                ejecutar el punto de entrada detectado o CMD
   /fix                      enviar el último error de /run para repararlo
   /update [run]             buscar actualizaciones en PyPI y actualizar
@@ -372,7 +413,7 @@ Comandos de Pedacito TUI
 
 Enter: enviar | PgUp/PgDn/Rueda: desplazar | Up/Down: historial | Tab: completar
 F2: ratón | F3: [en|ES] | Shift+Tab: Plan/Código | Esc/End: final | Ctrl+C: cancelar | /help | /quit
-El texto normal es una tarea: se ejecuta en el ciclo gather/edit/verify.
+El texto normal se enruta automáticamente (Ask/Task/Auto/Plan) salvo que /chat-mode fije un modo.
 Web: https://www.pedacito.dev · Contact: contact@pedacito.dev"""
 
 
@@ -529,10 +570,69 @@ class CommandsMixin:
         self._append(message, "system")
         self._dirty = True
 
+    def _persona_command(self, arg: str) -> None:
+        """`/persona [id|list|default]`: inspect or switch Persona Packs live."""
+        raw = str(arg or "").strip()
+        low = raw.lower()
+        active_id = personas_mod.effective_pack_id(self.cfg)
+        packs = personas_mod.list_persona_packs(lang=self.lang)
+        if low in ("", "list", "ls"):
+            self._append(i18n.t("tui.persona.header", lang=self.lang), "system")
+            mark_def = "*" if active_id == personas_mod.DEFAULT_PACK_ID else " "
+            def_name = i18n.t("settings.persona_pack.default", lang=self.lang)
+            self._append(f"  {mark_def} default — {def_name}", "system")
+            for pack in packs:
+                pid = pack["id"]
+                mark = "*" if pid == active_id else " "
+                tagline = pack.get("tagline") or ""
+                suffix = f" — {tagline}" if tagline else ""
+                self._append(f"  {mark} {pid} ({pack.get('name', pid)}){suffix}", "system")
+            return
+        if low in ("default", "off", "none", "reset", "false", "0"):
+            self.cfg.persona_pack = personas_mod.DEFAULT_PACK_ID
+            self.cfg.picard_mode = False
+            try:
+                self.cfg.sources["persona_pack"] = "tui /persona"
+                self.cfg.sources["picard_mode"] = "tui /persona"
+            except Exception:
+                pass
+            self._append(i18n.t("tui.persona.off", lang=self.lang), "system")
+            self._dirty = True
+            return
+        try:
+            clean_id = personas_mod.validate_persona_pack_id(low, allow_default=False)
+            pack_obj = personas_mod.load_persona_pack(clean_id)
+        except personas_mod.PersonaPackError:
+            available = ", ".join([personas_mod.DEFAULT_PACK_ID, *(p["id"] for p in packs)])
+            self._append(
+                i18n.t("tui.persona.unknown", lang=self.lang, id=raw, available=available),
+                "error",
+            )
+            return
+        assert pack_obj is not None
+        self.cfg.persona_pack = pack_obj.id
+        self.cfg.picard_mode = (pack_obj.id == "the_captain")
+        try:
+            self.cfg.sources["persona_pack"] = "tui /persona"
+            self.cfg.sources["picard_mode"] = "tui /persona"
+        except Exception:
+            pass
+        self._append(
+            i18n.t(
+                "tui.persona.set",
+                lang=self.lang,
+                id=pack_obj.id,
+                name=pack_obj.localized_name(self.lang),
+                action=pack_obj.label("action", pack_obj.localized_name(self.lang), lang=self.lang),
+            ),
+            "system",
+        )
+        self._dirty = True
+
     def _picard_command(self, arg: str) -> None:
-        """`/picard [on|off]`: toggle Captain Picard Mode live."""
+        """`/picard [on|off]`: alias for `/persona the_captain` / `/persona default`."""
         raw = str(arg or "").strip().lower()
-        cur = bool(getattr(self.cfg, "picard_mode", False))
+        cur = (personas_mod.effective_pack_id(self.cfg) == "the_captain")
         if raw in ("", "toggle"):
             nxt = not cur
         elif raw in ("on", "true", "yes", "1", "engage"):
@@ -540,24 +640,14 @@ class CommandsMixin:
         elif raw in ("off", "false", "no", "0"):
             nxt = False
         else:
-            self._append(i18n.t("tui.picard.usage", lang=self.lang), "error")
+            self._append(i18n.t("tui.persona.usage", lang=self.lang), "error")
             return
-        self.cfg.picard_mode = nxt
+        self._persona_command("the_captain" if nxt else "default")
         try:
+            self.cfg.sources["persona_pack"] = "tui /picard"
             self.cfg.sources["picard_mode"] = "tui /picard"
         except Exception:
             pass
-        if nxt:
-            self._append(
-                i18n.t("tui.picard.on", lang=self.lang),
-                "system",
-            )
-        else:
-            self._append(
-                i18n.t("tui.picard.off", lang=self.lang),
-                "system",
-            )
-        self._dirty = True
 
     def _a11y_command(self, arg: str) -> None:
         """`/a11y [on|off|status]`: toggle the screen-reader linear output."""
@@ -579,6 +669,25 @@ class CommandsMixin:
             return
         self.screen_reader = enable
         self.color = self._color_requested and not enable
+        if enable and self.interactive and self._terminal_ready:
+            # TUI-05: cleanly leave the alternate screen and restore cooked
+            # echo mode before switching to linear output, so typed input is
+            # visible again and [STATUS] lines do not overwrite a frozen frame.
+            try:
+                self._write(_ALT_SCREEN_OFF)
+                self._restore_raw_mode()
+                self._terminal_ready = False
+            except Exception:
+                pass
+        elif not enable and self.interactive and not self._terminal_ready:
+            try:
+                self._enter_raw_mode()
+                self._terminal_ready = True
+                self._write(_ALT_SCREEN_ON)
+                if self.mouse_sgr:
+                    self._write(_MOUSE_SGR_ON)
+            except Exception:
+                pass
         if enable:
             # Only output produced from now on is announced linearly.
             self._headless_sent = len(self.transcript)
@@ -1083,39 +1192,45 @@ class CommandsMixin:
             i18n.t("tui.image.generating", lang=self.lang, prompt=prompt[:80]),
             "system",
         )
-        holder = self._run_in_worker(lambda: imagegen.generate_image(
-            self.cfg, prompt,
-            output_path=out,
-            size=size,
-            steps=steps,
-            cfg_scale=cfg_scale,
-            seed=seed,
-            negative_prompt=negative,
-            profile=profile,
-            root=self.root,
-        ))
-        err = holder.get("error")
-        if err is not None:
-            if not isinstance(err, KeyboardInterrupt):
-                self._append(
-                    i18n.t("tui.image.error", lang=self.lang, message=str(err)),
-                    "error",
-                )
-            return
-        res = holder.get("result") or {}
-        rel = str(res.get("rel_path") or res.get("path") or "")
-        dims = (f"{res['width']}x{res['height']}"
-                if res.get("width") and res.get("height")
-                else str(res.get("format") or ""))
-        elapsed = f"{float(res.get('elapsed_s') or 0.0):.2f}s"
-        model = str(res.get("model") or "")
-        self._append(
-            i18n.t("tui.image.saved", lang=self.lang,
-                   path=rel, dims=dims, elapsed=elapsed, model=model),
-            "receipt",
-        )
-        if rel and rel not in self.modified:
-            self.modified.append(rel)
+        def work():
+            return imagegen.generate_image(
+                self.cfg, prompt,
+                output_path=out,
+                size=size,
+                steps=steps,
+                cfg_scale=cfg_scale,
+                seed=seed,
+                negative_prompt=negative,
+                profile=profile,
+                root=self.root,
+            )
+
+        def on_done(holder):
+            err = holder.get("error")
+            if err is not None:
+                if not isinstance(err, KeyboardInterrupt):
+                    self._append(
+                        i18n.t("tui.image.error", lang=self.lang,
+                               message=str(err)),
+                        "error",
+                    )
+                return
+            res = holder.get("result") or {}
+            rel = str(res.get("rel_path") or res.get("path") or "")
+            dims = (f"{res['width']}x{res['height']}"
+                    if res.get("width") and res.get("height")
+                    else str(res.get("format") or ""))
+            elapsed = f"{float(res.get('elapsed_s') or 0.0):.2f}s"
+            model = str(res.get("model") or "")
+            self._append(
+                i18n.t("tui.image.saved", lang=self.lang,
+                       path=rel, dims=dims, elapsed=elapsed, model=model),
+                "receipt",
+            )
+            if rel and rel not in self.modified:
+                self.modified.append(rel)
+
+        self._dispatch_task(work, on_done)
 
     # --- unified chat routing (WP-8007) ------------------------------------
     def _chat_mode_command(self, arg: str = "") -> None:
@@ -1231,6 +1346,10 @@ class CommandsMixin:
         if not question:
             self._append("Usage: /ask QUESTION", "error")
             return
+        # TUI-03: stream live tokens by default; `--no-stream` opts out.
+        no_stream = bool(re.search(r"(?:^|\s)--no-stream(?:\s|$)", question))
+        if no_stream:
+            question = re.sub(r"\s*--no-stream\b", "", question).strip()
         self._last_route = "ask"
         try:
             self.cfg._last_intent_route = "ask"
@@ -1241,33 +1360,37 @@ class CommandsMixin:
         client, agent, idx = self._ensure_backend()
         self._sync_pins()
         self._append(f"\u00bb {'/plan' if plan else '/ask'} {question}", "user")
+        self._mirror_turn("user", question)
         if not self._security_outbound_guard(question):
             self._redraw(force=True)
             return
         self._refresh_warmup(client)
 
         def work():
-            return explain_mod.answer(agent, question, verbose=False)
+            return explain_mod.answer(agent, question, verbose=False,
+                                      stream=not no_stream)
 
-        holder = self._run_in_worker(work)
-        error = holder.get("error")
-        if error is not None:
-            cancelled = (isinstance(error, llm_mod.LLMError)
-                         and getattr(error, "kind", "") == "cancelled")
-            if not isinstance(error, KeyboardInterrupt) and not cancelled:
-                self._append(f"ERROR: {error}", "error")
-            elif cancelled:
-                self._append("stopped by user (the session stays open)",
-                             "system")
-        else:
-            answer = str(holder.get("result") or "").strip()
-            if not answer:
-                answer = "The model finished without returning an answer."
-            self._append(answer, "assistant")
-        self._security_notice()
-        self._report_run_telemetry(holder)
-        self._sync_telemetry()
-        self._redraw(force=True)
+        def on_done(holder):
+            error = holder.get("error")
+            if error is not None:
+                cancelled = (isinstance(error, llm_mod.LLMError)
+                             and getattr(error, "kind", "") == "cancelled")
+                if not isinstance(error, KeyboardInterrupt) and not cancelled:
+                    self._append(f"ERROR: {error}", "error")
+                elif cancelled:
+                    self._append("stopped by user (the session stays open)",
+                                 "system")
+            else:
+                answer = str(holder.get("result") or "").strip()
+                if not answer:
+                    answer = "The model finished without returning an answer."
+                self._append(answer, "assistant")
+            self._security_notice()
+            self._report_run_telemetry(holder)
+            self._sync_telemetry()
+            self._redraw(force=True)
+
+        self._dispatch_task(work, on_done)
 
     # --- tasks -------------------------------------------------------------
     def run_task(self, task: str) -> None:
@@ -1291,6 +1414,7 @@ class CommandsMixin:
                          "user")
         else:
             self._append(f"\u00bb {task}", "user")
+        self._mirror_turn("user", task)
         if not self._security_outbound_guard(task):
             self._redraw(force=True)
             return
@@ -1325,30 +1449,32 @@ class CommandsMixin:
                                  apply=self.apply,
                                  images=run_images or None)
 
-        holder = self._run_in_worker(work)
-        error = holder.get("error")
-        if error is not None:
-            if isinstance(error, KeyboardInterrupt):
-                pass
-            elif isinstance(error, llm_mod.LLMError) \
-                    and getattr(error, "kind", "") == "cancelled":
-                self._append("stopped by user (the session stays open)",
-                             "system")
-            elif isinstance(error, llm_mod.LLMError):
-                self._append(f"ERROR: {error}", "error")
-            else:
-                self._append(f"ERROR: {type(error).__name__}: {error}",
-                             "error")
+        def on_done(holder):
+            error = holder.get("error")
+            if error is not None:
+                if isinstance(error, KeyboardInterrupt):
+                    pass
+                elif isinstance(error, llm_mod.LLMError) \
+                        and getattr(error, "kind", "") == "cancelled":
+                    self._append("stopped by user (the session stays open)",
+                                 "system")
+                elif isinstance(error, llm_mod.LLMError):
+                    self._append(f"ERROR: {error}", "error")
+                else:
+                    self._append(f"ERROR: {type(error).__name__}: {error}",
+                                 "error")
+                self._security_notice()
+                self._report_run_telemetry(holder)
+                self._redraw(force=True)
+                return
+            self._record_result(task, holder.get("result"))
+            self.refresh_diff_pane()
             self._security_notice()
             self._report_run_telemetry(holder)
             self._redraw(force=True)
-            return
-        self._record_result(task, holder.get("result"))
-        self.refresh_diff_pane()
-        self._security_notice()
-        self._report_run_telemetry(holder)
-        self._redraw(force=True)
-        self._drain_prompt_queue()
+            self._drain_prompt_queue()
+
+        self._dispatch_task(work, on_done)
 
     def _auto_with_nudge(self, goal: str) -> None:
         """`/auto`: recommend single-pass Task mode for one-pass edits first.
@@ -1375,10 +1501,11 @@ class CommandsMixin:
                          "for one pass)", "system")
             self.run_auto(goal)
             return
-        picard_confirm = i18n.t("picard.confirm", lang=self.lang)
+        cue = personas_mod.persona_label(
+            self.cfg, "permission_cue", "", lang=self.lang)
         question = (
-            f"Run as a single-pass Task instead? \u2014 {picard_confirm} [Y/n]:"
-            if bool(getattr(self.cfg, "picard_mode", False))
+            f"Run as a single-pass Task instead? \u2014 {cue} [Y/n]:"
+            if cue
             else "Run as a single-pass Task instead? [Y/n]:"
         )
         self._set_banner(question)
@@ -1413,6 +1540,7 @@ class CommandsMixin:
         self._sync_pins()
         plan_path = self._plan_path()
         self._append(f"\u00bb /auto {goal}", "user")
+        self._mirror_turn("user", goal)
         if not self._security_outbound_guard(goal):
             self._redraw(force=True)
             return
@@ -1459,28 +1587,30 @@ class CommandsMixin:
                 stop_on_fail=True, auto_install=cfg.auto_install_deps,
                 goal=goal)
 
-        holder = self._run_in_worker(work)
-        error = holder.get("error")
-        if error is not None:
-            cancelled = (isinstance(error, llm_mod.LLMError)
-                         and getattr(error, "kind", "") == "cancelled")
-            if not isinstance(error, KeyboardInterrupt) and not cancelled:
-                self._append(f"ERROR: {error}", "error")
-            elif cancelled:
-                self._append("stopped by user (the session stays open)",
-                             "system")
-        else:
-            result = holder.get("result")
-            if isinstance(result, int):
-                self._append(f"auto finished with exit code {result}",
-                             "system")
-            self._append("auto loop finished", "system")
-        self._security_notice()
-        self._report_run_telemetry(holder)
-        self._sync_telemetry()
-        self._redraw(force=True)
-        if error is None:
-            self._drain_prompt_queue()
+        def on_done(holder):
+            error = holder.get("error")
+            if error is not None:
+                cancelled = (isinstance(error, llm_mod.LLMError)
+                             and getattr(error, "kind", "") == "cancelled")
+                if not isinstance(error, KeyboardInterrupt) and not cancelled:
+                    self._append(f"ERROR: {error}", "error")
+                elif cancelled:
+                    self._append("stopped by user (the session stays open)",
+                                 "system")
+            else:
+                result = holder.get("result")
+                if isinstance(result, int):
+                    self._append(f"auto finished with exit code {result}",
+                                 "system")
+                self._append("auto loop finished", "system")
+            self._security_notice()
+            self._report_run_telemetry(holder)
+            self._sync_telemetry()
+            self._redraw(force=True)
+            if error is None:
+                self._drain_prompt_queue()
+
+        self._dispatch_task(work, on_done)
 
     def run_goal(self, arg: str) -> None:
         """`/goal <condition>`: continuous loop with deterministic gates and a
@@ -1538,6 +1668,7 @@ class CommandsMixin:
         client, agent, idx = self._ensure_backend()
         cfg = self.cfg
         self._append(f"\u00bb /goal {condition}", "user")
+        self._mirror_turn("user", condition)
         if not self._security_outbound_guard(condition):
             self._redraw(force=True)
             return
@@ -1553,22 +1684,24 @@ class CommandsMixin:
             )
             return goal_loop.run_goal_loop(self.root, cfg, client, idx, spec)
 
-        holder = self._run_in_worker(work)
-        error = holder.get("error")
-        if error is not None:
-            self._append(f"ERROR: {error}", "error")
-        else:
-            result = holder.get("result")
-            if result is not None:
-                verb = "met" if result.met else result.stop_reason
-                self._append(
-                    f"goal: {verb} after {len(result.iterations)} iteration(s), "
-                    f"${result.total_cost_usd:.4f}, {result.total_elapsed_s:.1f}s",
-                    "system")
-        self._security_notice()
-        self._report_run_telemetry(holder)
-        self._sync_telemetry()
-        self._redraw(force=True)
+        def on_done(holder):
+            error = holder.get("error")
+            if error is not None:
+                self._append(f"ERROR: {error}", "error")
+            else:
+                result = holder.get("result")
+                if result is not None:
+                    verb = "met" if result.met else result.stop_reason
+                    self._append(
+                        f"goal: {verb} after {len(result.iterations)} iteration(s), "
+                        f"${result.total_cost_usd:.4f}, {result.total_elapsed_s:.1f}s",
+                        "system")
+            self._security_notice()
+            self._report_run_telemetry(holder)
+            self._sync_telemetry()
+            self._redraw(force=True)
+
+        self._dispatch_task(work, on_done)
 
     def run_new(self, arg: str) -> None:
         """`/new DIR PROMPT`: scaffold a brand-new project, switching this
@@ -1665,47 +1798,50 @@ class CommandsMixin:
                 auto_install=cfg.auto_install_deps,
                 log_command="command: tui new")
 
-        holder = self._run_in_worker(work)
-        error = holder.get("error")
-        if error is not None:
-            cancelled = (isinstance(error, llm_mod.LLMError)
-                         and getattr(error, "kind", "") == "cancelled")
-            if not isinstance(error, KeyboardInterrupt) and not cancelled:
-                self._append(f"ERROR: {error}", "error")
-            elif cancelled:
-                self._append("stopped by user (the session stays open)",
-                             "system")
-        else:
-            code = holder.get("result")
-            if code == 0:
-                self._append(f"Project created at {target}.", "system")
+        def on_done(holder):
+            error = holder.get("error")
+            if error is not None:
+                cancelled = (isinstance(error, llm_mod.LLMError)
+                             and getattr(error, "kind", "") == "cancelled")
+                if not isinstance(error, KeyboardInterrupt) and not cancelled:
+                    self._append(f"ERROR: {error}", "error")
+                elif cancelled:
+                    self._append("stopped by user (the session stays open)",
+                                 "system")
             else:
-                self._append(f"new finished with exit code {code}", "error")
-        # Bring the session's index in line with what the scaffold wrote so
-        # the next plain-text task sees every new file (the same refresh the
-        # GUI runs after a New build).
-        try:
-            from types import SimpleNamespace
-            from .. import cli as cli_mod
-            base = index_mod.Index.load(target)
-            if base is None:
-                base = self.idx if self.idx is not None \
-                    else index_mod.Index(target, [])
-            self.idx = cli_mod._refresh(
-                base, SimpleNamespace(paths=[str(target)]), cfg, target,
-                verbose=False)
-        except (SystemExit, Exception):
-            pass
-        self.agent = None
-        self._security_notice()
-        self._report_run_telemetry(holder)
-        self._sync_telemetry()
-        self._redraw(force=True)
+                code = holder.get("result")
+                if code == 0:
+                    self._append(f"Project created at {target}.", "system")
+                else:
+                    self._append(f"new finished with exit code {code}", "error")
+            # Bring the session's index in line with what the scaffold wrote so
+            # the next plain-text task sees every new file (the same refresh the
+            # GUI runs after a New build).
+            try:
+                from types import SimpleNamespace
+                from .. import cli as cli_mod
+                base = index_mod.Index.load(target)
+                if base is None:
+                    base = self.idx if self.idx is not None \
+                        else index_mod.Index(target, [])
+                self.idx = cli_mod._refresh(
+                    base, SimpleNamespace(paths=[str(target)]), cfg, target,
+                    verbose=False)
+            except (SystemExit, Exception):
+                pass
+            self.agent = None
+            self._security_notice()
+            self._report_run_telemetry(holder)
+            self._sync_telemetry()
+            self._redraw(force=True)
+
+        self._dispatch_task(work, on_done)
 
     def show_plan(self, goal: str = "") -> None:
         goal = " ".join(str(goal or "").split())
         if goal:
             self._append(f"\u00bb /plan {goal}", "user")
+            self._mirror_turn("user", goal)
             previous_mode = str(getattr(self.cfg, "permission_mode", "ask")
                                 or "ask")
             self._set_plan_mode(True)
@@ -1803,6 +1939,30 @@ class CommandsMixin:
                       or "ask").lower() != "plan"
         self._set_plan_mode(enabled)
 
+    def _clear_plan(self) -> None:
+        """`/plan clear`: archive and remove the active plan (U-05)."""
+        path = self._plan_path()
+        try:
+            result = plan_mod.clear_plan(self.root, path, archive=True)
+        except Exception as exc:
+            self._append(i18n.t("tui.plan.clear_failed", lang=self.lang,
+                                error=exc), "error")
+            return
+        self._active_plan_path = None
+        if not result.get("cleared"):
+            self._append(i18n.t("tui.plan.clear_missing", lang=self.lang,
+                                path=path), "system")
+            return
+        if result.get("archived"):
+            self._append(i18n.t("tui.plan.cleared_archived", lang=self.lang,
+                                path=path, archive=result["archived"]),
+                         "receipt")
+        else:
+            self._append(i18n.t("tui.plan.cleared", lang=self.lang,
+                                path=path), "receipt")
+        self._dirty = True
+        self._redraw(force=True)
+
     def _execute_plan(self) -> None:
         path = self._plan_path()
         if not path.is_file():
@@ -1829,15 +1989,17 @@ class CommandsMixin:
                 goal=loop.read_plan_goal(path),
             )
 
-        holder = self._run_in_worker(work)
-        error = holder.get("error")
-        if error is not None:
-            self._append(f"ERROR: {error}", "error")
-        else:
-            self._append(i18n.t("tui.plan.execute_done", lang=self.lang,
-                                code=holder.get("result")), "system")
-        self._sync_telemetry()
-        self._redraw(force=True)
+        def on_done(holder):
+            error = holder.get("error")
+            if error is not None:
+                self._append(f"ERROR: {error}", "error")
+            else:
+                self._append(i18n.t("tui.plan.execute_done", lang=self.lang,
+                                    code=holder.get("result")), "system")
+            self._sync_telemetry()
+            self._redraw(force=True)
+
+        self._dispatch_task(work, on_done)
 
     # --- project views -----------------------------------------------------
     def _index_for_view(self):
@@ -1934,7 +2096,7 @@ class CommandsMixin:
         if not text:
             return not self._quit
         if text.lower() in ("quit", "exit", "q"):
-            self._quit = True
+            self._request_quit()
             self._append(i18n.t("tui.goodbye", lang=self.lang), "system")
             return False
         if text.startswith("/"):
@@ -1961,7 +2123,7 @@ class CommandsMixin:
         self._append(f"\u00bb {line}", "user")
 
         if cmd in ("quit", "exit", "q"):
-            self._quit = True
+            self._request_quit()
             self._append(i18n.t("tui.goodbye", lang=self.lang), "system")
             return
         if cmd in ("help", "h", "?"):
@@ -1978,6 +2140,9 @@ class CommandsMixin:
             return
         if cmd == "lang":
             self._lang_command(arg)
+            return
+        if cmd == "persona":
+            self._persona_command(arg)
             return
         if cmd == "picard":
             self._picard_command(arg)
@@ -2044,6 +2209,8 @@ class CommandsMixin:
         if cmd == "plan":
             if arg.strip().lower() == "execute":
                 self._execute_plan()
+            elif arg.strip().lower() == "clear":
+                self._clear_plan()
             else:
                 self.show_plan(arg)
             return
@@ -2115,6 +2282,25 @@ class CommandsMixin:
         if cmd == "voice":
             self._voice(arg)
             return
+        if cmd == "copy":
+            self._copy_command(arg)
+            return
+        if cmd == "auth":
+            self._auth_command(arg)
+            return
+        if cmd == "ignore":
+            self._ignore_command(arg)
+            return
+        if cmd == "bell":
+            self._bell_command(arg)
+            return
+        if cmd == "think-view":
+            self._live_reasoning_expanded = not bool(
+                getattr(self, "_live_reasoning_expanded", False))
+            self._append("reasoning view: "
+                         + ("expanded" if self._live_reasoning_expanded
+                            else "collapsed"), "system")
+            return
         if cmd == "skill":
             self._skill(arg)
             return
@@ -2161,6 +2347,9 @@ class CommandsMixin:
             return
         if cmd == "rewind":
             self._rewind(arg)
+            return
+        if cmd == "resume":
+            self._resume(arg)
             return
         if cmd == "worktree":
             self._worktree(arg)
@@ -2450,9 +2639,10 @@ class CommandsMixin:
         except Exception:
             pass
         # Even a telemetry-less session (headless, no client yet) must show the
-        # meter drop immediately after compaction.
+        # meter drop immediately after compaction. Only the CURRENT context
+        # estimate moves; the cumulative `session_prompt_tokens` is preserved
+        # (ARCH-27: /compact must not reset the session-wide prompt total).
         self._event_prompt = int(result["after_tokens"])
-        self._event_session_prompt = int(result["after_tokens"])
         self._context_override = int(result["after_tokens"])
         self._append(
             f"consolidated: ~{result['before_tokens']:,} -> "
@@ -2509,9 +2699,100 @@ class CommandsMixin:
                      "system")
         self._dirty = True
 
+    def _profile_is_image(self, name: str) -> bool:
+        """True when profile `name` is an image generator (no chat surface).
+
+        Such a profile must never be a Ctrl+P/Ctrl+L target: switching the
+        coding model to an image-only endpoint would leave the session unable
+        to answer. Detection is best-effort and never raises.
+        """
+        try:
+            body = (getattr(self.cfg, "profiles", None) or {}).get(name) or {}
+            modality = str(body.get("modality") or "").strip()
+            model = str(body.get("model") or "")
+            from .. import imagegen
+            if modality or model:
+                return bool(imagegen.is_image_model(
+                    model, modality=modality or None))
+            from .. import modelcard
+            from .. import roles as roles_mod
+            card = roles_mod._profile_card(self.cfg, name)
+            return bool(modelcard._card_is_image(card or {}))
+        except Exception:
+            return False
+
+    def _endpoint_is_strictly_local(self, base: str) -> bool:
+        """Host-first locality for the Ctrl+P guard (B-38/H5-36).
+
+        `config._endpoint_is_local(base, provider)` trusts an explicit local
+        provider label, so a hosted profile that inherits the config's
+        `provider = "lemonade"` while pointing at `api.deepseek.com` would look
+        local. For the cycle/badge safety check a named public host is hosted
+        regardless of that label; loopback/LAN IPs and `*.local` names stay
+        local, and a single-label intranet hostname is treated as local.
+        """
+        base = str(base or "").strip()
+        if not base:
+            return True
+        try:
+            import ipaddress
+
+            from ..config import _LOCAL_HOSTS, _endpoint_is_local, _hostname
+            host = _hostname(base)
+            if not host or host in _LOCAL_HOSTS or host.endswith(".local"):
+                return True
+            try:
+                addr = ipaddress.ip_address(host)
+            except ValueError:
+                addr = None
+            if addr is not None:
+                return bool(_endpoint_is_local(base, ""))
+            return "." not in host
+        except Exception:
+            return True
+
+    def _profile_is_local(self, name: str) -> bool:
+        """True when profile `name` points at a local/self-hosted endpoint.
+
+        A profile that names no `base_url` is treated as local/eligible: the
+        cycle cannot know it is hosted, and callers such as the profile-cycle
+        tests use bare profile dicts. Only an explicit non-local URL is
+        excluded (B-38/H5-36 local-only guard).
+        """
+        try:
+            body = (getattr(self.cfg, "profiles", None) or {}).get(name) or {}
+            base = str(body.get("base_url") or "").strip()
+            if not base:
+                return True
+            return self._endpoint_is_strictly_local(base)
+        except Exception:
+            return True
+
+    def _current_target_is_local(self) -> bool:
+        """Whether the ACTIVE target is local (profile URL, else config URL)."""
+        try:
+            active = str(getattr(self.cfg, "active_profile", "") or "")
+            body = (getattr(self.cfg, "profiles", None) or {}).get(active) or {}
+            base = str(body.get("base_url")
+                       or getattr(self.cfg, "base_url", "") or "").strip()
+            if not base:
+                return True
+            return self._endpoint_is_strictly_local(base)
+        except Exception:
+            return True
+
     def _cycle_profile(self, delta: int) -> None:
-        """Cycle configured profiles only at safe turn boundaries."""
-        if bool(getattr(self, "_busy", False) or getattr(self, "_running", False)):
+        """Cycle configured profiles only at safe turn boundaries (TUI-04:
+        gated on `_task_running`, not the session-lifetime `_running`).
+
+        B-38/H5-36: while `auto_route_allow_hosted` is off and the session is
+        on a local target, the cycle candidate list is local chat profiles
+        only. One keypress can therefore never silently land on a paid hosted
+        API (or an image-only profile). An explicit `/profile <name>` still
+        switches anywhere on purpose.
+        """
+        if bool(getattr(self, "_task_running", False)
+                or getattr(self, "_busy", False)):
             self._append("Cannot switch model mid-run; wait for turn to finish.",
                          "system")
             self._dirty = True
@@ -2520,6 +2801,18 @@ class CommandsMixin:
         if not profiles:
             self._append("No configured profiles to cycle.", "system")
             return
+        allow_hosted = bool(getattr(self.cfg, "auto_route_allow_hosted", False))
+        if not allow_hosted and self._current_target_is_local():
+            eligible = [name for name in profiles
+                        if self._profile_is_local(name)
+                        and not self._profile_is_image(name)]
+            if not eligible:
+                self._append("No local chat profiles to cycle; hosted routing "
+                             "is off (set auto_route_allow_hosted = true to "
+                             "include them).", "system")
+                self._dirty = True
+                return
+            profiles = eligible
         active = str(getattr(self.cfg, "active_profile", "") or "")
         if active in profiles:
             index = profiles.index(active)
@@ -3009,26 +3302,28 @@ class CommandsMixin:
             return arena_mod.run_arena_comparison(self.root, prompt,
                                                   spec_a, spec_b, self.cfg)
 
-        holder = self._run_in_worker(work)
-        error = holder.get("error")
-        if error is not None:
-            if isinstance(error, KeyboardInterrupt):
-                pass
-            elif isinstance(error, arena_mod.ArenaError):
-                self._append(f"arena: {error}", "error")
-            else:
-                self._append(f"ERROR: {type(error).__name__}: {error}",
-                             "error")
+        def on_done(holder):
+            error = holder.get("error")
+            if error is not None:
+                if isinstance(error, KeyboardInterrupt):
+                    pass
+                elif isinstance(error, arena_mod.ArenaError):
+                    self._append(f"arena: {error}", "error")
+                else:
+                    self._append(f"ERROR: {type(error).__name__}: {error}",
+                                 "error")
+                self._report_run_telemetry(holder)
+                self._redraw(force=True)
+                return
+            state = holder.get("result") or {}
+            self._last_arena_id = str(state.get("arena_id") or "")
+            self._append(self._arena_scorecard(state), "system")
+            self._append("Apply a winner with /arena apply a  or  /arena apply b",
+                         "system")
             self._report_run_telemetry(holder)
             self._redraw(force=True)
-            return
-        state = holder.get("result") or {}
-        self._last_arena_id = str(state.get("arena_id") or "")
-        self._append(self._arena_scorecard(state), "system")
-        self._append("Apply a winner with /arena apply a  or  /arena apply b",
-                     "system")
-        self._report_run_telemetry(holder)
-        self._redraw(force=True)
+
+        self._dispatch_task(work, on_done)
 
     def _arena_apply(self, arg: str) -> None:
         from .. import arena as arena_mod
@@ -4268,6 +4563,8 @@ class CommandsMixin:
                          "system")
         if result.get("safety_id"):
             self._append(f"  safety snapshot: {result['safety_id']}", "system")
+        # F-02: the restored tree must be what the next turn indexes.
+        self._refresh_index_after_rewind()
 
     def _tools_command(self, arg: str) -> None:
         """/tools [TASK]: the same availability view as `pedacito tools`,
@@ -4302,6 +4599,8 @@ class CommandsMixin:
             if result.get("safety_id"):
                 self._append(f"  safety snapshot: {result['safety_id']}",
                              "system")
+            # F-02: the restored tree must be what the next turn indexes.
+            self._refresh_index_after_rewind()
             return
         # BUG-019: a git-HEAD move or a workspace clobber refused the workspace
         # undo. Show the reason and hint clearly instead of silently falling
@@ -4378,7 +4677,7 @@ class CommandsMixin:
                         lines.append(store.render_tree(record.session_id,
                                                        ascii_only=True))
                 else:
-                    latest = store.latest_session()
+                    latest = self._active_store_session(store)
                     if latest is not None:
                         lines.append(store.render_tree(latest.session_id,
                                                        ascii_only=True))
@@ -4408,7 +4707,7 @@ class CommandsMixin:
         create_wt = bool(getattr(self.cfg, "session_worktree_per_branch", False))
         try:
             with session_store.SessionStore(self.root) as store:
-                latest = store.latest_session()
+                latest = self._active_store_session(store)
                 if latest is None:
                     self._append("fork: no sessions recorded yet.", "system")
                     return
@@ -4429,7 +4728,7 @@ class CommandsMixin:
         name = str(arg or "").strip()
         try:
             with session_store.SessionStore(self.root) as store:
-                latest = store.latest_session()
+                latest = self._active_store_session(store)
                 if latest is None:
                     self._append("branch: no sessions recorded yet.", "system")
                     return
@@ -4461,7 +4760,7 @@ class CommandsMixin:
         turn_id = str(arg or "").strip()
         try:
             with session_store.SessionStore(self.root) as store:
-                latest = store.latest_session()
+                latest = self._active_store_session(store)
                 if latest is None:
                     self._append("clone: no sessions recorded yet.", "system")
                     return
@@ -4471,6 +4770,32 @@ class CommandsMixin:
         except Exception as exc:
             self._append(f"clone: {exc}", "error")
 
+    def _resume(self, arg: str) -> None:
+        """`/resume [ID]`: load a stored session's turns into the live
+        transcript and continue from its distilled summary (F-02)."""
+        from .. import session_store
+        sid = str(arg or "").strip()
+        try:
+            with session_store.SessionStore(self.root) as store:
+                if sid:
+                    sess = store.get_session(sid)
+                else:
+                    sess = self._active_store_session(store)
+                if sess is None:
+                    self._append("resume: no sessions recorded yet.", "system")
+                    return
+                sid = sess.session_id
+        except Exception as exc:
+            self._append(f"resume: {exc}", "error")
+            return
+        self._save_session_ui()
+        self._active_session_id = sid
+        self._session_ui_state.setdefault(sid, {})["title"] = sess.title or sid
+        self._load_session_into_transcript(sid)
+        self._append(f"resumed session {sid} ({sess.title or 'untitled'})",
+                     "system")
+        self._dirty = True
+
     def _rewind(self, arg: str) -> None:
         from .. import session_store
         turn_id = str(arg or "").strip()
@@ -4479,7 +4804,7 @@ class CommandsMixin:
             return
         try:
             with session_store.SessionStore(self.root) as store:
-                latest = store.latest_session()
+                latest = self._active_store_session(store)
                 if latest is None:
                     self._append("rewind: no sessions recorded yet.", "system")
                     return
@@ -4491,6 +4816,9 @@ class CommandsMixin:
                     f"rewound to {result.target_turn_id}: "
                     f"{result.files_restored} file(s) restored, "
                     f"{result.files_unchanged} unchanged", "system")
+                # F-02: refresh the transcript and index from the store.
+                self._load_session_into_transcript(latest.session_id)
+                self._refresh_index_after_rewind()
         except Exception as exc:
             self._append(f"rewind: {exc}", "error")
 
@@ -4659,39 +4987,43 @@ class CommandsMixin:
         def work():
             return runner_mod.run_project_command(self.root, cmd)
 
-        holder = self._run_in_worker(work)
-        error = holder.get("error")
-        if error is not None:
-            text = f"{type(error).__name__}: {error}"
-            self.last_traceback = text
-            self.last_run_failure = {
-                "ok": False, "command": shown, "exit_code": None,
-                "stdout": "", "stderr": text, "traceback_summary": "",
-            }
-            self._append(f"run failed: {text}", "error")
-            return
-        result = holder.get("result") or {}
-        for line in str(result.get("stdout") or "").splitlines():
-            self._append(line, "system")
-        for line in str(result.get("stderr") or "").splitlines():
-            self._append(line, "error")
-        tb = str(result.get("traceback_summary") or "").strip()
-        if tb and tb not in str(result.get("stderr") or ""):
-            for line in tb.splitlines():
+        def on_done(holder):
+            error = holder.get("error")
+            if error is not None:
+                text = f"{type(error).__name__}: {error}"
+                self.last_traceback = text
+                self.last_run_failure = {
+                    "ok": False, "command": shown, "exit_code": None,
+                    "stdout": "", "stderr": text, "traceback_summary": "",
+                }
+                self._append(f"run failed: {text}", "error")
+                return
+            result = holder.get("result") or {}
+            for line in str(result.get("stdout") or "").splitlines():
+                self._append(line, "system")
+            for line in str(result.get("stderr") or "").splitlines():
                 self._append(line, "error")
-        if result.get("ok"):
-            self.last_run_failure = None
-            self.last_traceback = ""
-            self._append(f"run: ok (exit 0, {result.get('duration_ms', 0)} ms)"
-                         f" \u00b7 {result.get('command', '')}", "system")
-            return
-        self.last_run_failure = dict(result)
-        self.last_traceback = (str(result.get("traceback_summary") or "").strip()
-                               or str(result.get("stderr") or "").strip())
-        self._append(
-            f"run: FAILED exit {result.get('exit_code')} "
-            f"\u00b7 {result.get('command', '')} \u2014 type /fix to send the "
-            "failure into a repair task", "error")
+            tb = str(result.get("traceback_summary") or "").strip()
+            if tb and tb not in str(result.get("stderr") or ""):
+                for line in tb.splitlines():
+                    self._append(line, "error")
+            if result.get("ok"):
+                self.last_run_failure = None
+                self.last_traceback = ""
+                self._append(
+                    f"run: ok (exit 0, {result.get('duration_ms', 0)} ms)"
+                    f" \u00b7 {result.get('command', '')}", "system")
+                return
+            self.last_run_failure = dict(result)
+            self.last_traceback = (
+                str(result.get("traceback_summary") or "").strip()
+                or str(result.get("stderr") or "").strip())
+            self._append(
+                f"run: FAILED exit {result.get('exit_code')} "
+                f"\u00b7 {result.get('command', '')} \u2014 type /fix to send the "
+                "failure into a repair task", "error")
+
+        self._dispatch_task(work, on_done)
 
     def _fix_last_crash(self) -> None:
         failure = self.last_run_failure
@@ -4705,6 +5037,264 @@ class CommandsMixin:
         self.run_task(prompt)
 
     # --- update and reset --------------------------------------------------
+    def _copy_command(self, arg: str = "") -> None:
+        """`/copy [code]`: copy the last assistant reply (or its last fenced
+        code block) to the clipboard via OSC 52 with an OS clipboard fallback
+        (wl-copy / xclip / pbcopy / clip) (F-07)."""
+        text = ""
+        for kind, body in reversed(self.transcript):
+            if kind in ("assistant", "answer"):
+                text = body
+                break
+        if not text:
+            self._append("copy: no assistant reply to copy yet.", "system")
+            return
+        if arg.strip().lower() in ("code", "block", "--code"):
+            blocks = re.findall(r"```[^\n]*\n(.*?)```", text, re.DOTALL)
+            if blocks:
+                text = blocks[-1]
+            else:
+                text = text.strip()
+        try:
+            ok, where = self._copy_to_clipboard(text)
+        except Exception as exc:
+            self._append(f"copy: {exc}", "error")
+            return
+        if ok:
+            self._append(f"copied {len(text)} chars to the clipboard ({where}).",
+                         "receipt")
+        else:
+            self._append("copy: no clipboard mechanism available on this "
+                         "terminal (tried OSC 52 and OS clipboard commands).",
+                         "error")
+
+    def _copy_to_clipboard(self, text: str) -> tuple[bool, str]:
+        """OSC 52 first (works over SSH/TMUX), then an OS clipboard command.
+        Returns `(ok, mechanism)`. Never raises."""
+        import base64
+        payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        try:
+            if self.interactive:
+                self._write(f"\x1b]52;c;{payload}\x1b\\")
+            return True, "OSC 52"
+        except Exception:
+            pass
+        if os.name == "nt":
+            return self._run_clipboard(["clip"], text, "clip")
+        if sys.platform == "darwin":
+            return self._run_clipboard(["pbcopy"], text, "pbcopy")
+        for argv in (["wl-copy"], ["xclip", "-selection", "clipboard"],
+                     ["xclip"]):
+            ok, where = self._run_clipboard(argv, text, argv[0])
+            if ok:
+                return ok, where
+        return False, ""
+
+    @staticmethod
+    def _run_clipboard(argv: list, text: str, name: str) -> tuple[bool, str]:
+        import subprocess
+        try:
+            proc = subprocess.run(argv, input=text.encode("utf-8"),
+                                  capture_output=True, timeout=3.0)
+            return proc.returncode == 0, name
+        except (OSError, subprocess.SubprocessError):
+            return False, name
+
+    def _auth_command(self, arg: str = "") -> None:
+        """`/auth [list|delete ID]`: manage named credential slots through the
+        OS keyring, never printing a secret (F-04 / WP-9012)."""
+        from .. import secrets_store
+        parts = str(arg or "").split()
+        action = parts[0].lower() if parts else "list"
+        credentials = dict(getattr(self.cfg, "credentials", None) or {})
+        try:
+            rows = secrets_store.list_named_credentials(credentials)
+        except Exception as exc:
+            self._append(f"auth: {exc}", "error")
+            return
+        if action in ("list", "ls", ""):
+            if not rows:
+                self._append("auth: no named credential slots configured.",
+                             "system")
+                return
+            lines = ["Named credentials (secrets never shown):"]
+            for row in rows:
+                kind = row.get("kind", "missing")
+                marker = {"keyring": "keyring", "env": "env",
+                          "missing_env": "env-unset", "missing": "unset"}.get(
+                              kind, kind)
+                provider = row.get("provider") or ""
+                label = row.get("label") or ""
+                env = row.get("env") or ""
+                detail = f" [{env}]" if env else ""
+                lines.append(f"  {row['id']:<16} {marker:<10}"
+                             f" {provider:<12} {label}{detail}".rstrip())
+            self._append("\n".join(lines), "system")
+            return
+        if action in ("delete", "remove", "rm"):
+            if len(parts) < 2:
+                self._append("Usage: /auth delete ID", "error")
+                return
+            cred_id = parts[1]
+            if cred_id not in credentials:
+                self._append(f"auth: no credential named '{cred_id}'.", "error")
+                return
+            try:
+                secrets_store.delete_named_credential(cred_id)
+            except Exception as exc:
+                self._append(f"auth: {exc}", "error")
+                return
+            self._append(f"auth: deleted credential slot '{cred_id}'.", "system")
+            return
+        self._append("Usage: /auth [list|delete ID]", "error")
+
+    def _ignore_command(self, arg: str = "") -> None:
+        """`/ignore [list|add PATTERN|remove PATTERN|include PATH]`: manage
+        `.pedacitoignore` (via `select.update_pedacitoignore`), then reindex
+        (`index_scope_tree`) (F-10 / WP-9013)."""
+        parts = str(arg or "").split()
+        action = parts[0].lower() if parts else "list"
+        rest = parts[1:]
+        try:
+            if action in ("list", "ls", ""):
+                tree = select_mod.index_scope_tree(self.root, max_depth=3)
+                self._append("\n".join(self._scope_report_lines(tree)), "system")
+                return
+            if action in ("add", "remove", "rm", "include"):
+                if not rest:
+                    self._append(f"Usage: /ignore {action} <pattern>", "error")
+                    return
+                target = " ".join(rest).strip()
+                if action == "add":
+                    result = select_mod.update_pedacitoignore(
+                        self.root, add_ignores=(target,))
+                elif action in ("remove", "rm"):
+                    result = select_mod.update_pedacitoignore(
+                        self.root, remove_ignores=(target,))
+                else:
+                    result = select_mod.update_pedacitoignore(
+                        self.root, include_paths=(target,))
+                changed = result.get("changed")
+                self._append(
+                    f"ignore {action}: {target} "
+                    + ("(no change)" if not changed else "updated") + ".",
+                    "system")
+                # Reindex so the change takes effect immediately.
+                try:
+                    self.idx = index_mod.build(
+                        [str(self.root)], self.cfg, client=None,
+                        root=self.root, summarise=False, verbose=False)
+                    if self.agent is not None:
+                        self.agent.index = self.idx
+                except Exception:
+                    pass
+                return
+        except (OSError, ValueError) as exc:
+            self._append(f"ignore: {exc}", "error")
+            return
+        self._append("Usage: /ignore [list|add PATTERN|remove PATTERN|"
+                     "include PATH]", "error")
+
+    def _scope_report_lines(self, data: dict) -> list[str]:
+        """`/ignore list` output mirroring `pdc index scope list` (B-39).
+
+        Reports the current `.pedacitoignore` rules, the accurate
+        included/total file counts and token estimate, then the bounded folder
+        tree. Never passes a Python list through to `_append` (the old bug
+        printed `['  (root) (0 file(s))']`).
+        """
+        if not isinstance(data, dict):
+            return ["Index scope: (unavailable)"]
+        root = str(data.get("root") or self.root)
+        totals = data.get("totals") or {}
+        rules = ((data.get("rules") or {}).get(".pedacitoignore") or [])
+        rule_lines = [str(ln).strip() for ln in rules
+                      if str(ln).strip() and not str(ln).strip().startswith("#")]
+        lines = [f"Index scope for {root}"]
+        if rule_lines:
+            lines.append(".pedacitoignore rules:")
+            lines.extend(f"  {rule}" for rule in rule_lines)
+        else:
+            lines.append("(no .pedacitoignore rules -- built-in defaults "
+                         "apply: .git, .github, .gitlab, .venv, venv, "
+                         "node_modules, __pycache__, dist, build, .pedacito, ...)")
+        tree = data.get("tree")
+        depth = data.get("max_depth", 3)
+        try:
+            included = int(totals.get("included_files") or 0)
+            files = int(totals.get("files") or 0)
+            tokens = int(totals.get("tokens") or 0)
+        except (TypeError, ValueError):
+            included = files = tokens = 0
+        if not isinstance(tree, dict):
+            lines.append(f"Folder tree (depth {depth}; {included}/{files} "
+                         f"file(s) indexable, ~{tokens:,} tokens):")
+            return lines
+        lines.append(f"Folder tree (depth {depth}; {included}/{files} "
+                     f"file(s) indexable, ~{tokens:,} tokens):")
+        lines.extend(self._scope_tree_lines(tree, totals=totals))
+        lines.append("Legend: [ ] included, [x] ignored. "
+                     "Manage with `/ignore add|remove|include PATTERN`.")
+        return lines
+
+    def _scope_tree_lines(self, node: dict, depth: int = 0, *,
+                          totals: dict | None = None) -> list[str]:
+        lines = []
+        if not isinstance(node, dict):
+            return lines
+        name = str(node.get("path") or ".") or "."
+        ignored = bool(node.get("ignored"))
+        mark = "x" if ignored else " "
+        try:
+            files = int(node.get("files") or 0)
+            included = int(node.get("included_files") or 0)
+            tokens = int(node.get("tokens") or 0)
+        except (TypeError, ValueError):
+            files = included = tokens = 0
+        if depth == 0 and isinstance(totals, dict):
+            # The root node's counts are authoritative; fall back to totals
+            # only when a tree node was trimmed.
+            included = int(totals.get("included_files") or included)
+            files = int(totals.get("files") or files)
+            tokens = int(totals.get("tokens") or tokens)
+        reason = str(node.get("reason") or "included")
+        reason_flag = "" if reason == "included" else f"  [{reason}]"
+        lines.append(f"  {'  ' * depth}[{mark}] {name}/  "
+                     f"({included}/{files} files, ~{tokens:,} tok){reason_flag}")
+        for child in (node.get("children") or [])[:40]:
+            lines.extend(self._scope_tree_lines(child, depth + 1))
+        if node.get("truncated"):
+            lines.append(f"  {'  ' * depth}... "
+                         "(deeper folders counted, not shown)")
+        return lines
+
+    def _bell_command(self, arg: str = "") -> None:
+        """`/bell [on|off]`: toggle the terminal attention bell (F-12)."""
+        raw = str(arg or "").strip().lower()
+        cur = bool(getattr(self, "_bell", True))
+        if raw in ("", "toggle"):
+            nxt = not cur
+        elif raw in ("on", "true", "yes", "1"):
+            nxt = True
+        elif raw in ("off", "false", "no", "0"):
+            nxt = False
+        else:
+            self._append("Usage: /bell [on|off]", "error")
+            return
+        self._bell = nxt
+        try:
+            self.cfg.bell_enabled = nxt
+        except Exception:
+            pass
+        self._append(f"Bell: {'ON' if nxt else 'OFF'}", "system")
+
+    def _ring_bell(self) -> None:
+        if bool(getattr(self, "_bell", True)) and self.interactive:
+            try:
+                self._write("\a")
+            except Exception:
+                pass
+
     def _update(self, arg: str) -> None:
         """`/update [run]`: installed vs latest PyPI release, the detected
         install method, and the matching upgrade. `run` skips the y/N
@@ -4756,8 +5346,9 @@ class CommandsMixin:
                          "system")
 
     def _confirm(self, question: str) -> bool:
-        if bool(getattr(self.cfg, "picard_mode", False)):
-            cue = i18n.t("picard.confirm", lang=self.lang)
+        cue = personas_mod.persona_label(
+            self.cfg, "permission_cue", "", lang=self.lang)
+        if cue:
             if re.search(r"[\(\[]y/N[\)\]]", question):
                 question = re.sub(
                     r"\s*[\(\[]y/N[\)\]]\s*:?\s*$",

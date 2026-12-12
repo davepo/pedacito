@@ -18,16 +18,92 @@ from .. import index as index_mod
 from .. import safety, workspace
 
 
+_MISSING = object()
+
+
+class LoopServices:
+    """Explicit dependency-injection container for loop/agent collaborators.
+
+    Replaces the scattered ``_loop_attr`` / ``_agent_attr`` ``sys.modules``
+    reflection lookups (ARCH-24). Each registered attribute resolves at CALL
+    time through the canonical monkeypatchable modules -- ``pedacito.loop`` for
+    loop-first names, ``pedacito.agent`` then ``pedacito.loop`` for agent-first
+    names -- so tests that ``monkeypatch.setattr(loop, "mark_failed", ...)``
+    keep working identically, via :meth:`resolve`.
+
+    A module builds one instance, registers its local defaults, and calls
+    ``_svc.mark_failed(...)`` directly instead of ``_loop_attr("mark_failed",
+    mark_failed)(...)``.
+    """
+
+    __slots__ = ("_defaults", "_agent_first")
+
+    def __init__(self) -> None:
+        object.__setattr__(self, "_defaults", {})
+        object.__setattr__(self, "_agent_first", set())
+
+    def register(self, name: str, default: Any, *, agent: bool = False) -> "LoopServices":
+        self._defaults[name] = default
+        if agent:
+            self._agent_first.add(name)
+        return self
+
+    def resolve(self, name: str, default: Any = _MISSING) -> Any:
+        """Resolve `name` to the currently-monkeypatched collaborator.
+
+        Loop-first names replicate the original ``_loop_attr`` semantics: any
+        attribute on ``pedacito.loop`` wins, unconditionally. Agent-first names
+        replicate ``_agent_attr``: ``pedacito.agent`` then ``pedacito.loop``,
+        each only when it is a *different* object than `default` (so an agent
+        re-export of the default does not mask a loop-side monkeypatch).
+        """
+        if default is _MISSING:
+            default = self._defaults.get(name)
+        if name in self._agent_first:
+            agent_mod = sys.modules.get("pedacito.agent")
+            if agent_mod is not None and name in agent_mod.__dict__:
+                val = agent_mod.__dict__[name]
+                if val is not default:
+                    return val
+            loop_mod = sys.modules.get("pedacito.loop")
+            if loop_mod is not None and name in loop_mod.__dict__:
+                val = loop_mod.__dict__[name]
+                if val is not default:
+                    return val
+            return default
+        loop_mod = sys.modules.get("pedacito.loop")
+        if loop_mod is not None and name in loop_mod.__dict__:
+            return loop_mod.__dict__[name]
+        return default
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        defaults = self._defaults
+        if name not in defaults:
+            raise AttributeError(name)
+        default = defaults[name]
+
+        def _invoke(*args, **kwargs):
+            fn = self.resolve(name, default)
+            if fn is None:
+                raise AttributeError(name)
+            return fn(*args, **kwargs)
+
+        return _invoke
+
+
 def _loop_attr(name: str, default: Any) -> Any:
-    """Resolve a potentially monkeypatched attribute on pedacito.loop."""
-    mod = sys.modules.get("pedacito.loop")
-    if mod is not None and name in mod.__dict__:
-        return mod.__dict__[name]
-    return default
+    """Resolve a potentially monkeypatched attribute on pedacito.loop.
+
+    Thin backwards-compatible wrapper over :class:`LoopServices.resolve`."""
+    return _DEFAULT_SERVICES.resolve(name, default)
 
 
 def _agent_attr(name: str, default: Any) -> Any:
-    """Resolve a potentially monkeypatched attribute on pedacito.agent or pedacito.loop."""
+    """Resolve a potentially monkeypatched attribute on pedacito.agent or
+    pedacito.loop (agent first). Preserves the exact legacy identity-check
+    semantics (an agent re-export of `default` must not mask a loop patch)."""
     agent_mod = sys.modules.get("pedacito.agent")
     if agent_mod is not None and name in agent_mod.__dict__:
         val = agent_mod.__dict__[name]
@@ -39,6 +115,74 @@ def _agent_attr(name: str, default: Any) -> Any:
         if val is not default:
             return val
     return default
+
+
+# A shared services instance used by the legacy `_loop_attr`/`_agent_attr`
+# wrappers; modules may build their own instance via `LoopServices()`.
+_DEFAULT_SERVICES = LoopServices()
+
+
+@dataclass
+class TaskRunContext:
+    """Explicit per-run runtime blackboard, extracted from the mutable
+    ``cfg._*`` attributes (ARCH-23).
+
+    ``Config`` was overloaded as a 64-attribute mutable blackboard aliased
+    across shallow ``copy.copy(cfg)`` in subagents and campaigns. This dataclass
+    is the explicit per-run runtime state: :func:`task_context` returns the
+    context bound to a ``cfg``; :func:`detach_task_context` returns a FRESH,
+    isolated one for a child ``copy.copy(cfg)`` so it never aliases the
+    parent's mutable dict/list/set state.
+
+    ``extra`` carries the remaining blackboard fields not given a named slot;
+    :func:`detach_task_context` gives a child a shallow copy of it.
+    """
+
+    cancel_event: Any = None
+    steer: Any = None
+    ask_user: Any = None
+    events: Any = None
+    active_step_trace: Any = None
+    last_gate_issues: Any = None
+    prior_turn_failure: Any = None
+    session_id: str = ""
+    extra: dict = field(default_factory=dict)
+
+
+def task_context(cfg) -> TaskRunContext:
+    """The :class:`TaskRunContext` bound to `cfg`, created lazily and cached on
+    ``cfg._task_context`` (materialising from the legacy ``cfg._*`` attrs).
+
+    Backwards compatible: every existing ``cfg._*`` attribute access keeps
+    working unchanged; this simply provides an explicit, non-aliased home for
+    the runtime blackboard."""
+    ctx = getattr(cfg, "_task_context", None)
+    if isinstance(ctx, TaskRunContext):
+        return ctx
+    ctx = TaskRunContext()
+    try:
+        cfg._task_context = ctx
+    except Exception:
+        pass
+    return ctx
+
+
+def detach_task_context(cfg) -> TaskRunContext:
+    """A FRESH, isolated :class:`TaskRunContext` for a child ``copy.copy(cfg)``.
+
+    Scalar/shared coordination values (``cancel_event``, ``steer``,
+    ``session_id``) are carried over, but every mutable container gets a fresh
+    copy so the child never aliases the parent's blackboard state. Does not
+    mutate `cfg` (the child sets ``cfg._task_context`` itself via
+    :func:`task_context`)."""
+    parent = getattr(cfg, "_task_context", None)
+    ctx = TaskRunContext()
+    if isinstance(parent, TaskRunContext):
+        ctx.cancel_event = parent.cancel_event
+        ctx.steer = parent.steer
+        ctx.session_id = parent.session_id
+        ctx.extra = dict(getattr(parent, "extra", None) or {})
+    return ctx
 
 
 # Lines of slack when a repair finding is matched to a recorded evidence span

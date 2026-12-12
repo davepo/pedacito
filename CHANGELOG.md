@@ -2,6 +2,49 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.9.0 — 2026-12-11
+
+Release delivering **v0.9.0**, the largest capability and hardening pass since the modular rewrite. Four waves land together: security, sandboxes, recovery and SQLite; the dual-loop runtime, calibration and local multi-level thinking; broker-backed permissions, named credentials, index scope and the CLI/TUI/GUI/PySide6 overhaul; and the agent-quality wave with Persona Packs, Eval Harness v3, the grounding gate, bounded RLM composition, `pdc evolve` and structural decomposition. Core installs remain pure Python 3.11+, and every optional backend (keyring, desktop shell, voice, trace) stays strictly lazy-loaded.
+
+### Security, Sandboxes, Recovery & SQLite (Wave 1, WP-9001–WP-9004, WP-9009)
+
+- **Policy and taint hardening (`pedacito/policy.py`, `pedacito/taint.py`)**: deny precedence is authoritative, `TaintTracker` is unified across GUI/TUI/CLI, broker quarantine is explicit, and the TUI Ctrl+C race is closed.
+- **Cross-platform sandboxes (`pedacito/sandbox_linux.py`, `pedacito/sandbox_win.py`)**: Linux `bwrap` plus Landlock ABI v4 and Windows `win_restricted` are hardened; campaign, process, ACP and LSP subprocesses are checked by one command gate.
+- **SSRF and secret scoping**: outbound fetches are IP-pinned, secrets are checked before ACP/LSP calls, and keyring reads are scoped to the requesting provider.
+- **Content-addressed `RecoveryStore` (`pedacito/recovery.py`)**: checkpoint GC no longer wipes live state, edits take atomic locks, and review batches are journaled atomically.
+- **Shared `SQLiteStore` (`pedacito/sqlite_store.py`)**: FTS5 `bm25` ranking, tree-sitter lexing, incremental reindexing and cross-process locks are fixed; GUI Quick Index uses the same store.
+
+### Dual-Loop Runtime, Calibration & Local Thinking (Wave 2, WP-9005–WP-9009)
+
+- **Unified `LLMClient.chat_turn()` and interleaved parity (`pedacito/llm/`, `pedacito/interleaved.py`)**: one streaming turn path serves Ask, Task, Auto and orchestrated roles, with a thread-safe `RunBudget` and accurate speed/spend telemetry.
+- **Two-tier auto-calibration and `arch_library.json` (`pedacito/profiler.py`, `pedacito/arch_defaults.py`)**: a bundled, data-driven architecture library drives VRAM/offload math, quick and full calibration tiers, and a canonical `prefix_hash` for warm KV reuse.
+- **Local multi-level thinking (`pedacito/thinking.py`, `pedacito/llm/thinking_wire.py`)**: Qwen4, Qwen3.8 and GGUF models expose real `off`→`xhigh` levels; a live `llama-server` probe verifies effort support, and proxy stubs are handled honestly instead of guessed.
+- **VRAM telemetry and routers**: cross-platform GPU VRAM telemetry, model leases/eviction, and the semantic/cost/intent routers now share one accounting source.
+- **Orchestrators and protocols**: campaign worktrees, `goal_loop`, subagents and `VirtualWorkspace` isolation are hardened; daemon, ACP, RPC, MCP and LSP transports gain async timeouts, cross-tab scope and a durable trace store.
+
+### Broker Permissions, Credentials, Index Scope & Interface Overhaul (Wave 3, WP-9010–WP-9016)
+
+- **Broker-backed permissions and Clear Plan (`pedacito/permissions.py`, `pedacito/plan.py`)**: external and binary targets pass a diff-gated broker; plan diagnostics cover read-before-plan and Clear Plan archives to `.pedacito/plans/archive/` (with `--purge`).
+- **Unified redacted `SessionStore` (`pedacito/session_store.py`)**: GUI, TUI and CLI share one redacted history with an interactive Sessions view, branch tree and turn-failure ledger.
+- **Named multi-key provider credentials (`pedacito/secrets_store.py`)**: labeled slots per provider (for example `deepseek:coding_plan` and `deepseek:payg`) live in the OS keyring or an environment variable, never in `config.toml`; `[credentials.<id>]` is a `USER_ONLY_FIELDS` table.
+- **Index scope and `.git/info/exclude` (`pedacito/select.py`)**: a folder-tree picker with per-folder counts, ignored reasons and token weight writes `.pedacitoignore`; `pdc index scope list|add|remove|init-defaults` and a gitops artifact guard keep Pedacito artifacts out of `.gitignore`.
+- **CLI, TUI, GUI and PySide6 overhaul**: bare `pdc` launch, grouped help, `pdc init`, `doctor --fix`, curated MCP importers/recipes, a non-blocking TUI with safe Ctrl+C, live streaming/reasoning and honest telemetry, the Command Palette (`Ctrl/Cmd+K`), inline Reasoning and Tool-call cards, the streaming Runner drawer, the Workspace file tree and viewer, Markdown with syntax highlighting, diff hunk comments and Request Revision, External Roots & Grants, custom `/` slash templates, CORS/Wayland/desktop fixes, network-first PWA shell (`pedacito-shell-v3`), and the unified **Frameless Ocean & Mint** vector/desktop icon pack (`pedacito.svg`/`png`/`ico`/`icns`).
+- **Cross-OS & hosted-only onboarding polish**: hosted profiles specifying a known `provider` without an explicit `base_url` automatically resolve their canonical HTTPS endpoint; Windows drive-letter paths work across plan checks and spec discovery; macOS Seatbelt permits `localhost` bind/accept for opt-in `serve` dev servers while keeping outbound network denied.
+
+### Agent Quality, Evaluation & Evolution (Wave 4, WP-9017–WP-9023)
+
+- **Persona Packs (`pedacito/personas/packs.py`)**: five built-in EN/ES archetypes (The Captain, The Maverick, The Fixer, The Atelier, The Alchemist) relabel actions, cues, briefings and debriefs with a bounded ≤40-token nudge; permissions, sandbox, tools and verification can never be widened.
+- **Eval Harness v3 (`pedacito/evalrun.py`)**: dense criterion scoring, reliability bars, five-bucket cost, stratified splits, noisy-suite handling and transfer/ablation matrices.
+- **Source-Grounded Material Hallucination Gate (`pedacito/grounding_gate.py`)**: deterministic Stage 1 checks file, line, symbol, test, metric, severity and conclusion claims against the index, disk and supplied evidence; opt-in Stage 2 is strict-JSON and additive only, and any material finding blocks auto-acceptance.
+- **Bounded read-only RLM composition (`pedacito/rlm_exec.py`)**: recursive programmatic composition runs through the codemode sandbox with a hard depth ceiling, shared budget, local-only sub-queries and decomposition-curriculum trajectories.
+- **`pdc evolve` (`pedacito/evolve.py`)**: copy-and-adapt harness evolution in isolated git worktrees, a Pareto frontier, a full candidate archive under `.pedacito/evolve/<run_id>/` and a `min_delta` promotion gate; security, sandbox, policy, secret, taint, recovery and auth files are hard-locked.
+- **Structural decomposition and optimization (WP-9022)**: the `verify/` package, `TaskRunContext`, `LoopServices` DI, bounded caches, a thread-safe `chunker_ts`, split GUI static ES/CSS, dead-code/bloat removal and a 38% faster cold i18n start.
+- **Black-box dogfood runner**: `DOGFOOD_JOURNEYS.md` plus the executable `scripts/dogfood_smoke.py` replace the legacy prompt library with reproducible end-to-end journeys.
+
+### Verification
+
+- Full security audit, dead-code sweep, `perf_budget.json`, prompt-bloat and lazy-import gates, documentation and i18n parity (`en`, `es`, `fr`, `de`, `pt-br`, `ja`, `zh`), wheel packaging and the complete pytest suite all pass. The `how` reference covers every new CLI flag and GUI surface in English and Spanish.
+
 ## v0.8.6 — 2026-12-09
 
 Release delivering **v0.8.6**. **v0.8.1, v0.8.2, v0.8.3, v0.8.4 and v0.8.5 were not published separately**; all five are consolidated into this release, with their highlights retained below. This entry adds a 3-layer thinking capability registry and calibration probe, cross-server and cross-provider thinking wire adapters with a mocked contract matrix, unified thinking configuration with a dynamic GUI dropdown and user-directed orchestrator policy, alongside the retained external-write/local-service/2-tier GUI, campaign, routing, desktop, decomposition, reliability and security work. Core installs remain pure Python 3.11+, and every optional backend (semantic router, desktop shell, voice, trace) stays strictly lazy-loaded.

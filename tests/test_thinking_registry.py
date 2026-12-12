@@ -436,3 +436,70 @@ def test_calibrate_skips_thinking_fields_when_probe_fails(tmp_path, monkeypatch)
     # the probe failure never breaks calibration; the card just omits thinking
     assert "thinking_mode" not in card
     assert card["choices"]["arch_family"] == "qwen3"
+
+
+def test_qwen4_and_qwen38_resolve_multi_level_thinking_and_upgrade_unverified_cards():
+    s4 = thinking.resolve_thinking_spec("Qwen4-35B-A3B-GGUF-UD-IQ4_XS")
+    assert s4.mode == "levels"
+    assert s4.levels == ("off", "low", "high", "xhigh")
+    assert s4.wire_hint == "reasoning_effort"
+
+    s38 = thinking.resolve_thinking_spec("Qwen3.8-27B-GSQ-RCO")
+    assert s38.mode == "levels"
+    assert s38.levels == ("off", "low", "medium", "xhigh")
+
+    # An old unverified toggle card must upgrade to the richer family multi-level spec
+    stale_unverified = {
+        "thinking_mode": "toggle",
+        "supported_thinking_levels": ["off", "on"],
+        "thinking_default": "on",
+        "thinking_verified": False,
+        "thinking_wire_mechanism": "chat_template_kwargs",
+        "thinking_ui_hint": "no reasoning observed during probe",
+    }
+    upgraded = thinking.resolve_thinking_spec(
+        "Qwen4-35B-A3B-GGUF-UD-IQ4_XS", model_card=stale_unverified)
+    assert upgraded.mode == "levels"
+    assert upgraded.levels == ("off", "low", "high", "xhigh")
+
+
+def test_ollama_llamacpp_proxy_stub_does_not_wipe_thinking_capability():
+    stub = {
+        "capabilities": ["completion", "tools", "vision"],
+        "details": {"family": "llamacpp", "families": ["llamacpp"]},
+        "template": "",
+    }
+    assert servers.parse_ollama_show_thinking(stub) is None
+
+
+def test_probe_thinking_parses_llama_server_supported_levels(monkeypatch):
+    class _Resp:
+        def __init__(self, status_code, text="", data=None):
+            self.status_code = status_code
+            self.text = text
+            self._data = data or {}
+
+        def json(self):
+            return self._data
+
+    def fake_post(url, json=None, headers=None, timeout=15):
+        lvl = (json or {}).get("reasoning_effort")
+        if lvl == "medium":
+            return _Resp(
+                400,
+                '{"error":{"message":"reasoning_effort \\"medium\\" is not supported by the chat template, supported levels: low, high, xhigh"}}',
+            )
+        return _Resp(200, "", {"choices": [{"message": {"content": "391", "reasoning_content": "17*23"}}]})
+
+    monkeypatch.setattr(profiler.requests, "post", fake_post)
+    client = _ProbeClient(always=False)
+    client.check = lambda: ""
+    cfg = SimpleNamespace(
+        model="CustomFineTune-35B", base_url="http://127.0.0.1:11434/v1",
+        provider="", server_kind="", api_key="")
+    res = profiler.probe_thinking_control(client, cfg)
+    assert res["thinking_verified"] is True
+    assert res["thinking_mode"] == "levels"
+    assert res["supported_thinking_levels"] == ["off", "low", "high", "xhigh"]
+    assert res["thinking_wire_mechanism"] == "reasoning_effort"
+

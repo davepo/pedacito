@@ -2342,7 +2342,13 @@ def tool_lsp(index, cfg, symbol: str = "", file: str = "",
     rel = index.resolve_file(_as_text(file)) or _root_rel(index, _as_text(file))
     if not rel:
         return f"ERROR: refusing to use LSP outside the project root: {file}"
-    if security.is_sensitive_path(rel):
+    # ARCH-07: resolve first so an in-repo symlink to `.env`/a secret is
+    # detected before the file is ever opened by a language server.
+    try:
+        resolved_path = security.resolve_safe_path(index.root, rel)
+    except security.SecurityError:
+        return f"ERROR: refusing to use LSP outside the project root: {file}"
+    if security.is_sensitive_path(resolved_path):
         return f"ERROR: refusing to use LSP on sensitive file: {rel}"
     if op not in ("definition", "references", "hover", "diagnostics"):
         return ("ERROR: lsp symbol must be definition, references, hover, or "

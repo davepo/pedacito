@@ -18,6 +18,7 @@ untrusted data so the policy engine can stop treating it as a clean slate.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -64,69 +65,116 @@ class TaintTracker:
 
     Attached by :class:`pedacito.session_ctx.SessionContext` and reset per task
     (the tracker lives on the session, and the loop hands each task a fresh
-    session or resets the tracker at task boundaries).
+    session or resets the tracker at task boundaries). All state mutations are
+    guarded by a re-entrant lock so a worker thread and the broker/teardown
+    thread can consult the tracker concurrently.
     """
 
     tainted_sources: list[dict[str, Any]] = field(default_factory=list)
     quarantined: bool = False
+    _lock: threading.RLock = field(
+        default_factory=threading.RLock, repr=False, compare=False)
 
     def mark_tainted(self, source_kind: str, origin: str, *,
                      injection_detected: bool = False) -> None:
         """Record one untrusted observation and (under ``strict``, or ``warn``
         with an injection) quarantine the turn."""
-        self.tainted_sources.append({
+        entry = {
             "kind": str(source_kind or ""),
             "origin": str(origin or "")[:400],
             "injection_detected": bool(injection_detected),
-        })
+        }
         mode = _current_mode()
-        if mode == "strict":
-            self.quarantined = True
-        elif mode == "warn" and injection_detected:
-            self.quarantined = True
+        with self._lock:
+            self.tainted_sources.append(entry)
+            if mode == "strict":
+                self.quarantined = True
+            elif mode == "warn" and injection_detected:
+                self.quarantined = True
 
     def requires_approval(self, capability: str, target: str) -> tuple[bool, str]:
         """``(needs_explicit_approval, reason)`` for a capability in this turn.
 
         A quarantined turn may no longer auto-approve mutating capabilities:
         the caller must route them through the human permission broker."""
-        if not self.quarantined:
+        with self._lock:
+            if not self.quarantined:
+                return False, ""
+            cap = str(capability or "")
+            if cap in _MUTATING_CAPABILITIES:
+                return True, (
+                    "taint quarantine: this turn read untrusted external content, "
+                    f"so the mutating capability {cap!r} on {str(target)!r} needs "
+                    "explicit human approval")
             return False, ""
-        cap = str(capability or "")
-        if cap in _MUTATING_CAPABILITIES:
-            return True, (
-                "taint quarantine: this turn read untrusted external content, "
-                f"so the mutating capability {cap!r} on {str(target)!r} needs "
-                "explicit human approval")
-        return False, ""
 
     def snapshot(self) -> dict[str, Any]:
         """A JSON-safe summary for events and diagnostics."""
-        return {
-            "quarantined": bool(self.quarantined),
-            "tainted_sources": [dict(s) for s in self.tainted_sources],
-        }
+        with self._lock:
+            return {
+                "quarantined": bool(self.quarantined),
+                "tainted_sources": [dict(s) for s in self.tainted_sources],
+            }
+
+    def reset_turn(self) -> None:
+        """Clear all observations and the quarantine flag at a turn/task
+        boundary (so one poisoned step cannot quarantine the next clean step)."""
+        with self._lock:
+            self.tainted_sources.clear()
+            self.quarantined = False
 
 
-def current_tracker() -> TaintTracker | None:
-    """The active session's :class:`TaintTracker`, or None when unbound."""
+# Fallback tracker for execution contexts with no bound `SessionContext` (plain
+# CLI, RPC, ACP). Scoped per-thread so `mark_tainted()` and `quarantine_gate()`
+# never silently no-op when `current_session()` is None (WP-9001a).
+_fallback_local = threading.local()
+
+
+def _fallback_tracker() -> TaintTracker:
+    tracker = getattr(_fallback_local, "tracker", None)
+    if tracker is None:
+        tracker = TaintTracker()
+        _fallback_local.tracker = tracker
+    return tracker
+
+
+def current_tracker() -> TaintTracker:
+    """The active session's :class:`TaintTracker`, or a per-thread fallback
+    tracker when no session is bound (never None)."""
     try:
         from . import session_ctx
         sess = session_ctx.current_session()
         if sess is not None:
-            return getattr(sess, "taint", None)
+            tracker = getattr(sess, "taint", None)
+            if tracker is not None:
+                return tracker
     except Exception:
         pass
-    return None
+    return _fallback_tracker()
+
+
+def reset_turn() -> None:
+    """Reset the active tracker (session-bound, or the per-thread fallback) at
+    a turn/task boundary."""
+    tracker = current_tracker()
+    tracker.reset_turn()
 
 
 def mark_tainted(source_kind: str, origin: str, *,
                  injection_detected: bool = False) -> None:
-    """Record an untrusted observation on the active session (no-op when none)."""
+    """Record an untrusted observation on the active session (or the per-thread
+    fallback tracker when none is bound), and keep the auto-classifier's
+    Layer-1 TTL window in sync (WP-9001a): taint seen by either mechanism
+    quarantines both the policy engine and `auto_classifier`."""
     tracker = current_tracker()
-    if tracker is not None:
-        tracker.mark_tainted(source_kind, origin,
-                             injection_detected=injection_detected)
+    tracker.mark_tainted(source_kind, origin,
+                         injection_detected=injection_detected)
+    if injection_detected or tracker.quarantined:
+        try:
+            from . import auto_classifier
+            auto_classifier.mark_session_tainted(source_kind or "taint")
+        except Exception:
+            pass
 
 
 def mark_from_text(source_kind: str, origin: str, text: str) -> bool:
@@ -149,7 +197,4 @@ def quarantine_gate(capability: str, target: str) -> tuple[bool, str]:
 
     A quarantined turn refuses to auto-approve mutating capabilities so the
     decision always reaches the human broker (or fails closed unattended)."""
-    tracker = current_tracker()
-    if tracker is None:
-        return False, ""
-    return tracker.requires_approval(capability, target)
+    return current_tracker().requires_approval(capability, target)

@@ -24,10 +24,50 @@ jobs:
       - name: Install build tooling
         run: |
           python -m pip install --upgrade pip
-          pip install build cyclonedx-py
+          pip install build twine cyclonedx-py
+
+      - name: Rewrite relative README links for PyPI
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, re
+
+          tag = os.environ["TAG"]
+          raw_base = f"https://raw.githubusercontent.com/davepo/pedacito/{tag}/"
+          blob_base = f"https://github.com/davepo/pedacito/blob/{tag}/"
+          readme = pathlib.Path("README.md")
+          text = readme.read_text(encoding="utf-8")
+
+          def _rewrite_html_img(m):
+              pre, url, post = m.group(1), m.group(2), m.group(3)
+              if url.startswith(("http://", "https://", "data:", "#")):
+                  return m.group(0)
+              return f"{pre}{raw_base}{url.lstrip('./')}{post}"
+
+          def _rewrite_md_img(m):
+              alt, url = m.group(1), m.group(2)
+              if url.startswith(("http://", "https://", "data:", "#")):
+                  return m.group(0)
+              return f"![{alt}]({raw_base}{url.lstrip('./')})"
+
+          def _rewrite_md_link(m):
+              url = m.group(1)
+              if url.startswith(("http://", "https://", "mailto:", "#")):
+                  return m.group(0)
+              return f"]({blob_base}{url.lstrip('./')})"
+
+          text = re.sub(r'(<img\b[^>]*\bsrc=")([^"]+)(")', _rewrite_html_img, text)
+          text = re.sub(r'!\[([^\]]*)\]\(([^)\s]+)\)', _rewrite_md_img, text)
+          text = re.sub(r'\]\(([^)\s]+)\)', _rewrite_md_link, text)
+          readme.write_text(text, encoding="utf-8")
+          PY
 
       - name: Build sdist and wheel
-        run: python -m build
+        run: |
+          python -m build
+          python -m twine check dist/*
 
       - name: Generate CycloneDX SBOM
         run: |

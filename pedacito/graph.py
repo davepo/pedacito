@@ -19,6 +19,7 @@ linear scan over every chunk per query.
 
 from __future__ import annotations
 
+import threading
 from collections import defaultdict
 
 from . import testlinks
@@ -51,9 +52,17 @@ class Graph:
                         self.importers[target].add(f)
                         self.resolved_files.add(f)
         self._add_call_edges(index)
+        # WP-9004: pre-indexed REVERSE call map. `callers_files` used to scan
+        # every call edge per query, making `dependents`/`impact`/`neighbors`
+        # O(N^2) over a walk; now each lookup is O(callers of that file).
+        self.callers: dict[str, set[str]] = defaultdict(set)
+        for src, tgts in self.call_edges.items():
+            for t in tgts:
+                self.callers[t].add(src)
         # files some other file reaches through a call edge
-        self.called_files: set[str] = {t for tg in self.call_edges.values()
-                                       for t in tg}
+        self.called_files: set[str] = set(self.callers)
+        # Guards the PageRank caches (shared by concurrent GUI tabs / tasks).
+        self._lock = threading.RLock()
         self._pr: dict[str, float] | None = None
         self._sym_pr: dict[str, float] | None = None
 
@@ -80,9 +89,8 @@ class Graph:
         return sorted(self.importers.get(rel, ()))
 
     def callers_files(self, rel: str) -> list[str]:
-        """Files with a (weak) call edge into `rel`."""
-        return sorted(src for src, tgts in self.call_edges.items()
-                      if rel in tgts)
+        """Files with a (weak) call edge into `rel` (pre-indexed, O(1) lookup)."""
+        return sorted(self.callers.get(rel, ()))
 
     def dependents(self, rel: str) -> set[str]:
         """Files affected if `rel` changes directly: importers + callers."""
@@ -180,14 +188,22 @@ class Graph:
     def pagerank(self, iterations: int = 25, damping: float = 0.85
                  ) -> dict[str, float]:
         """Centrality over import (weight 1) and call (weight 0.5) edges,
-        flowing from importer to imported; normalised so the top file is 1."""
-        if self._pr is not None:
-            return self._pr
+        flowing from importer to imported; normalised so the top file is 1.
+
+        WP-9004: the cache is guarded by `self._lock`; the computation runs
+        unlocked (it only reads immutable edge maps), so two concurrent
+        first calls may both compute -- the first result wins and every
+        caller observes the same dict."""
+        with self._lock:
+            if self._pr is not None:
+                return self._pr
         files = self.files
         n = len(files)
         if n == 0:
-            self._pr = {}
-            return self._pr
+            with self._lock:
+                if self._pr is None:
+                    self._pr = {}
+                return self._pr
         # Tests import everything; an import from a test file says little about
         # a module's importance, so those edges count a fifth as much.
         scale = {f: (0.2 if testlinks.classify(_bare(f))[0] else 1.0) for f in files}
@@ -224,8 +240,11 @@ class Graph:
                     nxt[t] += give * w
             rank = nxt
         top = max(rank.values()) or 1.0
-        self._pr = {f: r / top for f, r in rank.items()}
-        return self._pr
+        result = {f: r / top for f, r in rank.items()}
+        with self._lock:
+            if self._pr is None:
+                self._pr = result
+            return self._pr
 
 
 def symbol_pagerank(index, seeds=None, *, iterations: int = 25,
@@ -240,8 +259,12 @@ def symbol_pagerank(index, seeds=None, *, iterations: int = 25,
     paths, or a `{seed: weight}` mapping for personalized PageRank.
     """
     g = index.graph
-    if seeds is None and g._sym_pr is not None:
-        return g._sym_pr
+    # WP-9004: cache reads/writes are guarded by the graph lock (concurrent
+    # tabs share one Graph); the computation itself runs unlocked.
+    if seeds is None:
+        with g._lock:
+            if g._sym_pr is not None:
+                return g._sym_pr
 
     def_nodes: set[str] = set()
     node_file: dict[str, str] = {}
@@ -276,7 +299,9 @@ def symbol_pagerank(index, seeds=None, *, iterations: int = 25,
 
     if not def_nodes:
         if seeds is None:
-            g._sym_pr = {}
+            with g._lock:
+                if g._sym_pr is None:
+                    g._sym_pr = {}
         return {}
 
     for d in (by_qual, by_bare, file_top_defs):
@@ -417,7 +442,10 @@ def symbol_pagerank(index, seeds=None, *, iterations: int = 25,
     top = max(def_scores.values()) or 1.0
     result = {u: r / top for u, r in def_scores.items()}
     if seeds is None:
-        g._sym_pr = result
+        with g._lock:
+            if g._sym_pr is None:
+                g._sym_pr = result
+            return g._sym_pr
     return result
 
 

@@ -256,7 +256,10 @@ def backup_copy(src: Path, dest: Path, keep_existing: bool = True) -> bool:
         if security.is_sensitive_path(Path(src)):
             return False
     except Exception:
-        pass                       # a failed guard must not break a backup
+        # WP-9003 (ARCH-02): fail CLOSED.  A sensitivity check that raises must
+        # not be treated as "not sensitive" -- that would back up bytes the
+        # guard could not vouch for.  Refuse to copy instead.
+        return False
     if keep_existing and Path(dest).exists():
         return True
     copy_file_atomic(src, dest)

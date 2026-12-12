@@ -37,6 +37,7 @@ platform honours it. There is no WAN exposure and no remote bind option.
 
 from __future__ import annotations
 
+import copy
 import hmac
 import json
 import logging
@@ -80,6 +81,10 @@ _LOOPBACK_SET = set(_LOOPBACK_HOSTS)
 # Sensible cap on request bodies so a client cannot force unbounded reads.
 _MAX_BODY_BYTES = 2 * 1024 * 1024
 _BODY_TOO_LARGE = object()
+# A body whose bytes are not valid JSON (or not decodable) is a caller error:
+# refusing it as HTTP 400 keeps a malformed request from silently coercing to
+# `{}` and mutating state on a payload the client never actually sent.
+_BODY_MALFORMED = object()
 
 # WP-5403b: cap on queued prompts a busy session may hold before the queue
 # refuses new items (users can cancel/edit/clear to make room).
@@ -160,6 +165,33 @@ def _as_float(value: Any) -> float:
         return 0.0
 
 
+def _relay_fingerprint(entry: dict[str, Any]) -> tuple[str, str, str]:
+    """The identity of one relay channel: (name, kind, url), normalized.
+
+    A client may only NARROW the daemon's trusted relay set, never introduce an
+    arbitrary channel, so the requested entry must name the exact configured
+    (name, kind, url) triple to be kept."""
+    return (
+        str(entry.get("name") or "").strip().lower(),
+        str(entry.get("kind") or "").strip().lower(),
+        str(entry.get("url") or "").strip(),
+    )
+
+
+def _narrow_relay_channels(trusted: Any, requested: Any) -> list[dict[str, Any]]:
+    """Keep only the requested relay channels that match a trusted one.
+
+    `trusted` is the union of the session config's `permission_relay_channels`
+    and the daemon's `--channels` default. Every requested entry that is not an
+    exact (name, kind, url) match is dropped, so an HTTP body can never add an
+    unvalidated relay channel -- it can only select (narrow) from trusted ones."""
+    requested_entries = _coerce_channel_entries(requested)
+    trusted_entries = _coerce_channel_entries(trusted)
+    trusted_fps = {_relay_fingerprint(e) for e in trusted_entries}
+    return [e for e in requested_entries
+            if _relay_fingerprint(e) in trusted_fps]
+
+
 # Bus event kinds that advance the live supervision fields on a
 # `WorkspaceSession` while a background run executes (BUG-008 / UX #3).
 _LIVE_EVENT_KINDS = ("step", "gather_done", "call", "llm_start", "answer")
@@ -228,6 +260,9 @@ class WorkspaceSession:
     prompt_queue: list[QueuedPrompt] = field(default_factory=list, repr=False)
     _queue_lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False)
+    # WP-9009: explicit pinned context the currently-running prompt carries
+    # (surfaced by the queue auto-drain so a queued `@file` pin is not dropped).
+    pinned: list[str] = field(default_factory=list, repr=False)
 
     @property
     def session_id(self) -> str:
@@ -377,6 +412,10 @@ class DaemonServer:
         self._lock = threading.RLock()
         self._sessions: dict[str, WorkspaceSession] = {}
         self._indexes: dict[str, Any] = {}
+        # WP-9009: the set of roots ("" == every root) currently being quiesced.
+        # `_prompt` refuses new admission while a session's root is present, so
+        # `quiesce()` cannot be undercut by a freshly-admitted run.
+        self._quiescing: set[str] = set()
         self._http: Any = None
         self._thread: threading.Thread | None = None
         self._started = False
@@ -541,13 +580,17 @@ class DaemonServer:
         cfg = self._load_cfg(root_path, profile)
         if permission_mode:
             cfg.permission_mode = str(permission_mode).strip().lower()
-        # WP-5104: explicit `--channels` from the client overrides the session's
-        # configured relay channels (trust-gated: `permission_relay_channels` is
-        # in config.EXEC_FIELDS, and the client can only narrow to trusted ones).
+        # WP-9009 (ARCH-21): `permission_relay_channels` from the HTTP body may
+        # only NARROW the daemon's trusted relay set (session config + daemon
+        # `--channels`); an arbitrary channel never survives the gate.
         if relay_channels is not None:
             try:
-                cfg.permission_relay_channels = list(relay_channels)
-            except TypeError:
+                trusted = list(
+                    getattr(cfg, "permission_relay_channels", None) or [])
+                trusted = trusted + list(self._relay_channels_default or [])
+                cfg.permission_relay_channels = _narrow_relay_channels(
+                    trusted, relay_channels)
+            except (TypeError, ValueError):
                 cfg.permission_relay_channels = []
         approval = str(getattr(cfg, "approval_policy", "ask") or "ask").lower()
         idx = self._index_for(root_path)
@@ -569,9 +612,9 @@ class DaemonServer:
             interactive=approval != "never",
             timeout_s=relay_timeout,
         )
-        ctx.policy = policy_mod.PolicyEngine(
-            cfg, root=root_path, event_bus=bus,
-            budget_ledger=ctx.budget_ledger)
+        # The policy engine is bound AFTER any worktree re-root below: it must
+        # resolve paths against the session's FINAL `ctx.root`, never the
+        # primary root a worktree session was cloned from.
         if ctx.review_queue is not None:
             try:
                 ctx.review_queue.set_listener(
@@ -602,6 +645,9 @@ class DaemonServer:
             # `idx.root`. Re-root a copy onto the worktree so reads and writes
             # land in the isolated checkout, never the primary working tree.
             ctx.idx = self._re_root_index(idx, handle.path)
+        ctx.policy = policy_mod.PolicyEngine(
+            cfg, root=ctx.root, event_bus=bus,
+            budget_ledger=ctx.budget_ledger)
         with self._lock:
             self._sessions[ctx.session_id] = ws
         bus.emit("session_created", root=str(ctx.root),
@@ -672,40 +718,66 @@ class DaemonServer:
         """Drain active (running) sessions; refuse while a worker still runs.
 
         Idle sessions are left open: quiescing is about waiting out in-flight
-        work, not forcibly closing a session that is merely parked."""
+        work, not forcibly closing a session that is merely parked. While the
+        quiesce is in flight, `_prompt` refuses new admission for the scoped
+        root (never killing a foreground session that is already running)."""
         wanted = Path(root).expanduser().resolve() if root is not None else None
-        targets: list[WorkspaceSession] = []
-        for ws in self._all_sessions():
-            if ws.state == "closed":
-                continue
-            if wanted is not None:
-                base = ws.project_root or ws.ctx.root
-                try:
-                    if Path(base).resolve() != wanted:
-                        continue
-                except OSError:
+        key = str(wanted) if wanted is not None else ""
+        with self._lock:
+            self._quiescing.add(key)
+        try:
+            targets: list[WorkspaceSession] = []
+            for ws in self._all_sessions():
+                if ws.state == "closed":
                     continue
-            targets.append(ws)
-        running = [ws for ws in targets if ws.state in _ACTIVE_STATES]
-        if not running:
+                if wanted is not None:
+                    base = ws.project_root or ws.ctx.root
+                    try:
+                        if Path(base).resolve() != wanted:
+                            continue
+                    except OSError:
+                        continue
+                targets.append(ws)
+            running = [ws for ws in targets if ws.state in _ACTIVE_STATES]
+            if not running:
+                return True, ""
+            for ws in running:
+                ws.state = "draining"
+            deadline = time.monotonic() + max(0.0, float(timeout_s or 0.0))
+            while True:
+                still = [ws for ws in running
+                         if ws.state in (*_ACTIVE_STATES, "draining")]
+                if not still:
+                    break
+                if time.monotonic() >= deadline:
+                    verb = f" for {root}" if root is not None else ""
+                    return (False,
+                            f"cannot maintain now: {len(still)} active "
+                            f"session(s){verb}")
+                time.sleep(0.02)
+            for ws in running:
+                self.close_session(ws.session_id, reason="quiesced")
             return True, ""
-        for ws in running:
-            ws.state = "draining"
-        deadline = time.monotonic() + max(0.0, float(timeout_s or 0.0))
-        while True:
-            still = [ws for ws in running
-                     if ws.state in (*_ACTIVE_STATES, "draining")]
-            if not still:
-                break
-            if time.monotonic() >= deadline:
-                verb = f" for {root}" if root is not None else ""
-                return (False,
-                        f"cannot maintain now: {len(still)} active "
-                        f"session(s){verb}")
-            time.sleep(0.02)
-        for ws in running:
-            self.close_session(ws.session_id, reason="quiesced")
-        return True, ""
+        finally:
+            with self._lock:
+                self._quiescing.discard(key)
+
+    def _quiescing_for(self, ws: WorkspaceSession) -> bool:
+        """Whether `ws`'s root (or every root) is currently being quiesced."""
+        with self._lock:
+            quiescing = set(self._quiescing)
+        if not quiescing:
+            return False
+        if "" in quiescing:
+            return True
+        base = ws.project_root or ws.ctx.root
+        if base is None:
+            return False
+        try:
+            base_key = str(Path(base).resolve())
+        except OSError:
+            return False
+        return base_key in quiescing
 
     # ------------------------------------------------------------------ #
     # internals
@@ -784,9 +856,14 @@ class DaemonServer:
         from .index import Index
         if idx is None:
             return Index(root, [])
+        # WP-9009 (ARCH-21): shallow-copy every Chunk so `Index.hydrate()` on a
+        # worktree session mutates the COPY's `source`, never the primary repo's
+        # warm cached index (which would leak the primary root's file contents
+        # into the isolated checkout).
+        chunks = [copy.copy(c) for c in (getattr(idx, "chunks", []) or [])]
         return Index(
             root,
-            list(getattr(idx, "chunks", []) or []),
+            chunks,
             dict(getattr(idx, "file_summaries", None) or {}),
             dict(getattr(idx, "file_hashes", None) or {}),
             dict(getattr(idx, "file_stats", None) or {}),
@@ -892,6 +969,9 @@ class DaemonServer:
             if body is _BODY_TOO_LARGE:
                 self._json(handler, 413, {"error": "request body too large"})
                 return
+            if body is _BODY_MALFORMED:
+                self._json(handler, 400, {"error": "invalid JSON body"})
+                return
             status, payload = self._route(method, parsed.path, query, body)
             self._json(handler, status, payload)
         except Exception as exc:      # never kill the daemon on one request
@@ -931,7 +1011,7 @@ class DaemonServer:
         try:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
-            return {}
+            return _BODY_MALFORMED
         return data if isinstance(data, dict) else {}
 
     @staticmethod
@@ -976,12 +1056,12 @@ class DaemonServer:
                 return 200, {"ok": True, "packages": [
                     {"name": item.name, "version": item.version,
                      "kind": item.kind,
-                     "path": safety.redact(item.path.as_posix()),
+                     "path": safety.scrub(item.path.as_posix()),
                      "trusted": item.trusted}
                     for item in items]}
             except (OSError, ValueError) as exc:
                 return 400, {"ok": False,
-                             "error": safety.redact(str(exc))}
+                             "error": safety.scrub(str(exc))}
         if path == "/v1/quiesce" and method == "POST":
             root = body.get("root")
             try:
@@ -1200,8 +1280,8 @@ class DaemonServer:
         from . import safety
         from .channels import RelayPrompt
         capability = str(payload.get("category") or "shell")
-        target = safety.redact(str(payload.get("detail") or ""))[:240]
-        reason = safety.redact(
+        target = safety.scrub(str(payload.get("detail") or ""))[:240]
+        reason = safety.scrub(
             str(payload.get("action_summary") or payload.get("reason") or ""))[:300]
         timeout = float(getattr(ws.ctx.cfg, "permission_relay_timeout_s", 120.0)
                         or 120.0)
@@ -1329,7 +1409,7 @@ class DaemonServer:
             "ok": True,
             "session_id": ws.session_id,
             "changed_files": list(ws.changed_files),
-            "diff": safety.redact(diff),
+            "diff": safety.scrub(diff),
         }
 
     def _create_or_attach(self, body: dict[str, Any]) -> tuple[int, Any]:
@@ -1390,6 +1470,12 @@ class DaemonServer:
         with self._lock:
             if ws.state in _ACTIVE_STATES:
                 return 409, {"error": "session is busy"}
+            # WP-9009: while the daemon is quiescing (this root or globally),
+            # refuse NEW prompts so a concurrent `quiesce()` cannot be undercut
+            # by a freshly-admitted run. Active foreground sessions are left to
+            # drain on their own; only admission is refused here.
+            if self._quiescing_for(ws):
+                return 409, {"error": "session is quiescing"}
             ws.background = ws.background or bool(body.get("background", False))
             if ws.background:
                 limit = self._max_parallel(ws.ctx.cfg)
@@ -1409,18 +1495,27 @@ class DaemonServer:
                      "state": state}
 
     def _spawn_prompt(self, ws: WorkspaceSession, task: str,
-                      apply_: bool) -> None:
+                      apply_: bool, pinned: list[str] | None = None) -> None:
         """Mark `ws` running and start a worker for `task` (no busy/parallel
         checks: the caller owns admission, e.g. the prompt queue auto-drain)."""
         ws.task = task
+        ws.pinned = [str(p) for p in (pinned or []) if str(p)]
         ws.progress = {"phase": "running", "step": 0,
                        "max_steps": int(getattr(ws.ctx.cfg, "max_steps", 0)
                                          or 0)}
         ws.error = ""
         ws.state = "running"
         ws.last_activity = time.time()
+        # WP-9009: a fresh prompt starts from a CLEAR cancel event, so a prior
+        # cancel (which set `ctx.cancel_event`) can never permanently poison the
+        # session's next run.
+        try:
+            ws.ctx.cancel_event.clear()
+        except (AttributeError, TypeError) as exc:
+            logger.debug("Could not clear session cancel event: %s", exc)
+            pass
         worker = spawn_thread_with_context(
-            self._prompt_worker, args=(ws.session_id, task, apply_),
+            self._prompt_worker, args=(ws.session_id, task, apply_, ws.pinned),
             name=f"pedacito-daemon-{ws.session_id[-6:]}", daemon=True)
         ws.workers.append(worker)
 
@@ -1465,7 +1560,8 @@ class DaemonServer:
                     pass
                 with self._lock:
                     if ws.state == "idle" and not self._cooldown_stop.is_set():
-                        self._spawn_prompt(ws, ws.task, ws.rate_limit_apply)
+                        self._spawn_prompt(ws, ws.task, ws.rate_limit_apply,
+                                           pinned=getattr(ws, "pinned", None))
 
     def _on_bus_event(self, session_id: str, env: Any) -> None:
         """Mirror permission traffic and live run progress into the session."""
@@ -1537,13 +1633,14 @@ class DaemonServer:
             pass
 
     def _prompt_worker(self, session_id: str, task: str,
-                       apply_: bool) -> None:
+                       apply_: bool, pinned: list[str] | None = None) -> None:
         ws = self.get_session(session_id)
         if ws is None or ws.state == "closed":
             return
         ctx = ws.ctx
         bus = ctx.event_bus
         cfg = ctx.cfg
+        pins = [str(p) for p in (pinned or []) if str(p)]
         # Steering: deliver queued messages between gather steps (the same
         # `cfg._steer` wiring the chat/REPL paths use).
         if getattr(cfg, "allow_steering", True):
@@ -1556,13 +1653,17 @@ class DaemonServer:
         drained_cleanly = False
         try:
             if bus is not None:
-                bus.emit("prompt_started", task=task[:4000], apply=bool(apply_))
+                bus.emit("prompt_started", task=task[:4000], apply=bool(apply_),
+                         pinned=list(pins))
             with use_session(ctx):
                 if self._runner is not None:
                     try:
-                        result = self._runner(ctx, task, apply_)
+                        result = self._runner(ctx, task, apply_, pins)
                     except TypeError:
-                        result = self._runner(ctx, task)
+                        try:
+                            result = self._runner(ctx, task, apply_)
+                        except TypeError:
+                            result = self._runner(ctx, task)
                 else:
                     result = None
             reply = ""
@@ -1644,6 +1745,16 @@ class DaemonServer:
             except (AttributeError, TypeError, KeyError) as exc:
                 logger.debug("Could not clear steering config: %s", exc)
                 pass
+            # WP-9009: drop the finished worker from the live thread list so
+            # `ws.workers` only ever holds in-flight threads (drain/stop join
+            # semantics and the `draining` predicate stay honest).
+            current = threading.current_thread()
+            with self._lock:
+                try:
+                    ws.workers = [t for t in ws.workers if t is not current]
+                except (AttributeError, TypeError, ValueError) as exc:
+                    logger.debug("Could not prune finished worker: %s", exc)
+                    pass
         # WP-5403b: auto-drain AFTER `_steer` is released so the next worker
         # owns it. Synchronize with `self._lock` and re-check cancel_event +
         # `_ACTIVE_STATES` atomically so a concurrent `_prompt` or `_cancel`
@@ -1651,10 +1762,17 @@ class DaemonServer:
         if drained_cleanly:
             with self._lock:
                 if (not ctx.cancel_event.is_set()
-                        and ws.state not in _ACTIVE_STATES):
+                        and ws.state not in _ACTIVE_STATES
+                        and not self._quiescing_for(ws)):
                     nxt = ws.pop_next_prompt()
                     if nxt is not None:
-                        self._spawn_prompt(ws, nxt.text, True)
+                        # WP-9009: honor the queued item's mode and carry its
+                        # pinned files instead of forcing apply=True / dropping
+                        # the pins on every auto-drained prompt.
+                        apply_nxt = str(nxt.mode or "task").lower() in (
+                            "task", "auto")
+                        self._spawn_prompt(ws, nxt.text, apply_nxt,
+                                           pinned=list(nxt.pinned))
 
     def _cancel(self, ws: WorkspaceSession) -> tuple[int, Any]:
         try:
@@ -1662,7 +1780,11 @@ class DaemonServer:
         except (AttributeError, OSError, RuntimeError, ValueError) as exc:
             logger.debug("Could not cancel session context: %s", exc)
             pass
-        ws.state = "idle"
+        # WP-9009: publish the idle transition under the same lock the worker
+        # and admission paths use, so a cancel can never race a queue drain or a
+        # fresh `_prompt` into an incoherent state.
+        with self._lock:
+            ws.state = "idle"
         ws.last_activity = time.time()
         return 200, {"ok": True, "session_id": ws.session_id,
                      "cancelled": True}
@@ -1762,7 +1884,16 @@ class DaemonServer:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or ws.state == "closed":
                     break
-                waiting, _ = bus.wait(current, timeout=min(0.5, remaining))
+                waiting, resynced = bus.wait(current, timeout=min(0.5, remaining))
+                if resynced:
+                    frame = {"seq": current, "kind": "resync",
+                             "session_id": ws.session_id}
+                    handler.wfile.write(
+                        ("id: resync\nevent: resync\ndata: "
+                         + json.dumps(frame) + "\n\n").encode("utf-8"))
+                    handler.wfile.flush()
+                    current = bus.seq
+                    waiting = []
                 if waiting:
                     for event in waiting:
                         payload = json.dumps(event.to_dict(), default=str)
@@ -1864,7 +1995,8 @@ def daemon_status(state_dir: Path | str | None = None) -> dict[str, Any]:
             "info": info, "health": health}
 
 
-def run_task_in_session(ctx, task: str, apply_: bool = True) -> dict:
+def run_task_in_session(ctx, task: str, apply_: bool = True,
+                        pinned: list[str] | None = None) -> dict:
     """The daemon's default worker runner: run `task` in the session's context.
 
     Builds the LLM client and agent from the session's (warm, shared) index and
@@ -1899,7 +2031,8 @@ def run_task_in_session(ctx, task: str, apply_: bool = True) -> dict:
         pass
     agent = Agent(idx, client, cfg)
     tr = loop_mod.run_task(root, cfg, client, agent, idx, str(task),
-                           apply=bool(apply_))
+                           apply=bool(apply_),
+                           pinned=[str(p) for p in (pinned or []) if str(p)])
     changed: list[str] = []
     diffs: list[str] = []
     for r in (getattr(tr, "results", None) or []):

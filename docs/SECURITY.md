@@ -1320,6 +1320,98 @@ path is resolved through `security.resolve_safe_path`, so an escaping symlink or
 junction is refused. Every string is redacted, and the view makes no network or
 model call. A debug report is written only when you choose to save it.
 
+## v0.9.0 trust boundaries
+
+Version 0.9.0 tightens the authorization, sandbox and persistence layers with a
+defense-in-depth pass (WP-9001a/b, WP-9002, WP-9007, WP-9008, WP-9012, WP-9013,
+WP-9019, WP-9021). Each boundary below is fixed and non-negotiable.
+
+### PolicyEngine deny precedence and unified taint quarantine
+
+`PolicyEngine` hard `deny` now always wins. A taint-quarantined turn can never
+downgrade a `plan`-mode `deny` into an `ask`: the taint layer may only *add*
+friction to a decision, never grant an auto-approval the policy already refused.
+Cached session grants (`SEC-03`) are refused while a turn is taint-quarantined, so
+an earlier "allow for session" never silently auto-approves after the turn observed
+untrusted data. The unified `TaintTracker` plus `safety.frame` quarantine spans every
+entry point — edits, hooks and cached grants alike — so a quarantined turn cannot
+slip through a code path that forgot to check.
+
+### Broker-backed capability escalation stays fail-closed
+
+In an interactive session the live permission broker may offer capabilities the
+config left off (`run`, `write`/`append`/`move`/`delete`, `browser`, `screenshot`).
+Those offers exist only behind a live human: headless, `safe_mode` and `plan` mode
+stay fail-closed, so a scripted or unattended run can never silently gain a mutating
+capability. The broker asks with the exact target and a scrubbed diff; see
+[The permission broker](#the-permission-broker).
+
+### IP-pinned SSRF, union scrubbing and keyring scoping
+
+Shared IP-pinned SSRF-safe HTTP lives in `pedacito/net.py`. `webfetch`, MCP's HTTP
+session and `mcp_oauth` all resolve a host once through `security.resolve_checked`
+and pin the connection to that address, so DNS rebinding and private/loopback
+addresses are refused uniformly. The union secret scrubber `safety.scrub()` runs
+both `redact` (provider-shaped tokens, private keys, high-entropy assignments) and
+`security.redact_secrets_in_text` (the audit scanner's own rules) in one pass, and is
+used wherever text persists. Named keyring credentials are always scoped under the
+`pedacito` service namespace, and every keyring call is time-boxed to 5 seconds so a
+headless D-Bus Secret Service cannot hang a turn.
+
+### SEC-01, SEC-02 and redacted SessionStore (SEC-05)
+
+- **SEC-01** — the Providers & API Keys dialog clears the plaintext key field on a
+  provider switch, on dialog close and on reopen, so a provider switch never carries
+  the previous provider's key and a reopened dialog starts empty.
+- **SEC-02** — the GUI hard-refuses writing a plaintext `api_key` or a `[credentials]`
+  table into a project `.pedacito.toml`. Named credentials are user-level only; the
+  loader strips `[credentials]` from any project config it reads.
+- **SEC-05** — the unified `SessionStore` redacts every turn before it persists, so
+  `sessions.db` never stores a raw secret even if a model echoed one.
+
+### Cross-platform OS sandbox hardening
+
+- **Linux.** The Landlock sandbox is read-only on `/` with a private tmpfs scratch
+  area, and `bwrap` chains non-existent `GUARDED` paths and OS keychains out of the
+  child's view. Child spawning uses `os.execvp` directly, never a multithread-unsafe
+  `preexec_fn`, so concurrent runner threads cannot race a fork.
+- **Windows.** `sandbox_win.py` drains child stdout/stderr asynchronously (fixing the
+  >4 KB pipe deadlock), applies `JOBOBJECT_BASIC_UI_RESTRICTIONS` so a child cannot
+  read user input or drive the desktop, runs under a restricted token plus the Low
+  Integrity SID, and restores the Low-Integrity label after a read-only run so the
+  workspace is not left silently writable.
+
+### Git artifact guard and `.git/info/exclude` deconfliction
+
+Pedacito runtime artifacts (`.pedacito/`, `*.pedacito-tmp`, `pytest-of-*`) are
+registered in `.git/info/exclude` — local-only, idempotent and atomic under the
+cross-process lock — so a passive project open never dirties a tracked `.gitignore`.
+`gitops.py` refuses those artifacts at pre-stage, commit and pull-request time, so
+local sessions and checkpoints can never be pushed to a remote.
+
+### Source-grounded hallucination gate
+
+`pedacito/grounding_gate.py` blocks unattended auto-acceptance of material
+hallucinations in non-edit deliverables (`ask`/`explain` answers, `pdc audit` reports,
+`pdc review` summaries, campaign handoff briefs, eval rows). Stage 1 is deterministic
+and zero-LLM: it extracts file-path, line-range and symbol claims and verifies them
+against the index and the disk (through `resolve_safe_path`), then checks test-pass /
+metric / severity / conclusion claims against optional ground-truth evidence. A
+material finding — fabricated files or symbols, false test-pass claims, inverted
+conclusions — blocks auto-acceptance; an opt-in strict-JSON judge may only add
+findings, never remove a Stage-1 one.
+
+### Evolve security lockouts and user-only Persona Packs
+
+`pdc evolve` can copy-and-adapt the harness one mechanism at a time, but
+`evolve.py`'s `LOCKED_SECURITY_PATHS` (plus `sandbox*`, `recovery*`, `permissions*`
+globs and `.git`/`.github`) is non-overridable: a proposal that touches a security,
+sandbox, policy, secret, taint, recovery or auth file is hard-blocked, and every
+touched path is re-verified before a promoted candidate is written back. Stylistic
+Persona Packs load only from `~/.config/pedacito/personas/` — never from an untrusted
+repo `.pedacito/` directory — and any field that tries to alter permissions, sandbox,
+`allow_shell`, `auto_route_allow_hosted` or verification rules is stripped.
+
 ## Reporting a vulnerability
 
 Please open a private security advisory on the GitHub repository, or email

@@ -145,7 +145,7 @@ def test_unknown_mode_value_falls_back_to_two_phase():
 
 def test_config_field_default_validation_and_enum():
     cfg = Config()
-    assert cfg.execution_mode == "two_phase"
+    assert cfg.execution_mode == "auto"
     assert config_mod._ENUM_FIELDS["execution_mode"] == (
         "two_phase", "interleaved", "auto")
     assert config_mod._coerce("execution_mode", " INTERLEAVED ") == "interleaved"
@@ -415,7 +415,7 @@ def test_tui_mode_command_sets_reports_aliases_and_rejects(tmp_path):
     text = lambda: "\n".join(line for _kind, line in session.transcript)
     try:
         session.handle_line("/mode")
-        assert "Execution mode: two_phase (resolved: two_phase)" in text()
+        assert "Execution mode: auto (resolved: two_phase)" in text()
 
         session.handle_line("/mode interleaved")
         assert cfg.execution_mode == "interleaved"
@@ -490,10 +490,11 @@ def test_gui_state_note_event_builds_the_interleaved_feed():
 
 
 def test_gui_state_and_sse_expose_execution_mode(gui):
-    # No project open: the global default config reports two_phase.
+    # No project open: the global default config reports auto (resolving to
+    # two_phase for an uncalibrated local default model).
     status, state = gui.get("/api/state")
     assert status == 200
-    assert state["execution_mode"] == "two_phase"
+    assert state["execution_mode"] == "auto"
     assert state["resolved_execution_mode"] == "two_phase"
     assert state["engine"]["interleaved"] == []
 

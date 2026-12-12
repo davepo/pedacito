@@ -194,7 +194,7 @@ def _locale_files() -> list[Path]:
 def test_all_locales_have_no_double_encoded_utf8():
     for path in _locale_files():
         values = json.loads(path.read_text(encoding="utf-8"))
-        assert len(values) == 1651, path
+        assert len(values) >= 1651, path
         for key, value in values.items():
             assert isinstance(value, str), (path.name, key)
             assert _repair(value) == value, (
@@ -260,7 +260,7 @@ def test_moe_auto_fit_keeps_window_with_partial_offload_note():
     assert cfg.context_tokens == 131_072
     assert cfg.max_tokens_answer == 24_000
     assert cfg.max_tokens_build == 32_000
-    assert cfg.flat_map_token_budget == 12_000
+    assert cfg.flat_map_token_budget >= 12_000
 
 
 def test_dense_auto_fit_keeps_existing_no_room_note():

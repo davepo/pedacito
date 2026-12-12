@@ -703,7 +703,12 @@ def _refactor_rename(q, body):
 
 @post("/api/stop")
 def _stop(q, body):
-    return 200, {"ok": jobs.stop_job()}
+    sid, err = gui_core.resolve_post_session(body)
+    if err is not None:
+        return err
+    force = bool((body or {}).get("force"))
+    with gui_core.use_session_scope(sid):
+        return 200, {"ok": jobs.stop_job(force=force)}
 
 @post("/api/steer")
 def _steer(q, body):
@@ -751,12 +756,27 @@ def _permission_decide(q, body):
 
 @post("/api/restore")
 def _restore(q, body):
+    body = body or {}
+    snap_id = str(body.get("snapshot") or body.get("id")
+                  or body.get("checkpoint") or "").strip()
     root = _effective_root()
     ok, reason = workspace.check_maintenance_safe(
         root, action="restore", force=bool(body.get("force")))
     if not ok:
         return 409, {"ok": False, "detail": reason}
-    ok, detail = jobs.restore_snapshot(str(body.get("snapshot", "")))
+    if snap_id:
+        is_cp = snap_id == "__external__" or snap_id.startswith("cp_")
+        if not is_cp and root is not None:
+            try:
+                checkpoints_mod.resolve_id(root, snap_id)
+                is_cp = True
+            except checkpoints_mod.CheckpointError:
+                is_cp = False
+        if is_cp:
+            cp_handler = POST_ROUTES.get("/api/checkpoints/restore")
+            if cp_handler is not None:
+                return cp_handler(q, {**body, "id": snap_id})
+    ok, detail = jobs.restore_snapshot(snap_id)
     return (200 if ok else 400), {"ok": ok, "detail": detail}
 
 post("/api/undo")(_restore)
@@ -820,6 +840,31 @@ def _plan_revise(q, body):
         "plan": plan_payload(),
     }
 
+@post("/api/plan/clear")
+def _plan_clear(q, body):
+    with STATE.lock:
+        root = STATE.root
+        busy = STATE.job is not None and STATE.job.active
+        if root is not None and STATE.cfg is not None:
+            path = STATE.plan_path or (root / STATE.cfg.auto_plan_file)
+        else:
+            path = None
+    if root is None:
+        return 409, {"ok": False, "detail": _plan_message("no_project")}
+    if busy:
+        return 409, {"ok": False, "detail": _plan_message("busy")}
+    from .. import plan as plan_mod
+    purge = bool(body.get("purge"))
+    try:
+        result = plan_mod.clear_plan(root, path, archive=not purge)
+    except Exception as exc:
+        return 500, {"ok": False, "detail": safety.redact(str(exc))}
+    STATE.clear_plan_state()
+    STATE.bus.publish("plan", path="", reason="cleared")
+    return 200, {"ok": True, "cleared": bool(result.get("cleared")),
+                 "archived": result.get("archived"),
+                 "plan": plan_payload()}
+
 @post("/api/plan/execute")
 def _plan_execute(q, body):
     with STATE.lock:
@@ -849,6 +894,9 @@ def _plan_execute(q, body):
         "apply": True, "run": "apply", "write": "apply",
         "verify": "", "repair": "", "creative": bool(
             getattr(cfg, "creative_mode", False)),
+        # B-04: the echo already happened in `jobs.echo_submission` below, so
+        # `run_auto` must not double-echo a second user bubble.
+        "_echoed": True,
     }
     job = jobs.spawn(
         "auto", "executing reviewed plan",
@@ -865,6 +913,30 @@ def _plan_execute(q, body):
     return 200, {"ok": True, "job": job.id,
                  "permission_mode": str(getattr(cfg, "permission_mode", "ask")
                                         or "ask")}
+
+@get("/api/external/roots")
+def _external_roots_get(q, body=None):
+    return 200, {"ok": True, **STATE.external_roots_and_grants()}
+
+@post("/api/external/roots")
+def _external_roots_post(q, body):
+    action = str(body.get("action") or "").strip().lower()
+    if action == "add":
+        ok, detail = STATE.add_external_root(
+            str(body.get("kind") or ""), str(body.get("value") or ""))
+        if not ok:
+            return 400, {"ok": False, "detail": detail}
+        return 200, {"ok": True, **STATE.external_roots_and_grants()}
+    if action == "revoke":
+        ok, detail = STATE.revoke_external_grant(
+            str(body.get("kind") or ""), str(body.get("value") or ""),
+            category=str(body.get("category") or ""),
+            key=str(body.get("key") or ""))
+        if not ok:
+            return 400, {"ok": False, "detail": detail}
+        return 200, {"ok": True, **STATE.external_roots_and_grants()}
+    return 400, {"ok": False, "detail": "action must be 'add' or 'revoke'"}
+
 
 @post("/api/spec/refine")
 def _spec_refine(q, body):
@@ -972,3 +1044,334 @@ def _shutdown(q, body):
     threading.Thread(target=shutdown_server, daemon=True,
                      name="pedacito-gui-shutdown").start()
     return 200, {"ok": True}
+
+
+_RUNNER_LOCK = threading.Lock()
+_RUNNER_JOBS: dict[str, dict] = {}
+_RUNNER_HISTORY_CAP = 40
+
+
+def _runner_prune_locked() -> None:
+    if len(_RUNNER_JOBS) <= _RUNNER_HISTORY_CAP:
+        return
+    finished = [
+        (k, v.get("started_at", 0.0))
+        for k, v in _RUNNER_JOBS.items()
+        if not v.get("running")
+    ]
+    finished.sort(key=lambda pair: pair[1])
+    while len(_RUNNER_JOBS) > _RUNNER_HISTORY_CAP and finished:
+        k, _ = finished.pop(0)
+        _RUNNER_JOBS.pop(k, None)
+
+
+def _runner_check_policy(root: Path, cfg, argv: list[str], cmd_text: str):
+    """Enforce safe_mode, PolicyEngine, shell_deny and quarantine posture."""
+    from pedacito import policy as policy_mod
+    from pedacito.tools import execution as exec_mod
+
+    if getattr(cfg, "safe_mode", False):
+        return 403, {"ok": False, "detail": "Blocked by safe_mode."}
+    mode = str(getattr(cfg, "permission_mode", "ask") or "ask").strip().lower()
+    if mode == "plan":
+        return 403, {"ok": False,
+                     "detail": "permission_mode=plan forbids command execution."}
+    deny_msg = exec_mod._deny_error(cfg, argv)
+    if deny_msg:
+        return 403, {"ok": False, "detail": deny_msg}
+    try:
+        decision = policy_mod.enforce(cfg, "run", cmd_text, root=root)
+    except Exception as exc:
+        return 403, {"ok": False,
+                     "detail": f"Denied by policy: policy evaluation error: {exc}"}
+    if decision is not None and getattr(decision, "decision", "") == "deny":
+        return 403, {
+            "ok": False,
+            "detail": (f"Denied by policy ({getattr(decision, 'matched_rule', '')}): "
+                       f"{getattr(decision, 'reason', '')}"),
+        }
+    if decision is not None and getattr(decision, "decision", "") == "ask":
+        refusal = security.resolve_quarantine_ask(decision, "run", cmd_text)
+        if refusal:
+            return 403, {"ok": False, "detail": refusal}
+    return None
+
+
+@post("/api/runner/start")
+def _runner_start(q, body):
+    """Start a streaming command in the workspace via PolicyEngine + processes.py."""
+    import uuid
+    from pedacito import proc, processes
+
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    body = body or {}
+    command = body.get("command") or body.get("cmd")
+    target_id = str(body.get("id") or body.get("target") or "").strip()
+    if not command and target_id:
+        try:
+            targets = runner_mod.detect_runnable_targets(root)
+        except OSError as exc:
+            return 400, {"ok": False, "detail": str(exc)}
+        for target in targets.get("commands") or []:
+            if target.get("id") == target_id:
+                command = target
+                break
+        if not command:
+            return 404, {"ok": False,
+                         "detail": f"No runnable target {target_id!r}."}
+    if isinstance(command, dict):
+        argv_raw = command.get("argv")
+        if isinstance(argv_raw, (list, tuple)) and argv_raw:
+            argv = [str(x) for x in argv_raw]
+            cmd_text = proc.join_command(argv)
+        else:
+            cmd_text = str(command.get("command") or "").strip()
+            try:
+                argv = proc.split_command(cmd_text)
+            except ValueError as exc:
+                return 400, {"ok": False, "detail": f"Invalid command: {exc}"}
+    elif isinstance(command, (list, tuple)):
+        argv = [str(x) for x in command]
+        cmd_text = proc.join_command(argv)
+    else:
+        cmd_text = str(command or "").strip()
+        try:
+            argv = proc.split_command(cmd_text)
+        except ValueError as exc:
+            return 400, {"ok": False, "detail": f"Invalid command: {exc}"}
+    if not argv or not cmd_text:
+        return 400, {"ok": False, "detail": "Command is required."}
+    try:
+        timeout_s = float(body.get("timeout") or 60.0)
+    except (TypeError, ValueError):
+        return 400, {"ok": False, "detail": "timeout must be a number."}
+    timeout_s = max(1.0, min(600.0, timeout_s))
+
+    with STATE.lock:
+        cfg = STATE.cfg
+    if cfg is None:
+        cfg = _how_config()
+
+    blocked = _runner_check_policy(root, cfg, argv, cmd_text)
+    if blocked is not None:
+        return blocked
+
+    run_id = uuid.uuid4().hex[:12]
+    # Spawn inside the long-lived watcher thread rather than the transient
+    # ThreadingHTTPServer request thread: on Linux, `bwrap --die-with-parent`
+    # binds PR_SET_PDEATHSIG to the spawning *thread* (tid), so spawning from
+    # the HTTP handler thread would SIGKILL (-9) the child as soon as HTTP 202
+    # returns.
+    started_ev = threading.Event()
+    start_outcome: dict = {}
+
+    def _watch():
+        try:
+            rec = processes.start(
+                root, argv, name=f"runner-{run_id}", cfg=cfg, wait=0.0)
+        except ValueError as exc:
+            start_outcome["err"] = (403, {"ok": False, "detail": safety.redact(str(exc))})
+            started_ev.set()
+            return
+        except OSError as exc:
+            start_outcome["err"] = (400, {"ok": False, "detail": safety.redact(str(exc))})
+            started_ev.set()
+            return
+        if rec.get("status") == "error":
+            start_outcome["err"] = (
+                400,
+                {"ok": False,
+                 "detail": safety.redact(str(rec.get("error") or "Failed to start."))},
+            )
+            started_ev.set()
+            return
+
+        entry = {
+            "id": run_id,
+            "root": str(root),
+            "proc_name": str(rec.get("name") or f"runner-{run_id}"),
+            "pid": int(rec.get("pid") or 0),
+            "log_path": str(rec.get("log") or ""),
+            "command": safety.redact(cmd_text),
+            "started_at": time.monotonic(),
+            "timeout": timeout_s,
+            "running": True,
+            "exit_code": rec.get("returncode"),
+            "timed_out": False,
+            "cancelled": False,
+            "duration_ms": 0,
+        }
+        with _RUNNER_LOCK:
+            _RUNNER_JOBS[run_id] = entry
+            _runner_prune_locked()
+        start_outcome["entry"] = entry
+        started_ev.set()
+
+        pid = entry["pid"]
+        pname = entry["proc_name"]
+        deadline = entry["started_at"] + timeout_s
+        while True:
+            with _RUNNER_LOCK:
+                if entry["cancelled"] or not entry["running"]:
+                    break
+            child = processes._get_child(pid) if pid else None
+            rc = child.poll() if child is not None else None
+            if rc is not None:
+                with _RUNNER_LOCK:
+                    entry["exit_code"] = rc
+                    entry["running"] = False
+                    entry["duration_ms"] = int(
+                        (time.monotonic() - entry["started_at"]) * 1000)
+                break
+            if child is None and pid:
+                found = processes._find(root, pname)
+                if found is None or found.get("status") != "running":
+                    with _RUNNER_LOCK:
+                        entry["exit_code"] = (found or {}).get("returncode", 0)
+                        entry["running"] = False
+                        entry["duration_ms"] = int(
+                            (time.monotonic() - entry["started_at"]) * 1000)
+                    break
+            if time.monotonic() >= deadline:
+                processes.stop(root, pname)
+                child = processes._get_child(pid) if pid else None
+                rc = child.poll() if child is not None else -1
+                with _RUNNER_LOCK:
+                    entry["timed_out"] = True
+                    entry["exit_code"] = rc if rc is not None else -1
+                    entry["running"] = False
+                    entry["duration_ms"] = int(
+                        (time.monotonic() - entry["started_at"]) * 1000)
+                break
+            time.sleep(0.05)
+
+    threading.Thread(
+        target=_watch, name=f"pedacito-gui-runner-{run_id}", daemon=True
+    ).start()
+    if not started_ev.wait(timeout=15.0):
+        return 500, {"ok": False, "detail": "Timed out starting command."}
+    if "err" in start_outcome:
+        return start_outcome["err"]
+    entry = start_outcome["entry"]
+    return 202, {
+        "ok": True,
+        "id": run_id,
+        "proc_name": entry["proc_name"],
+        "command": entry["command"],
+        "pid": entry["pid"],
+        "running": True,
+        "timeout": timeout_s,
+    }
+
+
+@get("/api/runner/stream")
+def _runner_stream(q, body=None):
+    """Incremental stdout/stderr chunks + status + active processes."""
+    from pedacito import processes
+
+    run_id = str((q.get("id") or [""])[0] or "").strip()
+    try:
+        offset = max(0, int((q.get("offset") or ["0"])[0] or 0))
+    except (TypeError, ValueError):
+        return 400, {"ok": False, "detail": "offset must be an integer."}
+
+    with _RUNNER_LOCK:
+        entry = _RUNNER_JOBS.get(run_id)
+        if entry is None:
+            return 404, {"ok": False, "detail": f"Unknown runner job {run_id!r}."}
+        snap = dict(entry)
+
+    root = Path(snap["root"])
+    if snap["running"]:
+        pid = snap["pid"]
+        child = processes._get_child(pid) if pid else None
+        rc = child.poll() if child is not None else None
+        if rc is not None:
+            with _RUNNER_LOCK:
+                entry["exit_code"] = rc
+                entry["running"] = False
+                entry["duration_ms"] = int(
+                    (time.monotonic() - entry["started_at"]) * 1000)
+                snap = dict(entry)
+
+    chunk = ""
+    next_offset = offset
+    raw_log = snap.get("log_path") or ""
+    if raw_log:
+        try:
+            log_path = security.resolve_safe_path(
+                processes._dir(root), Path(raw_log))
+            if log_path.is_file():
+                with log_path.open("rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    if offset < size:
+                        fh.seek(offset)
+                        data = fh.read(262_144)
+                        next_offset = offset + len(data)
+                        chunk = safety.redact(
+                            data.decode("utf-8", errors="replace"))
+                    else:
+                        next_offset = size
+        except (security.SecurityError, OSError, ValueError):
+            pass
+
+    dur = snap["duration_ms"]
+    if snap["running"]:
+        dur = int((time.monotonic() - snap["started_at"]) * 1000)
+    procs = processes.list_procs(root) if root.is_dir() else []
+    return 200, {
+        "ok": True,
+        "id": snap["id"],
+        "proc_name": snap["proc_name"],
+        "command": snap["command"],
+        "running": bool(snap["running"]),
+        "exit_code": snap["exit_code"],
+        "timed_out": bool(snap["timed_out"]),
+        "cancelled": bool(snap["cancelled"]),
+        "offset": offset,
+        "next_offset": next_offset,
+        "chunk": chunk,
+        "duration_ms": dur,
+        "processes": procs,
+    }
+
+
+@post("/api/runner/stop")
+def _runner_stop(q, body):
+    """Stop a running streaming command by `id` (or the newest active run)."""
+    from pedacito import processes
+
+    body = body or {}
+    run_id = str(body.get("id") or "").strip()
+    with _RUNNER_LOCK:
+        entry = _RUNNER_JOBS.get(run_id) if run_id else None
+        if entry is None and not run_id:
+            running = [v for v in _RUNNER_JOBS.values() if v.get("running")]
+            if running:
+                running.sort(key=lambda v: v.get("started_at", 0.0))
+                entry = running[-1]
+        if entry is None:
+            return 404, {"ok": False, "detail": "No matching runner job."}
+        entry["cancelled"] = True
+        root = Path(entry["root"])
+        pname = entry["proc_name"]
+        eid = entry["id"]
+
+    detail = processes.stop(root, pname)
+    with _RUNNER_LOCK:
+        entry["running"] = False
+        if entry["exit_code"] is None:
+            entry["exit_code"] = -1
+        entry["duration_ms"] = int(
+            (time.monotonic() - entry["started_at"]) * 1000)
+        procs = processes.list_procs(root) if root.is_dir() else []
+    return 200, {
+        "ok": True,
+        "id": eid,
+        "stopped": True,
+        "detail": detail,
+        "processes": procs,
+    }

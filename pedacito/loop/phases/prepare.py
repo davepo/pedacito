@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ... import index as index_mod
 from ... import workspace
-from ..types import _loop_attr
+from ..types import LoopServices
 
 
 def ensure_run_budget(cfg, max_minutes: int = 0, *, now: float | None = None):
@@ -87,7 +87,7 @@ def _rollback_attempt(root: Path, cfg, attempt_tr, idx=None):
     cur_idx = idx if idx is not None else getattr(attempt_tr, "idx", None)
     if not bdir:
         return cur_idx
-    return _loop_attr("_restore_backups", _restore_backups)(root, cfg, bdir, cur_idx)
+    return _svc._restore_backups(root, cfg, bdir, cur_idx)
 
 
 def _bind_task_checkpoints(tr, pre_entry, post_entry) -> None:
@@ -110,3 +110,9 @@ __all__ = [
     "_rollback_attempt",
     "_bind_task_checkpoints",
 ]
+
+
+# ARCH-24: explicit LoopServices DI (replaces the scattered
+# _loop_attr/_agent_attr sys.modules lookups).
+_svc = LoopServices()
+_svc.register("_restore_backups", _restore_backups)

@@ -116,6 +116,16 @@ def fire(cfg, root, event: str, **fields) -> HookResult:
         return HookResult("deny",
                           f"denied by policy ({decision.matched_rule}): "
                           f"{decision.reason}")
+    # A `taint:quarantined` `"ask"` must never be silently allowed (ARCH-05 /
+    # WP-9001a): prompt the live broker, else fail closed.
+    try:
+        from . import security as security_mod
+    except Exception:                 # pragma: no cover - import cycle guard
+        security_mod = None
+    if security_mod is not None:
+        refusal = security_mod.resolve_quarantine_ask(decision, "hook", event)
+        if refusal:
+            return HookResult("deny", refusal)
     payload = {"event": event, "cwd": str(root), **fields}
     stdin = safety.redact(json.dumps(payload, default=str))
     timeout = max(1, int(getattr(cfg, "hook_timeout", 10) or 10))

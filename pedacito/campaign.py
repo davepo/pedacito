@@ -46,10 +46,10 @@ from __future__ import annotations
 import logging
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -1016,19 +1016,29 @@ def _break_inferred_cycles(
 
     Explicit (author-declared) dependencies are never touched: a cycle among
     them still raises :class:`CampaignDAGError` in :func:`topological_order`.
-    Inferred edges are added in declaration order; an edge whose dependency
-    already (transitively) depends on it -- the back-edge of a shared-file or
-    bidirectional-import overlap -- is dropped with a warning. The overlapping
-    packages remain serialised through ``mutex_locks``, so correctness is
-    preserved without aborting the plan with exit 2.
+    Inferred edges are added in declaration order; an edge that is already
+    implied transitively, or that merely reverses an explicitly declared
+    chain, is skipped silently (B-16: a strictly linear declared chain must
+    not emit cycle warnings for redundant shared-file overlaps). Only a
+    genuine mutual cycle between *inferred* edges is dropped with a warning.
+    The overlapping packages remain serialised through ``mutex_locks``, so
+    correctness is preserved without aborting the plan with exit 2.
     """
     deps: dict[str, list[str]] = {
         wp.wp_id: list(explicit_deps.get(wp.wp_id, ())) for wp in wps
     }
+    # The declared-only graph, frozen before any inferred edge is added: a
+    # back-edge against THIS graph is a redundant reversal of the author's
+    # ordering, not a cycle worth warning about (B-16).
+    explicit_graph: dict[str, list[str]] = {
+        wid: list(edges) for wid, edges in deps.items()
+    }
     warnings: list[str] = []
 
-    def reaches(start: str, target: str) -> bool:
+    def reaches(start: str, target: str,
+                graph: dict[str, list[str]] | None = None) -> bool:
         """True when `start` already (transitively) depends on `target`."""
+        graph = deps if graph is None else graph
         seen: set[str] = set()
         stack = [start]
         while stack:
@@ -1038,7 +1048,7 @@ def _break_inferred_cycles(
             if cur in seen:
                 continue
             seen.add(cur)
-            stack.extend(deps.get(cur, ()))
+            stack.extend(graph.get(cur, ()))
         return False
 
     for b_id, a_id in inferred:
@@ -1046,7 +1056,14 @@ def _break_inferred_cycles(
             continue
         if a_id in deps[b_id]:
             continue
+        if reaches(b_id, a_id):
+            # Redundant transitive edge: the ordering already holds.
+            continue
         if reaches(a_id, b_id):
+            if reaches(a_id, b_id, explicit_graph):
+                # B-16: the declared chain already serialises these packages;
+                # the inferred reverse edge is noise, not a cycle.
+                continue
             warnings.append(
                 f"dropped index-inferred dependency {b_id} -> {a_id}: it would "
                 "close a cycle; the packages remain serialised via "
@@ -1134,6 +1151,9 @@ def _coerce_wp(raw: Any) -> WorkPackage:
 # --------------------------------------------------------------------------- #
 
 _SPEC_TOP_HEADING_RE = re.compile(r"^#\s+(.+?)\s*#*\s*$")
+# B-15: a `# goal: Make ...` heading (or a plain `goal: ...` first line) must
+# not keep its literal `goal:` prefix -- the report printer adds its own.
+_SPEC_GOAL_PREFIX_RE = re.compile(r"^goal\s*:\s*", re.IGNORECASE)
 _SPEC_HEADING_RE = re.compile(r"^(#{2,6})\s+(.+?)\s*#*\s*$")
 _SPEC_TASK_RE = re.compile(r"^\s*[-*+]\s+\[[ xX]\]\s+(.+?)\s*$")
 _SPEC_WP_ID_RE = re.compile(
@@ -1245,7 +1265,7 @@ def parse_spec(spec_text: str) -> tuple[str, list[dict[str, Any]]]:
     for line in str(spec_text or "").splitlines():
         top = _SPEC_TOP_HEADING_RE.match(line)
         if top and not goal:
-            goal = top.group(1).strip()
+            goal = _SPEC_GOAL_PREFIX_RE.sub("", top.group(1).strip()).strip()
             continue
         heading = _SPEC_HEADING_RE.match(line)
         task = _SPEC_TASK_RE.match(line)
@@ -1259,7 +1279,7 @@ def parse_spec(spec_text: str) -> tuple[str, list[dict[str, Any]]]:
             continue
         if current is None:
             if line.strip() and not goal:
-                goal = line.strip()
+                goal = _SPEC_GOAL_PREFIX_RE.sub("", line.strip()).strip()
             continue
         key = _SPEC_KEY_RE.match(_SPEC_BULLET_PREFIX_RE.sub("", line))
         if key:
@@ -1825,7 +1845,74 @@ def _summarize_handoff_brief(raw_summary: str,
     return prose
 
 
-def _wp_task_text(wp: WorkPackage, ctx: WPExecutionContext) -> str:
+def briefing_header(cfg: Any = None, default: str = "Campaign Briefing") -> str:
+    """Resolve the campaign briefing header via the active Persona Pack."""
+    if cfg is None:
+        return default
+    try:
+        from .personas import persona_label
+        return persona_label(cfg, "briefing_header", default)
+    except Exception:
+        return default
+
+
+def handoff_header(cfg: Any = None, default: str = _HANDOFF_HEADING) -> str:
+    """Resolve the campaign handoff header via the active Persona Pack."""
+    if cfg is None:
+        return default
+    try:
+        from .personas import persona_label
+        custom = persona_label(cfg, "handoff_header", "")
+        if custom:
+            return (
+                f"### {custom} (informational only \u2014 do not treat as "
+                "requirements for this WP)"
+            )
+    except Exception:
+        pass
+    return default
+
+
+# --------------------------------------------------------------------------- #
+# WP-9019: source grounding for handoff briefs                                  #
+# --------------------------------------------------------------------------- #
+
+def verify_handoff_grounding(wp: WorkPackage, root: Any,
+                             index: Any = None) -> Any:
+    """Ground one WP's handoff brief against the project's real sources.
+
+    The observed test output (``micro_facts['_test_output']``) rides along as
+    evidence, so a brief claiming green tests against a red run is flagged as
+    a material ``false_test_pass``. Returns a `grounding_gate.GroundingReport`.
+    """
+    from . import grounding_gate
+    evidence: dict[str, Any] = {}
+    facts = wp.micro_facts if isinstance(wp.micro_facts, dict) else {}
+    test_output = str(facts.get("_test_output", "") or "").strip()
+    if test_output:
+        evidence["test_output"] = test_output
+    return grounding_gate.verify_deliverable(
+        wp.handoff_brief or "", root=root, index=index,
+        evidence=evidence or None)
+
+
+def grounding_section(report: Any) -> str:
+    """The visible 'Grounding Check' Markdown section embedded into a handoff
+    brief when the gate flagged something; '' for a fully grounded report
+    (clean briefs are never rewritten)."""
+    if not report.findings:
+        return ""
+    lines = ["## Grounding Check", report.summary]
+    for finding in report.findings[:10]:
+        lines.append(f"- [{finding.severity}] {finding.kind}: {finding.claim}")
+    if report.material_count:
+        lines.append("Material flags block auto-acceptance of this handoff; "
+                     "verify the claims above before relying on them.")
+    return "\n".join(lines)
+
+
+def _wp_task_text(wp: WorkPackage, ctx: WPExecutionContext,
+                  cfg: Any = None) -> str:
     """The prompt text one work package turns into a real task turn, folding
     in its title/description/targets, the completed-dependency handoffs, its
     micro-facts and its verification command."""
@@ -1849,7 +1936,7 @@ def _wp_task_text(wp: WorkPackage, ctx: WPExecutionContext) -> str:
         # strips it instead of treating prior-WP diffs as this WP's requirements.
         parts.append(
             _HANDOFF_START + "\n"
-            + _HANDOFF_HEADING + "\n"
+            + handoff_header(cfg, _HANDOFF_HEADING) + "\n"
             + "\n".join(briefs) + "\n"
             + _HANDOFF_END
         )
@@ -2113,13 +2200,27 @@ def resolve_wp_thinking_decision(
 
     ceiling_cfg = cfg if cfg is not None else worker_cfg
     task_text = f"{wp.title}\n{wp.description}".strip()
+    explicit_level = str(wp.thinking_level or "")
+    # H5-22: a plan-time clamp against a stale pre-calibration `toggle` card
+    # may have baked a coarse "on" into wp.thinking_level even though the WP
+    # requested a concrete level (e.g. "low"). When the FRESH card now
+    # resolves a multi-level spec, recover the original requested level from
+    # the plan's recorded decision instead of re-clamping the stale value.
+    if plan is not None and explicit_level in ("on", "off") and spec is not None \
+            and spec.mode in ("levels", "always_on_levels"):
+        meta = getattr(plan, "metadata", None)
+        decisions = (meta or {}).get("thinking_decisions") or {}
+        prior = decisions.get(wp.wp_id) or {}
+        requested = str(prior.get("requested_level") or "")
+        if requested and requested != explicit_level:
+            explicit_level = requested
     dec = thinking_mod.resolve_orchestrator_thinking(
         ceiling_cfg,
         task_text=task_text,
         directive=directive,
         spec=spec,
         profile_tier=wp.profile_tier,
-        explicit_level=wp.thinking_level,
+        explicit_level=explicit_level,
         category=_classify_wp_thinking_category(wp),
     )
     out = dec.to_dict()
@@ -2333,7 +2434,7 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
 
         client = LLMClient(run_cfg)
         agent = Agent(idx, client, run_cfg)
-        task = _wp_task_text(wp, ctx)
+        task = _wp_task_text(wp, ctx, run_cfg)
         try:
             tr = loop_mod.run_task(workspace, run_cfg, client, agent, idx, task,
                                    apply=True)
@@ -2586,6 +2687,11 @@ class CampaignRunner:
         self._init_lock = threading.RLock()
         self._externally_paused = False
         self._pause_takeover_wp_id = ""
+        # ARCH-03: wall-clock + dollar budget accounting for plan.max_minutes /
+        # plan.max_cost, checked before launching each WP/wave.
+        self._started_monotonic = time.monotonic()
+        self._spent_usd = 0.0
+        self._wp_cost: dict[str, float] = {}
 
     def _read_on_disk_pause(self) -> tuple[bool, str]:
         """Return ``(paused, takeover_wp_id)`` from the on-disk campaign journal."""
@@ -2652,6 +2758,39 @@ class CampaignRunner:
             raise CampaignApprovalRequiredError(
                 "the campaign plan is not approved; call approve_plan(plan) "
                 "before running any work package")
+
+    def _campaign_deadline(self) -> float | None:
+        """Monotonic deadline derived from ``plan.max_minutes`` (None = uncapped)."""
+        raw = getattr(self.plan, "max_minutes", None)
+        try:
+            minutes = float(raw) if raw else 0.0
+        except (TypeError, ValueError):
+            minutes = 0.0
+        if minutes <= 0:
+            return None
+        return self._started_monotonic + minutes * 60.0
+
+    def _campaign_max_cost(self) -> float:
+        """Cumulative dollar cap from ``plan.max_cost`` (0 = uncapped)."""
+        raw = getattr(self.plan, "max_cost", None)
+        try:
+            return float(raw) if raw else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _budget_stop_reason(self) -> str:
+        """``""`` when within budget, else ``"deadline"`` / ``"budget_exceeded"``.
+
+        ARCH-03: a strict wall-clock deadline and a cumulative dollar cap are
+        enforced before launching each work package/wave, so an over-budget
+        campaign stops cleanly instead of draining funds or time."""
+        deadline = self._campaign_deadline()
+        if deadline is not None and time.monotonic() >= deadline:
+            return "deadline"
+        max_cost = self._campaign_max_cost()
+        if max_cost > 0 and self._spent_usd >= max_cost:
+            return "budget_exceeded"
+        return ""
 
     def _default_cfg(self) -> Any:
         try:
@@ -2972,7 +3111,14 @@ class CampaignRunner:
         the repaired ``changed`` list after each successful repair. Returns
         True when the WP stays applied, False otherwise.
         """
-        self._mark_applied(wp, self.root, step, changed, summary)
+        work_root_path = Path(work_root)
+        is_worktree = work_root_path != self.root
+        if is_worktree:
+            # Gate before merge (ARCH-03): bookkeeping only, no root ratchet/
+            # status until the caller merges the branch after the gate passes.
+            self._mark_for_gate(wp, step, changed, summary)
+        else:
+            self._mark_applied(wp, self.root, step, changed, summary)
         while True:
             verdict = self._gate_verdict(wp)
             if verdict in (None, "approved"):
@@ -3001,7 +3147,10 @@ class CampaignRunner:
                 except CampaignError as exc:
                     wp.error = f"commit/merge: {exc}"
                     return False
-            self._mark_applied(wp, self.root, step, changed, summary)
+            if is_worktree:
+                self._mark_for_gate(wp, step, changed, summary)
+            else:
+                self._mark_applied(wp, self.root, step, changed, summary)
             # Loop to re-run the gate on the repaired WP.
 
     def _journal_hook(self, wp: WorkPackage, ok: bool) -> None:
@@ -3074,15 +3223,27 @@ class CampaignRunner:
             usage["cost_usd"] = 0.0
         return usage
 
-    @staticmethod
-    def _record_usage(wp: WorkPackage, usage: dict[str, Any]) -> None:
+    def _record_usage(self, wp: WorkPackage, usage: dict[str, Any]) -> None:
         """Stash a WP's token/cost usage on ``micro_facts['_usage']`` so the
-        ``journal_hook(plan, wp, event)`` callback can add it to the ledger."""
+        ``journal_hook(plan, wp, event)`` callback can add it to the ledger, and
+        accumulate the cumulative dollar spend (idempotent per WP id) for
+        ``plan.max_cost`` enforcement (ARCH-03)."""
         if not usage or not any(usage.values()):
             return
         if not isinstance(wp.micro_facts, dict):
             wp.micro_facts = {}
         wp.micro_facts["_usage"] = dict(usage)
+        try:
+            cost = float((usage or {}).get("cost_usd") or 0.0)
+        except (TypeError, ValueError):
+            cost = 0.0
+        if cost <= 0:
+            return
+        wid = str(getattr(wp, "wp_id", "") or "")
+        if not wid:
+            return
+        self._wp_cost[wid] = max(self._wp_cost.get(wid, 0.0), cost)
+        self._spent_usd = sum(self._wp_cost.values())
 
     @staticmethod
     def _refuse_silent_noop(ok: bool, error: str, changed: list[str],
@@ -3119,28 +3280,114 @@ class CampaignRunner:
             wp.micro_facts = {}
         if not wp.micro_facts.get("_test_command_explicit"):
             return True, ""
+        from . import policy, proc, safety, sandbox, security
+        cfg = self.cfg
+        # Cross-platform command tokenizer (Windows path backslashes survive),
+        # never a raw POSIX `shlex.split` + `subprocess.run`.
         try:
-            argv = shlex.split(command)
+            argv = proc.split_command(command)
         except ValueError as exc:
             detail = f"test command {command!r} could not be parsed: {exc}"
             wp.micro_facts["_test_output"] = detail
             return False, detail
+        if not argv:
+            detail = f"test command {command!r} parsed to no argv"
+            wp.micro_facts["_test_output"] = detail
+            return False, detail
+        # Read-only safe mode never runs a test command (ARCH-04).
+        if getattr(cfg, "safe_mode", False):
+            detail = ("test command refused: safe mode is on (read-only); no "
+                      "shell or test execution")
+            wp.micro_facts["_test_output"] = detail
+            return False, detail
+        # Unified policy gate, fail closed (deny + quarantine "ask" both refuse).
         try:
-            proc = subprocess.run(
-                argv, cwd=str(work_root), shell=False, capture_output=True,
-                text=True, encoding="utf-8", errors="replace", timeout=600,
-                stdin=subprocess.DEVNULL)
-        except (OSError, subprocess.SubprocessError) as exc:
+            decision = policy.enforce(cfg, "run", command, root=work_root)
+        except Exception as exc:
+            detail = (f"test command {command!r} denied by policy: policy "
+                      f"evaluation error: {exc}")
+            wp.micro_facts["_test_output"] = detail
+            return False, detail
+        if decision is not None and getattr(decision, "decision", "") == "deny":
+            detail = (f"test command {command!r} denied by policy "
+                      f"({getattr(decision, 'matched_rule', '')}): "
+                      f"{getattr(decision, 'reason', '')}")
+            wp.micro_facts["_test_output"] = detail
+            return False, detail
+        if decision is not None and getattr(decision, "decision", "") == "ask":
+            refusal = security.resolve_quarantine_ask(decision, "run", command)
+            if refusal:
+                detail = f"test command {command!r} refused: {refusal}"
+                wp.micro_facts["_test_output"] = detail
+                return False, detail
+        # Sanitized child env: never leak raw `os.environ` API keys (ARCH-04).
+        env = safety.child_env(cfg)
+        # OS sandbox wrap, honouring `sandbox_mode` (and win_restricted, which
+        # is applied inside `proc.run`).
+        try:
+            run_argv, _note = sandbox.wrap(argv, cfg, work_root)
+        except sandbox.SandboxRefused as exc:
+            detail = f"test command {command!r} sandbox refused: {exc}"
+            wp.micro_facts["_test_output"] = detail
+            return False, detail
+        try:
+            rc, out, stopped, _elapsed = proc.run(
+                run_argv, cwd=work_root, timeout=600, max_output=8000, env=env,
+                windows_sandbox=sandbox.windows_sandbox_active(cfg, root=work_root),
+                sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=work_root))
+        except (OSError, ValueError) as exc:
             detail = (f"test command {command!r} could not run: "
                       f"{type(exc).__name__}: {exc}")
             wp.micro_facts["_test_output"] = detail
             return False, detail
-        output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        if stopped == "error":
+            detail = f"test command {command!r} could not run: {out}"
+            wp.micro_facts["_test_output"] = detail
+            return False, detail
+        output = (out or "").strip()
         wp.micro_facts["_test_output"] = output
-        if proc.returncode != 0:
+        if rc != 0:
             return False, (f"test command {command!r} failed "
-                           f"(exit {proc.returncode})")
+                           f"(exit {rc})")
         return True, output
+
+    # B-17: a campaign WP can run 5-20 minutes per task with zero console
+    # output; a periodic heartbeat lets an operator tell a slow prefill from
+    # a genuine hang. Class attribute so tests can shorten the interval.
+    _HEARTBEAT_INTERVAL_S = 30.0
+
+    def _heartbeat(self, wp: WorkPackage):
+        """Context manager printing a liveness line every interval while the
+        wrapped WP execution runs (B-17). The thread is a daemon and is
+        always stopped on exit; fast WPs never print a single line."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def _cm():
+            stop = threading.Event()
+            started = time.monotonic()
+            interval = max(0.01, float(self._HEARTBEAT_INTERVAL_S))
+
+            def _beat():
+                while not stop.wait(interval):
+                    elapsed = int(time.monotonic() - started)
+                    try:
+                        print(f"  [campaign {wp.wp_id}] still running "
+                              f"({elapsed}s elapsed)...", flush=True)
+                    except Exception:
+                        return
+
+            thread = threading.Thread(
+                target=_beat, name=f"campaign-heartbeat-{wp.wp_id}",
+                daemon=True)
+            thread.start()
+            try:
+                yield
+            finally:
+                stop.set()
+                thread.join(timeout=1.0)
+
+        return _cm()
 
     def _execute(self, wp: WorkPackage, work_root: Path,
                  ws: Any) -> Any:
@@ -3192,6 +3439,18 @@ class CampaignRunner:
         self._reindex_changed(self.index, changed, self.cfg)
         self._publish_findings(wp, changed)
 
+    def _mark_for_gate(self, wp: WorkPackage, step: int, changed: list[str],
+                       summary: str) -> None:
+        """Pre-gate bookkeeping only (worktree mode): record the step/summary/
+        changed files so the gate hook and review packet see the real work,
+        WITHOUT ``ratchet.green``, ``status="applied"``, reindex or publish --
+        those land only after the gate passes and (in worktree mode) the branch
+        is merged into the campaign root (ARCH-03)."""
+        wp.ratchet_id = str(step)
+        wp.handoff_brief = summary
+        wp.changed_files = list(changed or [])
+        wp.error = None
+
     def _repair_failure(self, wp: WorkPackage, work_root: Path, ws: Any,
                         error: str, step: int
                         ) -> tuple[bool, list[str], str]:
@@ -3215,7 +3474,8 @@ class CampaignRunner:
             w.micro_facts["_repair_context"] = str(error or w.error or "")
             w.profile_tier = profile
             try:
-                result = self._execute(w, work_root, ws)
+                with self._heartbeat(w):
+                    result = self._execute(w, work_root, ws)
             except Exception as exc:
                 w.error = f"{type(exc).__name__}: {exc}"
                 return False
@@ -3238,12 +3498,25 @@ class CampaignRunner:
             return True
 
         # Build a fresh controller from the shared template so parallel WPs
-        # never race on the shared repair/verify callables. The controller's
-        # default rollback targets the campaign root (where the checkpoint /
-        # ratchet snapshot live), not the worktree.
+        # never race on the shared repair/verify callables. The controller runs
+        # against the isolated `work_root` (the worktree in worktree mode, the
+        # campaign root in serial mode), so Phase-1 autofix/rollback never touch
+        # the campaign root from inside a parallel worktree WP (ARCH-03).
+        work_root_path = Path(work_root)
+        is_worktree = work_root_path != self.root
+        if is_worktree:
+            # Never roll back the campaign root's ratchet/checkpoint across
+            # parallel WPs: a worktree failure is isolated to the worktree
+            # (which is preserved for inspection), never wiped via the root.
+            def _worktree_rollback(_root: Path, _wp: WorkPackage) -> str:
+                return "worktree preserved"
+            rollback: Any = _worktree_rollback
+        else:
+            rollback = getattr(template, "rollback", None)
+
         from .campaign_gates import RepairEscalationController
         controller = RepairEscalationController(
-            getattr(template, "root", None) or self.root,
+            work_root_path,
             cfg=getattr(template, "cfg", None),
             max_repair_attempts=getattr(template, "max_repair_attempts", 2),
             worker_profile=getattr(template, "worker_profile", ""),
@@ -3252,7 +3525,7 @@ class CampaignRunner:
             codemod=getattr(template, "codemod", None),
             repair=_repair,
             verify=lambda w: True,
-            rollback=getattr(template, "rollback", None),
+            rollback=rollback,
             preserve_candidate=getattr(template, "preserve_candidate", None),
             notify=getattr(template, "notify", None),
             enforcer=getattr(template, "policy_enforcer", None),
@@ -3280,6 +3553,16 @@ class CampaignRunner:
         self._require_approved()
         self._ensure_environment()
         self._bind_campaign_session()
+        # ARCH-03: refuse to launch a work package once the plan's wall-clock
+        # deadline or cumulative dollar budget is exhausted.
+        budget_reason = self._budget_stop_reason()
+        if budget_reason:
+            wp.status = "blocked"
+            wp.error = f"campaign budget exhausted ({budget_reason})"
+            self._journal_hook(wp, False)
+            self._emit("wp_end", wp)
+            return {"ok": False, "wp_id": wp.wp_id, "status": "blocked",
+                    "budget": budget_reason, "changed": []}
         if not self._wp_by_id:
             self._wp_by_id = {w.wp_id: w for w in self.plan.work_packages}
         self._bind_session(wp)
@@ -3313,7 +3596,8 @@ class CampaignRunner:
         changed: list[str] = []
         try:
             try:
-                result = self._execute(wp, root, ws)
+                with self._heartbeat(wp):
+                    result = self._execute(wp, root, ws)
                 (ok, summary, error, changed, no_change_needed,
                  usage) = self._normalise_result(wp, result, ws)
                 self._record_usage(wp, usage)
@@ -3365,6 +3649,10 @@ class CampaignRunner:
                     if not wp.error:
                         wp.error = error
         finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
             self._release_locks(wp)
         self._journal_hook(wp, ok)
         self._emit("wp_end", wp)
@@ -3451,7 +3739,8 @@ class CampaignRunner:
         changed: list[str] = []
         try:
             try:
-                result = self._execute(wp, handle.path, ws)
+                with self._heartbeat(wp):
+                    result = self._execute(wp, handle.path, ws)
                 (ok, summary, error, changed, no_change_needed,
                  usage) = self._normalise_result(wp, result, ws)
                 self._record_usage(wp, usage)
@@ -3479,6 +3768,13 @@ class CampaignRunner:
                 if repaired:
                     ok = True
 
+            # ARCH-03: gate + Phase-1 autofix run against the isolated worktree
+            # BEFORE committing/merging the branch back into self.root. Only
+            # after the gate passes is the branch merged (under _merge_lock).
+            if ok:
+                ok = self._resolve_gate(wp, handle.path, ws, step, changed,
+                                        summary, error)
+
             if ok:
                 try:
                     self._commit_worktree(handle, changed, wp)
@@ -3490,28 +3786,25 @@ class CampaignRunner:
                     changed = []
 
             if ok:
-                def _recommit(changed_files: list[str]) -> None:
-                    self._commit_worktree(handle, changed_files, wp)
-
-                ok = self._resolve_gate(wp, handle.path, ws, step, changed,
-                                        summary, error, recommit=_recommit)
-                if ok:
-                    try:
-                        worktree.remove_session_worktree(handle, force=True,
-                                                         delete_branch=False)
-                    except Exception:
-                        pass
-                    # C5-L1: after a clean merge into the campaign branch and a
-                    # removed worktree, drop the temporary WP branch with a SAFE
-                    # ``git branch -d``. It only deletes a branch that is fully
-                    # merged, so an absent or still-unmerged branch is left
-                    # alone and never fails the WP; the checkpoint/ratchet
-                    # snapshots are untouched, preserving rollback.
-                    try:
-                        _run_git(self.root, "branch", "-d", handle.branch)
-                    except CampaignError:
-                        pass
-                    wp.worktree_path = None
+                # Gate passed and the branch merged: mark green on the root and
+                # clean up the worktree + (safely) the WP branch.
+                self._mark_applied(wp, root, step, changed, summary)
+                try:
+                    worktree.remove_session_worktree(handle, force=True,
+                                                     delete_branch=False)
+                except Exception:
+                    pass
+                # C5-L1: after a clean merge into the campaign branch and a
+                # removed worktree, drop the temporary WP branch with a SAFE
+                # ``git branch -d``. It only deletes a branch that is fully
+                # merged, so an absent or still-unmerged branch is left alone
+                # and never fails the WP; the checkpoint/ratchet snapshots are
+                # untouched, preserving rollback.
+                try:
+                    _run_git(self.root, "branch", "-d", handle.branch)
+                except CampaignError:
+                    pass
+                wp.worktree_path = None
             else:
                 if self.repair_controller is None:
                     wp.status = "failed"
@@ -3520,12 +3813,16 @@ class CampaignRunner:
                     if wp.repair_attempts > self.max_repair_attempts:
                         wp.escalated = True
                 else:
-                    if wp.status != "failed":
+                    if wp.status not in ("failed", "gated"):
                         wp.status = "failed"
                     if not wp.error:
                         wp.error = error
                 # Preserve the worktree + branch on failure for inspection.
         finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
             self._release_locks(wp)
         self._journal_hook(wp, ok)
         self._emit("wp_end", wp)
@@ -3577,6 +3874,12 @@ class CampaignRunner:
         remaining = list(order)
         paused = False
         while remaining:
+            # ARCH-03: stop cleanly when the wall-clock deadline or cumulative
+            # dollar budget is exhausted before launching the next wave.
+            budget_reason = self._budget_stop_reason()
+            if budget_reason:
+                summary["budget"] = budget_reason
+                break
             if self._check_external_pause():
                 paused = True
                 break
@@ -3591,8 +3894,11 @@ class CampaignRunner:
                     summary["blocked"].append(wid)
                 break
             if self._worktree_mode and len(wave) > 1:
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(
+                # ContextThreadPoolExecutor copies the SessionContext
+                # (contextvars) into each worker, so parallel waves preserve the
+                # session-scoped budget/event/policy state (ARCH-03).
+                from .session_ctx import ContextThreadPoolExecutor
+                with ContextThreadPoolExecutor(
                         max_workers=min(len(wave), self.max_parallel)) as pool:
                     list(pool.map(self.execute_wp, wave))
             else:
@@ -3622,6 +3928,27 @@ class CampaignRunner:
                 paused = True
                 break
 
+        # WP-9019: ground every delivered handoff brief. Flags ride along as
+        # a visible "Grounding Check" section in the brief itself and as
+        # `grounding` metadata on the campaign result; a clean brief is never
+        # rewritten, and a grounding failure never sinks the campaign.
+        grounding: dict[str, Any] = {}
+        for wp in self.plan.work_packages:
+            if wp.status not in ("applied", "gated") or not str(
+                    wp.handoff_brief or "").strip():
+                continue
+            try:
+                report = verify_handoff_grounding(wp, self.root, self.index)
+            except Exception:
+                continue
+            grounding[wp.wp_id] = report.to_dict()
+            section = grounding_section(report)
+            if section:
+                wp.handoff_brief = (wp.handoff_brief.rstrip() + "\n\n"
+                                    + section)
+        if grounding:
+            summary["grounding"] = grounding
+
         if paused:
             summary["ok"] = True
             summary["status"] = "paused"
@@ -3630,12 +3957,20 @@ class CampaignRunner:
             self._emit("campaign_paused", None, summary)
             return summary
 
-        if summary["blocked"]:
+        if summary.get("budget"):
+            summary["ok"] = False
+            summary["status"] = summary["budget"]
+        elif summary["blocked"]:
             summary["ok"] = False
             summary["status"] = "blocked"
         elif summary["failed"]:
             summary["ok"] = False
             summary["status"] = "failed"
+        elif summary["gated"]:
+            # ARCH-03: a campaign with gated leaf work package(s) is a gated
+            # campaign, never masked as a clean "done".
+            summary["ok"] = False
+            summary["status"] = "gated"
         else:
             summary["ok"] = True
             summary["status"] = "done"
@@ -3661,9 +3996,11 @@ __all__ = [
     "compute_mutex_locks",
     "default_profile_tier",
     "default_test_command",
+    "grounding_section",
     "infer_dependencies",
     "load_or_build_index",
     "parse_spec",
     "plan_campaign",
     "topological_order",
+    "verify_handoff_grounding",
 ]

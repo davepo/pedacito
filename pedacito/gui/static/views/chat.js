@@ -3,8 +3,9 @@
 // Chat transcript, message cards and the composer.
 
 import { html, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
-import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, btwClose, btwToggle, callSettings, composerHeightNow, dismissUpdateReminder, dragComposer, emit, h, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setView, stop, switchToTaskMode, toggleComposer, writeDraft } from '../app.js';
-import { decide } from './review.js';
+import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, btwClose, btwToggle, callSettings, composerHeightNow, copyText, dismissUpdateReminder, dragComposer, emit, h, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, switchToTaskMode, toggleComposer, writeDraft } from '../app.js';
+import { AGENT_ACTIVE, agentsDialog } from './agents.js';
+import { decide, reloadReview } from './review.js';
 
 let inputEl = null;
 
@@ -24,16 +25,16 @@ function sessionsHandoff(sessionId, targetMode) {
 
 function HandoffButtons(sessionId) {
   const toTask = () => sessionsHandoff(sessionId, 'task').then((p) => {
-    if (p && p.ok && p.prompt) { writeDraft(p.prompt); switchToTaskMode(); }
+    if (p && p.ok && p.prompt) setPromptDraft(p.prompt, 'task');
     else PDC.toast(PDC.t('gui.sessions.handoff.failed', null, 'Handoff failed.'), true);
   });
   const toAuto = () => sessionsHandoff(sessionId, 'auto').then((p) => {
-    if (p && p.ok && p.prompt) { writeDraft(p.prompt); runAutoAnyway(); }
+    if (p && p.ok && p.prompt) setPromptDraft(p.prompt, 'auto');
     else PDC.toast(PDC.t('gui.sessions.handoff.failed', null, 'Handoff failed.'), true);
   });
   if (!sessionId) return null;
   return html`
-    <div class="row" style="gap:6px; margin-top:4px">
+    <div class="row handoff-row" style="gap:6px; margin-top:4px">
       <button class="small" onClick=${toTask}>${PDC.t('gui.sessions.handoff.to_task', null, 'Send to Task')}</button>
       <button class="small" onClick=${toAuto}>${PDC.t('gui.sessions.handoff.to_auto', null, 'Send to Auto')}</button>
     </div>`;
@@ -50,6 +51,19 @@ const MAX_IMAGE_ATTACHMENTS = 4;
 
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+
+function inferImageMime(f) {
+  const raw = String((f && f.type) || '').toLowerCase();
+  if (ALLOWED_IMAGE_MIMES.has(raw)) return raw;
+  const m = /\.(png|jpe?g|webp|gif)$/i.exec((f && f.name) || '');
+  if (!m) return '';
+  const ext = m[1].toLowerCase();
+  return ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg'
+    : ext === 'webp' ? 'image/webp'
+    : ext === 'gif' ? 'image/gif'
+    : 'image/png';
+}
 
 
 function makeImageThumb(dataUrl, maxDim) {
@@ -81,9 +95,8 @@ function makeImageThumb(dataUrl, maxDim) {
 function attachFiles(files) {
   let imgCount = S.attachments.filter((a) => a && a.kind === 'image').length;
   Array.prototype.forEach.call(files || [], (f) => {
-    const mime = String(f.type || '').toLowerCase();
-    const isImage = ALLOWED_IMAGE_MIMES.has(mime) || /\.(png|jpe?g|webp|gif)$/i.test(f.name || '');
-    if (isImage) {
+    const detectedMime = inferImageMime(f);
+    if (detectedMime) {
       if (imgCount >= MAX_IMAGE_ATTACHMENTS) {
         PDC.toast(PDC.t('gui.attach.image_limit', { max: MAX_IMAGE_ATTACHMENTS },
           'Up to ' + MAX_IMAGE_ATTACHMENTS + ' images can be attached at once.'), true);
@@ -103,8 +116,8 @@ function attachFiles(files) {
         const dataB64 = comma >= 0 ? dataUrl.slice(comma + 1) : '';
         const item = {
           kind: 'image',
-          name: f.name || ('image.' + (mime.split('/')[1] || 'png')),
-          mime: ALLOWED_IMAGE_MIMES.has(mime) ? mime : 'image/png',
+          name: f.name || ('image.' + (detectedMime.split('/')[1] || 'png')),
+          mime: detectedMime,
           data_url: dataUrl,
           data_b64: dataB64,
           bytes: f.size || 0,
@@ -135,15 +148,17 @@ function handlePromptPaste(e) {
   if (cd.items && cd.items.length) {
     for (let i = 0; i < cd.items.length; i += 1) {
       const it = cd.items[i];
-      if (it && it.kind === 'file' && ALLOWED_IMAGE_MIMES.has(String(it.type || '').toLowerCase())) {
+      if (it && it.kind === 'file') {
         const file = it.getAsFile();
-        if (file) imgs.push(file);
+        if (file && (ALLOWED_IMAGE_MIMES.has(String(it.type || '').toLowerCase()) || inferImageMime(file))) {
+          imgs.push(file);
+        }
       }
     }
   } else if (cd.files && cd.files.length) {
     for (let i = 0; i < cd.files.length; i += 1) {
       const file = cd.files[i];
-      if (file && ALLOWED_IMAGE_MIMES.has(String(file.type || '').toLowerCase())) {
+      if (file && inferImageMime(file)) {
         imgs.push(file);
       }
     }
@@ -157,6 +172,7 @@ function handlePromptPaste(e) {
 
 function MessageList() {
   const listRef = useRef(null);
+  const j = job();
   useEffect(() => {
     const el = listRef.current;
     const want = S.pendingScroll;
@@ -166,7 +182,7 @@ function MessageList() {
       el.scrollTop = want.top;
       stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
     } else if (el && stick.current) el.scrollTop = el.scrollHeight;   // follow, but
-  }, [S.msgTick]);                                              // never hijack
+  }, [S.msgTick, j && j.id, j && j.live_updated, j && (j.tool_timeline || []).length]); // never hijack
   const onscroll = () => {
     const el = listRef.current;
     stick.current = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 90;
@@ -174,8 +190,9 @@ function MessageList() {
   const msgs = S.msgs;
   return html`
     <div id="messages" ref=${listRef} onscroll=${onscroll}>
-      ${!msgs.length ? html`<${Hello}/>` : null}
+      ${!msgs.length && !j ? html`<${Hello}/>` : null}
       ${msgs.map((m) => html`<${MessageView} key=${m.id} m=${m}/>`)}
+      <${LiveInlineActivity} />
     </div>`;
 }
 
@@ -240,6 +257,43 @@ function Hello() {
 }
 
 
+const LONG_MSG_CHARS = 800;
+const LONG_MSG_LINES = 12;
+
+function isLongMsgText(text) {
+  const s = String(text || '');
+  if (s.length > LONG_MSG_CHARS) return true;
+  let lines = 1;
+  for (let i = 0; i < s.length; i += 1) {
+    if (s.charCodeAt(i) === 10 && ++lines > LONG_MSG_LINES) return true;
+  }
+  return false;
+}
+
+function previewMsgText(text) {
+  const s = String(text || '');
+  const lines = s.split('\n');
+  let out = lines.length > LONG_MSG_LINES ? lines.slice(0, LONG_MSG_LINES).join('\n') : s;
+  if (out.length > LONG_MSG_CHARS) out = out.slice(0, LONG_MSG_CHARS);
+  return out + '\n\u2026';
+}
+
+function MsgCopyButton({ text }) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef(0);
+  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+  if (!text) return null;
+  const onCopy = () => {
+    copyText(String(text || ''));
+    setCopied(true);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setCopied(false), 1400);
+  };
+  return html`<button type="button" class="ghost small msg-copy-btn"
+    title=${PDC.t('gui.msg.copy_title', null, 'Copy message text')}
+    onClick=${onCopy}>${copied ? '\u2713 ' + PDC.t('gui.msg.copied', null, 'Copied') : PDC.t('gui.msg.copy', null, 'Copy')}</button>`;
+}
+
 function MessageView(props) {             // pure router: hooks live in the leaves
   const m = props.m;
   if (m.role === 'user') return html`<${UserMsg} m=${m} />`;
@@ -247,18 +301,31 @@ function MessageView(props) {             // pure router: hooks live in the leav
   if (m.role === 'stream' || m.role === 'activity') return html`<${FoldMsg} m=${m} />`;
   if (m.role === 'question') return html`<div class=${'msg question'}><${QuestionCard} m=${m} /></div>`;
   if (m.role === 'review') return html`<div class=${'msg review'}><${ReviewCard} m=${m} /></div>`;
-  if (m.role === 'error') return html`<div class="msg error"><div class="bubble">${m.text}</div></div>`;
+  if (m.role === 'error') return html`<div class="msg error"><div class="bubble">${m.text}<div class="msg-tools"><${MsgCopyButton} text=${m.text} /></div></div></div>`;
   return html`<div class=${'msg ' + m.role + (m.kind ? ' ' + m.kind : '')}><${SystemMsg} m=${m} /></div>`;
 }
 
 
 function UserMsg(props) {
   const m = props.m;
+  const [expanded, setExpanded] = useState(false);
+  const long = useMemo(() => isLongMsgText(m.text), [m.text]);
+  const display = long && !expanded ? previewMsgText(m.text) : (m.text || '');
   return html`
     <div class=${'msg user' + (m.kind === 'steer' ? ' steer' : '')}>
       <div class="bubble">
-        <div class="tag">${m.kind === 'steer' ? 'note to the model' : (m.mode || 'task')}</div>
-        ${m.text}
+        <div class="msg-head-row">
+          <div class="tag">${m.kind === 'steer' ? 'note to the model' : (m.mode || 'task')}</div>
+          <div class="msg-tools">
+            ${long ? html`<button type="button" class="ghost small msg-expand-btn"
+              aria-expanded=${expanded ? 'true' : 'false'}
+              onClick=${() => setExpanded(!expanded)}>${expanded
+                ? PDC.t('gui.msg.collapse', null, 'Show less')
+                : PDC.t('gui.msg.expand', null, 'Show full')}</button>` : null}
+            <${MsgCopyButton} text=${m.text} />
+          </div>
+        </div>
+        <div class="user-text">${display}</div>
         ${(m.attachments && m.attachments.length) ? html`
           <div class="chiprow">
             ${m.attachments.map((a, i) => a && a.kind === 'image' ? html`
@@ -291,15 +358,252 @@ function RouteBadge(props) {
     <span aria-hidden="true">${info.glyph}</span> ${label}</span>`;
 }
 
+function fmtDurationMs(ms) {
+  const n = Number(ms || 0);
+  if (!n || n < 0) return '';
+  if (n < 1000) return Math.round(n) + 'ms';
+  return (n / 1000).toFixed(1) + 's';
+}
+
+function ReasoningBlock({ text, ms, live }) {
+  const raw = String(text || '');
+  if (!raw) return null;
+  const estTokens = Math.max(1, Math.round(raw.length / 4));
+  const dur = fmtDurationMs(ms);
+  const preRef = useRef(null);
+  useEffect(() => {
+    if (live && preRef.current) preRef.current.scrollTop = preRef.current.scrollHeight;
+  }, [live, raw.length]);
+  return html`
+    <details class=${'inline-reason' + (live ? ' live' : '')} open=${!!live}>
+      <summary>
+        <span class="ir-badge">${live ? PDC.t('gui.reason.live', null, 'Thinking\u2026') : PDC.t('gui.reason.label', null, 'Reasoning')}</span>
+        <span class="muted small-text">
+          ~${PDC.fmtInt(estTokens)} ${PDC.t('gui.reason.tokens', null, 'tok')} \u00B7 ${PDC.fmtInt(raw.length)} ${PDC.t('gui.reason.chars', null, 'chars')}${dur ? ' \u00B7 ' + dur : ''}
+        </span>
+      </summary>
+      <pre class="ir-body" ref=${preRef}>${raw}</pre>
+    </details>`;
+}
+
+function ToolTimelineCard({ item }) {
+  const [copied, setCopied] = useState(false);
+  const st = String(item.status || (item.ok === false ? 'error' : item.ok === true ? 'ok' : 'running'));
+  const dur = fmtDurationMs(item.duration_ms);
+  const hasOut = !!(item.output_preview || item.exit_code != null);
+  const onCopy = (e) => {
+    e.stopPropagation();
+    const text = [item.tool, item.args_preview, item.output_preview].filter(Boolean).join('\n');
+    copyText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1300);
+  };
+  return html`
+    <details class=${'inline-tool-card st-' + st}>
+      <summary>
+        <span class="itc-tool">${item.tool || 'tool'}</span>
+        ${item.args_preview ? html`<span class="itc-args ellip">${item.args_preview}</span>` : null}
+        <span class="grow"></span>
+        ${dur ? html`<span class="muted small-text">${dur}</span>` : null}
+        ${item.exit_code != null ? html`<span class="itc-exit">exit ${item.exit_code}</span>` : null}
+        <span class=${'itc-pill st-' + st}>${st === 'running' ? '\u2026' : st === 'error' ? '\u2717 error' : '\u2713 ok'}</span>
+        ${hasOut ? html`<button type="button" class="ghost small itc-copy"
+          title=${PDC.t('gui.tool.copy', null, 'Copy tool output')}
+          onClick=${onCopy}>${copied ? '\u2713' : PDC.t('gui.msg.copy', null, 'Copy')}</button>` : null}
+      </summary>
+      ${item.output_preview ? html`<pre class="itc-out">${item.output_preview}</pre>`
+        : (st === 'running' ? html`<div class="muted small-text itc-empty">${PDC.t('gui.tool.running', null, 'Running\u2026')}</div>` : null)}
+    </details>`;
+}
+
+function ToolTimelineList({ items }) {
+  if (!items || !items.length) return null;
+  return html`
+    <div class="inline-tool-list" role="region" aria-label=${PDC.t('gui.tool.timeline', null, 'Tool calls')}>
+      ${items.map((item, idx) => html`<${ToolTimelineCard} key=${item.id || idx} item=${item} />`)}
+    </div>`;
+}
+
+function SubagentTree({ items, liveAgents }) {
+  const jobSubs = Array.isArray(items) ? items : [];
+  const bgAgents = Array.isArray(liveAgents) ? liveAgents : [];
+  if (!jobSubs.length && !bgAgents.length) return null;
+  const cancelDaemon = (sid) => {
+    PDC.api('/api/agents/' + encodeURIComponent(sid) + '/cancel', {}).then((j) => {
+      if (j && j.ok) PDC.toast(PDC.t('gui.agents.cancelled', null, 'Cancel requested.'));
+      else PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true);
+      refreshState();
+    });
+  };
+  return html`
+    <div class="inline-subagent-tree" role="region" aria-label=${PDC.t('gui.subagent.tree', null, 'Subagents & Background Jobs')}>
+      <div class="ist-head">
+        <b>${PDC.t('gui.subagent.tree', null, 'Subagents & Background Jobs')}</b>
+        <span class="muted small-text grow">(${jobSubs.length + bgAgents.length})</span>
+        <button type="button" class="ghost small" onClick=${() => agentsDialog()}>${PDC.t('gui.agents.inspect', null, 'Inspect')}</button>
+      </div>
+      <div class="ist-list">
+        ${jobSubs.map((sub, i) => {
+          const st = sub.status || 'running';
+          return html`<div key=${'sub:' + (sub.session_id || i)} class=${'ist-node st-' + st}>
+            <span class="ist-branch" aria-hidden="true">\u251C\u2500</span>
+            <span class="tag">${sub.role || 'subagent'}</span>
+            <span class="mono small-text ellip grow">${sub.task || sub.session_id || ''}</span>
+            <span class=${'itc-pill st-' + (st === 'done' ? 'ok' : st === 'failed' ? 'error' : 'running')}>${st}</span>
+            ${sub.error ? html`<span class="muted small-text ellip">${sub.error}</span>` : null}
+          </div>`;
+        })}
+        ${bgAgents.map((ag) => {
+          const st = ag.state || 'idle';
+          const active = AGENT_ACTIVE.indexOf(st) >= 0;
+          return html`<div key=${'ag:' + ag.session_id} class=${'ist-node st-' + st}>
+            <span class="ist-branch" aria-hidden="true">\u251C\u2500</span>
+            <span class="tag">${ag.background ? 'bg' : 'daemon'}</span>
+            <span class="small-text ellip grow">${ag.task || ag.session_id}</span>
+            <span class=${'itc-pill st-' + (st === 'running' ? 'running' : st === 'failed' ? 'error' : 'ok')}>${st}</span>
+            <button type="button" class="ghost small" onClick=${() => agentsDialog()}>${PDC.t('gui.agents.inspect', null, 'Inspect')}</button>
+            ${active ? html`<button type="button" class="small danger" onClick=${() => cancelDaemon(ag.session_id)}>${PDC.t('gui.agents.cancel', null, 'Cancel')}</button>` : null}
+          </div>`;
+        })}
+      </div>
+    </div>`;
+}
+
+function LiveInlineActivity() {
+  const j = job();
+  const liveAgents = S.liveAgents || [];
+  if (!j && !liveAgents.length) return null;
+  const rText = (j && (j.reasoning_text || j.live_reasoning)) || '';
+  const rMs = (j && j.reasoning_ms) || 0;
+  const tl = (j && j.tool_timeline) || [];
+  const subs = (j && j.subagents) || [];
+  if (!rText && !tl.length && !subs.length && !liveAgents.length) return null;
+  return html`
+    <div class="msg assistant live-inline-card" id="liveInlineCard">
+      <div class="bubble">
+        <${ReasoningBlock} text=${rText} ms=${rMs} live=${!!(j && j.stream_phase === 'reasoning')} />
+        <${ToolTimelineList} items=${tl} />
+        <${SubagentTree} items=${subs} liveAgents=${liveAgents} />
+      </div>
+    </div>`;
+}
+
+const TOOL_PROTOCOL_ACTIONS = new Set([
+  'read', 'write', 'edit', 'edit_file', 'write_file', 'delete', 'delete_file',
+  'move', 'rename', 'run', 'shell', 'command', 'bash', 'grep', 'glob', 'find',
+  'list', 'search', 'fetch', 'finish', 'done', 'ask', 'question', 'patch',
+  'create', 'remove', 'inspect', 'verify', 'test', 'tests',
+]);
+
+function isToolProtocolObj(obj) {
+  if (Array.isArray(obj)) return obj.length > 0 && obj.every(isToolProtocolObj);
+  if (!obj || typeof obj !== 'object') return false;
+  if (Array.isArray(obj.tool_calls)) return true;
+  if (typeof (obj.tool || obj.tool_name) === 'string' && (obj.tool || obj.tool_name).trim()) return true;
+  if (typeof obj.action === 'string' && obj.action.trim()) {
+    const act = obj.action.trim().toLowerCase();
+    if (TOOL_PROTOCOL_ACTIONS.has(act)) return true;
+    for (const k of ['file', 'path', 'rel', 'command', 'cmd', 'args', 'arguments', 'pattern', 'query', 'summary', 'text', 'content', 'target']) {
+      if (Object.prototype.hasOwnProperty.call(obj, k)) return true;
+    }
+  }
+  if (typeof obj.name === 'string' && obj.name.trim()
+      && ('arguments' in obj || 'parameters' in obj || 'args' in obj)) return true;
+  if (obj.function && typeof obj.function === 'object' && 'name' in obj.function) return true;
+  return false;
+}
+
+function stripToolProtocolJson(text) {
+  let s = String(text || '');
+  if (!s) return '';
+  s = s.replace(/<tool_call\b[^>]*>[\s\S]*?<\/tool_call>/gi, '');
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    if (s.startsWith('```', i)) {
+      const nl = s.indexOf('\n', i + 3);
+      if (nl !== -1) {
+        const lang = s.slice(i + 3, nl).trim().toLowerCase();
+        if (lang === '' || lang === 'json' || lang === 'tool' || lang === 'tool_call') {
+          const close = s.indexOf('\n```', nl);
+          if (close !== -1) {
+            const inner = s.slice(nl + 1, close).trim();
+            if (inner.startsWith('{') || inner.startsWith('[')) {
+              try {
+                if (isToolProtocolObj(JSON.parse(inner))) {
+                  i = close + 4;
+                  while (i < s.length && (s[i] === ' ' || s[i] === '\t' || s[i] === '\r' || s[i] === '\n')) i += 1;
+                  continue;
+                }
+              } catch (e) {}
+            }
+          }
+        }
+      }
+    }
+    if (s[i] === '{') {
+      const head = s.slice(i, i + 80);
+      if (/^\{\s*"(?:tool_calls|tool|tool_name|action|name|arguments|parameters|args|function)"\s*:/.test(head)) {
+        let depth = 0, inStr = false, esc = false, end = -1;
+        for (let j = i; j < s.length; j += 1) {
+          const ch = s[j];
+          if (inStr) {
+            if (esc) esc = false;
+            else if (ch === '\\') esc = true;
+            else if (ch === '"') inStr = false;
+          } else {
+            if (ch === '"') inStr = true;
+            else if (ch === '{') depth += 1;
+            else if (ch === '}' && --depth === 0) { end = j + 1; break; }
+          }
+        }
+        if (end > i) {
+          try {
+            if (isToolProtocolObj(JSON.parse(s.slice(i, end)))) {
+              i = end;
+              while (i < s.length && (s[i] === ' ' || s[i] === '\t' || s[i] === '\r' || s[i] === '\n')) i += 1;
+              continue;
+            }
+          } catch (e) {}
+        }
+      }
+    }
+    out += s[i];
+    i += 1;
+  }
+  return out.replace(/\n{3,}/g, '\n\n').trim();
+}
+
 function AssistantMsg(props) {
   const m = props.m;
-  const parsed = useMemo(() => md(m.text), [m.rev]);
+  const visibleText = useMemo(() => stripToolProtocolJson(m.text), [m.text, m.rev]);
+  const parsed = useMemo(() => md(visibleText), [visibleText]);
+  const [expanded, setExpanded] = useState(false);
+  const long = useMemo(() => isLongMsgText(visibleText), [visibleText]);
+  const s = S.status || {};
+  const handoffSid = m.session_store_id || s.active_thread_store_id || '';
+  const showHandoff = !!(handoffSid && visibleText && (
+    m.kind === 'explain' || m.resolved_route === 'ask' || !s.root
+  ));
   return html`
     <div class=${'msg assistant' + (m.kind ? ' ' + m.kind : '')}>
       <div class="bubble">
-        ${m.resolved_route ? html`<div class="route-row"><${RouteBadge} route=${m.resolved_route} /></div>` : null}
+        <div class="msg-head-row">
+          ${m.resolved_route ? html`<div class="route-row"><${RouteBadge} route=${m.resolved_route} /></div>` : html`<span></span>`}
+          <div class="msg-tools">
+            ${long ? html`<button type="button" class="ghost small msg-expand-btn"
+              aria-expanded=${expanded ? 'true' : 'false'}
+              onClick=${() => setExpanded(!expanded)}>${expanded
+                ? PDC.t('gui.msg.collapse', null, 'Show less')
+                : PDC.t('gui.msg.expand', null, 'Show full')}</button>` : null}
+            <${MsgCopyButton} text=${visibleText} />
+          </div>
+        </div>
+        ${m.reasoning_text ? html`<${ReasoningBlock} text=${m.reasoning_text} ms=${m.reasoning_ms} live=${false} />` : null}
+        ${(m.tool_timeline && m.tool_timeline.length) ? html`<${ToolTimelineList} items=${m.tool_timeline} />` : null}
+        ${(m.subagents && m.subagents.length) ? html`<${SubagentTree} items=${m.subagents} liveAgents=${[]} />` : null}
         ${m.head ? html`<div class=${'head ' + (m.level || '')}>${m.head}</div>` : null}
-        ${m.text ? html`<div class="md">${parsed}</div>` : null}
+        ${visibleText ? html`<div class=${'md' + (long && !expanded ? ' msg-collapsed' : '')}>${parsed}</div>` : null}
         ${(m.results && m.results.length) ? html`
           <ul class="results">
             ${m.results.map((x, i) => html`
@@ -311,6 +615,7 @@ function AssistantMsg(props) {
             <button class="small" onClick=${() => setView('right')}>Open plan</button>
             <button class="small primary" onClick=${() => PDC.runPlan()}>Implement it now</button>
           </div>` : null}
+        ${showHandoff ? HandoffButtons(handoffSid) : null}
         ${(m.stats && m.stats.calls) ? html`
           <div class="footer">${m.stats.calls + ' calls \u00B7 ' + PDC.fmtTokens(m.stats.tokens_in) + ' in / ' + PDC.fmtTokens(m.stats.tokens_out) + ' out'
             + (m.stats.cost ? ' \u00B7 $' + Number(m.stats.cost).toFixed(4) : '')
@@ -338,15 +643,20 @@ function FoldMsg(props) {                 // stream / activity transcripts
     if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
     scrollRafRef.current = 0;
   }, []);
-  const lineCount = useMemo(() => (m.text ? m.text.split('\n').length : 0), [m.rev]);
+  const shownText = useMemo(
+    () => (m.role === 'stream' ? stripToolProtocolJson(m.text) : (m.text || '')),
+    [m.role, m.text, m.rev]
+  );
+  const lineCount = useMemo(() => (shownText ? shownText.split('\n').length : 0), [shownText]);
   const summary = m.role === 'stream'
     ? 'Model output \u00B7 ' + (m.site || 'answer')
     : 'Lookups \u00B7 ' + lineCount;
+  if (m.role === 'stream' && !shownText) return null;
   return html`
     <div class=${'msg ' + m.role}>
       <details class=${m.role} open=${open} ontoggle=${(e) => { m.uiOpen = e.target.open; }}>
         <summary>${summary}</summary>
-        <pre ref=${preRef}>${m.text}</pre>
+        <pre ref=${preRef}>${shownText}</pre>
       </details>
     </div>`;
 }
@@ -356,15 +666,36 @@ function SystemMsg(props) {
   const m = props.m;
   const j = job();
   if (m.kind === 'handoff') {
-    return html`<div class="md">${md(m.text)}</div>`;
+    return html`<div class="md">${md(m.text)}</div><div class="msg-tools"><${MsgCopyButton} text=${m.text} /></div>`;
   }
   return html`
-    <div>${m.text}</div>
+    <div class="sys-msg-row">
+      <span class="grow">${m.text}</span>
+      <${MsgCopyButton} text=${m.text} />
+    </div>
     ${m.kind === 'opened' && m.needs_index && !S.status.has_index ? html`
       <div class="row" style="justify-content:center;margin-top:6px">
-        <button class="small primary" disabled=${!!j} onClick=${() => buildIndex(true)}>Build index (with summaries)</button>
-        <button class="small" disabled=${!!j} onClick=${() => buildIndex(false)}>Quick index (no summaries)</button>
+        <button class="small primary" disabled=${!!j} onClick=${() => buildIndex(false)}>${PDC.t('gui.menu.quick_index', null, 'Quick index (no summaries)')}</button>
+        <button class="small" disabled=${!!j} onClick=${() => confirmAiSummaries()}>${PDC.t('gui.composer.ai_summaries', null, 'AI summaries\u2026')}</button>
       </div>` : null}`;
+}
+
+
+// WP-9004 (E-04): AI summaries are an explicit opt-in. Before spending one
+// model call per eligible unit + per file, show the count/cost preview and
+// ask for confirmation; the primary buttons build the structural index only.
+function confirmAiSummaries() {
+  const s = S.status || {};
+  const files = Number(s.index_files || 0);
+  const units = Number(s.index_chunks || 0);
+  const msg = (files > 0 || units > 0)
+    ? PDC.t('gui.composer.ai_summaries_confirm',
+        { units: units, files: files, calls: units + files },
+        'Generate AI summaries for about {units} units across {files} files?\n\nThis costs up to about {calls} model calls (cached summaries are reused) and can take a while on a local model. The quick index alone is enough to start working.')
+    : PDC.t('gui.composer.ai_summaries_confirm_unknown', null,
+        'Generate AI summaries while building the index?\n\nThis costs one model call per eligible unit and per file, so it can take a while and spend tokens. The quick index alone is enough to start working.');
+  PDC.confirm(msg, PDC.t('gui.composer.ai_summaries_ok', null, 'Build with summaries'))
+    .then((ok) => { if (ok) buildIndex(true); });
 }
 
 
@@ -425,8 +756,9 @@ function ReviewCard(props) {
       <div class="title">${title}</div>
       <div class="muted small-text">${m.detail || m.text}</div>
       ${pending ? html`<div class="row">
-        <button class="small primary" onClick=${() => decide('apply')}>${PDC.t('gui.diff.accept', null, 'Apply')}</button>
-        <button class="small danger" onClick=${() => decide('reject')}>${PDC.t('gui.diff.reject', null, 'Reject')}</button>
+        <button class="small primary" disabled=${!!S.ui.reviewBusy} onClick=${() => decide('apply')}>${S.ui.reviewBusy ? PDC.t('gui.diff.applying', null, 'Applying\u2026') : PDC.t('gui.diff.accept', null, 'Apply')}</button>
+        <button class="small danger" disabled=${!!S.ui.reviewBusy} onClick=${() => decide('reject')}>${PDC.t('gui.diff.reject', null, 'Reject')}</button>
+        ${S.ui.reviewConflict ? html`<button class="small" disabled=${!!S.ui.reviewBusy} onClick=${reloadReview}>\u21BB ${PDC.t('gui.diff.reload', null, 'Reload / Re-diff')}</button>` : null}
         <button class="small ghost" onClick=${() => { S.ui.diffOpen = true; setView('diff'); }}>${PDC.t('gui.diff.open_review', null, 'Open review')}</button>
       </div>` : null}
     </div>`;
@@ -491,7 +823,7 @@ let ctxSuggestTimer = 0;
 
 function contextMention(text, caret) {
   const before = String(text || '').slice(0, caret == null ? String(text || '').length : caret);
-  const m = before.match(/(^|[\s([{,;:])@([A-Za-z0-9_][A-Za-z0-9_./:\\-]*)$/);
+  const m = before.match(/(^|[\s([{,;:])@([A-Za-z0-9_./:\\-]*)$/);
   if (!m) return null;
   return { query: m[2], start: m.index + m[1].length, end: caret };
 }
@@ -551,6 +883,75 @@ function removePinned(i) {
 }
 
 
+let slashCommandsCache = { root: '', items: null, loadedAt: 0 };
+
+function loadSlashCommands(force) {
+  const root = String((S.status && S.status.root) || '');
+  const fresh = !force && slashCommandsCache.items !== null
+    && slashCommandsCache.root === root
+    && (Date.now() - slashCommandsCache.loadedAt) < 10000;
+  if (fresh) return Promise.resolve(slashCommandsCache.items);
+  return PDC.api('/api/commands').then((j) => {
+    const items = (j && j.ok && Array.isArray(j.commands)) ? j.commands : [];
+    slashCommandsCache = { root, items, loadedAt: Date.now() };
+    return items;
+  }, () => (slashCommandsCache.items || []));
+}
+
+function slashMention(text, caret) {
+  const raw = String(text || '');
+  const pos = caret == null ? raw.length : caret;
+  const before = raw.slice(0, pos);
+  if (!before.startsWith('/')) return null;
+  if (/[\s\n]/.test(before)) return null;
+  return { query: before.slice(1).toLowerCase(), end: pos };
+}
+
+function clearSlashSuggest() {
+  if (S.ui.slashSuggest) { S.ui.slashSuggest = null; emit(); }
+}
+
+function requestSlashSuggest(text, caret) {
+  const m = slashMention(text, caret);
+  if (!m) { clearSlashSuggest(); return; }
+  loadSlashCommands(false).then((cmds) => {
+    const curTa = inputEl || $('input');
+    const curText = curTa ? curTa.value : text;
+    const curPos = curTa ? curTa.selectionStart : caret;
+    const curM = slashMention(curText, curPos);
+    if (!curM) { clearSlashSuggest(); return; }
+    const q = curM.query;
+    const matches = (cmds || []).filter((c) => (
+      !q
+      || String(c.name || '').toLowerCase().indexOf(q) >= 0
+      || String(c.description || '').toLowerCase().indexOf(q) >= 0
+    )).slice(0, 12);
+    S.ui.slashSuggest = matches.length
+      ? { items: matches, index: 0, query: q, end: curM.end }
+      : null;
+    emit();
+  });
+}
+
+function insertSlashCommand(cmd) {
+  const ta = inputEl || $('input');
+  const st = S.ui.slashSuggest;
+  if (!ta || !st || !cmd) return;
+  const text = ta.value || '';
+  const body = String(cmd.body || cmd.slash || '').trim();
+  const after = text.slice(st.end);
+  const next = body + (after ? (after.startsWith(' ') ? after : ' ' + after) : ' ');
+  ta.value = next;
+  const pos = body.length + 1;
+  try { ta.setSelectionRange(Math.min(pos, next.length), Math.min(pos, next.length)); } catch (e) {}
+  ta.focus();
+  S.drafts[S.mode] = ta.value;
+  writeDraft(ta.value);
+  S.ui.slashSuggest = null;
+  emit();
+}
+
+
 function openRulesDialog() {
   if (!S.status.root) { PDC.toast('Open a project first.', true); return; }
   PDC.api('/api/rules').then((j) => {
@@ -599,30 +1000,33 @@ function queueEndpoint(action, body) {
 }
 function queuePrompt() {
   const text = (S.drafts[S.mode] || '').trim();
-  if (!text) { PDC.toast(PDC.t('gui.queue.empty', null, 'Type a follow-up prompt first.'), true); return; }
-  if (S.mode === 'auto-route' || S.mode === 'plan') {
-    // The queue stores one legacy mode per prompt; Auto-route and Plan decide
-    // at send time, so they run now or pick Ask, Task or Auto to queue.
-    PDC.toast(PDC.t('gui.queue.pill_mode', null, 'Auto-route and Plan send now. Pick Ask, Task or Auto to queue a follow-up.'), true);
-    return;
-  }
+  if (!text && !S.attachments.length) { PDC.toast(PDC.t('gui.queue.empty', null, 'Type a follow-up prompt first.'), true); return; }
   const mode = S.mode === 'new' ? 'task' : S.mode;
   const pinned = (S.pinned || []).map((p) => p.insert || p.label).filter(Boolean)
     .map((s) => String(s).replace(/^@/, ''));
-  queueEndpoint('enqueue', { text: text, mode: mode, pinned: pinned }).then((j) => {
+  const attachments = (S.attachments || []).slice();
+  queueEndpoint('enqueue', {
+    text: text || '(attached files)',
+    mode: mode,
+    pinned: pinned,
+    attachments: attachments,
+    creative: !!S.creative,
+  }).then((j) => {
     if (!j.ok) { PDC.toast(j.detail || 'Could not queue the prompt.', true); return; }
     S.drafts[S.mode] = '';
     writeDraft('');
+    S.attachments = [];
     if (inputEl) inputEl.value = '';
     refreshState();
   });
 }
 function editQueuedPrompt(item) {
-  const text = window.prompt(PDC.t('gui.queue.edit_prompt', null, 'Edit queued prompt'), item.text || '');
-  if (text == null) return;
-  queueEndpoint('edit', { item_id: item.id, text: text }).then((j) => {
-    if (!j.ok) PDC.toast(j.detail || 'Could not edit the queued prompt.', true);
-    refreshState();
+  PDC.prompt(PDC.t('gui.queue.edit_prompt', null, 'Edit queued prompt'), item.text || '').then((text) => {
+    if (text == null) return;
+    queueEndpoint('edit', { item_id: item.id, text: text }).then((j) => {
+      if (!j.ok) PDC.toast(j.detail || 'Could not edit the queued prompt.', true);
+      refreshState();
+    });
   });
 }
 function cancelQueuedPrompt(item) {
@@ -651,6 +1055,7 @@ function PromptQueueDrawer() {
         <div key=${q.id || i} class="queue-item">
           <span class="queue-mode">${q.mode || 'task'}</span>
           <span class="queue-text" title=${q.text}>${q.text}</span>
+          ${(q.attachments && q.attachments.length) ? html`<span class="muted small-text">\uD83D\uDCCE ${q.attachments.length}</span>` : null}
           <button class="ghost small" title=${PDC.t('gui.queue.edit', null, 'Edit')} onClick=${() => editQueuedPrompt(q)}>${PDC.t('gui.queue.edit', null, 'Edit')}</button>
           <button class="ghost small" title=${PDC.t('gui.queue.cancel', null, 'Cancel')} onClick=${() => cancelQueuedPrompt(q)}>\u00d7</button>
         </div>`)}
@@ -893,8 +1298,22 @@ function VoiceMic(props) {
 function Composer() {
   const s = S.status, j = job(), m = MODES[S.mode] || MODES['auto-route'];
   const taRef = useRef(null);
+  const dragDepthRef = useRef(0);
+  const histRef = useRef({ index: -1, savedDraft: '' });
   const [menuOpen, setMenuOpen] = useState(false);
+  const [, setStopTick] = useState(0);
+  const cancelledAt = j && j.cancelled ? Number(j.cancelled_at || 0) : 0;
+  const forceStopReady = !!(j && j.cancelled && (!cancelledAt || (Date.now() / 1000 - cancelledAt) >= 2));
+  useEffect(() => {
+    if (!j || !j.cancelled || forceStopReady) return undefined;
+    const id = setTimeout(() => setStopTick((x) => x + 1), 2100);
+    return () => clearTimeout(id);
+  }, [j && j.id, j && j.cancelled, forceStopReady]);
+  useEffect(() => {
+    loadSlashCommands(true);
+  }, [s.root]);
   useEffect(() => {                       // swap drafts on mode change (the DOM
+    histRef.current.index = -1;
     if (taRef.current) {                   // textarea is never re-created, so its
       taRef.current.value = S.drafts[S.mode] || '';
       inputEl = taRef.current;
@@ -960,49 +1379,65 @@ function Composer() {
   const planning = (S.mode === 'auto' && !!opt('auto', 'plan_only'))
     || (S.mode === 'task' && opt('task', 'plan') === 'always');
   const sg = S.ui.suggest;
-  const ctxMenu = (!sg || !sg.items.length) ? null : (() => {
+  const sl = S.ui.slashSuggest;
+  const placeInputMenu = () => {
     const ta = taRef.current;
-    let style = '';
-    if (ta) {
-      // Viewport-fixed placement from the textarea's rect, clamped to the chat
-      // panel so the popover is never clipped by any overflow ancestor.
-      const r = ta.getBoundingClientRect();
-      const panel = document.getElementById('chatPanel');
-      const pr = panel ? panel.getBoundingClientRect()
-        : { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth };
-      const pad = 8, gap = 4;
-      const estH = Math.min(360, 46 + sg.items.length * 28);
-      const above = r.top - pr.top;
-      const below = pr.bottom - r.bottom;
-      let top, maxH;
-      if (above >= below) {
-        maxH = Math.max(60, Math.min(estH, above - pad));
-        top = Math.max(pr.top + pad, r.top - gap - maxH);
-      } else {
-        top = r.bottom + gap;
-        maxH = Math.max(60, Math.min(estH, pr.bottom - top - pad));
-      }
-      const left = Math.max(pr.left + pad, Math.min(r.left, pr.right - pad - r.width));
-      const width = Math.max(120, Math.min(r.width, pr.right - pr.left - 2 * pad));
-      style = 'position:fixed;left:' + Math.round(left) + 'px;top:' + Math.round(top)
-        + 'px;width:' + Math.round(width) + 'px;max-height:' + Math.round(maxH) + 'px;';
+    if (!ta) return '';
+    const r = ta.getBoundingClientRect();
+    const panel = document.getElementById('chatPanel');
+    const pr = panel ? panel.getBoundingClientRect()
+      : { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth };
+    const pad = 8, gap = 4;
+    const count = (sg && sg.items.length) || (sl && sl.items.length) || 1;
+    const estH = Math.min(360, 46 + count * 28);
+    const above = r.top - pr.top;
+    const below = pr.bottom - r.bottom;
+    let top, maxH;
+    if (above >= below) {
+      maxH = Math.max(60, Math.min(estH, above - pad));
+      top = Math.max(pr.top + pad, r.top - gap - maxH);
+    } else {
+      top = r.bottom + gap;
+      maxH = Math.max(60, Math.min(estH, pr.bottom - top - pad));
     }
-    return html`
-      <div id="ctxMenu" role="listbox" aria-label="Pin file, symbol or session context" style=${style}>
-        <div class="ctx-head">Pin context \u00B7 ${sg.query ? '@' + sg.query : 'files & symbols'}</div>
-        ${sg.items.map((x, i) => html`
-          <button key=${'ctx' + i} type="button" role="option"
-                  aria-selected=${i === sg.index ? 'true' : 'false'}
-                  class=${'ctx-item' + (i === sg.index ? ' on' : '')}
-                  onMouseDown=${(ev) => ev.preventDefault()}
-                  onClick=${() => insertPinned(x)}>
-            <span class="ctx-kind">${x.kind === 'symbol' ? '\u0192' : x.kind === 'session' ? '\u25C9' : '\u25A4'}</span>
-            <span class="ctx-label">${x.insert || ('@' + x.label)}</span>
-            <span class="ctx-detail">${x.detail || ''}</span>
-          </button>`)}
-        <div class="ctx-foot">\u2191\u2193 move \u00B7 Enter/Tab insert \u00B7 Esc dismiss</div>
-      </div>`;
-  })();
+    const left = Math.max(pr.left + pad, Math.min(r.left, pr.right - pad - r.width));
+    const width = Math.max(120, Math.min(r.width, pr.right - pr.left - 2 * pad));
+    return 'position:fixed;left:' + Math.round(left) + 'px;top:' + Math.round(top)
+      + 'px;width:' + Math.round(width) + 'px;max-height:' + Math.round(maxH) + 'px;';
+  };
+  const ctxMenu = (!sg || !sg.items.length) ? null : html`
+    <div id="ctxMenu" role="listbox" aria-label="Pin file, symbol or session context" style=${placeInputMenu()}>
+      <div class="ctx-head">Pin context \u00B7 ${sg.query ? '@' + sg.query : 'files & symbols'}</div>
+      ${sg.items.map((x, i) => html`
+        <button key=${'ctx' + i} type="button" role="option"
+                aria-selected=${i === sg.index ? 'true' : 'false'}
+                class=${'ctx-item' + (i === sg.index ? ' on' : '')}
+                onMouseDown=${(ev) => ev.preventDefault()}
+                onClick=${() => insertPinned(x)}>
+          <span class="ctx-kind">${x.kind === 'symbol' ? '\u0192' : x.kind === 'session' ? '\u25C9' : '\u25A4'}</span>
+          <span class="ctx-label">${x.insert || ('@' + x.label)}</span>
+          <span class="ctx-detail">${x.detail || ''}</span>
+        </button>`)}
+      <div class="ctx-foot">\u2191\u2193 move \u00B7 Enter/Tab insert \u00B7 Esc dismiss</div>
+    </div>`;
+  const slashMenu = (!sl || !sl.items.length || (sg && sg.items.length)) ? null : html`
+    <div id="slashMenu" class="slash-menu" role="listbox" aria-label=${PDC.t('gui.slash.aria', null, 'Custom slash commands')} style=${placeInputMenu()}>
+      <div class="ctx-head">${PDC.t('gui.slash.head', null, 'Slash templates')} \u00B7 /${sl.query || ''}</div>
+      ${sl.items.map((c, i) => {
+        const cleanName = String(c.name || '').replace(/^\/+/, '');
+        return html`
+        <button key=${'sl' + cleanName} type="button" role="option"
+                aria-selected=${i === sl.index ? 'true' : 'false'}
+                class=${'ctx-item' + (i === sl.index ? ' on' : '')}
+                onMouseDown=${(ev) => ev.preventDefault()}
+                onClick=${() => insertSlashCommand(c)}>
+          <span class="ctx-label">${'/' + cleanName}</span>
+          <span class="tag">${c.scope}</span>
+          <span class="ctx-detail">${c.description || ''}</span>
+        </button>`;
+      })}
+      <div class="ctx-foot">\u2191\u2193 move \u00B7 Enter/Tab expand \u00B7 Esc dismiss</div>
+    </div>`;
   const optsBox = !S.ui.optsOpen ? null : (() => {
     let style = '';
     const panel = document.getElementById('chatPanel');
@@ -1027,10 +1462,18 @@ function Composer() {
   return [
     html`
     <div id="composer"
-         ondragenter=${(e) => { e.preventDefault(); e.currentTarget.classList.add('drop'); }}
+         ondragenter=${(e) => { e.preventDefault(); dragDepthRef.current += 1; e.currentTarget.classList.add('drop'); }}
          ondragover=${(e) => { e.preventDefault(); }}
-         ondragleave=${(e) => { e.currentTarget.classList.remove('drop'); }}
-         ondrop=${(e) => { e.preventDefault(); e.currentTarget.classList.remove('drop'); if (e.dataTransfer && e.dataTransfer.files.length) attachFiles(e.dataTransfer.files); }}>
+         ondragleave=${(e) => {
+           dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+           if (dragDepthRef.current === 0) e.currentTarget.classList.remove('drop');
+         }}
+         ondrop=${(e) => {
+           e.preventDefault();
+           dragDepthRef.current = 0;
+           e.currentTarget.classList.remove('drop');
+           if (e.dataTransfer && e.dataTransfer.files.length) attachFiles(e.dataTransfer.files);
+         }}>
       <${PromptQueueDrawer} />
       ${S.btw.open ? BtwOverlay() : null}
       <div class="composer-resizer"
@@ -1092,8 +1535,8 @@ function Composer() {
         ${!s.root && S.mode === 'new' ? PDC.t('gui.composer.new_becomes_ws', null, 'The new project becomes your workspace when it is created. ') : null}
         ${needIndex
           ? html`${PDC.t('gui.composer.no_index_yet', null, 'No index yet \u2014 build one to start:')}
-              <button class="small primary" disabled=${!!j} onClick=${() => buildIndex(true)}>${PDC.t('gui.composer.build_index', null, 'Build index')}</button>
-              <button class="small" disabled=${!!j} onClick=${() => buildIndex(false)}>${PDC.t('gui.composer.quick_index', null, 'Quick (no summaries)')}</button>`
+              <button class="small primary" disabled=${!!j} onClick=${() => buildIndex(false)}>${PDC.t('gui.composer.quick_index', null, 'Quick (no summaries)')}</button>
+              <button class="small" disabled=${!!j} onClick=${() => confirmAiSummaries()}>${PDC.t('gui.composer.ai_summaries', null, 'AI summaries\u2026')}</button>`
           : PDC.t('gui.mode.' + S.mode + '.hint', null, m.hint)}
       </p>
       ${planning ? html`<p id="planHint" title=${PDC.t('gui.plan_hint', null, PLAN_HINT)}>${PDC.t('gui.plan_hint', null, PLAN_HINT)}</p>` : null}
@@ -1141,16 +1584,22 @@ function Composer() {
         </div>` : null}
       <textarea id="input" rows="3" spellcheck="true" ref=${taRef}
                 placeholder=${j ? (steerable ? PDC.t('gui.composer.steer_ph', null, 'Type a note to steer the model (Enter)\u2026') : PDC.t('gui.composer.queue_ph', null, 'Type a follow-up to queue (Enter)\u2026')) : PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph)}
-                disabled=${!!(j && j.cancelled)}
+                disabled=${!!(j && j.cancelled && !forceStopReady)}
                 onpaste=${handlePromptPaste}
-                oninput=${(e) => { S.drafts[S.mode] = e.target.value;
+                oninput=${(e) => {
+                  histRef.current.index = -1;
+                  S.drafts[S.mode] = e.target.value;
                   writeDraft(e.target.value);       // F5 must not lose it
                   scheduleModeCheck(e.target.value);
                   requestContextSuggest(e.target.value, e.target.selectionStart);
+                  requestSlashSuggest(e.target.value, e.target.selectionStart);
                   const rb = $('refineBtn');
                   if (rb) rb.disabled = S.ui.refining || !e.target.value.trim(); }}
-                onclick=${(e) => requestContextSuggest(e.target.value, e.target.selectionStart)}
-                onblur=${() => setTimeout(() => { if (S.ui.suggest) clearContextSuggest(); }, 180)}
+                onclick=${(e) => {
+                  requestContextSuggest(e.target.value, e.target.selectionStart);
+                  requestSlashSuggest(e.target.value, e.target.selectionStart);
+                }}
+                onblur=${() => setTimeout(() => { if (S.ui.suggest) clearContextSuggest(); if (S.ui.slashSuggest) clearSlashSuggest(); }, 180)}
                 onkeydown=${(e) => {
                   const sg = S.ui.suggest;
                   if (sg && sg.items.length) {
@@ -1170,8 +1619,66 @@ function Composer() {
                       e.preventDefault(); clearContextSuggest(); return;
                     }
                   }
+                  const sl = S.ui.slashSuggest;
+                  if (sl && sl.items.length) {
+                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      const n = sl.items.length;
+                      sl.index = (sl.index + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
+                      emit();
+                      return;
+                    }
+                    if (e.key === 'Enter' || e.key === 'Tab') {
+                      e.preventDefault();
+                      insertSlashCommand(sl.items[sl.index] || sl.items[0]);
+                      return;
+                    }
+                    if (e.key === 'Escape') {
+                      e.preventDefault(); clearSlashSuggest(); return;
+                    }
+                  }
+                  if (e.key === 'Escape' && !menuOpen && !S.ui.optsOpen && !document.querySelector('.overlay')) {
+                    if (j && (!j.cancelled || forceStopReady)) {
+                      e.preventDefault();
+                      stop();
+                      return;
+                    }
+                  }
+                  if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                    const ta = e.currentTarget;
+                    const pos = ta.selectionStart;
+                    if (pos === ta.selectionEnd) {
+                      const hist = [];
+                      for (let i = 0; i < (S.msgs || []).length; i += 1) {
+                        const msg = S.msgs[i];
+                        if (msg && msg.role === 'user' && msg.kind !== 'steer') {
+                          const txt = String(msg.text || '').trim();
+                          if (txt && hist[hist.length - 1] !== txt) hist.push(txt);
+                        }
+                      }
+                      const hs = histRef.current;
+                      if (e.key === 'ArrowUp' && hist.length && ta.value.slice(0, pos).indexOf('\n') < 0) {
+                        e.preventDefault();
+                        if (hs.index < 0) { hs.savedDraft = ta.value; hs.index = hist.length - 1; }
+                        else if (hs.index > 0) hs.index -= 1;
+                        ta.value = hist[hs.index];
+                        S.drafts[S.mode] = ta.value;
+                        writeDraft(ta.value);
+                        return;
+                      }
+                      if (e.key === 'ArrowDown' && hs.index >= 0 && ta.value.slice(pos).indexOf('\n') < 0) {
+                        e.preventDefault();
+                        if (hs.index < hist.length - 1) { hs.index += 1; ta.value = hist[hs.index]; }
+                        else { hs.index = -1; ta.value = hs.savedDraft; }
+                        S.drafts[S.mode] = ta.value;
+                        writeDraft(ta.value);
+                        return;
+                      }
+                    }
+                  }
                   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
                     e.preventDefault(); clearContextSuggest();
+                    histRef.current.index = -1;
                     if (j && !steerable) queuePrompt();
                     else send();
                   }
@@ -1225,17 +1732,17 @@ function Composer() {
         <span class="grow muted small-text" id="sendHint">${steerable ? PDC.t('gui.composer.steer_hint', null, 'delivered at the next lookup step') : ''}</span>
         ${j ? html`<button id="queueBtn" class="ghost"
               title=${PDC.t('gui.queue.queue_title', null, 'queue this follow-up prompt to run after the current job finishes')}
-              disabled=${!!(j && j.cancelled)}
+              disabled=${!!(j && j.cancelled && !forceStopReady)}
               onClick=${queuePrompt}>${PDC.t('gui.queue.queue', null, 'Queue')}</button>` : null}
         ${(() => {
-          const sendSem = j ? (j.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : PDC.t('gui.stop', null, 'Stop'))
+          const sendSem = j ? (j.cancelled ? (forceStopReady ? PDC.t('gui.force_stop', null, 'Force stop') : PDC.t('gui.stopping', null, 'Stopping\u2026')) : PDC.t('gui.stop', null, 'Stop'))
             : (S.mode === 'auto' ? (opt('auto', 'plan_only') ? PDC.t('gui.composer.plan_only', null, 'Plan only') : PDC.t('gui.mode.auto.send', null, 'Apply & run')) : PDC.t('gui.mode.' + S.mode + '.send', null, m.send));
           const usePicard = !j;
           const sendLabel = usePicard ? PDC.picardText(sendSem) : sendSem;
           const sendTitle = usePicard ? PDC.picardTitle(sendSem) : '';
           return html`<button id="sendBtn" class=${j ? 'danger' : 'primary'}
                   title=${sendTitle || null}
-                  disabled=${!!(j && j.cancelled)}
+                  disabled=${!!(j && j.cancelled && !forceStopReady)}
                   onClick=${() => { if (j) stop(); else send(); }}>
             ${sendLabel}
           </button>`;
@@ -1245,6 +1752,7 @@ function Composer() {
       </div>
       </div>`,
     ctxMenu,
+    slashMenu,
     optsBox,
   ];
 }
@@ -1303,4 +1811,4 @@ function OptField(props) {
 }
 
 
-export { inputEl, stick, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, QuestionCard, ReviewCard, HandoffButtons, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, openRulesDialog, Composer, OptField };
+export { inputEl, stick, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, inferImageMime, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, confirmAiSummaries, QuestionCard, ReviewCard, HandoffButtons, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, openRulesDialog, Composer, OptField };

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import json
 import logging
 import queue
@@ -258,6 +259,32 @@ def _redact_queue_text(text) -> str:
         return str(text or "")
 
 
+def _scrub_thread_text(text, root=None) -> str:
+    """Union secret scrub for a persisted thread message (SEC-05).
+
+    `safety.scrub` runs `safety.redact` + `security.redact_secrets_in_text`,
+    so a persisted message can never leak a provider token, private key or
+    high-entropy assignment into `.pedacito/gui/threads/`.
+    """
+    try:
+        return safety.scrub(str(text or ""), root=root)
+    except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
+        logger.debug("Could not scrub GUI thread text: %s", exc)
+        return str(text or "")
+
+
+def _scrub_thread_value(value, root=None):
+    """Recursively scrub every string inside a persisted thread value."""
+    if isinstance(value, str):
+        return _scrub_thread_text(value, root)
+    if isinstance(value, dict):
+        return {key: _scrub_thread_value(val, root)
+                for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub_thread_value(val, root) for val in value]
+    return value
+
+
 # Job kinds that drive the Engine V2 loop (and thus the activity telemetry).
 RUN_KINDS = ("task", "explain", "auto", "new", "arena")
 # Harness event kind -> the phase the ACTIVITY & PLAN panel should show.
@@ -327,7 +354,8 @@ _THREAD_MSG_EXTRA_KEYS = (
     "files", "outcome", "review_id", "detail", "qid", "answered", "answer",
     "kind", "hunks_accepted", "hunks_total", "clauses", "mode", "attachments",
     "level", "head", "results", "stats", "needs_index", "consolidated",
-    "benchmark",
+    "benchmark", "resolved_route", "route_badge", "site", "cancelled",
+    "partial", "reasoning_text", "reasoning_ms", "tool_timeline", "subagents",
 )
 
 
@@ -375,9 +403,19 @@ def read_thread_file(path):
     except (TypeError, ValueError):
         created = updated = time.time()
     title = str(data.get("title") or "").strip() or default_thread_title()
+    try:
+        mirrored_max_id = int(data.get("mirrored_max_id") or 0)
+    except (TypeError, ValueError):
+        mirrored_max_id = 0
+    last_turn_failure = data.get("last_turn_failure")
+    if not isinstance(last_turn_failure, dict):
+        last_turn_failure = None
     return {"id": tid, "title": title, "created_at": created, "updated_at": updated,
             "profile": str(data.get("profile") or ""),
             "title_custom": bool(data.get("title_custom")),
+            "session_store_id": str(data.get("session_store_id") or ""),
+            "mirrored_max_id": mirrored_max_id,
+            "last_turn_failure": last_turn_failure,
             "messages": messages}
 
 
@@ -391,6 +429,19 @@ def load_thread_records(root):
     records = [rec for rec in (read_thread_file(p) for p in paths) if rec]
     records.sort(key=lambda r: r["updated_at"], reverse=True)
     return records[:MAX_THREADS]
+
+
+def saved_thread_profile(root) -> str:
+    """The most recently updated saved thread's profile for `root`, or "".
+
+    Used to restore the thread's own profile on reopen (E-08); the caller must
+    still verify the name exists in the loaded config (local-only policy: a
+    local session is never silently switched to a hosted profile the thread
+    did not explicitly choose)."""
+    records = load_thread_records(root)
+    if not records:
+        return ""
+    return str(records[0].get("profile") or "")
 
 
 class Bus:
@@ -588,10 +639,12 @@ class Job:
         self.thread: threading.Thread | None = None
         self.active = True
         self.cancelled = False
+        self.cancelled_at = 0.0
         self.client = None          # set by jobs.session, for Stop
         # Instant stream cancellation: Stop sets this token, and the LLM
         # client checks it on every SSE line (and closes the live socket).
         self.cancel_event = threading.Event()
+        self.done_event = threading.Event()
         self.stop_reason = ""
         # Live streaming buffer for the Activity drawer. `llm_stream` events
         # append deltas here; /api/state carries the snapshot on every poll.
@@ -601,6 +654,11 @@ class Job:
         self.live_tok_per_sec = 0.0
         self.stream_phase = ""
         self.live_updated = 0.0
+        self.reasoning_text = ""
+        self.reasoning_started = 0.0
+        self.reasoning_elapsed_ms = 0
+        self.tool_timeline: list[dict] = []
+        self.subagents: list[dict] = []
         self.stall_reset_at = 0.0
         # A completed `new` job reports the project it created, so the page
         # can adopt the workspace without a manual refresh (see end_job).
@@ -750,6 +808,73 @@ def staged_review_rediff(staged, rel: str, text: str) -> dict | None:
             "hunks": pack_hunks(hunks)}
 
 
+def _disk_text_and_sha(root: Path | None, rel: str) -> tuple[str, str, bool]:
+    """Read `rel` (in-root or external) from disk using the same LF-normalized
+    SHA-256 helper as `review.write_files`. Returns `(text, sha, ok)`."""
+    raw = str(rel or "").strip()
+    if not raw:
+        return "", "", False
+    try:
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            if root is None:
+                return "", "", False
+            target = security.resolve_safe_path(Path(root), raw)
+        else:
+            if root is not None:
+                try:
+                    p.resolve().relative_to(Path(root).resolve())
+                    target = security.resolve_safe_path(Path(root), raw)
+                except ValueError:
+                    target = p.resolve()
+            else:
+                target = p.resolve()
+    except (security.SecurityError, OSError, ValueError):
+        return "", "", False
+    try:
+        text, _ = fileio.read(target, errors="replace")
+    except FileNotFoundError:
+        return "", hashlib.sha256(b"").hexdigest(), True
+    except OSError:
+        return "", "", False
+    return text, hashlib.sha256(text.encode("utf-8")).hexdigest(), True
+
+
+def _reload_diffs_from_disk(diffs: list, edits: dict[str, str],
+                            root: Path | None) -> list[str]:
+    """Recompute each FileDiff's `before_text`, `sha`, `rows`, and `hunks`
+    against the current disk state so external-edit conflicts can be resolved
+    without throwing away the staged review."""
+    reloaded: list[str] = []
+    for fd in diffs:
+        if getattr(fd, "removed_source", False):
+            continue
+        disk_text, disk_sha, ok = _disk_text_and_sha(root, fd.rel)
+        if not ok:
+            continue
+        if disk_sha != getattr(fd, "sha", ""):
+            reloaded.append(fd.rel)
+        after = edits.get(fd.rel, fd.after_text)
+        rows, added, removed, hunks = review_mod.build_diff(disk_text, after)
+        fd.before_text = disk_text
+        fd.sha = disk_sha
+        fd.rows = rows
+        fd.added = added
+        fd.removed = removed
+        fd.hunks = hunks
+        fd.hunk_selection = None
+    return reloaded
+
+
+def staged_review_reload(staged, root: Path | None) -> dict | None:
+    """Re-diff a queued `StagedReview` against current disk state."""
+    if staged is None or staged.outcome:
+        return None
+    reloaded = _reload_diffs_from_disk(staged.diffs, staged.edits, root)
+    staged.accepted_hunks = {}
+    return {"review": staged_review_meta(staged), "reloaded_files": reloaded}
+
+
 def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
     """Every configured profile with the badges the topbar and profile lists
     need, sorted by name. `profiles` in `/api/state` stays a list of names for
@@ -759,6 +884,9 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
     tier, then the same name heuristic `config.load` uses. `specialties` is the
     explicit list, or what the model card detected when the config left it
     empty."""
+    from .. import imagegen as imagegen_mod
+    from .. import providers as providers_mod
+
     calibration = calibration or {}
     out: list[dict] = []
     for name in sorted((cfg.profiles or {}) if cfg is not None else {}):
@@ -778,16 +906,66 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
         if not specialties:
             choices = cal.get("card_choices") or {}
             specialties = choices.get("specialties") or ()
-        is_img = bool(cal.get("is_image_model"))
+        model_id = str(body.get("model")
+                       or (cfg.model if cfg is not None else "") or "")
+        body_base = str(body.get("base_url") or "")
+        body_provider = str(body.get("provider") or body.get("server_type") or "")
+        cfg_base = str((cfg.base_url if cfg is not None else "") or "")
+        cfg_provider = str((getattr(cfg, "provider", "")
+                            if cfg is not None else "") or "")
+        # H5-23: when a profile names a hosted provider without overriding
+        # base_url, do NOT inherit a local active profile's base_url.
+        if body_base:
+            base_url = body_base
+            provider = body_provider or cfg_provider
+            is_hosted = not config_mod._endpoint_is_local(base_url, provider)
+        elif body_provider:
+            if not providers_mod.is_local_runtime_label(body_provider):
+                base_url = ""
+                provider = body_provider
+                is_hosted = True
+            else:
+                base_url = cfg_base
+                provider = body_provider
+                is_hosted = not config_mod._endpoint_is_local(base_url, provider)
+        else:
+            base_url = cfg_base
+            provider = cfg_provider
+            if base_url or provider:
+                is_hosted = not config_mod._endpoint_is_local(base_url, provider)
+            else:
+                is_hosted = bool(cal.get("is_hosted"))
+
+        modality = str(
+            body.get("modality")
+            or (getattr(cfg, "modality", "")
+                if cfg is not None and name == cfg.active_profile else "")
+            or ""
+        ).strip().lower()
+        recipe = str(body.get("recipe") or cal.get("recipe") or "").strip().lower()
+        labels = body.get("labels") or cal.get("labels")
+        is_img = bool(
+            modality == "image"
+            or imagegen_mod.is_image_model(
+                model_id,
+                labels=labels,
+                recipe=recipe or None,
+                modality=modality or None,
+            )
+            or (cal.get("is_image_model") and modality not in ("text", "audio", "embedding"))
+        )
+        if not is_img and modality not in ("text", "audio", "embedding"):
+            low_model = model_id.lower()
+            is_vl = any(vl in low_model for vl in imagegen_mod._VISION_LANG_MARKERS)
+            if not is_vl and any(tok in low_model for tok in ("image", "flux", "sd-cpp", "sdcpp")):
+                is_img = True
         out.append({
             "name": name,
-            "model": str(body.get("model")
-                         or (cfg.model if cfg is not None else "") or ""),
-            "base_url": str(body.get("base_url")
-                            or (cfg.base_url if cfg is not None else "") or ""),
+            "model": model_id,
+            "base_url": base_url,
             "tier": tier,
             "specialties": [str(t) for t in specialties],
-            "is_hosted": bool(cal.get("is_hosted")),
+            "is_hosted": bool(is_hosted),
             "is_image_model": is_img,
             "modality": "image" if is_img else "text",
             "calibrated": bool(cal.get("calibrated")),
@@ -1073,11 +1251,19 @@ class State:
 
         self.last_backup_dir: Path | None = None
         self.last_auto: dict = {}
+        # Compact redacted turn-failure ledger for the most recent failed run
+        # (E-03): exit code, blocking PlanIssues, an error summary and a
+        # bounded stderr tail. Persisted on the thread so a follow-up turn in
+        # the same thread sees exactly why the last run failed.
+        self.last_turn_failure: dict | None = None
         # Backup-list cache for the /api/state poll: (root, backups-dir
         # mtime_ns) -> [Path]. A backup/restore/prune changes the dir's mtime
         # and therefore invalidates it.
         self._backups_cache: tuple[tuple, list] | None = None
         self.plan_path: Path | None = None
+        # Structured `gate_plan()` blockers from the last Auto/plan run (U-03),
+        # surfaced in the Plan tab banner and the chat result card.
+        self.plan_issues: list[dict] = []
         # Most recent built-in benchmark result (see pedacito.benchmarks and
         # gui.jobs.run_benchmark). Kept in memory so the Benchmarks dialog can
         # show the scorecard and the Open Generated Project button without a
@@ -1534,8 +1720,11 @@ class State:
             self.messages.clear()
             self._mid = 0
             rec = self.threads.get(self.thread_id)
-            if rec is not None and not rec.get("title_custom"):
-                rec["title"] = default_thread_title()
+            if rec is not None:
+                if not rec.get("title_custom"):
+                    rec["title"] = default_thread_title()
+                # Message ids restart; the SessionStore mirror cursor must too.
+                rec["mirrored_max_id"] = 0
         self.bus.publish("msgs_clear")
         self.save_active_thread(force=True)
         self.bus.publish("status")
@@ -1573,6 +1762,58 @@ class State:
         self.save_active_thread(force=True)
         self.bus.publish("status")
 
+    def import_session_turns(self, session_id: str) -> dict:
+        """Load a `SessionStore` session's turns into the active GUI thread.
+
+        `POST /api/sessions/<id>/open` calls this: the session's user/assistant
+        lineage replaces the active chat, its title becomes the thread title
+        (unless hand-renamed), and the thread re-links to that store session so
+        future turns keep appending to it (CORE-05 / F-02). Returns an ok/error
+        payload; never raises.
+        """
+        sid = str(session_id or "").strip()
+        if not sid:
+            return {"ok": False, "detail": "A session id is required."}
+        if self.root is None:
+            return {"ok": False, "detail": "Open a project first."}
+        try:
+            from .. import session_store
+        except (ImportError, OSError) as exc:
+            return {"ok": False, "detail": f"SessionStore unavailable: {exc}"}
+        try:
+            with session_store.SessionStore(self.root) as store:
+                sess = store.get_session(sid)
+                if sess is None:
+                    return {"ok": False, "detail": f"no such session {sid!r}"}
+                turns = store.lineage(sess.session_id)
+                title = sess.title
+        except Exception as exc:
+            return {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+        with self.lock:
+            rec = self.threads.get(self.thread_id)
+            if rec is None:
+                return {"ok": False, "detail": "no active thread"}
+            rec["messages"].clear()
+            self._mid = 0
+            imported = 0
+            for t in turns:
+                if t.role not in ("user", "assistant"):
+                    continue
+                self._mid += 1
+                rec["messages"].append({
+                    "id": self._mid, "role": t.role, "text": t.content,
+                    "time": t.created_at,
+                })
+                imported += 1
+            if title and not rec.get("title_custom"):
+                rec["title"] = thread_title_from(title) or title[:THREAD_TITLE_CHARS]
+            rec["session_store_id"] = sess.session_id
+            rec["mirrored_max_id"] = self._mid
+        self.bus.publish("msgs_clear")
+        self.save_active_thread(force=True)
+        self.bus.publish("status")
+        return {"ok": True, "session_id": sess.session_id, "turns": imported}
+
     def reset_threads(self) -> None:
         """Forget every in-memory chat after `pedacito reset` deleted
         `.pedacito/`. A single fresh thread opens; nothing is written until
@@ -1584,20 +1825,30 @@ class State:
         self.bus.publish("msgs_clear")
         self.bus.publish("status")
 
-    # --- chat threads (per-project, with a project-less global scope) ----------
-
     def _new_thread_locked(self, profile: str = "") -> dict:
         """Build a fresh unsaved thread record. Caller holds `self.lock`."""
         now = time.time()
         return {"id": uuid.uuid4().hex, "title": default_thread_title(),
                 "created_at": now, "updated_at": now, "profile": profile,
-                "title_custom": False, "messages": []}
+                "title_custom": False, "session_store_id": "",
+                "mirrored_max_id": 0, "last_turn_failure": None,
+                "messages": []}
 
     def _attach_thread(self, rec: dict) -> None:
         """Point the live transcript at a thread record. Caller holds `self.lock`."""
         self.thread_id = rec["id"]
         self.messages = rec["messages"]
         self._mid = max((m.get("id", 0) for m in self.messages), default=0)
+        failure = rec.get("last_turn_failure")
+        self.last_turn_failure = failure if isinstance(failure, dict) else None
+        # A thread switch is a turn boundary: clear the thread-local
+        # auto-classifier fallback taint so a poisoned step cannot quarantine
+        # the next clean thread (WP-9022b).
+        try:
+            from .. import auto_classifier
+            auto_classifier.reset_thread_taint()
+        except Exception:
+            pass
 
     def _load_threads(self) -> None:
         """Restore the current scope's saved threads (used at startup);
@@ -1615,16 +1866,23 @@ class State:
 
     def _thread_payload_locked(self, rec: dict) -> dict:
         """The JSON file content for one thread record. Caller holds `lock`
-        (the active record's `messages` IS the live transcript list)."""
+        (the active record's `messages` IS the live transcript list).
+
+        Message text and string-valued extra keys are scrubbed here (SEC-05)
+        so the persisted transcript is always redacted."""
         msgs = []
         for m in rec["messages"]:
             row = {"role": m.get("role"),
-                   "content": str(m.get("text") or ""),
+                   "content": _scrub_thread_text(str(m.get("text") or ""),
+                                                 self.root),
                    "ts": m.get("time")}
             for k in _THREAD_MSG_EXTRA_KEYS:
                 if k in m and m[k] is not None:
-                    row[k] = m[k]
+                    row[k] = _scrub_thread_value(m[k], self.root)
             msgs.append(row)
+        failure = rec.get("last_turn_failure")
+        if not isinstance(failure, dict):
+            failure = None
         return {
             "id": rec["id"],
             "title": rec["title"],
@@ -1632,6 +1890,10 @@ class State:
             "updated_at": rec["updated_at"],
             "profile": rec.get("profile", ""),
             "title_custom": bool(rec.get("title_custom")),
+            "session_store_id": str(rec.get("session_store_id") or ""),
+            "mirrored_max_id": int(rec.get("mirrored_max_id") or 0),
+            "last_turn_failure": _scrub_thread_value(failure, self.root)
+                if failure is not None else None,
             "messages": msgs,
         }
 
@@ -1673,6 +1935,82 @@ class State:
             root = self.root
             payload = self._thread_payload_locked(rec)
         self._write_thread_file(payload, root=root)
+        if force:
+            # CORE-05: mirror this thread's user/assistant turns into the
+            # unified SessionStore on each forced save (a new message or a job
+            # end), so CLI/TUI resume and the GUI Sessions sidebar see them.
+            self._mirror_to_session_store()
+
+    def _mirror_to_session_store(self) -> None:
+        """Mirror user + final assistant turns into `SessionStore(self.root)`.
+
+        One durable `mode="gui"` session per thread (its id rides the thread
+        record), so `pdc tree` / `pdc sessions` / `/resume`, the GUI Sessions
+        sidebar and the `@session:` picker all see GUI conversations (CORE-05).
+        Best-effort: a SessionStore failure must never disturb the chat.
+        """
+        if self.root is None:
+            return
+        try:
+            from .. import session_store
+        except (ImportError, OSError) as exc:
+            logger.debug("SessionStore unavailable for mirror: %s", exc)
+            return
+        with self.lock:
+            rec = self.threads.get(self.thread_id)
+            if rec is None:
+                return
+            max_id = int(rec.get("mirrored_max_id") or 0)
+            new_turns: list[tuple[str, str]] = []
+            for m in rec["messages"]:
+                role = str(m.get("role") or "")
+                text = str(m.get("text") or "").strip()
+                if role not in ("user", "assistant") or not text:
+                    continue
+                if int(m.get("id", 0) or 0) > max_id:
+                    new_turns.append((role, text))
+            if not new_turns:
+                return
+            title = (str(rec.get("title") or "").strip()
+                     or thread_title_from(new_turns[0][1]) or default_thread_title())
+            sid = str(rec.get("session_store_id") or "")
+            root = self.root
+        try:
+            with session_store.SessionStore(root) as store:
+                if sid:
+                    if store.get_session(sid) is None:
+                        sid = ""
+                if not sid:
+                    sess = store.create_session(title=title, mode="gui")
+                    sid = sess.session_id
+                for role, text in new_turns:
+                    store.append_turn(sid, role, text)
+        except Exception as exc:
+            logger.debug("Could not mirror GUI turns into SessionStore: %s", exc)
+            return
+        with self.lock:
+            rec = self.threads.get(self.thread_id)
+            if rec is None:
+                return
+            rec["session_store_id"] = sid
+            rec["mirrored_max_id"] = max(
+                max_id, max((m.get("id", 0) for m in rec["messages"]), default=0))
+
+    def record_turn_failure(self, ledger: dict | None) -> None:
+        """Set (or clear) the persisted turn-failure ledger on the active thread.
+
+        The in-memory `last_turn_failure` and the thread record stay in step, and
+        a non-empty ledger is persisted immediately so a follow-up turn in the
+        same thread -- even after a GUI restart -- sees why the run failed (E-03).
+        """
+        failure = ledger if isinstance(ledger, dict) else None
+        with self.lock:
+            self.last_turn_failure = failure
+            rec = self.threads.get(self.thread_id)
+            if rec is not None:
+                rec["last_turn_failure"] = failure
+        if failure is not None:
+            self.save_active_thread(force=True)
 
     def rename_thread(self, tid: str, title: str) -> str | None:
         """Give a thread a hand-picked name and mark it `title_custom`, so no
@@ -1837,6 +2175,9 @@ class State:
     def end_job(self, job: Job, error: str = "") -> None:
         with self.lock:
             job.active = False
+            job.done_event.set()
+            if self.job is not job:
+                return
             self.llm_call = {}      # no request outlives its job's indicator
             if job.cancelled:
                 job.stop_reason = job.stop_reason or "Stopped by user"
@@ -1853,6 +2194,68 @@ class State:
         self.bus.publish("job", job=job.id, state="end", kind=job.kind,
                          error=error, project_root=job.project_root)
 
+    def cancel_waiters(self, reason: str = "Stopped by user") -> None:
+        """Immediately wake all blocked wait events (_perm_slots, _answers,
+        and pending review.done) so Stop never stalls behind an open prompt."""
+        try:
+            self.deny_all_permissions(reason)
+        except Exception:
+            pass
+        with self.lock:
+            answer_slots = list(self._answers.values())
+            rv = self.review
+            rq = getattr(self, "review_queue", None)
+        for slot in answer_slots:
+            try:
+                slot["answer"] = ""
+                slot["event"].set()
+            except Exception:
+                pass
+        if rv is not None and not rv.outcome:
+            try:
+                self._finish_review(rv, "cancelled", reason, discard=True)
+            except Exception:
+                try:
+                    rv.done.set()
+                except Exception:
+                    pass
+        if rq is not None:
+            try:
+                for staged in rq.pending_reviews():
+                    rq.decide(staged.review_id, "reject")
+            except Exception:
+                pass
+
+    def force_end_cancelled_job(self, job: Job, reason: str = "") -> bool:
+        """Force-release a cancelled job whose worker failed to unwind, so the
+        Stop button and composer input are never permanently locked."""
+        with self.lock:
+            if self.job is not job or not job.active or not job.cancelled:
+                return False
+            root = self.root
+            self.job = None
+            job.active = False
+            job.done_event.set()
+            self.llm_call = {}
+            self.last_job_error = reason or "Stopped by user (worker detached)."
+            self.last_job_done = False
+            self.updated_at = time.time()
+            if job.kind in RUN_KINDS:
+                self.phase = "done"
+        if root is not None:
+            try:
+                workspace.release_lock(root)
+            except Exception:
+                pass
+        self.cancel_waiters(reason or "Stopped by user")
+        self.add_message("system",
+                         reason or "Stopped by user (session reset).",
+                         kind="cancelled")
+        self.bus.publish("job", job=job.id, state="end", kind=job.kind,
+                         error=reason or "Stopped by user",
+                         project_root=job.project_root)
+        return True
+
     def attention_state(self) -> str:
         """The tab badge: what this session needs from the user right now.
 
@@ -1860,6 +2263,16 @@ class State:
         tab without lock-ordering risk; each read is a single atomic load."""
         if self.pending_permission is not None or self._perm_slots:
             return "waiting_permission"
+        rv = self.review
+        if rv is not None and not rv.outcome and not rv.done.is_set():
+            return "waiting_review"
+        rq = self.review_queue
+        if rq is not None:
+            try:
+                if rq.pending_reviews():
+                    return "waiting_review"
+            except Exception:
+                pass
         job = self.job
         if job is not None and job.active:
             return "running"
@@ -1876,6 +2289,17 @@ class State:
         out = dict(item)
         out["text"] = _redact_queue_text(out.get("text", ""))
         out["pinned"] = list(out.get("pinned") or [])
+        atts = out.get("attachments") or []
+        out["attachments"] = [
+            {
+                "kind": str(a.get("kind") or "text"),
+                "name": str(a.get("name") or ""),
+                "mime": str(a.get("mime") or ""),
+                "bytes": int(a.get("bytes") or len(str(a.get("text") or ""))),
+            }
+            for a in atts if isinstance(a, dict)
+        ]
+        out["creative"] = bool(out.get("creative", False))
         return out
 
     def _publish_queue(self) -> None:
@@ -1886,7 +2310,8 @@ class State:
         self.bus.publish("queue_updated", queue=view, queue_len=n)
 
     def enqueue_prompt(self, text, *, mode: str = "task",
-                       pinned=None) -> dict:
+                       pinned=None, attachments=None,
+                       creative: bool = False) -> dict:
         """Append a follow-up prompt to this session's queue.
 
         Raises ``ValueError`` on empty text and ``QueueFullError`` at the
@@ -1902,6 +2327,9 @@ class State:
             "mode": str(mode or "task").strip().lower() or "task",
             "created_at": time.time(),
             "pinned": list(pinned or []),
+            "attachments": [dict(a) for a in (attachments or [])
+                            if isinstance(a, dict)],
+            "creative": bool(creative),
         }
         with self.lock:
             if len(self.prompt_queue) >= MAX_QUEUED_PROMPTS:
@@ -1910,6 +2338,25 @@ class State:
             self.prompt_queue.append(item)
         self._publish_queue()
         return self._queue_item_view(item)
+
+    def attach_queued_extras(self, item_id: str, *, attachments=None,
+                             creative: bool | None = None) -> dict | None:
+        """Attach attachments / creative flag onto an already-enqueued item."""
+        with self.lock:
+            for item in self.prompt_queue:
+                if item.get("id") == item_id:
+                    if isinstance(attachments, list):
+                        item["attachments"] = [
+                            dict(a) for a in attachments if isinstance(a, dict)
+                        ]
+                    if creative is not None:
+                        item["creative"] = bool(creative)
+                    out = self._queue_item_view(item)
+                    break
+            else:
+                return None
+        self._publish_queue()
+        return out
 
     def edit_queued_prompt(self, item_id, text) -> dict | None:
         """Replace one queued item's text in place; None when it is gone."""
@@ -1996,9 +2443,16 @@ class State:
             job = self.job if self.job is not None and self.job.active else None
             if job is None:
                 return
+            now = time.time()
             if d_reasoning:
                 job.live_reasoning = (
                     job.live_reasoning + d_reasoning)[-MAX_LIVE_CHARS:]
+                if not job.reasoning_started:
+                    job.reasoning_started = now
+                job.reasoning_text = (
+                    job.reasoning_text + d_reasoning)[-MAX_LIVE_CHARS:]
+                job.reasoning_elapsed_ms = max(
+                    0, int((now - job.reasoning_started) * 1000))
             if d_content:
                 job.live_content = (
                     job.live_content + d_content)[-MAX_LIVE_CHARS:]
@@ -2008,7 +2462,7 @@ class State:
                 job.live_tokens = tokens
             if speed:
                 job.live_tok_per_sec = speed
-            job.live_updated = time.time()
+            job.live_updated = now
             payload = {
                 "job": job.id,
                 "phase": job.stream_phase,
@@ -2016,6 +2470,8 @@ class State:
                 "delta_content": d_content,
                 "tokens": job.live_tokens,
                 "tok_per_sec": round(job.live_tok_per_sec, 1),
+                "reasoning_ms": job.reasoning_elapsed_ms,
+                "reasoning_chars": len(job.reasoning_text),
                 "updated": job.live_updated,
             }
         self.bus.publish("stream", **payload)
@@ -2058,6 +2514,13 @@ class State:
                     "edit_staged", "gate_error", "finish"):
             self._note_interleaved(kind, f)
             return
+        if kind in ("tool_start", "tool_done"):
+            self._record_tool_timeline(kind, f)
+            return
+        if kind in ("subagent_started", "subagent_finished", "subagent_failed",
+                    "subagent_evidence"):
+            self._record_subagent_event(kind, f)
+            return
         action = None
         step_n = None
         if kind == "step":
@@ -2065,6 +2528,7 @@ class State:
                       "detail": str(f.get("detail") or "")[:120],
                       "ok": not f.get("error")}
             step_n = f.get("n")
+            self._record_tool_timeline("step", f)
         elif kind == "incremental_edit":
             tail = "" if f.get("ok") else \
                 " -- " + str(f.get("reason") or "")[:80]
@@ -2127,6 +2591,171 @@ class State:
         if ping:
             self.bus.publish("status")
 
+    @staticmethod
+    def _brief_tool_args(args: Any) -> str:
+        if not args:
+            return ""
+        if isinstance(args, str):
+            return safety.redact(args)[:200]
+        if isinstance(args, dict):
+            parts = []
+            for k in ("file", "path", "rel", "command", "cmd", "pattern",
+                      "symbol", "query", "url", "task", "name"):
+                v = args.get(k)
+                if v not in (None, ""):
+                    parts.append(f"{k}={str(v)[:100]}")
+            if not parts:
+                for k, v in list(args.items())[:3]:
+                    if v not in (None, ""):
+                        parts.append(f"{k}={str(v)[:60]}")
+            return safety.redact(" ".join(parts))[:200]
+        return safety.redact(str(args))[:200]
+
+    def _record_tool_timeline(self, kind: str, f: dict) -> None:
+        """Append or update one live tool-call timeline card on the active Job
+        and broadcast it over SSE (`tool_timeline`) for inline chat cards."""
+        now = time.time()
+        card_out = None
+        job_id = 0
+        with self.lock:
+            job = self.job if self.job is not None and self.job.active else None
+            if job is None:
+                return
+            job_id = job.id
+            tl = job.tool_timeline
+            if kind in ("tool_start", "tool_call"):
+                cid = str(f.get("id") or f"tc-{len(tl) + 1}")
+                tool_name = str(f.get("tool") or f.get("name") or "tool")
+                args_preview = str(f.get("args_preview") or "")
+                if not args_preview:
+                    args_preview = self._brief_tool_args(f.get("args"))
+                else:
+                    args_preview = safety.redact(args_preview)[:200]
+                entry = {
+                    "id": cid,
+                    "tool": tool_name,
+                    "args_preview": args_preview,
+                    "output_preview": "",
+                    "status": "running",
+                    "ok": None,
+                    "duration_ms": 0,
+                    "exit_code": None,
+                    "chars": 0,
+                    "started_at": now,
+                }
+                tl.append(entry)
+                if len(tl) > 80:
+                    del tl[:-80]
+                card_out = dict(entry)
+            elif kind in ("tool_done", "tool_result"):
+                cid = str(f.get("id") or "")
+                tool_name = str(f.get("tool") or f.get("name") or "tool")
+                ok = bool(f.get("ok", True))
+                preview = safety.redact(
+                    str(f.get("output_preview") or f.get("preview") or "")
+                )[:2000]
+                dur = f.get("duration_ms")
+                exit_code = f.get("exit_code")
+                chars = int(f.get("chars") or len(preview))
+                matched = None
+                if cid:
+                    for item in reversed(tl):
+                        if item.get("id") == cid:
+                            matched = item
+                            break
+                if matched is None:
+                    matched = {
+                        "id": cid or f"tc-{len(tl) + 1}",
+                        "tool": tool_name,
+                        "args_preview": safety.redact(
+                            str(f.get("args_preview") or ""))[:200],
+                        "started_at": now,
+                    }
+                    tl.append(matched)
+                    if len(tl) > 80:
+                        del tl[:-80]
+                if dur is None:
+                    dur = max(0, int((now - float(matched.get("started_at") or now)) * 1000))
+                matched["status"] = "ok" if ok else "error"
+                matched["ok"] = ok
+                matched["output_preview"] = preview
+                matched["duration_ms"] = int(dur or 0)
+                if exit_code is not None:
+                    matched["exit_code"] = exit_code
+                matched["chars"] = chars
+                card_out = dict(matched)
+            elif kind == "step":
+                action = str(f.get("action") or "").strip()
+                if not action:
+                    return
+                n = f.get("n", len(tl) + 1)
+                cid = f"step-{n}"
+                ok = not f.get("error")
+                preview = safety.redact(
+                    str(f.get("output_preview") or f.get("preview") or "")
+                )[:2000]
+                entry = {
+                    "id": cid,
+                    "tool": action,
+                    "args_preview": safety.redact(
+                        str(f.get("detail") or ""))[:200],
+                    "output_preview": preview,
+                    "status": "ok" if ok else "error",
+                    "ok": ok,
+                    "duration_ms": int(f.get("duration_ms") or 0),
+                    "exit_code": f.get("exit_code"),
+                    "chars": int(f.get("obs_chars") or len(preview)),
+                    "started_at": now,
+                }
+                tl.append(entry)
+                if len(tl) > 80:
+                    del tl[:-80]
+                card_out = dict(entry)
+        if card_out is not None:
+            self.bus.publish("tool_timeline", job=job_id, item=card_out)
+
+    def _record_subagent_event(self, kind: str, f: dict) -> None:
+        """Track active/completed subagent cards on the active Job for F-11."""
+        now = time.time()
+        job_id = 0
+        snapshot = None
+        with self.lock:
+            job = self.job if self.job is not None and self.job.active else None
+            if job is None:
+                return
+            job_id = job.id
+            sid = str(f.get("session_id") or f.get("id") or f"sub-{len(job.subagents) + 1}")
+            role = str(f.get("role") or "subagent")
+            matched = None
+            for item in job.subagents:
+                if item.get("session_id") == sid:
+                    matched = item
+                    break
+            if matched is None:
+                matched = {
+                    "session_id": sid,
+                    "role": role,
+                    "task": safety.redact(str(f.get("task") or ""))[:200],
+                    "status": "running",
+                    "ok": None,
+                    "error": "",
+                    "started_at": now,
+                }
+                job.subagents.append(matched)
+                if len(job.subagents) > 32:
+                    del job.subagents[:-32]
+            if kind == "subagent_finished":
+                ok = bool(f.get("ok", True))
+                matched["status"] = "done" if ok else "failed"
+                matched["ok"] = ok
+            elif kind == "subagent_failed":
+                matched["status"] = "failed"
+                matched["ok"] = False
+                matched["error"] = safety.redact(str(f.get("error") or ""))[:300]
+            snapshot = [dict(x) for x in job.subagents]
+        if snapshot is not None:
+            self.bus.publish("subagent", job=job_id, subagents=snapshot)
+
     def _note_interleaved(self, kind: str, f: dict) -> None:
         """One interleaved-engine event: keep a bounded feed for the Activity
         pane's live tool-call cards and push it to SSE listeners. The phase
@@ -2179,6 +2808,8 @@ class State:
             self.interleaved.append(rec)
             if kind in EVENT_PHASE:
                 self.phase = EVENT_PHASE[kind]
+        if kind in ("tool_call", "tool_result"):
+            self._record_tool_timeline(kind, f)
         self.bus.publish("interleaved", **rec)
         self.bus.publish("status")
 
@@ -2354,6 +2985,136 @@ class State:
                 continue
         return tuple(sorted(out.values(), key=lambda p: p.as_posix()))
 
+    # --- External Roots & Grants Manager (F-09) ----------------------------
+
+    def external_roots_and_grants(self) -> dict:
+        """Configured `allowed_read_roots`/`allowed_write_roots` plus the live
+        session/project broker grants, for the Security view (F-09)."""
+        with self.lock:
+            cfg = self.cfg
+            root = self.root
+            session_allow = sorted(self.session_allow)
+            run_allow = sorted(self.run_allow)
+        if cfg is None:
+            cfg = self.global_config()
+        read_roots = [str(r) for r in (getattr(cfg, "allowed_read_roots", ()) or ())]
+        write_roots = [str(r) for r in (getattr(cfg, "allowed_write_roots", ()) or ())]
+        grants: list[dict] = []
+        session_set = set(session_allow)
+        for cat, key in sorted(set(session_allow) | set(run_allow)):
+            grants.append({
+                "category": cat,
+                "key": key,
+                "scope": "session" if (cat, key) in session_set else "run",
+                "label": security.CATEGORY_LABELS.get(cat, cat),
+            })
+        return {
+            "allowed_read_roots": read_roots,
+            "allowed_write_roots": write_roots,
+            "grants": grants,
+            "project_root": str(root) if root is not None else "",
+        }
+
+    def add_external_root(self, kind: str, value: str) -> tuple[bool, str]:
+        """Append `value` to `allowed_read_roots`/`allowed_write_roots` and
+        persist it strictly to the USER config (never the repo config)."""
+        kind = str(kind or "").strip().lower()
+        if kind not in ("read", "write"):
+            return False, "kind must be 'read' or 'write'"
+        value = str(value or "").strip()
+        if not value:
+            return False, "give a folder path"
+        try:
+            raw_path = Path(value).expanduser()
+            resolved = raw_path.resolve()
+        except (OSError, ValueError):
+            return False, f"cannot resolve path: {value}"
+        if not resolved.is_absolute():
+            return False, "the path must be absolute"
+        # H5-33: hard-refuse host-denylisted, overly broad, or sensitive paths
+        # (including symlinks resolving into them and `/etc` / `/root`) BEFORE
+        # persisting to user config.
+        for candidate in (raw_path, resolved):
+            blocked, reason = security.is_host_denylisted(candidate)
+            if blocked:
+                return False, f"Refusing denylisted host path '{resolved}': {reason}"
+            if security.is_overly_broad_root(candidate):
+                return False, f"Refusing overly broad root '{resolved}'"
+            if security.is_sensitive_path(candidate):
+                return False, f"Refusing sensitive/credential path '{resolved}'"
+        if resolved.as_posix().rstrip("/") in ("/etc", "/private/etc", "/root", "/var/root"):
+            return False, f"Refusing protected system directory '{resolved}'"
+        key = "allowed_read_roots" if kind == "read" else "allowed_write_roots"
+        with self.lock:
+            cfg = self.cfg
+        if cfg is None:
+            cfg = self.global_config()
+        current = list(getattr(cfg, key, ()) or ())
+        entry = resolved.as_posix()
+        if entry in current:
+            return True, ""
+        new_list = current + [entry]
+        try:
+            from . import settings_api
+            settings_api.apply_changes("user", None, {key: new_list}, [])
+        except Exception as exc:
+            logger.debug("Could not persist %s: %s", key, exc)
+            return False, str(exc)
+        with self.lock:
+            if self.cfg is not None:
+                setattr(self.cfg, key, tuple(new_list))
+            if self._global_cfg is not None:
+                setattr(self._global_cfg, key, tuple(new_list))
+            self._global_cfg_stamp = None
+        self.bus.publish("status")
+        return True, ""
+
+    def revoke_external_grant(self, kind: str, value: str, *,
+                              category: str = "", key: str = "") -> tuple[bool, str]:
+        """Remove one entry: a configured root (read/write) or a live grant."""
+        kind = str(kind or "").strip().lower()
+        value = str(value or "")
+        if kind == "grant":
+            cat = str(category or "")
+            k = str(key or "")
+            with self.lock:
+                self.run_allow.discard((cat, k))
+                self.session_allow.discard((cat, k))
+            self.bus.publish("status")
+            return True, ""
+        if kind in ("read", "write"):
+            key_name = "allowed_read_roots" if kind == "read" else "allowed_write_roots"
+            with self.lock:
+                cfg = self.cfg
+            if cfg is None:
+                cfg = self.global_config()
+            current = list(getattr(cfg, key_name, ()) or ())
+            new_list = [r for r in current if str(r).rstrip("/") != value.rstrip("/")]
+            if len(new_list) == len(current):
+                return True, ""
+            try:
+                from . import settings_api
+                settings_api.apply_changes("user", None, {key_name: new_list}, [])
+            except Exception as exc:
+                logger.debug("Could not persist %s: %s", key_name, exc)
+                return False, str(exc)
+            with self.lock:
+                if self.cfg is not None:
+                    setattr(self.cfg, key_name, tuple(new_list))
+                if self._global_cfg is not None:
+                    setattr(self._global_cfg, key_name, tuple(new_list))
+                self._global_cfg_stamp = None
+            self.bus.publish("status")
+            return True, ""
+        return False, f"unknown kind: {kind}"
+
+    def clear_plan_state(self) -> None:
+        """Clear the active plan path and cached plan issues (U-05)."""
+        with self.lock:
+            self.plan_path = None
+            self.plan_issues = []
+
+
     def request_permission(self, info: dict) -> tuple[bool, str]:
         """The broker hook (installed into `pedacito.security`). Blocks the
         calling worker thread until the user answers the GUI modal.
@@ -2364,7 +3125,9 @@ class State:
         category = str(info.get("category") or "")
         key = str(info.get("key") or info.get("detail") or "")
         setting_key = str(info.get("setting_key") or "")
-        diff_preview = str(info.get("diff_preview") or "")[:4000]
+        # GUI-05: raise the silent 4,000-char diff clip so the modal's
+        # expandable line-numbered toggle has the full diff to show.
+        diff_preview = str(info.get("diff_preview") or "")[:40_000]
         target_path = str(info.get("target_path") or "")
         always_allow_blocked = bool(info.get("always_allow_blocked"))
         always_allow_block_reason = str(
@@ -2434,9 +3197,19 @@ class State:
         # after its job already ended (job.active is False) must still wait for
         # the browser modal instead of being auto-denied by the leftover
         # `cancelled` flag (B11).
+        # GUI-05: a request queued behind another modal pauses its 120s
+        # deadline until it becomes the active modal (the oldest pending slot).
         while not slot["event"].wait(0.5):
-            if time.time() > deadline \
-                    or (job is not None and job.active and job.cancelled):
+            now = time.time()
+            with self.lock:
+                active = (self.pending_permission is not None
+                          and self.pending_permission.get("id") == pid)
+            if active:
+                if now > deadline:
+                    break
+            else:
+                deadline = now + PERMISSION_TIMEOUT
+            if job is not None and job.active and job.cancelled:
                 break
         decision = slot["decision"]
         with self.lock:
@@ -2820,6 +3593,22 @@ class State:
                 "added": added, "removed": removed, "message": fd.message,
                 "hunks": pack_hunks(hunks)}
 
+    def review_reload(self, rid: int) -> dict | None:
+        """Re-read target files from disk and recompute the staged review's
+        diffs and SHA baselines so external-edit conflicts can be resolved."""
+        with self.lock:
+            rv = self.review
+            root = self.root
+            if rv is None or rv.id != rid or rv.outcome:
+                return None
+            diffs = list(rv.diffs)
+            edits = dict(rv.edits)
+        reloaded = _reload_diffs_from_disk(diffs, edits, root)
+        with self.lock:
+            rv.accepted_hunks = {}
+        self.bus.publish("review", id=rv.id)
+        return {"review": self.review_meta(rv), "reloaded_files": reloaded}
+
     def _is_external_review_path(self, rel: str) -> bool:
         """True when a review diff's `rel` is an explicit absolute path that
         resolves OUTSIDE the open project root -- an external edit the
@@ -2885,18 +3674,60 @@ class State:
                                  kind="review_rejected", review_id=rv.id)
                 return True, rv.detail
             hmap = accepted_hunks if isinstance(accepted_hunks, dict) else {}
+            # DAT-01: capture the staged diffs and hunk bookkeeping BEFORE any
+            # mutation, so a failed writer can always restore them (a partial
+            # accept, a hand edit, or an external write must never leave the
+            # unchecked files or hunk selections destroyed).
+            with self.lock:
+                snapshot = list(rv.diffs)
+                fd_snap = [(d, d.after_text,
+                            getattr(d, "added", None),
+                            getattr(d, "removed", None),
+                            getattr(d, "hunk_selection", None))
+                           for d in rv.diffs]
+                unaccepted_snap = list(getattr(rv, "unaccepted", None) or [])
+                accepted_hunks_snap = dict(
+                    getattr(rv, "accepted_hunks", None) or {})
+
+            def _restore_review():
+                with self.lock:
+                    rv.diffs[:] = snapshot
+                    for d, after, added, removed, sel in fd_snap:
+                        d.after_text = after
+                        if added is not None:
+                            d.added = added
+                        if removed is not None:
+                            d.removed = removed
+                        if hasattr(d, "hunk_selection"):
+                            d.hunk_selection = sel
+                    rv.unaccepted = list(unaccepted_snap)
+                    rv.accepted_hunks = dict(accepted_hunks_snap)
+
+            def _rollback_external_writes(count: int) -> None:
+                # DAT-02: revert the external files just written (their exact
+                # preimages are held in external_backups), best effort.
+                if count <= 0:
+                    return
+                try:
+                    from .. import external_backups
+                except ImportError:
+                    return
+                with self.lock:
+                    root = self.root
+                if root is None:
+                    return
+                for _ in range(count):
+                    try:
+                        external_backups.undo_last_external_write(root)
+                    except Exception:
+                        break
+
             if rv.partial_ok and (files is not None or hmap):
                 keep = (set(files) if files is not None
                         else {d.rel for d in rv.diffs if not d.removed_source}) | set(hmap)
                 with self.lock:
                     all_clauses = {c for d in rv.diffs if not d.removed_source
                                    for c in getattr(d, "clauses", ())}
-                    snapshot = list(rv.diffs)
-                    fd_snap = [(d, d.after_text,
-                                getattr(d, "added", None),
-                                getattr(d, "removed", None),
-                                getattr(d, "hunk_selection", None))
-                               for d in rv.diffs]
                     kept = [d for d in rv.diffs
                             if d.removed_source or d.rel in keep]
                     if not any(not d.removed_source for d in kept):
@@ -2911,17 +3742,7 @@ class State:
                         ok, detail = review_mod.apply_hunk_selection(
                             rv.diffs, hmap)
                         if not ok:
-                            rv.diffs[:] = snapshot
-                            for d, after, added, removed, sel in fd_snap:
-                                d.after_text = after
-                                if added is not None:
-                                    d.added = added
-                                if removed is not None:
-                                    d.removed = removed
-                                if hasattr(d, "hunk_selection"):
-                                    d.hunk_selection = sel
-                            rv.unaccepted = []
-                            rv.accepted_hunks = {}
+                            _restore_review()
                             return False, detail
                     kept_clauses: set[str] = set()
                     for d in rv.diffs:
@@ -2963,13 +3784,19 @@ class State:
                         and self._is_external_review_path(d.rel)]
             if external:
                 internal = [d for d in rv.diffs if d not in external]
-                # Authorize and write external files FIRST: a denial rejects
-                # the whole sign-off before any in-root file is touched.
+                # Authorize and write external files first, so a denial rejects
+                # the whole sign-off before any in-root file is touched. Their
+                # preimages are captured in external_backups, so a later in-root
+                # failure can roll them back (DAT-02).
                 ext_notes: list[str] = []
+                ext_written = 0
                 for d in external:
                     ok_ext, note_ext = self._write_external_review_diff(d)
                     if not ok_ext:
+                        _rollback_external_writes(ext_written)
+                        _restore_review()
                         return False, note_ext
+                    ext_written += 1
                     if note_ext:
                         ext_notes.append(note_ext)
                 detail = ""
@@ -2977,7 +3804,12 @@ class State:
                     rv.diffs[:] = internal
                     ok, detail = rv.writer()
                     if not ok:
-                        rv.diffs[:] = external + internal
+                        # DAT-02: an in-root file changed on disk (rv.writer
+                        # validates its SHAs before writing); roll back the
+                        # external files already written and restore the staged
+                        # diffs so the review stays retryable, never half-applied.
+                        _rollback_external_writes(ext_written)
+                        _restore_review()
                         return False, detail
                 rv.diffs[:] = external + internal
                 if ext_notes:
@@ -2987,6 +3819,7 @@ class State:
             else:
                 ok, detail = rv.writer()
                 if not ok:
+                    _restore_review()
                     return False, detail
             if rv.unaccepted:
                 detail += ("; clause(s) left unaccepted: "
@@ -3103,6 +3936,7 @@ class State:
             "calls": stats.get("calls", 0),
             "tokens_in": stats.get("prompt_tokens", 0),
             "tokens_out": stats.get("completion_tokens", 0),
+            "cache_write_tokens": stats.get("cache_write_tokens", 0),
             "cache_hit": cache_hit_ratio(stats) if stats else 0.0,
             "cost": stats.get("cost", 0.0),
             "seconds": stats.get("seconds", 0.0),
@@ -3158,6 +3992,12 @@ class State:
                 ("calibration",) + extras_key, _build_calibration))
                 if lite else _build_calibration())
         details = profile_catalog(cfg, calibration)
+        for item in details:
+            pname = item.get("name")
+            if pname in calibration and isinstance(calibration[pname], dict):
+                calibration[pname]["is_hosted"] = bool(item.get("is_hosted"))
+                calibration[pname]["is_image_model"] = bool(item.get("is_image_model"))
+                calibration[pname]["modality"] = item.get("modality", "text")
         recent = (list(_cached_status_extra(("recent",) + extras_key,
                                             load_recent))
                   if lite else load_recent())
@@ -3200,6 +4040,10 @@ class State:
                 except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
                     logger.debug("Could not read client telemetry: %s", exc)
                     telemetry = {}
+                telemetry.setdefault(
+                    "cache_write_tokens",
+                    int(stats.get("cache_write_tokens", 0) or 0),
+                )
                 spec_name = str((self.specialist or {}).get("profile") or "")
                 spec = None
                 if cfg is not None and spec_name:
@@ -3210,10 +4054,13 @@ class State:
                         st = spec.telemetry()
                         for k in ("last_prompt_tokens",
                                   "last_completion_tokens", "last_elapsed_s",
-                                  "last_tok_per_s", "context_tokens",
+                                  "last_tok_per_s", "ttft_s",
+                                  "prefill_tok_per_sec", "decode_tok_per_sec",
+                                  "last_reasoning_tokens", "context_tokens",
                                   "context_utilization_pct",
                                   "active_model_role"):
-                            telemetry[k] = st[k]
+                            if k in st:
+                                telemetry[k] = st[k]
                     except (AttributeError, TypeError, ValueError) as exc:
                         logger.debug("Could not merge telemetry status: %s", exc)
                         pass
@@ -3271,6 +4118,7 @@ class State:
                 "job": ({"id": job.id, "kind": job.kind, "title": job.title,
                          "started": job.started,
                          "cancelled": job.cancelled,
+                         "cancelled_at": float(getattr(job, "cancelled_at", 0.0) or 0.0),
                          "stop_reason": job.stop_reason,
                          "project_root": job.project_root,
                          # Live reasoning/output drawer snapshot. Fields stay
@@ -3284,7 +4132,13 @@ class State:
                          "live_tokens": job.live_tokens,
                          "live_tok_per_sec": round(job.live_tok_per_sec, 1),
                          "stream_phase": job.stream_phase,
-                         "live_updated": job.live_updated} if job else None),
+                         "live_updated": job.live_updated,
+                         "reasoning_text": (
+                             job.reasoning_text[-MAX_LITE_LIVE_CHARS:]
+                             if lite else job.reasoning_text),
+                         "reasoning_ms": job.reasoning_elapsed_ms,
+                         "tool_timeline": [dict(x) for x in job.tool_timeline[-80:]],
+                         "subagents": [dict(x) for x in job.subagents[-32:]]} if job else None),
                 # Live LLM heartbeat ({provider, model, phase, started} while
                 # a request is in flight, else {}): the pulsing indicator.
                 "llm_call": dict(self.llm_call),
@@ -3312,6 +4166,9 @@ class State:
                 # the chat thread currently open, plus the project's history
                 # (see `_load_threads`), so the page can offer "switch back"
                 "active_thread_id": self.thread_id,
+                "active_thread_store_id": (
+                    (self.threads.get(self.thread_id) or {}).get(
+                        "session_store_id") or ""),
                 "thread_title": (self.threads.get(self.thread_id) or {}).get(
                     "title") or default_thread_title(),
                 "thread_title_custom": bool((self.threads.get(self.thread_id) or
@@ -3365,9 +4222,7 @@ class State:
                 "show_update_reminder": (
                     bool(getattr(cfg, "show_update_reminder", True))
                     if cfg else True),
-                "picard_mode": (
-                    bool(getattr(cfg, "picard_mode", False))
-                    if cfg else False),
+                **self._persona_state_fields(cfg, lang),
                 # specialist routing (#50): the topbar toggle's state
                 "auto_route_specialties": (bool(cfg.auto_route_specialties)
                                            if cfg else False),
@@ -3381,6 +4236,7 @@ class State:
                     "calls": stats.get("calls", 0),
                     "tokens_in": stats.get("prompt_tokens", 0),
                     "tokens_out": stats.get("completion_tokens", 0),
+                    "cache_write_tokens": stats.get("cache_write_tokens", 0),
                     "cache_hit": cache_hit_ratio(stats) if stats else 0.0,
                     "cost": stats.get("cost", 0.0),
                     "seconds": stats.get("seconds", 0.0),
@@ -3400,9 +4256,33 @@ class State:
                                     if cfg else ""),
                 "snapshots": snapshots,
                 "plan_file": (cfg.auto_plan_file if cfg else "PLAN.md"),
+                "plan_issues": list(self.plan_issues),
+                # The live permission queue: how many requests are waiting behind
+                # the oldest modal ("1 of N pending").
+                "pending_permission_count": len(self._perm_slots),
                 "last_auto": dict(self.last_auto),
+                # E-03: the last turn's failure ledger (null after a clean run),
+                # so the page can surface a "why did that fail?" follow-up hint.
+                "last_turn_failure": (dict(self.last_turn_failure)
+                                       if self.last_turn_failure else None),
                 "engine": engine_payload,
             }
+
+    def _persona_state_fields(self, cfg, lang: str) -> dict:
+        from .. import personas as personas_mod
+
+        pack_id = personas_mod.effective_pack_id(cfg) if cfg else "default"
+        return {
+            "persona_pack": pack_id,
+            "persona_packs": personas_mod.list_persona_packs(lang=lang),
+            "persona_labels": (
+                personas_mod.persona_labels_map(cfg, lang=lang) if cfg else {}
+            ),
+            "picard_mode": (
+                bool(getattr(cfg, "picard_mode", False) or pack_id == "the_captain")
+                if cfg else False
+            ),
+        }
 
     def review_meta_brief(self) -> dict | None:
         """The staged review as `/api/state` reports it: enough for the page
@@ -3546,6 +4426,10 @@ class SessionRegistry:
             st.root = Path(root)
         else:
             st.root = base_root
+        if st.root is not None:
+            # GUI-03: a `+ New Tab` on a project must see its saved threads
+            # (the most recent one becomes active), exactly like reopening it.
+            st._load_threads()
         if profile:
             # B14: honour the requested profile. Validate it against the base
             # tab's profile table, then load that profile's FULL config

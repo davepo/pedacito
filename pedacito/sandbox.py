@@ -33,9 +33,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # Directories under $HOME that hold credentials; hidden inside the sandbox.
+# Kept aligned with `security._DENYLIST_DIRS`: the OS keychain trees are added
+# here so a sandboxed command can never read (or plant) keychain entries.
 SECRET_DIRS = (".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker",
                ".config/gcloud", ".config/gh", ".config/pedacito",
-               ".var/app/ai.opencode.opencode/config/pedacito")
+               ".var/app/ai.opencode.opencode/config/pedacito",
+               "Library/Keychains", ".local/share/keyrings",
+               ".gnome2/keyrings")
 SECRET_FILES = (".netrc", ".git-credentials", ".npmrc", ".pypirc",
                 ".pgpass", ".my.cnf", ".boto", ".cargo/credentials.toml",
                 ".config/git/credentials", ".bash_history", ".zsh_history")
@@ -57,8 +61,13 @@ class DynamicSandboxScope:
 # `config.SANDBOX_MODES`; kept local so `sandbox.py` stays import-light.
 SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access", "off")
 
-_probe_cache: dict[tuple[str, bool], tuple[bool, str]] = {}
+# `_probe_cache` is keyed by `(backend, network, probe_root)` so a cached probe
+# result never silently leaks across a changed `os.getcwd()` (the probe root the
+# first call happened to use must not be trusted for a later, different cwd).
+_probe_cache: dict[tuple[str, bool, str], tuple[bool, str]] = {}
+_probe_cache_lock = threading.Lock()
 _noticed: set[str] = set()
+_noticed_lock = threading.Lock()
 
 
 def effective_sandbox_mode(cfg, root=None) -> str:
@@ -256,6 +265,56 @@ def _existing_secrets(root: Path) -> tuple[list[Path], list[Path]]:
         if p.is_file() and not _under(p, root):
             files.append(p)
     return dirs, files
+
+
+def snapshot_missing_guarded(root: Path) -> set[str]:
+    """The `GUARDED` names that do NOT exist under `root` before a command runs.
+
+    Paired with `reap_planted_guarded`: a workspace-write sandboxed command must
+    not plant guard rails (`.git`, `.pedacito`, the project config files), and
+    the only way to know which ones it planted is to record what was absent
+    beforehand (binding `/dev/null` over the absent paths is NOT possible: it
+    would create stub files on the host filesystem through `bwrap`'s writable
+    `--bind <root>`).
+    """
+    root = Path(root)
+    missing: set[str] = set()
+    for name in GUARDED:
+        try:
+            if not os.path.lexists(root / name):
+                missing.add(name)
+        except OSError:
+            missing.add(name)
+    return missing
+
+
+def reap_planted_guarded(root: Path, missing_before: set[str], *,
+                         git_command: bool = False) -> list[str]:
+    """Remove any `GUARDED` path a command planted during a workspace-write run,
+    returning the removed names.
+
+    Never follows symlinks: a planted symlink is unlinked (its target is
+    untouched), a planted directory is `shutil.rmtree`d. `git_command` exempts
+    `.git` so a legitimate `git init` is allowed (while still reaping planted
+    `.pedacito` / config files).
+    """
+    root = Path(root)
+    removed: list[str] = []
+    for name in GUARDED:
+        if name not in missing_before:
+            continue
+        if name == ".git" and git_command:
+            continue
+        p = root / name
+        try:
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+            removed.append(name)
+        except OSError:
+            continue
+    return removed
 
 
 # --------------------------------------------------------------------------- #
@@ -461,16 +520,19 @@ def _landlock_net_only_argv(argv: list[str],
 
 def _loopback_note(ports: tuple[int, ...]) -> str:
     listed = ", ".join(str(p) for p in ports)
-    return (f" loopback ports ({listed}) scoped via Landlock ABI v4 TCP port "
-            "filter (UDP/non-TCP not filtered)")
+    return (f" TCP ports ({listed}) allowed via Landlock ABI v4 per-port TCP "
+            "filter: Landlock filters TCP by PORT number only, so these ports "
+            "are reachable on ANY destination IP (not just loopback), and "
+            "UDP/non-TCP traffic is not filtered")
 
 
 def _loopback_fallback_note(ports: tuple[int, ...]) -> str:
     listed = ", ".join(str(p) for p in ports)
-    return (f" loopback ports ({listed}) approved, but kernel lacks Landlock "
+    return (f" TCP ports ({listed}) approved, but kernel lacks Landlock "
             "ABI v4+ per-port TCP filtering \u2014 running without "
-            "--unshare-net (outbound network unrestricted for this command; "
-            "filesystem and secret isolation remain active)")
+            "--unshare-net (outbound network unrestricted for this command, "
+            "including non-loopback TCP and UDP; filesystem and secret "
+            "isolation remain active)")
 
 
 def _win_scope_note(scope: DynamicSandboxScope) -> str:
@@ -547,7 +609,8 @@ def _seatbelt_canonical(p: Path) -> str:
 
 def seatbelt_profile(root: Path, network: bool, extra_rw: list[Path], *,
                      mode: str = "workspace-write",
-                     allowed_loopback_ports: tuple[int, ...] = ()) -> str:
+                     allowed_loopback_ports: tuple[int, ...] = (),
+                     allow_loopback_bind: bool = False) -> str:
     """The Seatbelt profile (last matching rule wins)."""
     # `/private/tmp` and `/private/var/folders` are always writable; in
     # `read-only` mode they are the ONLY writable trees (the project and
@@ -566,6 +629,12 @@ def seatbelt_profile(root: Path, network: bool, extra_rw: list[Path], *,
         # reachable, and no broad `(allow network*)` is ever emitted.
         for port in allowed_loopback_ports:
             lines.append(f'(allow network-outbound (remote tcp "localhost:{port}"))')
+        # Opt-in background dev servers (`processes.start` / `serve`) need to
+        # bind and accept on localhost while outbound network stays denied
+        # (matching Linux `bwrap --unshare-net` loopback parity).
+        if allow_loopback_bind and mode != "read-only":
+            lines.append('(allow network-bind (local ip "localhost:*"))')
+            lines.append('(allow network-inbound (local ip "localhost:*"))')
     lines.append("(deny file-write*)")
     lines.append("(allow file-write* "
                  + " ".join(f"(subpath {_sbpl(str(p))})" for p in writable)
@@ -591,27 +660,31 @@ def seatbelt_profile(root: Path, network: bool, extra_rw: list[Path], *,
 
 def _prefix(backend: str, root: Path, network: bool, extra_rw: list[Path],
             mode: str = "workspace-write",
-            allowed_loopback_ports: tuple[int, ...] = ()) -> list[str]:
+            allowed_loopback_ports: tuple[int, ...] = (),
+            allow_loopback_bind: bool = False) -> list[str]:
     if backend == "bwrap":
         return _bwrap_args(root, network, extra_rw, mode=mode)
     # `--` ends sandbox-exec's own options, so an argv[0] starting with `-`
     # can never be read as a Seatbelt flag.
     return ["sandbox-exec", "-p",
             seatbelt_profile(root, network, extra_rw, mode=mode,
-                             allowed_loopback_ports=allowed_loopback_ports),
+                             allowed_loopback_ports=allowed_loopback_ports,
+                             allow_loopback_bind=allow_loopback_bind),
             "--"]
 
 
 def _probe(backend: str, network: bool) -> tuple[bool, str]:
     """Whether the backend can really start a process here (user namespaces
     can be disabled, nesting forbidden); cached."""
-    key = (backend, network)
-    if key in _probe_cache:
-        return _probe_cache[key]
+    probe_root = str(Path(os.getcwd()).resolve())
+    key = (backend, network, probe_root)
+    with _probe_cache_lock:
+        cached = _probe_cache.get(key)
+    if cached is not None:
+        return cached
     true = shutil.which("true") or "/usr/bin/true"
-    probe_root = Path(os.getcwd()).resolve()
     try:
-        argv = _prefix(backend, probe_root, network, []) + [true]
+        argv = _prefix(backend, Path(probe_root), network, []) + [true]
         r = subprocess.run(argv, capture_output=True, timeout=10,
                            stdin=subprocess.DEVNULL)
         ok = r.returncode == 0
@@ -619,7 +692,8 @@ def _probe(backend: str, network: bool) -> tuple[bool, str]:
                              .splitlines() or ["failed to start"])[-1][:160]
     except (OSError, subprocess.SubprocessError) as e:
         ok, why = False, str(e)[:160]
-    _probe_cache[key] = (ok, why)
+    with _probe_cache_lock:
+        _probe_cache[key] = (ok, why)
     return ok, why
 
 
@@ -731,6 +805,7 @@ def wrap(
     *,
     extra_rw_paths: tuple[Path | str, ...] | list[Path | str] = (),
     allowed_loopback_ports: tuple[int, ...] | list[int] = (),
+    allow_loopback_bind: bool = False,
 ) -> tuple[list[str], str]:
     """(argv to run, note). The note is '' when unsandboxed, else a short
     description the caller can show the model on failure.
@@ -748,8 +823,10 @@ def wrap(
     if state == "unavailable":
         if getattr(cfg, "sandbox_strict", False):
             raise SandboxRefused(f"sandbox_strict is on but {detail}")
-        if detail not in _noticed:
+        with _noticed_lock:
+            already = detail in _noticed
             _noticed.add(detail)
+        if not already:
             print(f"[sandbox] {detail}; commands run unsandboxed. Set "
                   "sandbox = false to silence this.", file=sys.stderr)
         return list(argv), ""
@@ -759,9 +836,12 @@ def wrap(
     allowed_ports = _sanitize_loopback_ports(allowed_loopback_ports)
     dynamic_rw = _sanitize_dynamic_rw_paths(extra_rw_paths)
     # `read-only` mode never grants dynamic writes: the paths are omitted,
-    # exactly like the trusted `sandbox_writable` list in `_bwrap_args`.
+    # exactly like the trusted `sandbox_writable` list in `_bwrap_args`. It also
+    # never grants loopback ports: dropping `--unshare-net` for a read-only run
+    # would open the host network the run must never reach.
     if mode == "read-only":
         dynamic_rw = []
+        allowed_ports = ()
     scope = DynamicSandboxScope(
         extra_rw_paths=tuple(dynamic_rw),
         allowed_loopback_ports=allowed_ports,
@@ -835,5 +915,6 @@ def wrap(
                 note + _loopback_fallback_note(scope.allowed_loopback_ports))
     return (_prefix(backend, root, net, extra + list(scope.extra_rw_paths),
                     mode=mode,
-                    allowed_loopback_ports=scope.allowed_loopback_ports)
+                    allowed_loopback_ports=scope.allowed_loopback_ports,
+                    allow_loopback_bind=allow_loopback_bind)
             + argv, note)

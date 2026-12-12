@@ -131,6 +131,27 @@ def _reindex_after_restore(restored, deleted) -> None:
     except Exception:
         pass
 
+def _pending_external_backups(root: Path) -> list[dict]:
+    """Un-restored external file writes recorded for `root` (unified Undo)."""
+    try:
+        from .. import external_backups
+        entries = external_backups.list_external_backups(root)
+    except Exception:
+        return []
+    out: list[dict] = []
+    for e in reversed(entries):
+        if e.get("restored"):
+            continue
+        out.append({
+            "backup_id": str(e.get("backup_id") or ""),
+            "target_path": str(e.get("target_path") or ""),
+            "existed": bool(e.get("existed")),
+            "created_at": str(e.get("created_at") or ""),
+            "action": "restore" if e.get("existed") else "delete",
+        })
+    return out
+
+
 @get("/api/checkpoints")
 def _checkpoints_list(q, body=None):
     """The checkpoint tree for the active workspace."""
@@ -142,12 +163,14 @@ def _checkpoints_list(q, body=None):
         head = checkpoints_mod.head_id(root)
     except OSError as e:
         return 400, {"ok": False, "detail": str(e)}
+    ext_pending = _pending_external_backups(root)
     return 200, {
         "ok": True,
         "root": str(root),
         "head_id": head,
         "checkpoints": [dict(cp) for cp in items],
         "count": len(items),
+        "external_pending": ext_pending,
     }
 
 @get("/api/checkpoints/diff")
@@ -163,6 +186,17 @@ def _checkpoints_diff(q, body=None):
     if against not in ("parent", "workspace"):
         return 400, {"ok": False,
                      "detail": "against must be 'parent' or 'workspace'."}
+    ext_pending = _pending_external_backups(root)
+    if checkpoint_id == "__external__":
+        return 200, {
+            "ok": True,
+            "checkpoint": "__external__",
+            "against": against,
+            "files": [],
+            "changed_files": [],
+            "diff": "",
+            "external_pending": ext_pending,
+        }
     try:
         out = checkpoints_mod.diff_checkpoint(root, checkpoint_id,
                                               against=against)
@@ -171,6 +205,7 @@ def _checkpoints_diff(q, body=None):
     except OSError as e:
         return 400, {"ok": False, "detail": str(e)}
     out["ok"] = True
+    out["external_pending"] = ext_pending
     return 200, out
 
 @post("/api/checkpoints/create")
@@ -189,9 +224,31 @@ def _checkpoints_create(q, body):
                       kind="checkpoint")
     return 200, {"ok": True, "checkpoint": cp}
 
+def _revert_pending_externals(root: Path, cp_timestamp: str = "") -> tuple[list[str], str]:
+    """Revert pending external writes created at/after `cp_timestamp` (or the
+    most recent un-restored external write when no timestamp filter applies)."""
+    from .. import external_backups
+    restored: list[str] = []
+    pending = _pending_external_backups(root)
+    if not pending:
+        return restored, ""
+    if cp_timestamp:
+        count = sum(1 for e in pending if str(e.get("created_at") or "") >= cp_timestamp)
+        limit = count if count > 0 else 1
+    else:
+        limit = 1
+    for _ in range(limit):
+        res = external_backups.undo_last_external_write(root)
+        if not res.get("ok"):
+            return restored, str(res.get("detail") or "")
+        restored.extend(str(p) for p in (res.get("external_restored") or []))
+    return restored, ""
+
+
 @post("/api/checkpoints/restore")
 def _checkpoints_restore(q, body):
-    """Restore the whole workspace, or named files, from one checkpoint."""
+    """Restore the whole workspace, or named files, from one checkpoint,
+    and revert pending external writes consistently (Unified Undo)."""
     root = _project_root()
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
@@ -208,6 +265,7 @@ def _checkpoints_restore(q, body):
         files = [body.get("file")]
     if isinstance(files, str):
         files = [files]
+    include_external = bool(body.get("include_external", files is None))
     ok, reason = workspace.check_maintenance_safe(
         root, action="restore", force=bool(body.get("force")))
     if not ok:
@@ -216,22 +274,53 @@ def _checkpoints_restore(q, body):
         workspace.acquire_lock(root)
     except workspace.ProjectBusy as e:
         return 409, {"ok": False, "detail": str(e)}
+    ext_restored: list[str] = []
+    ext_err = ""
+    cp_ts = ""
+    out: dict = {"ok": True, "checkpoint": checkpoint_id, "files": 0,
+                 "restored": [], "deleted": []}
     try:
-        try:
-            out = checkpoints_mod.restore_checkpoint(root, checkpoint_id,
-                                                     files=files)
-        except checkpoints_mod.CheckpointError as e:
-            return 404, {"ok": False, "detail": str(e)}
-        except OSError as e:
-            return 400, {"ok": False, "detail": str(e)}
-        _reindex_after_restore(out.get("restored") or [],
-                               out.get("deleted") or [])
+        if checkpoint_id != "__external__":
+            try:
+                for cp in checkpoints_mod.list_checkpoints(root):
+                    if cp.get("id") == checkpoint_id:
+                        cp_ts = str(cp.get("timestamp") or "")
+                        break
+            except OSError:
+                cp_ts = ""
+            try:
+                out = checkpoints_mod.restore_checkpoint(root, checkpoint_id,
+                                                         files=files)
+            except checkpoints_mod.CheckpointError as e:
+                return 404, {"ok": False, "detail": str(e)}
+            except OSError as e:
+                return 400, {"ok": False, "detail": str(e)}
+            _reindex_after_restore(out.get("restored") or [],
+                                   out.get("deleted") or [])
+        if include_external or checkpoint_id == "__external__":
+            ext_restored, ext_err = _revert_pending_externals(root, cp_ts)
     finally:
         workspace.release_lock(root)
-    detail = (f"Restored {out['files']} file(s) from {out['checkpoint']}."
-              + (f" Removed {len(out['deleted'])} created file(s)."
-                 if out.get("deleted") else ""))
+    if checkpoint_id == "__external__" and not ext_restored:
+        return 400, {"ok": False,
+                     "detail": ext_err or "No pending external writes to revert."}
+    parts: list[str] = []
+    if checkpoint_id != "__external__":
+        parts.append(f"Restored {out['files']} file(s) from {out['checkpoint']}.")
+        if out.get("deleted"):
+            parts.append(f"Removed {len(out['deleted'])} created file(s).")
+    if ext_restored:
+        parts.append(
+            f"Reverted {len(ext_restored)} external file(s): "
+            + ", ".join(ext_restored) + "."
+        )
+    elif ext_err:
+        parts.append(f"External revert warning: {ext_err}")
+    detail = " ".join(parts)
     STATE.add_message("system", detail, kind="restored")
     out["detail"] = detail
+    out["external_restored"] = ext_restored
+    if ext_err:
+        out["external_error"] = ext_err
     return 200, out
 

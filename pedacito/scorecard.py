@@ -22,11 +22,20 @@ This is a different artifact from the eval A/B scorecard in
 ``pedacito.evalrun`` (``pdc eval --scorecard`` / ``pdc bench compare``): that
 one gates two runs of the same corpus; this one stratifies results across
 model classes and languages.
+
+Eval Harness v3 (WP-9018) adds pure aggregation primitives shared by both
+artifacts: dense sub-criterion scoring (``dense_metrics``), multi-trial
+reliability bars (``reliability_metrics``), 5-bucket token cost accounting
+(``derive_token_buckets`` / ``aggregate_token_costs``), the ``min_delta``
+noise-margin promotion gate (``compare_scorecards``) and multi-judge panel
+averaging (``multi_judge_score``).
 """
 
 from __future__ import annotations
 
+import itertools
 import json
+import math
 import statistics
 from datetime import datetime, timezone
 from pathlib import Path
@@ -445,10 +454,453 @@ def run_scorecard(cfg, client, *, tiers=SCORECARD_TIERS,
     return build_scorecard(runs, tiers=tiers, languages=languages)
 
 
+# ------------------------------------------------- Eval Harness v3 (WP-9018)
+# Dense sub-criterion scoring, multi-trial reliability bars, 5-bucket token
+# cost accounting, the `min_delta` noise-margin promotion gate and multi-judge
+# panel averaging. Everything here is pure, deterministic stdlib aggregation
+# over row dicts, so it works offline on runner rows, eval reports and
+# schema-v2 scorecards alike. The hallucination flags are the seam WP-9019's
+# `grounding_gate.py` fills in; until then they default to zero.
+
+DEFAULT_RELIABILITY_TRIALS = 3
+COST_BUCKETS = ("input", "cache_hit", "cache_write", "reasoning", "answer")
+
+
+def normalize_criteria(row: dict) -> list[dict]:
+    """A task row's sub-criteria as ``{name, passed, weight}`` dicts. A row
+    without explicit criteria falls back to one binary criterion carrying the
+    row's ``passed`` flag, so dense scoring degrades gracefully to pass@1."""
+    if not isinstance(row, dict):
+        raise ScorecardError("a scored task row must be an object")
+    raw = row.get("criteria")
+    if raw is None or (isinstance(raw, (list, tuple)) and not raw):
+        return [{"name": "task_passed", "passed": bool(row.get("passed")),
+                 "weight": 1.0}]
+    if not isinstance(raw, (list, tuple)):
+        raise ScorecardError("criteria must be a list of objects")
+    out: list[dict] = []
+    for i, c in enumerate(raw):
+        if not isinstance(c, dict):
+            raise ScorecardError(f"criteria[{i}] must be an object")
+        name = c.get("name") or f"criterion_{i + 1}"
+        if not isinstance(name, str):
+            raise ScorecardError(f"criteria[{i}] name must be a string")
+        passed = c.get("passed", False)
+        if not isinstance(passed, bool):
+            raise ScorecardError(f"criteria[{i}] passed must be a boolean")
+        weight = c.get("weight", 1.0)
+        if not isinstance(weight, (int, float)) or isinstance(weight, bool) \
+                or not math.isfinite(weight) or weight <= 0:
+            raise ScorecardError(f"criteria[{i}] weight must be a number > 0")
+        out.append({"name": name, "passed": passed, "weight": float(weight)})
+    return out
+
+
+def _hallucination_counts(row: dict) -> tuple[int, int]:
+    """(material, minor) hallucination counts: the explicit flags when given,
+    else derived from `hallucination_findings` entries classified as material
+    or minor (WP-9019's grounding gate writes either shape)."""
+    findings = row.get("hallucination_findings") or []
+    if not isinstance(findings, (list, tuple)):
+        raise ScorecardError("hallucination_findings must be a list")
+
+    def classified(f, kind: str) -> bool:
+        if not isinstance(f, dict):
+            return False
+        if f.get(kind) is True:
+            return True
+        return any(str(f.get(key, "")).strip().lower() == kind
+                   for key in ("severity", "classification", "kind"))
+
+    material = row.get("material_hallucinations")
+    if material is None:
+        material = sum(1 for f in findings if classified(f, "material"))
+    minor = row.get("minor_hallucinations")
+    if minor is None:
+        minor = sum(1 for f in findings if classified(f, "minor"))
+    for name, value in (("material_hallucinations", material),
+                        ("minor_hallucinations", minor)):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise ScorecardError(f"{name} must be an int >= 0")
+    return int(material), int(minor)
+
+
+def _row_all_pass(row: dict) -> bool:
+    return all(c["passed"] for c in normalize_criteria(row))
+
+
+def dense_metrics(rows) -> dict:
+    """Dense sub-criterion rates over task rows (one trial each):
+
+    * ``all_pass_rate`` -- classic binary pass@1 (every criterion passed);
+    * ``pooled_criterion_pass_rate`` -- passed criterion weight / total
+      criterion weight pooled over every task: the smooth hill-climbing
+      gradient for `pdc evolve`;
+    * ``hallucination_gated_all_pass_rate`` -- all criteria passed AND zero
+      material hallucinations;
+    * ``near_pass`` -- share of tasks missing 0, <=1 or <=2 criteria.
+    """
+    rows = list(rows or [])
+    n = len(rows)
+    passed_w = total_w = 0.0
+    all_pass = gated = 0
+    missing_counts: list[int] = []
+    for r in rows:
+        crit = normalize_criteria(r)
+        total_w += sum(c["weight"] for c in crit)
+        passed_w += sum(c["weight"] for c in crit if c["passed"])
+        missing = sum(1 for c in crit if not c["passed"])
+        material, _minor = _hallucination_counts(r)
+        ok = missing == 0
+        all_pass += ok
+        gated += ok and material == 0
+        missing_counts.append(missing)
+
+    def rate(k: int) -> float:
+        return round(k / n, 4) if n else 0.0
+
+    return {
+        "all_pass_rate": rate(all_pass),
+        "pooled_criterion_pass_rate":
+            round(passed_w / total_w, 4) if total_w > 0 else 0.0,
+        "hallucination_gated_all_pass_rate": rate(gated),
+        "near_pass": {
+            "missing_0": rate(all_pass),
+            "missing_le_1": rate(sum(1 for m in missing_counts if m <= 1)),
+            "missing_le_2": rate(sum(1 for m in missing_counts if m <= 2)),
+        },
+    }
+
+
+def reliability_metrics(rows, *, trials: int | None = None) -> dict:
+    """Multi-trial reliability bars over rows grouped by task id.
+
+    ``all_n_pass_rate`` is the overnight reliability bar (the task passed ALL
+    its N trials); ``at_least_1_pass_rate`` is the pass@N ceiling. With an
+    explicit `trials` count a task measured fewer times fail closed: missing
+    trials are never counted as passes. ``per_task`` carries
+    ``pass_count / trials`` stability stats and ``flakes`` lists the tasks
+    that passed some but not all trials.
+    """
+    if trials is not None and (not isinstance(trials, int)
+                               or isinstance(trials, bool) or trials < 1):
+        raise ScorecardError("trials must be an int >= 1")
+    groups: dict[str, list[dict]] = {}
+    for r in rows or []:
+        if not isinstance(r, dict):
+            raise ScorecardError("a scored task row must be an object")
+        tid = str(r.get("id") or "")
+        if tid:
+            groups.setdefault(tid, []).append(r)
+    per_task: dict[str, dict] = {}
+    flakes: list[str] = []
+    all_n = at_least_1 = max_trials = 0
+    for tid in sorted(groups):
+        rs = groups[tid]
+        passes = sum(1 for r in rs if _row_all_pass(r))
+        n = trials if trials is not None else len(rs)
+        max_trials = max(max_trials, len(rs))
+        per_task[tid] = {"pass_count": passes, "trials": n,
+                         "stability": round(passes / n, 4) if n else 0.0}
+        if passes >= 1:
+            at_least_1 += 1
+        if len(rs) >= n and passes == len(rs):
+            all_n += 1
+        if 0 < passes < len(rs):
+            flakes.append(tid)
+    t = len(groups)
+    return {
+        "trials": trials if trials is not None else max_trials,
+        "tasks": t,
+        "all_n_pass_rate": round(all_n / t, 4) if t else 0.0,
+        "at_least_1_pass_rate": round(at_least_1 / t, 4) if t else 0.0,
+        "per_task": per_task,
+        "flakes": flakes,
+    }
+
+
+def _token_count(value, where: str) -> int:
+    if value is None:
+        return 0
+    if not isinstance(value, (int, float)) or isinstance(value, bool) \
+            or not math.isfinite(value):
+        raise ScorecardError(f"{where} must be a finite number, got {value!r}")
+    return max(0, int(value))
+
+
+def _cost_number(value, where: str) -> float:
+    if value is None:
+        return 0.0
+    if not isinstance(value, (int, float)) or isinstance(value, bool) \
+            or not math.isfinite(value) or value < 0:
+        raise ScorecardError(f"{where} must be a finite number >= 0, "
+                             f"got {value!r}")
+    return float(value)
+
+
+def derive_token_buckets(row: dict) -> dict:
+    """The 5-bucket token breakdown of one task row: ``input`` (non-cached
+    prompt), ``cache_hit`` (prompt cache reads), ``cache_write`` (prompt cache
+    creation), ``reasoning`` (thinking output) and ``answer`` (visible answer
+    / tool output). Explicit ``token_buckets`` win; missing buckets derive
+    from the legacy counters: ``input = max(0, prompt_tokens - cache_hit -
+    cache_write)`` and ``answer = max(0, completion_tokens - reasoning)``."""
+    if not isinstance(row, dict):
+        raise ScorecardError("a scored task row must be an object")
+    explicit = row.get("token_buckets") or {}
+    if not isinstance(explicit, dict):
+        raise ScorecardError("token_buckets must be an object")
+    prompt = _token_count(row.get("prompt_tokens"), "prompt_tokens")
+    completion = _token_count(row.get("completion_tokens"), "completion_tokens")
+    cache_hit = _token_count(explicit.get("cache_hit", row.get("cached_tokens")),
+                             "cache_hit")
+    cache_write = _token_count(
+        explicit.get("cache_write", row.get("cache_write_tokens")), "cache_write")
+    reasoning = _token_count(explicit.get("reasoning", row.get("reasoning_tokens")),
+                             "reasoning")
+    inp = _token_count(explicit["input"], "input") if "input" in explicit \
+        else max(0, prompt - cache_hit - cache_write)
+    answer = _token_count(explicit["answer"], "answer") if "answer" in explicit \
+        else max(0, completion - reasoning)
+    return {"input": inp, "cache_hit": cache_hit, "cache_write": cache_write,
+            "reasoning": reasoning, "answer": answer}
+
+
+def aggregate_token_costs(rows, *, prices: dict | None = None) -> dict:
+    """Run-level 5-bucket token and USD accounting over task rows.
+
+    ``cost_usd`` sums the rows' measured spend. Per-bucket USD is reported
+    when the rows carry explicit ``cost_buckets``, or when `prices` (USD per
+    1k tokens per bucket) is supplied; otherwise ``cost_buckets`` is None --
+    bucket prices differ (cache reads are cheap), so a proportional split of
+    the total would invent numbers. ``per_task`` keeps each row's breakdown.
+    """
+    if prices is not None:
+        if not isinstance(prices, dict):
+            raise ScorecardError("prices must be an object of bucket -> USD/1k")
+        for k, v in prices.items():
+            if k not in COST_BUCKETS:
+                raise ScorecardError(f"unknown cost bucket {k!r}")
+            if not isinstance(v, (int, float)) or isinstance(v, bool) \
+                    or not math.isfinite(v) or v < 0:
+                raise ScorecardError(f"prices[{k!r}] must be a number >= 0")
+    buckets = {b: 0 for b in COST_BUCKETS}
+    cost_buckets = {b: 0.0 for b in COST_BUCKETS}
+    cost_usd = 0.0
+    have_bucket_costs = False
+    per_task: list[dict] = []
+    for r in rows or []:
+        b = derive_token_buckets(r)
+        for k in COST_BUCKETS:
+            buckets[k] += b[k]
+        raw_cost = r.get("cost_usd", 0)
+        cost = _cost_number(raw_cost, "cost_usd")
+        cost_usd += cost
+        explicit = r.get("cost_buckets") or {}
+        if explicit:
+            if not isinstance(explicit, dict):
+                raise ScorecardError("cost_buckets must be an object")
+            have_bucket_costs = True
+            for k in COST_BUCKETS:
+                cost_buckets[k] += _cost_number(explicit.get(k),
+                                                f"cost_buckets[{k}]")
+        elif prices:
+            have_bucket_costs = True
+            for k in COST_BUCKETS:
+                cost_buckets[k] += b[k] / 1000.0 * float(prices.get(k, 0) or 0)
+        per_task.append({"id": str(r.get("id") or ""), "buckets": b,
+                         "cost_usd": round(cost, 6)})
+    return {
+        "buckets": buckets,
+        "total_tokens": sum(buckets.values()),
+        "cost_usd": round(cost_usd, 6),
+        "cost_buckets": {k: round(v, 6) for k, v in cost_buckets.items()}
+        if have_bucket_costs else None,
+        "per_task": per_task,
+    }
+
+
+def summary_metric(data, metric: str) -> float:
+    """One scalar metric from a summary dict, an `eval --out` report or a
+    schema-v2 scorecard. Nested rate objects (``{"rate": ...}``) are unwrapped,
+    legacy aliases (``pass_rate``) fill in for the v3 names, and a report with
+    rows but no pre-computed metric is aggregated on the fly."""
+    if not isinstance(data, dict):
+        raise ScorecardError("a scorecard/report must be a JSON object")
+    s = data.get("summary") if isinstance(data.get("summary"), dict) else data
+    v = s.get(metric)
+    if v is None:
+        aliases = {
+            "pooled_criterion_pass_rate": ("all_pass_rate", "pass_rate"),
+            "all_pass_rate": ("pass_rate",),
+            "hallucination_gated_all_pass_rate": ("all_pass_rate", "pass_rate"),
+        }
+        for alt in aliases.get(metric, ()):
+            if s.get(alt) is not None:
+                v = s[alt]
+                break
+    if isinstance(v, dict):
+        v = v.get("rate")
+    if v is None and metric in ("all_pass_rate", "pass_rate") \
+            and isinstance(s.get("pass"), dict):
+        v = s["pass"].get("rate")
+    if v is None:
+        rows = data.get("rows") or s.get("rows")
+        if rows:
+            v = dense_metrics(rows).get(metric)
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        raise ScorecardError(f"metric {metric!r} is not available in this "
+                             "scorecard/report")
+    return float(v)
+
+
+def compare_scorecards(baseline: dict, candidate: dict, *,
+                       min_delta: float = 0.02,
+                       metric: str = "pooled_criterion_pass_rate",
+                       max_regression: float = 0.0) -> dict:
+    """The `min_delta` noise-margin promotion gate (WP-9018).
+
+    A candidate is promoted only when `metric` improves by at least
+    `min_delta` over the baseline AND the hallucination-gated all-pass rate
+    does not regress by more than `max_regression`. Inputs may be summary
+    dicts, `eval --out` reports or schema-v2 scorecards. Returns
+    ``{promoted, delta, min_delta, reason, regressions, hallucination_blocked,
+    ...}``; nothing is mutated.
+    """
+    for name, value in (("min_delta", min_delta), ("max_regression", max_regression)):
+        if not isinstance(value, (int, float)) or isinstance(value, bool) \
+                or not math.isfinite(value) or value < 0:
+            raise ScorecardError(f"{name} must be a finite number >= 0, "
+                                 f"got {value!r}")
+    if not isinstance(metric, str) or not metric.strip():
+        raise ScorecardError("metric must be a non-empty string")
+    b = summary_metric(baseline, metric)
+    c = summary_metric(candidate, metric)
+    delta = c - b
+    regressions: list[str] = []
+    hallucination_blocked = False
+    try:
+        bh = summary_metric(baseline, "hallucination_gated_all_pass_rate")
+        ch = summary_metric(candidate, "hallucination_gated_all_pass_rate")
+    except ScorecardError:
+        bh = ch = None        # unmeasured on a side: the gate cannot fire
+    if bh is not None and ch is not None \
+            and bh - ch > max_regression + 1e-9:
+        hallucination_blocked = True
+        regressions.append(
+            f"hallucination_gated_all_pass_rate: {bh:.4f} -> {ch:.4f} "
+            f"(drop {bh - ch:.4f} > max_regression {max_regression:.4f})")
+    clears = delta + 1e-9 >= min_delta
+    promoted = bool(clears and not hallucination_blocked)
+    if hallucination_blocked:
+        reason = ("blocked: hallucination-gated all-pass rate regressed "
+                  "beyond max_regression")
+    elif not clears:
+        reason = (f"not promoted: {metric} delta {delta:.4f} is below the "
+                  f"min_delta noise margin {min_delta:.4f}")
+    else:
+        reason = (f"promoted: {metric} delta {delta:.4f} clears the "
+                  f"min_delta noise margin {min_delta:.4f}")
+    return {
+        "promoted": promoted,
+        "metric": metric,
+        "baseline": round(b, 6),
+        "candidate": round(c, 6),
+        "delta": round(delta, 6),
+        "min_delta": float(min_delta),
+        "max_regression": float(max_regression),
+        "hallucination_blocked": hallucination_blocked,
+        "regressions": regressions,
+        "reason": reason,
+    }
+
+
+def _judge_number(value):
+    """A judge's score as a float in [0, 1]-ish space: numbers pass through,
+    booleans become 1.0/0.0, ``{"score": ...}`` / ``{"passed": ...}`` unwrap."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            raise ScorecardError("judge scores must be finite")
+        return float(value)
+    if isinstance(value, dict):
+        return _judge_number(value.get("score", value.get("passed")))
+    raise ScorecardError(f"unsupported judge score {value!r}")
+
+
+def _judge_stats(vals: list[float]) -> dict:
+    return {"mean": round(statistics.mean(vals), 4),
+            "median": round(statistics.median(vals), 4),
+            "spread": round(max(vals) - min(vals), 4),
+            "min": round(min(vals), 4), "max": round(max(vals), 4),
+            "judges": len(vals)}
+
+
+def multi_judge_score(judge_scores: list[dict]) -> dict:
+    """Average a panel of judges' per-criterion and overall scores.
+
+    Each judge is ``{"overall"|"score": number, "criteria": {name: score} or
+    [{"name", "score"|"passed"}]}``. Reports mean, median and spread
+    (max - min) per item plus ``inter_judge_agreement``: the mean pairwise
+    agreement of the judges' binary verdicts (score >= 0.5) across items.
+    A single judge agrees with itself (1.0); an empty panel reports 0.0.
+    """
+    panels: list[dict] = []
+    for j in judge_scores or []:
+        if not isinstance(j, dict):
+            raise ScorecardError("each judge score must be an object")
+        crit_raw = j.get("criteria") or {}
+        if isinstance(crit_raw, dict):
+            items = list(crit_raw.items())
+        elif isinstance(crit_raw, (list, tuple)):
+            items = [(c.get("name"), c) for c in crit_raw
+                     if isinstance(c, dict)]
+        else:
+            raise ScorecardError("criteria must be an object or a list")
+        crit: dict[str, float] = {}
+        for name, val in items:
+            score = _judge_number(val)
+            if name and score is not None:
+                crit[str(name)] = score
+        panels.append({"overall": _judge_number(j.get("overall", j.get("score"))),
+                       "criteria": crit})
+    overall_vals = [p["overall"] for p in panels if p["overall"] is not None]
+    names = sorted({name for p in panels for name in p["criteria"]})
+    criteria = {name: _judge_stats([p["criteria"][name] for p in panels
+                                    if name in p["criteria"]])
+                for name in names}
+    item_vals = ([overall_vals] if overall_vals else []) + \
+        [[p["criteria"][name] for p in panels if name in p["criteria"]]
+         for name in names]
+    agreements: list[float] = []
+    for vals in item_vals:
+        if len(vals) < 2:
+            continue
+        verdicts = [v >= 0.5 for v in vals]
+        pairs = list(itertools.combinations(verdicts, 2))
+        agreements.append(sum(1 for a, b in pairs if a == b) / len(pairs))
+    agreement = round(sum(agreements) / len(agreements), 4) if agreements \
+        else (1.0 if panels else 0.0)
+    return {
+        "judges": len(panels),
+        "overall": _judge_stats(overall_vals) if overall_vals else None,
+        "criteria": criteria,
+        "inter_judge_agreement": agreement,
+    }
+
+
 __all__ = [
     "SCHEMA_VERSION", "SCORECARD_LANGUAGES", "SCORECARD_TIERS",
     "SCORECARD_BANDS", "normalize_scorecard_tier", "scorecard_band",
     "ScorecardError", "build_scorecard", "load_scorecard", "parse_selection",
     "plan_scorecard", "render_scorecard_markdown", "run_scorecard",
     "scorecard_tier", "validate_scorecard", "write_scorecard",
+    # Eval Harness v3 (WP-9018)
+    "DEFAULT_RELIABILITY_TRIALS", "COST_BUCKETS", "normalize_criteria",
+    "dense_metrics", "reliability_metrics", "derive_token_buckets",
+    "aggregate_token_costs", "summary_metric", "compare_scorecards",
+    "multi_judge_score",
 ]

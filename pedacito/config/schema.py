@@ -42,6 +42,22 @@ class Config:
     # defaulting the service to `pedacito`), resolved lazily via the optional
     # `pedacito[keyring]` package. Alternative to `api_key = "keyring:..."`.
     api_key_keyring: str = ""
+    # Named credential slot (F-04 / WP-9012): a credential id defined in the
+    # USER config's [credentials.<id>] table, e.g. "deepseek:coding_plan",
+    # "deepseek:payg", "zai:token_plan" or "gemini:free". load() resolves it
+    # into api_key_env / api_key_keyring and billing_mode (only an explicit
+    # api_key_env beats it; the inline api_key lint stays active).
+    api_key_ref: str = ""
+    # Billing mode of the active credential: "payg" (metered, USD spend),
+    # "token_plan" / "coding_plan" (flat-rate; $0 marginal spend telemetry),
+    # or "free". Feeds cost reporting and the per-credential rate-limit
+    # cooldown scope (deepseek:coding_plan vs deepseek:payg).
+    billing_mode: str = "payg"
+    # Named provider credentials, keyed by credential id -> {provider, label,
+    # api_key_env, api_key_keyring, billing_mode}. Strictly USER-level config:
+    # the loader strips [credentials] from any project .pedacito.toml, and the
+    # GUI refuses to write a credential (or a plaintext api_key) into one.
+    credentials: dict = field(default_factory=dict)
     # Local-only speech-to-text selection. Optional backends are loaded on use.
     auto_resume_rate_limits: bool = False
     voice_backend: str = "auto"
@@ -124,14 +140,22 @@ class Config:
     # here to force one.
     tool_mode: str = "grammar"
     # Which execution engine runs a task:
-    #   "two_phase" -- the classic gather-then-answer ladder. The default,
-    #     and the right engine for tiny/small/medium local models.
+    #   "auto" -- the default: interleaved for hosted APIs, local-MoE servers
+    #     and calibrated large local models whose card chose native tool
+    #     calls; two_phase for tiny/small/medium local models.
+    #   "two_phase" -- the classic gather-then-answer ladder, still the right
+    #     engine for tiny/small/medium local models.
     #   "interleaved" -- the agentic loop: one conversation where the model
     #     reads, edits, runs tests and fixes until the task is done.
-    #   "auto" -- interleaved for hosted APIs, local-MoE servers and
-    #     calibrated large local models whose card chose native tool calls;
-    #     two_phase for everything else.
-    execution_mode: str = "two_phase"
+    execution_mode: str = "auto"
+    # Target maximum prompt-prefill latency in seconds for local models (e.g.
+    # 10.0 caps map/gather budgets using the card's measured prefill tok/s so
+    # interactive turns stay responsive). 0.0 = disabled.
+    max_prefill_seconds: float = 0.0
+    # Run the automatic 8s Tier-0 micro-calibration the first time an unseen
+    # local model is loaded, so prefill/decode speed and native-tool support
+    # are measured instead of guessed.
+    auto_micro_calibrate: bool = True
     # Engine-level constrained JSON. On (the default), every schema
     # request -- the gather tool loop and plan calls -- is sent as
     # response_format {"type": "json_schema", "strict": true} so OpenAI-compatible
@@ -1367,8 +1391,12 @@ class Config:
     # `benchmarks/` folder beside the currently open project (or ./benchmarks
     # when no project is open). Each run gets its own generated subfolder.
     benchmarks_dir: str = ""
-    # Cosmetic Captain Picard Mode: relabels GUI/TUI submit, OK, Save, Apply,
-    # Run, and Commit buttons to 'Make it so.'
+    # Stylistic Persona Pack: "default" (standard unstyled UI/prompts), or a
+    # built-in pack ("the_captain", "the_maverick", "the_fixer", "the_atelier",
+    # "the_alchemist") or user pack id from ~/.config/pedacito/personas/.
+    persona_pack: str = "default"
+    # Backwards-compatible alias for persona_pack = "the_captain": relabels
+    # GUI/TUI primary action buttons and prompts cleanly.
     picard_mode: bool = False
     # Screen-reader TUI: linear plain-text output ([STATUS], [TOOL], [DIFF],
     # [PERMISSION] lines), no cursor movement, box drawing or spinners. Also
@@ -1494,7 +1522,7 @@ PROFILE_SECTION = "profiles"
 # table when it uses the named [mcp_servers.<name>] format and a tuple when it
 # uses the legacy list-of-command-strings format, so it is coerced specially.
 _TABLE_FIELDS = ("sampler", "roles", "hooks", "lsp_servers", "mcp_servers",
-                 "shell_allowlist_by_project", "role_max_tokens")
+                 "shell_allowlist_by_project", "role_max_tokens", "credentials")
 
 
 _TUPLE_FIELDS = ("extra_extensions", "shell_allowlist",
@@ -1641,6 +1669,7 @@ _ENUM_FIELDS = {
     "voice_backend": ("auto", "faster-whisper", "whisper-cpp", "off"),
     "cost_optimization": ("auto", "aggressive", "off"),
     "service_tier": ("auto", "standard", "flex", "batch"),
+    "billing_mode": ("payg", "token_plan", "coding_plan", "free"),
 }
 
 
@@ -1824,6 +1853,7 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "mcp_codemode", "mcp_codemode_max_calls",
                "mcp_codemode_timeout",
                "base_url", "api_key", "api_key_env", "api_key_keyring",
+               "api_key_ref",
                "load_cmd", "unload_cmd",
                "scrub_env", "env_passthrough",
                "verify_tests", "verify_dom", "dom_entry",
@@ -1857,7 +1887,7 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
 # `.pedacito.toml` can never grant reads or writes of out-of-tree directories,
 # even after `pedacito trust`. The loader strips them from any project config
 # layer unconditionally (see `loader._drop_user_only`).
-USER_ONLY_FIELDS = ("allowed_read_roots", "allowed_write_roots")
+USER_ONLY_FIELDS = ("allowed_read_roots", "allowed_write_roots", "credentials")
 
 
 # Events the notifiers understand (pedacito/notify.py): run finished, run

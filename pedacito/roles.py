@@ -56,7 +56,11 @@ def prefer_second_opinion_profile(cfg, role: str, name: str) -> str:
     """For a second-opinion/recovery role, prefer a configured profile whose
     `arch_family` differs from the worker's when `name` shares it. Returns
     `name` unchanged when there is no worker family, the named profile is a
-    different family already, or no different-family profile is configured."""
+    different family already, or no different-family profile is configured.
+
+    Automatic rewrites never cross the local-only boundary: a hosted
+    candidate is eligible only with `auto_route_allow_hosted`, and image
+    profiles (no chat surface) are never second opinions (ARCH-09)."""
     if role not in SECOND_OPINION_ROLES or not name:
         return name
     active = str(getattr(cfg, "active_profile", "") or "").strip()
@@ -66,8 +70,14 @@ def prefer_second_opinion_profile(cfg, role: str, name: str) -> str:
     named_family = arch_family_of(cfg, name)
     if not named_family or named_family != worker_family:
         return name
+    allow_hosted = bool(getattr(cfg, "auto_route_allow_hosted", False))
+    from . import modelcard
     for candidate in (getattr(cfg, "profiles", None) or {}):
         if candidate == name or candidate == active:
+            continue
+        if not allow_hosted and profile_is_hosted(cfg, candidate):
+            continue
+        if modelcard._card_is_image(_profile_card(cfg, candidate) or {}):
             continue
         fam = arch_family_of(cfg, candidate)
         if fam and fam != worker_family:
@@ -161,6 +171,23 @@ def proactive_escalation_reason(cfg, task: str, idx) -> str:
     return ""
 
 
+def _refresh_hosted_flags(new) -> None:
+    """Re-derive hosted-ness from the endpoint alone (ARCH-09).
+
+    The worker's `_hosted_server` flag and `active_tier = "hosted"` must not
+    leak onto a role/scout profile pointing at a different (local) server:
+    tier is display metadata, locality comes from the endpoint. A genuinely
+    hosted endpoint re-acquires the hosted tier for display.
+    """
+    from . import config as config_mod
+    tier = str(getattr(new, "active_tier", "") or "")
+    new._hosted_server = False
+    new.active_tier = "" if tier == "hosted" else tier
+    new._hosted_server = bool(config_mod.is_hosted(new))
+    if new._hosted_server and not new.active_tier:
+        new.active_tier = "hosted"
+
+
 def derive_config(cfg, profile: str):
     """A copy of `cfg` with profile `profile`'s settings (and tier preset)
     applied on top; None when the profile does not exist."""
@@ -189,6 +216,21 @@ def derive_config(cfg, profile: str):
         new.sources["thinking_level"] = f"role profile '{profile}:{inline_thinking}'"
     new.active_profile = profile
     new.active_tier = tier or cfg.active_tier
+    # A different server/model re-derives hosted-ness from its OWN endpoint
+    # before the local-MoE floors and auto-tune run, so the worker's hosted
+    # flag/tier never leaks onto a local scout (ARCH-09).
+    _refresh_hosted_flags(new)
+    # H5-16: a LOCAL derived profile must not inherit the hosted parent's
+    # provider-table prices -- local calls bill $0.0000 unless the profile
+    # explicitly configures prices. Without this, a local worker inside a
+    # hosted campaign was billed at the hosted gate's rates (phantom spend
+    # corrupting --max-cost and the ledger).
+    if not new._hosted_server:
+        for price_key in ("price_input_per_mtok", "price_output_per_mtok",
+                          "price_cached_per_mtok", "price_cache_write_per_mtok"):
+            if price_key not in merged:
+                setattr(new, price_key, 0.0)
+                new.sources[price_key] = "local endpoint (no hosted billing)"
     # A tiered MoE profile gets its output/timeout/stream floors BEFORE
     # auto_fit, so the window clamp sees the real budgets rather than raising
     # them back above a small context afterwards.
@@ -198,12 +240,10 @@ def derive_config(cfg, profile: str):
         profiler.apply_auto_tune(new)
     except Exception:
         pass
-    # a different server/model: it must re-derive hosted-ness and its budgets
-    new._hosted_server = config_mod.is_hosted(new)
     if new._hosted_server and "json_mode" not in merged:
         new.json_mode = "object"
     try:
-        config_mod.auto_fit(new, verbose=False)
+        config_mod.auto_fit(new, verbose=False, _probe=False)
     except Exception:
         pass
     return new
@@ -331,12 +371,13 @@ def resolve_model_config(cfg, provider: str, model: str):
         new.sources = dict(cfg.sources or {})
     new.model = model
     new.sources["model"] = f"selected model '{model}'"
-    # A different endpoint/model re-derives hosted-ness and its budgets.
-    new._hosted_server = config_mod.is_hosted(new)
+    # A different endpoint/model re-derives hosted-ness and its budgets from
+    # the endpoint alone -- never from the worker's leaked flags (ARCH-09).
+    _refresh_hosted_flags(new)
     if new._hosted_server:
         new.json_mode = "object"
     try:
-        config_mod.auto_fit(new, verbose=False)
+        config_mod.auto_fit(new, verbose=False, _probe=False)
     except Exception:
         pass
     return new
@@ -418,8 +459,10 @@ def profile_is_hosted(cfg, name: str) -> bool:
     from . import llm as llm_mod
     body = (cfg.profiles or {}).get(name) or {}
     base = str(body.get("base_url") or cfg.base_url or "")
+    provider = str(body.get("provider") or getattr(cfg, "provider", "") or "")
     try:
-        return not llm_mod._is_local_server(SimpleNamespace(base_url=base))
+        return not llm_mod._is_local_server(
+            SimpleNamespace(base_url=base, provider=provider))
     except Exception:
         from .config import _LOCAL_HOSTS, _hostname
         return _hostname(base) not in _LOCAL_HOSTS
@@ -889,3 +932,147 @@ def specialty_planner_note(cfg) -> str:
 def describe(cfg) -> list[str]:
     """One line per configured role for `pedacito config`."""
     return [f"{r}: profile '{p}'" for r, p in sorted((cfg.roles or {}).items())]
+
+
+def suggest_local_team(profiles: dict, cards: dict | None = None) -> dict:
+    """1-click Auto-Assign Local Team (ARCH-25): suggest role -> profile
+    assignments from the LOCAL profiles only, using saved cards as evidence.
+
+    Pure -- no disk reads, no config mutation: `profiles` maps names to
+    profile bodies, `cards` maps the same names to card dicts (missing/None =
+    uncalibrated). The caller writes the suggestions into `roles` /
+    `scout_profile` after the user confirms. Heuristics:
+
+      worker     strongest coding-capable local model (size x card score)
+      planner    largest model (planning benefits from raw capacity)
+      verifier   second opinion: a different arch family when available
+      repair     strong coder, different family from the worker if possible
+      escalate   strongest model that is not the worker (else the worker)
+      fallback   any other local profile (else the worker)
+      summarizer / scout   the smallest, fastest model
+
+    Returns {} when no local profile exists; with a single local profile
+    every role names it. Ties break deterministically by profile name.
+    """
+    from .config import endpoints as _endpoints
+    cards = cards if isinstance(cards, dict) else {}
+    local: dict = {}
+    for name, body in (profiles or {}).items():
+        body = body if isinstance(body, dict) else {}
+        base = str(body.get("base_url") or "")
+        provider = str(body.get("provider") or "")
+        try:
+            if _endpoints._endpoint_is_local(base, provider):
+                local[name] = body
+        except Exception:
+            continue
+    if not local:
+        return {}
+
+    def _card(name) -> dict:
+        card = cards.get(name)
+        return card if isinstance(card, dict) else {}
+
+    def _params(name, body, card) -> float:
+        for value in (body.get("model_params_b"),
+                      (card.get("measured") or {}).get("inferred_params_b")):
+            try:
+                v = float(value or 0)
+                if v > 0:
+                    return v
+            except (TypeError, ValueError):
+                pass
+        try:
+            from . import profiler
+            total, _active, _moe = profiler._parse_params_from_name(
+                str(body.get("model") or ""))
+            if total > 0:
+                return total
+        except Exception:
+            pass
+        tier = str(body.get("tier") or "")
+        return {"tiny": 3.0, "small": 8.0, "medium": 24.0,
+                "large": 70.0, "local-moe": 35.0}.get(tier, 8.0)
+
+    def _score(card) -> float:
+        try:
+            return float((card.get("measured") or {}).get("overall") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _family(card) -> str:
+        return str((card.get("choices") or {}).get("arch_family") or "")
+
+    def _speed(card) -> float:
+        measured = card.get("measured") or {}
+        try:
+            return float(measured.get("decode_tok_per_s")
+                         or measured.get("tok_per_s") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _tags(name, body, card) -> tuple:
+        explicit = body.get("specialties")
+        if isinstance(explicit, (list, tuple)) and explicit:
+            return tuple(str(t) for t in explicit)
+        tags = (card.get("measured") or {}).get("specialties") \
+            or (card.get("choices") or {}).get("specialties")
+        if tags:
+            return tuple(str(t) for t in tags)
+        from . import modelcard
+        return tuple(modelcard.infer_name_specialties(
+            str(body.get("model") or "")))
+
+    info: dict = {}
+    for name, body in local.items():
+        card = _card(name)
+        measured = card.get("measured") or {}
+        try:
+            edit = float(measured.get("edit_format") or 0)
+        except (TypeError, ValueError):
+            edit = 0.0
+        tags = _tags(name, body, card)
+        # Uncalibrated models keep the name-heuristic benefit of the doubt;
+        # a measured card must hold the edit format to count as a coder.
+        coding = ("coding" in tags or edit >= _CODING_FALLBACK_MIN_EDIT
+                  or not card)
+        params = _params(name, body, card)
+        info[name] = {"params": params, "score": _score(card),
+                      "family": _family(card), "speed": _speed(card),
+                      "coding": coding,
+                      "strength": params * (0.5 + 0.5 * _score(card))}
+
+    def _pick(candidates, key):
+        def sort_key(n):
+            value = key(n)
+            parts = value if isinstance(value, tuple) else (value,)
+            return tuple(-p for p in parts) + (n,)
+        return sorted(candidates, key=sort_key)[0]
+
+    names = sorted(info)
+    worker = _pick(names, lambda n: (info[n]["coding"], info[n]["strength"]))
+    planner = _pick(names, lambda n: (info[n]["params"], info[n]["score"]))
+    others = [n for n in names if n != worker]
+    worker_family = info[worker]["family"]
+    cross = [n for n in others
+             if info[n]["family"] and info[n]["family"] != worker_family]
+    verifier = (_pick(cross, lambda n: (info[n]["score"], info[n]["params"]))
+                if cross else worker)
+    repair_pool = [n for n in names if info[n]["coding"]] or names
+    repair_cross = [n for n in repair_pool if n in cross]
+    repair = (_pick(repair_cross, lambda n: info[n]["strength"])
+              if repair_cross else
+              _pick(repair_pool, lambda n: info[n]["strength"]))
+    escalate = (_pick(others, lambda n: (info[n]["params"],
+                                         info[n]["strength"]))
+                if others else worker)
+    fallback = others[0] if others else worker
+    summarizer = _pick(names, lambda n: (-info[n]["params"],
+                                         info[n]["speed"]))
+    scout_pool = others or names
+    scout = _pick(scout_pool, lambda n: (-info[n]["params"],
+                                        info[n]["speed"]))
+    team = {"worker": worker, "planner": planner, "verifier": verifier,
+            "summarizer": summarizer, "repair": repair, "escalate": escalate,
+            "fallback": fallback, "scout": scout}
+    return team

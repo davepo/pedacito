@@ -21,7 +21,7 @@ Pedacito necesita **Python 3.11 o superior**. No necesita Node.js para el arnés
 
 Requiere Python 3.11+.
 
-Instalación rápida desde PyPI (0.3.3):
+Instalación rápida desde PyPI:
 
 ```bash
 pip install pedacito                     # Windows: py -m pip install pedacito

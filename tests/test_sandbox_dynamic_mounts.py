@@ -246,9 +246,13 @@ def test_wrap_loopback_ports_bwrap_abi4_chains(tmp_path, monkeypatch):
     assert "13305" in argv
     assert sys.executable in argv           # bwrap wraps sandbox_linux
     assert argv[-3:] == ["--", "curl", "localhost:13305"]
-    # Honest disclosure: the filter is Landlock ABI v4 TCP-only.
-    assert "Landlock ABI v4 TCP port filter" in note
-    assert "UDP/non-TCP not filtered" in note
+    # Honest disclosure: Landlock filters TCP by port number only, so the
+    # approved ports are reachable on ANY destination IP (not just loopback),
+    # and UDP/non-TCP is never filtered.
+    assert "Landlock" in note
+    assert "13305" in note
+    assert "not just loopback" in note
+    assert "UDP/non-TCP" in note
 
 
 def test_wrap_loopback_ports_bwrap_abi3_fallback(tmp_path, monkeypatch):

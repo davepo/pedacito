@@ -22,7 +22,6 @@ Needs `tree-sitter` + `tree-sitter-language-pack`. If they are not importable,
 from __future__ import annotations
 
 import functools
-import gc
 import re
 import threading
 import time
@@ -30,7 +29,8 @@ from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version as _dist_version
 
 from .chunker import (
-    Chunk, _part_signature, _sha, _split_statements, split_lines,
+    Chunk, _attach_lex_and_lineage, _part_signature, _sha, _split_statements,
+    split_lines,
 )
 
 
@@ -52,35 +52,31 @@ def _tree_sitter_is_safe(version: str) -> bool:
     return _version_tuple(version) < (0, 26)
 
 
-_GC_LOCK = threading.Lock()
+# Legacy depth counter retained as a module constant for backward-compatible
+# introspection: `ts_nodes()` no longer toggles the process-wide garbage
+# collector (see below), so the depth is always 0.
 _GC_DEPTH = 0
-_GC_WAS_ENABLED = False
 
 
 @contextmanager
 def ts_nodes():
-    """Pause the cyclic collector while tree-sitter nodes are alive.
+    """Guard a tree-sitter parse-and-walk without touching the global GC.
 
-    py-tree-sitter 0.26 can segfault when a collection runs over a live Node
-    (upstream py-tree-sitter#472). The dependency is pinned below 0.26, and
-    `_tree_sitter_is_safe` disables it outright in a bad environment; this is
-    the third line of defence. Nodes are freed by reference counting when the
-    guarded block returns, so nothing accumulates. A lock-protected depth
-    counter keeps GC disabled while ANY thread holds `ts_nodes()`, and only
-    re-enables it when the outermost holder exits and found it enabled."""
-    global _GC_DEPTH, _GC_WAS_ENABLED
-    with _GC_LOCK:
-        if _GC_DEPTH == 0:
-            _GC_WAS_ENABLED = gc.isenabled()
-            gc.disable()
-        _GC_DEPTH += 1
-    try:
-        yield
-    finally:
-        with _GC_LOCK:
-            _GC_DEPTH -= 1
-            if _GC_DEPTH == 0 and _GC_WAS_ENABLED:
-                gc.enable()
+    Historically this paused the cyclic collector (``gc.disable()``) because
+    py-tree-sitter 0.26 segfaults when a collection runs over a live ``Node``
+    (upstream py-tree-sitter#472). Disabling GC *process-wide* freezes
+    collection for every other thread in the process, which is a real hazard
+    under multithreaded runs (ARCH-23).
+
+    Tree-sitter ``Node`` lifetime safety is instead preserved by:
+      * the version guard (``_tree_sitter_is_safe`` refuses 0.26+ outright), and
+      * strong local references to the ``parser``, ``tree`` and source ``bytes``
+        held for the full traversal scope (nodes are then freed by reference
+        counting when the caller returns).
+
+    The context manager remains so existing ``with ts_nodes():`` callers
+    (``refactor.py``, ``spec.py``) keep working unchanged."""
+    yield
 
 
 def ts_guarded(fn):
@@ -2102,22 +2098,31 @@ def chunk_file_ts(rel_path: str, src: str, ext: str,
     """Chunk one file with the tree-sitter chunker for its extension; the
     entry point index.py calls.
 
-    The cyclic garbage collector is paused by `ts_nodes` while the
-    tree-sitter nodes are alive (py-tree-sitter#472); nodes are freed by
-    reference counting when the call returns, so nothing accumulates."""
+    Tree-sitter ``Node`` lifetime safety (py-tree-sitter#472) is preserved by
+    the version guard and the strong local references to ``parser``, ``tree``
+    and the source bytes held for the whole traversal; nodes are freed by
+    reference counting when the call returns, so nothing accumulates.
+
+    WP-9004: every language path gets the same lexical sidecar and
+    parent/continuation lineage as the Python chunker (shared
+    `_attach_lex_and_lineage`), attached BEFORE index.py's unique-qualname
+    renames so `name#N` fragments still resolve to their base unit."""
     _ensure_ts_loaded()
     lang = LANG_BY_EXT[ext.lower()]
     if lang == "ruby":
-        return chunk_source_ruby(rel_path, src, class_split_lines,
+        chunks = chunk_source_ruby(rel_path, src, class_split_lines,
+                                   max_unit_lines, max_unit_chars,
+                                   max_unit_tokens, unit_overlap_lines)
+    elif lang in GENERIC_SPECS:
+        chunks = chunk_source_generic(rel_path, src, lang, class_split_lines,
+                                      max_unit_lines, max_unit_chars,
+                                      max_unit_tokens, unit_overlap_lines)
+    else:
+        chunks = chunk_source_ts(rel_path, src, lang, class_split_lines,
                                  max_unit_lines, max_unit_chars,
                                  max_unit_tokens, unit_overlap_lines)
-    if lang in GENERIC_SPECS:
-        return chunk_source_generic(rel_path, src, lang, class_split_lines,
-                                    max_unit_lines, max_unit_chars,
-                                    max_unit_tokens, unit_overlap_lines)
-    return chunk_source_ts(rel_path, src, lang, class_split_lines,
-                           max_unit_lines, max_unit_chars,
-                           max_unit_tokens, unit_overlap_lines)
+    _attach_lex_and_lineage(chunks)
+    return chunks
 
 
 @ts_guarded

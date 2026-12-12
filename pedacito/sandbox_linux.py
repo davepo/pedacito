@@ -34,6 +34,7 @@ from __future__ import annotations
 import ctypes
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -144,6 +145,7 @@ class _LandlockPathBeneathAttr(ctypes.Structure):
     """`struct landlock_path_beneath_attr` -- packed, 12 bytes, no reserved
     field (the Linux UAPI packs it with `__attribute__((packed))`)."""
 
+    _layout_ = "ms"
     _pack_ = 1
     _fields_ = [("allowed_access", ctypes.c_uint64),
                 ("parent_fd", ctypes.c_int32)]
@@ -337,6 +339,7 @@ def build_wrapper_argv(
     network: bool = False,
     allowed_loopback_ports: tuple[int, ...] = (),
     net_only: bool = False,
+    private_tmp: str | Path | None = None,
 ) -> list[str]:
     """Return `[sys.executable, '-m', 'pedacito.sandbox_linux', ... , '--',
     *argv]` so Landlock restrictions apply inside the fresh child process
@@ -344,7 +347,11 @@ def build_wrapper_argv(
 
     `net_only=True` emits `--net-only` + `--allow-tcp-port` flags (no `--mode`/
     `--root`/`--rw`/`--guarded`), for chaining inside `bwrap` where the
-    filesystem/secret/PID isolation is already bwrap's."""
+    filesystem/secret/PID isolation is already bwrap's.
+
+    `private_tmp` (read-only mode) names the isolated private temp dir the
+    wrapper should grant write access to; when omitted the wrapper creates one
+    itself and cleans it up on exit (the host `/tmp` is never granted)."""
     args = [sys.executable, "-m", "pedacito.sandbox_linux"]
     if net_only:
         args.append("--net-only")
@@ -361,6 +368,8 @@ def build_wrapper_argv(
         args.append("--network")
     for port in allowed_loopback_ports:
         args += ["--allow-tcp-port", str(port)]
+    if private_tmp is not None:
+        args += ["--private-tmp", str(private_tmp)]
     return args + ["--", *argv]
 
 
@@ -406,6 +415,7 @@ class _Parsed(NamedTuple):
     target: list[str]
     allowed_ports: list[int]
     net_only: bool
+    private_tmp: str | None
 
 
 def _parse_argv(argv: list[str]) -> _Parsed:
@@ -418,6 +428,7 @@ def _parse_argv(argv: list[str]) -> _Parsed:
     allowed_ports: list[int] = []
     net_only = False
     network = False
+    private_tmp: str | None = None
     target: list[str] = []
     i = 0
     n = len(argv)
@@ -457,6 +468,9 @@ def _parse_argv(argv: list[str]) -> _Parsed:
             net_only = True
             i += 1
             continue
+        if a == "--private-tmp":
+            private_tmp = _value("--private-tmp")
+            continue
         if a == "--allow-tcp-port":
             raw = _value("--allow-tcp-port")
             try:
@@ -471,7 +485,20 @@ def _parse_argv(argv: list[str]) -> _Parsed:
             _fail(f"unknown flag {a!r}")
         _fail(f"unexpected argument {a!r}")
     return _Parsed(mode, root, extra_rw, guarded, network, target,
-                   allowed_ports, net_only)
+                   allowed_ports, net_only, private_tmp)
+
+
+def _private_tmp_path(private_tmp: str | Path | None) -> Path:
+    """The private temp dir a read-only Landlock run may write: the caller's
+    explicit `private_tmp`, else a freshly created isolated directory (never
+    the shared host `/tmp`)."""
+    if private_tmp:
+        return Path(str(private_tmp)).resolve()
+    try:
+        return Path(tempfile.mkdtemp(prefix="pedacito-landlock-tmp-")).resolve()
+    except OSError as exc:
+        _fail(f"cannot create a private temp dir: {exc}")
+        return Path("/")  # pragma: no cover - _fail exits
 
 
 def apply_landlock(
@@ -482,6 +509,7 @@ def apply_landlock(
     allowed_loopback_ports: tuple[int, ...] = (),
     *,
     net_only: bool = False,
+    private_tmp: str | Path | None = None,
 ) -> None:
     """Apply Landlock restrictions in-process: `PR_SET_NO_NEW_PRIVS`, a
     ruleset, the filesystem rules (unless `net_only`), the loopback TCP port
@@ -489,7 +517,12 @@ def apply_landlock(
 
     `net_only=True` applies ONLY the TCP network ruleset (no filesystem rules),
     for chaining inside `bwrap`, which already provides filesystem/secret/PID
-    isolation."""
+    isolation.
+
+    In `read-only` mode the ONLY writable tree is a dedicated private temp
+    directory (`private_tmp`, or one created here) -- never the shared host
+    `/tmp`, so a `/tmp`-hosted workspace (or another user's temp files) can
+    never be written. `TMPDIR`/`TMP`/`TEMP` are repointed at that directory."""
     abi = landlock_abi_version()
     if abi < 1:
         _fail("Landlock is unavailable on this kernel (ABI 0)")
@@ -522,11 +555,21 @@ def apply_landlock(
             # `guarded` cannot be enforced (Landlock rules are additive-only),
             # so it is intentionally not applied -- `sandbox.status()` discloses
             # this.
-            tmp = Path(tempfile.gettempdir()).resolve()
-            if tmp == Path("/"):
-                _fail("private temp directory resolves to '/', refusing")
-            if _add_path_rule(ruleset, str(tmp), handled_fs) < 0:
-                _fail(f"landlock_add_rule({tmp}) failed")
+            if mode == "read-only":
+                # Read-only may write ONLY its own private temp dir, never the
+                # shared host /tmp.
+                tmp = _private_tmp_path(private_tmp)
+                if _add_path_rule(ruleset, str(tmp), handled_fs) < 0:
+                    _fail(f"landlock_add_rule({tmp}) failed")
+                os.environ["TMPDIR"] = str(tmp)
+                os.environ["TMP"] = str(tmp)
+                os.environ["TEMP"] = str(tmp)
+            else:
+                tmp = Path(tempfile.gettempdir()).resolve()
+                if tmp == Path("/"):
+                    _fail("private temp directory resolves to '/', refusing")
+                if _add_path_rule(ruleset, str(tmp), handled_fs) < 0:
+                    _fail(f"landlock_add_rule({tmp}) failed")
             # Allow writing to standard null/tty device nodes (needed by pytest
             # capture, subprocess DEVNULL, and POSIX CLI tools).
             dev_rw = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE
@@ -581,7 +624,44 @@ def main(argv: list[str] | None = None) -> None:
         root = os.getcwd()
     root_path = Path(root)
 
-    apply_landlock(root_path, mode, extra_rw, network, allowed_ports)
+    # A read-only run needs its own private temp dir (never the shared host
+    # /tmp). When the caller did not pass `--private-tmp`, create it here in the
+    # still-unrestricted parent, then fork so the CHILD applies Landlock and
+    # execs the target while the PARENT (which must stay unrestricted to write
+    # /tmp) reaps it and removes the private temp dir on exit.
+    private_tmp = parsed.private_tmp
+    own_tmp = mode == "read-only" and not private_tmp
+    if own_tmp:
+        try:
+            private_tmp = tempfile.mkdtemp(prefix="pedacito-landlock-tmp-")
+        except OSError as exc:
+            _fail(f"cannot create a private temp dir: {exc}")
+
+    if own_tmp:
+        pid = os.fork()
+        if pid == 0:
+            # Child: apply Landlock (which repoints TMPDIR/TMP/TEMP at the
+            # private dir) and exec the target. Never fall through to the
+            # parent's cleanup path.
+            try:
+                apply_landlock(root_path, mode, extra_rw, network, allowed_ports,
+                               private_tmp=private_tmp)
+                os.execvp(target[0], target)
+            except OSError:
+                os._exit(126)
+            os._exit(127)  # pragma: no cover - execvp never returns
+        # Parent: wait for the child, then remove the private temp dir (still
+        # writable here) and exit with the child's status, translating a
+        # signal-killed child (`-sig`) to the POSIX `128 + sig` convention.
+        _, status = os.waitpid(pid, 0)
+        try:
+            shutil.rmtree(private_tmp, ignore_errors=True)
+        finally:
+            code = os.waitstatus_to_exitcode(status)
+            sys.exit(code if code >= 0 else 128 - code)
+
+    apply_landlock(root_path, mode, extra_rw, network, allowed_ports,
+                   private_tmp=private_tmp)
     os.execvp(target[0], target)
 
 

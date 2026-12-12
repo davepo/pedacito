@@ -8,7 +8,9 @@ from pathlib import Path
 from .. import gitinfo
 from .. import i18n
 from .. import modelcard
+from .. import personas as personas_mod
 from .. import roles as roles_mod
+from .. import servers as servers_mod
 from .common import MAX_PROMPT_ROWS, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _compact_tokens, _fit, _headless_rows, _meter, _truncate_visible, _untrusted_text, sr_encode, sr_rows, sr_tag
 from .diff import style_unified_diff_line
 
@@ -19,6 +21,13 @@ _HEADLESS_WIDTH = 120
 
 class RenderMixin:
     """Header, sidebar, transcript, telemetry and scrollbar painting."""
+
+    def _tt(self, key: str, default: str, **kw) -> str:
+        """Translate `key` in `self.lang`, falling back to `default`."""
+        val = i18n.t(key, lang=getattr(self, "lang", "en"), **kw)
+        if val == key:
+            return default.format(**kw) if kw else default
+        return val
 
     # --- telemetry ---------------------------------------------------------
     def telemetry(self) -> dict:
@@ -115,6 +124,13 @@ class RenderMixin:
         cost = _as_float(stats.get("cost")) or self._event_cost
         active = self._event_active or raw.get("active_model_role", "worker")
 
+        # ARCH-27: TTFT / prefill / decode / cache-write, from the client's
+        # rich telemetry (WP-9005) or the per-call stats.
+        ttft = _as_float(raw.get("ttft_s"))
+        prefill = _as_float(raw.get("prefill_tok_per_sec"))
+        decode = _as_float(raw.get("decode_tok_per_sec"))
+        cache_write = _as_int(stats.get("cache_write_tokens"))
+
         return {
             "last_prompt_tokens": prompt,
             "last_completion_tokens": completion,
@@ -128,6 +144,10 @@ class RenderMixin:
             "cost": cost,
             "active_model_role": active,
             "folds": int(self.folds),
+            "ttft_s": round(ttft, 3),
+            "prefill_tok_per_sec": round(prefill, 1),
+            "decode_tok_per_sec": round(decode, 1),
+            "cache_write_tokens": cache_write,
             "stats": stats,
         }
 
@@ -168,13 +188,19 @@ class RenderMixin:
         sess_label = label(i18n.t("tui.footer.sess", lang=self.lang))
         input_label = i18n.t("tui.footer.in", lang=self.lang)
         output_label = i18n.t("tui.footer.out", lang=self.lang)
+        ctx_label = label(self._tt("tui.footer.ctx", "Ctx:"))
+        speed_label = label(self._tt("tui.footer.speed", "Speed:"))
+        kv_label = label(self._tt("tui.footer.kv", "KV Cache:"))
+        kv_short = label(self._tt("tui.footer.kv_short", "KV:"))
+        folds_label = label(self._tt("tui.footer.folds", "Folds:"))
+        active_label_t = label(self._tt("tui.footer.active", "Active:"))
 
         if width >= 120:
             line1 = (
-                f"{label('Ctx:')} {painted} {prompt:,} / {context:,} "
+                f"{ctx_label} {painted} {prompt:,} / {context:,} "
                 f"({pct:.1f}%) | {turn_label} +{prompt:,} {input_label} / "
                 f"+{completion:,} {output_label} | "
-                f"{label('Speed:')} {speed:.1f} tok/s "
+                f"{speed_label} {speed:.1f} tok/s "
                 f"(avg {avg:.1f} tok/s){state_note}")
             line2 = (
                 f"{session_label} "
@@ -182,18 +208,55 @@ class RenderMixin:
                 f"{input_label} / "
                 f"{_compact_tokens(t['session_completion_tokens'])} "
                 f"{output_label} | "
-                f"{label('KV Cache:')} {cache:.0f}% | "
-                f"{label('Folds:')} {folds} | {label('Active:')} "
+                f"{kv_label} {cache:.0f}% | "
+                f"{folds_label} {folds} | {active_label_t} "
                 f"{active_text}")
         else:
-            line1 = (f"{label('Ctx:')} {prompt:,} / {context:,} ({pct:.1f}%) "
+            line1 = (f"{ctx_label} {prompt:,} / {context:,} ({pct:.1f}%) "
                      f"{painted} {speed:.1f} tok/s{state_note}")
             line2 = (f"{turn_label} +{prompt:,}/+{completion:,} | "
                      f"{sess_label} "
                      f"{_compact_tokens(t['session_prompt_tokens'])}/"
                      f"{_compact_tokens(t['session_completion_tokens'])} | "
-                     f"{label('KV:')} {cache:.0f}% | {active_text}")
-        return [line1, line2]
+                     f"{kv_short} {cache:.0f}% | {active_text}")
+        lines = [line1, line2]
+        # ARCH-27: a third footer row for the interactive TUI only — live
+        # cross-platform hardware VRAM/RAM plus TTFT / prefill / decode speed
+        # and cache-write tokens. Scripted output keeps the exact 2-row footer.
+        if getattr(self, "interactive", False) and not getattr(self, "screen_reader", False):
+            lines.append(self._hardware_perf_line(t, width))
+        return lines
+
+    def _hardware_snapshot(self) -> dict:
+        """Live VRAM/RAM from `servers.get_hardware_memory`, cached 3s so a
+        sysfs/nvidia-smi read never blocks every frame."""
+        now = time.monotonic()
+        cached = getattr(self, "_hw_mem", None)
+        if cached is not None and now - getattr(self, "_hw_mem_ts", 0.0) < 3.0:
+            return cached
+        try:
+            mem = servers_mod.get_hardware_memory()
+        except Exception:
+            mem = {}
+        self._hw_mem = mem
+        self._hw_mem_ts = now
+        return mem
+
+    def _hardware_perf_line(self, t: dict, width: int) -> str:
+        label = lambda text: self._style(text, "muted")  # noqa: E731
+        mem = self._hardware_snapshot()
+        vram = (mem.get("vram") or {}) if isinstance(mem, dict) else {}
+        ram = (mem.get("ram") or {}) if isinstance(mem, dict) else {}
+        hw = (f"VRAM: {vram.get('used_gb', 0):.1f}/{vram.get('total_gb', 0):.1f}G "
+              f"RAM: {ram.get('used_gb', 0):.1f}/{ram.get('total_gb', 0):.1f}G")
+        perf = (f"TTFT {t['ttft_s']:.2f}s \u00b7 prefill "
+                f"{t['prefill_tok_per_sec']:.0f} tok/s \u00b7 decode "
+                f"{t['decode_tok_per_sec']:.0f} tok/s \u00b7 cache-write "
+                f"{_compact_tokens(t['cache_write_tokens'])}")
+        if width >= 120:
+            return (f"{label(self._tt('tui.footer.hw', 'HW:'))} {hw} | "
+                    f"{label(self._tt('tui.footer.perf', 'Perf:'))} {perf}")
+        return f"{label(self._tt('tui.footer.hw', 'HW:'))} {hw} {perf}"
 
     # --- header ------------------------------------------------------------
     def _git_state(self) -> dict:
@@ -226,8 +289,32 @@ class RenderMixin:
                     self.cfg, getattr(self.cfg, "active_profile", "") or "")
         except Exception:
             hosted = False
+        if not hosted:
+            # B-38/H5-36: `profile_is_hosted` inherits the config's local
+            # provider label, so a remote URL under `provider = "lemonade"`
+            # can read as local. The session's host-first check is stricter.
+            try:
+                local_check = getattr(self, "_current_target_is_local", None)
+                if callable(local_check) and not local_check():
+                    hosted = True
+            except Exception:
+                pass
         if hosted:
-            return "\u2601 Hosted"
+            return "\u2601 [HOSTED]"
+        # ARCH-27: reflect calibration honestly — check the saved card (and a
+        # card already applied onto the config) instead of claiming every local
+        # model is "✓ Calibrated".
+        card = None
+        try:
+            card = modelcard.load(self.cfg)
+        except Exception:
+            card = None
+        if not isinstance(card, dict):
+            card = getattr(self.cfg, "_card", None)
+        if not isinstance(card, dict) or not card.get("measured"):
+            return "\u2717 Uncalibrated"
+        if card.get("_needs_recalibrate"):
+            return "\u26a0 Recalibrate"
         return "\u2713 Calibrated"
 
     def header_lines(self, width: int | None = None) -> list[str]:
@@ -283,9 +370,11 @@ class RenderMixin:
                                lang=self.lang,
                                n=len(self.pending_images))
             img_badge = f" {sep} {self._style(img_label, 'accent')}"
-        picard_badge = ""
-        if bool(getattr(self.cfg, "picard_mode", False)):
-            picard_badge = f" {sep} {self._style('[Picard]', 'accent', bold=True)}"
+        persona_badge = ""
+        badge_label = personas_mod.persona_label(
+            self.cfg, "badge", "", lang=self.lang)
+        if badge_label:
+            persona_badge = f" {sep} {self._style('[' + badge_label + ']', 'accent', bold=True)}"
         lease_badge = self._lease_wait_badge()
         queue_badge = self._queue_badge()
         btw_badge = ""
@@ -304,7 +393,7 @@ class RenderMixin:
                  f"{self._style('[' + str(getattr(self, 'chat_mode', 'auto-route')) + ']', 'accent')} "
                  f"{sep} {self._style(lang_label + ':', 'muted')} "
                  f"{self._style(lang_pill, 'accent')}"
-                 f"{img_badge}{picard_badge}{lease_badge}{queue_badge}"
+                 f"{img_badge}{persona_badge}{lease_badge}{queue_badge}"
                  f"{btw_badge}")
         return [line1, line2]
 
@@ -442,7 +531,10 @@ class RenderMixin:
     def _body_height(self, height: int | None = None) -> int:
         height = height if height is not None else self._size()[1]
         header = 2
-        footer = 2
+        # Matches `telemetry_lines`: the interactive TUI has a 3rd footer row
+        # (hardware + perf), scripted/screen-reader output keeps 2.
+        footer = 3 if (self.interactive
+                       and not getattr(self, "screen_reader", False)) else 2
         prompt_rows = self._prompt_row_count(height)
         return max(2, height - header - footer - 1 - prompt_rows)
 
@@ -568,6 +660,7 @@ class RenderMixin:
             "banner": "\u25c6 ",
             "user": "\u00bb ",
             "assistant": "\u25c6 ",
+            "reasoning": "\u2502 ",
             "system": "  ",
             "activity": "  ",
             "receipt": "  ",
@@ -578,6 +671,7 @@ class RenderMixin:
         }
         tokens = {
             "banner": "accent", "user": "accent", "assistant": "accent",
+            "reasoning": "muted",
             "receipt": "success", "success": "success",
             "warn": "warning", "error": "danger",
         }
@@ -588,6 +682,7 @@ class RenderMixin:
         body = str(text)
         chunks = []
         in_diff_fence = False
+        first = True
         for raw in body.splitlines() or [""]:
             stripped_raw = raw.strip()
             if stripped_raw.startswith("```diff") or stripped_raw.startswith("```patch"):
@@ -612,10 +707,16 @@ class RenderMixin:
                     chunks.append(
                         style_unified_diff_line(w, color=self._colors_on()))
                 prefix = "  "
+                first = False
                 continue
+            # TUI-06: a `» ` chevron is already part of the user text — do not
+            # double it with the role prefix.
+            if kind == "user" and first:
+                raw = raw[2:] if raw.startswith("\u00bb ") else (
+                    raw[1:] if raw.startswith("\u00bb") else raw)
             start = len(chunks)
             chunks.extend(textwrap.wrap(
-                prefix + raw, width=max(1, width),
+                prefix + self._markdown_inline(raw), width=max(1, width),
                 replace_whitespace=False, drop_whitespace=False,
                 break_long_words=True, break_on_hyphens=False) or [prefix])
             if whole_line:
@@ -626,7 +727,28 @@ class RenderMixin:
                 if lead.startswith(prefix):
                     chunks[start] = styled_prefix + lead[len(prefix):]
             prefix = "  "
+            first = False
         return chunks
+
+    def _markdown_inline(self, text: str) -> str:
+        """Minimal clean-ANSI Markdown styling (TUI-06/F-07): bold, inline
+        code, ATX headings and fenced-code headers. No styling when color is
+        off, so headless/screen-reader output stays byte-clean."""
+        if not self._colors_on():
+            return text
+        # Fenced code header: ```lang  or  ```
+        m = re.match(r"^(\s*```)(\w*)(.*)$", text)
+        if m:
+            return ("\x1b[36m" + m.group(1) + m.group(2) + m.group(3)
+                    + "\x1b[0m")
+        # ATX heading (#, ##, ### ...)
+        hm = re.match(r"^(\s{0,3})(#{1,6}\s+)(.*)$", text)
+        if hm:
+            return (hm.group(1) + "\x1b[1m" + hm.group(2) + hm.group(3)
+                    + "\x1b[0m")
+        out = re.sub(r"\*\*([^*\n]+)\*\*", "\x1b[1m\\1\x1b[0m", text)
+        out = re.sub(r"`([^`\n]+)`", "\x1b[36m\\1\x1b[0m", out)
+        return out
 
     def _all_transcript_rows(self, width: int | None = None) -> list[str]:
         width = width if width is not None else self._transcript_width()
@@ -641,6 +763,24 @@ class RenderMixin:
         rows: list[str] = []
         for kind, text in source:
             rows.extend(self._wrap_transcript_line(kind, text, width))
+        # TUI-03: live streaming — delta_content renders into the active
+        # assistant entry and delta_reasoning into a collapsible block.
+        if (getattr(self, "_live_active", False)
+                and (getattr(self, "_live_content", "")
+                     or getattr(self, "_live_reasoning", ""))):
+            reasoning = getattr(self, "_live_reasoning", "")
+            content = getattr(self, "_live_content", "")
+            if reasoning:
+                if getattr(self, "_live_reasoning_expanded", False):
+                    rows.extend(self._wrap_transcript_line(
+                        "reasoning", reasoning, width))
+                else:
+                    rows.append(self._style(
+                        f"  [thinking\u2026 {len(reasoning):,} chars \u2014 "
+                        "Ctrl+O to expand]", "muted"))
+            if content:
+                rows.extend(self._wrap_transcript_line(
+                    "assistant", content, width))
         return rows
 
     def max_scroll(self) -> int:
@@ -891,10 +1031,10 @@ class RenderMixin:
 
         header = self.header_lines(width)
         footer = self.telemetry_lines(width)
-        hint_key = ("tui.hint_bar_picard"
-                    if bool(getattr(self.cfg, "picard_mode", False))
-                    else "tui.hint_bar")
-        hint = i18n.t(hint_key, lang=self.lang)
+        hint = personas_mod.persona_label(
+            self.cfg, "hint_bar", "", lang=self.lang)
+        if not hint:
+            hint = i18n.t("tui.hint_bar", lang=self.lang)
         transcript_heading = i18n.t("tui.transcript", lang=self.lang)
         if self.diff_pane_open and not show_diff:
             transcript_heading += "  [/diff pane needs width >= 100]"
@@ -974,7 +1114,6 @@ class RenderMixin:
         if not force and not self._dirty:
             return
         width, height = self._size()
-        self.width, self.height = width, height
         if self.screen_reader:
             # Screen-reader mode: no frame and no cursor movement, only the
             # rows appended since the last write, as linear [TAG] lines.
@@ -1061,18 +1200,18 @@ class RenderMixin:
             body = _untrusted_text(text)
             if len(body) > 12000:
                 body = body[:12000] + "\n[truncated in the transcript view]"
-            lines = body.splitlines() or [""]
             width = self._transcript_width()
-            added = sum(len(self._wrap_transcript_line(kind, line, width))
-                        for line in lines)
+            # TUI-06: keep a multi-line message as ONE entry so `_wrap_...`
+            # puts the role marker (◆ / ») only on the first line and keeps a
+            # ```diff fence spanning the whole block.
+            added = len(self._wrap_transcript_line(kind, body, width))
             if self.scroll_offset > 0:
                 # Keep the line the user is reading stationary: the viewport
                 # grew by exactly this many wrapped rows, so offset grows with
                 # it.
                 self.scroll_offset += max(0, added)
             same_width = self._scroll_seen_width == width
-            for line in lines:
-                self.transcript.append((kind, line))
+            self.transcript.append((kind, body))
             if same_width:
                 self._scroll_seen_total += max(0, added)
             else:
@@ -1099,11 +1238,27 @@ class RenderMixin:
             return self._switcher_popup_lines(width)
         if self.picker_open and self.picker_items:
             return self._picker_popup_lines(width)
+        if getattr(self, "slash_popup_open", False):
+            return self._slash_popup_lines(width)
         if self.btw_open:
             return self._btw_popup_lines(width)
         if self.how_open:
             return self._how_popup_lines(width)
         return []
+
+    def _slash_popup_lines(self, width: int) -> list[str]:
+        """The inline `/` command popup: filtered slash commands (built-in and
+        custom `.pedacito/commands/*.md`), with the selected one highlighted."""
+        cap = max(10, width - 1)
+        head = f"  Commands  /{self.slash_popup_query}_   Enter/Tab insert \u00b7 Esc close"
+        lines = [self._style(_truncate_visible(head, cap), "accent", bold=True)]
+        for idx, cmd in enumerate((self.slash_popup_items or [])[:6]):
+            selected = idx == self.slash_popup_index
+            marker = "\u25b8 " if selected else "  "
+            cut = _truncate_visible(f"  {marker}{cmd}", cap)
+            lines.append(self._style(cut, "accent" if selected else "muted",
+                                     bold=selected))
+        return lines
 
     # --- /btw overlay and live /diff pane -----------------------------------
     def _btw_popup_lines(self, width: int) -> list[str]:

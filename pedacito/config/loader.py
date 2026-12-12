@@ -146,6 +146,15 @@ def _coerce(name: str, value, path: Path | None = None):
                           f"got {value!r}")
     if name == "model_quant":
         return str(value or "").strip().lower()
+    if name == "persona_pack":
+        if not isinstance(value, str):
+            raise ConfigError(
+                f"{where}{name} must be a persona pack id string, got {value!r}")
+        from ..personas import PersonaPackError, validate_persona_pack_id
+        try:
+            return validate_persona_pack_id(value, allow_default=True)
+        except PersonaPackError as exc:
+            raise ConfigError(f"{where}{name}: {exc}") from exc
     if name == "kv_cache_bytes_per_token":
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ConfigError(
@@ -544,6 +553,92 @@ def _drop_user_only(path: Path, settings: dict, root,
     return {k: v for k, v in settings.items() if k not in USER_ONLY_FIELDS}
 
 
+_missing_credential_warned: set[str] = set()
+
+
+def _resolve_named_credential(cfg) -> None:
+    """Resolve ``cfg.api_key_ref`` from the USER-level ``[credentials.<id>]``
+    table into ``api_key_env`` / ``api_key_keyring`` / ``billing_mode``.
+
+    Precedence for the effective key (WP-9012 / F-04): an explicit
+    ``api_key_env`` (a non-default source) beats everything; otherwise
+    ``api_key_ref`` beats a direct ``api_key_keyring`` and the inline
+    ``api_key`` (whose plaintext lint stays active -- this never writes a
+    literal key). The named credential's ``billing_mode`` labels the slot for
+    spend telemetry and the per-credential rate-limit cooldown scope.
+    """
+    ref = str(getattr(cfg, "api_key_ref", "") or "").strip()
+    if not ref:
+        return
+    credentials = getattr(cfg, "credentials", None) or {}
+    spec = credentials.get(ref)
+    if not isinstance(spec, dict):
+        if ref not in _missing_credential_warned:
+            _missing_credential_warned.add(ref)
+            print(
+                f"[config warning] api_key_ref names credential slot {ref!r}, "
+                "but no [credentials." + ref + "] table exists in the user "
+                "config; the inline api_key / api_key_keyring still apply.",
+                file=sys.stderr)
+        return
+    # An explicit api_key_env (config, --config, profile, or PEDACITO_API_KEY_ENV)
+    # wins over the named slot; otherwise the slot resolves it.
+    if cfg.sources.get("api_key_env", "default") == "default":
+        env = str(spec.get("api_key_env") or "").strip()
+        kr = str(spec.get("api_key_keyring") or "").strip()
+        if env:
+            cfg.api_key_env = env
+            cfg.sources["api_key_env"] = f"credential {ref!r}"
+        elif kr:
+            # api_key_ref beats a directly-set api_key_keyring too.
+            cfg.api_key_keyring = kr
+            cfg.sources["api_key_keyring"] = f"credential {ref!r}"
+    billing = str(spec.get("billing_mode") or "").strip().lower()
+    if billing in ("payg", "token_plan", "coding_plan", "free"):
+        cfg.billing_mode = billing
+        cfg.sources["billing_mode"] = f"credential {ref!r}"
+    try:
+        from .. import providers as _providers
+        cfg._rate_limit_scope = _providers.rate_limit_scope(cfg)
+    except Exception:
+        pass
+
+
+def _resolve_hosted_provider_base_url(cfg) -> None:
+    """Fill a canonical HTTPS ``base_url`` when ``provider`` names a known
+    hosted API (e.g. ``deepseek``, ``anthropic``, ``openai``, ``gemini``) and
+    no explicit endpoint URL was supplied for that scope.
+
+    Never overrides an explicit ``PEDACITO_BASE_URL``, an explicit ``base_url``
+    in the same layer/profile, a non-local gateway URL, or a local runtime."""
+    prov_name = str(getattr(cfg, "provider", "") or "").strip()
+    if not prov_name:
+        return
+    base_src = str(cfg.sources.get("base_url", "default") or "default")
+    if base_src.startswith("env "):
+        return
+    prov_src = str(cfg.sources.get("provider", "default") or "default")
+    inherited_local = (
+        prov_src.startswith("profile ")
+        and not base_src.startswith("profile ")
+        and _endpoints._endpoint_is_local(cfg.base_url)
+    )
+    if base_src != "default" and not inherited_local:
+        return
+    try:
+        from .. import providers as _providers
+        prov = _providers.provider_by_id(prov_name)
+    except Exception:
+        return
+    if prov is None or getattr(prov, "local", False):
+        return
+    url = str(getattr(prov, "base_url_template", "") or "").strip()
+    if not url.startswith("https://") or "{" in url:
+        return
+    cfg.base_url = url
+    cfg.sources["base_url"] = f"provider default ({prov.id})"
+
+
 def load(root: Path | None = None, explicit: Path | None = None,
          use_env: bool = True, profile: str | None = None,
          require_hardware: bool = True, warn_budgets: bool = True,
@@ -728,6 +823,30 @@ def load(root: Path | None = None, explicit: Path | None = None,
         if cfg.sources.get("disable_thinking", "default") == "default":
             cfg.disable_thinking = (cfg.thinking_level == "off")
 
+    # WP-9017 (ARCH-28): unify persona_pack and legacy picard_mode alias.
+    # Explicit persona_pack wins; otherwise picard_mode = true maps to
+    # "the_captain". Keep cfg.picard_mode synchronized cleanly for legacy callers.
+    if cfg.sources.get("persona_pack", "default") != "default":
+        if cfg.sources.get("picard_mode", "").startswith("env ") and not cfg.sources.get("persona_pack", "").startswith("env "):
+            cfg.persona_pack = "the_captain" if cfg.picard_mode else "default"
+            cfg.sources["persona_pack"] = cfg.sources["picard_mode"]
+        else:
+            cfg.picard_mode = (cfg.persona_pack == "the_captain")
+    elif bool(getattr(cfg, "picard_mode", False)):
+        cfg.persona_pack = "the_captain"
+        cfg.sources["persona_pack"] = f"picard_mode ({cfg.sources.get('picard_mode', 'config')})"
+
+    # WP-9012 (F-04): resolve the named credential slot into api_key_env /
+    # api_key_keyring / billing_mode. Precedence: an explicit api_key_env wins,
+    # then api_key_ref, then api_key_keyring, then inline api_key. Runs after
+    # env vars so PEDACITO_API_KEY_ENV still beats a named slot.
+    _resolve_named_credential(cfg)
+
+    # Resolve canonical HTTPS base_url when a hosted provider label is set
+    # without an explicit base_url (e.g. provider = "deepseek" / "anthropic"),
+    # so hosted-only onboarding never falls back to http://localhost:1234/v1.
+    _resolve_hosted_provider_base_url(cfg)
+
     # Tiered local MoE servers (Strata/Avalon) reason before they answer:
     # floor their output budgets and pin one stream. Hosted APIs with a
     # similar model name are untouched (endpoint decides).
@@ -761,7 +880,10 @@ def load(root: Path | None = None, explicit: Path | None = None,
         prov = providers_mod.provider_for(cfg.base_url, cfg.model)
     except Exception:
         prov = None
-    if prov is not None:
+    # Provider-table quirks describe HOSTED APIs only: a local server that
+    # happens to serve a claude/deepseek-named GGUF keeps its local defaults
+    # (ARCH-09 -- a tunneled self-hosted GPU is not api.anthropic.com).
+    if prov is not None and remote:
         if prov.json_mode and cfg.sources.get("json_mode") == "default":
             cfg.json_mode = prov.json_mode
             cfg._hosted_server = True
@@ -780,9 +902,14 @@ def load(root: Path | None = None, explicit: Path | None = None,
     # filled; any explicit price_* wins. Local servers stay at 0.
     _endpoints.fill_default_prices(cfg)
 
+    # The DeepSeek json_mode downgrade is a MODEL quirk (DeepSeek-trained
+    # models reject json_schema even when served locally), but the hosted
+    # flag is an ENDPOINT property: a local DeepSeek GGUF is not hosted
+    # (ARCH-09). Only a non-local endpoint sets _hosted_server here.
     if (remote or deepseek) and cfg.sources.get("json_mode") == "default":
         cfg.json_mode = "object"
-        cfg._hosted_server = True
+        if remote:
+            cfg._hosted_server = True
         cfg.sources["json_mode"] = (
             "auto-detected hosted API "
             f"({host or cfg.model}); set json_mode explicitly to override")
@@ -793,7 +920,8 @@ def load(root: Path | None = None, explicit: Path | None = None,
               "produce valid JSON'. Set json_mode explicitly to override.",
               file=sys.stderr)
         cfg.json_mode = "object"
-        cfg._hosted_server = True
+        if remote:
+            cfg._hosted_server = True
 
     # Hosted thinking models (e.g. dashscope Qwen) cut a single reply off near
     # 8k tokens despite a huge context window; default max_output_tokens to
@@ -832,6 +960,7 @@ def load(root: Path | None = None, explicit: Path | None = None,
         has_explicit_budget = any(
             _budgets._is_explicit_limit(
                 cfg.sources.get(field, "default"))
+            or str(cfg.sources.get(field, "default")).startswith("model card")
             for field in budget_fields)
         if has_explicit_budget:
             for warning in _budgets.budget_warnings(cfg):
@@ -896,7 +1025,7 @@ def _parse_env(name: str, raw: str):
         return tuple(x.strip() for x in raw.split(",") if x.strip())
     if name in ("k_cache_quant", "v_cache_quant"):
         return _normalise_kv_quant(raw)
-    if name in ("model_arch", "model_quant"):
+    if name in ("model_arch", "model_quant", "persona_pack"):
         return _coerce(name, raw)
     if name in _ENUM_FIELDS:
         return _coerce(name, raw)

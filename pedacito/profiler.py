@@ -108,14 +108,28 @@ _PROBE_FILLER = (
 # --- thinking capability calibration probe (WP-8601) -------------------------
 
 _THINKING_PROBE_MSGS = [
-    {"role": "user", "content": "Reply with only the single word: OK."},
+    {"role": "user", "content": "What is 17 * 23? Reply with only the number."},
 ]
+
+_SUPPORTED_LEVELS_RE = re.compile(
+    r"supported\s+levels\s*:\s*([a-z0-9_,\s-]+)", re.IGNORECASE)
+
+
+def _parse_supported_effort_levels(error_text: str) -> list[str]:
+    """Extract canonical thinking levels from a server error such as
+    ``supported levels: low, high, xhigh`` (emitted by llama-server)."""
+    from . import thinking
+    m = _SUPPORTED_LEVELS_RE.search(str(error_text or ""))
+    if not m:
+        return []
+    raw = [tok.strip() for tok in m.group(1).split(",") if tok.strip()]
+    return list(thinking.coerce_thinking_levels(raw))
 
 
 def _probe_reasoning(client, cfg, *, disable_thinking: bool) -> bool:
     """True when a tiny deterministic prompt yields hidden reasoning blocks."""
     try:
-        reply = client.chat(_THINKING_PROBE_MSGS, max_tokens=32,
+        reply = client.chat(_THINKING_PROBE_MSGS, max_tokens=128,
                             disable_thinking=disable_thinking)
     except Exception:
         raise
@@ -124,6 +138,94 @@ def _probe_reasoning(client, cfg, *, disable_thinking: bool) -> bool:
     text = str(reply or "")
     return bool(re.search(r"<think\b|reasoning_content|reasoning\b",
                           text, re.IGNORECASE))
+
+
+def _probe_effort_levels(client, cfg, *, can_disable: bool) -> dict | None:
+    """Live-probe OpenAI-compat ``reasoning_effort`` levels against a local
+    server (llama-server / Ollama / Lemonade / LM Studio).
+
+    Detects exact chat-template effort sets (e.g. ``low, high, xhigh`` for
+    Qwen4 or ``low, medium, xhigh`` for Qwen3.8/DaisyRose) either directly
+    from llama-server's ``supported levels: ...`` diagnostic or by verifying
+    which effort levels are accepted cleanly. Returns ``None`` for mocked
+    clients or servers without OpenAI-compat effort support."""
+    from . import thinking
+    base_url = str(getattr(cfg, "base_url", "") or "").strip().rstrip("/")
+    model = str(getattr(cfg, "model", "") or "").strip()
+    if not base_url or not model:
+        return None
+    # Only probe real HTTP clients (never unit-test doubles without base_url
+    # or real request transport).
+    if not hasattr(client, "check") and not hasattr(client, "model_info"):
+        return None
+    if not (base_url.startswith("http://") or base_url.startswith("https://")):
+        return None
+    url = (base_url + "/chat/completions"
+           if base_url.endswith("/v1")
+           else base_url + "/v1/chat/completions")
+    headers = {"Content-Type": "application/json"}
+    api_key = str(getattr(cfg, "api_key", "") or "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    accepted: list[str] = []
+    advertised: list[str] = []
+    saw_reasoning_diff = False
+    reasoning_lens: dict[str, int] = {}
+
+    for lvl in ("medium", "high", "low", "xhigh"):
+        body = {
+            "model": model,
+            "messages": _THINKING_PROBE_MSGS,
+            "max_tokens": 128,
+            "reasoning_effort": lvl,
+        }
+        try:
+            resp = requests.post(url, json=body, headers=headers, timeout=15)
+        except Exception:
+            return None
+        if resp.status_code == 200:
+            accepted.append(lvl)
+            try:
+                data = resp.json()
+                msg = (data.get("choices") or [{}])[0].get("message") or {}
+                rc = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+                reasoning_lens[lvl] = len(rc)
+            except Exception:
+                pass
+        elif resp.status_code in (400, 422):
+            found = _parse_supported_effort_levels(resp.text)
+            if found:
+                advertised = found
+                break
+        else:
+            return None
+
+    levels_found = advertised or (accepted if len(accepted) >= 2 else [])
+    if not levels_found:
+        return None
+    # If all 4 levels returned 200 without an explicit template advertisement,
+    # only upgrade a plain toggle model if reasoning actually responded or
+    # the model already uses effort levels (e.g. Inkling/gpt-oss).
+    if not advertised and len(set(reasoning_lens.values())) > 1:
+        saw_reasoning_diff = True
+    if not advertised and not saw_reasoning_diff and max(reasoning_lens.values(), default=0) == 0:
+        return None
+
+    ordered = list(thinking.coerce_thinking_levels(
+        (["off"] if can_disable else []) + list(levels_found)))
+    mode, canonical = thinking.classify_levels(ordered)
+    if mode not in ("levels", "always_on_levels"):
+        return None
+    dflt = ("medium" if "medium" in canonical
+            else ("high" if "high" in canonical else canonical[0]))
+    return {
+        "thinking_mode": mode,
+        "supported_thinking_levels": list(canonical),
+        "thinking_default": dflt,
+        "thinking_wire_mechanism": "reasoning_effort",
+        "thinking_verified": True,
+    }
 
 
 def _merge_thinking_hint(base: str, extra: str) -> str:
@@ -138,24 +240,56 @@ def probe_thinking_control(client, cfg, *, server_metadata: dict | None = None,
     """Resolve and best-effort live-verify a model's thinking capability.
 
     Consults the 3-layer resolver (server metadata / family & provider DB),
-    then -- when the model is expected to think -- sends one tiny prompt with
-    thinking on vs off to confirm reasoning is actually suppressed when
-    disabled. A mocked/offline client, or one that returns no reasoning blocks,
-    degrades gracefully to the resolved spec with ``thinking_verified=False``.
+    then -- when the model is expected to think (or is an uncataloged local
+    model on a live server) -- probes reasoning on vs off and OpenAI-compat
+    ``reasoning_effort`` levels (including llama-server's exact
+    ``supported levels: ...`` chat-template error) so multi-level models like
+    Qwen4, Qwen3.8, DaisyRose, and Inkling expose every supported level.
 
     Returns the model-card thinking fields (consumed by ``modelcard.calibrate``).
     """
     from . import thinking
     model_id = str(getattr(cfg, "model", "") or "")
+    base_url = str(getattr(cfg, "base_url", "") or "")
     spec = thinking.resolve_thinking_spec(
         model_id,
-        base_url=str(getattr(cfg, "base_url", "") or ""),
+        base_url=base_url,
         provider=str(getattr(cfg, "provider", "") or ""),
         server_kind=str(getattr(cfg, "server_kind", "") or ""),
         server_metadata=server_metadata,
         family_spec=arch_spec)
     result = spec.to_card_fields()
     if spec.mode == "none":
+        # Unknown local models (not in arch_library.json, e.g. fine-tunes like
+        # DaisyRose-27B) may still be reasoning models on a live local server:
+        # probe once when a real local base_url is configured.
+        if not base_url or not (base_url.startswith("http://") or base_url.startswith("https://")):
+            return result
+        try:
+            on_reasoning = _probe_reasoning(client, cfg, disable_thinking=False)
+        except Exception:
+            return result
+        if not on_reasoning:
+            return result
+        try:
+            off_reasoning = _probe_reasoning(client, cfg, disable_thinking=True)
+        except Exception:
+            off_reasoning = False
+        can_disable = not off_reasoning
+        effort = _probe_effort_levels(client, cfg, can_disable=can_disable)
+        if effort:
+            result.update(effort)
+            return result
+        result["thinking_verified"] = True
+        if off_reasoning:
+            result["thinking_mode"] = "always_on_levels"
+            result["supported_thinking_levels"] = ["low", "medium", "high"]
+            result["thinking_default"] = "medium"
+        else:
+            result["thinking_mode"] = "toggle"
+            result["supported_thinking_levels"] = ["off", "on"]
+            result["thinking_default"] = "on"
+            result["thinking_wire_mechanism"] = "chat_template_kwargs"
         return result
     try:
         on_reasoning = _probe_reasoning(client, cfg, disable_thinking=False)
@@ -171,6 +305,15 @@ def probe_thinking_control(client, cfg, *, server_metadata: dict | None = None,
             "no reasoning observed during probe")
         return result
     result["thinking_verified"] = True
+    can_disable = not off_reasoning
+    effort = _probe_effort_levels(client, cfg, can_disable=can_disable)
+    if effort:
+        result.update(effort)
+        if off_reasoning:
+            result["thinking_ui_hint"] = _merge_thinking_hint(
+                result.get("thinking_ui_hint", ""),
+                "thinking cannot be disabled (always-on)")
+        return result
     if off_reasoning:
         # Reasoning persists even when disabled: an always-on model.
         result["thinking_mode"] = "always_on_levels"
@@ -932,7 +1075,9 @@ def resolve_architecture(cfg, fetch: bool = True,
         return explicit
     local = False
     try:
-        local = servers.is_local_url(str(getattr(cfg, "base_url", "") or ""))
+        local = servers.is_local_url(
+            str(getattr(cfg, "base_url", "") or ""),
+            str(getattr(cfg, "provider", "") or ""))
     except Exception:
         local = False
     if cfg is not None and fetch and local:
@@ -1332,7 +1477,8 @@ def probe_model_speed(base_url: str, model: str, config,
     """
     base = str(base_url or getattr(config, "base_url", "") or "")
     mid = str(model or getattr(config, "model", "") or "")
-    if base and not servers.is_local_url(base):
+    if base and not servers.is_local_url(
+            base, str(getattr(config, "provider", "") or "")):
         return {"ok": False, "refused": True, "base_url": base, "model": mid,
                 "detail": HOSTED_PROBE_REFUSAL, "measured_at": time.time()}
     if not force:
@@ -1484,7 +1630,8 @@ def maybe_probe_async(config, *, base_url: str = "", model: str = "",
         return None
     # A speed probe is meaningful for loopback and private-LAN servers; a
     # cloud endpoint is never probed automatically.
-    if not servers.is_local_url(base):
+    if not servers.is_local_url(
+            base, str(getattr(config, "provider", "") or "")):
         return None
     key = probe_cache_key(base, mid)
     if not force and read_cached_probe(base, mid) is not None:
@@ -1522,12 +1669,17 @@ def _is_explicit(cfg, key: str) -> bool:
     # refine them. `config._is_explicit_limit` treats the same `auto-tune ...`
     # source as explicit, so auto_fit leaves the tuned window alone. This
     # one-way pinning is covered by tests and explained in docs/CONFIG.md.
+    # Model-card fills and provider output caps are adaptive values, not user
+    # pins, so the tuner may refine them too (ARCH-25).
     source = str((getattr(cfg, "sources", None) or {}).get(key, "default")
                  or "default")
     if source in ("", "default") or "preset" in source:
         return False
+    if source.strip().lower().endswith(" default"):
+        return False
     return not source.startswith(("auto-fit", "auto-tune", "auto-detected",
-                                  "local-moe"))
+                                  "local-moe", "model card",
+                                  "max_output_tokens"))
 
 
 def _is_moe(cfg) -> bool:
@@ -1743,6 +1895,19 @@ def tune_profile(cfg, snapshot: dict | None, footprint: dict | None,
         }
 
     footprint = footprint if isinstance(footprint, dict) else {}
+    # ARCH-13: when the model is already resident (a fresh successful probe,
+    # or an explicit measured loaded-weights figure), the live free pool
+    # ALREADY excludes its weights. Add them back before subtracting so they
+    # are not counted twice -- the double count collapsed snug windows to the
+    # 4096 safety floor on a loaded model. With no residency evidence the
+    # conservative weights+KV sizing stands (the model may not be loaded yet).
+    loaded_gb = 0.0
+    if isinstance(probe, dict) and probe.get("ok") \
+            and _float(probe.get("age_s", 0)) <= 600:
+        loaded_gb = weights
+    measured_loaded = _float(footprint.get("vram_loaded_gb"))
+    if measured_loaded > 0:
+        loaded_gb = max(loaded_gb, min(weights, measured_loaded))
     guessed = sorted(_KV_GUESSED_FIELDS.intersection(
         str(field) for field in (footprint.get("estimated_fields") or [])))
     if guessed:
@@ -1755,7 +1920,7 @@ def tune_profile(cfg, snapshot: dict | None, footprint: dict | None,
     confident = confidence >= 0.5
     proposal = 0
     if kv_per_1k > 0 and confidence > 0:
-        headroom = free_gb - weights - reserve
+        headroom = free_gb + loaded_gb - weights - reserve
         supported = int(max(0.0, headroom) / kv_per_1k * 1000.0) if \
             headroom > 0 else 0
         current = max(0, _int(values["context_tokens"]))
@@ -1913,6 +2078,7 @@ def tune_profile(cfg, snapshot: dict | None, footprint: dict | None,
         "proposed_context_tokens": proposal,
         "memory": {"pool": pool, "free_gb": _round(free_gb),
                    "source": pool_source, "weights_gb": _round(weights),
+                   "loaded_weights_gb": _round(loaded_gb),
                    "reserve_gb": _round(reserve),
                    "display_total_gb": _round(_float(vram.get("total_gb"))),
                    "tuning_card": (vram_basis or {}).get("card", ""),

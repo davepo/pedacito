@@ -550,6 +550,39 @@ def _looks_like_vram_failure(resp) -> bool:
     return any(token in text for token in _VRAM_FAILURE_TOKENS)
 
 
+# B-32: a local image server under VRAM pressure can answer a raw HTTP 500
+# (or a 200/400 wrapping "generate_image returned no results") with NO OOM
+# token in the body. That is still contention, and deserves one eviction +
+# short wait + retry before surfacing an actionable error.
+_VRAM_RETRY_WAIT_S = 2.0
+
+
+def _looks_like_vram_contention(resp) -> bool:
+    """True for a raw server-side failure or an empty-results reply that the
+    OOM-token check misses (B-32). Only used for LOCAL servers."""
+    try:
+        status = int(getattr(resp, "status_code", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if status in (500, 502, 503, 507):
+        return True
+    try:
+        text = str(getattr(resp, "text", "") or "").lower()
+    except Exception:
+        text = ""
+    if "no results" in text:
+        return True
+    if status == 200:
+        try:
+            payload = resp.json()
+        except Exception:
+            return False
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(data, list) and not data:
+            return True
+    return False
+
+
 def _close_quietly(resp) -> None:
     try:
         close = getattr(resp, "close", None)
@@ -736,8 +769,9 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
 
     vram_retried = False
 
-    def _vram_retry() -> None:
-        """One eviction + retry after the server answered with an OOM."""
+    def _vram_retry(suffix: str = "") -> None:
+        """One eviction + retry after the server answered with an OOM (or,
+        B-32, a raw contention failure with no OOM token)."""
         nonlocal vram_handoff, vram_retried
         if vram_retried:
             return
@@ -751,7 +785,7 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
                 message = str((info or {}).get("message") or "")
             except Exception:
                 message = ""
-        suffix = "retried once after an out-of-memory response"
+        suffix = suffix or "retried once after an out-of-memory response"
         vram_handoff = f"{message}; {suffix}" if message else (
             f"VRAM handoff: {suffix}")
 
@@ -770,6 +804,16 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
         if _looks_like_vram_failure(resp) and not vram_retried:
             _vram_retry()
             resp = _post(stripped)
+    # B-32: a raw 500 / "returned no results" / HTTP-200-empty-data reply on
+    # a LOCAL server is VRAM contention even without an OOM token: evict the
+    # resident text model once more, wait briefly for the lease to free, and
+    # retry once before failing.
+    if local_server and not vram_retried \
+            and _looks_like_vram_contention(resp):
+        _vram_retry("retried once after a VRAM-contention response "
+                    "(HTTP 500 / empty results)")
+        time.sleep(_VRAM_RETRY_WAIT_S)
+        resp = _post(body)
 
     if resp.status_code != 200:
         try:
@@ -778,6 +822,11 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
             detail = ""
         if vram_handoff:
             detail = f"{detail}; {vram_handoff}"
+        if local_server and resp.status_code in (500, 502, 503, 507):
+            detail += ("; the image model may not fit in free VRAM while "
+                       "another model is resident -- wait for the lease to "
+                       "free or evict the resident text model, then retry "
+                       "(or use a smaller image model/size)")
         raise ImageGenError(
             f"image endpoint returned HTTP {resp.status_code} "
             f"for '{model}': {detail}")
@@ -800,6 +849,13 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
         image_bytes = _fetch_image_bytes(item.get("url"), base_url, timeout)
 
     if not image_bytes:
+        if local_server:
+            raise ImageGenError(
+                "image endpoint returned no image data (no b64_json and no "
+                "fetchable url). The image model likely does not fit in free "
+                "VRAM while another model is resident: wait for the lease to "
+                "free or evict the resident text model, then retry (or use a "
+                "smaller image model/size).")
         raise ImageGenError(
             "image endpoint returned no image data (no b64_json and no "
             "fetchable url)")

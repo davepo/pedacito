@@ -45,7 +45,8 @@ def test_picard_mode_config_defaults_and_coercion(tmp_path, monkeypatch):
     # Concise help text is present in schema
     schema_by_name = {item["name"]: item for item in gui_settings.schema()}
     assert "picard_mode" in schema_by_name
-    assert "Make it so." in schema_by_name["picard_mode"]["help"]
+    assert "the_captain" in schema_by_name["picard_mode"]["help"]
+    assert "persona_pack" in schema_by_name
     assert "show_update_reminder" in schema_by_name
 
     # Coercion and TOML loading
@@ -102,27 +103,29 @@ def test_tui_picard_slash_command_header_and_confirm_cues(tmp_path):
         session.input_buf = ""
         session.cursor_pos = 0
 
-        # Turn on via /picard on
+        # Turn on via /picard on (maps to the_captain)
         session.handle_line("/picard on")
         assert session.cfg.picard_mode is True
+        assert session.cfg.persona_pack == "the_captain"
         transcript = "\n".join(line for _k, line in session.transcript)
-        assert "Make it so." in transcript
+        assert "Make It So" in transcript
 
         frame_on = session.render_frame(120, 32)
-        assert "[Picard]" in frame_on
-        assert "Enter: Make it so." in frame_on
+        assert "[Captain]" in frame_on
+        assert "Enter: Make It So" in frame_on
 
-        # Confirm prompt relabels to Make it so? [y/N]
+        # Confirm prompt relabels to Engage? [y/N]
         session.stdin = io.StringIO("n\n")
         ans = session._confirm("Upgrade to 9.9.9 now? (y/N):")
         assert ans is False
-        assert any("Make it so? [y/N]" in line for _k, line in session.transcript)
+        assert any("Engage? [y/N]" in line for _k, line in session.transcript)
 
         # Turn off via /picard off
         session.handle_line("/picard off")
         assert session.cfg.picard_mode is False
+        assert session.cfg.persona_pack == "default"
         frame_off_again = session.render_frame(120, 32)
-        assert "[Picard]" not in frame_off_again
+        assert "[Captain]" not in frame_off_again
 
         # Toggle without argument
         session.handle_line("/picard")
@@ -148,12 +151,12 @@ def test_picard_mode_spanish_localization(tmp_path):
     session = tui_mod.TuiSession(tmp_path, cfg, client=None, headless=True)
     try:
         session.handle_line("/picard on")
-        assert any("Hágalo así." in line for _k, line in session.transcript)
+        assert any("Hágalo así" in line for _k, line in session.transcript)
         frame_on = session.render_frame(120, 30)
-        assert "Enter: Hágalo así." in frame_on
+        assert "Enter: Hágalo así" in frame_on
         session._read_answer_line = lambda: "n"
         assert session._confirm("¿Borrar todo? [y/N]:") is False
-        assert any("¿Hágalo así? [y/N]" in line for _k, line in session.transcript)
+        assert any("¿Adelante? [y/N]" in line for _k, line in session.transcript)
     finally:
         session.close()
 
@@ -201,17 +204,18 @@ def test_gui_static_picard_text_and_reminder_wiring():
     settings_js = (static / "settings.js").read_text(encoding="utf-8")
 
     # Helper definition & tooltip semantic preservation
+    assert "PDC.personaLabel" in app_js
     assert "PDC.picardText" in app_js
     assert "PDC.picardTitle" in app_js
-    assert "'Make it so.'" in app_js
+    assert "'Make It So'" in app_js
     assert "picard.action" in app_js
 
-    # Primary buttons wired through picardText
+    # Primary buttons wired through picardText / personaLabel
     assert "PDC.picardText(sendSem)" in app_js          # Composer Run / Send
     assert "PDC.picardText(semLabel)" in app_js         # PDC.confirm & PDC.prompt
     assert "PDC.picardText(acceptLabel)" in app_js      # Review Apply / Accept
     assert "PDC.picardText('Commit')" in app_js         # Git Drawer Commit
-    assert "PDC.picardText('Allow Once')" in app_js     # Permission Broker Allow
+    assert "persona_pack" in settings_js                # Persona dropdown in Settings
 
     # Settings Save changes / Create config / Trust buttons
     assert "picardText('Create config')" in settings_js

@@ -34,7 +34,35 @@ def tool_mcp(index, cfg, symbol: str = "", content: str = "") -> str:
             return f"ERROR: mcp content must be a JSON object ({e})."
         if not isinstance(args, dict):
             return "ERROR: mcp content must be a JSON object."
-    return mcp.call(cfg, target, args)
+    # WP-9009 (ARCH-21): the legacy catalog path routes an actual tool call
+    # through the permission broker + risk annotation + taint marking, exactly
+    # like the named-server `tool_mcp_call` path (a bare listing is read-only).
+    if target and not target.startswith(("prompt:", "resource:")):
+        try:
+            server_name = target.split("/", 1)[0]
+            tool_name = target.rsplit("/", 1)[-1]
+            risk = mcp.tool_risk(server_name, tool_name, cfg)
+        except Exception:
+            risk = ""
+        allowed, _msg = security.request_permission(
+            category=security.CAT_MCP_TOOL,
+            action_summary=f"Run MCP tool {target}",
+            detail=json.dumps({"target": target, "arguments": args},
+                              ensure_ascii=True)[:4000],
+            risk_level=risk or "medium",
+            reason=f"MCP tool '{target}' (legacy catalog)",
+            key=target,
+            setting_key="allow_mcp")
+        if not allowed:
+            return security.MCP_DENIED_MESSAGE
+    result = mcp.call(cfg, target, args)
+    if target and not result.startswith("ERROR"):
+        try:
+            from .. import taint
+            taint.mark_from_text("mcp", target, result)
+        except Exception:
+            pass
+    return result
 
 
 def tool_mcp_call(index, cfg, server: str, tool_name: str,

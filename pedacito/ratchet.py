@@ -30,6 +30,7 @@ costs the bytes of a real copy per step; `auto_keep_checkpoints` /
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import re
@@ -165,6 +166,15 @@ def _iter_candidate_files(root: Path, max_files: int):
                 yield (entry, True)
                 return
             yield (entry, False)
+
+
+def _file_sha256(path: Path) -> str:
+    """The full SHA-256 of a file's bytes (used by rollback integrity checks)."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _reflink(src: Path, dst: Path) -> bool:
@@ -357,11 +367,13 @@ def begin(
         try:
             payload.parent.mkdir(parents=True, exist_ok=True)
             mode = _snapshot_file(path, payload)
+            digest = _file_sha256(payload)
         except OSError:
             manifest[rel.as_posix()] = {"size": size, "skip": "unreadable"}
             continue
         manifest[rel.as_posix()] = {"size": size, "mtime_ns": mtime_ns,
-                                    "linked": False, "snapshot": mode}
+                                    "linked": False, "snapshot": mode,
+                                    "sha256": digest}
     try:
         fileio.write_bytes(
             directory / "manifest.json",
@@ -459,12 +471,20 @@ def rollback(root: Path, step: int) -> dict[str, Any]:
                 snap_stat = snapshot_file.stat()
                 # A snapshot is immutable by contract: it is an independent
                 # copy (reflink or copy2) of the pre-step bytes. If its size
-                # changed, someone tampered with the checkpoint, and it no
-                # longer holds the pre-step bytes -- refuse to restore garbage
-                # and report it instead of silently rolling back to wreckage.
+                # or SHA-256 changed, someone tampered with the checkpoint, and
+                # it no longer holds the pre-step bytes -- refuse to restore
+                # garbage and report it instead of silently rolling back to
+                # wreckage (WP-9003 verifies SHA-256, not just st_size).
                 expected_size = entry.get("size") if isinstance(entry, dict) else None
+                expected_sha = entry.get("sha256") if isinstance(entry, dict) else None
                 corrupted = (expected_size is not None
                              and snap_stat.st_size != int(expected_size))
+                if not corrupted and isinstance(expected_sha, str) \
+                        and expected_sha:
+                    try:
+                        corrupted = _file_sha256(snapshot_file) != expected_sha
+                    except OSError:
+                        corrupted = True
                 if corrupted:
                     result["skipped"].append(rel)
                     result["error"] = (

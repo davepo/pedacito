@@ -10,8 +10,11 @@ symlinks or NTFS junctions, skips ``.git/`` / ``.pedacito/`` / ignored dirs,
 and drops sensitive files via ``security.is_sensitive_path``) to detect added,
 modified and removed indexable files between two snapshots.  Changed files are
 re-chunked incrementally with ``index.reindex_file`` and upserted into the
-SQLite backing store (``index_store.IndexStore``), so a 100k-file project only
-pays AST parsing for the files that actually changed.
+SQLite backing store (``index_store.IndexStore``) in one batched transaction,
+so a 100k-file project only pays AST parsing for the files that actually
+changed.  Snapshot entries are additionally filtered through the project's
+``.gitignore`` / ``.pedacitoignore`` rules (``select.Matcher``), which the
+raw glob snapshot cannot express.
 
 Every store interaction is short-lived (``with IndexStore(root) as store:``),
 so no WAL handle is held across the debounce sleep and Windows temp-dir
@@ -80,6 +83,22 @@ class IndexWatcher:
         self._thread: threading.Thread | None = None
 
     # -- one pass ---------------------------------------------------------
+    def _filter_ignored(self, root, snap: dict[str, tuple[int, int]]
+                        ) -> dict[str, tuple[int, int]]:
+        """Drop snapshot entries excluded by the project's ignore rules
+        (``select.Matcher``: .pedacitoignore + .gitignore over the default
+        build-dir exclusions, nested ignore files honoured). Best-effort:
+        an unreadable ignore file must not stop the watch."""
+        try:
+            from .select import Matcher
+            matcher = Matcher.from_files(root)
+            return {rel: st for rel, st in snap.items()
+                    if not matcher.excluded(rel)}
+        except _WATCH_ERRORS as exc:
+            logger.debug("Could not apply ignore rules to watch snapshot: %s",
+                         exc)
+            return snap
+
     def poll_once(self, *, _snapshot=watcher.snapshot,
                   _sleep: Callable[[float], None] = time.sleep,
                   _clock: Callable[[], float] = time.monotonic,
@@ -91,6 +110,10 @@ class IndexWatcher:
         _sleep(float(self.debounce_ms) / 1000.0)
         root = self.index.root
         after = _snapshot(root, patterns=self.patterns)
+        # WP-9004: watcher.snapshot only understands fnmatch globs; honour
+        # the project's .gitignore/.pedacitoignore (and the default build-dir
+        # exclusions) so ignored files are never re-indexed or persisted.
+        after = self._filter_ignored(root, after)
         before = self._before
         self._before = after
         if before is None:
@@ -117,25 +140,20 @@ class IndexWatcher:
                 continue
 
         # Persist the changes incrementally into the SQLite backing store.
+        # WP-9004: the per-file metadata is read under the index lock (a
+        # concurrent mutation must not tear a record) and written as ONE
+        # batched transaction instead of N separate upserts.
         if added or modified or removed:
             try:
+                with self.index._lock:
+                    present = set(self.index.files)
+                    records = [self.index._record_for(rel)
+                               for rel in sorted(reindexed) if rel in present]
                 with _store_factory(root) as store:
                     for rel in removed:
                         store.remove_file(rel)
-                    for rel in reindexed:
-                        if rel not in self.index.files:
-                            continue
-                        st = index_mod.file_stat(root / rel) or [0, 0]
-                        store.upsert_file(
-                            rel,
-                            self.index.in_file(rel),
-                            file_hash=self.index.file_hashes.get(rel, ""),
-                            mtime_ns=st[0],
-                            size=st[1],
-                            imports=self.index.file_imports.get(rel, []),
-                            file_summary=self.index.file_summaries.get(rel, ""),
-                            is_reference=self.index.is_reference(rel),
-                        )
+                    if records:
+                        store.upsert_files_batch(records)
             except _WATCH_ERRORS as exc:
                 logger.debug("Could not persist watched index changes: %s", exc)
                 pass  # persistence is best-effort; the in-memory Index is updated

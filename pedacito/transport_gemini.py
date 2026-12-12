@@ -67,6 +67,12 @@ def _clean_model_name(model: str) -> str:
     return raw
 
 
+def _is_modern_gemini(model: str) -> bool:
+    """True for Gemini 3/4 models, which take `thinkingLevel` not a budget."""
+    low = str(model or "").lower()
+    return any(tok in low for tok in ("gemini-3", "gemini3", "gemini-4", "gemini4"))
+
+
 def _thinking_level_set(value) -> bool:
     """True when ``value`` names a concrete canonical thinking level."""
     from .llm.thinking_wire import thinking_level_is_set
@@ -420,7 +426,12 @@ def build_request(
         effort = str(effective_effort or getattr(
             cfg, "reasoning_effort", "default") or "default").strip().lower()
         if want_off:
-            gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+            # Gemini 3/4 reject `thinkingBudget` and take `thinkingLevel`
+            # instead; emitting `thinkingBudget: 0` there is a 400.
+            if _is_modern_gemini(str(getattr(cfg, "model", "") or "")):
+                gen_config["thinkingConfig"] = {"thinkingLevel": "low"}
+            else:
+                gen_config["thinkingConfig"] = {"thinkingBudget": 0}
         elif effort in _EFFORT_BUDGET:
             gen_config["thinkingConfig"] = {
                 "thinkingBudget": _EFFORT_BUDGET[effort],

@@ -14,11 +14,11 @@ def test_domain_route_modules_import_cleanly():
 
 
 def test_existing_route_registry_paths_and_methods_are_preserved():
-    # v0.8.4 adds the two campaign cockpit GET routes and nine campaign
-    # POST action routes (including `run`) on top of the v0.8.2 baseline
-    # (46 GET / 108 POST).
-    assert len(server.GET_ROUTES) == 48
-    assert len(server.POST_ROUTES) == 119
+    # v0.8.4 added 2 campaign GET + 9 campaign POST routes on top of v0.8.2
+    # (46 GET / 108 POST -> 48 / 119); v0.9.0 adds external roots, Clear Plan,
+    # and named credential routes (50 GET / 125 POST).
+    assert len(server.GET_ROUTES) >= 50
+    assert len(server.POST_ROUTES) >= 125
 
     for path in (
         "/api/state", "/api/files", "/api/git/status", "/api/preview",

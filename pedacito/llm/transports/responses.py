@@ -21,6 +21,8 @@ class _OpenAIResponsesTransportMixin:
         _count_call: bool = True,
         trip_circuit: bool = True,
         cost_decision=None,
+        tools=None,
+        tool_choice=None,
     ) -> str:
         """One OpenAI ``/v1/responses`` request."""
         from ... import transport_openai
@@ -40,7 +42,10 @@ class _OpenAIResponsesTransportMixin:
         openai_tools = None
         openai_tool_choice = None
         resp_schema = None
-        if native:
+        if tools is not None:
+            openai_tools = tools
+            openai_tool_choice = tool_choice if tool_choice is not None else None
+        elif native:
             openai_tools = [{"type": "function", "function": {
                 "name": "step",
                 "description": "Choose the next action for the task.",
@@ -86,6 +91,7 @@ class _OpenAIResponsesTransportMixin:
             prompt_cache_key=pkey, json_schema=resp_schema,
             effective_effort=effective_effort,
             thinking_level=thinking_level,
+            previous_response_id=self.last_response_id or None,
             model=self._routed_wire_model(cost_decision))
         service_tier = self._openai_service_tier(cost_decision)
         if service_tier:
@@ -158,6 +164,7 @@ class _OpenAIResponsesTransportMixin:
         text = self._anthropic_text(parsed, native)
         if native and self._native_ok is None and text:
             self._native_ok = True
+        self.last_tool_calls = list(parsed.get("tool_calls") or [])
         self._record_responses_state(parsed, text)
         self._account(parsed.get("usage") or {}, None, time.time() - t0,
                       prompt_est, text)

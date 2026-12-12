@@ -70,9 +70,59 @@ _SHUTDOWN_BRIDGE: Any = None
 _QT_MAIN_THREAD: threading.Thread | None = None
 
 
+_ORIG_FIND_SPEC = importlib.util.find_spec
+
+
+def _submodule_exists_without_import(module: str) -> bool:
+    """Check if dotted `pkg.sub` exists on disk without importing `pkg`."""
+    parts = module.split(".")
+    spec = importlib.util.find_spec(parts[0])
+    if spec is None:
+        return False
+    locs = list(spec.submodule_search_locations or [])
+    if not locs:
+        return False
+    cur_dirs = [Path(loc) for loc in locs]
+    for idx, part in enumerate(parts[1:], start=1):
+        is_last = idx == len(parts) - 1
+        next_dirs: list[Path] = []
+        found = False
+        for d in cur_dirs:
+            if not d.is_dir():
+                continue
+            pkg_dir = d / part
+            if pkg_dir.is_dir():
+                next_dirs.append(pkg_dir)
+                if is_last:
+                    found = True
+            if is_last:
+                if (d / f"{part}.py").is_file():
+                    found = True
+                else:
+                    try:
+                        for entry in d.iterdir():
+                            n = entry.name
+                            if n.startswith(part + ".") and n.endswith((".so", ".pyd", ".pyc")):
+                                found = True
+                                break
+                    except OSError:
+                        pass
+        if is_last:
+            return found
+        if not next_dirs:
+            return False
+        cur_dirs = next_dirs
+    return False
+
+
 def _find_spec(module: str) -> bool:
     """True when `module` is importable, without importing it."""
     try:
+        # Honor test monkeypatches of importlib.util.find_spec directly.
+        if importlib.util.find_spec is not _ORIG_FIND_SPEC:
+            return importlib.util.find_spec(module) is not None
+        if "." in module and module.split(".", 1)[0] not in sys.modules:
+            return _submodule_exists_without_import(module)
         return importlib.util.find_spec(module) is not None
     except (ImportError, ValueError, AttributeError):
         return False
@@ -174,12 +224,55 @@ def _is_devtools_action(name: Any) -> bool:
     return "inspect" in text or "viewsource" in text
 
 
+def _context_menu_parent(view: Any) -> Any:
+    """Return the top-level window for `view` so Wayland xdg_popup parenting
+    attaches QMenu to the QMainWindow rather than QWebEngineView's child widget."""
+    win_fn = getattr(view, "window", None)
+    if callable(win_fn):
+        try:
+            top = win_fn()
+            if top is not None:
+                return top
+        except Exception:
+            pass
+    return view
+
+
+def _qt_namespace() -> Any:
+    """The ``Qt`` enum namespace from an already-loaded Qt binding, else None."""
+    for pkg in ("PySide6", "PyQt6", "PyQt5"):
+        core = sys.modules.get(f"{pkg}.QtCore")
+        if core is None:
+            continue
+        qt_ns = getattr(core, "Qt", None)
+        if qt_ns is not None:
+            return qt_ns
+    return None
+
+
 def _show_edit_menu(view: Any, actions: list[Any], pos: Any = None) -> None:
     """Pop `actions` up as a native menu (QMenu when available, else the view's
     ``show_context_menu`` hook so the logic unit-tests without PySide6)."""
     qmenu_cls = _qt_menu_class()
     if qmenu_cls is not None:
-        menu = qmenu_cls(view)
+        parent = _context_menu_parent(view)
+        menu = qmenu_cls(parent)
+        qt_ns = _qt_namespace()
+        if qt_ns is not None:
+            set_flag = getattr(menu, "setWindowFlag", None)
+            popup_flag = getattr(qt_ns, "Popup", None)
+            if callable(set_flag) and popup_flag is not None:
+                try:
+                    set_flag(popup_flag, True)
+                except Exception:
+                    pass
+            set_attr = getattr(menu, "setAttribute", None)
+            del_attr = getattr(qt_ns, "WA_DeleteOnClose", None)
+            if callable(set_attr) and del_attr is not None:
+                try:
+                    set_attr(del_attr, True)
+                except Exception:
+                    pass
         for idx, act in enumerate(actions):
             if idx == 3:
                 add_sep = getattr(menu, "addSeparator", None)
@@ -187,7 +280,18 @@ def _show_edit_menu(view: Any, actions: list[Any], pos: Any = None) -> None:
                     add_sep()
             menu.addAction(act)
         global_pos = (view.mapToGlobal(pos)
-                      if callable(getattr(view, "mapToGlobal", None)) else pos)
+                      if pos is not None and callable(getattr(view, "mapToGlobal", None))
+                      else pos)
+        if global_pos is None:
+            for pkg in ("PySide6", "PyQt6", "PyQt5"):
+                gui = sys.modules.get(f"{pkg}.QtGui")
+                qcursor = getattr(gui, "QCursor", None) if gui is not None else None
+                if qcursor is not None and callable(getattr(qcursor, "pos", None)):
+                    try:
+                        global_pos = qcursor.pos()
+                    except Exception:
+                        pass
+                    break
         exec_fn = getattr(menu, "exec", None) or getattr(menu, "exec_", None)
         if callable(exec_fn):
             exec_fn(global_pos)
@@ -515,6 +619,50 @@ def _install_desktop_page(view: Any, *, debug: bool = False) -> None:
         pass
 
 
+def _ensure_loopback_url(url: str, server: Any = None) -> str:
+    """Ensure the desktop shell always loads the HTTP loopback origin rather than
+    a file:// or opaque URL that would break static ES-module CORS."""
+    raw = str(url or "").strip()
+    if raw.startswith(("http://127.0.0.1:", "http://localhost:", "http://[::1]:")):
+        return raw
+    addr = getattr(server, "server_address", None)
+    if isinstance(addr, (tuple, list)) and len(addr) >= 2 and addr[1]:
+        return f"http://127.0.0.1:{int(addr[1])}/"
+    return raw or "http://127.0.0.1/"
+
+
+def _configure_web_settings(view: Any) -> None:
+    """Configure QWebEngineSettings safely for loopback ES-module loads without
+    relaxing file:// access."""
+    try:
+        settings_fn = getattr(view, "settings", None)
+        settings = settings_fn() if callable(settings_fn) else None
+        if settings is None:
+            page_fn = getattr(view, "page", None)
+            page = page_fn() if callable(page_fn) else None
+            p_settings = getattr(page, "settings", None) if page is not None else None
+            settings = p_settings() if callable(p_settings) else None
+        if settings is None:
+            return
+        web_core = sys.modules.get("PySide6.QtWebEngineCore")
+        attr_cls = (getattr(web_core, "QWebEngineSettings", None)
+                    if web_core is not None else None)
+        web_attr = getattr(attr_cls, "WebAttribute", None) if attr_cls else None
+        if web_attr is None:
+            return
+        setter = getattr(settings, "setAttribute", None)
+        if not callable(setter):
+            return
+        remote_ok = getattr(web_attr, "LocalContentCanAccessRemoteUrls", None)
+        if remote_ok is not None:
+            setter(remote_ok, True)
+        file_ok = getattr(web_attr, "LocalContentCanAccessFileUrls", None)
+        if file_ok is not None:
+            setter(file_ok, False)
+    except Exception:
+        pass
+
+
 def _open_popout(url: str, title: str, *, debug: bool = False) -> bool:
     """Open `url` in a secondary native QWebEngineView window, or False."""
     if not _find_spec("PySide6.QtWebEngineWidgets"):
@@ -530,7 +678,8 @@ def _open_popout(url: str, title: str, *, debug: bool = False) -> bool:
         view = QWebEngineView(win)
         win.setCentralWidget(view)
         _install_desktop_page(view, debug=debug)
-        view.setUrl(QUrl(url))
+        _configure_web_settings(view)
+        view.setUrl(QUrl(_ensure_loopback_url(url)))
         _enable_native_context_menu(view, debug=debug)
         _WINDOWS.append(win)
         win.resize(1180, 820)
@@ -858,6 +1007,7 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
 
         view = QWebEngineView(window)
         _install_desktop_page(view, debug=debug)
+        _configure_web_settings(view)
         window.setCentralWidget(view)
         # Start serving before the page navigates, so the first request cannot
         # race a not-yet-running HTTP thread.
@@ -865,7 +1015,7 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
                                         name="pedacito-desktop-server",
                                         daemon=True)
         serve_thread.start()
-        view.setUrl(QUrl(url))
+        view.setUrl(QUrl(_ensure_loopback_url(url, server)))
         _enable_native_context_menu(view, debug=debug)
         _WINDOWS.append(window)
         window.resize(1180, 820)

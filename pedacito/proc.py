@@ -465,6 +465,53 @@ def _run_windows_sandboxed(command, *, cwd, timeout, idle_timeout, max_output,
     return rc, out, stopped, time.monotonic() - started
 
 
+def _is_git_command(command) -> bool:
+    """True when `command` invokes `git` (its argv[0] basename is `git` or
+    `git.exe`, including when wrapped by `bwrap` / `sandbox_linux` /
+    `sandbox-exec` before `--`), so a legitimate `git init` is exempt from
+    `.git` reaping under the guarded-path creation guard (WP-9002)."""
+    tokens: list[str] = []
+    if isinstance(command, (list, tuple)):
+        tokens = [str(x) for x in command if x is not None]
+    elif isinstance(command, str):
+        tokens = command.strip().split()
+    if not tokens:
+        return False
+    head = tokens[0]
+    head_name = Path(head).name.lower()
+    if head_name in ("git", "git.exe"):
+        return True
+    # Unwrap sandbox prefix (`bwrap ... -- git init`,
+    # `python -m pedacito.sandbox_linux ... -- git init`,
+    # `sandbox-exec -p <profile> git init`).
+    if "--" in tokens and (
+            head_name in ("bwrap", "sandbox-exec")
+            or "pedacito.sandbox_linux" in tokens):
+        idx = tokens.index("--")
+        if idx + 1 < len(tokens):
+            return Path(tokens[idx + 1]).name.lower() in ("git", "git.exe")
+    if head_name == "sandbox-exec" and len(tokens) >= 4 and tokens[1] in ("-p", "-f"):
+        return Path(tokens[3]).name.lower() in ("git", "git.exe")
+    return False
+
+
+def _guarded_reap_notice(root, missing_before, git_command, out: str) -> str:
+    """Remove any `GUARDED` path a workspace-write command planted and append a
+    notice naming them (WP-9002). Returns the (possibly extended) output."""
+    if missing_before is None:
+        return out
+    from . import sandbox
+    planted = sandbox.reap_planted_guarded(
+        root, missing_before, git_command=git_command)
+    if not planted:
+        return out
+    notice = ("[sandbox] blocked creation of guarded path(s): "
+              + ", ".join(planted))
+    if out:
+        return out + "\n" + notice
+    return notice
+
+
 def run(command, *, cwd, timeout: float | None = None,
         idle_timeout: float = 0, shell: bool = False,
         max_output: int = 8000, env: dict | None = None,
@@ -511,8 +558,18 @@ def run(command, *, cwd, timeout: float | None = None,
     timeout, refusal = clamp_timeout(timeout, _run_deadline())
     if refusal:
         return None, refusal, "cancelled", 0.0
+    # WP-9002 guarded-path creation guard: a workspace-write command must not
+    # plant guard rails (`.git`, `.pedacito`, project config) that did not
+    # already exist. Record what is absent, then reap anything the command
+    # plants afterwards (`git init` is exempt for `.git`).
+    missing_before = None
+    git_command = False
+    if sandbox_mode == "workspace-write":
+        from . import sandbox
+        missing_before = sandbox.snapshot_missing_guarded(cwd)
+        git_command = _is_git_command(command)
     if windows_sandbox and os.name == "nt":
-        return _run_windows_sandboxed(
+        rc, out, stopped, elapsed = _run_windows_sandboxed(
             command, cwd=cwd, timeout=timeout, idle_timeout=idle_timeout,
             max_output=max_output, env=env, stdin_text=stdin_text,
             cancel_event=cancel_event, writable_dirs=writable_dirs,
@@ -520,6 +577,8 @@ def run(command, *, cwd, timeout: float | None = None,
             extra_rw_paths=tuple(Path(p) for p in (sandbox_extra_rw or ())
                                  if p is not None),
             allowed_loopback_ports=tuple(sandbox_loopback_ports or ()))
+        out = _guarded_reap_notice(cwd, missing_before, git_command, out)
+        return rc, out, stopped, elapsed
     timeout = float(timeout or 0)
     idle_timeout = float(idle_timeout or 0)
     cap = max(200, int(max_output or 8000))
@@ -651,4 +710,5 @@ def run(command, *, cwd, timeout: float | None = None,
         text = (text + "\n[... output truncated: middle omitted; kept the "
                 f"first {head_cap} and last {tail_cap} chars ...]\n"
                 + tail_text)
+    text = _guarded_reap_notice(cwd, missing_before, git_command, text)
     return rc, text, stopped, time.monotonic() - started

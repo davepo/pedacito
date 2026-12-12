@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import sys
 import time
@@ -110,16 +111,50 @@ class _LocalTransportMixin:
             _close(r)
 
     def _kv_persist_enabled(self) -> bool:
-        """Whether persistent slot KV-cache save/restore applies to this client."""
-        return (bool(getattr(self.cfg, "kv_cache_persist", False))
-                and _is_local_server(self.cfg))
+        """Whether persistent slot KV-cache save/restore applies to this client.
+
+        The ``/slots`` save/restore API is llama.cpp-specific: identified
+        non-llama.cpp runtimes (Ollama, LM Studio, vLLM, MLX, Lemonade, ...)
+        are never probed. A generic/unknown local endpoint is assumed to be
+        llama.cpp (the reference server for this API); the once-per-cold-prefix
+        restore guard bounds any mistaken probe to a single request.
+        """
+        if not bool(getattr(self.cfg, "kv_cache_persist", False)):
+            return False
+        if not _is_local_server(self.cfg):
+            return False
+        kind = str(getattr(self.cfg, "server_kind", "") or "").strip().lower()
+        if not kind:
+            try:
+                from ... import servers
+                kind = str(servers._kind_for(
+                    "", str(getattr(self.cfg, "provider", "") or ""),
+                    str(getattr(self.cfg, "base_url", "") or "")) or "").lower()
+            except Exception:
+                kind = ""
+        return kind in ("", "custom", "local", "llama-server", "llamacpp",
+                        "llama.cpp", "llama-cpp")
+
+    def _slot_prefix_sha(self, messages: list[dict]) -> str:
+        """Model-scoped canonical prefix digest for slot cache files.
+
+        Two models sharing the same ``messages[:2]`` prefix must never restore
+        each other's KV files, so the model id is mixed into the digest while
+        the on-disk filename stays the safe pure-hex ``<sha[:16]>.bin``.
+        """
+        from ... import kv_persist
+        return kv_persist.model_scoped_prefix_sha(
+            kv_persist.prefix_hash(messages),
+            str(getattr(self.cfg, "model", "") or ""))
 
     def _slot_cache_restore(self, messages: list[dict]) -> None:
         """Best-effort restore of a saved llama.cpp slot KV cache (opt-in).
 
-        No-op unless `kv_cache_persist` is on and the endpoint is local; the
-        HTTP call is time-boxed and a server without the slot API is silently
-        skipped. Never mutates `messages` and never raises.
+        No-op unless `kv_cache_persist` is on and the endpoint is a llama.cpp
+        local server; the HTTP call is time-boxed and a server without the
+        slot API is silently skipped. Restores at most once per cold prefix
+        per client: on Turn 2+ the slot is already warm in VRAM and a stale
+        disk restore would clobber it. Never mutates `messages`, never raises.
         """
         if not self._kv_persist_enabled():
             return
@@ -127,10 +162,18 @@ class _LocalTransportMixin:
             return
         try:
             from ... import kv_persist
+            sha = self._slot_prefix_sha(messages)
+            seen = getattr(self, "_kv_restored_prefixes", None)
+            if seen is None:
+                seen = set()
+                self._kv_restored_prefixes = seen
+            if sha in seen:
+                return
+            seen.add(sha)
             kv_persist.restore_slot_cache(
                 self.cfg.base_url, backend="llamacpp",
                 model_id=str(getattr(self.cfg, "model", "") or ""),
-                prefix_sha=kv_persist.prefix_hash(messages),
+                prefix_sha=sha,
                 headers=self.headers, timeout=5.0)
         except Exception:
             pass
@@ -146,7 +189,7 @@ class _LocalTransportMixin:
             kv_persist.save_slot_cache(
                 self.cfg.base_url, backend="llamacpp",
                 model_id=str(getattr(self.cfg, "model", "") or ""),
-                prefix_sha=kv_persist.prefix_hash(messages),
+                prefix_sha=self._slot_prefix_sha(messages),
                 headers=self.headers, timeout=5.0)
         except Exception:
             pass
@@ -488,6 +531,10 @@ class _LocalTransportMixin:
     def warmup(self) -> None:
         """Load the model with one tiny generation before real work begins, so
         a load failure or model-switch wait surfaces once, up front."""
+        # E-09: hosted APIs never load local VRAM weights -- warmup is pure
+        # latency plus a billed round-trip. Skip it entirely.
+        if not _is_local_server(self.cfg):
+            return
         state = self.loaded_models()
         if state is not None:
             resident = [m for m, st in state.items() if st == "loaded"]
@@ -550,9 +597,41 @@ class _LocalTransportMixin:
         # the switch answer immediately; the rest still have room to finish).
         always = _always_thinks(_model_name(self.cfg))
         warmup_tokens = (2048 if always else 512 if self.local_moe else 32)
-        self.chat([{"role": "system", "content": "You are a terse assistant."},
-                   {"role": "user", "content": "Reply with the single word: ok"}],
-                  max_tokens=warmup_tokens, disable_thinking=True)
+        # B-02: detach all stream/call callbacks + echo during warmup so "ok"
+        # never leaks into chat, terminal, or events.jsonl, and snapshot/restore
+        # stats and last-* telemetry so warmup never pollutes turn metrics.
+        prev_cb = self.stream_callback
+        prev_echo = self.echo_stream
+        prev_on_stream = getattr(self, "on_stream", None)
+        prev_on_stream_ev = getattr(self, "on_stream_event", None)
+        prev_on_call = getattr(self, "on_call", None)
+        prev_stats = copy.deepcopy(dict(self.stats))
+        prev_last = {k: getattr(self, k, None) for k in (
+            "last_prompt_tokens", "last_completion_tokens", "last_total_tokens",
+            "last_reasoning_tokens", "last_elapsed_s", "last_tok_per_s",
+            "last_ttft_s", "last_prefill_tok_per_s", "last_decode_tok_per_s",
+            "last_timings", "last_cache_hit_at")}
+        self.stream_callback = None
+        self.echo_stream = False
+        self.on_stream = None
+        if hasattr(self, "on_stream_event"):
+            self.on_stream_event = None
+        self.on_call = None
+        try:
+            self.chat([{"role": "system", "content": "You are a terse assistant."},
+                       {"role": "user", "content": "Reply with the single word: ok"}],
+                      max_tokens=warmup_tokens, disable_thinking=True)
+        finally:
+            self.stream_callback = prev_cb
+            self.echo_stream = prev_echo
+            self.on_stream = prev_on_stream
+            if hasattr(self, "on_stream_event"):
+                self.on_stream_event = prev_on_stream_ev
+            self.on_call = prev_on_call
+            self.stats.clear()
+            self.stats.update(prev_stats)
+            for k, v in prev_last.items():
+                setattr(self, k, v)
         took = time.time() - t0
         if took > 5:
             print(f"[model ready after {took:.0f}s]", file=sys.stderr)
@@ -728,8 +807,18 @@ class _LocalTransportMixin:
                             "GEMINI_API_KEY (or api_key_env), or api_key in "
                             "the profile; it is sent as x-goog-api-key.")
                 else:
-                    hint = ("\n  - The server rejected the credentials: check "
-                            "api_key in your config (`pedacito config --check`).")
+                    env = str(getattr(self.cfg, "api_key_env", "") or "").strip()
+                    if env:
+                        hint = ("\n  - The server rejected the credentials: "
+                                f"api_key_env = \"{env}\" is set, so make sure "
+                                f"that environment variable holds a valid key "
+                                f"(export {env}=...), or store it with "
+                                "`pdc config --keys`.")
+                    else:
+                        hint = ("\n  - The server rejected the credentials: "
+                                "set api_key_env in the profile, or store the "
+                                "key in the OS keyring with `pdc config "
+                                "--keys`.")
             raise LLMError(f"Server returned {status}: {body}{hint}") from e
         except requests.exceptions.Timeout as e:
             self._emit_event("timeout", timeout_s=15.0,
@@ -738,6 +827,15 @@ class _LocalTransportMixin:
                 f"The server at {self.cfg.base_url} did not answer within "
                 "15s while listing models. A local model may still be "
                 "loading; try again shortly.") from e
+        except ValueError as e:
+            # The server answered but with something that is not JSON (an HTML
+            # error page, a proxy login screen). That is not an unreachable
+            # server, so do not send the user to check the port.
+            raise LLMError(
+                f"The server at {self.cfg.base_url} answered, but not with "
+                "JSON while listing models (an HTML error page or proxy "
+                "response is likely). Check base_url and the server logs; "
+                "`pedacito doctor` probes the endpoint and model.") from e
         except Exception as e:
             raise LLMError(
                 CONNECT_HELP.format(url=self.cfg.base_url) + "\n"

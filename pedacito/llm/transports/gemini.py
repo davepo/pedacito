@@ -19,7 +19,8 @@ class _GeminiTransportMixin:
                           cancel_event=None, on_stream=None,
                           _count_call: bool = True,
                           trip_circuit: bool = True,
-                          cost_decision=None) -> str:
+                          cost_decision=None, tools=None,
+                          tool_choice=None) -> str:
         """One native Google Gemini ``/v1beta`` request."""
         from ... import transport_gemini
 
@@ -36,7 +37,10 @@ class _GeminiTransportMixin:
         openai_tool_choice = None
         resp_mime = None
         resp_schema = None
-        if native:
+        if tools is not None:
+            openai_tools = tools
+            openai_tool_choice = tool_choice if tool_choice is not None else None
+        elif native:
             openai_tools = [{"type": "function", "function": {
                 "name": "step",
                 "description": "Choose the next action for the task.",
@@ -139,9 +143,11 @@ class _GeminiTransportMixin:
         text = self._anthropic_text(parsed, native)
         if native and self._native_ok is None and text:
             self._native_ok = True
+        self.last_tool_calls = list(parsed.get("tool_calls") or [])
         self._record_reasoning(text, "gemini",
                                parsed.get("reasoning_items"),
-                               parsed.get("reasoning") or "")
+                               parsed.get("reasoning") or "",
+                               tool_calls=parsed.get("tool_calls"))
         self._account(parsed.get("usage") or {}, None, time.time() - t0,
                       prompt_est, text)
         return text

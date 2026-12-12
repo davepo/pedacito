@@ -1,6 +1,7 @@
 """Shared native-stream / response helpers used by several transports."""
 from __future__ import annotations
 
+import json
 import sys
 import time
 
@@ -8,6 +9,51 @@ from ..diagnostics import _close
 from ..errors import LLMError, RunCancelledError, _Transient
 from ..streaming import _STREAM_LIVE_BUFFER
 from ..tokens import CHARS_PER_TOKEN, _content_plain_text
+
+
+def _normalize_tool_args(args) -> str:
+    """A canonical string for one tool-call's arguments, across shapes."""
+    if args is None:
+        return ""
+    if isinstance(args, str):
+        try:
+            return json.dumps(json.loads(args), sort_keys=True)
+        except (TypeError, ValueError):
+            return args
+    try:
+        return json.dumps(args, sort_keys=True)
+    except (TypeError, ValueError):
+        return str(args)
+
+
+def _turn_key(content, tool_calls) -> str:
+    """A stable key for one assistant turn's opaque reasoning.
+
+    Plain text (when present) is the key, so a tool-call turn whose visible
+    content is empty falls back to a tool-call digest instead of failing to
+    match (ARCH-12): the reasoning of a pure tool-call turn is re-attached on
+    the next request by matching tool-call ids/names/arguments.
+    """
+    plain = _content_plain_text(content or "")
+    if plain:
+        return plain
+    parts = []
+    for c in tool_calls or []:
+        if not isinstance(c, dict):
+            continue
+        fn = c.get("function") if isinstance(c.get("function"), dict) else c
+        name = str(fn.get("name") or c.get("name") or "")
+        args = _normalize_tool_args(
+            fn.get("arguments")
+            if fn.get("arguments") is not None else c.get("arguments_json"))
+        cid = str(c.get("id") or "")
+        parts.append([cid, name, args])
+    if not parts:
+        return ""
+    try:
+        return "__calls__" + json.dumps(sorted(parts), sort_keys=True)
+    except (TypeError, ValueError):
+        return "__calls__" + repr(parts)
 
 
 class _BaseTransportMixin:
@@ -26,6 +72,7 @@ class _BaseTransportMixin:
         pending_reasoning: list[str] = []
         pending_content: list[str] = []
         chunks = 0
+        counted_chars = 0
         started = time.monotonic()
         last_emit = started
         cancelled = False
@@ -39,7 +86,9 @@ class _BaseTransportMixin:
             now = time.monotonic()
             elapsed = max(now - (self.first_token_at or started), 0.001)
             cpt = self.chars_per_token or CHARS_PER_TOKEN
-            tokens = int((len(rtext) + len(ctext)) / cpt) if not final else \
+            # Cumulative tokens since the FIRST token (not the 0.1s delta), so
+            # `tokens_so_far` and `tok_per_sec` are honest live counters.
+            tokens = int(counted_chars / cpt) if not final else \
                 int(self.last_completion_tokens or 0)
             if not tokens:
                 tokens = 1
@@ -66,11 +115,12 @@ class _BaseTransportMixin:
             }, callback=on_stream)
 
         def on_text(delta: str) -> None:
-            nonlocal chunks
+            nonlocal chunks, counted_chars
             if self.first_token_at is None:
                 self.first_token_at = time.monotonic()
             out_parts.append(delta)
             pending_content.append(delta)
+            counted_chars += len(delta)
             if sink is not None:
                 try:
                     sink(delta)
@@ -86,11 +136,12 @@ class _BaseTransportMixin:
                 emit()
 
         def on_reasoning(delta: str) -> None:
-            nonlocal chunks
+            nonlocal chunks, counted_chars
             if self.first_token_at is None:
                 self.first_token_at = time.monotonic()
             reasoning_parts.append(delta)
             pending_reasoning.append(delta)
+            counted_chars += len(delta)
             chunks += 1
             now = time.monotonic()
             if chunks >= 15 or (pending_reasoning or pending_content) \
@@ -203,7 +254,7 @@ class _BaseTransportMixin:
                     and not msg.get("reasoning_items")
                     and not msg.get("encrypted_reasoning")
                     and not msg.get("reasoning_content")):
-                key = _content_plain_text(msg.get("content") or "")
+                key = _turn_key(msg.get("content"), msg.get("tool_calls"))
                 entry = self._reasoning_by_text.get(key) if key else None
                 if entry is not None and (not transport
                                           or entry.get("transport") == transport):
@@ -231,12 +282,17 @@ class _BaseTransportMixin:
 
     def _record_reasoning(self, text: str, transport: str,
                           items: list[dict] | None,
-                          reasoning_text: str = "") -> None:
-        """Remember the opaque reasoning from one assistant turn (bounded)."""
+                          reasoning_text: str = "",
+                          tool_calls=None) -> None:
+        """Remember the opaque reasoning from one assistant turn (bounded).
+
+        Keyed by the turn's visible text, or (for a pure tool-call turn whose
+        content is empty) by its tool-call digest, so the signed thinking
+        blocks survive the next tool turn (ARCH-12)."""
         opaque = [dict(item) for item in (items or ())
                   if isinstance(item, dict)]
         self.last_reasoning_items = opaque
-        key = _content_plain_text(text or "")
+        key = _turn_key(text, tool_calls)
         if not key:
             return
         self._reasoning_by_text[key] = {
@@ -257,7 +313,7 @@ class _BaseTransportMixin:
         self.last_response_id = str(parsed.get("id") or "")
         self._record_reasoning(
             text, "openai-responses", parsed.get("reasoning_items"),
-            parsed.get("reasoning") or "")
+            parsed.get("reasoning") or "", tool_calls=parsed.get("tool_calls"))
 
     @staticmethod
     def _response_content_type(response) -> str:

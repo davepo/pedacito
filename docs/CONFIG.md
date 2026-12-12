@@ -1368,6 +1368,45 @@ Local servers are never throttled by these settings.
 |---|---|---|---|
 | `unified_chat_default_mode` | `"auto-route"` | `"auto-route"`, `"ask"`, `"task"`, `"auto"`, `"plan"` | Starting mode of the unified chat composer. `auto-route` lets the intent router choose per message; any other value pins the mode until you change it. |
 
+## v0.9.0 settings
+
+Version 0.9.0 adds seven settings. All of them are local preferences; none is
+trust-gated. The defaults below are the built-in values, and every key appears in
+`pedacito config --reference` and the Settings GUI.
+
+### Persona Packs (`persona_pack`, `picard_mode`)
+
+| Key | Default | Allowed values | What it does |
+|---|---|---|---|
+| `persona_pack` | `"default"` | `"default"`, `"the_captain"`, `"the_maverick"`, `"the_fixer"`, `"the_atelier"`, `"the_alchemist"`, or a user pack id under `~/.config/pedacito/personas/` | Stylistic, data-driven Persona Pack. Customizes GUI/TUI/CLI action labels, briefing/debrief headers, permission cues, and a razor-thin `<40`-token prompt nudge. Strictly stylistic: a pack can never change permissions, sandbox, `allow_shell`, `auto_route_allow_hosted`, or verification rules. |
+| `picard_mode` | `false` | `true`, `false` | Backwards-compatible alias: `true` maps to `persona_pack = "the_captain"`. |
+
+Pack ids are validated against `^[a-z0-9_-]{1,48}$`. User-authored packs load only
+from `<user config>/personas/` — never from an untrusted repo `.pedacito/`
+directory — and any field that tries to alter permissions or sandbox is stripped.
+See [Personas](USAGE.md#personas).
+
+### Named credentials (`credentials`, `api_key_ref`, `billing_mode`)
+
+| Key | Default | Allowed values | What it does |
+|---|---|---|---|
+| `credentials` | `{}` | a user-only table `[credentials.<id>]` | Named provider credential slots. Each entry carries `provider`, `label`, `api_key_env` or `api_key_keyring`, and `billing_mode`. Stripped from project `.pedacito.toml` files, and the keyring value is read at call time (never copied into config). |
+| `api_key_ref` | `""` | `""`, or `<provider>:<id>` such as `deepseek:coding_plan` / `deepseek:payg` | Selects which credential slot the active provider uses. Resolved into `api_key_env` / `api_key_keyring` and `billing_mode`, so multi-key PAYG/coding-plan rotation needs no config rewrite. |
+| `billing_mode` | `"payg"` | `"payg"`, `"token_plan"`, `"coding_plan"`, `"free"` | Billing mode of the active credential. `payg` is metered USD spend; `coding_plan` is $0 marginal spend (flat-rate coding plan). Feeds the rate-limit scope and cost telemetry. |
+
+### Auto micro-calibration and prefill budget (`auto_micro_calibrate`, `max_prefill_seconds`)
+
+| Key | Default | Allowed values | What it does |
+|---|---|---|---|
+| `auto_micro_calibrate` | `true` | `true`, `false` | Run the fast Tier-0 micro-calibration probe (~5–10 s) the first time an uncalibrated local model is used, measuring prefill/decode speed, KV-cache geometry and tool/edit compatibility so the speed/prefill footer and budget math start honest. |
+| `max_prefill_seconds` | `0.0` | `0.0` or a positive number | Target maximum prompt-prefill latency (seconds) for local models. Caps `flat_map_token_budget` and `max_gathered_chars` using the card's measured prefill tok/s. `0.0` disables the cap. |
+
+### Execution mode (`execution_mode`)
+
+| Key | Default | Allowed values | What it does |
+|---|---|---|---|
+| `execution_mode` | `auto` | `auto`, `interleaved`, `two_phase` | Selects the task engine. `auto` resolves per model: `interleaved` for hosted APIs, local-MoE servers and calibrated large local models whose card chose native tool calls; `two_phase` for tiny/small/medium and uncalibrated local models. `interleaved` forces the agentic read/edit/test loop; `two_phase` forces gather-then-answer. |
+
 ## Optional CPU semantic router (`semantic_router_*`)
 
 Unified chat picks a route (`ask`, `task`, `auto` or `plan`) and delegation picks a
@@ -1548,7 +1587,8 @@ config --reference` prints the annotated template. Key settings:
 | `check_for_updates` | true | Quiet PyPI release check at startup: one anonymous GET (2 s timeout, cached 24 h beside the user config), a dismissible GUI banner with streamed upgrade + Restart, `pedacito update [--run]`, TUI `/update`. `false` = zero network calls and zero upgrade subprocesses everywhere. See [Upgrading](INSTALLATION.md#upgrading). |
 | `update_channel` | `"stable"` | Which PyPI releases count as "latest": `"stable"` ignores pre/dev/rc/alpha/beta tags; `"any"` includes them. `PEDACITO_UPDATE_CHANNEL` overrides it like any other setting. See [Upgrading](INSTALLATION.md#upgrading). |
 | `show_update_reminder` | true | Show a concise 1-line active-development reminder on interactive TUI/chat exit (never in `--headless`, `--json`, `rpc`, `acp` or non-TTY pipes) and a subtle dismissible notice in the GUI reminding you to run `pedacito update` regularly. `false` opts out. |
-| `picard_mode` | false | Cosmetic Captain Picard Mode: relabels GUI/TUI submit, OK, Save, Apply, Run, and Commit buttons to `'Make it so.'` (with the original label preserved in the button tooltip); TUI `/picard [on\|off]` toggles it live. |
+| `persona_pack` | `"default"` | Stylistic Persona Pack (`"default"`, `"the_captain"`, `"the_maverick"`, `"the_fixer"`, `"the_atelier"`, `"the_alchemist"`, or a user pack id under `~/.config/pedacito/personas/`). Customizes GUI/TUI action labels, briefings, debriefs, and a concise `<40`-token prompt tone without altering permissions, sandboxing, or verification; TUI `/persona [id\|list\|default]` and `--persona-pack` set it live. |
+| `picard_mode` | false | Backwards-compatible alias for `persona_pack = "the_captain"` (TUI `/picard [on\|off]` maps to `/persona the_captain` / `/persona default`). |
 | `screen_reader_mode` | false | Screen-reader TUI: linear plain-text output with `[STATUS]`, `[TOOL]`, `[DIFF]` and `[PERMISSION]` lines, no full-screen frame, no cursor movement, box drawing or spinners; `NO_COLOR` is honored. Also enabled by `ACCESSIBLE=1` or `PEDACITO_SCREEN_READER=1`, by `pdc tui --screen-reader`, and toggled in the TUI with `/a11y [on\|off\|status]`. |
 | `log_events` / `keep_events` | true / 20 | Local JSONL telemetry under `.pedacito/events/`. |
 | `otel_enabled` | false | Opt in to asynchronous, scrubbed OTLP/HTTP trace export. Off by default; a project config can enable this network sink only after `pedacito trust`. |
@@ -1561,7 +1601,7 @@ config --reference` prints the annotated template. Key settings:
 | `plan_threshold` / `max_replans` | 0 / 1 | Auto-plan tasks naming this many files or requirements; tasks naming 5+ files auto-plan even at 0 unless this is set explicitly (`--plan` forces one task, `--no-plan` opts out); planner revisions after a failed step. |
 | `allow_steering` | true | Deliver lines typed mid-task to the model in `chat`. |
 | `tool_mode` | `grammar` | `native` sends lookup steps through the model's tool-call channel; `plain` (v0.3.3) sends them as short plain words (`read app.py 1 40`), which suits small models that stumble on JSON; `calibrate` A/B-tests the formats and keeps the one that scores better. Valid values: `grammar`, `native`, `plain`. |
-| `execution_mode` | `two_phase` | The task engine: `two_phase` (gather then answer), `interleaved` (one agentic read/edit/test conversation) or `auto` (interleaved for hosted APIs, local-MoE servers and calibrated large local models whose card chose native tool calls; `two_phase` for tiny/small/medium and uncalibrated local models). `--execution-mode` overrides it per run; the TUI's `/mode` switches it live. |
+| `execution_mode` | `auto` | The task engine: `auto` (the default) picks `interleaved` (one agentic read/edit/test conversation) for hosted APIs, local-MoE servers and calibrated large local models whose card chose native tool calls, and `two_phase` (gather then answer) for tiny/small/medium and uncalibrated local models. Pin `interleaved` or `two_phase` to override the choice. `--execution-mode` overrides it per run; the TUI's `/mode` switches it live. |
 | `step_reasoning_first` | true | `true` puts `reasoning` before the action in each lookup step (the model says what it needs, then picks); unset lets the model card decide. `calibrate` measures both orders with the same adopt-only-if-0.1-better rule as `tool_mode`. |
 | `fewshot_steps` | unset | `true` shows three worked steps from your project (grep a symbol, read it, done) once in the first user turn, even under grammar or native tool calls; unset lets the model card decide. About 70 extra prompt tokens on every lookup call (the server caches them after the first, but a prompt-token count such as `eval`'s still includes them on each call). `calibrate` adopts it only if it picks the right action 0.1 more often with no loss of well-formed steps. |
 | `edit_plan_brief` | true | The edit brief asks for 1-3 plan lines before the blocks (file, lines or symbol, why) and no other text between or inside blocks. A prompt override (`edit_format.md`, `answer.md`) bypasses it. |
@@ -1767,5 +1807,10 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `allow_package_codemods` | `false` | Allow package codemods, under the same rules as `allow_package_hooks`. |
 | `package_registries` | `[]` | Static registry indexes that `pdc pkg search` and `pdc pkg install` read, in order. See [Package registries](#package-registries-package_registries). |
 | `safe_mode` | `false` | Runtime-only read-only switch set by `--safe-mode`. A config file or a `PEDACITO_*` variable cannot set it. See [Safe mode](#safe-mode-safe_mode---safe-mode). |
+| `api_key_ref` | `""` | Named credential slot in user-level `[credentials.<id>]` (e.g. `deepseek:coding_plan` or `deepseek:payg`). Resolved into `api_key_env` / `api_key_keyring` and `billing_mode`. |
+| `billing_mode` | `"payg"` | Billing mode of the active credential: `payg` (metered USD spend), `token_plan`, `coding_plan` ($0 marginal spend telemetry), or `free`. |
+| `credentials` | `{}` | User-only table of named provider credentials (`[credentials.<id>]` with `provider`, `label`, `api_key_env` or `api_key_keyring`, and `billing_mode`). Stripped from project `.pedacito.toml` files. |
+| `auto_micro_calibrate` | `true` | Automatically run the fast Tier-0 micro-calibration probe (~5-10s) on first use of an uncalibrated local model to measure prefill/decode speed, KV cache, and tool/edit compatibility. |
+| `max_prefill_seconds` | `0.0` | Optional target maximum prompt-prefill latency (in seconds) for local models; caps `flat_map_token_budget` and `max_gathered_chars` using the card's measured prefill tok/s (`0.0` disables). |
 
 </details>

@@ -109,6 +109,164 @@ def _cmd_debug_report(args) -> int:
     return 0
 
 
+def _cmd_evolve(args) -> int:
+    """`pedacito evolve run|status|frontier|inspect|promote` (WP-9021).
+
+    Offline-safe harness evolution: archive every candidate to
+    `.pedacito/evolve/<run_id>/`, promote only on a `min_delta` clearance, and
+    track a Pareto frontier of accuracy vs. context/token footprint.
+    Security-locked files (sandbox/policy/secret/taint/recovery/auth) can never
+    be mutated."""
+    from .. import evolve as evolve_mod
+
+    root = _root(args)
+    action = getattr(args, "evolve_action", "status") or "status"
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "run":
+        cfg = evolve_mod.EvolutionConfig(
+            track=str(getattr(args, "track", "retrieval") or "retrieval"),
+            max_iterations=int(getattr(args, "iterations", 5) or 5),
+            population_size=int(getattr(args, "population", 1) or 1),
+            min_delta=float(getattr(args, "min_delta", 0.02) or 0.02),
+        )
+        try:
+            result = evolve_mod.run_evolution(
+                root, cfg=cfg, dry_run=bool(getattr(args, "dry_run", False)))
+        except evolve_mod.EvolutionError as exc:
+            print(f"evolve: {exc}", file=sys.stderr)
+            return 2
+        if as_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2,
+                             default=str))
+        else:
+            print(evolve_mod.render_run_summary(result))
+        return 0
+
+    # Every read/inspect action is offline and needs no model or config.
+    archive = evolve_mod.EvolutionArchive(root, run_id=getattr(args, "run_id", None))
+    if archive.run_id is None:
+        archive.run_id = archive.latest_run_id()
+
+    def _need_run() -> bool:
+        if archive.run_id is not None:
+            return True
+        detail = "no evolution run yet; run `pdc evolve run` first"
+        if as_json:
+            print(json.dumps({"ok": False, "detail": detail}))
+        else:
+            print(detail, file=sys.stderr)
+        return False
+
+    if action == "status":
+        if not _need_run():
+            return 1
+        candidates = archive.list_candidates()
+        if as_json:
+            print(json.dumps({"ok": True, "run_id": archive.run_id,
+                              "candidates": candidates},
+                             ensure_ascii=False, indent=2))
+        else:
+            print(f"evolve run {archive.run_id}")
+            for meta in candidates:
+                print(f"  {meta['candidate_id']:<22} "
+                      f"{meta.get('mechanism', ''):<16} {meta.get('status')}")
+        return 0
+
+    if action == "frontier":
+        if not _need_run():
+            return 1
+        frontier = archive.frontier()
+        if as_json:
+            print(json.dumps({"ok": True, "run_id": archive.run_id,
+                              "frontier": frontier},
+                             ensure_ascii=False, indent=2, default=str))
+        else:
+            print(f"evolve frontier {archive.run_id}")
+            for c in frontier:
+                acc = c.get("accuracy")
+                acc_txt = f"{acc:.3f}" if isinstance(acc, (int, float)) else "n/a"
+                cost = c.get("cost")
+                cost_txt = f"{cost:.1f}" if isinstance(cost, (int, float)) else "n/a"
+                print(f"  {c.get('candidate_id'):<22} "
+                      f"{c.get('mechanism', ''):<16} acc={acc_txt} "
+                      f"tokens={cost_txt}")
+        return 0
+
+    if action == "inspect":
+        if not _need_run():
+            return 1
+        candidate_id = getattr(args, "candidate_id", None)
+        if not candidate_id:
+            print("evolve inspect needs a candidate id", file=sys.stderr)
+            return 2
+        try:
+            cand = archive.load_candidate(candidate_id)
+        except evolve_mod.EvolutionError as exc:
+            print(f"evolve: {exc}", file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(cand, ensure_ascii=False, indent=2, default=str))
+        else:
+            meta = cand["meta"]
+            print(f"candidate {candidate_id}  ({meta.get('status')})")
+            print(f"  parent:    {meta.get('parent_id')}")
+            print(f"  track:     {meta.get('track')}")
+            print(f"  mechanism: {meta.get('mechanism')}")
+            print(f"  changed:   {', '.join(meta.get('changed_files') or [])}")
+            scores = cand.get("scores") or {}
+            if scores:
+                print(f"  accuracy:  {_evolve_score(scores, 'pooled_criterion_pass_rate')}")
+                print(f"  llm_calls: {scores.get('llm_calls', 0)}")
+            if cand.get("diff"):
+                print("  diff:")
+                print("\n".join("    " + ln for ln in
+                                cand["diff"].rstrip("\n").splitlines()))
+        return 0
+
+    if action == "promote":
+        if not _need_run():
+            return 1
+        candidate_id = getattr(args, "candidate_id", None)
+        if not candidate_id:
+            print("evolve promote needs a candidate id", file=sys.stderr)
+            return 2
+        result = evolve_mod.promote_candidate(
+            root, archive.run_id, candidate_id,
+            dry_run=not bool(getattr(args, "apply", False)))
+        if as_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2,
+                             default=str))
+            return 0 if result.get("ok") else 1
+        if not result.get("ok"):
+            print(f"evolve promote refused: {result.get('reason')}",
+                  file=sys.stderr)
+            return 1
+        if result.get("dry_run"):
+            print(f"would promote {candidate_id} (dry run):")
+            for rel in result.get("changed_files") or []:
+                print(f"  {rel}")
+            if result.get("diff"):
+                print(result["diff"], end="")
+        else:
+            print(f"promoted {candidate_id}:")
+            for rel in result.get("changed_files") or []:
+                print(f"  {rel}")
+        return 0
+
+    print(f"unknown evolve action: {action}", file=sys.stderr)
+    return 2
+
+
+def _evolve_score(scores, key):
+    value = scores.get(key)
+    if isinstance(value, dict):
+        value = value.get("rate", value.get("score"))
+    if isinstance(value, (int, float)):
+        return f"{value:.3f}"
+    return "n/a"
+
+
 def _cmd_redteam(args) -> int:
     """`pedacito redteam`: run the prompt-injection corpus (deterministic by
     default, fully offline) and report a score. Exit 0 pass, 1 failure."""
@@ -373,6 +531,317 @@ def _cmd_setup(args) -> int:
     return 0 if res.get("ok") else (2 if res.get("refused") else 1)
 
 
+# ---------------------------------------------------------------------------
+# `pdc init`: one-command repository onboarding (WP-9014 / CLI-01)
+# ---------------------------------------------------------------------------
+
+_LANGUAGE_BY_EXT = {
+    ".py": "Python", ".pyi": "Python", ".js": "JavaScript", ".jsx":
+    "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript", ".ts":
+    "TypeScript", ".tsx": "TypeScript", ".go": "Go", ".rs": "Rust",
+    ".java": "Java", ".kt": "Kotlin", ".kts": "Kotlin", ".cs": "C#",
+    ".rb": "Ruby", ".php": "PHP", ".swift": "Swift", ".c": "C", ".h": "C",
+    ".cc": "C++", ".cpp": "C++", ".hpp": "C++", ".m": "Objective-C",
+    ".mm": "Objective-C++", ".scala": "Scala", ".sh": "Shell",
+    ".bash": "Shell", ".ps1": "PowerShell", ".lua": "Lua", ".dart": "Dart",
+    ".ex": "Elixir", ".exs": "Elixir", ".zig": "Zig", ".hs": "Haskell",
+    ".sql": "SQL", ".html": "HTML", ".css": "CSS", ".scss": "CSS",
+}
+_INIT_SKIP_DIRS = {
+    ".git", ".hg", ".svn", ".pedacito", "__pycache__", ".venv", "venv",
+    "env", "node_modules", "dist", "build", "target", ".mypy_cache",
+    ".pytest_cache", ".ruff_cache", ".tox", "vendor", ".idea", ".vscode",
+}
+
+
+def _detect_languages(root: Path, limit: int = 8) -> list[str]:
+    """Most common source languages under `root` (bounded, link-safe walk)."""
+    counts: dict[str, int] = {}
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _INIT_SKIP_DIRS
+                       and not d.startswith(".")]
+        for name in filenames:
+            scanned += 1
+            if scanned > 20000:
+                break
+            ext = Path(name).suffix.casefold()
+            lang = _LANGUAGE_BY_EXT.get(ext)
+            if lang:
+                counts[lang] = counts.get(lang, 0) + 1
+        if scanned > 20000:
+            break
+    return [lang for lang, _n in sorted(counts.items(),
+                                        key=lambda kv: (-kv[1], kv[0]))][:limit]
+
+
+def _detect_linter(root: Path) -> str:
+    """The project's most likely linter command, or '' when none is evident."""
+    def has(*names: str) -> bool:
+        return any((root / name).exists() for name in names)
+
+    def text_of(name: str) -> str:
+        try:
+            return (root / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    if has("ruff.toml", ".ruff.toml") or "[tool.ruff" in text_of("pyproject.toml"):
+        return "ruff check ."
+    if has(".flake8") or "[flake8]" in text_of("setup.cfg"):
+        return "flake8"
+    if has(".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json",
+           ".eslintrc.yml", ".eslintrc.yaml", "eslint.config.js",
+           "eslint.config.mjs", "eslint.config.cjs"):
+        return "npx eslint ."
+    if has(".golangci.yml", ".golangci.yaml"):
+        return "golangci-lint run"
+    if has("rustfmt.toml", ".rustfmt.toml"):
+        return "cargo fmt --check"
+    if has("biome.json", "biome.jsonc"):
+        return "npx biome check ."
+    return ""
+
+
+def _detect_build_files(root: Path) -> list[str]:
+    markers = ("pyproject.toml", "setup.py", "setup.cfg", "package.json",
+               "Cargo.toml", "go.mod", "Makefile", "CMakeLists.txt",
+               "pom.xml", "build.gradle", "build.gradle.kts", "Gemfile",
+               "mix.exs", "composer.json", "build.zig")
+    return [name for name in markers if (root / name).is_file()]
+
+
+def _detect_test_command(root: Path) -> str:
+    """The project's test command without requiring a loaded config."""
+    try:
+        from .. import testsel
+        return str(testsel.detect_test_command(root) or "")
+    except Exception:
+        return ""
+
+
+def _command_executable(root: Path, command: str) -> tuple[bool, str]:
+    """A cheap, non-executing "can this run?" check for a test command."""
+    import shlex
+    import shutil
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return False, "unparseable command"
+    if not parts:
+        return False, "empty command"
+    head = parts[0]
+    if os.sep in head or (os.altsep and os.altsep in head):
+        candidate = Path(head).expanduser()
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        if candidate.is_file():
+            return True, f"{candidate}"
+        return False, f"{head} does not exist"
+    if shutil.which(head):
+        return True, f"{head} on PATH"
+    if head in ("python", "python3") and shutil.which(head):
+        return True, f"{head} on PATH"
+    return False, f"{head} is not on PATH"
+
+
+def _existing_agent_docs(root: Path) -> list[str]:
+    names = ("AGENTS.md", "CLAUDE.md", ".cursorrules",
+             os.path.join(".github", "copilot-instructions.md"))
+    return [name for name in names if (root / name).exists()]
+
+
+def _git_dir(root: Path) -> Path | None:
+    """The repository's git directory (dir or worktree pointer), or None."""
+    return workspace._resolve_gitdir(root)
+
+
+def _exclude_lines(path: Path) -> list[str]:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+
+def _git_exclude_status(root: Path) -> tuple[Path | None, list[str]]:
+    """(exclude path, missing entries) for the project's .git/info/exclude."""
+    git_dir = _git_dir(root)
+    if git_dir is None:
+        return None, []
+    exclude = git_dir / "info" / "exclude"
+    existing = {line.strip().rstrip("/") for line in _exclude_lines(exclude)
+                if line.strip() and not line.strip().startswith("#")}
+    missing = [entry for entry in workspace.GIT_EXCLUDE_ENTRIES
+               if entry.rstrip("/") not in existing]
+    return exclude, missing
+
+
+def _register_git_exclude(root: Path, *, dry_run: bool = False) -> list[str]:
+    """Add Pedacito artifacts to .git/info/exclude (never .gitignore)."""
+    exclude, missing = _git_exclude_status(root)
+    if exclude is None or not missing:
+        return []
+    if dry_run:
+        return missing
+    if not workspace._add_to_git_exclude(root):
+        return []
+    return missing
+
+
+def _init_agents_md(root: Path, languages: list[str], test_command: str,
+                    linter: str, build_files: list[str]) -> str:
+    name = root.name or "project"
+    lang = ", ".join(languages) if languages else "source code"
+    lines = [
+        f"# AGENTS.md — {name}",
+        "",
+        "## Project",
+        f"{name} is a {lang} project.",
+        "",
+        "## Commands",
+    ]
+    if test_command:
+        lines.append(f"- Test: `{test_command}`")
+    else:
+        lines.append("- Test: (no runner detected — add your command here)")
+    if linter:
+        lines.append(f"- Lint: `{linter}`")
+    if build_files:
+        lines.append(f"- Build files: {', '.join(build_files)}")
+    lines += [
+        "",
+        "## Conventions",
+        "- Keep changes small and focused; run the test command above after "
+        "editing.",
+        "- Do not commit secrets, `.env` files or generated artifacts.",
+        "",
+        "## Notes",
+        "- This file was drafted by `pdc init`; edit it freely.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _init_pedacito_toml(test_command: str) -> str:
+    lines = [
+        "# Pedacito project config (generated by `pdc init`).",
+        "# Settings that run commands (test_command, hooks, mcp_servers)",
+        "# only apply after `pedacito trust`.",
+        "",
+        "[universal]",
+    ]
+    if test_command:
+        lines.append(f"test_command = {json.dumps(test_command)}")
+    else:
+        lines.append('# test_command = "pytest -q"')
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _cmd_init(args, root=None) -> int:
+    """`pdc init [PROJECT]`: detect the repo, write safe onboarding files.
+
+    Never overwrites an existing user `AGENTS.md` or `.pedacito.toml` unless
+    `--force` is passed. `--dry-run` prints the plan and writes nothing.
+    """
+    raw = root if root is not None else getattr(args, "project", ".") or "."
+    target_root = Path(str(raw)).expanduser().resolve()
+    if not target_root.is_dir():
+        print(f"init: not a directory: {target_root}", file=sys.stderr)
+        return 2
+    dry_run = bool(getattr(args, "dry_run", False))
+    force = bool(getattr(args, "force", False))
+
+    languages = _detect_languages(target_root)
+    build_files = _detect_build_files(target_root)
+    linter = _detect_linter(target_root)
+    test_command = _detect_test_command(target_root)
+    test_ok, test_detail = ((False, "no test command detected")
+                            if not test_command
+                            else _command_executable(target_root, test_command))
+    docs = _existing_agent_docs(target_root)
+    exclude_path, exclude_missing = _git_exclude_status(target_root)
+
+    actions: list[dict] = []
+
+    ignore = target_root / workspace.IGNORE_FILE
+    if not ignore.exists():
+        actions.append({"file": workspace.IGNORE_FILE, "action": "create",
+                        "detail": "sane index exclusions"})
+        if not dry_run:
+            fileio.write(ignore, workspace.IGNORE_TEMPLATE)
+    elif ".pedacito" not in ignore.read_text(encoding="utf-8",
+                                             errors="replace"):
+        actions.append({"file": workspace.IGNORE_FILE, "action": "update",
+                        "detail": "add .pedacito/"})
+        if not dry_run:
+            with ignore.open("a", encoding="utf-8") as fh:
+                fh.write("\n.pedacito/\n")
+
+    if exclude_path is not None and exclude_missing:
+        actions.append({"file": str(exclude_path), "action": "update",
+                        "detail": "add " + ", ".join(exclude_missing)})
+        if not dry_run:
+            _register_git_exclude(target_root)
+
+    agents_path = target_root / "AGENTS.md"
+    if agents_path.exists() and not force:
+        actions.append({"file": "AGENTS.md", "action": "skip",
+                        "detail": "already exists (use --force to overwrite)"})
+    else:
+        actions.append({"file": "AGENTS.md", "action": "create",
+                        "detail": "project guide for coding agents"})
+        if not dry_run:
+            fileio.write(agents_path, _init_agents_md(
+                target_root, languages, test_command, linter, build_files))
+
+    toml_path = target_root / ".pedacito.toml"
+    if toml_path.exists() and not force:
+        actions.append({"file": ".pedacito.toml", "action": "skip",
+                        "detail": "already exists (use --force to overwrite)"})
+    else:
+        actions.append({"file": ".pedacito.toml", "action": "create",
+                        "detail": "test_command + trust note"})
+        if not dry_run:
+            fileio.write(toml_path, _init_pedacito_toml(test_command))
+
+    payload = {
+        "root": str(target_root),
+        "dry_run": dry_run,
+        "languages": languages,
+        "build_files": build_files,
+        "linter": linter,
+        "test_command": test_command,
+        "test_command_verified": bool(test_ok),
+        "test_command_detail": test_detail,
+        "existing_docs": docs,
+        "git_exclude": (str(exclude_path) if exclude_path else ""),
+        "actions": actions,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"Pedacito init: {target_root}")
+    print(f"  languages: {', '.join(languages) or '(none detected)'}")
+    print(f"  test:      {test_command or '(none detected)'}"
+          f"{'  [verified: ' + test_detail + ']' if test_ok else ''}")
+    print(f"  linter:    {linter or '(none detected)'}")
+    if docs:
+        print(f"  existing:  {', '.join(docs)}")
+    if not test_ok and test_command:
+        print(f"  warning:   test command not runnable here ({test_detail})")
+    print("  plan:" if dry_run else "  wrote:")
+    for action in actions:
+        print(f"    {action['action']:<6} {action['file']}: {action['detail']}")
+    if dry_run:
+        print("\nNo files were written (--dry-run).")
+    else:
+        print("\nNext: `pdc trust` (if you keep .pedacito.toml test_command), "
+              "then `pdc index .` or just `pdc`.")
+    return 0
+
+
 def _cmd_update(args) -> int:
     """`pedacito update [--run]`: check PyPI for a newer Pedacito release and
     optionally run the upgrade command for the detected install method.
@@ -493,13 +962,150 @@ def _cmd_lsp(args) -> int:
     return 0
 
 
+# Curated offline MCP recipes (WP-9014): no network, no plaintext tokens.
+# Every secret is an empty env entry with a note; the user supplies it in
+# their shell, never in a committed config file.
+MCP_RECIPES = {
+    "filesystem": {
+        "label": "Filesystem (read/write files under this project)",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+        "env": {},
+    },
+    "github": {
+        "label": "GitHub (repos, issues, pull requests)",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-github"],
+        "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": ""},
+    },
+    "sqlite": {
+        "label": "SQLite (query a local database)",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-sqlite",
+                 "--db-path", "./data.db"],
+        "env": {},
+    },
+    "postgres": {
+        "label": "PostgreSQL (query a database)",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-postgres"],
+        "env": {"DATABASE_URL": ""},
+    },
+    "playwright": {
+        "label": "Playwright (headless browser automation)",
+        "command": "npx",
+        "args": ["-y", "@playwright/mcp@latest"],
+        "env": {},
+    },
+    "fetch": {
+        "label": "Fetch (download a URL as markdown)",
+        "command": "uvx",
+        "args": ["mcp-server-fetch"],
+        "env": {},
+    },
+}
+
+
+def _mcp_recipe_spec(name: str) -> dict:
+    recipe = MCP_RECIPES[name]
+    return {
+        "command": recipe["command"],
+        "args": list(recipe["args"]),
+        "env": dict(recipe["env"]),
+        "trusted": False,
+        "enabled": True,
+    }
+
+
+def _mcp_add_target(args) -> tuple[Path, str]:
+    if getattr(args, "project_scope", False):
+        root = _root(args)
+        existing = find_project_config(root)
+        target = Path(existing) if existing is not None \
+            else root / ".pedacito.toml"
+        return target, "project"
+    return Path(config.USER_CONFIG), "user"
+
+
+def _cmd_mcp_add(args) -> int:
+    """`pdc mcp add <recipe> [--project] [--force] [--dry-run]` (offline)."""
+    if getattr(args, "list_recipes", False):
+        if getattr(args, "json", False):
+            print(json.dumps([
+                {"name": name, "label": recipe["label"],
+                 "command": recipe["command"], "args": list(recipe["args"]),
+                 "env": list(recipe["env"])}
+                for name, recipe in MCP_RECIPES.items()], indent=2))
+            return 0
+        print("Curated MCP recipes (offline; no tokens are written):")
+        for name, recipe in MCP_RECIPES.items():
+            print(f"  {name:<11} {recipe['label']}")
+        print("\nAdd one with: pdc mcp add <recipe> [--project]")
+        return 0
+
+    name = str(getattr(args, "name", "") or "").strip()
+    if not name:
+        print("mcp add needs a recipe name. Available: "
+              + ", ".join(MCP_RECIPES), file=sys.stderr)
+        return 2
+    if name not in MCP_RECIPES:
+        print(f"Unknown MCP recipe '{name}'. Available: "
+              + ", ".join(MCP_RECIPES), file=sys.stderr)
+        return 2
+
+    target, scope = _mcp_add_target(args)
+    spec = _mcp_recipe_spec(name)
+    text = ""
+    if target.is_file():
+        try:
+            text = fileio.read_text(target)
+        except OSError as exc:
+            print(f"Cannot read {target}: {exc}", file=sys.stderr)
+            return 2
+    try:
+        flat, _profiles = config_editor.validate_text(text)
+    except ConfigError as exc:
+        print(f"Cannot parse {target}: {exc}", file=sys.stderr)
+        return 2
+    servers = flat.get("mcp_servers") if isinstance(flat, dict) else None
+    if isinstance(servers, dict) and name in servers \
+            and not getattr(args, "force", False):
+        print(f"MCP server '{name}' already exists in {target}; use --force "
+              "to replace it.", file=sys.stderr)
+        return 2
+    try:
+        updated = config_editor.upsert_mcp_server(text, name, spec)
+    except (ConfigError, ValueError) as exc:
+        print(f"Cannot add MCP server: {exc}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "dry_run", False):
+        print(f"Would write to {target} ({scope} scope):\n")
+        print(updated)
+        return 0
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fileio.write(target, updated)
+    print(f"Added MCP server '{name}' to {target} ({scope} scope).")
+    for key in spec["env"]:
+        print(f"  Set {key} in your environment before starting Pedacito "
+              "(no value was written).")
+    print("  trusted = false: Pedacito asks before each tool call until you "
+          "review it.")
+    if scope == "project":
+        print(f"  Approve the project config with: pdc trust {target.parent}")
+    return 0
+
+
 def _cmd_mcp(args) -> int:
-    """`pedacito mcp list|status|login|logout|restart|serve`: inspect and manage
-    the named MCP servers, run the OAuth login/logout lifecycle, and serve
-    Pedacito's own read-only tools over stdio."""
+    """`pedacito mcp list|status|login|logout|restart|serve|add`: inspect and manage
+    the named MCP servers, run the OAuth login/logout lifecycle, add a
+    curated offline recipe, and serve Pedacito's own read-only tools over
+    stdio."""
+    action = getattr(args, "action", "list") or "list"
+    if getattr(args, "list_recipes", False) or action == "add":
+        return _cmd_mcp_add(args)
     from .. import mcp
     cfg = _light_config(args)
-    action = getattr(args, "action", "list") or "list"
     if action == "serve":
         from .. import mcp_server
         root = _root(args)
@@ -2107,19 +2713,19 @@ def _cmd_rpc(args, cfg, client, idx, root, locals_ref, run, save_checkpoint,
     sys.stdout = sys.stderr   # anything that forgets to say stderr still
                               # cannot corrupt the JSONL stream
 
-    locked = {"done": False}
-
     def _ensure_lock():
-        """Take the run lock the first time a request asks for writes, and
-        keep it until the process exits (same lock `ask --apply` uses)."""
-        if locked["done"]:
-            return
+        """Busy-check the project run lock for a mutating request: acquire and
+        release immediately so a conflict surfaces as a clean refusal on the
+        dispatch thread. The real hold is in `_rpc_run`, scoped to the request
+        (WP-9009: an idle RPC/ACP session must not squat `run.lock` forever)."""
         try:
             workspace.acquire_lock(root)
         except workspace.ProjectBusy as e:
             raise SystemExit(str(e)) from e
-        locked["done"] = True
-        _LOCKED.append(root)
+        try:
+            workspace.release_lock(root)
+        except (OSError, ValueError, RuntimeError):
+            pass
 
     def _rpc_run(task, apply=False, refine=False, plan=None):
         s = server_box["s"]
@@ -2128,10 +2734,24 @@ def _cmd_rpc(args, cfg, client, idx, root, locals_ref, run, save_checkpoint,
         # steer() pushes into the queue; the agent drains it at a step
         # boundary, which never rewrites sent history -> prompt cache safe
         cur._steer = s.steer_queue()
+        locked = False
         try:
+            if apply:
+                try:
+                    workspace.acquire_lock(root)
+                    locked = True
+                except workspace.ProjectBusy as e:
+                    # A cross-process race between the busy-check and the hold
+                    # (another pedacito grabbed the lock): fail this request.
+                    raise RuntimeError(str(e)) from e
             return run(task, apply=apply, refine=refine, plan=plan)
         finally:
             cur.__dict__.pop("_steer", None)
+            if locked:
+                try:
+                    workspace.release_lock(root)
+                except (OSError, ValueError, RuntimeError):
+                    pass
 
     def _rpc_explain(question):
         server_box["s"].set_client(locals_ref["client"])
@@ -2465,13 +3085,389 @@ def _plaintext_key_lint(cfg) -> list[str]:
     return warns
 
 
+def _cmd_config_keys(args, cfg) -> int:
+    """`pdc config --keys` / `pdc config keys`: list, test and delete named
+    credential slots (F-04 / WP-9012). Never prints a secret value -- only
+    ``Keyring``, ``Env: VAR`` or ``Missing`` plus the billing mode."""
+    from .. import secrets_store
+
+    paths = [str(p) for p in (getattr(args, "paths", None) or [])
+             if str(p) not in (".", "")]
+    if paths and paths[0] == "keys":
+        paths = paths[1:]
+    action = paths[0] if paths else "list"
+    cred_id = paths[1] if len(paths) > 1 else ""
+
+    credentials = getattr(cfg, "credentials", None) or {}
+
+    if action in ("list", "ls"):
+        rows = secrets_store.list_named_credentials(credentials)
+        if not rows:
+            print("No named credential slots configured.")
+            print("Add [credentials.<id>] tables to your user config, or store")
+            print("a key in Settings -> Providers & API Keys.")
+            ref = str(getattr(cfg, "api_key_ref", "") or "").strip()
+            if ref:
+                print(f"  (the active profile references {ref!r}, which is "
+                      "not defined in [credentials].)")
+            return 0
+        width = max(len(r["id"]) for r in rows)
+        for r in rows:
+            if r["kind"] == "keyring":
+                status = "Keyring"
+            elif r["kind"] == "env":
+                status = f"Env: {r['env']}"
+            elif r["kind"] == "missing_env":
+                status = f"Env: {r['env']} (unset)"
+            else:
+                status = "Missing"
+            label = f"  ({r['label']})" if r.get("label") else ""
+            print(f"  {r['id']:<{width}}  {status:<22}  "
+                  f"billing={r.get('billing_mode') or 'payg'}{label}")
+        return 0
+
+    if action in ("test", "check"):
+        if not cred_id:
+            print("ERROR: name a credential to test, e.g. "
+                  "`pdc config keys test deepseek:coding_plan`", file=sys.stderr)
+            return 2
+        spec = credentials.get(cred_id)
+        if not isinstance(spec, dict):
+            print(f"ERROR: no credential named {cred_id!r} in the user config.",
+                  file=sys.stderr)
+            return 2
+        try:
+            key = secrets_store.resolve_named_credential(cred_id, spec)
+        except secrets_store.SecretStoreError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        if not key:
+            print(f"{cred_id}: Missing (no keyring value and no env var set).")
+            return 1
+        print(f"{cred_id}: OK -- the credential resolves (value hidden).")
+        return 0
+
+    if action in ("rm", "delete", "remove"):
+        if not cred_id:
+            print("ERROR: name a credential to delete, e.g. "
+                  "`pdc config keys rm deepseek:coding_plan`", file=sys.stderr)
+            return 2
+        try:
+            secrets_store.delete_named_credential(cred_id)
+        except secrets_store.SecretStoreError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(f"Deleted the keyring secret for {cred_id!r} "
+              "(the [credentials.<id>] table, if any, stays in the user config).")
+        return 0
+
+    print(f"ERROR: unknown action {action!r} (list, test, rm)", file=sys.stderr)
+    return 2
+
+
+def _model_cards_path() -> Path:
+    return Path(config.USER_CONFIG).parent / "model_cards.json"
+
+
+def _config_candidates(root: Path) -> list[Path]:
+    paths: list[Path] = []
+    project = find_project_config(root)
+    if project is not None:
+        paths.append(Path(project))
+    paths.append(Path(config.USER_CONFIG))
+    return [p for i, p in enumerate(paths)
+            if p not in paths[:i]]
+
+
+def _find_context_pin(text: str) -> tuple[str, str] | None:
+    """(scope, profile) where context_tokens currently lives, or None."""
+    try:
+        flat, profiles = config_editor.validate_text(text)
+    except ConfigError:
+        return None
+    if not isinstance(flat, dict):
+        return None
+    if not isinstance(profiles, dict):
+        profiles = flat.get("profiles")
+    if isinstance(profiles, dict):
+        for name, body in profiles.items():
+            if isinstance(body, dict) and "context_tokens" in body:
+                return "profile", str(name)
+    if "context_tokens" in flat:
+        return "universal", ""
+    return None
+
+
+def _remove_stale_context_pin(root: Path, cfg) -> tuple[bool, str]:
+    for path in _config_candidates(root):
+        if not path.is_file():
+            continue
+        try:
+            text = fileio.read_text(path)
+        except OSError:
+            continue
+        found = _find_context_pin(text)
+        if found is None:
+            continue
+        scope, profile = found
+        try:
+            updated = config_editor.set_values(
+                text, removes=["context_tokens"],
+                profile=(profile if scope == "profile" else None))
+            fileio.write(path, updated)
+        except (OSError, ConfigError, ValueError) as exc:
+            return False, f"{path}: {exc}"
+        return True, f"removed the stale context_tokens pin from {path}"
+    return False, "no config file still carries a context_tokens pin"
+
+
+def _fix_model_cards(root: Path, cfg) -> tuple[bool, str]:
+    path = _model_cards_path()
+    if not path.is_file():
+        return False, "no model_cards.json"
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return False, str(exc)
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+    except ValueError:
+        backup = path.with_suffix(path.suffix + ".corrupt")
+        try:
+            backup.write_text(raw, encoding="utf-8")
+            path.unlink()
+        except OSError as exc:
+            return False, f"could not back up corrupt cards: {exc}"
+        return True, f"moved corrupt model_cards.json to {backup}"
+    keep: dict = {}
+    dropped = 0
+    for key, card in data.items():
+        if not isinstance(card, dict):
+            dropped += 1
+            continue
+        try:
+            stale = bool(modelcard.card_meta(card).get("calibrated_stale"))
+        except Exception:
+            stale = False
+        if stale:
+            dropped += 1
+        else:
+            keep[key] = card
+    if not dropped:
+        return False, "no expired or corrupt cards"
+    try:
+        fileio.write(path, json.dumps(keep, indent=1))
+    except OSError as exc:
+        return False, f"could not rewrite model_cards.json: {exc}"
+    return True, f"dropped {dropped} expired/corrupt card(s)"
+
+
+def _remove_stale_run_lock(root: Path, cfg) -> tuple[bool, str]:
+    path = workspace._lock_path(root)
+    holder = workspace._read_lockfile(path)
+    if holder is None:
+        return False, "no run.lock"
+    if not workspace._is_stale(holder, os.getpid()):
+        return False, f"run.lock is held by a live pid {holder.get('pid')}"
+    try:
+        path.unlink()
+    except OSError as exc:
+        return False, f"could not remove {path}: {exc}"
+    return True, f"removed orphaned run.lock (pid {holder.get('pid')})"
+
+
+def _doctor_fix_entries(root: Path, cfg) -> list[dict]:
+    entries: list[dict] = []
+    # 1. stale explicit context_tokens pin below the calibrated card window.
+    try:
+        card = modelcard.load(cfg)
+        card_ctx = int(((card or {}).get("choices") or {}).get(
+            "context_tokens") or 0)
+        pin = int(getattr(cfg, "context_tokens", 0) or 0)
+        # B-05: compare against the active profile's OWN effective
+        # context_tokens (the profile pin), not the global fallback (8192)
+        # when the profile overrides it to e.g. 131072.
+        active = getattr(cfg, "active_profile", "") or ""
+        profile_body = (getattr(cfg, "profiles", None) or {}).get(active) or {}
+        if isinstance(profile_body, dict) and profile_body.get("context_tokens"):
+            try:
+                pin = int(profile_body["context_tokens"])
+            except (TypeError, ValueError):
+                pass
+        src = (getattr(cfg, "sources", None) or {}).get(
+            "context_tokens", "default")
+        from ..config import _is_explicit_limit
+        if _is_explicit_limit(src) and card_ctx > 0 and pin < card_ctx:
+            entries.append({
+                "id": "context_pin", "status": "fixable",
+                "detail": (f"context_tokens pin {pin:,} is below the model "
+                           f"card window {card_ctx:,}"),
+                "action": "remove the stale pin and let auto-fit size it",
+            })
+    except Exception:
+        pass
+    # 2. expired or corrupt model cards.
+    cards_path = _model_cards_path()
+    if cards_path.is_file():
+        try:
+            data = json.loads(cards_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("not an object")
+            stale = sum(1 for c in data.values()
+                        if not isinstance(c, dict)
+                        or modelcard.card_meta(c).get("calibrated_stale"))
+            if stale:
+                entries.append({
+                    "id": "model_cards", "status": "fixable",
+                    "detail": f"{stale} expired/corrupt model card(s)",
+                    "action": "drop them; `pdc calibrate` can measure again",
+                })
+        except (OSError, ValueError):
+            entries.append({
+                "id": "model_cards", "status": "fixable",
+                "detail": "model_cards.json is corrupt",
+                "action": "back it up and start a clean card store",
+            })
+    # 3. an orphaned run.lock left by a dead pid.
+    try:
+        lock = workspace._lock_path(root)
+        holder = workspace._read_lockfile(lock)
+        if holder is not None and workspace._is_stale(holder, os.getpid()):
+            entries.append({
+                "id": "run_lock", "status": "fixable",
+                "detail": f"stale run.lock for dead pid {holder.get('pid')}",
+                "action": "remove the orphaned lock",
+            })
+    except Exception:
+        pass
+    # 4. .pedacito artifacts missing from .git/info/exclude.
+    exclude, missing = _git_exclude_status(root)
+    if exclude is not None and missing:
+        entries.append({
+            "id": "git_exclude", "status": "fixable",
+            "detail": f"{exclude} is missing: " + ", ".join(missing),
+            "action": "register Pedacito artifacts (never edits .gitignore)",
+        })
+    # 5. plaintext api_key lint — report only; migrating needs a keyring.
+    try:
+        lint = _plaintext_key_lint(cfg)
+    except Exception:
+        lint = []
+    if lint:
+        entries.append({
+            "id": "plaintext_key", "status": "manual",
+            "detail": "; ".join(lint),
+            "action": ("replace api_key with api_key_env + `pdc config "
+                       "--keys` (keyring); no secret is rewritten by --fix"),
+        })
+    return entries
+
+
+def _apply_doctor_fix(entry_id: str, root: Path, cfg) -> tuple[bool, str]:
+    if entry_id == "context_pin":
+        return _remove_stale_context_pin(root, cfg)
+    if entry_id == "model_cards":
+        return _fix_model_cards(root, cfg)
+    if entry_id == "run_lock":
+        return _remove_stale_run_lock(root, cfg)
+    if entry_id == "git_exclude":
+        added = _register_git_exclude(root)
+        return bool(added), ("added " + ", ".join(added) if added
+                             else "nothing to add")
+    return False, "no automatic repair"
+
+
+def _cmd_doctor_fix(args, cfg) -> int:
+    """`pdc doctor --fix [--dry-run]`: inspect and safely repair local state."""
+    root = _root(args)
+    dry_run = bool(getattr(args, "dry_run", False))
+    entries = _doctor_fix_entries(root, cfg)
+    results = []
+    for entry in entries:
+        item = dict(entry)
+        if entry["status"] == "fixable" and not dry_run:
+            ok, detail = _apply_doctor_fix(entry["id"], root, cfg)
+            item["applied"] = bool(ok)
+            item["result"] = detail
+        else:
+            item["applied"] = False
+            item["result"] = ("manual: " + entry["action"]
+                              if entry["status"] == "manual"
+                              else "would fix: " + entry["action"])
+        results.append(item)
+    if getattr(args, "json", False):
+        print(json.dumps({"root": str(root), "dry_run": dry_run,
+                          "fixes": results}, ensure_ascii=False, indent=2))
+        return 0
+    if not results:
+        print(f"pdc doctor --fix: {root} looks healthy; nothing to repair.")
+        return 0
+    print(f"pdc doctor --fix: {root}")
+    if dry_run:
+        print("  (dry run — no changes; re-run with --fix alone to apply)")
+    for item in results:
+        mark = ("applied" if item["applied"] else
+                "manual " if item["status"] == "manual" else "fixable")
+        print(f"  [{mark}] {item['id']}: {item['detail']}")
+        print(f"    -> {item['result']}")
+    return 0
+
+
+def _print_arch_library_status() -> None:
+    """`config --doctor`: the data-driven architecture library status (entry
+    count, source path, and any load-time degradation)."""
+    from .. import arch_defaults
+    try:
+        status = arch_defaults.library_status()
+    except Exception:
+        return
+    entries = int(status.get("entries") or 0)
+    path = str(status.get("path") or "")
+    error = str(status.get("error") or "").strip()
+    line = f"Model architecture library: {entries} entries ({path})"
+    if error:
+        line += f"; degraded: {error}"
+    print(line)
+
+
+def _print_model_drift(root, cfg, card=None) -> None:
+    """`config --doctor`: passive model-drift scan over recent call telemetry.
+
+    Surfaces repeated truncated/empty replies or a sustained prefill/decode
+    slowdown against the calibrated card, without sending a single probe."""
+    from .. import events as events_mod
+    try:
+        calls = events_mod.load(root)
+        if card is None:
+            card = modelcard.load(cfg)
+        signals = modelcard.detect_card_drift(calls, card)
+    except Exception:
+        return
+    if not signals:
+        print("Model drift: none detected in recent call telemetry.")
+        return
+    print(f"Model drift: {len(signals)} signal(s) in recent telemetry:")
+    for sig in signals:
+        print(f"  - {sig.get('signal')}: {sig.get('detail')} "
+              f"[suggest: {sig.get('suggest', 'recalibrate')}]")
+
+
 def _cmd_config(args, cfg) -> int:
     """`pedacito config`: write a starter (--init) or the reference template,
     else show each resolved setting and its origin; --check also tests the
     server connection and model, --doctor additionally probes which
     structured-output modes the server supports."""
+    # `pdc config --keys` / `pdc config keys`: named credential slots.
+    if getattr(args, "keys", False) or (
+            getattr(args, "paths", None)
+            and str(getattr(args, "paths", None)[0]) == "keys"):
+        return _cmd_config_keys(args, cfg)
     if getattr(args, "bundle", None) is not None:
         return _cmd_doctor_bundle(args, cfg)
+    if getattr(args, "fix", False):
+        return _cmd_doctor_fix(args, cfg)
     if getattr(args, "upgrade", False):
         target = (Path(args.path) if getattr(args, "path", None)
                   else Path(args.config) if getattr(args, "config", None)
@@ -2626,6 +3622,22 @@ def _cmd_config(args, cfg) -> int:
         print(f"  supported_thinking_levels  {levels}")
         print(f"  source                     {spec.source}")
         print(f"  verified                   {'yes' if spec.verified else 'no'}")
+
+        # H5-02: `--resolved` must surface the resolved execution engine and
+        # endpoint routing -- which engine actually runs, where the endpoint
+        # lives, and whether auto-route may pick hosted profiles.
+        from ..config import resolve_execution_mode
+        mode = resolve_execution_mode(cfg)
+        try:
+            hosted = bool(roles_mod.profile_is_hosted(cfg, name))
+        except Exception:
+            hosted = False
+        locality = "hosted" if hosted else "local"
+        print(f"\nEngine & routing (resolved) for profile '{name}':")
+        print(f"  execution_mode             {mode}")
+        print(f"  endpoint_locality          {locality}")
+        print(f"  auto_route_allow_hosted    "
+              f"{bool(getattr(cfg, 'auto_route_allow_hosted', False))}")
         return 0
 
     root = _root(args)
@@ -2682,6 +3694,8 @@ def _cmd_config(args, cfg) -> int:
 
     if doctor:
         print("\n" + _environment_report(root, cfg))
+        _print_arch_library_status()
+        _print_model_drift(root, cfg, card)
 
     # WP-8106: security-hygiene lint -- flag plaintext inline api_key values
     # and recommend api_key_env / keyring so a secret never sits in the file.
@@ -2795,6 +3809,6 @@ def _cmd_config(args, cfg) -> int:
     return 0
 
 
-__all__ = ['_cmd_autopsy', '_cmd_debug_report', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_create_skill', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_skills', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_config']
+__all__ = ['_cmd_autopsy', '_cmd_debug_report', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_init', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_mcp_add', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_create_skill', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_skills', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_doctor_fix', '_cmd_config']
 
 _common.forward_handlers(globals(), __all__)

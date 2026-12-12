@@ -1,42 +1,39 @@
 🌐 **English** | [Español](README.es.md)
 
-<p align="center">
-  <img src="pedacito/gui/static/icons/pedacito.png" alt="Pedacito" width="96" />
-</p>
+# <img src="pedacito/gui/static/icons/pedacito.png" alt="" width="32" height="32" align="absmiddle" /> Pedacito
 
-# Pedacito
-
-[![PyPI](https://img.shields.io/badge/PyPI-v0.8.6-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.9.0-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
 ![EN / ES](https://img.shields.io/badge/Docs-EN%20%2F%20ES-orange)
 
-**Pedacito** (`pdc`) is a local-first AI coding harness and multi-model specialist orchestrator built for local GPUs (from 4B dense models to 35B+ sparse MoE models), LAN/Tailscale inference servers, and optional frontier hosted models — all in a pure Python 3.11+ core with zero Node.js. It cuts your codebase into small, precisely bounded pieces so local models read and edit only the lines that matter.
+**Pedacito** (`pdc`) is a **local-first AI coding harness and multi-model orchestrator** engineered from the ground up for local GPUs (4B dense models through 35B+ sparse MoE models), LAN/Tailscale inference servers, and optional frontier hosted models — all in **pure Python 3.11+ with zero Node.js**.
 
-### Core Capabilities
+Unlike cloud-first coding agents that bolt on local models as an afterthought, Pedacito cuts your codebase into precisely bounded AST pieces, auto-calibrates your server's KV cache and thinking controls, and lets you combine local GPUs with optional frontier models under explicit cost caps — with **zero silent cloud routing**.
 
-1. **Every interface, one engine:** 2-tier GUI launch (standalone native desktop app `pedacito[desktop]` via `PySide6` on Windows, macOS, and Linux, or zero-build default browser GUI via `--browser`), zero-dependency split-screen TUI, one-shot CLI, headless session daemon, and `rpc`/`acp` bridges for VS Code & Zed.
-2. **Engineered for local, LAN/Tailscale & hybrid models:** AST-bounded retrieval and SQLite FTS5 multi-repo indexing, automated model calibration, **✦ Auto-delegate** specialist routing, **EoCC** warm-prefix compaction, cross-server VRAM orchestration (LM Studio, Ollama, Lemonade Server, llama.cpp, vLLM, Strata/Avalon), and hosted cost minimization with spend caps (Claude, OpenAI, DeepSeek, Qwen, Gemini, OpenRouter).
-3. **Transparent, reviewable & extensible:** Unified chat composer (Ask / Task / Auto-route / Plan + `? Help` drawer), Execution Trace Inspector, Prompt Budget Inspector, staged hunk review, branching checkpoints & rollback, Creator Mode (`pedacito create-skill`), security-audit DAG (`pedacito audit`), and declarative workflow DAGs & personas.
-4. **Safe & offline by default:** OS sandboxing across Linux, macOS, and Windows (`win_restricted`), outbound secret scanning, trust-gated project configs, optional offline voice (`pedacito[voice]`), 7 UI languages (EN, ES, FR, DE, PT-BR, JA, ZH) with full EN/ES documentation.
+### Why Pedacito
 
-![Pedacito v0.8.0 GUI workspace: Unified Chat Composer with Ask/Task/Auto-route/Plan mode pills, ✦ Auto-delegate, Activity/Trace/Plan/Files panes, staged diff review, and live telemetry bar](docs/assets/gui-workspace.png)
+- **Built for local GPUs first, frontier-ready when you want it:** Dual-loop `execution_mode = "auto"` keeps small 4B–14B local models reliable with `two_phase` edits while unlocking streaming `interleaved` tool use + native thinking for 27B–35B+ local MoE and hosted providers (Anthropic, OpenAI, Gemini, DeepSeek, OpenRouter, xAI). Validated end-to-end across full multi-file builds — **$0.00** 100% locally on consumer GPU, and **$1.44** total in a hybrid 35B-local + frontier campaign.
+- **One install, every interface (zero Node.js):** Bare `pdc` launch (`setup` wizard on first run, split-screen non-blocking `tui` once configured), one-command `pdc init`, self-healing `pdc doctor --fix`, standalone **PySide6 desktop app** (`pedacito[desktop]`) or zero-build browser GUI (`Ctrl+K` Command Palette, live Reasoning & Tool cards, streaming Command Runner, File Tree/viewer, staged hunk comments + **Request Revision**, Campaign Cockpit), one-shot CLI, daemon, and `rpc`/`acp` editor bridges.
+- **Safe, grounded & offline by default:** Broker-backed 4-tier interactive permissions (`run`/`write`/`browser`/`screenshot`), OS sandboxes on Linux, macOS, and Windows (`win_restricted`), outbound secret scanning, Source-Grounded Material Hallucination Gate, non-dirtying `.git/info/exclude` defaults, named OS-keyring credentials, **5 EN/ES Persona Packs**, optional offline voice (`pedacito[voice]`), and 7 UI languages (EN, ES, FR, DE, PT-BR, JA, ZH) with full EN/ES docs.
 
-![Pedacito v0.8.0 split-screen terminal UI: transcript beside the Activity & Plan sidebar, context meter, and EN|ES language switch in the header](docs/assets/tui-split.png)
+![Pedacito v0.9.0 GUI workspace: unified header with Frameless Ocean & Mint mark, Command Palette (Ctrl+K), Thinking selector, staged side-by-side diff review with hunk comments, Activity/Plan/Files panes, and live telemetry bar](docs/assets/gui-workspace.png)
+
+![Pedacito v0.9.0 split-screen terminal UI: live transcript with inline diffs beside the Activity & Plan sidebar, thinking level, context meter, and EN|ES language switcher](docs/assets/tui-split.png)
 
 ## 30-second quickstart
 
 ```bash
 pip install pedacito                 # core CLI, TUI & browser GUI (Windows: py -m pip install pedacito)
 pip install "pedacito[desktop]"      # optional standalone native desktop app (PySide6)
+pdc                                  # bare launch: unified setup wizard if new, or TUI when configured
+pdc init                             # one-command repo onboarding (.pedacitoignore, AGENTS.md, .git/info/exclude)
 pdc gui ~/code/your-project          # native desktop app (or browser control panel)
-pdc tui ~/code/your-project          # split-screen terminal
 pdc ask "where is login handled?"    # one-shot CLI, from the project folder
 ```
 
-Start a model server first (LM Studio, Ollama, Lemonade or llama.cpp), then in the GUI open
-**Settings → Model discovery → Scan local servers**, or run `pdc models scan`.
+Start a model server first (LM Studio, Ollama, Lemonade or llama.cpp) — or add a hosted API key during `pdc` setup. In the GUI open **Settings → Model discovery → Scan local servers**, or run `pdc models scan` / `pdc doctor --fix`.
 
 > [!TIP]
 > Prefer Spanish? Use the `EN | ES` switcher in the GUI top bar, press `F3` in the TUI, or run
@@ -65,6 +62,21 @@ Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
 
+## What's new in 0.9.0
+
+**v0.9.0** brings a **"Just Works" daily-driver experience**, **dual-loop local-first + hosted parity**, **5 built-in EN/ES Persona Packs**, the **Source-Grounded Material Hallucination Gate**, **Eval Harness v3**, **Bounded RLM Composition**, and **`pdc evolve`** automated code-level harness evolution — all while keeping core installs pure Python 3.11+ with zero Node.js:
+
+| Feature | Summary | Docs link |
+|---|---|---|
+| **"Just Works" Daily-Driver UX (GUI, TUI & CLI)** | Bare `pdc` launch (`tui`/`setup`), one-command `pdc init`, self-healing `pdc doctor --fix`, broker-backed 4-tier interactive permissions (exposing `run`/`write`/`browser`/`screenshot` so real approval modals fire), **Command Palette (`Ctrl+K`)**, inline live-streaming **Reasoning & Tool-Call timeline cards**, streaming **Command Runner / Terminal drawer**, **Workspace File Tree & line-numbered viewer**, full GFM Markdown + offline syntax highlighting, diff hunk comments + **Request Revision**, **Clear Plan** (`pdc plan --clear`, GUI, TUI `/plan clear`), **Index Scope Picker** & non-dirtying `.git/info/exclude` mutual deconfliction, and non-blocking TUI overhaul (`Esc` cancel, safe `Ctrl+C`, `SIGWINCH` resize, `/resume`, `/copy`, `/auth`, `/ignore`, `/persona`). | [USAGE.md](docs/USAGE.md) |
+| **Dual-Loop Local + Hosted Parity & 2-Tier Auto-Calibration** | `execution_mode = "auto"` (keeps `two_phase` for 4B–14B local models, unlocks streaming `interleaved` with native Gemini/Responses/Anthropic thinking & tools for capable/hosted models) over unified `LLMClient.chat_turn()`. Adds **2-tier Auto-Calibration** (automatic ~6s Tier-0 micro-probe + Tier-1 `pdc calibrate`), data-driven `arch_library.json` + local multi-level thinking discovery (`Qwen4` `off/low/high/xhigh`, `Qwen3.8` `off/low/medium/xhigh`, live `llama-server` `supported levels:` chat-template probing), cross-platform GPU VRAM & separated TTFT/prefill/decode telemetry, and **Named Multi-Key Provider Credentials** (`api_key_ref`, `billing_mode`, OS keyring UI). | [MODEL_GUIDE.md](MODEL_GUIDE.md) |
+| **5 Built-in EN/ES Persona Packs** | Trademark-free stylistic & workflow overlays (**The Captain / El Capitán**, **The Maverick / El Audaz**, **The Fixer / La Estratega**, **The Atelier / El Taller**, **The Alchemist / El Alquimista**) with `<40`-token prompt nudges and user-only packs in `~/.config/pedacito/personas/`, separated from capability-narrowing `AgentPersona` roles (`pedacito/personas/{roles,packs}`). | [TECHNIQUES.md](TECHNIQUES.md) |
+| **Source-Grounded Material Hallucination Gate** | Two-stage verification (`pedacito/grounding_gate.py`) combining millisecond-fast deterministic path/symbol/line/test-pass/metric grounding with an optional Stage-2 judge. Distinguishes **Material** vs **Minor** hallucinations, blocks unattended auto-acceptance on Material flags, and integrates into `ask`, `audit`, `review`, Campaign Handoff Reports, and `scorecard.json`. | [TECHNIQUES.md](TECHNIQUES.md) |
+| **Eval Harness v3, Bounded RLM Composition & `pdc evolve`** | **Eval Harness v3** adds dense Pooled Criterion Pass Rate, Hallucination-Gated All-Pass Rate, Near-Pass (`0`/`<=1`/`<=2`), 3-trial reliability bars, 5-bucket token cost accounting, stratified splits, and Cross-Model + Thinking-Off transfer matrices. **Bounded RLM Composition** (`pedacito/rlm_exec.py`) enables read-only `sub_query`/`map_chunks`/`chunk_text` inside `mcp_codemode`'s AST sandbox plus 3-stage decomposition-curriculum trajectories. **`pdc evolve`** automates code-level harness evolution with a filesystem archive (`.pedacito/evolve/`), Pareto accuracy-vs-context frontier, `min_delta` promotion gate, and non-overridable security lockouts. | [TECHNIQUES.md](TECHNIQUES.md) |
+
+<details>
+<summary>Previous releases (v0.3.0 – v0.8.6)</summary>
+
 ## What's new in 0.8.6
 
 **v0.8.6** consolidates **v0.8.1–v0.8.6** into a unified release: unified thinking and reasoning controls across local and hosted providers, diff-gated external writes and dynamic local-service sandboxing, Plan-First Campaign Mode with a live GUI Cockpit, CPU-only semantic routing, and modular architecture and edit-trust polish:
@@ -76,9 +88,6 @@ Client Protocol for editors and agent hosts.
 | **Plan-First Campaign Mode & Live Cockpit (v0.8.4)** | Index-backed WP DAGs, git worktree & non-git checkpoint/VirtualWorkspace isolation, per-WP hybrid model routing, zero-tool-loop review packets, crash-proof `CampaignJournal`, GUI Campaign Cockpit with Pause/Take Over/Resume, and `--channels` alerts. | [CAMPAIGNS.md](docs/CAMPAIGNS.md) |
 | **CPU-Only Semantic Routing (`pedacito[router]`, v0.8.3)** | Lazy-loaded `model2vec` EN/ES static-embedding router (zero GPU VRAM) with 3-tier advisory safety boundary and 260-prompt EN/ES routing benchmark. | [ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | **Architecture, Edit Trust & High-Contrast Polish (v0.8.1–v0.8.2)** | Modular package decomposition (`tools/`, `edits/`, `llm/transports/`, `gui/routes/`, `loop/phases/`), `SessionStore` consolidation, atomic review WAL, creation-aware & arrow-param-safe verification gates, Lemonade VRAM handoff for image generation, and universal WCAG AAA High-Contrast toggle across all 7 UI locales. | [CONTRIBUTING.md](docs/CONTRIBUTING.md) |
-
-<details>
-<summary>Previous releases (v0.3.0 – v0.8.0)</summary>
 
 ## What's new in 0.8.0
 

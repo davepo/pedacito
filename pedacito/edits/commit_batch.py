@@ -20,6 +20,11 @@ from .classify_renames import (
     _placeholder_comment,
     classify_renames,
 )
+from .guards import (
+    forbidden_target_refusal,
+    merge_conflict_refusal,
+    negative_file_scope,
+)
 from .validate_targets import (
     _plausible_new_path,
     _validate,
@@ -192,6 +197,13 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                     False, rel,
                     f"denied by policy ({d.matched_rule}): {d.reason}"))
                 del groups[rel]
+                continue
+            # A `taint:quarantined` `"ask"` must never be silently allowed:
+            # prompt the live broker, else fail closed (ARCH-05 / WP-9001a).
+            refusal = security.resolve_quarantine_ask(d, "write", rel)
+            if refusal:
+                results.append(Result(False, rel, refusal))
+                del groups[rel]
     except Exception as exc:
         # FAIL CLOSED: a policy evaluation error must never read as "allowed";
         # every remaining edit is refused rather than applied un-gated.
@@ -228,6 +240,30 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                     "task never read this file and its title does not name "
                     "it, so it may not be modified; creating new files is "
                     "still allowed"))
+                del groups[rel]
+
+    # ---- negative file scope + git merge conflicts (shared with answer.py) --
+    # ARCH-17: the "do not modify <path>" / "do not modify any existing file"
+    # constraints and the mid-merge refusal gate EVERY edit entry point, not
+    # just the ordinary answer path. A dry run filters the negative scope the
+    # same way (so a preflight sees exactly what the write would refuse); the
+    # merge-conflict refusal is apply-only (a review still shows the proposal).
+    deny_paths, forbids_existing, exempt_paths = negative_file_scope(task_text)
+    if deny_paths or forbids_existing:
+        created = set(getattr(cfg, "_task_created_keys", None) or ()) \
+            if cfg is not None else set()
+        for rel in list(groups):
+            refusal = forbidden_target_refusal(
+                root_resolved, rel, deny_paths, forbids_existing, created,
+                exempt_paths)
+            if refusal:
+                results.append(Result(False, rel, refusal))
+                del groups[rel]
+    if not dry_run:
+        for rel in list(groups):
+            refusal = merge_conflict_refusal(root_resolved, rel)
+            if refusal:
+                results.append(Result(False, rel, refusal))
                 del groups[rel]
 
     # ---- whole-file deletions ----------------------------------------------
@@ -420,6 +456,12 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                 results.append(Result(
                     False, rel,
                     f"denied by policy ({d.matched_rule}): {d.reason}"))
+                continue
+            # A `taint:quarantined` `"ask"` must never be silently allowed
+            # (ARCH-05 / WP-9001a): prompt the live broker, else fail closed.
+            refusal = security.resolve_quarantine_ask(d, "delete", rel)
+            if refusal:
+                results.append(Result(False, rel, refusal))
                 continue
             try:
                 path = security.resolve_safe_path(root_resolved, rel)
@@ -677,6 +719,23 @@ def _backup_one(src: Path, rel: str, backup_dir: Path | None) -> None:
                            keep_existing=False)
 
 
+def _sha256_text(data: bytes) -> str:
+    """The SHA-256 of ``data`` as LF-normalised, BOM-stripped UTF-8 text.
+
+    This is the exact normalisation ``apply_edits`` records in ``Result.sha``
+    (``sha256(moved_original.encode())``), so an on-disk CRLF/BOM file hashes to
+    the same digest its preview carried. Used to verify a preview/preimage
+    against raw bytes without ever mistaking a Windows CRLF/BOM file for a
+    stale one (ARCH-02).
+    """
+    text = data.decode("utf-8", "replace")
+    if text.startswith(fileio.BOM):
+        text = text[1:]
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
                        backup_dir: Path | None = None, cfg=None,
                        allowlist: set[str] | None = None,
@@ -713,6 +772,24 @@ def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
     root = Path(root)
     root_resolved = root.resolve()
 
+    # WP-9003 (ARCH-02): hold the per-root cross-process atomic lock across the
+    # entire recover -> validate -> prepare -> commit -> finish sequence so two
+    # concurrent threads or processes can never roll back each other's in-flight
+    # transaction mid-commit.
+    with journal_mod._atomic_lock(root_resolved):
+        return _apply_edits_atomic_locked(
+            root, root_resolved, edits, backup=backup, backup_dir=backup_dir,
+            cfg=cfg, allowlist=allowlist, expected_sha256=expected_sha256,
+            allow_whole_file=allow_whole_file, journal_mod=journal_mod)
+
+
+def _apply_edits_atomic_locked(
+        root: Path, root_resolved: Path, edits: list[Edit], *,
+        backup: bool, backup_dir: Path | None, cfg,
+        allowlist: set[str] | None,
+        expected_sha256: dict[str, str] | None,
+        allow_whole_file: bool,
+        journal_mod) -> list[Result]:
     # A crashed previous run may have left a "prepared" transaction mid-commit:
     # roll it back before staging anything new.
     try:
@@ -761,6 +838,15 @@ def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
         write_rels[r.file] = r.after
         delete_rels.update(r.renames_from)
 
+    # ARCH-17: refuse an atomic commit that would bury unresolved git merge
+    # conflicts. The preflight dry run above intentionally does NOT run the
+    # apply-only merge-conflict gate (a review still shows the proposal), so it
+    # is enforced here, before any preimage is read or written.
+    for rel in sorted(set(write_rels) | delete_rels):
+        refusal = merge_conflict_refusal(root_resolved, rel)
+        if refusal:
+            return [Result(False, rel, refusal)]
+
     # Read the preimage bytes of every existing affected file; new files are
     # recorded as creations so recovery can remove them.
     preimages: dict[str, bytes] = {}
@@ -775,16 +861,46 @@ def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
         elif rel in write_rels:
             created.append(rel)
 
+    dry_by_key = {fileio.path_key(r.file): r for r in dry}
+
     # A caller that previewed bytes can pin them: refuse a stale apply before
-    # the durable transaction record is even created.
+    # the durable transaction record is even created.  Accept a match against
+    # EITHER the raw on-disk bytes SHA-256 OR the LF-normalised, BOM-stripped
+    # text SHA-256 (the digest `apply_edits` recorded in `Result.sha`), so a
+    # Windows CRLF/BOM file never deterministically aborts as "stale"
+    # (ARCH-02).
     if expected_sha256:
         for rel, wanted in expected_sha256.items():
             data = preimages.get(rel)
-            got = hashlib.sha256(data).hexdigest() if data is not None else ""
-            if data is None or got != str(wanted):
+            wanted = str(wanted)
+            if data is None:
                 return [Result(False, rel,
                                "atomic batch aborted: this file changed after "
                                "the preview; nothing was written")]
+            if hashlib.sha256(data).hexdigest() != wanted \
+                    and _sha256_text(data) != wanted:
+                return [Result(False, rel,
+                               "atomic batch aborted: this file changed after "
+                               "the preview; nothing was written")]
+
+    # Close the TOCTOU gap between the dry-run preview and the preimage capture:
+    # a non-rename file whose bytes drifted between the two must abort before
+    # the durable transaction record is even created. Renames fold source text
+    # into `Result.before`, so their target's raw preimage never matches the
+    # preview and is skipped here.
+    for rel in sorted(set(write_rels) | delete_rels):
+        dr = dry_by_key.get(fileio.path_key(rel))
+        if dr is None or (getattr(dr, "renames_from", None) or ()):
+            continue
+        data = preimages.get(rel)
+        want = getattr(dr, "sha", "") or ""
+        if data is None or not want:
+            continue
+        if _sha256_text(data) != want \
+                and hashlib.sha256(data).hexdigest() != want:
+            return [Result(False, rel,
+                           "atomic batch aborted: this file changed after the "
+                           "preview; nothing was written")]
 
     # Snapshot + WAL durable before writes; a snapshot failure stops the batch.
     try:
@@ -851,8 +967,15 @@ def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
                 undone += 1
             except (OSError, security.SecurityError):
                 pass
-        journal_mod.finish_atomic(root_resolved, txn.tx_id, "rolled_back")
-        journal_mod.remove_atomic(root_resolved, txn.tx_id)
+        if undone == len(undo):
+            journal_mod.finish_atomic(root_resolved, txn.tx_id, "rolled_back")
+            journal_mod.remove_atomic(root_resolved, txn.tx_id)
+        else:
+            # WP-9003 (ARCH-02): a partial rollback must KEEP the WAL record and
+            # its preimages on disk (do NOT remove_atomic), so the exact bytes
+            # that could not be restored stay recoverable.
+            journal_mod.finish_atomic(root_resolved, txn.tx_id,
+                                      "recovery_failed")
         msg = (f"write batch failed: {exc}; rolled back {undone} of "
                f"{len(undo)} file mutation(s) to their pre-batch state")
         if undone != len(undo):

@@ -56,6 +56,7 @@ import re
 import socket
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
@@ -219,8 +220,12 @@ ENV_TEMPLATE_NAMES = {".env.example", ".env.sample", ".env.template",
 SENSITIVE_DIRS = {".ssh", ".gnupg", ".aws", ".docker", ".config/gcloud"}
 
 # A secret/credential file with one of these suffixes is still secret:
-# `server.pem.bak`, `id_rsa.old`, `credentials.json.orig`.
-_SENSITIVE_BACKUP_SUFFIXES = (".bak", ".old", ".orig")
+# `server.pem.bak`, `id_rsa.old`, `credentials.json.orig`. The suffixes are
+# stripped ITERATIVELY (ARCH-07), so a chained `.env.bak.bak` (or `.env.bak~`)
+# is still detected, and editor/backup artifacts (`.swp`, `.tmp`, trailing `~`)
+# and a secret renamed to `.txt` are caught too.
+_SENSITIVE_BACKUP_SUFFIXES = (".bak", ".old", ".orig", ".backup", ".swp",
+                              ".swo", ".tmp", ".txt", "~")
 
 # Is `.foo.env` sensitive? Only as an exact name; `app.env` style files are
 # the project's own config samples and stay readable.
@@ -252,24 +257,32 @@ def is_sensitive_path(path) -> bool:
     if not parts:
         return False
     name = parts[-1]
-    # `!*.pub`: public keys are safe and must stay readable/indexable -- the
-    # check runs FIRST so `id_rsa.pub` never hits the `id_rsa*` pattern.
-    if name.endswith(".pub"):
-        return False
-    # A file under .ssh/.gnupg/.aws/... is sensitive however it is named.
+    # A file under .ssh/.gnupg/.aws/... is sensitive however it is named: the
+    # directory check runs BEFORE the `.pub` early-return so a `.pub` (or any
+    # other) file inside a sensitive directory is still refused (ARCH-07).
     for d in SENSITIVE_DIRS:
         sub = tuple(d.split("/"))
         for i in range(len(parts) - len(sub) + 1):
             if tuple(parts[i:i + len(sub)]) == sub:
                 return True
+    # `!*.pub`: public keys are safe and must stay readable/indexable -- but
+    # only OUTSIDE a sensitive directory (checked above).
+    if name.endswith(".pub"):
+        return False
     if name in ENV_TEMPLATE_NAMES:
         return False
-    # A secret with a backup/old/orig suffix is still secret.
+    # A secret with a chained backup/editor suffix is still secret: strip every
+    # trailing suffix iteratively (`.env.bak.bak`, `id_rsa~`, `id_rsa.old.txt`).
     base_name = name
-    for suffix in _SENSITIVE_BACKUP_SUFFIXES:
-        if base_name.endswith(suffix):
-            base_name = base_name[: -len(suffix)]
+    while True:
+        stripped = base_name
+        for suffix in _SENSITIVE_BACKUP_SUFFIXES:
+            if base_name.endswith(suffix) and len(base_name) > len(suffix):
+                stripped = base_name[:-len(suffix)]
+                break
+        if stripped == base_name:
             break
+        base_name = stripped
     if base_name == ".env" or base_name.startswith(".env."):
         # `.env`, `.env.local`, `.env.production`... all hold live secrets.
         return True
@@ -401,9 +414,19 @@ def check_sensitive_write(
         return False, message
 
     sess = session_ctx.current_session()
-    mode = str(getattr(sess, "mode", "") or "").lower()
-    if sess is not None and mode in (
-            "plan", "ask", "headless", "unattended"):
+    # The session's TRANSPORT mode (`interactive`/`gui`/`tui`/`daemon`/`acp`/
+    # `subagent`/`headless`) is distinct from the PERMISSION mode
+    # (`plan`/`ask`/`accept-edits`/`workspace-write`/`danger`). Headless and
+    # unattended TRANSPORT modes never consult the policy, and a read-only
+    # (`plan`) or ask-first (`ask`) PERMISSION mode (from `cfg.permission_mode`,
+    # not `sess.mode`) refuses too.
+    sess_mode = str(getattr(sess, "mode", "") or "").strip().lower()
+    perm_mode = str(
+        getattr(getattr(sess, "cfg", None), "permission_mode", "") or "")
+    perm_mode = perm_mode.strip().lower()
+    if sess is not None and (
+            sess_mode in ("headless", "unattended")
+            or perm_mode in ("plan", "ask")):
         return False, message
     decision = None
     try:
@@ -595,6 +618,10 @@ def resolve_checked(host: str, allowed_hosts=()) -> tuple[str, list[str]]:
                     "address; web tools refuse it (SSRF guard) unless the "
                     "host is named explicitly in fetch_allowed_hosts"), []
         return "", [host]
+    if is_private_host(host) and not host_named_explicitly(host, named):
+        return (f"{host} is a loopback/link-local/private-network "
+                "address; web tools refuse it (SSRF guard) unless the "
+                "host is named explicitly in fetch_allowed_hosts"), []
     try:
         infos = socket.getaddrinfo(host, None)
     except (OSError, ValueError) as exc:
@@ -672,6 +699,55 @@ _CATEGORY_CAPABILITY = {
     CAT_LOCAL_SERVICE: "local_service",
     CAT_MODE_ESCALATION: "write",
 }
+
+# Reverse map: policy capability -> broker category, for escalating a
+# `taint:quarantined` `"ask"` verdict to the human (WP-9001a). Unmapped
+# mutating capabilities (a bare `write`/`delete`) default to `CAT_SHELL`, the
+# legacy escalation category.
+_CAPABILITY_CATEGORY = {
+    "run": CAT_SHELL,
+    "hook": CAT_SHELL,
+    "mcp": CAT_MCP_TOOL,
+    "network": CAT_WEB_ACCESS,
+    "sensitive_write": CAT_SENSITIVE_FILE,
+    "external_write": CAT_EXTERNAL_WRITE,
+    "local_service": CAT_LOCAL_SERVICE,
+}
+
+
+def resolve_quarantine_ask(decision, capability: str, target: str) -> str:
+    """Resolve a ``taint:quarantined`` ``"ask"`` verdict -- never silently allow it.
+
+    When `decision` is ``"ask"`` with ``matched_rule == "taint:quarantined"`` the
+    turn may NOT auto-approve the mutating capability: this prompts the live
+    permission broker when one is active and returns ``""`` only when the human
+    approves; otherwise it returns a refusal message the caller must surface
+    (fail closed). Any other decision returns ``""`` (the caller's normal flow
+    applies). Shared by the edit engines, hooks and the tools' ``_policy_denied``
+    so none of them can silently drop a quarantine verdict (ARCH-05).
+    """
+    if decision is None:
+        return ""
+    verdict = getattr(decision, "decision", None)
+    matched_rule = str(getattr(decision, "matched_rule", "") or "")
+    if verdict != "ask" or matched_rule != "taint:quarantined":
+        return ""
+    reason = str(getattr(decision, "reason", "") or "")
+    category = _CAPABILITY_CATEGORY.get(capability, CAT_SHELL)
+    if permission_broker_active():
+        allowed, msg = request_permission(
+            category=category,
+            action_summary=f"Approve quarantined {capability}: {target}",
+            detail=reason,
+            risk_level="high",
+            reason=reason,
+            key=f"taint:{capability}:{target}")
+        if allowed:
+            return ""
+        return msg or DENIED_MESSAGE
+    return (f"denied by policy ({matched_rule}): {reason} "
+            "(headless: a quarantined turn needs explicit human approval)")
+
 
 # Categories that must ALWAYS go through a human decision: they are never
 # auto-approved by `auto-safe` / `auto-classified`, even when the risk level
@@ -858,23 +934,18 @@ class SessionPermissionBroker:
                 return True
         return False
 
-    def _taint_quarantined_external_write(self, key: str) -> bool:
-        """True when the active turn is taint-quarantined for the external
-        write capability, so a cached grant must NOT silently auto-approve."""
-        try:
-            from . import taint
-            quarantined, _reason = taint.quarantine_gate(
-                "external_write", key or "")
-            return bool(quarantined)
-        except Exception:
-            return False
+    def _taint_quarantined(self, category: str, key: str = "") -> bool:
+        """True when the active turn is taint-quarantined for `category`, so a
+        cached grant must NOT silently auto-approve (WP-9001a / SEC-03).
 
-    def _taint_quarantined_local_service(self) -> bool:
-        """True when the active turn is taint-quarantined for the local-service
-        capability, so a cached grant must NOT silently auto-approve."""
+        Only mutating categories are judged: a read-only `external_read` grant
+        is not quarantine-gated (reading cannot exfiltrate on its own)."""
+        capability = _CATEGORY_CAPABILITY.get(category)
+        if capability is None:
+            return False
         try:
             from . import taint
-            quarantined, _reason = taint.quarantine_gate("local_service", "")
+            quarantined, _reason = taint.quarantine_gate(capability, key or "")
             return bool(quarantined)
         except Exception:
             return False
@@ -1014,12 +1085,12 @@ class SessionPermissionBroker:
 
         with self._lock:
             if (category, key) in self._run_grants or (category, key) in self._session_grants:
-                # A cached local-service grant is still refused while the turn
-                # is taint-quarantined: reaching a local admin CLI/loopback
-                # service is mutating, and a quarantined turn must never
-                # silently widen the network/write boundary (WP-8502b).
-                if category == CAT_LOCAL_SERVICE \
-                        and self._taint_quarantined_local_service():
+                # A cached grant is still refused while the turn is
+                # taint-quarantined: a prior shell/test/mcp/web/install allow
+                # must never silently auto-approve a later quarantined mutating
+                # action through the `f"{category}:*"` session wildcard or the
+                # exact-key run grant (SEC-03 / WP-9001a).
+                if self._taint_quarantined(category, key):
                     pass
                 else:
                     self._record_local_service_ports(service_ports)
@@ -1049,7 +1120,7 @@ class SessionPermissionBroker:
                 # is taint-quarantined: writing outside the project is mutating,
                 # and a quarantined turn must never silently widen the write
                 # boundary (WP-8501).
-                if self._taint_quarantined_external_write(key):
+                if self._taint_quarantined(CAT_EXTERNAL_WRITE, key):
                     pass
                 else:
                     self._emit(
@@ -1398,18 +1469,32 @@ def is_external_write_unattended(cfg=None) -> bool:
     sess = session_ctx.current_session()
     if sess is None:
         return False
-    mode = str(getattr(sess, "mode", "") or "").strip().lower()
-    if mode in ("headless", "daemon", "subagent", "unattended",
-                "plan", "ask"):
+    # The session's TRANSPORT mode (interactive/gui/tui/daemon/acp/subagent/
+    # headless) is distinct from the PERMISSION mode (`plan`/`ask`/...). Only
+    # the non-interactive transport modes mark the run unattended here.
+    sess_mode = str(getattr(sess, "mode", "") or "").strip().lower()
+    if sess_mode in ("headless", "daemon", "subagent", "unattended"):
         return True
     broker = getattr(sess, "permission_broker", None)
-    if broker is None:
-        return False
-    if not bool(getattr(broker, "_interactive", True)):
+    if broker is not None:
+        if not bool(getattr(broker, "_interactive", True)):
+            return True
+        broker_approval = str(getattr(broker, "approval_policy", "ask")
+                              or "ask").strip().lower()
+        return broker_approval == "never"
+    # No broker bound on the SessionContext: a read-only (`plan`) mode always
+    # fails closed. In `ask` mode, check whether a global interactive permission
+    # broker (e.g. GUI `core.install_permission_broker()`) is active before
+    # declaring the run unattended.
+    perm_mode = str(
+        getattr(cfg, "permission_mode", None)
+        or getattr(getattr(sess, "cfg", None), "permission_mode", None)
+        or "ask").strip().lower()
+    if perm_mode == "plan":
         return True
-    broker_approval = str(getattr(broker, "approval_policy", "ask")
-                          or "ask").strip().lower()
-    return broker_approval == "never"
+    if perm_mode == "ask" and not permission_broker_active():
+        return True
+    return False
 
 
 def request_permission(category: str, action_summary: str, detail: str = "",
@@ -3416,8 +3501,19 @@ def _session_ack_key(root) -> tuple[str, str] | str:
     return root_key
 
 
-_SESSION_ACK: dict[tuple[str, str] | str, set[str]] = {}
+_SESSION_ACK: OrderedDict = OrderedDict()
 _ACK_LOCK = threading.RLock()
+# Hard cap on the in-memory session-acknowledgment ledger (ARCH-23): a long-
+# running daemon that touches many sessions/roots must not accumulate an
+# unbounded set of acknowledgment sets. Least-recently-used entries evict first.
+_SESSION_ACK_MAX = 512
+
+
+def _ack_touch(key) -> None:
+    """Mark `key` most-recently-used and evict the oldest past the cap."""
+    _SESSION_ACK.move_to_end(key)
+    while len(_SESSION_ACK) > _SESSION_ACK_MAX:
+        _SESSION_ACK.popitem(last=False)
 
 
 def _normalise_fingerprints(values) -> set[str]:
@@ -3456,6 +3552,8 @@ def load_acknowledged_fingerprints(root) -> set[str]:
     key = _session_ack_key(root)
     with _ACK_LOCK:
         session = set(_SESSION_ACK.get(key, set()))
+        if key in _SESSION_ACK:
+            _ack_touch(key)
     disk = _read_ack_file(root) if root is not None else set()
     return disk | session
 
@@ -3474,6 +3572,7 @@ def acknowledge_findings(root, fingerprints) -> set[str]:
     with _ACK_LOCK:
         session = _SESSION_ACK.setdefault(key, set())
         session.update(wanted)
+        _ack_touch(key)
         clear_security_cache(root)
         if root is None or not wanted:
             return load_acknowledged_fingerprints(root)
@@ -3774,9 +3873,30 @@ def ensure_gitignore_entries(root, patterns=None) -> list[str]:
 
 # --- status, notifications and outbound policy --------------------------
 
-_STATUS_CACHE: dict[str, tuple[float, dict]] = {}
+_STATUS_CACHE: OrderedDict = OrderedDict()
 _STATUS_LOCK = threading.Lock()
 _STATUS_TTL = 20.0
+# Hard cap on the GUI status payload cache (ARCH-23): a daemon polling many
+# roots must not grow an unbounded entry list. Least-recently-used entries
+# evict first, in addition to the per-entry TTL.
+_STATUS_CACHE_MAX = 256
+
+
+def _status_touch(key) -> None:
+    """Mark `key` most-recently-used and evict the oldest past the cap."""
+    _STATUS_CACHE.move_to_end(key)
+    while len(_STATUS_CACHE) > _STATUS_CACHE_MAX:
+        _STATUS_CACHE.popitem(last=False)
+
+
+def _status_prune() -> None:
+    """Drop TTL-expired entries, oldest first (an OrderedDict preserves the
+    insertion order, so the earliest entries are the oldest)."""
+    now = time.monotonic()
+    expired = [k for k, (stamp, _) in _STATUS_CACHE.items()
+               if now - stamp > _STATUS_TTL]
+    for k in expired:
+        _STATUS_CACHE.pop(k, None)
 
 
 def outbound_mode(cfg) -> str:
@@ -3818,6 +3938,7 @@ def security_status(root, cfg=None, files=None, use_cache: bool = False) -> dict
         with _STATUS_LOCK:
             entry = _STATUS_CACHE.get(key)
             if entry and time.monotonic() - entry[0] <= _STATUS_TTL:
+                _status_touch(key)
                 return entry[1]
     findings = unacknowledged_findings(
         scan_workspace_secrets(root, files=files), root)
@@ -3826,6 +3947,8 @@ def security_status(root, cfg=None, files=None, use_cache: bool = False) -> dict
     if files is None and root is not None:
         with _STATUS_LOCK:
             _STATUS_CACHE[key] = (time.monotonic(), payload)
+            _status_touch(key)
+            _status_prune()
     return payload
 
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import fnmatch
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -85,6 +86,14 @@ def _shared_prefix_eligible(cfg) -> bool:
 def child_config(cfg):
     """A read-only copy of `cfg` for a child agent."""
     child = copy.copy(cfg)
+    # ARCH-23: `copy.copy(cfg)` aliases the parent's mutable runtime blackboard
+    # (`cfg._*` dict/list/set attrs). Give the child a fresh, isolated
+    # `TaskRunContext` so it never mutates the parent's in-flight state.
+    try:
+        from .loop.types import detach_task_context
+        child._task_context = detach_task_context(cfg)
+    except Exception:
+        pass
     depth = int(getattr(cfg, "_depth", 0) or 0) + 1
     child._depth = depth
     for flag in ("allow_write", "allow_shell", "allow_browser",
@@ -388,6 +397,49 @@ def _narrow_policy(ctx: session_ctx.SessionContext, role: str) -> Any:
     return policy_mod.PolicyEngine(cfg, root=root)
 
 
+# File-access capabilities whose `target` is a project-relative path and may be
+# confined to a worker's evidence_scope. Pattern/query capabilities (grep,
+# find, outline) target text, not a path, and are deliberately left alone.
+_SCOPED_CAPABILITIES = frozenset({
+    "read", "write", "edit", "delete", "rename", "move", "append",
+})
+
+
+class _ScopedPolicyEngine:
+    """A policy engine that also refuses any path outside the worker's
+    ``evidence_scope`` (ARCH-18): the disjoint partition is enforced at the
+    policy layer, not only by post-hoc evidence-span filtering.
+
+    It is a transparent proxy around the real (narrowed) engine: every
+    attribute/call forwards to the base, and only ``evaluate`` first denies a
+    scoped file-access capability whose target path falls outside the scope."""
+
+    def __init__(self, base: Any, scope: tuple[str, ...]):
+        self._base = base
+        self._scope = tuple(scope or ())
+
+    def _scope_denial(self, req: Any) -> Any:
+        capability = str(getattr(req, "capability", "") or "")
+        if capability not in _SCOPED_CAPABILITIES:
+            return None
+        target = str(getattr(req, "target", "") or "")
+        if target and not _in_scope(target, self._scope):
+            from . import policy as policy_mod
+            return policy_mod.PolicyDecision(
+                "deny", "evidence_scope",
+                f"path {target!r} is outside this worker's evidence scope")
+        return None
+
+    def evaluate(self, req=None, *args, **kwargs):
+        denied = self._scope_denial(req)
+        if denied is not None:
+            return denied
+        return self._base.evaluate(req, *args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._base, name)
+
+
 def _event_sink(root: Path | None, cfg: Any) -> Any:
     try:
         from . import events as events_mod
@@ -409,13 +461,53 @@ def _child_context(
     from . import security
 
     cfg = session_ctx.clone_config(getattr(parent_ctx, "cfg", None))
+    # ARCH-18: a child is exactly one level deeper and may never spawn another
+    # subagent (recursive allow_subagents / fork_subagents are disabled), so a
+    # fan-out can never blow past the depth cap.
+    try:
+        cfg._depth = int(getattr(cfg, "_depth", 0) or 0) + 1
+    except Exception:
+        pass
+    try:
+        cfg.allow_subagents = False
+    except Exception:
+        pass
+    try:
+        cfg.fork_subagents = False
+    except Exception:
+        pass
     approval = str(getattr(cfg, "approval_policy", "ask") or "ask").lower()
     run_root = Path(root) if root is not None else getattr(parent_ctx, "root", None)
+
+    # ARCH-18: resolve the verifier's REAL model via `roles.client_for` /
+    # `spec.profile` (a distinct family where configured) instead of reusing the
+    # parent's client, so a cross-family second opinion actually runs on the
+    # other model, not merely recording the family name post-hoc.
+    client = getattr(parent_ctx, "client", None)
+    if spec.role == "verifier":
+        try:
+            from . import roles
+            profile = str(getattr(spec, "profile", "") or "").strip()
+            verifier_client = client
+            if profile:
+                derived = roles.derive_config(cfg, profile)
+                if derived is not None:
+                    from .llm import LLMClient
+                    verifier_client = LLMClient(derived)
+                else:
+                    verifier_client = roles.client_for(cfg, "verifier", client)
+            else:
+                verifier_client = roles.client_for(cfg, "verifier", client)
+            if verifier_client is not None:
+                client = verifier_client
+        except Exception:
+            client = getattr(parent_ctx, "client", None)
+
     child = session_ctx.SessionContext(
         root=run_root,
         cfg=cfg,
         idx=getattr(parent_ctx, "idx", None),
-        client=getattr(parent_ctx, "client", None),
+        client=client,
         permission_broker=None,
         policy=None,
         parent_session_id=str(parent_ctx.session_id),
@@ -432,7 +524,17 @@ def _child_context(
         event_bus=bus,
         interactive=False,             # a worker never blocks the parent on a human
     )
-    child.policy = _narrow_policy(parent_ctx, spec.role)
+    narrowed = _narrow_policy(parent_ctx, spec.role)
+    # ARCH-18: enforce `evidence_scope` inside the child's PolicyEngine (not
+    # only by post-hoc span filtering), and attach it to the cloned cfg so
+    # `policy.enforce` picks the narrowed engine up during gather/answer.
+    if spec.evidence_scope:
+        narrowed = _ScopedPolicyEngine(narrowed, spec.evidence_scope)
+    child.policy = narrowed
+    try:
+        cfg.policy = narrowed
+    except Exception:
+        pass
     # A child can only ever narrow the parent: force the read-only flags for
     # explore/verifier and keep the shared index/client (usage counted once).
     if spec.role in ("explore", "verifier"):
@@ -522,11 +624,17 @@ def run_parallel_subagents(
     run = runner or _default_runner
     parent_root = getattr(parent_ctx, "root", None)
     git_repo = _is_git_repo(parent_root)
+    # ARCH-18: without a git worktree to isolate a mutating `general` worker,
+    # concurrent general workers would race on the same root. Serialize them
+    # safely (a shared mutex) instead of letting two writers clobber each other.
+    general_mutex = threading.Lock() if not git_repo else None
 
     def _run_one(index_spec: tuple[int, SubagentSpec]) -> SubagentOutcome:
         idx, spec = index_spec
         child = _child_context(parent_ctx, spec)
         handle = None
+        if general_mutex is not None and spec.role == "general":
+            general_mutex.acquire()
         try:
             if spec.role == "general" and git_repo and parent_root is not None:
                 from . import worktree
@@ -536,9 +644,17 @@ def run_parallel_subagents(
                     dirty_policy="refuse", ephemeral=False)
                 child.root = handle.path
                 child.worktree = handle
-                # Re-point the child's policy at the worktree root.
-                child.policy = _narrow_policy_for_root(parent_ctx, spec,
-                                                       handle.path)
+                # Re-point the child's policy at the worktree root (enforcing
+                # the worker's evidence_scope inside the policy layer too).
+                narrowed = _narrow_policy_for_root(parent_ctx, spec,
+                                                   handle.path)
+                if spec.evidence_scope:
+                    narrowed = _ScopedPolicyEngine(narrowed, spec.evidence_scope)
+                child.policy = narrowed
+                try:
+                    child.cfg.policy = narrowed
+                except Exception:
+                    pass
                 # WP-8102: re-root the child's index onto the isolated worktree
                 # (following daemon's `_re_root_index`) so parallel `general`
                 # workers never read/write the parent project's Index.
@@ -561,6 +677,17 @@ def run_parallel_subagents(
                 session_id=outcome.session_id or child.session_id,
                 worktree_branch=outcome.worktree_branch or branch,
             )
+            # ARCH-18: a successful `general` worktree must never leak an
+            # untouched worktree on disk -- remove it (the digest is the
+            # worker's result). A failed worker keeps its branch for inspection
+            # via the exception path below.
+            if handle is not None and outcome.ok:
+                try:
+                    from . import worktree
+                    worktree.remove_session_worktree(handle, force=True,
+                                                     delete_branch=False)
+                except Exception:
+                    pass
             _emit(child, parent_ctx, "subagent_finished",
                   role=spec.role, session_id=child.session_id,
                   ok=bool(outcome.ok))
@@ -579,6 +706,9 @@ def run_parallel_subagents(
                                    worktree_branch=(handle.branch
                                                     if handle is not None else ""),
                                    error=err)
+        finally:
+            if general_mutex is not None and spec.role == "general":
+                general_mutex.release()
 
     from .session_ctx import ContextThreadPoolExecutor
     ordered = list(enumerate(specs))

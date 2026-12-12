@@ -69,10 +69,15 @@ CONNECT_HELP = """\
     only listens on 127.0.0.1 and a remote machine gets refused.
   - Ollama: it binds to 127.0.0.1 by default. Set OLLAMA_HOST=0.0.0.0 (or the
     machine's address) in its environment before starting it, then restart.
+  - Lemonade: the OpenAI-compatible endpoint defaults to port 8000 (some
+    builds use 13305), and it binds to loopback unless started with --host.
+  - llama-server (llama.cpp): its OpenAI-compatible endpoint defaults to
+    port 8080; pass --host 0.0.0.0 to accept connections from another machine.
   - If you're on a different machine from the server, check the URL and port
     in your config match where it's actually listening (LM Studio defaults to
-    port 1234 and Ollama to 11434, but any port works; `pedacito models scan`
-    finds a server wherever it listens)."""
+    port 1234, Ollama to 11434, Lemonade to 8000/13305 and llama-server to
+    8080, but any port works; `pedacito models scan` finds a server wherever
+    it listens)."""
 
 LOAD_HELP = """\
   The server found the model but could not load it. Usual causes, in order:
@@ -527,9 +532,12 @@ def unload_model(client) -> str:
     speaks each runtime's native lifecycle endpoint (Lemonade
     ``{"model_name": ...}`` on ``/v1/unload``, Strata/Avalon ``/v1/unload``,
     llama-server ``/models/unload``) with the profile's own key/env threaded
-    through. When that control plane has no answer, the legacy best-effort
-    spellings are tried: Ollama ``POST /api/generate {"keep_alive": 0}`` and
-    LM Studio ``POST /api/v0/models/unload``. Hosted APIs are never touched.
+    through. A lease veto (``skipped``) is final: the legacy spellings are
+    NOT tried after it, so a specialist handoff can never evict a model an
+    active session holds (ARCH-14). When the control plane has no answer,
+    the legacy best-effort spellings are tried: Ollama
+    ``POST /api/generate {"keep_alive": 0}`` and LM Studio
+    ``POST /api/v0/models/unload``. Hosted APIs are never touched.
     """
     cfg = getattr(client, "cfg", None)
     if cfg is None or not _is_local_server(cfg):
@@ -550,6 +558,11 @@ def unload_model(client) -> str:
         result = {}
     if result.get("ok"):
         return model
+    if result.get("skipped"):
+        # The lease manager refused the unload (leased / pinned / guarded).
+        # Respect the veto: falling through to the raw endpoints below would
+        # evict the model from under the active session anyway.
+        return ""
     for url, payload in (
             (root + "/api/v1/unload", {"model": model}),
             (root + "/api/v0/models/unload", {"model": model}),

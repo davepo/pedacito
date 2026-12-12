@@ -41,51 +41,23 @@ def test_unavailable_tree_sitter_has_a_reason():
         assert chunker_ts._TS_DISABLED_REASON
 
 
-def test_ts_nodes_gc_refcount_stays_disabled_across_overlapping_threads():
-    """GC must stay disabled while ANY thread holds `ts_nodes()` and only
-    re-enable when the outermost holder exits."""
+def test_ts_nodes_never_toggles_global_gc():
+    """`ts_nodes()` must NOT toggle the process-wide GC (ARCH-23).
+
+    Freezing GC process-wide breaks collection for every other thread, so the
+    guard is now a no-op that relies on the version guard and strong local
+    references for tree-sitter Node lifetime safety."""
     from pedacito import chunker_ts
 
     gc_was_on = gc.isenabled()
     gc.enable()
-    a_entered = threading.Event()
-    b_entered = threading.Event()
-    a_exited = threading.Event()
-    observed: dict[str, bool] = {}
-
-    def thread_a():
-        with chunker_ts.ts_nodes():
-            observed["a_inside"] = gc.isenabled()
-            a_entered.set()
-            assert b_entered.wait(timeout=5)
-        observed["a_after_exit"] = gc.isenabled()
-        a_exited.set()
-
-    def thread_b():
-        assert a_entered.wait(timeout=5)
-        with chunker_ts.ts_nodes():
-            observed["b_inside_overlap"] = gc.isenabled()
-            b_entered.set()
-            assert a_exited.wait(timeout=5)
-            # Thread A exited, but Thread B still holds ts_nodes(): GC must stay off.
-            observed["b_after_a_exited"] = gc.isenabled()
-
     try:
-        ta = threading.Thread(target=thread_a)
-        tb = threading.Thread(target=thread_b)
-        ta.start()
-        tb.start()
-        ta.join(timeout=10)
-        tb.join(timeout=10)
-        assert not ta.is_alive() and not tb.is_alive()
-        assert observed["a_inside"] is False
-        assert observed["b_inside_overlap"] is False
-        assert observed["a_after_exit"] is False
-        assert observed["b_after_a_exited"] is False
+        with chunker_ts.ts_nodes():
+            assert gc.isenabled() is True
         assert gc.isenabled() is True
         assert chunker_ts._GC_DEPTH == 0
 
-        # If GC was already disabled before the outermost ts_nodes(), keep it off.
+        # A disabled GC stays disabled (ts_nodes must not force-enable it).
         gc.disable()
         with chunker_ts.ts_nodes():
             assert not gc.isenabled()
@@ -98,8 +70,8 @@ def test_ts_nodes_gc_refcount_stays_disabled_across_overlapping_threads():
 
 
 def test_chunker_ts_multithreaded_parse_stress_and_thread_local_parsers():
-    """Concurrent tree-sitter parses must use thread-local Parser instances,
-    keep GC disabled while inside ts_nodes(), and restore GC cleanly."""
+    """Concurrent tree-sitter parses must use thread-local Parser instances and
+    leave the global GC state untouched (ARCH-23)."""
     from pedacito import chunker_ts
 
     if not chunker_ts.TS_AVAILABLE:

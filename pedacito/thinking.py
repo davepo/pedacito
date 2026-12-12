@@ -534,9 +534,19 @@ def resolve_thinking_spec(model_id: str = "", *, base_url: str = "",
     spec = _spec_from_model_card(card)
     if spec is not None:
         return spec
-    spec = _spec_from_unverified_card(card)
-    if spec is not None:
-        return spec
+    unverified_spec = _spec_from_unverified_card(card)
+    if unverified_spec is not None:
+        # When an old unverified card recorded a coarse toggle ("off"/"on")
+        # before the family DB or live probe knew multi-level effort support
+        # (e.g. Qwen4 / Qwen3.8), let a richer multi-level family/provider
+        # spec upgrade it so the GUI exposes all real thinking levels.
+        if unverified_spec.mode == "toggle":
+            richer = _spec_from_family_and_provider(
+                model_id, base_url, provider, arch_info,
+                family_spec=family_spec)
+            if richer is not None and richer.mode in ("levels", "always_on_levels"):
+                return richer
+        return unverified_spec
 
     meta = server_metadata
     if meta is None and fetch_server_metadata and base_url and model_id \
@@ -889,6 +899,28 @@ def classify_thinking_category(task_text: str, *, profile_tier: str = "",
     return ""
 
 
+def _spec_supports_xhigh(cfg: Any) -> bool:
+    """Best-effort: does the model's resolved ThinkingSpec advertise ``xhigh``?
+
+    Used only when BOTH ceiling knobs are untouched defaults (B-37 / H5-24):
+    a model whose verified card / provider spec genuinely supports ``xhigh``
+    must not be clamped to ``high`` by the global default caps. Never raises
+    and never fetches server metadata (offline-safe)."""
+    try:
+        model_id = str(getattr(cfg, "model", "") or "")
+        clean_model, _ = parse_inline_thinking(model_id)
+        spec = resolve_thinking_spec(
+            clean_model or model_id,
+            base_url=str(getattr(cfg, "base_url", "") or ""),
+            provider=str(getattr(cfg, "provider", "") or ""),
+            server_kind=str(getattr(cfg, "server_kind", "") or ""),
+            cfg=cfg,
+        )
+        return "xhigh" in tuple(getattr(spec, "levels", ()) or ())
+    except Exception:
+        return False
+
+
 def max_thinking_ceiling(cfg: Any) -> str:
     """The effective maximum concrete thinking level configured on ``cfg``.
 
@@ -896,6 +928,9 @@ def max_thinking_ceiling(cfg: Any) -> str:
     can raise the ceiling (e.g. ``"xhigh"``) over an untouched default
     ``max_effort_level = "high"``, while taking the strictest of both when
     both are explicitly configured (or on plain ``SimpleNamespace`` objects).
+    When BOTH knobs are untouched defaults, the ceiling follows the model's
+    resolved capability: a spec advertising ``xhigh`` lifts the default caps
+    (B-37 / H5-24); explicit pins are always enforced strictly.
     """
     if cfg is None:
         return ""
@@ -913,6 +948,11 @@ def max_thinking_ceiling(cfg: Any) -> str:
             return mt
         if me_explicit and not mt_explicit and me:
             return me
+        if not mt_explicit and not me_explicit and _spec_supports_xhigh(cfg):
+            # B-37 / H5-24: untouched default caps must not clamp away a
+            # level the model genuinely supports (verified card / provider
+            # spec lists xhigh). Any explicit pin above still wins strictly.
+            return "xhigh"
     elif type(cfg).__name__ == "Config":
         # Direct Config(...) construction leaves sources={}: allow an explicit
         # non-default value on either knob to raise over the other's default.

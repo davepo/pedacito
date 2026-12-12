@@ -637,3 +637,19 @@ def test_safe_mode_pins_sandbox_read_only():
     assert forced["sandbox"] is True
     assert forced["sandbox_mode"] == "read-only"
 
+
+def test_seatbelt_loopback_bind_for_dev_servers_keeps_outbound_denied(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    ww = sandbox.seatbelt_profile(
+        root, False, [], mode="workspace-write", allow_loopback_bind=True)
+    assert "(deny network*)" in ww
+    assert '(allow network-bind (local ip "localhost:*"))' in ww
+    assert '(allow network-inbound (local ip "localhost:*"))' in ww
+    assert "network-outbound" not in ww
+    # read-only never opens loopback bind
+    ro = sandbox.seatbelt_profile(
+        root, False, [], mode="read-only", allow_loopback_bind=True)
+    assert "network-bind" not in ro
+    assert "network-inbound" not in ro
+

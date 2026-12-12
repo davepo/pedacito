@@ -1351,6 +1351,111 @@ Cada ruta se resuelve mediante `security.resolve_safe_path`, así que se rechaza
 o un junction que escape del proyecto. Cada cadena se redacta, y la vista no hace ninguna llamada de
 red ni al modelo. Un informe de depuración solo se escribe cuando decides guardarlo.
 
+## Límites de confianza de v0.9.0
+
+La versión 0.9.0 refuerza las capas de autorización, sandbox y persistencia con una
+pasada de defensa en profundidad (WP-9001a/b, WP-9002, WP-9007, WP-9008, WP-9012,
+WP-9013, WP-9019, WP-9021). Cada límite de abajo es fijo e innegociable.
+
+### Precedencia de denegación del motor de política y cuarentena de contaminación unificada
+
+El `deny` duro de `PolicyEngine` ahora siempre gana. Un turno en cuarentena por
+contaminación nunca puede degradar un `deny` de modo `plan` a un `ask`: la capa de
+contaminación solo puede *añadir* fricción a una decisión, nunca conceder una
+autoaprobación que la política ya rechazó. Las concesiones de sesión en caché
+(`SEC-03`) se rechazan mientras un turno está en cuarentena, de modo que un "permitir
+para la sesión" anterior nunca autoaprueba silenciosamente después de que el turno
+observó datos no confiables. El `TaintTracker` unificado más la cuarentena de
+`safety.frame` abarca todos los puntos de entrada — ediciones, hooks y concesiones en
+caché por igual — para que un turno en cuarentena no pueda colarse por una ruta que
+olvidó comprobarlo.
+
+### La escalada de capacidades respaldada por el corredor permanece a prueba de fallos
+
+En una sesión interactiva el corredor de permisos en vivo puede ofrecer capacidades
+que la configuración dejó desactivadas (`run`, `write`/`append`/`move`/`delete`,
+`browser`, `screenshot`). Esas ofertas solo existen detrás de un humano en vivo:
+headless, `safe_mode` y modo `plan` permanecen a prueba de fallos, así que una
+ejecución con script o desatendida nunca puede ganar silenciosamente una capacidad
+mutadora. El corredor pregunta con el destino exacto y una diferencia depurada; véase
+[El intermediario de permisos](#el-intermediario-de-permisos).
+
+### SSRF con IP fijada, depuración de unión y alcance del llavero
+
+El HTTP SSRF seguro con IP fijada y compartido vive en `pedacito/net.py`. `webfetch`,
+la sesión HTTP de MCP y `mcp_oauth` resuelven un host una vez mediante
+`security.resolve_checked` y fijan la conexión a esa dirección, de modo que el
+rebinding de DNS y las direcciones privadas/de loopback se rechazan de forma uniforme.
+El depurador de secretos de unión `safety.scrub()` ejecuta tanto `redact` (tokens con
+forma de proveedor, claves privadas, asignaciones de alta entropía) como
+`security.redact_secrets_in_text` (las reglas propias del escáner de auditoría) en una
+sola pasada, y se usa dondequiera que el texto persista. Las credenciales con nombre
+del llavero siempre tienen alcance bajo el espacio de servicio `pedacito`, y cada
+llamada al llavero está limitada a 5 segundos para que un D-Bus Secret Service sin
+cabeza no pueda colgar un turno.
+
+### SEC-01, SEC-02 y almacén de sesiones redactado (SEC-05)
+
+- **SEC-01** — el diálogo de Proveedores y Claves de API limpia el campo de clave en
+  texto plano al cambiar de proveedor, al cerrar el diálogo y al reabrirlo, de modo
+  que un cambio de proveedor nunca arrastra la clave del proveedor anterior y un
+  diálogo reabierto empieza vacío.
+- **SEC-02** — la GUI rechaza de forma dura escribir una `api_key` en texto plano o
+  una tabla `[credentials]` en un `.pedacito.toml` de proyecto. Las credenciales con
+  nombre son solo de nivel de usuario; el cargador descarta `[credentials]` de
+  cualquier configuración de proyecto que lea.
+- **SEC-05** — el `SessionStore` unificado redacta cada turno antes de persistirlo,
+  de modo que `sessions.db` nunca almacena un secreto en bruto aunque un modelo lo
+  haya repetido.
+
+### Endurecimiento del sandbox de SO multiplataforma
+
+- **Linux.** El sandbox Landlock es de solo lectura en `/` con un área scratch de
+  tmpfs privado, y `bwrap` encadena rutas `GUARDED` inexistentes y los llaveros del
+  SO fuera de la vista del hijo. El lanzamiento de procesos hijo usa `os.execvp`
+  directamente, nunca un `preexec_fn` inseguro con multihilos, de modo que los hilos
+  del corredor concurrentes no pueden competir en un fork.
+- **Windows.** `sandbox_win.py` drena stdout/stderr del hijo de forma asíncrona
+  (corrigiendo el bloqueo de tubería >4 KB), aplica `JOBOBJECT_BASIC_UI_RESTRICTIONS`
+  para que un hijo no pueda leer la entrada del usuario ni controlar el escritorio,
+  se ejecuta bajo un token restringido más el SID de Integridad Baja, y restaura la
+  etiqueta de Integridad Baja después de una ejecución de solo lectura para que el
+  espacio de trabajo no quede silenciosamente escribible.
+
+### Guardia de artefactos git y desconflicto de `.git/info/exclude`
+
+Los artefactos de tiempo de ejecución de Pedacito (`.pedacito/`, `*.pedacito-tmp`,
+`pytest-of-*`) se registran en `.git/info/exclude` — solo local, idempotente y
+atómico bajo el bloqueo entre procesos — de modo que una apertura pasiva del proyecto
+nunca ensucia un `.gitignore` bajo control de versiones. `gitops.py` rechaza esos
+artefactos en el pre-stage, el commit y la pull request, para que las sesiones y los
+puntos de control locales nunca puedan enviarse a un remoto.
+
+### Puerta de alucinación fundamentada en fuentes
+
+`pedacito/grounding_gate.py` bloquea la autoaceptación desatendida de alucinaciones
+materiales en entregables que no son ediciones (respuestas de `ask`/`explain`,
+informes de `pdc audit`, resúmenes de `pdc review`, resúmenes de entrega de campaña,
+filas de eval). La Etapa 1 es determinista y sin LLM: extrae afirmaciones de ruta de
+archivo, rango de líneas y símbolos y las verifica contra el índice y el disco (a
+través de `resolve_safe_path`), luego comprueba las afirmaciones de prueba aprobada /
+métrica / severidad / conclusión contra una evidencia de referencia opcional. Un
+hallazgo material — archivos o símbolos inventados, afirmaciones falsas de pruebas
+aprobadas, conclusiones invertidas — bloquea la autoaceptación; un juez opcional de
+JSON estricto solo puede añadir hallazgos, nunca eliminar uno de la Etapa 1.
+
+### Bloqueos de seguridad de Evolve y Paquetes de Persona solo de usuario
+
+`pdc evolve` puede copiar y adaptar el harness un mecanismo a la vez, pero
+`LOCKED_SECURITY_PATHS` de `evolve.py` (más los globs `sandbox*`, `recovery*`,
+`permissions*` y `.git`/`.github`) es no anulable: una propuesta que toque un archivo
+de seguridad, sandbox, política, secreto, contaminación, recuperación o autenticación
+se bloquea de forma dura, y cada ruta tocada se vuelve a verificar antes de que un
+candidato promovido se escriba de nuevo. Los Paquetes de Persona estilísticos solo se
+cargan desde `~/.config/pedacito/personas/` — nunca desde un directorio `.pedacito/`
+no confiable de un repositorio — y cualquier campo que intente alterar permisos,
+sandbox, `allow_shell`, `auto_route_allow_hosted` o reglas de verificación se descarta.
+
 ## Reportar una vulnerabilidad
 
 Por favor abre un aviso de seguridad privado en el repositorio de GitHub, o escribe a

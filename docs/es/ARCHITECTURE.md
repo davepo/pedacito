@@ -1726,6 +1726,110 @@ cargan. La ruta de voz opcional (`pedacito/voice.py`) importa `faster_whisper` s
 transcripción, y el núcleo nunca carga `pedacito[voice]`. Ambas cosas las verifica
 `tests/test_v080_release_hygiene.py`.
 
+## Arquitectura de v0.9.0
+
+La versión 0.9.0 es una versión de descomposición estructural y endurecimiento
+(WP-9001 a WP-9023). Los cambios principales son divisiones de paquetes, una capa
+compartida de datos/DI y una GUI modular puramente estática, todo conservando el
+comportamiento.
+
+### Divisiones de paquetes: `verify/` y `personas/`
+
+- **`pedacito/verify/`** sustituye al antiguo módulo único `pedacito.verify`.
+  `__init__.py` es una fachada 100% retrocompatible que reexporta todos los símbolos
+  públicos y privados, y los puntos de entrada (`check`, `score_candidate`,
+  `parse_verdict`, `validate_structured_reply`) viven en el paquete para que los
+  puntos de llamada `monkeypatch.setattr(verify, ...)` sigan funcionando. El trabajo
+  se divide en `common.py` (plomería compartida de hallazgos/tramos), `frontend.py`
+  (comprobaciones de navegador/UI), `desktop.py` (comprobaciones del shell PySide6) y
+  `requirements.py` (comprobaciones de entorno/dependencias).
+- **`pedacito/personas/`** sustituye al antiguo módulo único `pedacito.personas`.
+  `roles.py` conserva los roles declarativos `AgentPersona` que solo restringen
+  capacidades (`planner`, `builder`, `reviewer`, `tester`, `documenter`, `creator`)
+  analizados con un subconjunto de YAML de la biblioteca estándar. `packs.py` añade
+  Paquetes de Persona basados en datos y estrictamente estilísticos: 5 arquetipos
+  EN/ES integrados (`the_captain`, `the_maverick`, `the_fixer`, `the_atelier`,
+  `the_alchemist`) desde `pedacito/data/personas/*.json`, más paquetes de usuario
+  desde `~/.config/pedacito/personas/`. Los paquetes están limitados a toques de
+  `<40` tokens y nunca pueden alterar permisos, sandbox ni verificación.
+
+### Capas compartidas de datos, almacenamiento y edición
+
+- **`pedacito/sqlite_store.py`** centraliza la higiene de SQLite (`SQLiteStore`,
+  `connect`, `write_transaction`): `busy_timeout` antes de `journal_mode=WAL`,
+  `foreign_keys`/`secure_delete` en almacenes escribibles, aperturas de solo lectura
+  con `mode=ro`, y transacciones de escritura `BEGIN IMMEDIATE`. `IndexStore` y
+  `SessionStore` lo comparten.
+- **`pedacito/recovery_store.py`** contiene el `RecoveryStore` con direccionamiento por
+  contenido que respalda el GC de puntos de control y el rollback del diario, para que
+  una ejecución recuperada nunca pueda ser recolectada como basura bajo el reproductor.
+- **`pedacito/edits/guards.py`** comparte las guardias de edición entre todos los
+  puntos de entrada de edición (la ruta de respuesta ordinaria/incremental,
+  `edits.commit_batch` y `edits.structured`): rechazo de alcance negativo de archivos
+  y rechazo de conflictos de fusión de git.
+- **`pedacito/arch_defaults.py` + `pedacito/data/arch_library.json`** convierten la
+  biblioteca de arquitectura base en datos, no en código. El JSON se valida contra el
+  esquema en la importación y se fusiona con los `~/.config/pedacito/arch_overrides.{json,toml}`
+  opcionales, de modo que una familia Qwen/Gemma envía su sampler, ventana, etiquetas de
+  especialidad y geometría KV recomendados sin un ciclo de importación.
+- **`pedacito/net.py`** es la capa HTTP segura ante SSRF con IP fijada y compartida
+  (`webfetch`, la sesión HTTP de MCP y `mcp_oauth`), para que la guardia SSRF no pueda
+  divergir entre sumideros.
+
+### Motor intercalado y estado de ejecución explícito
+
+- **`LLMClient.chat_turn()`** es el turno nativo de llamada a herramientas único para
+  el bucle intercalado (ARCH-08/16). Enruta por los mismos transportes que `chat()` —
+  reserva estricta de `RunBudget`, comprobaciones de cancelación antes del envío,
+  guardias de secretos, marcadores de caché de prompt y telemetría de streaming en
+  vivo — y devuelve un dict normalizado (`content`, `tool_calls`, `usage`,
+  `finish_reason`).
+- **`pedacito/loop/types.py`** introduce `TaskRunContext` (la pizarra de ejecución
+  explícita por ejecución, que sustituye a la sopa mutable de alias `cfg._*`) y
+  `LoopServices` (un contenedor de inyección de dependencias explícito que sustituye a
+  las búsquedas por reflexión dispersas de `_loop_attr`/`_agent_attr`).
+  `detach_task_context` da a un hijo `copy.copy(cfg)` una pizarra nueva y sin alias.
+
+### Fundamentación, composición RLM y evolución
+
+- **`pedacito/grounding_gate.py`** es la puerta de alucinación material fundamentada en
+  fuentes (WP-9019): extracción determinista en Etapa 1 de afirmaciones de
+  archivo/línea/símbolo verificadas contra el índice y el disco, más un juez opcional
+  de JSON estricto que solo puede añadir hallazgos. Bloquea la autoaceptación de
+  archivos inventados, afirmaciones falsas de pruebas aprobadas y conclusiones
+  invertidas en `ask`/`explain`, auditoría, revisión, entregas de campaña y filas de
+  eval.
+- **`pedacito/rlm_exec.py`** es el motor de composición RLM acotado, solo local y de
+  solo lectura (WP-9020): programas de sub-LM recursivos con topes duros de
+  profundidad, número de llamadas, tokens, costo y abanico, nunca enrutados a un
+  modelo alojado, con cada subconsulta redactada y etiquetada por contaminación como
+  dato no confiable.
+- **`pedacito/evolve.py`** impulsa `pdc evolve` (WP-9021): copiar y adaptar un
+  mecanismo del harness a la vez en worktrees aislados, archivar en
+  `.pedacito/evolve/<run_id>/`, y promover solo bajo una puerta de margen de ruido
+  `min_delta`. `LOCKED_SECURITY_PATHS` e `is_evolution_allowed_path` bloquean de forma
+  dura los archivos de seguridad/sandbox/política/secreto/contaminación/recuperación/
+  autenticación y `.git`/`.github`.
+
+### GUI modular puramente estática
+
+La GUI del navegador son módulos ES puramente estáticos, sin Node/bundler/CDN. Los
+módulos de vista nativos viven en `pedacito/gui/static/views/` (`agents`, `artifacts`,
+`benchmarks`, `campaign`, `chat`, `dialogs`, `file_viewer`, `help`, `index_scope`,
+`markdown`, `palette`, `permission`, `plan`, `review`, `runner_drawer`, `security`,
+`sessions`, `settings_mcp`, `settings_providers`, `themes`, `trace`, `workspace`),
+estilizados por `pedacito/gui/static/styles/{themes,workspace,components}.css` y
+precargados por `sw.js`. El shell de escritorio PySide6 reutiliza las mismas vistas
+sobre un servidor local con CORS/Wayland corregidos.
+
+### Corredor dogfood de caja negra
+
+`scripts/dogfood_smoke.py` ejecuta los recorridos de usuario de caja negra `DJ-01`–`DJ-10`
+de `tests/dogfood/DOGFOOD_JOURNEYS.md` con $0 de gasto en LLM: el Nivel A es el nivel
+determinista de CLI/TUI/núcleo y el Nivel C es el nivel de GUI en vivo + Chromium sin
+cabeza. El Nivel B (`DJ-11`–`DJ-15`) sigue siendo un cuaderno de fricción con modelos
+reales para humanos/agentes.
+
 ## Límites conocidos
 
 Estos son los límites reales. Las funciones faltantes del arnés no están en esta lista:

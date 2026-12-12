@@ -41,7 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import policy, safety, security
+from .. import policy, safety, security
 
 __all__ = [
     "AGENTS_SUBDIR",
@@ -622,7 +622,7 @@ def _bundled_persona(name: str) -> AgentPersona:
 
 def _user_agents_dir() -> Path:
     try:
-        from .config import user_config_dir
+        from ..config import user_config_dir
         return Path(user_config_dir()) / USER_AGENTS_SUBDIR
     except Exception:
         return Path.home() / ".config" / "pedacito" / USER_AGENTS_SUBDIR
@@ -764,7 +764,7 @@ def apply_persona_to_config(
     mutating flags are only ever cleared, tool lists are intersected, and
     step/cost caps are only ever lowered. The input config is never mutated.
     """
-    from . import session_ctx
+    from .. import session_ctx
 
     if persona.permission_mode \
             and persona.permission_mode not in policy.PERMISSION_MODES:

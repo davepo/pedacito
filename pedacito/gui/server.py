@@ -71,6 +71,14 @@ STATIC_TYPES = {".html": "text/html", ".css": "text/css",
                 ".ico": "image/x-icon",
                 ".webmanifest": "application/manifest+json"}
 
+# Read-only project assets served under /preview/* that receive safe CORS/CORP
+# headers so sandboxed preview canvases (`img.crossOrigin = 'anonymous'`) can
+# inspect pixels without adding `allow-same-origin` to the iframe.
+PREVIEW_ASSET_CORS_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg",
+    ".js", ".mjs", ".css", ".json", ".wav", ".mp3", ".ogg",
+})
+
 CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; "
        "script-src 'self'; connect-src 'self'; img-src 'self' data:; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
@@ -117,13 +125,21 @@ PREVIEW_STORAGE_SHIM = (
 _HTML_HEAD_RE = re.compile(rb"<head\b[^>]*>", re.IGNORECASE)
 _HTML_DOCTYPE_RE = re.compile(rb"<!doctype[^>]*>", re.IGNORECASE)
 
-# The cake emoji as an SVG favicon. The page declares it as a data: URI, but
-# browsers still probe /favicon.ico on their own; answering with the same SVG
-# keeps the console free of 404s.
+# Pedacito's canonical vector icon served for `/favicon.ico` so browser tabs,
+# the PWA manifest, and the desktop window all share one consistent mark.
+_FAVICON_PATH = STATIC / "icons" / "pedacito.svg"
 FAVICON_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
-    '<text y=".9em" font-size="90">🍰</text></svg>'
-).encode("utf-8")
+    _FAVICON_PATH.read_bytes()
+    if _FAVICON_PATH.is_file()
+    else (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">'
+        '<path d="M8 20C8 14.477 12.477 10 18 10H31V33H54V46C54 51.523 49.523 56 '
+        '44 56H18C12.477 56 8 51.523 8 46V20Z" fill="#0284c7"/>'
+        '<rect x="37" y="6" width="21" height="21" rx="6" fill="#34d399"/>'
+        '<path d="M44.5 12.5L50.5 16.5L44.5 20.5" stroke="#0f172a" '
+        'stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+    ).encode("utf-8")
+)
 
 _SERVER: LocalHTTPServer | None = None
 # The args `run()` was started with, so the post-upgrade Restart button can
@@ -409,6 +425,11 @@ for _path in _ROUTE_ORDER["GET"]:
     get(_path)(_route_handlers[("GET", _path)])
 for _path in _ROUTE_ORDER["POST"]:
     post(_path)(_route_handlers[("POST", _path)])
+for (_method, _path), _handler in _route_handlers.items():
+    if _method == "GET" and _path not in GET_ROUTES:
+        get(_path)(_handler)
+    elif _method == "POST" and _path not in POST_ROUTES:
+        post(_path)(_handler)
 
 
 # --- the handler ------------------------------------------------------------------
@@ -432,7 +453,26 @@ class _Handler(BaseHTTPRequestHandler):
         except _CLIENT_DISCONNECT:
             return
 
-    def _headers(self, code: int, ctype: str, length: int | None) -> None:
+    def _static_cors_origin(self) -> str | None:
+        """Return the safe `Access-Control-Allow-Origin` value for loopback
+        static ES-module loads (`null` for PySide6 opaque origins or matching
+        loopback origin), or None. Never called for `/api/*`."""
+        origin = str(self.headers.get("Origin") or "").strip()
+        if not origin:
+            return None
+        if origin == "null":
+            return "null"
+        parsed = urlparse(origin)
+        addr = getattr(getattr(self, "server", None), "server_address", None)
+        port = addr[1] if isinstance(addr, (tuple, list)) and len(addr) >= 2 else None
+        if (parsed.scheme == "http"
+                and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+                and (not port or parsed.port == port)):
+            return origin
+        return None
+
+    def _headers(self, code: int, ctype: str, length: int | None,
+                 cors_origin: str | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         if length is not None:
@@ -441,11 +481,15 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy", CSP)
+        if cors_origin is not None:
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Origin", cors_origin)
         self.end_headers()
 
-    def _send(self, code: int, body: bytes, ctype: str) -> None:
+    def _send(self, code: int, body: bytes, ctype: str,
+              cors_origin: str | None = None) -> None:
         try:
-            self._headers(code, ctype, len(body))
+            self._headers(code, ctype, len(body), cors_origin=cors_origin)
             self.wfile.write(body)
         except _CLIENT_DISCONNECT:
             return
@@ -478,7 +522,8 @@ class _Handler(BaseHTTPRequestHandler):
         if name in ("sw.js", "manifest.webmanifest"):
             self._send_pwa_asset(data, ctype, name)
             return
-        self._send(200, data, ctype)
+        cors_origin = self._static_cors_origin() if name != "index.html" else None
+        self._send(200, data, ctype, cors_origin=cors_origin)
 
     def _send_pwa_asset(self, data: bytes, ctype: str, name: str) -> None:
         """Serve the PWA service worker / manifest without `no-store`, so a
@@ -506,10 +551,12 @@ class _Handler(BaseHTTPRequestHandler):
         previewed. Relative asset links inside the page resolve back through
         /preview/ as well.
 
-        The iframe's opaque origin sends `Origin: null` on its module-script
-        fetches, so that one origin is answered with `ACAO: null` (never `*`,
-        which would let any website read project files from this port)."""
-        self._serve_project_asset(rel, opaque_cors=True)
+        Read-only preview assets (images, scripts, styles, JSON, audio) also
+        get `ACAO: *` + `CORP: cross-origin` so sandboxed canvases using
+        `crossOrigin = 'anonymous'` can draw and inspect pixels safely without
+        weakening same-origin API isolation."""
+        self._serve_project_asset(rel, opaque_cors=True,
+                                  preview_asset_cors=True)
 
     def _runner_preview(self, rel: str) -> None:
         """The Run tab's preview endpoint, with the same path-traversal gate
@@ -519,7 +566,8 @@ class _Handler(BaseHTTPRequestHandler):
         same `Origin: null` CORS answer as /preview/ to load cleanly."""
         self._serve_project_asset(rel, opaque_cors=True)
 
-    def _serve_project_asset(self, rel: str, opaque_cors: bool = False) -> None:
+    def _serve_project_asset(self, rel: str, opaque_cors: bool = False,
+                             preview_asset_cors: bool = False) -> None:
         root = STATE.root
         if root is None:
             self._send(404, b"no project open", "text/plain")
@@ -571,6 +619,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self.send_header("Vary", "Origin")
                 if (self.headers.get("Origin") or "") == "null":
                     self.send_header("Access-Control-Allow-Origin", "null")
+                    if preview_asset_cors and p.suffix.lower() in PREVIEW_ASSET_CORS_EXTS:
+                        self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
             self.end_headers()
             self.wfile.write(data)
         except _CLIENT_DISCONNECT:
@@ -669,11 +719,13 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(code, obj)
                 return
             if url.path == "/api/sessions" or url.path.startswith("/api/sessions/"):
-                code, obj = _sessions_route("GET", url.path, query, None)  # noqa: F821
+                code, obj = self._scoped_route(
+                    query, _sessions_route, "GET", url.path, query, None)  # noqa: F821
                 self._json(code, obj)
                 return
             if url.path == "/api/worktrees" or url.path.startswith("/api/worktrees/"):
-                code, obj = _worktrees_route("GET", url.path, query, None)  # noqa: F821
+                code, obj = self._scoped_route(
+                    query, _worktrees_route, "GET", url.path, query, None)  # noqa: F821
                 self._json(code, obj)
                 return
             if url.path == "/favicon.ico":
@@ -711,10 +763,12 @@ class _Handler(BaseHTTPRequestHandler):
                                  "detail": "Origin/Referer is not loopback"})
                 return
             url = urlparse(self.path)
+            query = parse_qs(url.query)
             if url.path == "/api/agents" or url.path.startswith("/api/agents/"):
-                self._discard_request_body()
                 body = {}
-                if url.path != "/api/agents":
+                if url.path == "/api/agents":
+                    self._discard_request_body()
+                else:
                     try:
                         raw = review_mod.read_request_body(self, limit=MAX_BODY)
                         body = json.loads(raw) if raw.strip() else {}
@@ -744,8 +798,8 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 if not isinstance(body, dict):
                     body = {}
-                code, obj = _worktrees_route(  # noqa: F821
-                    "POST", url.path, parse_qs(url.query), body)
+                code, obj = self._scoped_route(
+                    query, _worktrees_route, "POST", url.path, query, body)  # noqa: F821
                 self._json(code, obj)
                 return
             if url.path.startswith("/api/sessions/"):
@@ -759,8 +813,22 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 except ValueError:
                     body = {}
-                code, obj = _sessions_route(  # noqa: F821
-                    "POST", url.path, parse_qs(url.query), body)
+                code, obj = self._scoped_route(
+                    query, _sessions_route, "POST", url.path, query, body)  # noqa: F821
+                if (code == 200 and url.path.endswith("/queue")
+                        and isinstance(obj, dict) and isinstance(obj.get("item"), dict)
+                        and ("attachments" in body or "creative" in body)):
+                    sid_q = self._resolve_request_session(query)
+                    with gui_core.use_session_scope(sid_q):
+                        target = REGISTRY.resolve()
+                        updated = target.attach_queued_extras(
+                            str(obj["item"].get("id") or ""),
+                            attachments=body.get("attachments"),
+                            creative=body.get("creative"),
+                        )
+                        if updated is not None:
+                            obj["item"] = updated
+                            obj["queue"] = target.list_prompt_queue()
                 self._json(code, obj)
                 return
             route = POST_ROUTES.get(url.path)
@@ -796,6 +864,16 @@ class _Handler(BaseHTTPRequestHandler):
         if not sid:
             sid = str(self.headers.get("X-Pedacito-Session") or "").strip()
         return sid
+
+    def _scoped_route(self, query, fn, *args):
+        """Run `fn(*args)` under the `X-Pedacito-Session` scope the request
+        names, so a non-default tab acts on ITS project root (SEC-06)."""
+        sid = self._resolve_request_session(query)
+        if sid and REGISTRY.get(sid, create=False) is None:
+            return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
+        scope = gui_core.use_session_scope(sid)
+        with scope:
+            return fn(*args)
 
     def _call(self, route, query, body) -> None:
         sid = self._resolve_request_session(query)
@@ -916,7 +994,7 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         path = str(Path(project).expanduser().resolve())
         STATE.set_root(path)     # report any existing index before the open job
         jobs.spawn("project", "opening project",
-                   lambda job: jobs.open_project(path, profile or ""))
+                   lambda job: jobs.open_project(path, profile or "", job=job))
     desktop_result = None
     if not browser_only:
         try:
