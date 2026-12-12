@@ -351,10 +351,21 @@ def test_hooks_receive_json_and_can_deny_or_add_context(tmp_path):
 def test_broken_and_slow_hooks_are_warnings_not_failures(tmp_path, capsys):
     cfg = Config()
     cfg.hook_timeout = 1
-    cfg.hooks = {"pre_edit": ["definitely-not-a-real-program-xyz",
-                              f"{sys.executable} -c \"import time; time.sleep(5)\""]}
-    r = hooks.fire(cfg, tmp_path, "pre_edit", files=[])
-    assert not r.denied
+    # WP-9102: pre_* hooks fail closed on spawn error or timeout; post_* stay warnings.
+    cfg.hooks = {
+        "pre_edit": [
+            "definitely-not-a-real-program-xyz",
+            f"{sys.executable} -c \"import time; time.sleep(5)\"",
+        ],
+        "post_edit": [
+            "definitely-not-a-real-program-xyz",
+            f"{sys.executable} -c \"import time; time.sleep(5)\"",
+        ],
+    }
+    r_pre = hooks.fire(cfg, tmp_path, "pre_edit", files=[])
+    assert r_pre.denied
+    r_post = hooks.fire(cfg, tmp_path, "post_edit", files=[])
+    assert not r_post.denied
     assert "stopped" in capsys.readouterr().err
 
 

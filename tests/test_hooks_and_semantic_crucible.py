@@ -98,15 +98,23 @@ print(json.dumps({"decision": "allow", "context": "runtime guard ready"}))
 def test_failing_and_slow_hooks_warn_without_denying(tmp_path, capsys):
     cfg = Config()
     cfg.hook_timeout = 1
+    # WP-9102: pre_* hooks fail closed on spawn error or timeout.
     cfg.hooks = {
         "pre_tool": [
             _hook(tmp_path, "bad.py", "import sys; sys.exit(1)"),
             _hook(tmp_path, "slow.py", "import time; time.sleep(5)"),
             "definitely-not-a-real-program-bh12",
         ],
+        "post_tool": [
+            _hook(tmp_path, "bad.py", "import sys; sys.exit(1)"),
+            _hook(tmp_path, "slow.py", "import time; time.sleep(5)"),
+            "definitely-not-a-real-program-bh12",
+        ],
     }
-    r = hooks.fire(cfg, tmp_path, "pre_tool", action="run")
-    assert not r.denied
+    r_pre = hooks.fire(cfg, tmp_path, "pre_tool", action="run")
+    assert r_pre.denied
+    r_post = hooks.fire(cfg, tmp_path, "post_tool", action="run")
+    assert not r_post.denied
     err = capsys.readouterr().err
     assert "exited 1" in err
     assert "stopped" in err
