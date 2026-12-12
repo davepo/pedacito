@@ -988,7 +988,8 @@ def grant_auto_test_command(root: Path, cfg) -> str:
 
 
 _SPEC_PATH_RE = re.compile(
-    r"(?<![\w@])[\w@./\\-]*[/\\]?[\w@.-]+\.(?:md|markdown|txt)", re.IGNORECASE)
+    r"(?<![\w@])(?:[A-Za-z]:[\\/])?[\w@./\\-]*[/\\]?[\w@.-]+\.(?:md|markdown|txt)",
+    re.IGNORECASE)
 
 _SPEC_EXCERPT_BYTES = 12_000
 

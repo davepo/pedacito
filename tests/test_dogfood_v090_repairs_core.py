@@ -222,7 +222,8 @@ def test_interleaved_external_edit_target(tmp_path):
     runner = _ToolRunner(agent, ws, [], lambda *a, **k: None, gates)
 
     # An absolute path OUTSIDE the root is an external edit target.
-    assert runner._external_edit_target("/tmp/elsewhere/app.json") is True
+    external_target = tmp_path.parent / "elsewhere" / "app.json"
+    assert runner._external_edit_target(str(external_target)) is True
     # A relative path is never external (containment still applies).
     assert runner._external_edit_target("src/main.js") is False
     # An absolute path INSIDE the root (full path spelling) is in-root.

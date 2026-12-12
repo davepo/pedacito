@@ -94,7 +94,10 @@ import os, socket, sys
 chatter = "chatter" in sys.argv
 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-sock.bind(("0.0.0.0", 0))
+try:
+    sock.bind(("0.0.0.0", 0))
+except OSError:
+    sock.bind(("127.0.0.1", 0))
 sock.listen(16)
 port = sock.getsockname()[1]
 here = os.path.dirname(os.path.abspath(__file__))

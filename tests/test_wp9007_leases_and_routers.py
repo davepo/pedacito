@@ -467,6 +467,7 @@ def _patch_default_paths(monkeypatch, tmp_path):
 
 
 def test_hardware_memory_linux_combines_drm_and_nvidia_smi(monkeypatch, tmp_path):
+    monkeypatch.setattr(servers.sys, "platform", "linux")
     meminfo, drm = _patch_default_paths(monkeypatch, tmp_path)
     meminfo.write_text(
         "MemTotal:       16777216 kB\nMemAvailable:    8388608 kB\n",
@@ -488,6 +489,7 @@ def test_hardware_memory_linux_combines_drm_and_nvidia_smi(monkeypatch, tmp_path
 
 
 def test_hardware_memory_linux_rocm_fallback(monkeypatch, tmp_path):
+    monkeypatch.setattr(servers.sys, "platform", "linux")
     _patch_default_paths(monkeypatch, tmp_path)
     monkeypatch.setattr(servers, "_nvidia_smi_cards", lambda: [])
     monkeypatch.setattr(servers, "_rocm_smi_cards", lambda: [
@@ -736,6 +738,20 @@ def _install_fake_model2vec(monkeypatch, loads, gate=None, fail=None):
     monkeypatch.setattr(sem, "router_available", lambda: True)
 
 
+def _install_fake_hf_hub(monkeypatch, hub_dir, *, snapshot_err="not cached"):
+    hf = types.ModuleType("huggingface_hub")
+    hf_const = types.ModuleType("huggingface_hub.constants")
+    hf_const.HF_HUB_CACHE = str(hub_dir)
+    hf.constants = hf_const
+
+    def _boom(*a, **k):
+        raise RuntimeError(snapshot_err)
+
+    hf.snapshot_download = _boom
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hf)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.constants", hf_const)
+
+
 def test_offline_local_files_only_never_downloads(monkeypatch, tmp_path):
     """An uncached model under local_files_only=True fails with an offline
     reason; from_pretrained is NEVER handed the bare Hub id."""
@@ -751,13 +767,7 @@ def test_offline_local_files_only_never_downloads(monkeypatch, tmp_path):
     module.StaticModel = _StaticModel
     monkeypatch.setitem(sys.modules, "model2vec", module)
     monkeypatch.setattr(sem, "router_available", lambda: True)
-    import huggingface_hub
-    import huggingface_hub.constants
-    monkeypatch.setattr(huggingface_hub, "snapshot_download",
-                        lambda *a, **k: (_ for _ in ()).throw(
-                            RuntimeError("not cached")))
-    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE",
-                        str(tmp_path / "hub"))
+    _install_fake_hf_hub(monkeypatch, tmp_path / "hub", snapshot_err="not cached")
     router = sem.Model2VecSemanticRouter(
         model_name="test-org/definitely-not-cached-xyz", local_files_only=True)
     assert router._resolve_model_path() == ""
@@ -773,12 +783,7 @@ def test_partial_cached_snapshot_loads_offline_and_retries(monkeypatch, tmp_path
     them, and a previous offline miss retries once the cache appears."""
     hub = tmp_path / "hub"
     monkeypatch.setattr(sem, "router_available", lambda: True)
-    import huggingface_hub
-    import huggingface_hub.constants
-    monkeypatch.setattr(huggingface_hub, "snapshot_download",
-                        lambda *a, **k: (_ for _ in ()).throw(
-                            RuntimeError("IncompleteSnapshotError")))
-    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE", str(hub))
+    _install_fake_hf_hub(monkeypatch, hub, snapshot_err="IncompleteSnapshotError")
     loads = []
     _install_fake_model2vec(monkeypatch, loads)
     router = sem.Model2VecSemanticRouter(model_name="test-org/partial",
