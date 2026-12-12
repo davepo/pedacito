@@ -29,6 +29,7 @@ function HardwareBadge() {
   useEffect(() => {
     let alive = true;
     let hwInFlight = false;
+    let srvInFlight = false;
     // Fast hardware-only poll: fresh RAM/VRAM every 3 s without touching any
     // model server. The in-flight guard keeps a slow answer from stacking
     // requests, and a hidden tab pauses polling entirely.
@@ -43,19 +44,21 @@ function HardwareBadge() {
     // The slower registry poll refreshes the profile picker's disabled
     // states; its memory reading feeds the same store.
     const loadServers = () => {
-      if (!alive || document.hidden) return;
+      if (!alive || srvInFlight || document.hidden) return;
+      srvInFlight = true;
       PDC.api('/api/servers').then((j) => {
+        srvInFlight = false;
         if (!alive || !j) return;
         PDC.setMemory(j.memory);
         if (j.profile_availability) {
           S.profile_availability = j.profile_availability;
           emit();
         }
-      }, () => {});
+      }, () => { srvInFlight = false; });
     };
     // Coming back to the tab: show the current memory immediately instead
     // of waiting out the rest of the poll interval.
-    const onVisibility = () => { if (!document.hidden) loadHw(); };
+    const onVisibility = () => { if (!document.hidden) { loadHw(); loadServers(); } };
     document.addEventListener('visibilitychange', onVisibility);
     loadHw();
     loadServers();
@@ -465,16 +468,26 @@ function worktreesSection() {
 function PopoutAgents() {
   useEffect(() => {
     let alive = true;
+    let inFlight = false;
     const poll = () => {
+      if (!alive || inFlight || (typeof document !== 'undefined' && document.hidden)) return;
+      inFlight = true;
       PDC.api('/api/agents').then((j) => {
+        inFlight = false;
         if (!alive || !j || !j.ok) return;
         S.ui.popoutAgents = j.agents || [];
         emit();
-      }, () => {});
+      }, () => { inFlight = false; });
     };
+    const onVisibility = () => { if (!document.hidden) poll(); };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
     poll();
     const t = setInterval(poll, 3000);
-    return () => { alive = false; clearInterval(t); };
+    return () => {
+      alive = false;
+      clearInterval(t);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, []);
   const rows = S.ui.popoutAgents || [];
   const enc = (sid) => encodeURIComponent(sid);
@@ -542,11 +555,19 @@ function agentsDialog() {
   const body = h('div', {}, status, list, wt.el);
   let timer = null;
   let closed = false;
-  const stop = () => { closed = true; if (timer) clearInterval(timer); };
+  let inFlight = false;
+  const onVisibility = () => {
+    if (typeof document !== 'undefined' && !document.hidden && !closed) poll();
+  };
+  const stop = () => {
+    closed = true;
+    if (timer) clearInterval(timer);
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
+  };
   const enc = (sid) => encodeURIComponent(sid);
   const act = (a, verb, payload, okText) => PDC.api('/api/agents/' + enc(a.session_id) + '/' + verb, payload)
     .then((j) => {
-      if (j && j.ok) { PDC.toast(okText); poll(); }
+      if (j && j.ok) { PDC.toast(okText); poll(true); }
       else PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true);
     }, () => PDC.toast(PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true));
   const showDiff = (a, j) => {
@@ -620,14 +641,24 @@ function agentsDialog() {
     }
     rows.forEach((a) => list.appendChild(card(a)));
   }
-  function poll() {
+  function poll(force) {
     if (closed) return;
-    PDC.api('/api/agents').then(paint, () => { status.textContent = PDC.t('gui.agents.offline', null, 'The GUI server did not answer.'); });
+    if (!force && (inFlight || (typeof document !== 'undefined' && document.hidden))) return;
+    if (inFlight) return;
+    inFlight = true;
+    PDC.api('/api/agents').then((j) => {
+      inFlight = false;
+      paint(j);
+    }, () => {
+      inFlight = false;
+      if (!closed) status.textContent = PDC.t('gui.agents.offline', null, 'The GUI server did not answer.');
+    });
   }
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
   PDC.modal(PDC.t('gui.agents.title', null, 'Agents'), body, [{ label: 'Close' }], { wide: true, onClose: stop });
-  poll();
+  poll(true);
   wt.refresh();
-  timer = setInterval(poll, 3000);
+  timer = setInterval(() => poll(), 3000);
 }
 
 

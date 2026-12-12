@@ -357,6 +357,7 @@ _THREAD_MSG_EXTRA_KEYS = (
     "level", "head", "results", "stats", "needs_index", "consolidated",
     "benchmark", "resolved_route", "route_badge", "site", "cancelled",
     "partial", "reasoning_text", "reasoning_ms", "tool_timeline", "subagents",
+    "turn_id", "session_store_id",
 )
 
 
@@ -415,9 +416,55 @@ def read_thread_file(path):
             "profile": str(data.get("profile") or ""),
             "title_custom": bool(data.get("title_custom")),
             "session_store_id": str(data.get("session_store_id") or ""),
+            "session_store_branch": str(data.get("session_store_branch") or ""),
             "mirrored_max_id": mirrored_max_id,
             "last_turn_failure": last_turn_failure,
             "messages": messages}
+
+
+_DELETED_STORE_LOCK = threading.Lock()
+_DELETED_STORE_SESSIONS: dict[str, set[str]] = {}
+
+
+def _norm_root_key(root) -> str:
+    if root is None:
+        return ""
+    try:
+        return str(Path(root).resolve())
+    except OSError:
+        return str(root)
+
+
+def _mark_store_session_deleted(root, sid: str) -> None:
+    sid = str(sid or "").strip()
+    if not sid:
+        return
+    rk = _norm_root_key(root)
+    with _DELETED_STORE_LOCK:
+        bucket = _DELETED_STORE_SESSIONS.setdefault(rk, set())
+        if len(bucket) >= 1024:
+            bucket.clear()
+        bucket.add(sid)
+
+
+def _unmark_store_session_deleted(root, sid: str) -> None:
+    sid = str(sid or "").strip()
+    if not sid:
+        return
+    rk = _norm_root_key(root)
+    with _DELETED_STORE_LOCK:
+        bucket = _DELETED_STORE_SESSIONS.get(rk)
+        if bucket is not None:
+            bucket.discard(sid)
+
+
+def _is_store_session_deleted(root, sid: str) -> bool:
+    sid = str(sid or "").strip()
+    if not sid:
+        return False
+    rk = _norm_root_key(root)
+    with _DELETED_STORE_LOCK:
+        return sid in (_DELETED_STORE_SESSIONS.get(rk) or ())
 
 
 def _scan_thread_entries(root) -> list[tuple[int, Path]]:
@@ -2132,60 +2179,180 @@ class State:
         self.save_active_thread(force=True)
         self.bus.publish("status")
 
-    def import_session_turns(self, session_id: str) -> dict:
-        """Load a `SessionStore` session's turns into the active GUI thread.
+    def import_session_turns(self, session_id: str, *, branch: str = "") -> dict:
+        """Load a `SessionStore` session's turns into a matching or fresh GUI
+        thread without clobbering the currently open conversation.
 
-        `POST /api/sessions/<id>/open` calls this: the session's user/assistant
-        lineage replaces the active chat, its title becomes the thread title
-        (unless hand-renamed), and the thread re-links to that store session so
-        future turns keep appending to it (CORE-05 / F-02). Returns an ok/error
-        payload; never raises.
+        `POST /api/sessions/<id>/open` and branch-refresh after fork call this:
+        - Blocks conflicting live mutations when a job is currently active on
+          this tab (`busy=True`).
+        - Preserves the outgoing thread and its files/mappings untouched.
+        - Reuses a matching thread for `(session_id, branch)` (or an unused
+          blank thread) or opens a fresh thread, keeping durable `turn_id`
+          mappings and refreshing model context together.
         """
         sid = str(session_id or "").strip()
+        req_branch = str(branch or "").strip()
         if not sid:
             return {"ok": False, "detail": "A session id is required."}
         if self.root is None:
             return {"ok": False, "detail": "Open a project first."}
+        with self.lock:
+            if self.job is not None and self.job.active:
+                return {
+                    "ok": False,
+                    "busy": True,
+                    "detail": "A job is currently running; stop it or open a new tab before opening another session.",
+                }
+        self._ensure_threads_loaded()
         try:
             from .. import session_store
         except (ImportError, OSError) as exc:
             return {"ok": False, "detail": f"SessionStore unavailable: {exc}"}
         try:
-            with session_store.SessionStore(self.root) as store:
+            with session_store.SessionStore(self.root, read_only=True) as store:
                 sess = store.get_session(sid)
                 if sess is None:
                     return {"ok": False, "detail": f"no such session {sid!r}"}
-                turns = store.lineage(sess.session_id)
+                target_branch = req_branch or str(sess.active_branch or "main")
+                turns = store.lineage(sess.session_id, branch_name=target_branch)
                 title = sess.title
         except Exception as exc:
             return {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+        # Flush the outgoing thread before switching away, unless it is an
+        # untouched blank thread (avoid littering disk with empty JSONs).
         with self.lock:
-            rec = self.threads.get(self.thread_id)
-            if rec is None:
-                return {"ok": False, "detail": "no active thread"}
-            rec["messages"].clear()
-            self._mid = 0
-            self._msg_revs.clear()
-            self._scrub_cache.clear()
-            imported = 0
+            cur_rec = self.threads.get(self.thread_id)
+            should_flush = bool(
+                cur_rec is not None and (
+                    cur_rec.get("messages")
+                    or cur_rec.get("session_store_id")
+                    or cur_rec.get("title_custom")
+                )
+            )
+        if should_flush:
+            self.save_active_thread(force=True)
+        with self.lock:
+            if self.job is not None and self.job.active:
+                return {
+                    "ok": False,
+                    "busy": True,
+                    "detail": "A job is currently running; stop it or open a new tab before opening another session.",
+                }
+            old_rec = self.threads.get(self.thread_id)
+            turn_ids_in_branch = {
+                t.turn_id for t in turns if t.role in ("user", "assistant")
+            }
+
+            def _matches_target(r: dict) -> bool:
+                if str(r.get("session_store_id") or "") != sess.session_id:
+                    return False
+                rb = str(r.get("session_store_branch") or "")
+                if rb == target_branch:
+                    return True
+                if rb == "":
+                    r_tids = {
+                        m.get("turn_id")
+                        for m in (r.get("messages") or [])
+                        if m.get("turn_id")
+                    }
+                    if r_tids and not r_tids.issubset(turn_ids_in_branch):
+                        return False
+                    if not r_tids:
+                        ua_count = sum(
+                            1 for m in (r.get("messages") or [])
+                            if m.get("role") in ("user", "assistant")
+                        )
+                        if ua_count > len(turn_ids_in_branch):
+                            return False
+                    return True
+                return False
+
+            target_rec = None
+            if old_rec is not None and _matches_target(old_rec):
+                target_rec = old_rec
+            else:
+                candidates = sorted(
+                    self.threads.values(),
+                    key=lambda r: float(r.get("updated_at") or 0),
+                    reverse=True,
+                )
+                for cand in candidates:
+                    if _matches_target(cand):
+                        target_rec = cand
+                        break
+            if target_rec is None:
+                if (old_rec is not None
+                        and not old_rec.get("messages")
+                        and not old_rec.get("session_store_id")
+                        and not old_rec.get("title_custom")):
+                    target_rec = old_rec
+                else:
+                    prof = str(old_rec.get("profile") or "") if old_rec else ""
+                    target_rec = self._new_thread_locked(profile=prof)
+                    self.threads[target_rec["id"]] = target_rec
+
+            existing_by_tid = {
+                m["turn_id"]: m
+                for m in (target_rec.get("messages") or [])
+                if m.get("turn_id")
+            }
+            new_msgs: list[dict] = []
             for t in turns:
                 if t.role not in ("user", "assistant"):
                     continue
-                self._mid += 1
-                rec["messages"].append({
-                    "id": self._mid, "role": t.role, "text": t.content,
-                    "time": t.created_at,
-                })
-                self._msg_revs[self._mid] = 1
-                imported += 1
-            if title and not rec.get("title_custom"):
-                rec["title"] = thread_title_from(title) or title[:THREAD_TITLE_CHARS]
-            rec["session_store_id"] = sess.session_id
-            rec["mirrored_max_id"] = self._mid
+                mid = len(new_msgs) + 1
+                prev = existing_by_tid.get(t.turn_id)
+                if (prev is not None
+                        and prev.get("role") == t.role
+                        and prev.get("text") == t.content):
+                    msg = dict(prev)
+                    msg["id"] = mid
+                    msg["turn_id"] = t.turn_id
+                    msg["session_store_id"] = sess.session_id
+                else:
+                    msg = {
+                        "id": mid,
+                        "role": t.role,
+                        "text": t.content,
+                        "time": t.created_at,
+                        "turn_id": t.turn_id,
+                        "session_store_id": sess.session_id,
+                    }
+                new_msgs.append(msg)
+
+            target_rec["messages"][:] = new_msgs
+            if title and not target_rec.get("title_custom"):
+                target_rec["title"] = thread_title_from(title) or title[:THREAD_TITLE_CHARS]
+            target_rec["session_store_id"] = sess.session_id
+            target_rec["session_store_branch"] = target_branch
+            target_rec["mirrored_max_id"] = len(new_msgs)
+            self._scrub_cache = {
+                k: v for k, v in self._scrub_cache.items()
+                if k[0] != target_rec["id"]
+            }
+            self._attach_thread(target_rec)
+            # Refresh model context together with the visible branch so stale
+            # gather/conversation state never bleeds across branches or sessions.
+            if self._agent is not None:
+                try:
+                    self._agent._messages = []
+                    self._agent.gathered_source = ""
+                    self._agent._failed_hypotheses = []
+                except Exception:
+                    pass
+            imported = len(new_msgs)
+            out_tid = target_rec["id"]
         self.bus.publish("msgs_clear")
         self.save_active_thread(force=True)
         self.bus.publish("status")
-        return {"ok": True, "session_id": sess.session_id, "turns": imported}
+        return {
+            "ok": True,
+            "session_id": sess.session_id,
+            "branch": target_branch,
+            "thread_id": out_tid,
+            "turns": imported,
+        }
 
     def reset_threads(self) -> None:
         """Forget every in-memory chat after `pedacito reset` deleted
@@ -2204,6 +2371,7 @@ class State:
         return {"id": uuid.uuid4().hex, "title": default_thread_title(),
                 "created_at": now, "updated_at": now, "profile": profile,
                 "title_custom": False, "session_store_id": "",
+                "session_store_branch": "",
                 "mirrored_max_id": 0, "last_turn_failure": None,
                 "messages": []}
 
@@ -2262,6 +2430,7 @@ class State:
             "profile": rec.get("profile", ""),
             "title_custom": bool(rec.get("title_custom")),
             "session_store_id": str(rec.get("session_store_id") or ""),
+            "session_store_branch": str(rec.get("session_store_branch") or ""),
             "mirrored_max_id": int(rec.get("mirrored_max_id") or 0),
             "last_turn_failure": failure,
             "raw_messages": raw_msgs,
@@ -2291,7 +2460,10 @@ class State:
             }
             for k in _THREAD_MSG_EXTRA_KEYS:
                 if k in m and m[k] is not None:
-                    row[k] = _scrub_thread_value(m[k], root)
+                    if k in ("turn_id", "session_store_id"):
+                        row[k] = str(m[k])
+                    else:
+                        row[k] = _scrub_thread_value(m[k], root)
             if len(self._scrub_cache) > MAX_MESSAGES * 2:
                 self._scrub_cache.clear()
             self._scrub_cache[cache_key] = (stamp, row)
@@ -2305,6 +2477,7 @@ class State:
             "profile": snap["profile"],
             "title_custom": snap["title_custom"],
             "session_store_id": snap["session_store_id"],
+            "session_store_branch": snap.get("session_store_branch", ""),
             "mirrored_max_id": snap["mirrored_max_id"],
             "last_turn_failure": _scrub_thread_value(failure, root)
                 if failure is not None else None,
@@ -2324,8 +2497,15 @@ class State:
         if use_state_root:
             with self.lock:
                 root = self.root
+        if _is_store_session_deleted(root, payload.get("session_store_id")):
+            return
         path = threads_dir(root) / (payload["id"] + ".json")
         with self._thread_io:            # serialize writers; never hold `lock` during I/O
+            with self.lock:
+                if self.root == root and self.threads and payload["id"] not in self.threads:
+                    return
+            if _is_store_session_deleted(root, payload.get("session_store_id")):
+                return
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 fileio.write_bytes(
@@ -2366,9 +2546,10 @@ class State:
         One durable `mode="gui"` session per thread (its id rides the thread
         record), so `pdc tree` / `pdc sessions` / `/resume`, the GUI Sessions
         sidebar and the `@session:` picker all see GUI conversations (CORE-05).
-        Persists `session_store_id` and `mirrored_max_id` back to the thread
-        JSON so a restart never creates duplicate sessions. Best-effort: a
-        SessionStore failure must never disturb the chat.
+        Persists `session_store_id`, `session_store_branch`, `mirrored_max_id`,
+        and durable per-message `turn_id` back to the thread JSON so a restart
+        never creates duplicate sessions or loses turn mappings, and never
+        resurrects a deleted store session.
         """
         with self.lock:
             root = self.root
@@ -2386,7 +2567,7 @@ class State:
                 if rec is None:
                     return
                 max_id = int(rec.get("mirrored_max_id") or 0)
-                new_turns: list[tuple[str, str]] = []
+                new_turns: list[tuple[int, str, str]] = []
                 highest_id = max_id
                 for m in rec["messages"]:
                     mid = int(m.get("id", 0) or 0)
@@ -2395,45 +2576,82 @@ class State:
                     text = str(m.get("text") or "").strip()
                     if role not in ("user", "assistant") or not text:
                         continue
-                    if mid > max_id:
-                        new_turns.append((role, text))
+                    if mid > max_id and not m.get("turn_id"):
+                        new_turns.append((mid, role, text))
                 if not new_turns:
                     return
                 title = (str(rec.get("title") or "").strip()
-                         or thread_title_from(new_turns[0][1]) or default_thread_title())
+                         or thread_title_from(new_turns[0][2]) or default_thread_title())
                 old_sid = str(rec.get("session_store_id") or "")
+                branch_name = str(rec.get("session_store_branch") or "")
                 sid = old_sid
                 root = self.root
             if root is None:
                 return
+            if old_sid and _is_store_session_deleted(root, old_sid):
+                return
+            created_turns: list[tuple[int, str]] = []
             try:
                 with session_store.SessionStore(root) as store:
                     if sid:
-                        if store.get_session(sid) is None:
-                            sid = ""
-                    if not sid:
+                        sess = store.get_session(sid)
+                        if sess is None:
+                            # Never resurrect a previously-linked SessionStore
+                            # conversation that was deleted from the store.
+                            _mark_store_session_deleted(root, sid)
+                            return
+                        if not branch_name:
+                            branch_name = str(sess.active_branch or "main")
+                    else:
                         sess = store.create_session(title=title, mode="gui")
                         sid = sess.session_id
-                    for role, text in new_turns:
-                        store.append_turn(sid, role, text)
+                        branch_name = str(sess.active_branch or "main")
+                    if _is_store_session_deleted(root, sid):
+                        return
+                    for mid, role, text in new_turns:
+                        turn = store.append_turn(
+                            sid, role, text,
+                            branch_name=branch_name or None,
+                        )
+                        created_turns.append((mid, turn.turn_id))
             except Exception as exc:
                 logger.debug("Could not mirror GUI turns into SessionStore: %s", exc)
                 return
             snap = None
+            bus_updates: list[tuple[int, str, str]] = []
             with self.lock:
                 rec = self.threads.get(tid)
-                if rec is None:
+                if rec is None or _is_store_session_deleted(root, sid):
                     return
+                turn_map = dict(created_turns)
+                msg_changed = False
+                for m in rec["messages"]:
+                    mid = int(m.get("id", 0) or 0)
+                    t_id = turn_map.get(mid)
+                    if t_id:
+                        m["turn_id"] = t_id
+                        m["session_store_id"] = sid
+                        self._msg_revs[mid] = self._msg_revs.get(mid, 0) + 1
+                        bus_updates.append((mid, t_id, sid))
+                        msg_changed = True
                 new_max = max(
                     max_id, highest_id,
                     max((m.get("id", 0) for m in rec["messages"]), default=0))
-                if rec.get("session_store_id") != sid or rec.get("mirrored_max_id") != new_max:
+                if (msg_changed
+                        or rec.get("session_store_id") != sid
+                        or rec.get("session_store_branch") != branch_name
+                        or rec.get("mirrored_max_id") != new_max):
                     rec["session_store_id"] = sid
+                    rec["session_store_branch"] = branch_name
                     rec["mirrored_max_id"] = new_max
                     snap = self._snapshot_thread_locked(rec)
             if snap is not None:
                 payload = self._build_thread_payload_unlocked(snap, root)
                 self._write_thread_file(payload, root=root)
+            for mid, t_id, store_sid in bus_updates:
+                self.bus.publish("msg_set", id=mid,
+                                 fields={"turn_id": t_id,
+                                         "session_store_id": store_sid})
 
     def record_turn_failure(self, ledger: dict | None) -> None:
         """Set (or clear) the persisted turn-failure ledger on the active thread.
@@ -4697,6 +4915,9 @@ class State:
                 "active_thread_store_id": (
                     (self.threads.get(self.thread_id) or {}).get(
                         "session_store_id") or ""),
+                "active_thread_store_branch": (
+                    (self.threads.get(self.thread_id) or {}).get(
+                        "session_store_branch") or ""),
                 "thread_title": (self.threads.get(self.thread_id) or {}).get(
                     "title") or default_thread_title(),
                 "thread_title_custom": bool((self.threads.get(self.thread_id) or
@@ -5152,6 +5373,102 @@ class StateProxy:
 
 REGISTRY = SessionRegistry()
 STATE = StateProxy(REGISTRY)
+
+
+def delete_store_session_and_reconcile(root, sid: str) -> tuple[bool, list[str]]:
+    """Delete a ``SessionStore`` session and reconcile linked GUI state.
+
+    Marks ``(root, sid)`` deleted, serializes behind active mirrors on all
+    ``State`` instances for ``root``, deletes the row from ``SessionStore``,
+    removes linked in-memory threads across ``REGISTRY`` (attaching a fresh or
+    surviving thread when active), and unlinks every linked GUI thread JSON on
+    disk so a deleted mirrored conversation can never resurrect after restart.
+    """
+    sid = str(sid or "").strip()
+    if not sid:
+        return False, []
+    from .. import session_store
+
+    rk = _norm_root_key(root)
+    _mark_store_session_deleted(root, sid)
+
+    with REGISTRY._lock:
+        matching_states = sorted(
+            (st for st in REGISTRY._states.values() if _norm_root_key(st.root) == rk),
+            key=lambda s: str(s.session_id),
+        )
+
+    removed_tids: list[str] = []
+    with contextlib.ExitStack() as stack:
+        for st in matching_states:
+            stack.enter_context(st._mirror_lock)
+        with session_store.SessionStore(root) as store:
+            deleted = store.delete_session(sid)
+        if not deleted:
+            _unmark_store_session_deleted(root, sid)
+            return False, []
+
+        tdir = threads_dir(root)
+        for st in matching_states:
+            st_removed: list[str] = []
+            was_active = False
+            with st.lock:
+                for tid, rec in list(st.threads.items()):
+                    linked_sid = str(rec.get("session_store_id") or "")
+                    if linked_sid == sid:
+                        st_removed.append(tid)
+                for tid in st_removed:
+                    st.threads.pop(tid, None)
+                    removed_tids.append(tid)
+                if st_removed and st.thread_id in st_removed:
+                    was_active = True
+                    st._scrub_cache.clear()
+                    if st.threads:
+                        st._attach_thread(
+                            max(st.threads.values(),
+                                key=lambda r: float(r.get("updated_at") or 0))
+                        )
+                    else:
+                        fresh = st._new_thread_locked()
+                        st.threads[fresh["id"]] = fresh
+                        st._attach_thread(fresh)
+            if st_removed:
+                with st._thread_io:
+                    for tid in st_removed:
+                        try:
+                            (tdir / (tid + ".json")).unlink()
+                        except FileNotFoundError:
+                            pass
+                        except OSError as exc:
+                            sys.stderr.write(
+                                "[gui] could not delete linked thread %s: %s\n"
+                                % (tid, exc)
+                            )
+                if was_active:
+                    st.bus.publish("msgs_clear")
+                st.bus.publish("status")
+
+        # Also reconcile any linked thread JSONs on disk not loaded in REGISTRY
+        # (e.g., beyond MAX_THREADS or from an earlier/standalone State).
+        for _, p in _scan_thread_entries(root):
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(raw, dict) and str(raw.get("session_store_id") or "") == sid:
+                tid_disk = str(raw.get("id") or p.stem)
+                if tid_disk not in removed_tids:
+                    removed_tids.append(tid_disk)
+                try:
+                    p.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    sys.stderr.write(
+                        "[gui] could not delete linked thread %s: %s\n" % (p, exc)
+                    )
+
+    return True, removed_tids
 
 
 def install_runner() -> None:

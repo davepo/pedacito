@@ -74,16 +74,20 @@ function LiveStreamDrawer() {
   const [tab, setTab] = useState('reasoning');
   const paneRef = useRef(null);
   const scrollRafRef = useRef(0);
+  const stickRef = useRef(true);
   const forceStopReady = useForceStopReady(j);
   const reasoning = (j && j.live_reasoning) || '';
   const content = (j && j.live_content) || '';
   const text = tab === 'reasoning' ? reasoning : content;
   useEffect(() => {
-    if (!open || scrollRafRef.current) return;
+    stickRef.current = true;
+  }, [j && j.id, tab]);
+  useEffect(() => {
+    if (!open || scrollRafRef.current || !stickRef.current) return;
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = 0;
       const el = paneRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
+      if (el && stickRef.current) el.scrollTop = el.scrollHeight;
     });
   }, [text, tab, open, j && j.id]);
   useEffect(() => () => {
@@ -125,10 +129,14 @@ function LiveStreamDrawer() {
                   onClick=${() => setTab('reasoning')}>Reasoning ${'<think>'}</button>
           <button class=${'live-tab' + (tab === 'content' ? ' on' : '')}
                   onClick=${() => setTab('content')}>Live Output</button>
-          <span class="muted small-text grow">${stopped ? label : 'auto-scrolling'}</span>
+          <span class="muted small-text grow">${stopped ? label : (stickRef.current ? 'auto-scrolling' : 'paused')}</span>
         </div>
         <pre class=${'live-pane ' + (tab === 'reasoning' ? 'reason-text' : 'output-text')}
-             ref=${paneRef}>${text || (isNonLlm
+             ref=${paneRef}
+             onScroll=${(e) => {
+               const el = e.currentTarget;
+               stickRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) < 40;
+             }}>${text || (isNonLlm
                ? (j.title || nonLlmLabel)
                : (tab === 'reasoning'
                  ? 'No reasoning yet. Models that expose hidden thinking stream it here.'
@@ -248,8 +256,103 @@ function reconcileMessages(incoming) {
   S.msgTick++;
 }
 
+const TAB_SCOPED_GET_PREFIXES = [
+  '/api/review', '/api/plan', '/api/prompt/report',
+  '/api/runner/targets', '/api/checkpoints',
+  '/api/files', '/api/backups', '/api/preview',
+];
+function isTabScopedGet(path, body, method) {
+  const m = String(method || (body === undefined ? 'GET' : 'POST')).toUpperCase();
+  if (m !== 'GET') return false;
+  const p = String(path || '');
+  return TAB_SCOPED_GET_PREFIXES.some((prefix) => (
+    p === prefix || p.startsWith(prefix + '?') || p.startsWith(prefix + '/')
+  ));
+}
+function installTabEpochApiGuard() {
+  if (typeof PDC === 'undefined' || typeof PDC.api !== 'function' || PDC.api._epochStamped) return;
+  const rawApi = PDC.api;
+  const wrapped = function epochStampedApi(path, body, method) {
+    if (!isTabScopedGet(path, body, method)) return rawApi(path, body, method);
+    const epoch = RT.sessionEpoch;
+    const sid = S.activeSessionId || RT.GUI_DEFAULT_SESSION;
+    const stale = () => (epoch !== RT.sessionEpoch || sid !== (S.activeSessionId || RT.GUI_DEFAULT_SESSION));
+    return rawApi(path, body, method).then(
+      (res) => (stale() ? new Promise(() => {}) : res),
+      (err) => (stale() ? new Promise(() => {}) : Promise.reject(err))
+    );
+  };
+  wrapped._epochStamped = true;
+  PDC.api = wrapped;
+}
+
+const MAX_BACKOFF_MS = 30000;
+let snapshotRetryAttempt = 0;
+let snapshotRetryTimer = 0;
+let sseReconnectAttempt = 0;
+let sseReconnectTimer = 0;
+let sseHealthInstalled = false;
+
+function backoffDelayMs(attempt) {
+  return Math.min(MAX_BACKOFF_MS, 500 * Math.pow(2, Math.min(6, attempt)));
+}
+
+function scheduleSnapshotRetry(epoch, sid) {
+  if (snapshotRetryTimer) clearTimeout(snapshotRetryTimer);
+  const delay = backoffDelayMs(snapshotRetryAttempt++);
+  snapshotRetryTimer = setTimeout(() => {
+    snapshotRetryTimer = 0;
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    loadSnapshot();
+  }, delay);
+}
+
+function scheduleSseReconnect(epoch, sid) {
+  if (sseReconnectTimer) return;
+  const delay = backoffDelayMs(sseReconnectAttempt++);
+  sseReconnectTimer = setTimeout(() => {
+    sseReconnectTimer = 0;
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    loadSnapshot();
+  }, delay);
+}
+
+function ensureSseHealthCheck(forceOnLost) {
+  if (typeof document !== 'undefined' && document.hidden) return;
+  const es = RT.es;
+  if (!es || es.readyState === 2 || ((S.connLost || forceOnLost) && es.readyState !== 1)) {
+    if (es) { try { es.close(); } catch (e) {} RT.es = null; }
+    sseReconnectAttempt = 0;
+    snapshotRetryAttempt = 0;
+    if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = 0; }
+    if (snapshotRetryTimer) { clearTimeout(snapshotRetryTimer); snapshotRetryTimer = 0; }
+    loadSnapshot();
+  } else if (es.readyState === 1) {
+    refreshState();
+  }
+}
+
+function installSseHealthListeners() {
+  if (sseHealthInstalled || typeof document === 'undefined' || typeof window === 'undefined') return;
+  sseHealthInstalled = true;
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) ensureSseHealthCheck(false);
+  });
+  window.addEventListener('online', () => {
+    sseReconnectAttempt = 0;
+    snapshotRetryAttempt = 0;
+    ensureSseHealthCheck(true);
+  });
+  window.addEventListener('pageshow', () => {
+    ensureSseHealthCheck(false);
+  });
+}
+
 function refreshLiveAgents() {
+  const epoch = RT.sessionEpoch;
+  const sid = S.activeSessionId;
   return PDC.api('/api/agents').then((j) => {
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     if (j && j.ok && Array.isArray(j.agents)) {
       S.liveAgents = j.agents.filter((a) => ['running', 'waiting_permission'].indexOf(a.state) >= 0);
       emit();
@@ -258,14 +361,26 @@ function refreshLiveAgents() {
 }
 
 function loadSnapshot() {
+  installTabEpochApiGuard();
+  installSseHealthListeners();
+  if (snapshotRetryTimer) { clearTimeout(snapshotRetryTimer); snapshotRetryTimer = 0; }
+  if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = 0; }
   const epoch = RT.sessionEpoch;
+  const sid = S.activeSessionId;
   return PDC.api('/api/snapshot').then((snap) => {
-    if (snap._status === 404 && S.activeSessionId !== RT.GUI_DEFAULT_SESSION) {
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    if (snap && snap._status === 404 && S.activeSessionId !== RT.GUI_DEFAULT_SESSION) {
       PDC.toast('That tab was closed.', true);
       switchGuiSession(RT.GUI_DEFAULT_SESSION, { keep: false });
       return;
     }
-    if (snap._status !== 200 || epoch !== RT.sessionEpoch) return;
+    if (!snap || snap._status !== 200) {
+      if (!S.connLost) { S.connLost = true; emit(); }
+      scheduleSnapshotRetry(epoch, sid);
+      return;
+    }
+    snapshotRetryAttempt = 0;
+    if (S.connLost) S.connLost = false;
     S.msgs = (snap.messages || []).map((m) => ({ ...m, rev: 0 }));
     S.msgTick++;
     const status = snap.status || {};
@@ -282,24 +397,36 @@ function loadSnapshot() {
     loadPreview();
     refreshLiveAgents();
     emit();
+  }, () => {
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    if (!S.connLost) { S.connLost = true; emit(); }
+    scheduleSnapshotRetry(epoch, sid);
   });
 }
 
 function connect(seq) {
+  installTabEpochApiGuard();
+  installSseHealthListeners();
   if (RT.es) { RT.es.close(); RT.es = null; }
+  if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = 0; }
+  const epoch = RT.sessionEpoch;
+  const sid = S.activeSessionId;
   const stream = new EventSource(eventsUrl(seq));
   RT.es = stream;
-  const on = (type, fn) => stream.addEventListener(type, (e) => fn(JSON.parse(e.data)));
+  const on = (type, fn) => stream.addEventListener(type, (e) => {
+    if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    fn(JSON.parse(e.data));
+  });
   on('msg_new', (e) => { addMsg(e.msg); emit(); });
   on('msg_append', (e) => {
     const m = S.msgs.find((x) => x.id === e.id);
-    if (!m) { refreshState(); return; }
+    if (!m) { refreshState({ full: true }); return; }
     m.text += e.text; m.rev = (m.rev || 0) + 1; S.msgTick++;
     emit();
   });
   on('msg_set', (e) => {
     const i = S.msgs.findIndex((x) => x.id === e.id);
-    if (i < 0) { refreshState(); return; }
+    if (i < 0) { refreshState({ full: true }); return; }
     const prev = S.msgs[i];
     const fields = { ...e.fields };
     if (prev.role === 'assistant' && fields.role === 'stream') delete fields.role;
@@ -401,9 +528,30 @@ function connect(seq) {
   });
   on('rate_limit_resume', () => { S.rateLimit = null; emit(); });
   ['status', 'review', 'review_done'].forEach((t) => on(t, () => refreshState()));
-  stream.addEventListener('resync', () => { stream.close(); RT.es = null; loadSnapshot(); });
-  stream.onopen = () => { if (S.connLost) { S.connLost = false; emit(); } };
-  stream.onerror = () => { if (!S.connLost) { S.connLost = true; emit(); } };
+  stream.addEventListener('resync', () => {
+    if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    stream.close();
+    if (RT.es === stream) RT.es = null;
+    snapshotRetryAttempt = 0;
+    loadSnapshot();
+  });
+  stream.onopen = () => {
+    if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    sseReconnectAttempt = 0;
+    if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = 0; }
+    const wasLost = !!S.connLost;
+    if (wasLost) { S.connLost = false; emit(); }
+    refreshState(wasLost ? { full: true } : undefined);
+  };
+  stream.onerror = () => {
+    if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    if (!S.connLost) { S.connLost = true; emit(); }
+    if (stream.readyState === 2) {
+      try { stream.close(); } catch (e) {}
+      if (RT.es === stream) RT.es = null;
+      scheduleSseReconnect(epoch, sid);
+    }
+  };
 }
 
 // ---- project, threads, how & mode-check actions -----------------------------
@@ -502,18 +650,21 @@ function setReasoningEffort(level) {
   });
 }
 
-function swapTranscript() { S.msgs = []; S.msgTick++; emit(); refreshState(); }
+function swapTranscript(clearMsgs) {
+  if (clearMsgs) { S.msgs = []; S.msgTick++; emit(); }
+  refreshState();
+}
 function newThread() {
   PDC.api('/api/threads/new', { profile: S.status.profile || '' }).then((j) => {
     if (!j.ok) { PDC.toast(j.detail || 'could not start a new chat', true); return; }
-    swapTranscript();
+    swapTranscript(true);
   });
 }
 function selectThread(id) {
   if (!id || id === S.status.active_thread_id) return;
   PDC.api('/api/threads/select', { id }).then((j) => {
     if (!j.ok) { PDC.toast(j.detail || 'could not open that chat', true); return; }
-    swapTranscript();
+    swapTranscript(true);
   });
 }
 
@@ -588,10 +739,13 @@ function runAutoAnyway() {
 
 // ---- workspace panel loaders & tabs -----------------------------------------
 function loadFiles(force) {
+  const epoch = RT.sessionEpoch;
+  const sid = S.activeSessionId;
   if (!S.status.root) { S.ws.files = []; S.ws.indexed = []; return Promise.resolve(); }
   if (!force && S.ws.sig === (S.status.files_sig || '')) { emit(); return Promise.resolve(); }
   S.ws.loading = true; emit();
   return PDC.api('/api/files').then((j) => {
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     S.ws.loading = false;
     if (j._status !== 200 || !Array.isArray(j.files)) { emit(); return; }
     S.ws.files = j.files;
@@ -600,13 +754,19 @@ function loadFiles(force) {
     S.ws.sig = j.sig || '';
     S.ws.truncated = !!j.truncated;
     emit();
-  }, () => { S.ws.loading = false; emit(); });
+  }, () => {
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    S.ws.loading = false; emit();
+  });
 }
 
 function loadBackups(force) {
+  const epoch = RT.sessionEpoch;
+  const sid = S.activeSessionId;
   if (!S.status.root) { S.ws.backups = []; emit(); return Promise.resolve(); }
   if (!force && S.ws.backups.length && Date.now() - S.ws.backupsAt < 4000) return Promise.resolve();
   return PDC.api('/api/backups').then((j) => {
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     if (j._status === 200) { S.ws.backups = j.backups || []; S.ws.backupsAt = Date.now(); }
     emit();
   }, () => {});
@@ -617,11 +777,14 @@ function previewSrc(page, rev) {
 }
 
 function loadPreview(force) {
+  const epoch = RT.sessionEpoch;
+  const sid = S.activeSessionId;
   if (!S.status.root) {
     if (S.ws.pages.length || S.ws.page) { S.ws.pages = []; S.ws.page = ''; emit(); }
     return Promise.resolve();
   }
   return PDC.api('/api/preview').then((j) => {
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     if (j._status !== 200 || !Array.isArray(j.files)) return;
     S.ws.pages = j.files;
     if (!j.files.length) { S.ws.page = ''; emit(); return; }

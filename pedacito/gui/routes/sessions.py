@@ -131,14 +131,49 @@ def _agents_route(method: str, path: str, query, body):
         return _agent_cancel(sid, body)
     return 404, {"ok": False, "detail": f"unknown agent action {action!r}"}
 
+def _parse_archived_filter(raw: str) -> tuple[str, bool, bool]:
+    """Return ``(mode, include_archived, only_archived)`` for `?archived=`."""
+    val = str(raw or "").strip().lower()
+    if val in ("only", "archived"):
+        return "only", True, True
+    if val in ("1", "true", "yes", "all"):
+        return "all", True, False
+    return "active", False, False
+
+
+def _parse_int_param(raw: str, default: int, *, minimum: int, maximum: int) -> int:
+    try:
+        v = int(str(raw or "").strip())
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, v))
+
+
 def _sessions_tree(q, body=None):
-    """`GET /api/sessions`: the SessionStore session tree (or list)."""
+    """`GET /api/sessions`: the SessionStore session tree (or list) with
+    archived filtering and pagination beyond 100."""
     from .. import session_store
     root = _project_root()
+    archived_mode, include_archived, only_archived = _parse_archived_filter(
+        _q1(q, "archived", "0"))
+    limit = _parse_int_param(_q1(q, "limit", "100"), 100, minimum=1, maximum=1000)
+    offset_raw = _q1(q, "offset", "")
+    if offset_raw:
+        offset = _parse_int_param(offset_raw, 0, minimum=0, maximum=100_000)
+    else:
+        page = _parse_int_param(_q1(q, "page", "1"), 1, minimum=1, maximum=10_000)
+        offset = (page - 1) * limit
     try:
         with session_store.SessionStore(root, read_only=True) as store:
-            sid = str((q.get("id") or q.get("session") or [""])[0] or "")
-            sessions = store.list_sessions(limit=100)
+            sid = str((((q or {}).get("id") or (q or {}).get("session") or [""])[0]) or "")
+            fetch_cap = max(offset + limit + 1, 10000 if only_archived else 5000)
+            all_sessions = store.list_sessions(
+                limit=fetch_cap, include_archived=include_archived)
+            if only_archived:
+                all_sessions = [s for s in all_sessions if s.archived]
+            total = len(all_sessions)
+            sessions = all_sessions[offset:offset + limit]
+            has_more = (offset + limit) < total
             tree = ""
             target = ""
             if sid:
@@ -157,6 +192,12 @@ def _sessions_tree(q, body=None):
                 "tree": tree,
                 "sessions": [_session_summary_dict(s) for s in sessions],
                 "count": len(sessions),
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "has_more": has_more,
+                "next_offset": (offset + limit) if has_more else None,
+                "archived": archived_mode,
             }
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
@@ -212,16 +253,23 @@ def _sessions_search(query, body=None):
     scope = _q1(query, "scope", "repo").strip() or "repo"
     branch = _q1(query, "branch").strip()
     pr = _q1(query, "pr").strip()
-    archived = _q1(query, "archived", "0").lower() in ("1", "true", "yes")
+    archived_mode, include_archived, only_archived = _parse_archived_filter(
+        _q1(query, "archived", "0"))
+    limit = _parse_int_param(_q1(query, "limit", "100"), 100, minimum=1, maximum=1000)
+    offset = _parse_int_param(_q1(query, "offset", "0"), 0, minimum=0, maximum=100_000)
     root = _project_root()
     try:
         roots = session_store.discover_stores(root, scope=scope)
         hits: list[dict] = []
         seen: set[tuple] = set()
+        fetch_cap = max(offset + limit + 1, 2000 if only_archived else 500)
         for r in roots:
             with session_store.SessionStore(r, read_only=True) as store:
-                for h in store.search(q, limit=100, include_archived=archived,
+                for h in store.search(q, limit=fetch_cap,
+                                      include_archived=include_archived,
                                       git_branch=branch, pr_url=pr):
+                    if only_archived and not h.archived:
+                        continue
                     key = (h.session_id, h.turn_id, h.role)
                     if key in seen:
                         continue
@@ -241,7 +289,20 @@ def _sessions_search(query, body=None):
                         "snippet": h.snippet,
                         "rank": h.rank,
                     })
-        return 200, {"ok": True, "query": q, "hits": hits}
+        total = len(hits)
+        page_hits = hits[offset:offset + limit]
+        has_more = (offset + limit) < total
+        return 200, {
+            "ok": True,
+            "query": q,
+            "hits": page_hits,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": has_more,
+            "next_offset": (offset + limit) if has_more else None,
+            "archived": archived_mode,
+        }
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
 
@@ -485,12 +546,16 @@ def _sessions_import_summary(sid: str, body: dict):
     }
 
 def _sessions_open(sid: str, body: dict):
-    """`POST /api/sessions/<id>/open`: load a session's turns into the active
-    GUI thread so the user can resume it (CORE-05 / F-02)."""
+    """`POST /api/sessions/<id>/open`: load a session's turns into a matching
+    or fresh GUI thread so the user can resume it without clobbering the old
+    conversation (CORE-05 / F-02)."""
     if not sid:
         return 400, {"ok": False, "detail": "A session id is required."}
-    result = STATE.import_session_turns(sid)
+    branch = str((body or {}).get("branch") or "").strip()
+    result = STATE.import_session_turns(sid, branch=branch)
     if not result.get("ok"):
+        if result.get("busy"):
+            return 409, result
         code = 404 if "no such session" in str(result.get("detail") or "") \
             else 400
         return code, result
@@ -501,41 +566,65 @@ def _sessions_fork(sid: str, body: dict):
     from .. import session_store
     if not sid:
         return 400, {"ok": False, "detail": "A session id is required."}
-    from_turn = str((body or {}).get("from_turn") or "").strip()
+    from_turn = str((body or {}).get("from_turn")
+                    or (body or {}).get("turn_id") or "").strip()
     branch = str((body or {}).get("branch") or "").strip()
+    want_open = bool((body or {}).get("open", False))
     root = _project_root()
     if root is None:
         return 400, {"ok": False, "detail": "Open a project first."}
+    with STATE.lock:
+        active_job = STATE.job is not None and STATE.job.active
+        active_rec = STATE.threads.get(STATE.thread_id) or {}
+        active_linked = str(active_rec.get("session_store_id") or "") == sid
+    if active_job and (active_linked or want_open):
+        return 409, {"ok": False,
+                     "detail": "A job is running on this session. Stop it before forking."}
     try:
         with session_store.SessionStore(root) as store:
             rec = store.get_session(sid)
             if rec is None:
                 return 404, {"ok": False, "detail": f"no such session {sid!r}"}
             if not branch:
-                branch = f"fork-{int(time.time())}"
+                branch = f"fork-{int(time.time())}-{uuid.uuid4().hex[:4]}"
             branch = store.fork_branch(
                 rec.session_id, branch, from_turn_id=from_turn or None)
             store.switch_branch(rec.session_id, branch.branch_name)
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
-    return 200, {"ok": True, "session_id": rec.session_id,
-                 "branch": branch.branch_name,
-                 "head_turn_id": branch.head_turn_id}
+    payload = {"ok": True, "session_id": rec.session_id,
+               "branch": branch.branch_name,
+               "head_turn_id": branch.head_turn_id,
+               "fork_turn_id": branch.fork_turn_id}
+    if active_linked or want_open:
+        reopened = STATE.import_session_turns(
+            rec.session_id, branch=branch.branch_name)
+        if reopened.get("ok"):
+            payload["reopened"] = True
+            payload["thread_id"] = reopened.get("thread_id", "")
+            payload["turns"] = reopened.get("turns", 0)
+    return 200, payload
 
 def _sessions_delete(sid: str, body: dict):
-    """`POST /api/sessions/<id>/delete`: delete via `SessionStore.delete_session`."""
-    from .. import session_store
+    """`POST /api/sessions/<id>/delete`: delete via `SessionStore.delete_session`
+    and reconcile linked GUI thread JSONs and pending mirrors."""
     if not sid:
         return 400, {"ok": False, "detail": "A session id is required."}
     root = _project_root()
+    with STATE.lock:
+        active_job = STATE.job is not None and STATE.job.active
+        active_rec = STATE.threads.get(STATE.thread_id) or {}
+        if active_job and str(active_rec.get("session_store_id") or "") == sid:
+            return 409, {"ok": False,
+                         "detail": "Stop the running job before deleting this session."}
     try:
-        with session_store.SessionStore(root) as store:
-            deleted = store.delete_session(sid)
+        deleted, removed_threads = gui_core.delete_store_session_and_reconcile(
+            root, sid)
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
     if not deleted:
         return 404, {"ok": False, "detail": f"no such session {sid!r}"}
-    return 200, {"ok": True, "deleted": sid}
+    return 200, {"ok": True, "deleted": sid, "removed_threads": removed_threads}
 
 def _render_export(sess, turns, fmt: str) -> str:
     """Redacted Markdown or JSON transcript for `_sessions_export`.
@@ -569,13 +658,14 @@ def _sessions_export(sid: str, query):
     fmt = _q1(query, "format", "md").strip().lower() or "md"
     if fmt not in ("md", "json"):
         fmt = "md"
+    branch = _q1(query, "branch").strip()
     root = _project_root()
     try:
         with session_store.SessionStore(root, read_only=True) as store:
             sess = store.get_session(sid)
             if sess is None:
                 return 404, {"ok": False, "detail": f"no such session {sid!r}"}
-            turns = store.lineage(sess.session_id)
+            turns = store.lineage(sess.session_id, branch_name=branch or None)
             content = _render_export(sess, turns, fmt)
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
