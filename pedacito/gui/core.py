@@ -18,6 +18,7 @@ import copy
 import hashlib
 import json
 import logging
+import os
 import queue
 import re
 import sqlite3
@@ -419,14 +420,47 @@ def read_thread_file(path):
             "messages": messages}
 
 
+def _scan_thread_entries(root) -> list[tuple[int, Path]]:
+    """Return `(mtime_ns, path)` pairs for thread JSONs, newest mtime first."""
+    tdir = threads_dir(root)
+    entries: list[tuple[int, Path]] = []
+    try:
+        with os.scandir(tdir) as it:
+            for entry in it:
+                if not entry.name.endswith(".json"):
+                    continue
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                entries.append((st.st_mtime_ns, Path(entry.path)))
+    except OSError:
+        return []
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return entries
+
+
 def load_thread_records(root):
     """The scope's saved threads, newest first, capped at MAX_THREADS. `root`
     None means the per-user project-less folder."""
-    try:
-        paths = list(threads_dir(root).glob("*.json"))
-    except OSError:
+    entries = _scan_thread_entries(root)
+    if not entries:
         return []
-    records = [rec for rec in (read_thread_file(p) for p in paths) if rec]
+    if len(entries) <= MAX_THREADS:
+        records = [rec for rec in (read_thread_file(p) for _, p in entries) if rec]
+        records.sort(key=lambda r: r["updated_at"], reverse=True)
+        return records[:MAX_THREADS]
+    # Sort by mtime descending before parsing JSONs so large thread archives
+    # never parse hundreds of stale transcripts just to keep MAX_THREADS.
+    records: list[dict] = []
+    for _, p in entries:
+        rec = read_thread_file(p)
+        if rec is not None:
+            records.append(rec)
+            if len(records) >= MAX_THREADS:
+                break
     records.sort(key=lambda r: r["updated_at"], reverse=True)
     return records[:MAX_THREADS]
 
@@ -438,10 +472,25 @@ def saved_thread_profile(root) -> str:
     still verify the name exists in the loaded config (local-only policy: a
     local session is never silently switched to a hosted profile the thread
     did not explicitly choose)."""
-    records = load_thread_records(root)
-    if not records:
+    entries = _scan_thread_entries(root)
+    if not entries:
         return ""
-    return str(records[0].get("profile") or "")
+    # Read only the newest thread file (plus any coarse-mtime ties within 2s)
+    # instead of parsing every thread JSON in the folder.
+    top_mtime = entries[0][0]
+    candidates: list[dict] = []
+    for mtime_ns, p in entries:
+        if candidates and (top_mtime - mtime_ns) > 2_000_000_000:
+            break
+        rec = read_thread_file(p)
+        if rec is not None:
+            candidates.append(rec)
+            if len(candidates) >= 8:
+                break
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda r: r["updated_at"], reverse=True)
+    return str(candidates[0].get("profile") or "")
 
 
 class Bus:
@@ -544,7 +593,7 @@ def detect_index_meta(root) -> dict:
     if not db.exists():
         return meta
     try:
-        with index_store.IndexStore(root) as store:
+        with index_store.IndexStore(root, read_only=True) as store:
             stats = store.stats()
     except _GUI_CORE_ERRORS as exc:
         logger.debug("Could not read index-store stats for %s: %s", root, exc)
@@ -607,6 +656,117 @@ def remember_recent(root: str) -> None:
 STATUS_EXTRAS_TTL = 5.0
 _status_extras: dict = {}
 _status_extras_lock = threading.Lock()
+
+_theme_cache: dict[tuple, str] = {}
+_theme_cache_lock = threading.Lock()
+_persona_packs_cache: dict[tuple, tuple[list[dict], str]] = {}
+_persona_labels_cache: dict[tuple, dict[str, str]] = {}
+_persona_cache_lock = threading.Lock()
+
+
+def _path_stat_stamp(path: Path | None) -> tuple[int, int] | None:
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _dir_entries_stamp(directory: Path | None, exts: tuple[str, ...]) -> tuple:
+    if directory is None:
+        return (None, ())
+    try:
+        dst = directory.stat()
+        dir_stamp = (dst.st_mtime_ns, dst.st_size)
+        files: list[tuple[str, int, int]] = []
+        with os.scandir(directory) as it:
+            for entry in it:
+                if not entry.name.lower().endswith(exts):
+                    continue
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        continue
+                    fst = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                files.append((entry.name, fst.st_mtime_ns, fst.st_size))
+        files.sort()
+        return (dir_stamp, tuple(files))
+    except OSError:
+        return (None, ())
+
+
+def _themes_cache_key(root) -> tuple:
+    tpath = themes_mod.themes_path()
+    proj_cfg = (Path(str(root)).expanduser() / ".pedacito" / "config.json"
+                if root is not None else None)
+    user_pkgs = Path(config_mod.user_config_dir()).expanduser() / "packages"
+    proj_pkgs = (Path(str(root)).expanduser() / ".pedacito" / "packages"
+                 if root is not None else None)
+    return (
+        str(root) if root is not None else "",
+        str(tpath),
+        _path_stat_stamp(tpath),
+        _path_stat_stamp(proj_cfg),
+        _path_stat_stamp(user_pkgs),
+        _path_stat_stamp(proj_pkgs),
+    )
+
+
+def _cached_active_theme_name(root) -> str:
+    key = _themes_cache_key(root)
+    with _theme_cache_lock:
+        hit = _theme_cache.get(key)
+        if hit is not None:
+            return hit
+    active = str(themes_mod.get_active_theme_name(root) or "").strip().lower()
+    with _theme_cache_lock:
+        if len(_theme_cache) > 64:
+            _theme_cache.clear()
+        _theme_cache[key] = active
+    return active
+
+
+def _cached_persona_packs(lang: str) -> tuple[list[dict], str]:
+    from .. import personas as personas_mod
+    udir = personas_mod.user_personas_dir()
+    stamp = _dir_entries_stamp(udir, (".json", ".toml"))
+    key = (str(udir), stamp, lang)
+    with _persona_cache_lock:
+        hit = _persona_packs_cache.get(key)
+        if hit is not None:
+            return [dict(p) for p in hit[0]], hit[1]
+    packs = personas_mod.list_persona_packs(lang=lang)
+    digest = hashlib.sha256(
+        json.dumps(packs, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:16]
+    with _persona_cache_lock:
+        if len(_persona_packs_cache) > 32:
+            _persona_packs_cache.clear()
+        _persona_packs_cache[key] = (packs, digest)
+    return [dict(p) for p in packs], digest
+
+
+def _cached_persona_labels(cfg, pack_id: str, lang: str) -> dict[str, str]:
+    if cfg is None:
+        return {}
+    from .. import personas as personas_mod
+    udir = personas_mod.user_personas_dir()
+    stamp = _dir_entries_stamp(udir, (".json", ".toml"))
+    picard = bool(getattr(cfg, "picard_mode", False))
+    key = (str(udir), stamp, pack_id, picard, lang)
+    with _persona_cache_lock:
+        hit = _persona_labels_cache.get(key)
+        if hit is not None:
+            return dict(hit)
+    labels = personas_mod.persona_labels_map(cfg, lang=lang)
+    with _persona_cache_lock:
+        if len(_persona_labels_cache) > 64:
+            _persona_labels_cache.clear()
+        _persona_labels_cache[key] = dict(labels)
+    return dict(labels)
 
 
 def _drop_status_extras() -> None:
@@ -1149,8 +1309,11 @@ class State:
         self._global_cfg = None
         self._global_cfg_stamp = None
         self.client = None
-        self.idx = None
-        self.agent = None
+        self._idx = None
+        self._agent = None
+        self._lazy_index_pending = False
+        self._lazy_index_event: threading.Event | None = None
+        self._lazy_index_lock = threading.Lock()
         self.profile_request = ""
         self.index_gen = 0
         # auto-detected `.pedacito/index.db` metadata (see `set_root`):
@@ -1195,12 +1358,16 @@ class State:
 
         # Last detected project test command for the topbar's Post-edit
         # verify tooltip. /api/state polls once a second, so the walk of
-        # test-file globs and runner probes is cached briefly by
-        # (root, test_command).
+        # test-file globs and runner probes is cached with stale-while-revalidate
+        # and a single-flight background guard keyed by (root, test_command).
         self._detect_test: tuple[str, str, str, float] = ("", "", "", 0.0)
+        self._detect_test_stale = False
+        self._detect_test_inflight: dict[tuple[str, str], threading.Event] = {}
 
         self.messages: list[dict] = []
         self._mid = 0
+        self._msg_revs: dict[int, int] = {}
+        self._scrub_cache: dict[tuple[str, int], tuple[tuple, dict]] = {}
         self.term = ""
 
         # Per-scope chat threads (see `save_active_thread`): the open project's
@@ -1211,7 +1378,9 @@ class State:
         self.threads: dict[str, dict] = {}
         self.thread_id = ""
         self._thread_io = threading.Lock()
+        self._mirror_lock = threading.Lock()
         self._last_thread_save = 0.0
+        self._deferred_global_threads = False
         if load_global_threads:
             self._load_threads()
         else:
@@ -1300,9 +1469,109 @@ class State:
         # `call`); the page renders a pulsing indicator with an elapsed timer.
         self.llm_call: dict = {}
 
+    # --- lazy index & deferred thread helpers ----------------------------------
+
+    def _ensure_lazy_index(self) -> None:
+        with self._lazy_index_lock:
+            if not self._lazy_index_pending:
+                return
+            ev = self._lazy_index_event
+        if ev is not None and not ev.is_set():
+            ev.wait(timeout=30.0)
+        with self._lazy_index_lock:
+            if not self._lazy_index_pending:
+                return
+            with self.lock:
+                root = self.root
+                cfg = self.cfg
+                client = self.client
+                cur_idx = self._idx
+                cur_agent = self._agent
+            loaded_idx = cur_idx
+            if loaded_idx is None and root is not None:
+                try:
+                    from .. import index as index_mod
+                    loaded_idx = index_mod.Index.load(root)
+                except _GUI_CORE_ERRORS as exc:
+                    logger.debug("Could not lazy-load index for %s: %s", root, exc)
+                    loaded_idx = None
+            new_agent = cur_agent
+            if loaded_idx is not None and new_agent is None and client is not None and cfg is not None:
+                try:
+                    from ..agent import Agent
+                    new_agent = Agent(loaded_idx, client, cfg)
+                except _GUI_CORE_ERRORS as exc:
+                    logger.debug("Could not build lazy agent for %s: %s", root, exc)
+            with self.lock:
+                if self.root == root and self._idx is None and loaded_idx is not None:
+                    self._idx = loaded_idx
+                if self.root == root and self._agent is None and new_agent is not None:
+                    self._agent = new_agent
+                self._lazy_index_pending = False
+            if loaded_idx is not None:
+                self.apply_index(loaded_idx)
+            if ev is not None:
+                ev.set()
+
+    @property
+    def idx(self):
+        if self._lazy_index_pending:
+            self._ensure_lazy_index()
+        return self._idx
+
+    @idx.setter
+    def idx(self, value) -> None:
+        self._lazy_index_pending = False
+        ev = self._lazy_index_event
+        if ev is not None:
+            ev.set()
+        self._idx = value
+
+    @idx.deleter
+    def idx(self) -> None:
+        self._lazy_index_pending = False
+        ev = self._lazy_index_event
+        if ev is not None:
+            ev.set()
+        self._idx = None
+
+    @property
+    def agent(self):
+        if self._lazy_index_pending:
+            self._ensure_lazy_index()
+        return self._agent
+
+    @agent.setter
+    def agent(self, value) -> None:
+        self._agent = value
+
+    @agent.deleter
+    def agent(self) -> None:
+        self._agent = None
+
+    def _ensure_threads_loaded(self) -> None:
+        if not self._deferred_global_threads:
+            return
+        with self.lock:
+            if not self._deferred_global_threads or self.root is not None:
+                self._deferred_global_threads = False
+                return
+            if self.messages or len(self.threads) > 1:
+                self._deferred_global_threads = False
+                return
+            self._deferred_global_threads = False
+        records = load_thread_records(None)
+        if not records:
+            return
+        with self.lock:
+            if self.root is None and not self.messages and len(self.threads) <= 1:
+                self.threads = {r["id"]: r for r in records}
+                self._attach_thread(records[0])
+
     # --- project & index auto-detect --------------------------------------------
 
-    def set_root(self, root: Path | str | None) -> None:
+    def set_root(self, root: Path | str | None, *,
+                 thread_records: list[dict] | None = None) -> None:
         """Adopt a project folder and immediately look for an existing
         `.pedacito/index.db`, so `/api/state` reports the index (count and
         timestamp) the moment the switch starts -- not only after the whole
@@ -1318,20 +1587,28 @@ class State:
         meta = detect_index_meta(root)
         new_root = Path(root) if root is not None else None
         with self.lock:
+            self._deferred_global_threads = False
             same_root = new_root == self.root
             rec = self.threads.get(self.thread_id)
-        if not same_root:
-            # Flush to the scope being left. An untouched project-less chat
-            # stays unpersisted: opening a project must not litter the state
-            # folder with empty conversations.
-            if self.root is not None or (rec is not None and rec.get("messages")):
-                self.save_active_thread(force=True)
-        records = load_thread_records(new_root)
+        if same_root:
+            with self.lock:
+                self.root = new_root
+                self.index_meta = meta
+            return
+        # Flush to the scope being left. An untouched project-less chat
+        # stays unpersisted: opening a project must not litter the state
+        # folder with empty conversations.
+        if self.root is not None or (rec is not None and rec.get("messages")):
+            self.save_active_thread(force=True)
+        records = (list(thread_records) if thread_records is not None
+                   else load_thread_records(new_root))
         with self.lock:
             self.root = new_root
             self.index_meta = meta
-            if same_root:
-                return
+            self._lazy_index_pending = False
+            self._detect_test = ("", "", "", 0.0)
+            self._detect_test_stale = False
+            self._scrub_cache.clear()
             # A project switch must not leak session/run grants -- especially
             # external-read/write directory grants -- into the newly opened folder.
             self.session_allow.clear()
@@ -1351,20 +1628,21 @@ class State:
         with self.lock:
             root = self.root
         if idx is not None:
-            time = 0.0
+            stamp = 0.0
             if root is not None:
                 from .. import index_store
                 try:
-                    time = (Path(root) / index_store.INDEX_DIR
-                            / index_store.INDEX_DB_FILE).stat().st_mtime
+                    stamp = (Path(root) / index_store.INDEX_DIR
+                             / index_store.INDEX_DB_FILE).stat().st_mtime
                 except OSError:
                     pass
             meta = {"indexed": True, "files": len(idx.files),
-                    "chunks": len(idx.chunks), "time": time}
+                    "chunks": len(idx.chunks), "time": stamp}
         else:
             meta = detect_index_meta(root)
         with self.lock:
             self.index_meta = meta
+            self._detect_test_stale = True
 
     def _raw_user_prefs(self, stamp: tuple) -> dict[str, str]:
         """Fault-tolerant TOML read of cosmetic user preferences (`gui_theme`,
@@ -1398,10 +1676,10 @@ class State:
     def _themes_json_css_scheme(self) -> str:
         """Built-in CSS scheme active in `themes.json` (or project pin), or ''
         when the active theme is a custom palette or unavailable."""
+        with self.lock:
+            root = self.root
         try:
-            active = str(
-                themes_mod.get_active_theme_name(self.root) or ""
-            ).strip().lower()
+            active = _cached_active_theme_name(root)
         except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
             logger.debug("Could not load GUI theme preference: %s", exc)
             return ""
@@ -1589,31 +1867,95 @@ class State:
             self._global_cfg_stamp = stamp
         return cfg
 
-    def detected_test_command(self) -> str:
-        """The project's detected test command (no run), for the GUI's
-        Post-edit verify tooltip. Empty without a project or a detectable
-        runner. Cached briefly so the once-a-second /api/state poll does not
-        re-walk the test tree."""
-        with self.lock:
-            root, cfg = self.root, self.cfg
-        if root is None:
-            return ""
-        explicit = str(getattr(cfg, "test_command", "") or "")
-        key = (str(root), explicit)
-        now = time.time()
-        with self.lock:
-            cached = self._detect_test
-        if cached[0] == key[0] and cached[1] == key[1] \
-                and now - cached[3] < 10.0:
-            return cached[2]
+    _DETECT_TEST_TTL = 60.0
+
+    def _run_detect_test_bg(self, key: tuple[str, str], root: Path, cfg,
+                            ev: threading.Event) -> None:
+        cmd = ""
         try:
             from .. import testsel
             cmd = str(testsel.detect_test_command(root, cfg) or "")
         except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
             logger.debug("Could not detect test command: %s", exc)
             cmd = ""
+        finally:
+            with self.lock:
+                if self._detect_test_inflight.get(key) is ev:
+                    self._detect_test_inflight.pop(key, None)
+                cur_explicit = str(getattr(self.cfg, "test_command", "") or "")
+                if self.root is not None and (str(self.root), cur_explicit) == key:
+                    self._detect_test = (key[0], key[1], cmd, time.time())
+                    self._detect_test_stale = False
+            ev.set()
+
+    def _schedule_detect_test_bg(self, key: tuple[str, str], root: Path, cfg) -> None:
         with self.lock:
-            self._detect_test = (key[0], key[1], cmd, now)
+            if key in self._detect_test_inflight:
+                return
+            ev = threading.Event()
+            self._detect_test_inflight[key] = ev
+        t = threading.Thread(
+            target=self._run_detect_test_bg,
+            args=(key, root, cfg, ev),
+            daemon=True,
+            name="pedacito-detect-test",
+        )
+        t.start()
+
+    def detected_test_command(self, *, background_cold: bool = False) -> str:
+        """The project's detected test command (no run), for the GUI's
+        Post-edit verify tooltip. Empty without a project or a detectable
+        runner. Uses single-flight + background refresh (stale-while-revalidate)
+        so /api/state never blocks HTTP threads on rglob walks."""
+        with self.lock:
+            root, cfg = self.root, self.cfg
+            cached = self._detect_test
+            stale_flag = self._detect_test_stale
+        if root is None:
+            return ""
+        explicit = str(getattr(cfg, "test_command", "") or "")
+        key = (str(root), explicit)
+        now = time.time()
+        same_key = cached[0] == key[0] and cached[1] == key[1] and cached[3] > 0.0
+        if same_key and not stale_flag and (now - cached[3]) < self._DETECT_TEST_TTL:
+            return cached[2]
+        if same_key:
+            self._schedule_detect_test_bg(key, root, cfg)
+            return cached[2]
+        if background_cold:
+            self._schedule_detect_test_bg(key, root, cfg)
+            return ""
+        ev: threading.Event | None = None
+        is_owner = False
+        with self.lock:
+            inflight = self._detect_test_inflight.get(key)
+            if inflight is not None:
+                ev = inflight
+            else:
+                ev = threading.Event()
+                self._detect_test_inflight[key] = ev
+                is_owner = True
+        if not is_owner and ev is not None:
+            ev.wait(timeout=15.0)
+            with self.lock:
+                c = self._detect_test
+                if c[0] == key[0] and c[1] == key[1]:
+                    return c[2]
+        try:
+            from .. import testsel
+            cmd = str(testsel.detect_test_command(root, cfg) or "")
+        except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
+            logger.debug("Could not detect test command: %s", exc)
+            cmd = ""
+        finally:
+            with self.lock:
+                if self._detect_test_inflight.get(key) is ev:
+                    self._detect_test_inflight.pop(key, None)
+                if is_owner:
+                    self._detect_test = (key[0], key[1], cmd, time.time())
+                    self._detect_test_stale = False
+            if ev is not None:
+                ev.set()
         return cmd
 
     def list_backups_cached(self, root: Path | None) -> list:
@@ -1650,12 +1992,14 @@ class State:
     # --- chat transcript ----------------------------------------------------
 
     def add_message(self, role: str, text: str = "", **extra) -> dict:
+        self._ensure_threads_loaded()
         with self.lock:
             self._mid += 1
             msg = {"id": self._mid, "role": role, "text": text,
                    "time": time.time(), **extra}
             self.messages.append(msg)
             del self.messages[:-MAX_MESSAGES]
+            self._msg_revs[self._mid] = 1
             snap = dict(msg)
             rec = self.threads.get(self.thread_id)
             if role == "user" and rec is not None and \
@@ -1677,6 +2021,7 @@ class State:
             for m in reversed(self.messages):
                 if m["id"] == mid:
                     m["text"] += text
+                    self._msg_revs[mid] = self._msg_revs.get(mid, 0) + 1
                     break
             else:
                 return
@@ -1688,6 +2033,7 @@ class State:
             for m in reversed(self.messages):
                 if m["id"] == mid:
                     m.update(fields)
+                    self._msg_revs[mid] = self._msg_revs.get(mid, 0) + 1
                     break
             else:
                 return
@@ -1704,11 +2050,13 @@ class State:
 
     def messages_snapshot(self) -> list[dict]:
         """A consistent, JSON-safe copy of the chat transcript."""
+        self._ensure_threads_loaded()
         with self.lock:
             return [dict(m) for m in self.messages]
 
     def messages_count(self) -> int:
         """How many transcript rows the chat holds, without copying them."""
+        self._ensure_threads_loaded()
         with self.lock:
             return len(self.messages)
 
@@ -1719,6 +2067,8 @@ class State:
         with self.lock:
             self.messages.clear()
             self._mid = 0
+            self._msg_revs.clear()
+            self._scrub_cache.clear()
             rec = self.threads.get(self.thread_id)
             if rec is not None:
                 if not rec.get("title_custom"):
@@ -1754,6 +2104,10 @@ class State:
                 self._mid = base
             else:
                 self._mid = max((m.get("id", 0) for m in msgs), default=0)
+            for m in msgs:
+                mid = m.get("id", 0)
+                if mid:
+                    self._msg_revs[mid] = self._msg_revs.get(mid, 0) + 1
             rec["messages"].extend(msgs)      # IS self.messages (attached)
             if title and not rec.get("title_custom"):
                 named = thread_title_from(title)
@@ -1795,6 +2149,8 @@ class State:
                 return {"ok": False, "detail": "no active thread"}
             rec["messages"].clear()
             self._mid = 0
+            self._msg_revs.clear()
+            self._scrub_cache.clear()
             imported = 0
             for t in turns:
                 if t.role not in ("user", "assistant"):
@@ -1804,6 +2160,7 @@ class State:
                     "id": self._mid, "role": t.role, "text": t.content,
                     "time": t.created_at,
                 })
+                self._msg_revs[self._mid] = 1
                 imported += 1
             if title and not rec.get("title_custom"):
                 rec["title"] = thread_title_from(title) or title[:THREAD_TITLE_CHARS]
@@ -1839,6 +2196,11 @@ class State:
         self.thread_id = rec["id"]
         self.messages = rec["messages"]
         self._mid = max((m.get("id", 0) for m in self.messages), default=0)
+        self._msg_revs = {
+            int(m.get("id", 0) or 0): 1
+            for m in self.messages
+            if m.get("id") is not None
+        }
         failure = rec.get("last_turn_failure")
         self.last_turn_failure = failure if isinstance(failure, dict) else None
         # A thread switch is a turn boundary: clear the thread-local
@@ -1864,25 +2226,18 @@ class State:
                 self.threads[rec["id"]] = rec
                 self._attach_thread(rec)
 
-    def _thread_payload_locked(self, rec: dict) -> dict:
-        """The JSON file content for one thread record. Caller holds `lock`
-        (the active record's `messages` IS the live transcript list).
-
-        Message text and string-valued extra keys are scrubbed here (SEC-05)
-        so the persisted transcript is always redacted."""
-        msgs = []
-        for m in rec["messages"]:
-            row = {"role": m.get("role"),
-                   "content": _scrub_thread_text(str(m.get("text") or ""),
-                                                 self.root),
-                   "ts": m.get("time")}
-            for k in _THREAD_MSG_EXTRA_KEYS:
-                if k in m and m[k] is not None:
-                    row[k] = _scrub_thread_value(m[k], self.root)
-            msgs.append(row)
+    def _snapshot_thread_locked(self, rec: dict) -> dict:
+        """Take a fast raw snapshot of a thread record under `self.lock` with
+        zero regex scrubbing. Caller holds `self.lock`."""
+        raw_msgs = [
+            (dict(m), self._msg_revs.get(int(m.get("id", 0) or 0), 0))
+            for m in rec["messages"]
+        ]
         failure = rec.get("last_turn_failure")
         if not isinstance(failure, dict):
             failure = None
+        else:
+            failure = copy.deepcopy(failure)
         return {
             "id": rec["id"],
             "title": rec["title"],
@@ -1892,10 +2247,58 @@ class State:
             "title_custom": bool(rec.get("title_custom")),
             "session_store_id": str(rec.get("session_store_id") or ""),
             "mirrored_max_id": int(rec.get("mirrored_max_id") or 0),
-            "last_turn_failure": _scrub_thread_value(failure, self.root)
+            "last_turn_failure": failure,
+            "raw_messages": raw_msgs,
+        }
+
+    def _build_thread_payload_unlocked(self, snap: dict,
+                                       root: Path | None) -> dict:
+        """Scrub a raw thread snapshot OUTSIDE `self.lock`, reusing cached
+        scrubbed copies keyed by `(thread_id, msg_id)` -> `(rev, root, len)`
+        so streaming never re-scrubs hundreds of prior messages every second."""
+        tid = snap["id"]
+        root_key = str(root) if root is not None else ""
+        msgs: list[dict] = []
+        for m, rev in snap["raw_messages"]:
+            mid = int(m.get("id", 0) or 0)
+            text = str(m.get("text") or "")
+            cache_key = (tid, mid)
+            stamp = (rev, root_key, len(text))
+            cached = self._scrub_cache.get(cache_key)
+            if cached is not None and cached[0] == stamp:
+                msgs.append(cached[1])
+                continue
+            row = {
+                "role": m.get("role"),
+                "content": _scrub_thread_text(text, root),
+                "ts": m.get("time"),
+            }
+            for k in _THREAD_MSG_EXTRA_KEYS:
+                if k in m and m[k] is not None:
+                    row[k] = _scrub_thread_value(m[k], root)
+            if len(self._scrub_cache) > MAX_MESSAGES * 2:
+                self._scrub_cache.clear()
+            self._scrub_cache[cache_key] = (stamp, row)
+            msgs.append(row)
+        failure = snap["last_turn_failure"]
+        return {
+            "id": tid,
+            "title": snap["title"],
+            "created_at": snap["created_at"],
+            "updated_at": snap["updated_at"],
+            "profile": snap["profile"],
+            "title_custom": snap["title_custom"],
+            "session_store_id": snap["session_store_id"],
+            "mirrored_max_id": snap["mirrored_max_id"],
+            "last_turn_failure": _scrub_thread_value(failure, root)
                 if failure is not None else None,
             "messages": msgs,
         }
+
+    def _thread_payload_locked(self, rec: dict) -> dict:
+        """Compatibility helper: build the scrubbed JSON payload for `rec`."""
+        snap = self._snapshot_thread_locked(rec)
+        return self._build_thread_payload_unlocked(snap, self.root)
 
     def _write_thread_file(self, payload: dict, root: Path | None = None,
                            *, use_state_root: bool = False) -> None:
@@ -1920,8 +2323,7 @@ class State:
         """Persist the active thread to `<root>/.pedacito/gui/threads/<id>.json`,
         or to the per-user `threads/global/` folder while no project is open.
         Streaming appends are throttled to ~1/s; the save on job end is forced.
-        The thread follows the scope: switching projects, or opening one from
-        the project-less scope, never moves these files."""
+        Scrubbing runs OUTSIDE `self.lock` so streaming never blocks readers."""
         now = time.monotonic()
         with self.lock:
             tid = self.thread_id
@@ -1933,7 +2335,8 @@ class State:
             self._last_thread_save = now
             rec["updated_at"] = time.time()
             root = self.root
-            payload = self._thread_payload_locked(rec)
+            snap = self._snapshot_thread_locked(rec)
+        payload = self._build_thread_payload_unlocked(snap, root)
         self._write_thread_file(payload, root=root)
         if force:
             # CORE-05: mirror this thread's user/assistant turns into the
@@ -1947,54 +2350,74 @@ class State:
         One durable `mode="gui"` session per thread (its id rides the thread
         record), so `pdc tree` / `pdc sessions` / `/resume`, the GUI Sessions
         sidebar and the `@session:` picker all see GUI conversations (CORE-05).
-        Best-effort: a SessionStore failure must never disturb the chat.
+        Persists `session_store_id` and `mirrored_max_id` back to the thread
+        JSON so a restart never creates duplicate sessions. Best-effort: a
+        SessionStore failure must never disturb the chat.
         """
-        if self.root is None:
+        with self.lock:
+            root = self.root
+        if root is None:
             return
         try:
             from .. import session_store
         except (ImportError, OSError) as exc:
             logger.debug("SessionStore unavailable for mirror: %s", exc)
             return
-        with self.lock:
-            rec = self.threads.get(self.thread_id)
-            if rec is None:
+        with self._mirror_lock:
+            with self.lock:
+                tid = self.thread_id
+                rec = self.threads.get(tid)
+                if rec is None:
+                    return
+                max_id = int(rec.get("mirrored_max_id") or 0)
+                new_turns: list[tuple[str, str]] = []
+                highest_id = max_id
+                for m in rec["messages"]:
+                    mid = int(m.get("id", 0) or 0)
+                    highest_id = max(highest_id, mid)
+                    role = str(m.get("role") or "")
+                    text = str(m.get("text") or "").strip()
+                    if role not in ("user", "assistant") or not text:
+                        continue
+                    if mid > max_id:
+                        new_turns.append((role, text))
+                if not new_turns:
+                    return
+                title = (str(rec.get("title") or "").strip()
+                         or thread_title_from(new_turns[0][1]) or default_thread_title())
+                old_sid = str(rec.get("session_store_id") or "")
+                sid = old_sid
+                root = self.root
+            if root is None:
                 return
-            max_id = int(rec.get("mirrored_max_id") or 0)
-            new_turns: list[tuple[str, str]] = []
-            for m in rec["messages"]:
-                role = str(m.get("role") or "")
-                text = str(m.get("text") or "").strip()
-                if role not in ("user", "assistant") or not text:
-                    continue
-                if int(m.get("id", 0) or 0) > max_id:
-                    new_turns.append((role, text))
-            if not new_turns:
+            try:
+                with session_store.SessionStore(root) as store:
+                    if sid:
+                        if store.get_session(sid) is None:
+                            sid = ""
+                    if not sid:
+                        sess = store.create_session(title=title, mode="gui")
+                        sid = sess.session_id
+                    for role, text in new_turns:
+                        store.append_turn(sid, role, text)
+            except Exception as exc:
+                logger.debug("Could not mirror GUI turns into SessionStore: %s", exc)
                 return
-            title = (str(rec.get("title") or "").strip()
-                     or thread_title_from(new_turns[0][1]) or default_thread_title())
-            sid = str(rec.get("session_store_id") or "")
-            root = self.root
-        try:
-            with session_store.SessionStore(root) as store:
-                if sid:
-                    if store.get_session(sid) is None:
-                        sid = ""
-                if not sid:
-                    sess = store.create_session(title=title, mode="gui")
-                    sid = sess.session_id
-                for role, text in new_turns:
-                    store.append_turn(sid, role, text)
-        except Exception as exc:
-            logger.debug("Could not mirror GUI turns into SessionStore: %s", exc)
-            return
-        with self.lock:
-            rec = self.threads.get(self.thread_id)
-            if rec is None:
-                return
-            rec["session_store_id"] = sid
-            rec["mirrored_max_id"] = max(
-                max_id, max((m.get("id", 0) for m in rec["messages"]), default=0))
+            snap = None
+            with self.lock:
+                rec = self.threads.get(tid)
+                if rec is None:
+                    return
+                new_max = max(
+                    max_id, highest_id,
+                    max((m.get("id", 0) for m in rec["messages"]), default=0))
+                if rec.get("session_store_id") != sid or rec.get("mirrored_max_id") != new_max:
+                    rec["session_store_id"] = sid
+                    rec["mirrored_max_id"] = new_max
+                    snap = self._snapshot_thread_locked(rec)
+            if snap is not None:
+                payload = self._build_thread_payload_unlocked(snap, root)
+                self._write_thread_file(payload, root=root)
 
     def record_turn_failure(self, ledger: dict | None) -> None:
         """Set (or clear) the persisted turn-failure ledger on the active thread.
@@ -2017,6 +2440,7 @@ class State:
         automatic title update ever overwrites it again. Persists immediately
         (also for a thread that is not the active chat). Returns the new title,
         or None when the thread does not exist / the title is blank."""
+        self._ensure_threads_loaded()
         title = re.sub(r"\s+", " ", str(title or "")).strip()
         if len(title) > THREAD_RENAME_CHARS:
             title = title[:THREAD_RENAME_CHARS].rstrip()
@@ -2029,7 +2453,8 @@ class State:
             rec["title"] = title
             rec["title_custom"] = True
             root = self.root
-            payload = self._thread_payload_locked(rec)
+            snap = self._snapshot_thread_locked(rec)
+        payload = self._build_thread_payload_unlocked(snap, root)
         self._write_thread_file(payload, root=root)
         self.bus.publish("status")
         return title
@@ -2049,12 +2474,14 @@ class State:
         return items
 
     def threads_summary(self) -> list:
+        self._ensure_threads_loaded()
         with self.lock:
             return self._threads_summary_locked()
 
     def new_thread(self, profile: str = "") -> str:
         """Start a fresh conversation in this project and return its id. The
         previous thread stays saved in the folder."""
+        self._ensure_threads_loaded()
         self.save_active_thread(force=True)
         with self.lock:
             rec = self._new_thread_locked(profile)
@@ -2068,6 +2495,7 @@ class State:
     def select_thread(self, tid: str) -> bool:
         """Make a saved thread of this project the active conversation.
         False when there is no thread with that id."""
+        self._ensure_threads_loaded()
         with self.lock:
             if tid == self.thread_id:
                 return True
@@ -2085,6 +2513,7 @@ class State:
         """Forget a thread and remove its file (project or project-less).
         Deleting the active one opens the most recent survivor, or a fresh
         chat when nothing is left."""
+        self._ensure_threads_loaded()
         path = None
         with self.lock:
             rec = self.threads.pop(tid, None)
@@ -2876,17 +3305,18 @@ class State:
             payload = dict(self.update_run)
         self.bus.publish("update_run", **payload)
 
-    def engine(self) -> dict:
+    def engine(self, *, lite: bool = False) -> dict:
         """Engine V2 state for the ACTIVITY & PLAN panel: the live phase,
         step/call counters, read spans in the ledger, the requirement ledger,
         and the recent gather/microloop actions. The shared agent is read
         best-effort: its per-run attributes survive the run, so the ledger
         keeps showing what the last GUI-driven task/explain run touched."""
         with self.lock:
-            agent, client = self.agent, self.client
+            agent, client = self._agent, self.client
             job = self.job if self.job is not None and self.job.active else None
             actions = [dict(a) for a in self.actions][-12:]
-            interleaved = [dict(r) for r in self.interleaved][-40:]
+            raw_interleaved = (list(self.interleaved)[-16:] if lite
+                               else list(self.interleaved)[-40:])
             steps = self.gather_steps
             specialist = dict(self.specialist)
             stats = dict(getattr(client, "stats", None) or {}) if client is not None else {}
@@ -2897,6 +3327,19 @@ class State:
                     "gather" if job.kind in RUN_KINDS else "idle")
                 site = str(getattr(client, "site", "") or "") if client else ""
                 phase = SITE_PHASE.get(site, phase)
+        if lite:
+            interleaved = []
+            for r in raw_interleaved:
+                item = dict(r)
+                if isinstance(item.get("diff"), str) and len(item["diff"]) > 600:
+                    item["diff"] = item["diff"][:600]
+                if isinstance(item.get("preview"), str) and len(item["preview"]) > 240:
+                    item["preview"] = item["preview"][:240]
+                if isinstance(item.get("summary"), str) and len(item["summary"]) > 240:
+                    item["summary"] = item["summary"][:240]
+                interleaved.append(item)
+        else:
+            interleaved = [dict(r) for r in raw_interleaved]
         read_spans = 0
         requirements: list[dict] = []
         try:
@@ -3851,7 +4294,7 @@ class State:
         if not rels:
             return
         with self.lock:
-            idx, cfg = self.idx, self.cfg
+            idx, cfg, root = self.idx, self.cfg, self.root
             busy = self.job is not None and self.job.active
         if busy or idx is None or cfg is None:
             return
@@ -3868,6 +4311,8 @@ class State:
                 pass        # a moved/deleted file re-indexes on the next run
         if ok_rels:
             idx.save_files(ok_rels)
+            if root is not None:
+                security.clear_security_cache(root)
         with self.lock:
             self.index_gen += 1
         self.apply_index(idx)
@@ -3919,6 +4364,7 @@ class State:
     # --- snapshots for the browser ---------------------------------------------
 
     def snapshot(self) -> dict:
+        self._ensure_threads_loaded()
         status = self.status()          # resolves the project-less theme first
         with self.lock:
             return {"seq": self.bus.seq,
@@ -3927,8 +4373,9 @@ class State:
 
     def files_signature(self) -> str:
         with self.lock:
-            idx = self.idx
-            return f"{self.index_gen}:{len(idx.files) if idx else 0}"
+            idx = self._idx
+            n = len(idx.files) if idx is not None else int((self.index_meta or {}).get("files") or 0)
+            return f"{self.index_gen}:{n}"
 
     def usage_snapshot(self) -> dict:
         """Fast in-memory usage snapshot for SSE `usage` events (no disk I/O)."""
@@ -3950,7 +4397,9 @@ class State:
 
     def status(self, *, lite: bool = False) -> dict:
         """The JSON payload the page polls to update itself. `lite` caps the
-        live job buffers to their newest `MAX_LITE_LIVE_CHARS` tail."""
+        live job buffers to their newest `MAX_LITE_LIVE_CHARS` tail and omits
+        duplicate/static catalogs."""
+        self._ensure_threads_loaded()
         theme = self.user_theme()       # disk read/cache outside the lock
         lang = self.user_language()     # disk read/cache outside the lock
         high_contrast = self.user_high_contrast()
@@ -3959,7 +4408,7 @@ class State:
         lease_info = self.lease_wait_state()
         lease_wait = lease_info.to_dict() if lease_info is not None else False
         with self.lock:
-            cfg, client, idx = self.cfg, self.client, self.idx
+            cfg, client, idx = self.cfg, self.client, self._idx
             root = self.root
         if cfg is None and root is None:
             # No project open: the topbar still offers every global profile,
@@ -3969,7 +4418,7 @@ class State:
                       (cfg.active_profile or "") if cfg else "",
                       (getattr(cfg, "model", "") or "") if cfg else "")
         # Workspace security is a disk scan, so it stays outside the state
-        # lock and behind a short cache; a run/ack/fix clears the cache.
+        # lock and uses stale-while-revalidate; a run/ack/fix clears the cache.
         try:
             security_payload = security.security_status(
                 root, cfg, use_cache=True)
@@ -3977,42 +4426,58 @@ class State:
             logger.debug("Could not evaluate fallback security status: %s", exc)
             security_payload = security.security_status(None, cfg)
         # Runner detection walks test files, so it runs here, outside the
-        # state lock; the value only feeds the topbar tooltip/assist.
-        detected_cmd = self.detected_test_command()
-        # Model card calibration, recent projects, backup listing, and
-        # config existence are disk reads -- run them outside `self.lock`.
-        calibration: dict = {}
-        if cfg is not None:
-            def _build_calibration() -> dict:
+        # state lock; lite polls never block on cold rglob walks.
+        detected_cmd = self.detected_test_command(background_cold=lite)
+
+        # Build calibration + enriched profile_catalog together inside the
+        # builder so shared `_status_extras` cache entries are never mutated
+        # in-place across concurrent requests.
+        def _build_cal_bundle() -> dict:
+            cal: dict = {}
+            if cfg is not None:
                 try:
                     from .. import modelcard
                     cal = modelcard.calibration_map(cfg)
                     active = cfg.active_profile or ""
                     if active not in cal:
                         cal[active] = modelcard.profile_calibration(cfg)
-                    return cal
                 except _GUI_CORE_ERRORS as exc:
                     logger.debug("Could not load model calibration: %s", exc)
-                    return {}
-            calibration = (dict(_cached_status_extra(
-                ("calibration",) + extras_key, _build_calibration))
-                if lite else _build_calibration())
-        details = profile_catalog(cfg, calibration)
-        for item in details:
-            pname = item.get("name")
-            if pname in calibration and isinstance(calibration[pname], dict):
-                calibration[pname]["is_hosted"] = bool(item.get("is_hosted"))
-                calibration[pname]["is_image_model"] = bool(item.get("is_image_model"))
-                calibration[pname]["modality"] = item.get("modality", "text")
+                    cal = {}
+            det = profile_catalog(cfg, cal)
+            for item in det:
+                pname = item.get("name")
+                if pname in cal and isinstance(cal[pname], dict):
+                    cal[pname] = dict(cal[pname])
+                    cal[pname]["is_hosted"] = bool(item.get("is_hosted"))
+                    cal[pname]["is_image_model"] = bool(item.get("is_image_model"))
+                    cal[pname]["modality"] = item.get("modality", "text")
+            cal_hash = hashlib.sha256(
+                json.dumps(cal, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()[:16]
+            return {"calibration": cal, "details": det, "cal_hash": cal_hash}
+
+        cal_bundle = (
+            _cached_status_extra(("cal_bundle",) + extras_key, _build_cal_bundle)
+            if lite else _build_cal_bundle()
+        )
+        calibration = (
+            {k: (dict(v) if isinstance(v, dict) else v)
+             for k, v in cal_bundle["calibration"].items()}
+            if not lite else {}
+        )
+        details = [dict(d) for d in cal_bundle["details"]]
+        cal_hash = cal_bundle["cal_hash"]
+
         recent = (list(_cached_status_extra(("recent",) + extras_key,
                                             load_recent))
                   if lite else load_recent())
         snapshots = [p.name for p in (self.list_backups_cached(root)[:8]
                                       if root else [])]
         needs_setup = not USER_CONFIG.exists()
-        engine_payload = self.engine()
-        # Resolving "auto" and ThinkingSpec may read the model card from disk:
-        # outside the lock.
+        engine_payload = self.engine(lite=lite)
+        # Resolving "auto", ThinkingSpec, personas, and update opt-out may
+        # read disk: run them completely outside `self.lock`.
         try:
             resolved_mode = (config_mod.resolve_execution_mode(cfg)
                              if cfg is not None else "two_phase")
@@ -4024,6 +4489,9 @@ class State:
         except _GUI_CORE_ERRORS as exc:
             logger.debug("Could not resolve thinking status: %s", exc)
             thinking_fields = thinking_status_fields(None)
+        persona_fields = self._persona_state_fields(
+            cfg, lang, include_packs=not lite)
+        check_updates = update_mod.updates_enabled(cfg)
         with self.lock:
             meta = self.index_meta
             indexed = idx is not None or meta["indexed"]
@@ -4077,7 +4545,53 @@ class State:
                     model = body.get("model") if isinstance(body, dict) else ""
                     profile_models[name] = str(model or cfg.model or "")
             no_project = self.root is None
-            return {
+            if job:
+                if lite:
+                    tl_out = []
+                    for x in job.tool_timeline[-20:]:
+                        item = dict(x)
+                        if isinstance(item.get("output_preview"), str) and len(item["output_preview"]) > 240:
+                            item["output_preview"] = item["output_preview"][:240]
+                        tl_out.append(item)
+                    job_payload: dict[str, Any] | None = {
+                        "id": job.id, "kind": job.kind, "title": job.title,
+                        "started": job.started,
+                        "cancelled": job.cancelled,
+                        "cancelled_at": float(getattr(job, "cancelled_at", 0.0) or 0.0),
+                        "stop_reason": job.stop_reason,
+                        "project_root": job.project_root,
+                        "live_reasoning": job.live_reasoning[-MAX_LITE_LIVE_CHARS:],
+                        "live_content": job.live_content[-MAX_LITE_LIVE_CHARS:],
+                        "live_tokens": job.live_tokens,
+                        "live_tok_per_sec": round(job.live_tok_per_sec, 1),
+                        "stream_phase": job.stream_phase,
+                        "live_updated": job.live_updated,
+                        "reasoning_ms": job.reasoning_elapsed_ms,
+                        "tool_timeline": tl_out,
+                        "subagents": [dict(x) for x in job.subagents[-16:]],
+                    }
+                else:
+                    job_payload = {
+                        "id": job.id, "kind": job.kind, "title": job.title,
+                        "started": job.started,
+                        "cancelled": job.cancelled,
+                        "cancelled_at": float(getattr(job, "cancelled_at", 0.0) or 0.0),
+                        "stop_reason": job.stop_reason,
+                        "project_root": job.project_root,
+                        "live_reasoning": job.live_reasoning,
+                        "live_content": job.live_content,
+                        "live_tokens": job.live_tokens,
+                        "live_tok_per_sec": round(job.live_tok_per_sec, 1),
+                        "stream_phase": job.stream_phase,
+                        "live_updated": job.live_updated,
+                        "reasoning_text": job.reasoning_text,
+                        "reasoning_ms": job.reasoning_elapsed_ms,
+                        "tool_timeline": [dict(x) for x in job.tool_timeline[-80:]],
+                        "subagents": [dict(x) for x in job.subagents[-32:]],
+                    }
+            else:
+                job_payload = None
+            out = {
                 "session_id": self.session_id,
                 "root": str(self.root) if self.root else "",
                 "profile": cfg.active_profile if cfg else "",
@@ -4087,7 +4601,6 @@ class State:
                 # for the no-project topbar and profile lists. The plain
                 # `profiles` names stay for older clients.
                 "profile_details": details,
-                "profile_catalog": {p["name"]: p for p in details},
                 "profile_tiers": {p["name"]: p["tier"] for p in details},
                 "workspace_label": ("Workspace: Scratchpad (no project open)"
                                     if no_project else f"Workspace: {self.root}"),
@@ -4121,30 +4634,7 @@ class State:
                                  else meta["chunks"]),
                 "index_time": meta["time"],
                 "files_sig": self.files_signature(),
-                "job": ({"id": job.id, "kind": job.kind, "title": job.title,
-                         "started": job.started,
-                         "cancelled": job.cancelled,
-                         "cancelled_at": float(getattr(job, "cancelled_at", 0.0) or 0.0),
-                         "stop_reason": job.stop_reason,
-                         "project_root": job.project_root,
-                         # Live reasoning/output drawer snapshot. Fields stay
-                         # present (empty/0) when the job has not streamed yet.
-                         "live_reasoning": (
-                             job.live_reasoning[-MAX_LITE_LIVE_CHARS:]
-                             if lite else job.live_reasoning),
-                         "live_content": (
-                             job.live_content[-MAX_LITE_LIVE_CHARS:]
-                             if lite else job.live_content),
-                         "live_tokens": job.live_tokens,
-                         "live_tok_per_sec": round(job.live_tok_per_sec, 1),
-                         "stream_phase": job.stream_phase,
-                         "live_updated": job.live_updated,
-                         "reasoning_text": (
-                             job.reasoning_text[-MAX_LITE_LIVE_CHARS:]
-                             if lite else job.reasoning_text),
-                         "reasoning_ms": job.reasoning_elapsed_ms,
-                         "tool_timeline": [dict(x) for x in job.tool_timeline[-80:]],
-                         "subagents": [dict(x) for x in job.subagents[-32:]]} if job else None),
+                "job": job_payload,
                 # Live LLM heartbeat ({provider, model, phase, started} while
                 # a request is in flight, else {}): the pulsing indicator.
                 "llm_call": dict(self.llm_call),
@@ -4224,11 +4714,11 @@ class State:
                 # the live upgrade run, and the effective opt-out state.
                 "update": dict(self.update) if self.update else None,
                 "update_run": dict(self.update_run),
-                "check_for_updates": update_mod.updates_enabled(cfg),
+                "check_for_updates": check_updates,
                 "show_update_reminder": (
                     bool(getattr(cfg, "show_update_reminder", True))
                     if cfg else True),
-                **self._persona_state_fields(cfg, lang),
+                **persona_fields,
                 # specialist routing (#50): the topbar toggle's state
                 "auto_route_specialties": (bool(cfg.auto_route_specialties)
                                            if cfg else False),
@@ -4255,7 +4745,6 @@ class State:
                 "cache_ttl": cost_fields["cache_ttl"],
                 "session_cost_usd": cost_fields["session_cost_usd"],
                 "subagent_cost_usd": cost_fields["subagent_cost_usd"],
-                "calibration": calibration,
                 "folds": self.folds,
                 "planner_profile": (str((getattr(cfg, "roles", None) or {})
                                         .get("planner") or "")
@@ -4273,22 +4762,32 @@ class State:
                                        if self.last_turn_failure else None),
                 "engine": engine_payload,
             }
+            if lite:
+                out["calibration_hash"] = cal_hash
+            else:
+                out["profile_catalog"] = {p["name"]: p for p in details}
+                out["calibration"] = calibration
+            return out
 
-    def _persona_state_fields(self, cfg, lang: str) -> dict:
+    def _persona_state_fields(self, cfg, lang: str, *,
+                              include_packs: bool = True) -> dict:
         from .. import personas as personas_mod
 
         pack_id = personas_mod.effective_pack_id(cfg) if cfg else "default"
-        return {
+        packs, packs_hash = _cached_persona_packs(lang)
+        labels = _cached_persona_labels(cfg, pack_id, lang)
+        out: dict[str, Any] = {
             "persona_pack": pack_id,
-            "persona_packs": personas_mod.list_persona_packs(lang=lang),
-            "persona_labels": (
-                personas_mod.persona_labels_map(cfg, lang=lang) if cfg else {}
-            ),
+            "persona_packs_hash": packs_hash,
+            "persona_labels": labels,
             "picard_mode": (
                 bool(getattr(cfg, "picard_mode", False) or pack_id == "the_captain")
                 if cfg else False
             ),
         }
+        if include_packs:
+            out["persona_packs"] = packs
+        return out
 
     def review_meta_brief(self) -> dict | None:
         """The staged review as `/api/state` reports it: enough for the page
@@ -4320,8 +4819,13 @@ class SessionRegistry:
     def __init__(self, default_id: str = DEFAULT_SESSION_ID) -> None:
         self._lock = threading.RLock()
         self._default_id = str(default_id or DEFAULT_SESSION_ID)
+        default_state = State(
+            session_id=self._default_id,
+            load_global_threads=False,
+        )
+        default_state._deferred_global_threads = True
         self._states: dict[str, State] = {
-            self._default_id: State(session_id=self._default_id)
+            self._default_id: default_state
         }
         # The server-side "active tab" pointer: `POST /api/gui/sessions/new`
         # (activate: true) switches it; /api/gui/sessions reports it.
@@ -4461,30 +4965,21 @@ class SessionRegistry:
         if st.root is not None:
             st.index_meta = detect_index_meta(st.root)
             st.args = args_for(str(st.root), st.profile_request or None)
-            loaded_idx = None
-            try:
-                from .. import index as index_mod
-                loaded_idx = index_mod.Index.load(st.root)
-            except _GUI_CORE_ERRORS as exc:
-                logger.debug("Could not auto-load index for session %s: %s",
-                             sid, exc)
-            if loaded_idx is not None:
-                st.idx = loaded_idx
-                st.apply_index(loaded_idx)
-                if st.cfg is None:
-                    try:
-                        st.cfg = config_mod.load(
-                            root=st.root,
-                            profile=st.profile_request or None,
-                            require_hardware=False,
-                            warn_budgets=False,
-                            upgrade_user_config=False,
-                        )
-                    except (config_mod.ConfigError, OSError) as exc:
-                        logger.debug("Could not load config for session %s: %s",
-                                     sid, exc)
+            has_idx = bool(st.index_meta.get("indexed"))
+            if has_idx and st.cfg is None:
+                try:
+                    st.cfg = config_mod.load(
+                        root=st.root,
+                        profile=st.profile_request or None,
+                        require_hardware=False,
+                        warn_budgets=False,
+                        upgrade_user_config=False,
+                    )
+                except (config_mod.ConfigError, OSError) as exc:
+                    logger.debug("Could not load config for session %s: %s",
+                                 sid, exc)
             if st.cfg is not None and (
-                st.idx is not None or (root is None and base_client is not None)
+                has_idx or (root is None and base_client is not None)
             ):
                 if base_client is not None and root is None:
                     try:
@@ -4502,13 +4997,55 @@ class SessionRegistry:
                     except _GUI_CORE_ERRORS as exc:
                         logger.debug("Could not build client for session %s: %s",
                                      sid, exc)
-                if st.idx is not None and st.client is not None:
+            if has_idx:
+                # Avoid synchronous full `Index.load()` on the HTTP handler
+                # thread; warm the isolated Index/Agent in the background and
+                # resolve on demand if `.idx` or `.agent` is read earlier.
+                ev = threading.Event()
+                st._lazy_index_pending = True
+                st._lazy_index_event = ev
+
+                def _bg_load_session_index(target: State = st,
+                                           done_ev: threading.Event = ev) -> None:
                     try:
-                        from ..agent import Agent
-                        st.agent = Agent(st.idx, st.client, st.cfg)
-                    except _GUI_CORE_ERRORS as exc:
-                        logger.debug("Could not build agent for session %s: %s",
-                                     sid, exc)
+                        with target._lazy_index_lock:
+                            if not target._lazy_index_pending:
+                                return
+                            from .. import index as index_mod
+                            loaded_idx = None
+                            try:
+                                loaded_idx = index_mod.Index.load(target.root)
+                            except _GUI_CORE_ERRORS as exc:
+                                logger.debug(
+                                    "Could not auto-load index for session %s: %s",
+                                    target.session_id, exc)
+                            new_agent = None
+                            if loaded_idx is not None and target.client is not None and target.cfg is not None:
+                                try:
+                                    from ..agent import Agent
+                                    new_agent = Agent(loaded_idx, target.client, target.cfg)
+                                except _GUI_CORE_ERRORS as exc:
+                                    logger.debug(
+                                        "Could not build agent for session %s: %s",
+                                        target.session_id, exc)
+                            with target.lock:
+                                if target._idx is None and loaded_idx is not None:
+                                    target._idx = loaded_idx
+                                if target._agent is None and new_agent is not None:
+                                    target._agent = new_agent
+                                target._lazy_index_pending = False
+                            if loaded_idx is not None:
+                                target.apply_index(loaded_idx)
+                    finally:
+                        with target.lock:
+                            target._lazy_index_pending = False
+                        done_ev.set()
+
+                threading.Thread(
+                    target=_bg_load_session_index,
+                    daemon=True,
+                    name=f"pedacito-tab-idx-{sid[:12]}",
+                ).start()
         with self._lock:
             if sid in self._states:
                 st.bus.close()

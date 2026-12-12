@@ -710,7 +710,7 @@ let refreshInFlight = null, refreshPending = false, refreshNeedFull = false;
 function refreshState(opts) {
   if (opts && opts.full) refreshNeedFull = true;
   if (refreshInFlight) { refreshPending = true; return refreshInFlight; }
-  const lite = !refreshNeedFull && !!RT.es && RT.es.readyState === 1 && S.msgs.length > 0;
+  const lite = !refreshNeedFull && !!RT.es && RT.es.readyState === 1;
   refreshNeedFull = false;
   const epoch = RT.sessionEpoch;
   refreshInFlight = PDC.api(lite ? '/api/state?lite=1' : '/api/state')
@@ -1137,7 +1137,28 @@ async function send(forceAuto) {
     }
     if (forceAuto) body.force_auto = true;
   }
-  const pre = await securityPreflight(body);
+  if (S.ui.preflightBusy) return;
+  S.ui.preflightBusy = true;
+  const sendBtn = $('sendBtn');
+  const prevSendLabel = sendBtn ? sendBtn.textContent : '';
+  if (sendBtn) {
+    sendBtn.classList.add('busy');
+    sendBtn.setAttribute('aria-busy', 'true');
+    sendBtn.disabled = true;
+    sendBtn.textContent = PDC.t('gui.composer.sending', null, 'Sending\u2026');
+  }
+  let pre;
+  try {
+    pre = await securityPreflight(body);
+  } finally {
+    S.ui.preflightBusy = false;
+    if (sendBtn) {
+      sendBtn.classList.remove('busy');
+      sendBtn.removeAttribute('aria-busy');
+      sendBtn.disabled = false;
+      if (prevSendLabel) sendBtn.textContent = prevSendLabel;
+    }
+  }
   if (!pre.send) return;
   if (pre.choice === 'ack') body.acknowledge_secrets = true;
   else if (pre.choice === 'redact') body.redact_secrets = true;

@@ -1796,10 +1796,17 @@ def open_project(path: str, profile: str, announce: bool = True,
     # Only when the caller passed no explicit profile, and only when the saved
     # name still exists in the project's config -- never silently switching a
     # local session to a hosted profile the thread did not explicitly choose.
+    from . import core as core_mod
     requested = str(profile or "").strip()
     restored = ""
+    preloaded_records = None
     if not requested:
-        candidate = saved_thread_profile(p)
+        if saved_thread_profile is core_mod.saved_thread_profile:
+            preloaded_records = core_mod.load_thread_records(p)
+            candidate = (str(preloaded_records[0].get("profile") or "")
+                         if preloaded_records else "")
+        else:
+            candidate = saved_thread_profile(p)
         if candidate:
             try:
                 probe = cli_mod._config(args_for(str(p), candidate))
@@ -1811,7 +1818,11 @@ def open_project(path: str, profile: str, announce: bool = True,
     args = args_for(str(p), active_profile)
     cfg = cli_mod._config(args)
     root = cli_mod._root(args)
-    STATE.set_root(root)            # adopt + auto-detect any existing index
+    if (preloaded_records is not None
+            and core_mod.threads_dir(p).resolve() == core_mod.threads_dir(root).resolve()):
+        STATE.set_root(root, thread_records=preloaded_records)
+    else:
+        STATE.set_root(root)            # adopt + auto-detect any existing index
     workspace.ensure(root, cfg.manage_gitignore, cfg.create_ignore_file)
 
     # WP-9101: auto-migrate a legacy JSON-era index or outdated

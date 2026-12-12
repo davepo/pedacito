@@ -3875,11 +3875,14 @@ def ensure_gitignore_entries(root, patterns=None) -> list[str]:
 
 _STATUS_CACHE: OrderedDict = OrderedDict()
 _STATUS_LOCK = threading.Lock()
-_STATUS_TTL = 20.0
+_STATUS_TTL = 120.0
+_STATUS_PRUNE_TTL = 1200.0
 # Hard cap on the GUI status payload cache (ARCH-23): a daemon polling many
 # roots must not grow an unbounded entry list. Least-recently-used entries
 # evict first, in addition to the per-entry TTL.
 _STATUS_CACHE_MAX = 256
+_STATUS_GEN: dict[str, int] = {}
+_STATUS_INFLIGHT: dict[str, tuple[int, threading.Event]] = {}
 
 
 def _status_touch(key) -> None:
@@ -3890,13 +3893,45 @@ def _status_touch(key) -> None:
 
 
 def _status_prune() -> None:
-    """Drop TTL-expired entries, oldest first (an OrderedDict preserves the
+    """Drop long-expired entries, oldest first (an OrderedDict preserves the
     insertion order, so the earliest entries are the oldest)."""
     now = time.monotonic()
-    expired = [k for k, (stamp, _) in _STATUS_CACHE.items()
-               if now - stamp > _STATUS_TTL]
+    expired = [k for k, entry in _STATUS_CACHE.items()
+               if now - entry[0] > _STATUS_PRUNE_TTL]
     for k in expired:
         _STATUS_CACHE.pop(k, None)
+
+
+def _status_stat_sig(root) -> tuple:
+    """Cheap O(1) stat signature over files that alter workspace security status."""
+    if root is None:
+        return ()
+    base = Path(root)
+    sig: list[tuple[int, int] | None] = []
+    for rel in (
+        Path(".gitignore"),
+        Path(".pedacito") / "security_ack.json",
+        Path(".git") / "HEAD",
+        Path(".git") / "index",
+    ):
+        try:
+            st = (base / rel).stat()
+            sig.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
+
+def _copy_status_payload(payload: dict, cfg) -> dict:
+    """Return a fresh copy of a cached status payload with current `mode`."""
+    out = dict(payload)
+    out["mode"] = outbound_mode(cfg)
+    out["findings"] = [dict(f) for f in (payload.get("findings") or ())]
+    out["unignored_sensitive_files"] = [
+        dict(h) for h in (payload.get("unignored_sensitive_files") or ())
+    ]
+    out["unignored_env"] = list(payload.get("unignored_env") or ())
+    return out
 
 
 def outbound_mode(cfg) -> str:
@@ -3910,8 +3945,12 @@ def clear_security_cache(root=None) -> None:
     with _STATUS_LOCK:
         if root is None:
             _STATUS_CACHE.clear()
+            for k in list(_STATUS_GEN):
+                _STATUS_GEN[k] = _STATUS_GEN[k] + 1
             return
-        _STATUS_CACHE.pop(_ack_key(root), None)
+        key = _ack_key(root)
+        _STATUS_CACHE.pop(key, None)
+        _STATUS_GEN[key] = _STATUS_GEN.get(key, 0) + 1
 
 
 def _status_payload(root, cfg, findings, hygiene) -> dict:
@@ -3929,27 +3968,117 @@ def _status_payload(root, cfg, findings, hygiene) -> dict:
     }
 
 
-def security_status(root, cfg=None, files=None, use_cache: bool = False) -> dict:
-    """Workspace security summary: unacknowledged secrets plus unignored
-    sensitive files. `files` limits the secret scan to a run's changed
-    files; `use_cache` is for the GUI's polling status payload."""
-    key = _ack_key(root)
-    if use_cache and files is None and root is not None:
-        with _STATUS_LOCK:
-            entry = _STATUS_CACHE.get(key)
-            if entry and time.monotonic() - entry[0] <= _STATUS_TTL:
-                _status_touch(key)
-                return entry[1]
+def _compute_status_payload(root, cfg, files=None) -> dict:
     findings = unacknowledged_findings(
         scan_workspace_secrets(root, files=files), root)
     hygiene = check_git_secret_hygiene(root)
-    payload = _status_payload(root, cfg, findings, hygiene)
-    if files is None and root is not None:
+    return _status_payload(root, cfg, findings, hygiene)
+
+
+def _finish_inflight(key: str, gen: int, ev: threading.Event,
+                     payload: dict | None, sig: tuple) -> None:
+    try:
         with _STATUS_LOCK:
-            _STATUS_CACHE[key] = (time.monotonic(), payload)
-            _status_touch(key)
-            _status_prune()
-    return payload
+            cur = _STATUS_INFLIGHT.get(key)
+            if cur is not None and cur[1] is ev:
+                _STATUS_INFLIGHT.pop(key, None)
+            if payload is not None and _STATUS_GEN.get(key, 0) == gen:
+                _STATUS_CACHE[key] = (time.monotonic(), payload, sig)
+                _status_touch(key)
+                _status_prune()
+    finally:
+        ev.set()
+
+
+def _bg_refresh_status(key: str, root, cfg, gen: int,
+                       ev: threading.Event) -> None:
+    payload = None
+    sig = ()
+    try:
+        payload = _compute_status_payload(root, cfg, files=None)
+        sig = _status_stat_sig(root)
+    except Exception:
+        payload = None
+    finally:
+        _finish_inflight(key, gen, ev, payload, sig)
+
+
+def _schedule_bg_refresh_locked(key: str, root, cfg) -> None:
+    """Spawn at most one background scan per `(key, gen)`. Caller holds `_STATUS_LOCK`."""
+    gen = _STATUS_GEN.get(key, 0)
+    inflight = _STATUS_INFLIGHT.get(key)
+    if inflight is not None and inflight[0] == gen:
+        return
+    ev = threading.Event()
+    _STATUS_INFLIGHT[key] = (gen, ev)
+    t = threading.Thread(
+        target=_bg_refresh_status,
+        args=(key, root, cfg, gen, ev),
+        daemon=True,
+        name="pedacito-sec-scan",
+    )
+    t.start()
+
+
+def security_status(root, cfg=None, files=None, use_cache: bool = False) -> dict:
+    """Workspace security summary: unacknowledged secrets plus unignored
+    sensitive files. `files` limits the secret scan to a run's changed
+    files; `use_cache` is for the GUI's stale-while-revalidate polling."""
+    if files is not None or root is None:
+        return _compute_status_payload(root, cfg, files=files)
+    key = _ack_key(root)
+    cur_sig = _status_stat_sig(root)
+    if use_cache:
+        with _STATUS_LOCK:
+            entry = _STATUS_CACHE.get(key)
+            if entry is not None:
+                stamp, payload, cached_sig = entry
+                _status_touch(key)
+                if (time.monotonic() - stamp <= _STATUS_TTL
+                        and cached_sig == cur_sig):
+                    return _copy_status_payload(payload, cfg)
+                _schedule_bg_refresh_locked(key, root, cfg)
+                out = _copy_status_payload(payload, cfg)
+                out["stale"] = True
+                return out
+            _schedule_bg_refresh_locked(key, root, cfg)
+            out = _status_payload(root, cfg, [], [])
+            out["stale"] = True
+            out["scanning"] = True
+            return out
+
+    # Explicit / synchronous scan with single-flight coalescing per (key, gen).
+    ev: threading.Event | None = None
+    is_owner = False
+    with _STATUS_LOCK:
+        gen = _STATUS_GEN.get(key, 0)
+        inflight = _STATUS_INFLIGHT.get(key)
+        if inflight is not None and inflight[0] == gen:
+            ev = inflight[1]
+        else:
+            ev = threading.Event()
+            _STATUS_INFLIGHT[key] = (gen, ev)
+            is_owner = True
+
+    if not is_owner and ev is not None:
+        ev.wait(timeout=30.0)
+        with _STATUS_LOCK:
+            entry = _STATUS_CACHE.get(key)
+            if entry is not None:
+                _status_touch(key)
+                return _copy_status_payload(entry[1], cfg)
+        # Fallback if the owner failed or cache was cleared mid-wait.
+        return _compute_status_payload(root, cfg, files=None)
+
+    payload = None
+    sig = ()
+    try:
+        payload = _compute_status_payload(root, cfg, files=None)
+        sig = _status_stat_sig(root)
+        return _copy_status_payload(payload, cfg)
+    finally:
+        assert ev is not None
+        _finish_inflight(key, gen, ev, payload, sig)
 
 
 def format_finding(finding) -> str:

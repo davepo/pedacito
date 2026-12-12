@@ -156,8 +156,15 @@ function askSecurityChoice(scan) {
 async function securityPreflight(body) {
   let scan = null;
   try {
+    const st = S.status || {};
     scan = await PDC.api('/api/security/scan', {
-      text: body.text || '', mode: body.mode || '',
+      text: body.text || '',
+      mode: body.mode || '',
+      profile: body.profile || '',
+      hybrid: !!body.hybrid,
+      architect_provider: body.architect_provider || '',
+      architect_model: body.architect_model || '',
+      auto_route_specialties: !!st.auto_route_specialties,
       attachments: (body.attachments || [])
         .filter((a) => a && a.kind !== 'image')
         .map((a) => ({ name: a.name, text: a.text })),
