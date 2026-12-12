@@ -10,6 +10,62 @@ import { loadRunnerTargets } from './runner_drawer.js';
 import { loadCheckpoints } from './review.js';
 
 const MAX_LIVE_DISPLAY = 32768;
+const FORCE_STOP_DELAY_S = 2;
+
+function isForceStopReady(j, nowSec) {
+  if (!j || !j.cancelled) return false;
+  const cancelledAt = Number(j.cancelled_at || 0);
+  if (!cancelledAt) return true;
+  const now = typeof nowSec === 'number' ? nowSec : (Date.now() / 1000);
+  return (now - cancelledAt) >= FORCE_STOP_DELAY_S;
+}
+
+function useForceStopReady(j) {
+  const [, setStopTick] = useState(0);
+  const ready = isForceStopReady(j);
+  const cancelledAt = j && j.cancelled ? Number(j.cancelled_at || 0) : 0;
+  useEffect(() => {
+    if (!j || !j.cancelled || ready) return undefined;
+    const elapsedMs = cancelledAt > 0 ? Math.max(0, (Date.now() / 1000 - cancelledAt) * 1000) : 0;
+    const waitMs = Math.max(50, Math.ceil(FORCE_STOP_DELAY_S * 1000 - elapsedMs) + 40);
+    const id = setTimeout(() => setStopTick((x) => x + 1), waitMs);
+    return () => clearTimeout(id);
+  }, [j && j.id, j && j.cancelled, cancelledAt, ready]);
+  return ready;
+}
+
+function stopButtonLabel(j, forceReady) {
+  if (!j || !j.cancelled) return PDC.t('gui.stop', null, 'Stop');
+  return forceReady
+    ? PDC.t('gui.force_stop', null, 'Force stop')
+    : PDC.t('gui.stopping', null, 'Stopping\u2026');
+}
+
+function nonLlmPhaseLabel(kind) {
+  const k = String(kind || '').toLowerCase();
+  const es = PDC.lang === 'es';
+  if (k === 'project') {
+    return PDC.t('gui.live.phase_project', null,
+      es ? 'Abriendo proyecto y actualizando \u00edndice\u2026' : 'Opening project & refreshing index...');
+  }
+  if (k === 'index') {
+    return PDC.t('gui.live.phase_index', null,
+      es ? 'Construyendo \u00edndice estructural\u2026' : 'Building structural index...');
+  }
+  if (k === 'check') {
+    return PDC.t('gui.live.phase_check', null,
+      es ? 'Comprobando servidor del modelo\u2026' : 'Checking model server...');
+  }
+  if (k === 'calibrate') {
+    return PDC.t('gui.live.phase_calibrate', null,
+      es ? 'Calibrando modelo\u2026' : 'Calibrating model...');
+  }
+  if (k === 'benchmark') {
+    return PDC.t('gui.live.phase_benchmark', null,
+      es ? 'Ejecutando benchmark\u2026' : 'Running benchmark...');
+  }
+  return '';
+}
 
 // ---- live stream drawer -----------------------------------------------------
 function LiveStreamDrawer() {
@@ -18,6 +74,7 @@ function LiveStreamDrawer() {
   const [tab, setTab] = useState('reasoning');
   const paneRef = useRef(null);
   const scrollRafRef = useRef(0);
+  const forceStopReady = useForceStopReady(j);
   const reasoning = (j && j.live_reasoning) || '';
   const content = (j && j.live_content) || '';
   const text = tab === 'reasoning' ? reasoning : content;
@@ -36,25 +93,31 @@ function LiveStreamDrawer() {
   if (!j) return null;
   const phase = j.stream_phase || '';
   const stopped = !!j.cancelled;
-  const label = stopped ? 'Stopped by user'
-    : phase === 'reasoning' ? 'Thinking...'
-    : phase === 'content' ? 'Writing code...'
-    : 'Waiting for the model...';
+  const nonLlmLabel = nonLlmPhaseLabel(j.kind);
+  const isNonLlm = !!nonLlmLabel;
+  const label = stopped
+    ? PDC.t('gui.live.stopped', null, PDC.lang === 'es' ? 'Detenido por el usuario' : 'Stopped by user')
+    : phase === 'reasoning' ? PDC.t('gui.live.thinking', null, PDC.lang === 'es' ? 'Pensando\u2026' : 'Thinking...')
+    : phase === 'content' ? PDC.t('gui.live.writing', null, PDC.lang === 'es' ? 'Escribiendo c\u00f3digo\u2026' : 'Writing code...')
+    : (nonLlmLabel || PDC.t('gui.live.waiting', null, PDC.lang === 'es' ? 'Esperando al modelo\u2026' : 'Waiting for the model...'));
   const tokens = Number(j.live_tokens || 0);
   const speed = Number(j.live_tok_per_sec || 0);
+  const showStats = !isNonLlm || tokens > 0 || speed > 0;
+  const stopLabel = stopButtonLabel(j, forceStopReady);
   return html`
     <div class=${'live-drawer' + (open ? ' open' : '') + (stopped ? ' stopped' : '')}
          id="liveStreamDrawer">
       <div class="live-head">
         <button class="live-toggle" title=${open ? 'collapse live stream' : 'expand live stream'}
                 onClick=${() => setOpen(!open)}>${open ? '\u25BE' : '\u25B8'}</button>
-        <span class=${'live-phase ' + (stopped ? 'stopped' : phase || 'waiting')}>
+        <span class=${'live-phase ' + (stopped ? 'stopped' : (phase || (isNonLlm ? 'non-llm' : 'waiting')))}>
           <i class="live-dot"></i>${label}</span>
-        <span class="live-stat"><b>${PDC.fmtInt(tokens)}</b> tok</span>
-        <span class="live-stat"><b>${speed.toFixed(1)}</b> tok/s</span>
+        ${showStats ? html`<span class="live-stat"><b>${PDC.fmtInt(tokens)}</b> tok</span>` : null}
+        ${showStats ? html`<span class="live-stat"><b>${speed.toFixed(1)}</b> tok/s</span>` : null}
         <span class="grow"></span>
-        ${stopped ? null : html`<button class="ghost small live-stop"
-          onClick=${() => stop()}>Stop</button>`}
+        <button id="liveStopBtn" class=${'ghost small live-stop' + (forceStopReady ? ' danger' : '')}
+                disabled=${!!(stopped && !forceStopReady)}
+                onClick=${() => stop(forceStopReady)}>${stopLabel}</button>
       </div>
       ${open ? html`
         <div class="live-tabs">
@@ -62,12 +125,14 @@ function LiveStreamDrawer() {
                   onClick=${() => setTab('reasoning')}>Reasoning ${'<think>'}</button>
           <button class=${'live-tab' + (tab === 'content' ? ' on' : '')}
                   onClick=${() => setTab('content')}>Live Output</button>
-          <span class="muted small-text grow">${stopped ? 'Stopped by user' : 'auto-scrolling'}</span>
+          <span class="muted small-text grow">${stopped ? label : 'auto-scrolling'}</span>
         </div>
         <pre class=${'live-pane ' + (tab === 'reasoning' ? 'reason-text' : 'output-text')}
-             ref=${paneRef}>${text || (tab === 'reasoning'
-               ? 'No reasoning yet. Models that expose hidden thinking stream it here.'
-               : 'Output starts as the model writes.')}</pre>` : null}
+             ref=${paneRef}>${text || (isNonLlm
+               ? (j.title || nonLlmLabel)
+               : (tab === 'reasoning'
+                 ? 'No reasoning yet. Models that expose hidden thinking stream it here.'
+                 : 'Output starts as the model writes.'))}</pre>` : null}
     </div>`;
 }
 
@@ -105,10 +170,25 @@ function startRun(payload, path) {
     throw e;
   });
 }
-function stop() {
-  const j = S.status.job;
-  if (j && !j.cancelled) { j.cancelled = true; emit(); }
-  PDC.api('/api/stop', {}).then(refreshState);
+function stop(force) {
+  const j = S.status && S.status.job;
+  const nowSec = Date.now() / 1000;
+  const forceReady = isForceStopReady(j, nowSec);
+  const shouldForce = force === true || (force !== false && forceReady);
+  if (j && !j.cancelled) {
+    j.cancelled = true;
+    j.cancelled_at = nowSec;
+    j._localCancelledAt = Date.now();
+    emit();
+  }
+  const payload = shouldForce ? { force: true } : {};
+  return PDC.api('/api/stop', payload).then((res) => {
+    refreshState();
+    return res;
+  }, () => {
+    refreshState();
+    return { ok: false };
+  });
 }
 
 // ---- snapshot + SSE stream --------------------------------------------------
@@ -269,11 +349,20 @@ function connect(seq) {
   });
   on('notify', (e) => {
     if (!e || !e.title) return;
-    const isErr = e.event === 'failed' || e.event === 'budget';
-    PDC.toast(e.body ? e.title + ' \u2014 ' + e.body : e.title, isErr);
+    const term = String(e.terminal_status || e.event || '').toLowerCase();
+    const isErr = term === 'failed' || term === 'error' || term === 'budget';
+    const isNonSuccess = isErr || term === 'cancelled' || term === 'canceled'
+      || term === 'stopped' || term === 'partial' || term === 'blocked';
+    const title = (e.terminal_status && isNonSuccess)
+      ? (isErr ? PDC.t('gui.alerts.job_failed', null, 'Pedacito: Run failed')
+        : term === 'partial' ? PDC.t('gui.alerts.job_partial', null, PDC.lang === 'es' ? 'Pedacito: Ejecuci\u00f3n parcial' : 'Pedacito: Run partial')
+        : term === 'blocked' ? PDC.t('gui.alerts.job_blocked', null, PDC.lang === 'es' ? 'Pedacito: Ejecuci\u00f3n bloqueada' : 'Pedacito: Run blocked')
+        : PDC.t('gui.alerts.job_cancelled', null, PDC.lang === 'es' ? 'Pedacito: Ejecuci\u00f3n detenida' : 'Pedacito: Run stopped'))
+      : e.title;
+    PDC.toast(e.body ? title + ' \u2014 ' + e.body : title, isNonSuccess);
     if (document.hidden) {
-      setTitleAttention(isErr || e.event === 'permission' ? '\u26A0' : '\u25CF');
-      fireWebNotification(e.title, e.body || '');
+      setTitleAttention(isNonSuccess || e.event === 'permission' ? '\u26A0' : '\u25CF');
+      fireWebNotification(title, '');
     }
   });
   on('interleaved', (e) => {
@@ -881,11 +970,13 @@ export {
   LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab,
   WorkspacePromptTab, addMsg, askHow, buildIndex, collapseDone, composerHeightNow,
   connect, dragChat, dragComposer, dragRight, dragTerm, fmtTime, helpClose,
-  helpOpen, helpToggle, jobActive, loadBackups, loadFiles, loadPreview,
-  loadSnapshot, markPlanGenerating, newThread, openProject, peek, placeDropdown,
-  planIsComplete, previewSrc, reconcileMessages, refreshLiveAgents, restoreBackup,
-  runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread,
-  sessionPickItems, setAutoRoute, setComposerH, setPostEditVerify, setPreviewPage,
-  setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun,
-  stop, swapTranscript, switchSessionProfile, switchToTaskMode, toggleComposer,
+  helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles,
+  loadPreview, loadSnapshot, markPlanGenerating, newThread, openProject, peek,
+  placeDropdown, planIsComplete, previewSrc, reconcileMessages,
+  refreshLiveAgents, restoreBackup, runAsTaskFromConfirm, runAutoAnyway,
+  scheduleModeCheck, selectThread, sessionPickItems, setAutoRoute,
+  setComposerH, setPostEditVerify, setPreviewPage, setPromptDraft,
+  setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop,
+  stopButtonLabel, swapTranscript, switchSessionProfile, switchToTaskMode,
+  toggleComposer, useForceStopReady,
 };

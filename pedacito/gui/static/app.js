@@ -24,7 +24,7 @@ import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
 import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal } from './views/themes.js';
 import { askBtw, browseDialog, btwClear, btwClose, btwToggle, checksDialog, consolidateSession, deleteCurrentThread, openMemoryDialog, openPruneDialog, openRenameSymbolDialog, openResetDialog, renameThread, restoreDialog, securityPreflight } from './views/dialogs.js';
-import { LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, helpClose, helpOpen, helpToggle, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, switchSessionProfile, switchToTaskMode, toggleComposer } from './views/workspace.js';
+import { LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, switchSessionProfile, switchToTaskMode, toggleComposer, useForceStopReady } from './views/workspace.js';
 
 // ------------------------------------------------------------------ helpers ---
 const $ = (id) => document.getElementById(id);
@@ -441,6 +441,7 @@ const RT = {
   es: null,
   sessionEpoch: 0,
   lastJobId: 0,
+  lastEndedJob: null,
   lastReviewKey: '',
   lastFilesSig: '',
   lastNewRoot: null,
@@ -463,11 +464,22 @@ function setTitleAttention(badge) {
     document.title = badge ? (badge + ' ' + BASE_DOC_TITLE) : BASE_DOC_TITLE;
   } catch (e) {}
 }
+function sanitizeDesktopBody(body) {
+  const raw = String(body || '').replace(/[\r\n]+/g, ' ').trim();
+  if (!raw) return '';
+  // W020: keep OS desktop notifications free of filesystem paths or secrets.
+  if (/(?:\/(?:Users|home|root|etc|var|tmp|mnt|opt|srv)\/|[A-Za-z]:\\|\\\\|\b(?:sk-|ghp_|gho_|xox[baprs]-|AKIA)[A-Za-z0-9_-]+)/i.test(raw)) {
+    return '';
+  }
+  return raw.slice(0, 160);
+}
 function fireWebNotification(title, body) {
   if (!S.ui.webAlerts || typeof Notification === 'undefined') return;
   if (Notification.permission !== 'granted') return;
   try {
-    const n = new Notification(title || 'pedacito', { body: body || '' });
+    const safeTitle = sanitizeDesktopBody(title) || 'pedacito';
+    const safeBody = sanitizeDesktopBody(body);
+    const n = new Notification(safeTitle, { body: safeBody });
     n.onclick = () => { try { window.focus(); } catch (e) {} };
   } catch (e) {}
 }
@@ -749,13 +761,91 @@ RT.adoptNewProject = adoptNewProject;
 RT.bindCoreSseHandlers = function bindCoreSseHandlers(on) {
   on('hardware', (ev) => PDC.setMemory(ev.memory));
   on('job', (e) => {
-    if (e.state === 'end' && e.kind === 'new' && e.project_root) adoptNewProject(e.project_root);
+    if (e && e.state === 'end') {
+      RT.lastEndedJob = {
+        id: e.job || 0,
+        terminal_status: e.terminal_status || '',
+        error: e.error || '',
+      };
+      if (e.kind === 'new' && e.project_root) adoptNewProject(e.project_root);
+    }
     refreshState();
   });
 };
 
+function resolveTerminalStatus(s, prevJob) {
+  if (!s || typeof s !== 'object') return 'done';
+  const ended = (RT.lastEndedJob && RT.lastEndedJob.id && RT.lastEndedJob.id === RT.lastJobId)
+    ? RT.lastEndedJob : null;
+  const raw = String(
+    s.terminal_status
+    || (ended && ended.terminal_status)
+    || (s.last_turn_failure && s.last_turn_failure.terminal_status)
+    || ''
+  ).trim().toLowerCase();
+  if (raw) {
+    if (raw === 'canceled' || raw === 'stopped') return 'cancelled';
+    if (raw === 'error' || raw === 'budget' || raw === 'budget_exceeded') return 'failed';
+    if (raw === 'failed' || raw === 'cancelled' || raw === 'partial' || raw === 'blocked') return raw;
+    if (raw === 'done' || raw === 'completed' || raw === 'success' || raw === 'ok') {
+      if (!s.error && !s.last_job_error && !(ended && ended.error)
+          && !(prevJob && prevJob.cancelled) && !s.cancelled) return 'done';
+    }
+  }
+  if ((prevJob && prevJob.cancelled) || s.cancelled) return 'cancelled';
+  if (s.error || s.last_job_error || (ended && ended.error)) return 'failed';
+  if (s.last_job_done === false) return 'failed';
+  return 'done';
+}
+
+function terminalStatusAlert(termStatus) {
+  const es = PDC.lang === 'es';
+  if (termStatus === 'failed') {
+    return {
+      title: PDC.t('gui.alerts.job_failed', null, 'Pedacito: Run failed'),
+      badge: '\u26A0',
+      nonSuccess: true,
+    };
+  }
+  if (termStatus === 'cancelled') {
+    return {
+      title: PDC.t('gui.alerts.job_cancelled', null, es ? 'Pedacito: Ejecuci\u00f3n detenida' : 'Pedacito: Run stopped'),
+      badge: '\u26A0',
+      nonSuccess: true,
+    };
+  }
+  if (termStatus === 'partial') {
+    return {
+      title: PDC.t('gui.alerts.job_partial', null, es ? 'Pedacito: Ejecuci\u00f3n parcial' : 'Pedacito: Run partial'),
+      badge: '\u26A0',
+      nonSuccess: true,
+    };
+  }
+  if (termStatus === 'blocked') {
+    return {
+      title: PDC.t('gui.alerts.job_blocked', null, es ? 'Pedacito: Ejecuci\u00f3n bloqueada' : 'Pedacito: Run blocked'),
+      badge: '\u26A0',
+      nonSuccess: true,
+    };
+  }
+  return {
+    title: PDC.t('gui.alerts.job_done', null, 'Pedacito: Run finished'),
+    badge: '\u25CF',
+    nonSuccess: false,
+  };
+}
+
 function applyStatus(s) {
   const prev = S.status;
+  if (prev && prev.job && s && s.job && prev.job.id === s.job.id && prev.job.cancelled) {
+    if (!s.job.cancelled && prev.job._localCancelledAt && (Date.now() - prev.job._localCancelledAt) < 5000) {
+      s.job.cancelled = true;
+      s.job.cancelled_at = prev.job.cancelled_at;
+      s.job._localCancelledAt = prev.job._localCancelledAt;
+    } else if (s.job.cancelled && !s.job.cancelled_at && prev.job.cancelled_at) {
+      s.job.cancelled_at = prev.job.cancelled_at;
+    }
+  }
   S.status = s;
   S.statusLoaded = true;
   if (PDC.syncSettingsFromState) PDC.syncSettingsFromState(s);
@@ -784,21 +874,29 @@ function applyStatus(s) {
   if (s.plan) applyPlanPayload(s.plan);
   else if (j && (j.kind === 'auto' || j.kind === 'task')) loadPlan();
   if (j && j.id !== RT.lastJobId) loadPlan();
+  const endedTermStatus = (!j && RT.lastJobId) ? resolveTerminalStatus(s, prev && prev.job) : '';
+  const endedAlert = endedTermStatus ? terminalStatusAlert(endedTermStatus) : null;
+  if (!j && RT.lastJobId) {
+    RT.lastEndedJob = null;
+    if (!s.error && (endedTermStatus === 'failed' || endedTermStatus === 'partial' || endedTermStatus === 'blocked')) {
+      PDC.toast(endedAlert.title, true);
+    }
+  }
   if (document.hidden) {
     if (s.pending_permission && s.pending_permission.id !== lastAlertPermId) {
       lastAlertPermId = s.pending_permission.id || 'perm';
       setTitleAttention('\u26A0');
       fireWebNotification(
         PDC.t('gui.alerts.perm_title', null, 'Pedacito: Permission needed'),
-        s.pending_permission.action_summary || s.pending_permission.detail || ''
+        PDC.t('gui.alerts.perm_body', null, PDC.lang === 'es' ? 'Abre la pesta\u00f1a para revisar.' : 'Open the tab to review.')
       );
-    } else if (!j && RT.lastJobId) {
-      setTitleAttention(s.error ? '\u26A0' : '\u25CF');
+    } else if (!j && RT.lastJobId && endedAlert) {
+      setTitleAttention(endedAlert.badge);
       fireWebNotification(
-        s.error
-          ? PDC.t('gui.alerts.job_failed', null, 'Pedacito: Run failed')
-          : PDC.t('gui.alerts.job_done', null, 'Pedacito: Run finished'),
-        s.error ? s.error.split('\n')[0] : ''
+        endedAlert.title,
+        endedAlert.nonSuccess
+          ? PDC.t('gui.alerts.open_tab_details', null, PDC.lang === 'es' ? 'Abre Pedacito para ver los detalles.' : 'Open Pedacito to view details.')
+          : ''
       );
     }
   }
@@ -921,7 +1019,7 @@ function closeGuiSession(sid) {
   });
 }
 
-const ATTN_LABELS = { running: 'running', waiting_permission: 'perm', waiting_review: 'review', done: 'done', failed: 'failed' };
+const ATTN_LABELS = { running: 'running', waiting_permission: 'perm', waiting_review: 'review', done: 'done', failed: 'failed', cancelled: 'stopped', partial: 'partial', blocked: 'blocked' };
 function attentionBadge(state) {
   const label = ATTN_LABELS[state];
   return label ? html`<span class=${'attn attn-' + state} title=${state}>${label}</span>` : null;
@@ -2076,7 +2174,9 @@ function TopBar() {
   const activeImage = !!activeCal.is_image_model;
   const eng = s.engine || {};
   const teleVisible = Boolean((s.root && s.telemetry && s.telemetry.context_tokens) || s.job || (s.llm_call && s.llm_call.started));
-  const phase = eng.phase || (j ? 'gather' : 'idle');
+  const rawPhase = eng.phase || (j ? 'gather' : 'idle');
+  const termStatus = (!j && rawPhase === 'done') ? resolveTerminalStatus(s, null) : '';
+  const phase = (termStatus && termStatus !== 'done') ? termStatus : rawPhase;
   const phaseName = {
     idle: PDC.t('gui.phase.idle', null, 'Idle'),
     gather: PDC.t('gui.phase.gather', null, 'Gathering'),
@@ -2084,6 +2184,10 @@ function TopBar() {
     verify: PDC.t('gui.phase.verify', null, 'Verifying'),
     repair: PDC.t('gui.phase.repair', null, 'Repairing'),
     done: PDC.t('gui.phase.done', null, 'Done'),
+    failed: PDC.t('gui.phase.failed', null, PDC.lang === 'es' ? 'Fallido' : 'Failed'),
+    cancelled: PDC.t('gui.phase.cancelled', null, PDC.lang === 'es' ? 'Detenido' : 'Stopped'),
+    partial: PDC.t('gui.phase.partial', null, PDC.lang === 'es' ? 'Parcial' : 'Partial'),
+    blocked: PDC.t('gui.phase.blocked', null, PDC.lang === 'es' ? 'Bloqueado' : 'Blocked'),
   }[phase] || PDC.t('gui.phase.idle', null, 'Idle');
   return html`
     <header id="topbar">
@@ -2665,6 +2769,7 @@ document.addEventListener('keydown', (e) => {
     }
   }
   if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (e.defaultPrevented) return;
     if (S.ui.paletteOpen) {
       e.preventDefault();
       closePalette();
@@ -2673,9 +2778,10 @@ document.addEventListener('keydown', (e) => {
     const j = job();
     const busyUi = document.querySelector('.overlay, #ctxMenu, #modeMenu, #optsBox');
     const inSearch = document.activeElement && document.activeElement.id === 'inThreadSearch' && S.search.q;
-    if (j && !j.cancelled && !busyUi && !inSearch && !S.ui.suggest && !S.ui.slashSuggest && !S.ui.optsOpen) {
+    const forceReady = isForceStopReady(j);
+    if (j && (!j.cancelled || forceReady) && !busyUi && !inSearch && !S.ui.suggest && !S.ui.slashSuggest && !S.ui.optsOpen) {
       e.preventDefault();
-      stop();
+      stop(forceReady);
       return;
     }
   }
@@ -2727,4 +2833,4 @@ window.addEventListener('storage', (e) => {
 })();
 
 
-export { $, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, clear, clearHow, composerHeightNow, consolidateSession, copyText, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, helpClose, helpToggle, imageGenDialog, inputEl, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, stop, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, writeDraft };
+export { $, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, clear, clearHow, composerHeightNow, consolidateSession, copyText, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, helpClose, helpToggle, imageGenDialog, inputEl, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, stop, stopButtonLabel, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, useForceStopReady, writeDraft };

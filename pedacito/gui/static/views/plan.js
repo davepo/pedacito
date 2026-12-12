@@ -3,7 +3,7 @@
 // Activity & plan panel, checklist and engine V2 telemetry.
 
 import { html, useEffect, useMemo, useState } from '../vendor.js';
-import { LiveStreamDrawer, PDC, S, callSettings, consolidateSession, emit, job, stop } from '../app.js';
+import { LiveStreamDrawer, PDC, S, callSettings, consolidateSession, emit, job, stop, stopButtonLabel, useForceStopReady } from '../app.js';
 
 const planEdit = { current: null };
 let planDiff = '';
@@ -367,15 +367,28 @@ function InterleavedFeed({ items }) {
               </summary>
               <div class="ilv-msg">${c.gate ? c.gate + ': ' : ''}${c.message}${c.rolled_back ? ' (' + PDC.t('gui.activity.rolled_back', null, 'rolled back') + ')' : ''}</div>
             </details>`;
-          if (c.kind === 'finish') return html`
-            <div key=${i} class=${'ilv-card finish ' + (c.ok ? 'ok' : 'bad')}>
-              <b>${c.ok ? PDC.t('gui.activity.finish_ok', null, 'Finished') : PDC.t('gui.activity.finish_bad', null, 'Stopped')} \u00B7 ${c.stop_reason}</b>
+          if (c.kind === 'finish') {
+            const cTerm = String(c.terminal_status || '').toLowerCase();
+            const cBad = !c.ok || ['failed', 'error', 'cancelled', 'canceled', 'stopped', 'partial', 'blocked'].indexOf(cTerm) >= 0;
+            const cLabel = !cBad
+              ? PDC.t('gui.activity.finish_ok', null, 'Finished')
+              : (cTerm === 'failed' || cTerm === 'error'
+                  ? PDC.t('gui.activity.finish_failed', null, PDC.lang === 'es' ? 'Fallido' : 'Failed')
+                  : cTerm === 'partial'
+                    ? PDC.t('gui.activity.finish_partial', null, PDC.lang === 'es' ? 'Parcial' : 'Partial')
+                    : cTerm === 'blocked'
+                      ? PDC.t('gui.activity.finish_blocked', null, PDC.lang === 'es' ? 'Bloqueado' : 'Blocked')
+                      : PDC.t('gui.activity.finish_bad', null, 'Stopped'));
+            return html`
+            <div key=${i} class=${'ilv-card finish ' + (cBad ? 'bad' : 'ok')}>
+              <b>${cLabel} \u00B7 ${c.stop_reason}</b>
               ${c.summary ? html`<div class="ilv-msg">${c.summary}</div>` : null}
               <div class="ilv-meta">${c.turns || 0} ${PDC.t('gui.activity.turns', null, 'turns')} \u00B7 ${c.tool_calls || 0} ${PDC.t('gui.activity.tool_calls', null, 'tool calls')}${c.changed_files && c.changed_files.length ? ' \u00B7 ' + c.changed_files.join(', ') : ''}</div>
               ${c.error ? html`<div class="ilv-msg bad">${c.error}</div>` : null}
               <div class="ilv-meta"><button class="small ghost" onClick=${() => PDC.openDebugReport && PDC.openDebugReport()}
                 title=${PDC.t('gui.debug_report.button_title', null, 'build a redacted report to copy or save yourself; nothing is sent')}>${PDC.t('gui.debug_report.button', null, 'Debug Report')}</button></div>
             </div>`;
+          }
           return null;
         })}
       </div>
@@ -385,6 +398,7 @@ function InterleavedFeed({ items }) {
 
 function ActivityPane() {
   const s = S.status, j = s.job, eng = s.engine || {};
+  const forceStopReady = useForceStopReady(j);
   const lastActivity = useMemo(() => {
     for (let i = S.msgs.length - 1; i >= 0; i--) {
       const m = S.msgs[i];
@@ -406,7 +420,12 @@ function ActivityPane() {
   const tail = lines.slice(-120);
   const acts = (eng.actions || []).slice(-12).reverse();
   const reqs = eng.requirements || [];
-  const phase = eng.phase || (j ? 'gather' : 'idle');
+  const rawPhase = eng.phase || (j ? 'gather' : 'idle');
+  const termStatus = !j ? String(s.terminal_status || '').trim().toLowerCase() : '';
+  const phase = (!j && rawPhase === 'done' && (termStatus === 'failed' || termStatus === 'cancelled' || termStatus === 'partial' || termStatus === 'blocked'))
+    ? termStatus
+    : rawPhase;
+  const stopLabel = stopButtonLabel(j, forceStopReady);
   return html`
     <section class="panel" id="activityPanel">
       <div class="panel-head">
@@ -415,7 +434,7 @@ function ActivityPane() {
           <i class=${'dot ' + (j ? 'busy' : 'idle')}></i><b>${phase}</b></span>
         <span class="muted small-text grow" id="engCount">
           ${PDC.fmtInt(eng.calls || 0)} ${PDC.t('gui.calls', null, 'calls')} \u00B7 ${PDC.fmtInt(eng.steps || 0)} ${PDC.t('gui.steps', null, 'steps')}</span>
-        ${j ? html`<button class="ghost small" disabled=${!!j.cancelled} onClick=${() => stop()}>${j.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : PDC.t('gui.stop', null, 'Stop')}</button>` : null}
+        ${j ? html`<button id="activityStopBtn" class=${forceStopReady ? 'small danger' : 'ghost small'} disabled=${!!(j.cancelled && !forceStopReady)} onClick=${() => stop(forceStopReady)}>${stopLabel}</button>` : null}
       </div>
       <div id="activityBody">
         <${LiveStreamDrawer} />
@@ -486,7 +505,10 @@ function PlanPane() {
   const done = tasks.filter((t) => t.status === 'done').length;
   const openN = tasks.filter((t) => t.status === 'todo').length;
   const pct = tasks.length ? Math.round(100 * done / tasks.length) : 0;
-  const running = !!job();
+  const j = job();
+  const running = !!j;
+  const forceStopReady = useForceStopReady(j);
+  const stopLabel = stopButtonLabel(j, forceStopReady);
   const icons = { todo: '\u25CB', done: '\u2713', failed: '\u2717', skipped: '\u2013', unverified: '?' };
   useEffect(() => {
     if (S.ui.planEditing && planEdit.current) planEdit.current.value = p.text || '';
@@ -511,6 +533,7 @@ function PlanPane() {
                   onClick=${() => PDC.runPlan()}>${PDC.t('gui.run', null, 'Run')}</button>
           <button class="small" disabled=${running} title=${PDC.t('gui.plan.clear_title', null, 'Archive and remove the active plan')}
                   onClick=${() => clearPlan()}>${PDC.t('gui.plan.clear', null, 'Clear Plan')}</button>` : null}
+        ${j ? html`<button id="planStopBtn" class=${forceStopReady ? 'small danger' : 'ghost small'} disabled=${!!(j.cancelled && !forceStopReady)} onClick=${() => stop(forceStopReady)}>${stopLabel}</button>` : null}
       </div>
       <div id="planBody" hidden=${S.ui.planEditing}>
         ${planDiff ? html`<details class="plan-diff"><summary>${PDC.t('gui.plan.diff', null, 'Plan revision diff')}</summary><pre>${planDiff}</pre></details>` : null}

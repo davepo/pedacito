@@ -3,7 +3,7 @@
 // Chat transcript, message cards and the composer.
 
 import { html, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
-import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, btwClose, btwToggle, callSettings, composerHeightNow, copyText, dismissUpdateReminder, dragComposer, emit, h, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, switchToTaskMode, toggleComposer, writeDraft } from '../app.js';
+import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, btwClose, btwToggle, callSettings, composerHeightNow, copyText, dismissUpdateReminder, dragComposer, emit, h, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, switchToTaskMode, toggleComposer, useForceStopReady, writeDraft } from '../app.js';
 import { AGENT_ACTIVE, agentsDialog } from './agents.js';
 import { decide, reloadReview } from './review.js';
 
@@ -1301,14 +1301,7 @@ function Composer() {
   const dragDepthRef = useRef(0);
   const histRef = useRef({ index: -1, savedDraft: '' });
   const [menuOpen, setMenuOpen] = useState(false);
-  const [, setStopTick] = useState(0);
-  const cancelledAt = j && j.cancelled ? Number(j.cancelled_at || 0) : 0;
-  const forceStopReady = !!(j && j.cancelled && (!cancelledAt || (Date.now() / 1000 - cancelledAt) >= 2));
-  useEffect(() => {
-    if (!j || !j.cancelled || forceStopReady) return undefined;
-    const id = setTimeout(() => setStopTick((x) => x + 1), 2100);
-    return () => clearTimeout(id);
-  }, [j && j.id, j && j.cancelled, forceStopReady]);
+  const forceStopReady = useForceStopReady(j);
   useEffect(() => {
     loadSlashCommands(true);
   }, [s.root]);
@@ -1640,7 +1633,8 @@ function Composer() {
                   if (e.key === 'Escape' && !menuOpen && !S.ui.optsOpen && !document.querySelector('.overlay')) {
                     if (j && (!j.cancelled || forceStopReady)) {
                       e.preventDefault();
-                      stop();
+                      e.stopPropagation();
+                      stop(forceStopReady);
                       return;
                     }
                   }
@@ -1735,7 +1729,7 @@ function Composer() {
               disabled=${!!(j && j.cancelled && !forceStopReady)}
               onClick=${queuePrompt}>${PDC.t('gui.queue.queue', null, 'Queue')}</button>` : null}
         ${(() => {
-          const sendSem = j ? (j.cancelled ? (forceStopReady ? PDC.t('gui.force_stop', null, 'Force stop') : PDC.t('gui.stopping', null, 'Stopping\u2026')) : PDC.t('gui.stop', null, 'Stop'))
+          const sendSem = j ? stopButtonLabel(j, forceStopReady)
             : (S.mode === 'auto' ? (opt('auto', 'plan_only') ? PDC.t('gui.composer.plan_only', null, 'Plan only') : PDC.t('gui.mode.auto.send', null, 'Apply & run')) : PDC.t('gui.mode.' + S.mode + '.send', null, m.send));
           const usePicard = !j;
           const sendLabel = usePicard ? PDC.picardText(sendSem) : sendSem;
@@ -1743,7 +1737,7 @@ function Composer() {
           return html`<button id="sendBtn" class=${j ? 'danger' : 'primary'}
                   title=${sendTitle || null}
                   disabled=${!!(j && j.cancelled && !forceStopReady)}
-                  onClick=${() => { if (j) stop(); else send(); }}>
+                  onClick=${() => { if (j) stop(forceStopReady); else send(); }}>
             ${sendLabel}
           </button>`;
         })()}
