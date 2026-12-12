@@ -299,7 +299,7 @@ def start(root, command, *, name: str = "", cfg=None,
             if refusal:
                 raise ValueError(refusal)
         try:
-            argv = sandbox.wrap(argv, cfg, root)[0]
+            argv = sandbox.wrap(argv, cfg, root, allow_loopback_bind=True)[0]
         except sandbox.SandboxRefused as exc:
             raise ValueError(f"sandbox refused: {exc}") from exc
     base = name or _default_name(command_text)

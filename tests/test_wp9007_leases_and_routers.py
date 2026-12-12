@@ -468,6 +468,7 @@ def _patch_default_paths(monkeypatch, tmp_path):
 
 def test_hardware_memory_linux_combines_drm_and_nvidia_smi(monkeypatch, tmp_path):
     monkeypatch.setattr(servers.sys, "platform", "linux")
+    monkeypatch.setattr(servers.os, "name", "posix")
     meminfo, drm = _patch_default_paths(monkeypatch, tmp_path)
     meminfo.write_text(
         "MemTotal:       16777216 kB\nMemAvailable:    8388608 kB\n",
@@ -490,6 +491,7 @@ def test_hardware_memory_linux_combines_drm_and_nvidia_smi(monkeypatch, tmp_path
 
 def test_hardware_memory_linux_rocm_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(servers.sys, "platform", "linux")
+    monkeypatch.setattr(servers.os, "name", "posix")
     _patch_default_paths(monkeypatch, tmp_path)
     monkeypatch.setattr(servers, "_nvidia_smi_cards", lambda: [])
     monkeypatch.setattr(servers, "_rocm_smi_cards", lambda: [
