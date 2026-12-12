@@ -355,8 +355,32 @@ def _comspec_executable(env: dict[str, str] | None = None) -> str:
     return "cmd.exe"
 
 
+def _reject_cmd_arg(arg: str) -> None:
+    """Fail closed on arguments `cmd.exe` cannot pass through `/d /s /c`
+    quoting without BatBadBut (CVE-2024-24576) command injection.
+
+    ``cmd.exe`` treats every ``"`` as a quote toggle (so ``list2cmdline``'s
+    ``\\"`` closes a quote instead of escaping it), always expands ``%VAR%``
+    inside double quotes, and raw CR/LF/NUL act as command separators or
+    truncation. None of those can be safely escaped on the command line, so
+    reject them outright rather than risk an injected command executing."""
+    if "\r" in arg or "\n" in arg or "\x00" in arg:
+        raise ValueError(
+            "cannot pass an argument containing CR/LF/NUL to cmd.exe "
+            "(command-injection guard)")
+    if '"' in arg:
+        raise ValueError(
+            "cannot safely pass an embedded double-quote in a .cmd/.bat "
+            "argument to cmd.exe (command-injection guard)")
+    if "%" in arg:
+        raise ValueError(
+            "cannot safely pass a '%' in a .cmd/.bat argument to cmd.exe "
+            "(%VAR% expansion would run injected text)")
+
+
 def _quote_cmd_arg(arg: str) -> str:
     s = str(arg)
+    _reject_cmd_arg(s)
     q = subprocess.list2cmdline([s])
     if s and not q.startswith('"') and any(c in _CMD_META_CHARS for c in s):
         return f'"{q}"'
@@ -369,9 +393,13 @@ def _command_line(argv: list[str], env: dict[str, str] | None = None) -> str:
         comspec = subprocess.list2cmdline([_comspec_executable(env)])
         inner = " ".join(_quote_cmd_arg(a) for a in items)
         # /d disables AutoRun; /s forces cmd.exe's Rule 2 (strip only the first
-        # and last quote after /c), preserving paths with spaces and argument
-        # boundaries under CreateProcessAsUserW.
-        return f'{comspec} /d /s /c "{inner}"'
+        # and last quote after /c); /v:off disables delayed `!VAR!` expansion so
+        # a `!` inside the quotes stays literal. Together they preserve paths
+        # with spaces and argument boundaries while closing the BatBadBut
+        # (CVE-2024-24576) breakout (`"`, `%`, CR/LF/NUL are rejected outright;
+        # the remaining metacharacters are kept inside double quotes where
+        # cmd.exe treats them literally).
+        return f'{comspec} /d /v:off /s /c "{inner}"'
     return subprocess.list2cmdline(items)
 
 

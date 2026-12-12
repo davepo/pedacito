@@ -1380,13 +1380,23 @@ def build_page(diffs: list[FileDiff], task: str, model: str, profile: str,
 
 def _loopback_hostname(value: str) -> bool:
     """True only when `value` is a loopback hostname/IP (no port): `localhost`,
-    `127.0.0.1`, `::1`, or any ``127.0.0.0/8`` address."""
+    `127.0.0.1`, `::1`, or any ``127.0.0.0/8`` address. A ``%zone`` suffix is
+    allowed only on an IPv6 literal (``::1%eth0``), never on an IPv4 literal or
+    a bare hostname."""
     h = str(value or "").strip().strip("[]").strip().lower().rstrip(".")
     if not h:
         return False
     if h in ("localhost", "ip6-localhost", "ip6-loopback"):
         return True
-    h = h.partition("%")[0]                 # drop an IPv6 zone id (fe80::1%eth0)
+    if "%" in h:
+        # A zone id is only valid on an IPv6 literal; strip it only there so a
+        # `%` on an IPv4 literal (e.g. `127.0.0.1%evil`) never sneaks through.
+        host, _sep, _zone = h.partition("%")
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return addr.version == 6 and addr.is_loopback
     try:
         return ipaddress.ip_address(h).is_loopback
     except ValueError:
@@ -1394,10 +1404,14 @@ def _loopback_hostname(value: str) -> bool:
 
 
 def _host_header_hostname(value: str) -> str:
-    """The hostname part of a ``Host`` header: ``127.0.0.1:8080`` ->
-    ``127.0.0.1``, ``[::1]:8080`` -> ``::1``, ``localhost:8080`` ->
-    ``localhost``. An unbracketed IPv6 (multiple colons, no brackets) has no
-    unambiguous hostname and returns ``""``."""
+    """The hostname part of a ``Host`` header, strictly parsed.
+
+    ``127.0.0.1:8080`` -> ``127.0.0.1``, ``[::1]:8080`` -> ``::1``,
+    ``localhost:8080`` -> ``localhost``. Returns ``""`` for anything malformed:
+    trailing text after ``]`` (``[::1]evil.com``), a non-numeric or
+    out-of-range port (``localhost:notaport``, ``127.0.0.1:99999``,
+    ``127.0.0.1:8080@evil.com``), an unbracketed IPv6 (multiple colons), or an
+    empty host."""
     v = str(value or "").strip()
     if not v:
         return ""
@@ -1405,9 +1419,25 @@ def _host_header_hostname(value: str) -> str:
         end = v.find("]")
         if end == -1:
             return ""
-        return v[1:end]
-    if v.count(":") == 1:
-        return v.rsplit(":", 1)[0]
+        host = v[1:end]
+        rest = v[end + 1:]
+        if rest == "":
+            return host
+        if rest.startswith(":"):
+            port = rest[1:]
+            if not port.isdigit() or not (1 <= int(port) <= 65535):
+                return ""
+            return host
+        return ""                       # trailing text after "]"
+    if "[" in v or "]" in v:
+        return ""
+    if v.count(":") > 1:
+        return ""                       # unbracketed IPv6: ambiguous
+    if ":" in v:
+        host, port = v.rsplit(":", 1)
+        if not port.isdigit() or not (1 <= int(port) <= 65535):
+            return ""
+        return host
     return v
 
 

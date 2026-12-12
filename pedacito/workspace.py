@@ -1024,6 +1024,12 @@ class ProjectLockManager:
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._owners: dict[str, list[_InProcOwner]] = {}
+        # Roots whose first in-process owner is mid-claim (the cross-process
+        # ``run.lock`` write runs OUTSIDE ``_cond``). Reserving the slot under
+        # ``_cond`` closes the mutual-exclusion race where two concurrent
+        # ``acquire()`` calls both saw ``owners == []`` and both became the
+        # first owner (WP-9102.2C).
+        self._claiming: set[str] = set()
 
     # ------------------------------------------------------------- acquire
     def acquire(self, root: Path | str, *, mode: str = "exclusive",
@@ -1068,10 +1074,30 @@ class ProjectLockManager:
                 if not self._conflicts(owners, mode):
                     token = uuid.uuid4().hex
                     if not owners:
+                        if key in self._claiming:
+                            # Another thread reserved this root's first-owner
+                            # slot but has not registered its owner yet. Wait
+                            # for it to finish and re-evaluate: it may conflict
+                            # with us, so two racing acquirers can NEVER both
+                            # become the first owner (WP-9102.2C).
+                            if deadline is None:
+                                raise ProjectBusy(
+                                    "another pedacito run is claiming this "
+                                    "project; wait for it, or delete the "
+                                    "run.lock if it is stale")
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise ProjectBusy(
+                                    "another pedacito run is claiming this "
+                                    "project")
+                            self._cond.wait(timeout=min(0.05, remaining))
+                            continue
                         # First in-process owner: the cross-process ``run.lock``
                         # write (fsync + a possible stale-takeover ps/proc
-                        # probe) must not run under `_cond`. Record the token
-                        # and do the claim below.
+                        # probe) must not run under `_cond`. Reserve the claim
+                        # so no racing thread takes this same path, record the
+                        # token and do the claim below.
+                        self._claiming.add(key)
                         first_token = token
                         break
                     owner = LockOwner(pid, start, token, session_id, mode,
@@ -1092,15 +1118,22 @@ class ProjectLockManager:
         # First owner: claim the cross-process lockfile OUTSIDE `_cond`,
         # serialized per root so two racing threads cannot both write run.lock.
         token = first_token  # type: ignore[assignment]
-        with _claim_lock_for(key):
-            self._write_lockfile(path, pid, start, token, session_id, mode, key)
+        try:
+            with _claim_lock_for(key):
+                self._write_lockfile(path, pid, start, token, session_id, mode, key)
+                with self._cond:
+                    owner = LockOwner(pid, start, token, session_id, mode,
+                                      time.time())
+                    self._owners.setdefault(key, []).append(
+                        _InProcOwner(owner, tid))
+                    _register_in_process(key, token)
+                    return owner
+        finally:
+            # Always release the reserved claim slot and wake anyone waiting on
+            # it, whether the claim succeeded or the lockfile write failed.
             with self._cond:
-                owner = LockOwner(pid, start, token, session_id, mode,
-                                  time.time())
-                self._owners.setdefault(key, []).append(
-                    _InProcOwner(owner, tid))
-                _register_in_process(key, token)
-                return owner
+                self._claiming.discard(key)
+                self._cond.notify_all()
 
     def _find_reentry(self, owners, session_id: str, tid: int):
         for o in owners:

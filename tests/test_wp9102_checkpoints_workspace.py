@@ -24,6 +24,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -315,3 +317,130 @@ def test_prune_trims_log_to_a_clean_line_boundary(tmp_path):
     assert content.startswith("line ")
     assert content.endswith("\n")
     assert int(content.splitlines()[0].split()[1]) > 0
+
+
+# ---------------------------------------------------------------------------
+# 2C (P0): ProjectLockManager.acquire() mutual-exclusion race
+# ---------------------------------------------------------------------------
+
+def test_concurrent_exclusive_acquire_never_double_grants(tmp_path):
+    """Two+ concurrent exclusive acquires must never BOTH succeed (WP-9102.2C).
+
+    The winner holds its lock briefly so every loser's acquire is guaranteed to
+    run while the root is owned or being claimed."""
+    mgr = workspace.ProjectLockManager()
+    root = tmp_path / "proj"
+    root.mkdir()
+    n = 6
+    start = threading.Barrier(n)
+    results: list[str] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def worker(i):
+        try:
+            start.wait()
+            owner = mgr.acquire(root, mode="exclusive", session_id=f"sess-{i}",
+                                wait_timeout=0.0)
+            time.sleep(0.05)            # hold the lock while losers contend
+            mgr.release(root, owner)
+            with lock:
+                results.append("ok")
+        except workspace.ProjectBusy:
+            with lock:
+                results.append("busy")
+        except BaseException as exc:    # pragma: no cover - safety net
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors, errors
+    assert results.count("ok") == 1, results
+    # Nothing is left behind after the winner releases.
+    assert mgr.active_owners(root) == []
+
+
+def test_concurrent_exclusive_and_shared_never_both_succeed(tmp_path):
+    """Concurrent exclusive + shared acquires on one root: at most one wins."""
+    mgr = workspace.ProjectLockManager()
+    root = tmp_path / "proj"
+    root.mkdir()
+    start = threading.Barrier(2)
+    results: dict[str, workspace.LockOwner | None] = {}
+    errors: list[BaseException] = []
+
+    def acquire(mode, name):
+        try:
+            start.wait()
+            owner = mgr.acquire(root, mode=mode, session_id=name,
+                                wait_timeout=0.0)
+            time.sleep(0.05)
+            mgr.release(root, owner)
+            results[name] = owner
+        except workspace.ProjectBusy:
+            results[name] = None
+        except BaseException as exc:    # pragma: no cover - safety net
+            errors.append(exc)
+
+    t1 = threading.Thread(target=acquire, args=("exclusive", "excl"))
+    t2 = threading.Thread(target=acquire, args=("shared", "shrd"))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert not errors, errors
+    # exclusive conflicts with shared (and vice versa): never both succeed.
+    assert not (results["excl"] is not None and results["shrd"] is not None), \
+        results
+    assert results["excl"] is not None or results["shrd"] is not None, results
+
+
+# ---------------------------------------------------------------------------
+# 2C (P2): content-addressed target rel must be the snapshot's own manifest
+# ---------------------------------------------------------------------------
+
+def test_validate_target_rejects_non_checkpoint_rel_on_ca_snapshot(tmp_path):
+    """A tampered content-addressed target pointing at `.pedacito/index.db`
+    must be rejected, not treated as a deletable manifest (WP-9102.2C P2)."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    _w(root, "a.txt", "v1\n")
+    cp = checkpoints.create_checkpoint(root, "one", mode="manual")
+    tampered = {
+        "kind": checkpoint_gc.KIND_SNAPSHOT,
+        "id": cp["id"],
+        "rel": ".pedacito/index.db",
+        "content_addressed": True,
+    }
+    ok, reason = checkpoint_gc._validate_target(root, tampered, {}, 0)
+    assert ok is False
+    assert reason == "unsafe or mismatched store path"
+
+    # A mismatched cid (another checkpoint's manifest) is also rejected.
+    other = {
+        "kind": checkpoint_gc.KIND_SNAPSHOT,
+        "id": cp["id"],
+        "rel": ".pedacito/checkpoints/manifests/other_id.json",
+        "content_addressed": True,
+    }
+    ok, reason = checkpoint_gc._validate_target(root, other, {}, 0)
+    assert ok is False
+    assert reason == "unsafe or mismatched store path"
+
+    # The real content-addressed manifest for this cid is accepted.
+    manifest_rel = checkpoints.snapshot_manifest_path(
+        root, cp["id"]).relative_to(root).as_posix()
+    good = {
+        "kind": checkpoint_gc.KIND_SNAPSHOT,
+        "id": cp["id"],
+        "rel": manifest_rel,
+        "content_addressed": True,
+    }
+    ok, reason = checkpoint_gc._validate_target(root, good, {}, 0)
+    assert ok is True, reason

@@ -444,6 +444,11 @@ def _validate_target(root: Path, t: dict, protected_ids: dict[str, str],
         cid = str(t.get("id") or "")
         if not cid:
             return False, "missing id"
+        # The rel must be THIS snapshot's own manifest under
+        # `.pedacito/checkpoints/manifests/` -- never an arbitrary store path
+        # such as `.pedacito/index.db` (WP-9102.2C P2).
+        if _rel_kind(rel) != KIND_MANIFEST or Path(rel).stem != cid:
+            return False, "unsafe or mismatched store path"
         if cid in protected_ids:
             return False, "became protected"
         return (True, "") if path.is_file() else (False, "already-absent")

@@ -124,10 +124,10 @@ def test_command_line_wraps_cmd_and_bat_preserving_spaces_and_boundaries():
         "",
     ]
     cmdline = sandbox_win._command_line(argv, env={"COMSPEC": r"C:\Windows\System32\cmd.exe"})
-    assert cmdline.startswith(r'C:\Windows\System32\cmd.exe /d /s /c "')
+    assert cmdline.startswith(r'C:\Windows\System32\cmd.exe /d /v:off /s /c "')
     assert cmdline.endswith('"')
     # Strip the outer quotes cmd.exe /s /c removes (Rule 2) and inspect inner command.
-    inner = cmdline[len(r'C:\Windows\System32\cmd.exe /d /s /c "'):-1]
+    inner = cmdline[len(r'C:\Windows\System32\cmd.exe /d /v:off /s /c "'):-1]
     assert inner == (
         r'"C:\Program Files\Build Tools\run build.cmd" '
         r'"arg with spaces" plain "a&b" ""'
@@ -137,13 +137,56 @@ def test_command_line_wraps_cmd_and_bat_preserving_spaces_and_boundaries():
         [r"D:\My Scripts\CHECK.BAT", "--flag=1"],
         env={"ComSpec": r"C:\My Cmd\cmd.exe"},
     )
-    assert bat_cmdline.startswith(r'"C:\My Cmd\cmd.exe" /d /s /c "')
+    assert bat_cmdline.startswith(r'"C:\My Cmd\cmd.exe" /d /v:off /s /c "')
     assert r'"D:\My Scripts\CHECK.BAT"' in bat_cmdline
 
 
 def test_command_line_leaves_non_batch_executables_unwrapped():
     argv = ["python.exe", "-c", "print('a b')"]
     assert sandbox_win._command_line(argv) == subprocess.list2cmdline(argv)
+
+
+def test_command_line_rejects_batbadbut_injection_vectors():
+    """Every cmd.exe breakout vector (CVE-2024-24576) is fail-closed."""
+    for argv in (
+        [r"C:\tools\run.cmd", 'a"&calc.exe&"'],
+        [r"C:\tools\run.cmd", 'foo bar"&calc.exe&"'],
+        [r"C:\tools\run.cmd", 'a"b', "&calc.exe"],     # cross-arg quote toggle
+        [r"C:\dir&calc\run.cmd", 'x" & whoami'],
+        [r"C:\tools\run.cmd", "%COMSPEC%"],
+        [r"C:\tools\run.cmd", "safe\ncalc.exe"],        # raw newline
+        [r"C:\tools\run.cmd", "safe\r\ncalc.exe"],      # raw CRLF
+        [r"C:\tools\run.cmd", "nul\x00byte"],           # embedded NUL
+    ):
+        with pytest.raises(ValueError):
+            sandbox_win._command_line(
+                argv, env={"COMSPEC": r"C:\Windows\System32\cmd.exe"})
+
+
+def test_quote_cmd_arg_rejects_quote_percent_and_control_chars():
+    for bad in ('a"b', "%COMSPEC%", "100%sure", "a\rb", "a\nb", "a\x00b"):
+        with pytest.raises(ValueError):
+            sandbox_win._quote_cmd_arg(bad)
+
+
+def test_command_line_disables_delayed_expansion_and_quotes_bang():
+    cmdline = sandbox_win._command_line(
+        [r"C:\tools\run.cmd", "!PATH!"],
+        env={"COMSPEC": r"C:\Windows\System32\cmd.exe"})
+    # `/v:off` disables `!VAR!` expansion; `!PATH!` stays inside the surrounding
+    # double quotes and is passed literally, never expanded.
+    assert "/v:off" in cmdline
+    assert '"!PATH!"' in cmdline
+
+
+def test_command_line_metacharacters_stay_inside_quotes():
+    # `&`, `|`, `<`, `>`, `(`, `)`, `^`, `;`, `=` and spaces are safe only when
+    # wrapped in quotes; none may leak unquoted to cmd.exe.
+    cmdline = sandbox_win._command_line(
+        [r"C:\tools\run.cmd", "a&b|c<d>e(f)g^h;i=j k"],
+        env={"COMSPEC": r"C:\Windows\System32\cmd.exe"})
+    assert '/v:off' in cmdline
+    assert '"a&b|c<d>e(f)g^h;i=j k"' in cmdline
 
 
 def test_spawn_child_wraps_cmd_shim_and_preserves_cwd(tmp_path, monkeypatch):
@@ -222,7 +265,7 @@ def test_spawn_child_wraps_cmd_shim_and_preserves_cwd(tmp_path, monkeypatch):
     assert captured["app_name"] is None
     assert captured["cwd"] == str(proj)
     assert captured["cmdline"] == (
-        r'C:\Windows\System32\cmd.exe /d /s /c '
+        r'C:\Windows\System32\cmd.exe /d /v:off /s /c '
         r'""C:\Program Files\Nodejs\npm.cmd" test "hello world""'
     )
 

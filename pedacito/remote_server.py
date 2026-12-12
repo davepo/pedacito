@@ -248,6 +248,10 @@ class RemoteTokenStore:
         self._max_ttl = int(max_ttl_s)
         self._revoked: dict[str, float] = {}
         self._lock = threading.Lock()
+        # Set whenever any token is revoked, so an idle open SSE stream can
+        # wake immediately instead of blocking out its full keepalive wait
+        # (W047). It is never cleared: streams re-check `validate()` on wake.
+        self._revoke_event = threading.Event()
 
     def _sign(self, token_id: str, expiry_s: str) -> str:
         return hmac.new(self._secret,
@@ -336,6 +340,9 @@ class RemoteTokenStore:
             self._prune_revoked_locked(now)
             if expiry > now:
                 self._revoked[token_id] = float(expiry)
+        # Wake any idle open SSE streams immediately so a revoked device's
+        # stream terminates within a fraction of a second (W047).
+        self._revoke_event.set()
         return True
 
 
@@ -660,36 +667,49 @@ class RemoteHandler:
                 def _revoked() -> bool:
                     return bool(token) and not manager.token_store.validate(token)
 
+                auth_event = (b"event: auth\ndata: "
+                              b"{\"detail\":\"device revoked or expired: "
+                              b"re-pair required\"}\n\n")
                 try:
                     self._headers(200, "text/event-stream", None)
                     self.wfile.write(b"retry: 1500\n\n")
                     self.wfile.flush()
                     while not bus.closed:
                         if _revoked():
-                            self.wfile.write(
-                                b"event: auth\ndata: "
-                                b"{\"detail\":\"device revoked or expired: "
-                                b"re-pair required\"}\n\n")
+                            self.wfile.write(auth_event)
                             self.wfile.flush()
                             return
-                        events, resync = bus.wait(last, 15.0)
+                        # Wait up to the keepalive interval for events, but
+                        # wake promptly when a token is revoked so an idle open
+                        # stream terminates within a fraction of a second
+                        # instead of blocking out the full 15s (W047). Each
+                        # slice re-checks revocation before emitting anything.
+                        events: list = []
+                        resync = False
+                        idle_deadline = time.monotonic() + 15.0
+                        while True:
+                            events, resync = bus.wait(last, 0.05)
+                            if events or resync:
+                                break
+                            if _revoked() or manager.token_store._revoke_event.is_set():
+                                break
+                            if time.monotonic() >= idle_deadline:
+                                break
                         if resync:
                             self.wfile.write(b"event: resync\ndata: {}\n\n")
+                            self.wfile.flush()
+                            return
+                        # Check revocation BEFORE emitting keepalive or any
+                        # event: a revocation during the wait must terminate the
+                        # stream and must not leak the events just produced.
+                        if _revoked():
+                            self.wfile.write(auth_event)
                             self.wfile.flush()
                             return
                         if not events:
                             self.wfile.write(b": keepalive\n\n")
                             self.wfile.flush()
                             continue
-                        # Re-check after the wait: a revocation during the wait
-                        # must not leak the events it just produced.
-                        if _revoked():
-                            self.wfile.write(
-                                b"event: auth\ndata: "
-                                b"{\"detail\":\"device revoked or expired: "
-                                b"re-pair required\"}\n\n")
-                            self.wfile.flush()
-                            return
                         chunk = []
                         for e in events:
                             last = e["seq"]

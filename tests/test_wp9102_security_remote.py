@@ -204,6 +204,42 @@ def test_review_rejects_non_loopback_and_evil_hosts():
         assert not review.request_allowed(_review_handler(host), post=False), host
 
 
+def test_review_rejects_malformed_host_headers():
+    """Strict loopback Host parsing (WP-9102.2D): trailing text after `]`,
+    non-numeric/out-of-range ports, and `%zone` on IPv4 are all refused."""
+    for host in (
+        "[::1]evil.com",
+        "127.0.0.1:8080@evil.com",
+        "localhost:notaport",
+        "127.0.0.1%evil:8080",
+        "127.0.0.1:99999",
+        "127.0.0.1:65536",
+        "127.0.0.1:0",
+        "localhost:",
+        "localhost: 80",
+        "::1:8080",              # unbracketed IPv6 has no unambiguous host
+        "127.0.0.1:80@evil",
+        "[::1]:",
+        "[::1]:notaport",
+    ):
+        assert not review.request_allowed(_review_handler(host), post=False), host
+
+
+def test_review_accepts_valid_loopback_hosts_with_strict_ports():
+    for host in (
+        "localhost",
+        "localhost:1",
+        "localhost:65535",
+        "127.0.0.1",
+        "127.0.0.1:8080",
+        "[::1]",
+        "[::1]:8080",
+        "[::1%eth0]",
+        "[::1%eth0]:8080",
+    ):
+        assert review.request_allowed(_review_handler(host), post=False), host
+
+
 def test_review_accepts_loopback_origin_with_any_port():
     h = _review_handler("127.0.0.1:8080", origin="http://127.0.0.1:8080")
     assert review.request_allowed(h, post=True)
@@ -366,6 +402,78 @@ def test_revoked_device_terminates_open_sse_stream(monkeypatch):
     assert b"re-pair required" in data          # the stream signals fresh pairing
     assert b"msg_new" not in data               # no private event leaks
     assert b"PRIVATE" not in data
+
+
+def test_revoked_device_terminates_idle_open_sse_stream(tmp_path, monkeypatch):
+    """W047 (real bus): revoking a device terminates an IDLE open SSE stream
+    within < 1s, not after the full 15s keepalive wait."""
+    import socket
+
+    import pedacito.gui.server as gui_server
+    from pedacito.gui.core import Bus
+
+    manager = rs.RemoteManager(token_ttl_s=3600, read_only=True)
+    code = manager.pairing.issue_code()
+    issued = manager.pairing.pair(code)
+    token = issued["token"]
+
+    # Use a REAL (idle) bus, not a FakeBus that returns immediately: the
+    # original defect only showed when `bus.wait` actually blocked.
+    monkeypatch.setattr(gui_server, "STATE", SimpleNamespace(bus=Bus()))
+    monkeypatch.setattr(gui_server, "REGISTRY",
+                        SimpleNamespace(get=lambda sid, create=False: None))
+
+    rs.install_routes(manager)
+    handler = rs.RemoteHandler.make(manager)
+    srv = LocalHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    port = srv.server_address[1]
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    try:
+        sock.sendall(
+            f"GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"Cookie: {rs.PAIRING_COOKIE_NAME}={token}\r\n"
+            "Accept: text/event-stream\r\n\r\n".encode())
+
+        # Read the response head; keep whatever followed it as body-so-far.
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            assert chunk, "server closed before sending the SSE response head"
+            buf += chunk
+        head, _, body = buf.partition(b"\r\n\r\n")
+        assert b"200" in head, head
+        assert b"text/event-stream" in head, head
+
+        # Revoke while the stream is open and the bus is idle.
+        manager.token_store.revoke(token)
+
+        data = body
+        start = time.monotonic()
+        sock.settimeout(0.5)
+        while b"event: auth" not in data and b"re-pair required" not in data:
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            data += chunk
+            if time.monotonic() - start > 2.0:
+                break
+        elapsed = time.monotonic() - start
+        assert b"event: auth" in data, data
+        assert b"re-pair required" in data, data
+        assert elapsed < 1.0, (elapsed, data)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        srv.shutdown()
+        srv.server_close()
+        thread.join(5)
 
 
 # ---------------------------------------------------------------------------
