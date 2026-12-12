@@ -2786,25 +2786,6 @@ class State:
         self._publish_queue()
         return self._queue_item_view(item)
 
-    def attach_queued_extras(self, item_id: str, *, attachments=None,
-                             creative: bool | None = None) -> dict | None:
-        """Attach attachments / creative flag onto an already-enqueued item."""
-        with self.lock:
-            for item in self.prompt_queue:
-                if item.get("id") == item_id:
-                    if isinstance(attachments, list):
-                        item["attachments"] = [
-                            dict(a) for a in attachments if isinstance(a, dict)
-                        ]
-                    if creative is not None:
-                        item["creative"] = bool(creative)
-                    out = self._queue_item_view(item)
-                    break
-            else:
-                return None
-        self._publish_queue()
-        return out
-
     def edit_queued_prompt(self, item_id, text) -> dict | None:
         """Replace one queued item's text in place; None when it is gone."""
         text = str(text or "").strip()
