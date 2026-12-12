@@ -248,10 +248,6 @@ class RemoteTokenStore:
         self._max_ttl = int(max_ttl_s)
         self._revoked: dict[str, float] = {}
         self._lock = threading.Lock()
-        # Set whenever any token is revoked, so an idle open SSE stream can
-        # wake immediately instead of blocking out its full keepalive wait
-        # (W047). It is never cleared: streams re-check `validate()` on wake.
-        self._revoke_event = threading.Event()
 
     def _sign(self, token_id: str, expiry_s: str) -> str:
         return hmac.new(self._secret,
@@ -340,9 +336,6 @@ class RemoteTokenStore:
             self._prune_revoked_locked(now)
             if expiry > now:
                 self._revoked[token_id] = float(expiry)
-        # Wake any idle open SSE streams immediately so a revoked device's
-        # stream terminates within a fraction of a second (W047).
-        self._revoke_event.set()
         return True
 
 
@@ -683,15 +676,21 @@ class RemoteHandler:
                         # wake promptly when a token is revoked so an idle open
                         # stream terminates within a fraction of a second
                         # instead of blocking out the full 15s (W047). Each
-                        # slice re-checks revocation before emitting anything.
+                        # 0.05s slice re-checks revocation before emitting
+                        # anything, and a closed bus returns immediately instead
+                        # of spinning on `bus.wait()` returning `([], False)`.
                         events: list = []
                         resync = False
                         idle_deadline = time.monotonic() + 15.0
                         while True:
+                            if getattr(bus, "closed", False):
+                                return
                             events, resync = bus.wait(last, 0.05)
+                            if getattr(bus, "closed", False):
+                                return
                             if events or resync:
                                 break
-                            if _revoked() or manager.token_store._revoke_event.is_set():
+                            if _revoked():
                                 break
                             if time.monotonic() >= idle_deadline:
                                 break

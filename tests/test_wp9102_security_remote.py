@@ -476,6 +476,169 @@ def test_revoked_device_terminates_idle_open_sse_stream(tmp_path, monkeypatch):
         thread.join(5)
 
 
+def _open_sse_stream(sock, port, token):
+    """Send an EventSource GET and return (head_ok, body_so_far)."""
+    sock.sendall(
+        f"GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+        f"Cookie: {rs.PAIRING_COOKIE_NAME}={token}\r\n"
+        "Accept: text/event-stream\r\n\r\n".encode())
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        assert chunk, "server closed before sending the SSE response head"
+        buf += chunk
+    head, _, body = buf.partition(b"\r\n\r\n")
+    assert b"200" in head, head
+    assert b"text/event-stream" in head, head
+    return body
+
+
+def test_bus_close_terminates_open_sse_stream_without_spin(tmp_path, monkeypatch):
+    """bus.close() while an SSE stream is open exits within < 0.5s with a
+    bounded number of bus.wait() calls (no 15s 100% CPU busy-spin)."""
+    import socket
+
+    import pedacito.gui.server as gui_server
+    from pedacito.gui.core import Bus
+
+    class CountingBus(Bus):
+        def __init__(self):
+            super().__init__()
+            self.wait_calls = 0
+
+        def wait(self, after, timeout=15.0):
+            self.wait_calls += 1
+            return super().wait(after, timeout)
+
+    manager = rs.RemoteManager(token_ttl_s=3600, read_only=True)
+    code = manager.pairing.issue_code()
+    issued = manager.pairing.pair(code)
+    token = issued["token"]
+
+    bus = CountingBus()
+    monkeypatch.setattr(gui_server, "STATE", SimpleNamespace(bus=bus))
+    monkeypatch.setattr(gui_server, "REGISTRY",
+                        SimpleNamespace(get=lambda sid, create=False: None))
+
+    rs.install_routes(manager)
+    handler = rs.RemoteHandler.make(manager)
+    srv = LocalHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    port = srv.server_address[1]
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    try:
+        body = _open_sse_stream(sock, port, token)
+
+        # Close the bus while the stream is open and idle.
+        calls_before = bus.wait_calls
+        start = time.monotonic()
+        bus.close()
+
+        data = body
+        sock.settimeout(0.5)
+        while True:
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            data += chunk
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.5, (elapsed, data)
+        # The handler must not spin on bus.wait() after close: at most a couple
+        # of calls (the one already in flight), never thousands.
+        assert bus.wait_calls - calls_before <= 5, (
+            bus.wait_calls, calls_before)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        srv.shutdown()
+        srv.server_close()
+        thread.join(5)
+
+
+def test_revoke_one_device_does_not_flood_valid_device_keepalives(tmp_path,
+                                                                 monkeypatch):
+    """Revoking Device A terminates A's idle SSE stream within < 0.5s while a
+    still-valid Device B receives 0 extra keepalives over 0.5s (no 20 Hz
+    flood from a latched revocation flag)."""
+    import socket
+
+    import pedacito.gui.server as gui_server
+    from pedacito.gui.core import Bus
+
+    manager = rs.RemoteManager(token_ttl_s=3600, read_only=True)
+    tokens = {}
+    for name in ("A", "B"):
+        code = manager.pairing.issue_code()
+        issued = manager.pairing.pair(code)
+        tokens[name] = issued["token"]
+
+    monkeypatch.setattr(gui_server, "STATE", SimpleNamespace(bus=Bus()))
+    monkeypatch.setattr(gui_server, "REGISTRY",
+                        SimpleNamespace(get=lambda sid, create=False: None))
+
+    rs.install_routes(manager)
+    handler = rs.RemoteHandler.make(manager)
+    srv = LocalHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    port = srv.server_address[1]
+
+    sock_a = socket.create_connection(("127.0.0.1", port), timeout=5)
+    sock_b = socket.create_connection(("127.0.0.1", port), timeout=5)
+    try:
+        body_a = _open_sse_stream(sock_a, port, tokens["A"])
+        body_b = _open_sse_stream(sock_b, port, tokens["B"])
+
+        manager.token_store.revoke(tokens["A"])
+
+        # Device A terminates within < 0.5s with an auth event.
+        data_a = body_a
+        start = time.monotonic()
+        sock_a.settimeout(0.5)
+        while b"event: auth" not in data_a:
+            try:
+                chunk = sock_a.recv(4096)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            data_a += chunk
+            if time.monotonic() - start > 0.5:
+                break
+        elapsed_a = time.monotonic() - start
+        assert b"event: auth" in data_a, data_a
+        assert elapsed_a < 0.5, (elapsed_a, data_a)
+
+        # Device B (still valid) receives no extra keepalive over 0.5s.
+        data_b = body_b
+        start = time.monotonic()
+        sock_b.settimeout(0.5)
+        while time.monotonic() - start < 0.5:
+            try:
+                chunk = sock_b.recv(4096)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            data_b += chunk
+        assert b": keepalive" not in data_b, data_b
+    finally:
+        for s in (sock_a, sock_b):
+            try:
+                s.close()
+            except OSError:
+                pass
+        srv.shutdown()
+        srv.server_close()
+        thread.join(5)
+
+
 # ---------------------------------------------------------------------------
 # W048 — expired / reused pairing codes rejected with re-pair instructions
 # ---------------------------------------------------------------------------
