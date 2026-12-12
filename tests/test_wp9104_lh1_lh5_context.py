@@ -549,3 +549,200 @@ def test_p2_large_csv_refuses_silent_clipping_and_discloses_retained_range(
     assert "FINAL_ROW_SENTINEL" not in composed
     sys_msgs = [m["text"] for m in state.messages_snapshot() if m["role"] == "system"]
     assert any("[ATTACHMENT TRUNCATED:" in t for t in sys_msgs)
+
+
+# ---------------------------------------------------------------------------
+# P0 / 4C LH1: Project mirror returns the durable `trn_...` turn_id so the
+# current submission is excluded by its real id (zero duplicate on the wire).
+# ---------------------------------------------------------------------------
+
+def test_project_mirror_assigns_durable_turn_id_and_context_excludes_current(
+    tmp_path, monkeypatch
+):
+    root, idx = _make_project(tmp_path)
+    state = _fresh_gui_state(tmp_path, monkeypatch)
+    state.root = root
+    cfg = Config()
+    cfg.context_tokens = 8192
+    cfg.reserve_tokens = 1024
+    state.cfg = cfg
+    state.idx = idx
+    monkeypatch.setattr(gui_jobs, "STATE", state)
+
+    # `add_message` mirrors a project thread's turn into SessionStore and must
+    # return the post-mirror snapshot carrying the durable `trn_...` turn_id.
+    msg = state.add_message("user", "PROJECT_MIRROR_MARKER_123")
+    tid = str(msg.get("turn_id") or "")
+    assert tid.startswith("trn_"), f"expected mirrored trn_ turn_id: {msg!r}"
+
+    # A submission echo surfaces that same trn_... id (never the stale msg:<id>).
+    echo_tid = gui_jobs.echo_submission(
+        "explain", {"text": "PROJECT_ECHO_MARKER_456"})
+    assert echo_tid.startswith("trn_"), echo_tid
+    assert echo_tid != tid  # a distinct turn gets a distinct id
+
+    sid, branch = gui_jobs._active_session_store_ref()
+    assert sid, "no session store id after mirroring"
+    assert branch == "main", branch
+
+    # The bounded context must exclude the just-submitted turn by its trn_ id.
+    with session_store.SessionStore(root, read_only=True) as store:
+        ctx = conversation_ctx.build_context(
+            store=store, session_id=sid, branch_name=branch,
+            current_turn_id=echo_tid, cfg=cfg)
+    assert "PROJECT_ECHO_MARKER_456" not in ctx.prompt_block
+    assert "PROJECT_MIRROR_MARKER_123" in ctx.prompt_block
+
+
+def test_project_ask_wire_has_current_prompt_exactly_once(tmp_path, monkeypatch):
+    """Real Project Ask: the mirrored trn_ id keeps the current prompt out of
+    the conversation context, so the transport wire carries it exactly once."""
+    root, idx = _make_project(tmp_path)
+    state = _fresh_gui_state(tmp_path, monkeypatch)
+    state.root = root
+    cfg = Config()
+    cfg.context_tokens = 8192
+    cfg.reserve_tokens = 1024
+    state.cfg = cfg
+    state.idx = idx
+    client = WireCaptureClient(cfg, scripted_chat=[
+        json.dumps({"action": "done", "reasoning": "enough"}),
+        "Project reply.",
+    ])
+    state.client = client
+    state.agent = Agent(idx, client, cfg)
+    monkeypatch.setattr(gui_jobs, "STATE", state)
+    monkeypatch.setattr(gui_jobs, "_evict_other_servers", lambda _c: None)
+    monkeypatch.setattr(gui_jobs, "_isolated_client",
+                        lambda client, cfg=None: client)
+
+    marker = "UNIQUE_PROJECT_Q_777"
+    job = state.begin_job("explain", "Project Ask")
+    turn_id = gui_jobs.echo_submission("explain", {"text": marker})
+    assert turn_id.startswith("trn_"), turn_id
+    gui_jobs.run_explain(job, {"text": marker, "_echoed": True})
+    state.end_job(job)
+
+    assert client.chat_payloads, "no wire payloads captured"
+    for payload in client.chat_payloads:
+        rendered = json.dumps(payload, ensure_ascii=False)
+        assert rendered.count(marker) == 1, (
+            f"current prompt duplicated on wire: {rendered}")
+
+
+# ---------------------------------------------------------------------------
+# P0 / 4D LH1: `_active_session_store_ref` reads `session_store_branch`, so a
+# fork never bleeds sibling-branch turns into the original "main" thread.
+# ---------------------------------------------------------------------------
+
+def test_active_session_store_ref_uses_session_store_branch_after_fork(
+    tmp_path, monkeypatch
+):
+    root, idx = _make_project(tmp_path)
+    state = _fresh_gui_state(tmp_path, monkeypatch)
+    state.root = root
+    state.cfg = Config()
+    state.idx = idx
+    monkeypatch.setattr(gui_jobs, "STATE", state)
+
+    state.add_message("user", "hello main")
+    state.add_message("assistant", "got it")
+    sid, branch = gui_jobs._active_session_store_ref()
+    assert sid and branch == "main"
+
+    # Fork the store to a sibling and flip the *store session's* active branch,
+    # exactly as a fork leaves it; the GUI thread stays bound to "main".
+    with session_store.SessionStore(root) as store:
+        store.fork_branch(sid, "fork-alt")
+        store.switch_branch(sid, "fork-alt")
+        sess = store.get_session(sid)
+        assert sess.active_branch == "fork-alt"
+
+    sid2, branch2 = gui_jobs._active_session_store_ref()
+    assert branch2 == "main", f"bled sibling branch: {branch2!r}"
+
+
+# ---------------------------------------------------------------------------
+# P0 / 4B: `acknowledge_truncation` (the real GUI's confirm field) is honoured
+# by run_task / run_explain / run_auto alongside allow_truncate/confirm_truncate.
+# ---------------------------------------------------------------------------
+
+def test_acknowledge_truncation_honored_by_run_task_explain_auto(
+    tmp_path, monkeypatch
+):
+    state = _fresh_gui_state(tmp_path, monkeypatch)
+    monkeypatch.setattr(gui_jobs, "STATE", state)
+
+    class _Stop(Exception):
+        pass
+
+    captured = {"allow_truncate": None}
+
+    def _compose(text, attachments, *, allow_truncate=False, max_chars=None):
+        captured["allow_truncate"] = allow_truncate
+        raise _Stop()
+
+    monkeypatch.setattr(gui_jobs, "compose", _compose)
+    monkeypatch.setattr(gui_jobs, "_ensure_index", lambda job: None)
+    fake_project = SimpleNamespace(cfg=Config(), client=None, root=tmp_path,
+                                   idx=None, agent=None)
+    monkeypatch.setattr(gui_jobs, "_project", lambda need_index=True: fake_project)
+
+    job = state.begin_job("task", "t")
+    with pytest.raises(_Stop):
+        gui_jobs.run_task(job, {"text": "x", "acknowledge_truncation": True})
+    assert captured["allow_truncate"] is True
+    state.end_job(job)
+
+    captured["allow_truncate"] = None
+    job = state.begin_job("explain", "e")
+    with pytest.raises(_Stop):
+        gui_jobs.run_explain(job, {"text": "x", "acknowledge_truncation": True})
+    assert captured["allow_truncate"] is True
+    state.end_job(job)
+
+    captured["allow_truncate"] = None
+    job = state.begin_job("auto", "a")
+    with pytest.raises(_Stop):
+        gui_jobs.run_auto(job, {"text": "x", "acknowledge_truncation": True})
+    assert captured["allow_truncate"] is True
+    state.end_job(job)
+
+
+# ---------------------------------------------------------------------------
+# P1 / 4B W100: server-side idempotency_key dedup on the run endpoint.
+# ---------------------------------------------------------------------------
+
+def test_run_endpoint_dedups_idempotency_key(tmp_path, monkeypatch):
+    from pedacito.gui import jobs as gui_jobs
+    from pedacito.gui.routes import jobs as routes_jobs
+
+    with routes_jobs._IDEMPOTENCY_LOCK:
+        routes_jobs._IDEMPOTENCY.clear()
+
+    spawned = []
+
+    class _FakeJob:
+        id = "job-abc"
+        active = True
+
+    def fake_spawn(mode, title, fn, *, echo=None, _target_state=None):
+        spawned.append(mode)
+        return _FakeJob()
+
+    monkeypatch.setattr(gui_jobs, "spawn", fake_spawn)
+    monkeypatch.setattr(routes_jobs, "STATE",
+                        SimpleNamespace(session_id="s-idem"))
+
+    body = {"mode": "explain", "text": "hello", "idempotency_key": "gui-dup-1"}
+
+    r1 = routes_jobs._run_impl({}, dict(body))
+    r2 = routes_jobs._run_impl({}, dict(body))
+
+    assert r1[0] == 202 and r1[1]["job"] == "job-abc"
+    assert r2 == r1, "duplicate idempotency_key returned a different response"
+    assert len(spawned) == 1, "duplicate idempotency_key spawned a second job"
+
+    # A different key still spawns (no over-deduplication).
+    routes_jobs._run_impl({}, {**body, "idempotency_key": "gui-dup-2"})
+    assert len(spawned) == 2

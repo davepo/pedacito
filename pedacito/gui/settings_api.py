@@ -1388,11 +1388,12 @@ def test_mcp_server(body: dict) -> dict:
     from .. import mcp
     body = body or {}
     name = str(body.get("name") or "").strip() or "test"
+    stored = _stored_mcp_spec(name)
     if body.get("command") or body.get("url") or body.get("transport"):
         env = body.get("env") or {}
         if isinstance(env, dict) and any(
                 v == config_editor.REDACTED_SECRET for v in env.values()):
-            stored_env = _stored_mcp_spec(name).get("env") or {}
+            stored_env = stored.get("env") or {}
             env = _restore_mcp_env(env, stored_env) or {}
         raw = {"command": body.get("command"),
                "args": body.get("args") or [],
@@ -1400,11 +1401,21 @@ def test_mcp_server(body: dict) -> dict:
                "env": env,
                "enabled": bool(body.get("enabled", True)),
                "trusted": bool(body.get("trusted", False))}
+        # W076: an OAuth server's "Test" must authenticate exactly like the
+        # real connection. Prefer an explicit `oauth` from the dialog, then
+        # inherit the saved server's `oauth` (the GUI payload omits it).
+        oauth = body.get("oauth")
+        if not isinstance(oauth, dict) or not oauth:
+            oauth = stored.get("oauth") if isinstance(stored, dict) else None
+        if isinstance(oauth, dict) and oauth:
+            raw["oauth"] = oauth
     else:
-        raw = _stored_mcp_spec(name)
+        raw = stored
         if not raw:
             raise ConfigError(f"no MCP server named '{name}'")
-    return mcp.probe_named_server(name, raw, budget=5.0)
+    with STATE.lock:
+        cfg = STATE.cfg
+    return mcp.probe_named_server(name, raw, budget=5.0, cfg=cfg)
 
 
 def _curated_mcp_recipes() -> dict[str, dict]:

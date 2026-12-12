@@ -12,6 +12,45 @@ def _busy_reply(job):
         409, {"ok": False, "detail": "Another job is running. Wait for it "
               "or press Stop."})
 
+# W100: server-side idempotency for the run/chat submit endpoints. A double
+# click or a retry after a lost HTTP ack replays the same `idempotency_key`;
+# instead of spawning a second billable job and echoing a second user message,
+# we return the already-accepted response. Bounded per-session TTL cache.
+_IDEMPOTENCY_LOCK = threading.Lock()
+_IDEMPOTENCY: dict[tuple[str, str], tuple[float, tuple]] = {}
+_IDEMPOTENCY_TTL = 300.0
+_IDEMPOTENCY_MAX = 512
+
+
+def _idempotency_lookup(sid: str, key: str):
+    if not key:
+        return None
+    now = time.monotonic()
+    with _IDEMPOTENCY_LOCK:
+        entry = _IDEMPOTENCY.get((sid, key))
+        if entry is None:
+            return None
+        at, response = entry
+        if now - at <= _IDEMPOTENCY_TTL:
+            return response
+        _IDEMPOTENCY.pop((sid, key), None)
+    return None
+
+
+def _idempotency_store(sid: str, key: str, response) -> None:
+    if not key:
+        return
+    now = time.monotonic()
+    with _IDEMPOTENCY_LOCK:
+        _IDEMPOTENCY[(sid, key)] = (now, response)
+        if len(_IDEMPOTENCY) > _IDEMPOTENCY_MAX:
+            oldest = sorted(
+                _IDEMPOTENCY.items(), key=lambda kv: kv[1][0]
+            )[:_IDEMPOTENCY_MAX // 2]
+            for stale in oldest:
+                _IDEMPOTENCY.pop(stale[0], None)
+
+
 @post("/api/reload")
 def _reload_packages(q, body=None):
     """Refresh the current package inventory without executing package code."""
@@ -650,6 +689,12 @@ def _run(q, body):
 
 
 def _run_impl(q, body):
+    idem_key = str(body.get("idempotency_key") or "").strip()
+    sid = str(getattr(STATE, "session_id", "") or "").strip()
+    if idem_key:
+        cached = _idempotency_lookup(sid, idem_key)
+        if cached is not None:
+            return cached
     mode = str(body.get("mode", "") or "").strip().lower()
     if mode in ("auto-route", "plan"):
         prompt = str(body.get("text") or body.get("prompt") or "")
@@ -675,9 +720,14 @@ def _run_impl(q, body):
         opts["plan_only"] = jobs.auto_plan_only(opts)
         opts["apply"] = not opts["plan_only"]
     echo_body = {**body, "attachments": text_attachments, "images": images}
-    return _busy_reply(jobs.spawn(
+    result = _busy_reply(jobs.spawn(
         mode, title, lambda job: fn(job, opts),
         echo=lambda: jobs.echo_submission(mode, echo_body)))
+    # Remember only ACCEPTED runs: a retry after the job was already spawned
+    # gets the same 202, while a busy/refused request is not pinned in time.
+    if idem_key and result[0] == 202:
+        _idempotency_store(sid, idem_key, result)
+    return result
 
 @post("/api/ask")
 def _run_ask(q, body):

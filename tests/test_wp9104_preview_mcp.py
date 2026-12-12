@@ -424,6 +424,55 @@ def test_probe_named_server_passes_oauth_and_authenticates(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# W076: settings_api.test_mcp_server() preserves/inherits saved oauth
+# ---------------------------------------------------------------------------
+
+def test_settings_api_test_mcp_server_inherits_saved_oauth(monkeypatch):
+    from pedacito.gui import settings_api
+
+    saved_oauth = {
+        "client_id": "cid-1",
+        "token_url": "https://auth.example.com/token",
+        "scopes": ["read"],
+    }
+    monkeypatch.setattr(
+        settings_api, "_stored_mcp_spec",
+        lambda name: {"url": "http://127.0.0.1:9999/mcp", "oauth": saved_oauth},
+    )
+
+    captured = {}
+
+    def fake_probe(name, raw, budget=5.0, cfg=None):
+        captured["name"] = name
+        captured["raw"] = raw
+        captured["cfg"] = cfg
+        return {"name": name, "transport": "http", "tools": [],
+                "error": "", "budget": budget}
+
+    monkeypatch.setattr(mcp, "probe_named_server", fake_probe)
+
+    # The GUI "Test" payload carries url/transport but NOT oauth; the saved
+    # spec's oauth must be inherited so the probe authenticates for real.
+    settings_api.test_mcp_server({
+        "name": "oauth_srv",
+        "url": "http://127.0.0.1:9999/mcp",
+        "transport": "http",
+    })
+    assert captured["name"] == "oauth_srv"
+    assert captured["raw"].get("oauth") == saved_oauth
+
+    # An explicitly submitted oauth wins over the saved spec.
+    explicit = {"client_id": "cid-2", "token_url": "https://auth.example.com/t2"}
+    settings_api.test_mcp_server({
+        "name": "oauth_srv",
+        "url": "http://127.0.0.1:9999/mcp",
+        "transport": "http",
+        "oauth": explicit,
+    })
+    assert captured["raw"].get("oauth") == explicit
+
+
+# ---------------------------------------------------------------------------
 # W080: Two MCP servers exposing identically named tools -> zero cross-call
 # ---------------------------------------------------------------------------
 

@@ -2075,7 +2075,13 @@ class State:
         # a whole new message is always worth persisting; only streaming
         # appends (`append_message`) ride the throttle
         self.save_active_thread(force=True)
-        return snap
+        # `save_active_thread(force=True)` mirrors a project thread's new turn
+        # into SessionStore, which assigns a durable `trn_...` `turn_id` to this
+        # very message dict in place. Return a post-mirror snapshot so callers
+        # see the real `turn_id` (LH1 duplicate-current-prompt dedup) instead of
+        # the stale pre-mirror `msg:<id>` form.
+        with self.lock:
+            return dict(msg)
 
     def append_message(self, mid: int, text: str) -> None:
         if not text:

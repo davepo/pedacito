@@ -3198,7 +3198,14 @@ def _active_session_store_ref() -> tuple[str, str]:
             rec = threads.get(tid) if isinstance(threads, dict) else None
             if isinstance(rec, dict):
                 sid = str(rec.get("session_store_id") or "").strip()
-                branch = str(rec.get("active_branch") or "").strip()
+                # The thread's branch lives under `session_store_branch`
+                # (`active_branch` is the *SessionStore session's* last-forked
+                # branch, which points at a sibling after a fork). Reading the
+                # wrong key made every reopen bind to `""` and fall back to
+                # `sess.active_branch` (the sibling), leaking fork turns into
+                # the original thread's model context.
+                branch = str(rec.get("session_store_branch")
+                             or rec.get("active_branch") or "").strip()
                 return sid, branch
     except Exception:
         pass
@@ -3369,7 +3376,8 @@ def run_task(job: Job, opts: dict) -> None:
     _ensure_index(job)
     p = _project()
     images = _extract_images(opts)
-    allow_truncate = bool(opts.get("allow_truncate") or opts.get("confirm_truncate"))
+    allow_truncate = bool(opts.get("allow_truncate") or opts.get("confirm_truncate")
+                          or opts.get("acknowledge_truncation"))
     task = compose(opts.get("text", ""), opts.get("attachments"),
                    allow_truncate=allow_truncate)
     if not task and images:
@@ -3551,7 +3559,8 @@ def run_explain(job: Job, opts: dict) -> None:
     from .. import session_store as session_store_mod
 
     images = _extract_images(opts)
-    allow_truncate = bool(opts.get("allow_truncate") or opts.get("confirm_truncate"))
+    allow_truncate = bool(opts.get("allow_truncate") or opts.get("confirm_truncate")
+                          or opts.get("acknowledge_truncation"))
     question = compose(opts.get("text", ""), opts.get("attachments"),
                        allow_truncate=allow_truncate)
     if not question and images:
@@ -3729,7 +3738,8 @@ def run_auto(job: Job, opts: dict) -> None:
     _ensure_index(job)
     p = _project()
     images = _extract_images(opts)
-    allow_truncate = bool(opts.get("allow_truncate") or opts.get("confirm_truncate"))
+    allow_truncate = bool(opts.get("allow_truncate") or opts.get("confirm_truncate")
+                          or opts.get("acknowledge_truncation"))
     goal = compose(opts.get("text", ""), opts.get("attachments"),
                    allow_truncate=allow_truncate)
     plan_file = (opts.get("plan_file") or "").strip()
