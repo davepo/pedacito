@@ -8,29 +8,48 @@ const HISTORY_KEY = 'pedacito_runner_history';
 const MAX_HISTORY = 50;
 const MAX_OUT_CHARS = 200000;
 
+const SENSITIVE_CMD_RE = /(?:--(?:token|password|passwd|secret|api-?key|auth|bearer)(?:=|\s|$)|\b[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|AUTH)[A-Z0-9_]*=\S+|Authorization:\s*Bearer\s+\S+|https?:\/\/[^:\s]+:[^@\s]+@)/i;
+
+function isSensitiveCommand(cmd) {
+  return SENSITIVE_CMD_RE.test(String(cmd || ''));
+}
+
+function historyStorageKey() {
+  const root = (S && S.status && S.status.root) ? String(S.status.root) : '';
+  return root ? HISTORY_KEY + ':' + root : HISTORY_KEY;
+}
+
 function readHistory() {
+  const key = historyStorageKey();
   try {
-    const arr = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
-    return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string') : [];
+    const arr = JSON.parse(localStorage.getItem(key) || '[]');
+    if (!Array.isArray(arr)) return [];
+    const safe = arr.filter((x) => typeof x === 'string' && !isSensitiveCommand(x));
+    if (safe.length !== arr.length) {
+      try { localStorage.setItem(key, JSON.stringify(safe)); } catch (e) {}
+    }
+    return safe;
   } catch (e) { return []; }
 }
 
 function pushHistory(cmd) {
   const c = String(cmd || '').trim();
-  if (!c) return readHistory();
+  if (!c || isSensitiveCommand(c)) return readHistory();
   const list = readHistory().filter((x) => x !== c);
   list.push(c);
   if (list.length > MAX_HISTORY) list.splice(0, list.length - MAX_HISTORY);
-  try { localStorage.setItem(HISTORY_KEY, JSON.stringify(list)); } catch (e) {}
+  try { localStorage.setItem(historyStorageKey(), JSON.stringify(list)); } catch (e) {}
   return list;
 }
 
 const RUNNER = {
   id: '',
+  root: '',
   running: false,
   command: '',
   timeout: 60,
   output: '',
+  truncatedChars: 0,
   offset: 0,
   exitCode: null,
   timedOut: false,
@@ -56,8 +75,9 @@ function stopPolling() {
 function pollStream() {
   if (!RUNNER.id) return;
   const runId = RUNNER.id;
+  const runRoot = RUNNER.root;
   PDC.api('/api/runner/stream?id=' + encodeURIComponent(runId) + '&offset=' + RUNNER.offset).then((j) => {
-    if (RUNNER.id !== runId) return;
+    if (RUNNER.id !== runId || RUNNER.root !== runRoot || (S.status.root && S.status.root !== runRoot)) return;
     if (!j || j._status === 404) {
       RUNNER.running = false;
       stopPolling();
@@ -65,7 +85,13 @@ function pollStream() {
       return;
     }
     if (j.chunk) {
-      RUNNER.output = (RUNNER.output + j.chunk).slice(-MAX_OUT_CHARS);
+      const combined = RUNNER.output + j.chunk;
+      if (combined.length > MAX_OUT_CHARS) {
+        RUNNER.truncatedChars += combined.length - MAX_OUT_CHARS;
+        RUNNER.output = combined.slice(-MAX_OUT_CHARS);
+      } else {
+        RUNNER.output = combined;
+      }
     }
     if (typeof j.next_offset === 'number') RUNNER.offset = j.next_offset;
     RUNNER.running = !!j.running;
@@ -107,14 +133,17 @@ function startRunnerCommand(cmd, timeoutSec) {
     PDC.toast(PDC.t('gui.runner.need_cmd', null, 'Type a command or pick a target first.'), true);
     return;
   }
+  const startRoot = S.status.root || '';
   pushHistory(effective);
   const timeout = Math.max(1, Math.min(600, Number(timeoutSec || 60) || 60));
   stopPolling();
   RUNNER.id = '';
+  RUNNER.root = startRoot;
   RUNNER.running = true;
   RUNNER.command = effective;
   RUNNER.timeout = timeout;
   RUNNER.output = '';
+  RUNNER.truncatedChars = 0;
   RUNNER.offset = 0;
   RUNNER.exitCode = null;
   RUNNER.timedOut = false;
@@ -124,6 +153,7 @@ function startRunnerCommand(cmd, timeoutSec) {
   notifyRunner();
 
   PDC.api('/api/runner/start', { command: effective, timeout: timeout }).then((j) => {
+    if (S.status.root !== startRoot || RUNNER.root !== startRoot) return;
     if (!j || !j.ok) {
       RUNNER.running = false;
       RUNNER.error = (j && j.detail) || PDC.t('gui.runner.start_failed', null, 'Could not start command.');
@@ -144,7 +174,11 @@ function startRunnerCommand(cmd, timeoutSec) {
 
 function stopRunnerCommand() {
   if (!RUNNER.id && !RUNNER.running) return;
-  PDC.api('/api/runner/stop', { id: RUNNER.id }).then((j) => {
+  const runId = RUNNER.id;
+  const runRoot = RUNNER.root;
+  if (runRoot && S.status.root && runRoot !== S.status.root) return;
+  PDC.api('/api/runner/stop', { id: runId }).then((j) => {
+    if (RUNNER.id !== runId || RUNNER.root !== runRoot) return;
     RUNNER.running = false;
     RUNNER.cancelled = true;
     if (j && Array.isArray(j.processes)) RUNNER.procs = j.processes;
@@ -198,12 +232,16 @@ function selectedRunnerCommand() {
 
 function fixRunnerCrash() {
   if (!RUNNER.command) return;
+  if (RUNNER.root && S.status.root && RUNNER.root !== S.status.root) return;
   const parts = [
     'Fix this crash.', '',
     'Command: ' + RUNNER.command,
     'Exit code: ' + (RUNNER.exitCode == null ? '?' : RUNNER.exitCode),
   ];
   if (RUNNER.timedOut) parts.push('The command timed out.');
+  if (RUNNER.truncatedChars > 0) {
+    parts.push('Note: Output was truncated (' + RUNNER.truncatedChars + ' earlier characters discarded; showing tail).');
+  }
   if (RUNNER.output) parts.push('', 'Output:', RUNNER.output.slice(-6000));
   parts.push('', 'Reproduce the failing command, find the cause, and fix it. Re-run the command afterwards and report the result.');
   setPromptDraft(parts.join('\n'), 'task');
@@ -217,6 +255,23 @@ function RunnerConsole({ compact }) {
   const [copied, setCopied] = useState(false);
   const histRef = useRef({ index: -1, saved: '' });
   const preRef = useRef(null);
+  const stickRef = useRef(true);
+
+  if (RUNNER.root && S.status.root && RUNNER.root !== S.status.root) {
+    stopPolling();
+    RUNNER.id = '';
+    RUNNER.root = S.status.root;
+    RUNNER.running = false;
+    RUNNER.command = '';
+    RUNNER.output = '';
+    RUNNER.truncatedChars = 0;
+    RUNNER.offset = 0;
+    RUNNER.exitCode = null;
+    RUNNER.timedOut = false;
+    RUNNER.cancelled = false;
+    RUNNER.durationMs = 0;
+    RUNNER.error = '';
+  }
 
   useEffect(() => {
     const fn = () => force((x) => x + 1);
@@ -227,7 +282,7 @@ function RunnerConsole({ compact }) {
 
   useEffect(() => {
     const el = preRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el && stickRef.current) el.scrollTop = el.scrollHeight;
   }, [RUNNER.output, RUNNER.running]);
 
   const targets = S.ws.targets || { web: [], commands: [] };
@@ -305,18 +360,29 @@ function RunnerConsole({ compact }) {
             <span class="grow"></span>
             ${RUNNER.output ? html`
               <button type="button" class="ghost small" onClick=${() => {
-                copyText(RUNNER.output);
+                const prefix = RUNNER.truncatedChars > 0
+                  ? '[Output truncated: ' + RUNNER.truncatedChars + ' earlier characters discarded]\n'
+                  : '';
+                copyText(prefix + RUNNER.output);
                 setCopied(true);
                 setTimeout(() => setCopied(false), 1400);
               }}>${copied ? '\u2713 ' + PDC.t('gui.msg.copied', null, 'Copied') : PDC.t('gui.msg.copy', null, 'Copy')}</button>
               <button type="button" class="ghost small" onClick=${() => {
-                RUNNER.output = ''; RUNNER.error = ''; notifyRunner();
+                RUNNER.output = ''; RUNNER.truncatedChars = 0; RUNNER.error = ''; notifyRunner();
               }}>${PDC.t('gui.clear', null, 'Clear')}</button>` : null}
             ${!RUNNER.running && !statusOk && RUNNER.exitCode !== null ? html`
               <button type="button" class="small danger" onClick=${fixRunnerCrash}>\u2691 ${PDC.t('gui.runner.fix', null, 'Fix This Crash')}</button>` : null}
           </div>
+          ${RUNNER.truncatedChars > 0 ? html`
+            <div class="note-box warn runner-trunc-banner" style="margin:6px">
+              ${PDC.t('gui.runner.truncated', { chars: PDC.fmtInt(RUNNER.truncatedChars) },
+                'Output truncated: ' + PDC.fmtInt(RUNNER.truncatedChars) + ' earlier characters discarded (showing last ' + PDC.fmtInt(MAX_OUT_CHARS) + ').')}
+            </div>` : null}
           ${RUNNER.error ? html`<div class="note-box err" style="margin:6px">${RUNNER.error}</div>` : null}
-          <pre class="runner-pre" ref=${preRef}>${RUNNER.output || (RUNNER.running ? PDC.t('gui.runner.waiting', null, 'Waiting for output\u2026') : '')}</pre>
+          <pre class="runner-pre" ref=${preRef} onScroll=${() => {
+            const el = preRef.current;
+            if (el) stickRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) < 40;
+          }}>${RUNNER.output || (RUNNER.running ? PDC.t('gui.runner.waiting', null, 'Waiting for output\u2026') : '')}</pre>
         </div>` : null}
       ${activeProcs.length ? html`
         <div class="runner-procs">
