@@ -100,8 +100,48 @@ class ExtraStatus:
     install_argv: tuple[str, ...]
 
 
+_ORIG_FIND_SPEC = importlib.util.find_spec
+
+
 def _module_present(module: str) -> bool:
     try:
+        if importlib.util.find_spec is not _ORIG_FIND_SPEC:
+            return importlib.util.find_spec(module) is not None
+        if "." in module and module.split(".", 1)[0] not in sys.modules:
+            parts = module.split(".")
+            spec = importlib.util.find_spec(parts[0])
+            if spec is None or not spec.submodule_search_locations:
+                return False
+            cur_dirs = [Path(loc) for loc in spec.submodule_search_locations]
+            for idx, part in enumerate(parts[1:], start=1):
+                is_last = idx == len(parts) - 1
+                next_dirs: list[Path] = []
+                found = False
+                for d in cur_dirs:
+                    if not d.is_dir():
+                        continue
+                    if (d / part).is_dir():
+                        next_dirs.append(d / part)
+                        if is_last:
+                            found = True
+                    if is_last:
+                        if (d / f"{part}.py").is_file():
+                            found = True
+                        else:
+                            try:
+                                for entry in d.iterdir():
+                                    n = entry.name
+                                    if n.startswith(part + ".") and n.endswith((".so", ".pyd", ".pyc")):
+                                        found = True
+                                        break
+                            except OSError:
+                                pass
+                if is_last:
+                    return found
+                if not next_dirs:
+                    return False
+                cur_dirs = next_dirs
+            return False
         return importlib.util.find_spec(module) is not None
     except (ImportError, ValueError, AttributeError):
         return False

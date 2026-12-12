@@ -15,10 +15,12 @@ llama-server beside it does not "share" memory: both servers fight for the
 same pages and one of them thrashes. Pedacito therefore treats local model
 servers as one pool with explicit lifecycle controls:
 
-* `get_hardware_memory()` reads /proc/meminfo and the DRM sysfs counters
-  (`mem_info_vram_total` / `mem_info_vram_used`) for every card that exposes
-  them (AMD amdgpu, Intel xe, and other drivers). `profiler.snapshot()` adds
-  NVIDIA/macOS/Windows readers on top without changing this shape.
+* `get_hardware_memory()` reads RAM and GPU VRAM cross-platform: Linux
+  /proc/meminfo + DRM sysfs counters (`mem_info_vram_total` /
+  `mem_info_vram_used`) with nvidia-smi/rocm-smi fallback, Windows
+  `GlobalMemoryStatusEx` + nvidia-smi/WMI, macOS `sysctl`/`vm_stat` with the
+  Apple Silicon unified-memory budget. `profiler.snapshot()` adds per-number
+  sources and caching on top without changing this shape.
 * `list_server_states(config)` probes every configured local endpoint with a
   fast 1.5 s timeout and reports whether it is online and which model(s) are
   currently resident.
@@ -40,6 +42,7 @@ an exception. Nothing here runs against hosted APIs.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -84,7 +87,9 @@ _CONCRETE_KINDS = ("strata", "avalon", "lemonade", "llama-server", "ollama",
 
 def _read_int(path: Path) -> int:
     try:
-        return int(str(Path(path).read_text(encoding="ascii")).strip())
+        text = str(Path(path).read_text(encoding="ascii")).strip()
+        # DRM `vendor` nodes are hex ("0x10de"); VRAM counters are decimal.
+        return int(text, 16 if text.lower().startswith("0x") else 10)
     except (OSError, ValueError, UnicodeDecodeError):
         return 0
 
@@ -252,6 +257,18 @@ def parse_ollama_show_thinking(payload: dict) -> dict | None:
         if caps_thinking:
             return {"mode": "toggle", "levels": ["off", "on"], "default": "on",
                     "wire_hint": "ollama_think"}
+        # Ollama-compatible proxies in front of llama-server (e.g. Lemonade /
+        # llama-swap) emit a synthetic `capabilities: ["completion", "tools",
+        # "vision"]` stub with `details.family == "llamacpp"` and an empty
+        # template for every GGUF without inspecting thinking capability.
+        # Returning None lets Layer 3 (arch_library.json) and live calibration
+        # discover the model's real thinking levels instead of clamping to none.
+        details = payload.get("details")
+        fam = (str(details.get("family") or "").strip().lower()
+               if isinstance(details, dict) else "")
+        tpl = str(payload.get("template") or "").strip()
+        if fam == "llamacpp" and not tpl:
+            return None
         return {"mode": "none", "levels": [], "default": "none",
                 "wire_hint": "none"}
     return None
@@ -336,8 +353,262 @@ def probe_model_thinking_metadata(base_url: str, model: str, *,
 
 # --- hardware telemetry -------------------------------------------------------
 
+READER_TIMEOUT = 2.0
+_DEFAULT_MEMINFO = Path("/proc/meminfo")
+_DEFAULT_DRM = Path("/sys/class/drm")
+
+
+def _run_reader(argv: list, timeout: float = READER_TIMEOUT) -> str:
+    """Run a telemetry reader argv with no shell; stdout or "" on failure.
+
+    The single subprocess seam for the cross-platform readers: short timeout,
+    never raises, and a missing binary is a normal "no reader" state.
+    """
+    if not argv:
+        return ""
+    try:
+        proc = subprocess.run(
+            [str(part) for part in argv], shell=False, capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+            timeout=max(0.05, float(timeout or READER_TIMEOUT)))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout or ""
+
+
+def _nvidia_smi_cards() -> list[dict]:
+    """VRAM cards from ``nvidia-smi`` (Linux/Windows); [] when unavailable."""
+    try:
+        exe = shutil.which("nvidia-smi")
+    except Exception:
+        return []
+    if not exe:
+        return []
+    out = _run_reader([exe, "--query-gpu=index,memory.total,memory.used",
+                       "--format=csv,noheader,nounits"])
+    cards: list[dict] = []
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        try:
+            total_mib = float(parts[1])
+            used_mib = float(parts[2])
+        except ValueError:
+            continue
+        if total_mib <= 0 and used_mib <= 0:
+            continue
+        total = total_mib * 1024 ** 2
+        used = max(0.0, used_mib * 1024 ** 2)
+        cards.append({
+            "card": f"nvidia{parts[0]}",
+            "total_gb": _gb(total),
+            "used_gb": _gb(used),
+            "percent": _pct(used, total),
+        })
+    return cards
+
+
+def _rocm_smi_cards() -> list[dict]:
+    """VRAM cards from ``rocm-smi --showmeminfo vram --json`` (Linux/Windows
+    HIP SDK); [] when unavailable or unreadable."""
+    try:
+        exe = shutil.which("rocm-smi")
+    except Exception:
+        return []
+    if not exe:
+        return []
+    out = _run_reader([exe, "--showmeminfo", "vram", "--json"])
+    try:
+        data = json.loads(out)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    cards: list[dict] = []
+    for name, info in data.items():
+        if not isinstance(info, dict):
+            continue
+        total = used = 0.0
+        for key, value in info.items():
+            k = str(key).lower()
+            try:
+                v = float(value)
+            except (TypeError, ValueError):
+                continue
+            if "used" in k:
+                used = v
+            elif "total" in k:
+                total = v
+        if total <= 0 and used <= 0:
+            continue
+        cards.append({
+            "card": str(name),
+            "total_gb": _gb(total),
+            "used_gb": _gb(used),
+            "percent": _pct(used, total),
+        })
+    return cards
+
+
+def _windows_ram_gb() -> tuple[float, float]:
+    """``(total_gb, available_gb)`` from kernel32 ``GlobalMemoryStatusEx``.
+
+    Pure ctypes, no WMI dependency for RAM; ``(0.0, 0.0)`` off Windows or on
+    any failure."""
+    try:
+        import ctypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        status = MEMORYSTATUSEX()
+        status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if not kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return 0.0, 0.0
+        total = int(status.ullTotalPhys)
+        if total <= 0:
+            return 0.0, 0.0
+        avail = min(max(0, int(status.ullAvailPhys)), total)
+        return total / GIB, avail / GIB
+    except Exception:
+        return 0.0, 0.0
+
+
+def _wmi_video_cards() -> list[dict]:
+    """Last-resort Windows VRAM via WMI ``Win32_VideoController.AdapterRAM``.
+
+    AdapterRAM is a 32-bit DWORD (saturates at 4 GiB) and WMI reports no used
+    counter, so nvidia-smi / rocm-smi always win when present; this only fills
+    the gap on other vendors. Tries the legacy ``wmic`` CSV first, then the
+    PowerShell CIM cmdlet (wmic is removed on recent Windows 11 builds)."""
+    cards: list[dict] = []
+    out = _run_reader(["wmic", "path", "win32_VideoController", "get",
+                       "Name,AdapterRAM", "/format:csv"], timeout=3.0)
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        try:
+            ram_bytes = float(parts[1])
+        except ValueError:
+            continue
+        if ram_bytes > 0:
+            cards.append({"card": f"gpu{len(cards)}",
+                          "total_gb": _gb(ram_bytes),
+                          "used_gb": 0.0, "percent": 0.0})
+    if cards:
+        return cards
+    out = _run_reader(
+        ["powershell", "-NoProfile", "-Command",
+         "Get-CimInstance Win32_VideoController | "
+         "Select-Object Name,AdapterRAM | ConvertTo-Json"], timeout=4.0)
+    try:
+        data = json.loads(out)
+    except (ValueError, TypeError):
+        return []
+    rows = data if isinstance(data, list) else [data]
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            ram_bytes = float(row.get("AdapterRAM") or 0)
+        except (TypeError, ValueError):
+            continue
+        if ram_bytes > 0:
+            cards.append({"card": f"gpu{len(cards)}",
+                          "total_gb": _gb(ram_bytes),
+                          "used_gb": 0.0, "percent": 0.0})
+    return cards
+
+
+def _macos_ram_gb() -> tuple[float, float]:
+    """``(total_gb, available_gb)`` from ``sysctl hw.memsize`` + ``vm_stat``.
+
+    Available mirrors the profiler's reader: free + inactive + speculative
+    (+ purgeable when reported) pages. ``(0.0, 0.0)`` off macOS."""
+    try:
+        sysctl = shutil.which("sysctl")
+    except Exception:
+        sysctl = None
+    if not sysctl:
+        return 0.0, 0.0
+    try:
+        total_bytes = int(_run_reader([sysctl, "-n", "hw.memsize"]).strip())
+    except ValueError:
+        return 0.0, 0.0
+    if total_bytes <= 0:
+        return 0.0, 0.0
+    total = total_bytes / GIB
+    try:
+        vm_stat = shutil.which("vm_stat")
+    except Exception:
+        vm_stat = None
+    if not vm_stat:
+        return total, 0.0
+    text = _run_reader([vm_stat])
+    page_size = 4096
+    pages: dict[str, int] = {}
+    for line in text.splitlines():
+        m = re.search(r"page size of\s+(\d+)\s+bytes", line, re.IGNORECASE)
+        if m:
+            page_size = int(m.group(1)) or page_size
+            continue
+        m = re.match(r"^([A-Za-z][A-Za-z _-]*):\s+(\d+)\.?\s*$", line.strip())
+        if m:
+            pages[m.group(1).strip().lower()] = int(m.group(2))
+    if not pages:
+        return total, 0.0
+    free_pages = (pages.get("pages free", 0)
+                  + pages.get("pages inactive", 0)
+                  + pages.get("pages speculative", 0)
+                  + pages.get("pages purgeable", 0))
+    avail = min(max(0, free_pages * page_size), total_bytes) / GIB
+    return total, avail
+
+
+def _apple_silicon_gpu_budget_gb(ram_total_gb: float) -> float:
+    """The unified-memory GPU budget on Apple Silicon, in GiB.
+
+    Apple Silicon has no separate VRAM: the GPU wires system RAM, capped by
+    ``iogpu.wired_limit_mb`` when the kernel exposes it, else the ~75% of RAM
+    the GPU may wire by default. 0.0 on Intel Macs (discrete VRAM, no unified
+    budget) and when RAM itself is unknown."""
+    if ram_total_gb <= 0:
+        return 0.0
+    try:
+        sysctl = shutil.which("sysctl")
+    except Exception:
+        return 0.0
+    if not sysctl:
+        return 0.0
+    if _run_reader([sysctl, "-n", "hw.optional.arm64"]).strip() != "1":
+        return 0.0
+    try:
+        limit_mb = float(_run_reader(
+            [sysctl, "-n", "iogpu.wired_limit_mb"]).strip())
+        if limit_mb > 0:
+            return round(limit_mb / 1024.0, 2)
+    except ValueError:
+        pass
+    return round(ram_total_gb * 0.75, 2)
+
+
 def get_hardware_memory(meminfo_path=None, drm_root=None) -> dict:
-    """Live system RAM and DRM sysfs VRAM, in GiB.
+    """Live system RAM and GPU VRAM, in GiB, on Linux, Windows and macOS.
 
     Shape (JSON-safe)::
 
@@ -347,12 +618,21 @@ def get_hardware_memory(meminfo_path=None, drm_root=None) -> dict:
                      {"card", "total_gb", "used_gb", "percent"}, ...]},
           "ram_total_gb", "ram_used_gb", "ram_percent",
           "vram_total_gb", "vram_used_gb", "vram_percent",
-          "gpus": [...], "available": bool
+          "gpus": [...], "available": bool, "unified": bool
         }
 
-    Missing files are normal (no AMD GPU, a container without sysfs, a
-    non-Linux box): that section reports zeros and `available` is False,
-    never an exception.
+    Readers (ARCH-27): Linux reads /proc/meminfo and the DRM sysfs counters
+    (`mem_info_vram_total` / `mem_info_vram_used`, AMD amdgpu / Intel xe),
+    falling back to / combining with nvidia-smi and rocm-smi. Windows reads
+    RAM through kernel32 `GlobalMemoryStatusEx` and VRAM through nvidia-smi,
+    rocm-smi or WMI. macOS reads `sysctl hw.memsize` + `vm_stat`; on Apple
+    Silicon the GPU budget is unified RAM (`iogpu.wired_limit_mb`, else ~75%
+    of RAM) and `unified` is True.
+
+    Injected paths (arguments or patched module constants) pin the reader to
+    the Linux sysfs files so tests stay hermetic. Missing readers are normal
+    (no GPU, a container without sysfs, a sleeping tool): that section
+    reports zeros and `available` is False, never an exception.
     """
     meminfo = Path(meminfo_path or MEMINFO_PATH)
     drm = Path(drm_root or DRM_ROOT)
@@ -369,16 +649,10 @@ def get_hardware_memory(meminfo_path=None, drm_root=None) -> dict:
         total_kb = available_kb = 0
     ram_total = total_kb * 1024 / GIB
     ram_available = available_kb * 1024 / GIB
-    ram_used = max(0.0, ram_total - ram_available)
-    ram = {
-        "total_gb": round(ram_total, 2),
-        "used_gb": round(ram_used, 2),
-        "available_gb": round(ram_available, 2),
-        "percent": _pct(ram_used, ram_total),
-    }
 
     cards: list[dict] = []
     seen: set[str] = set()
+    saw_nvidia = False
     try:
         candidates = sorted(drm.glob("card*/device"))
     except OSError:
@@ -396,6 +670,10 @@ def get_hardware_memory(meminfo_path=None, drm_root=None) -> dict:
         total_bytes = _read_int(device / "mem_info_vram_total")
         used_bytes = _read_int(device / "mem_info_vram_used")
         if total_bytes <= 0 and used_bytes <= 0:
+            # An NVIDIA DRM node without amdgpu-style counters: nvidia-smi
+            # is the authoritative reader for it (mixed-vendor combine).
+            if _read_int(device / "vendor") == 0x10DE:
+                saw_nvidia = True
             continue
         card_name = device.parent.name
         cards.append({
@@ -404,6 +682,43 @@ def get_hardware_memory(meminfo_path=None, drm_root=None) -> dict:
             "used_gb": _gb(used_bytes),
             "percent": _pct(used_bytes, total_bytes),
         })
+
+    unified = False
+    injected = (meminfo_path is not None or drm_root is not None
+                or MEMINFO_PATH != _DEFAULT_MEMINFO
+                or DRM_ROOT != _DEFAULT_DRM)
+    if not injected:
+        if sys.platform == "darwin":
+            mac_total, mac_avail = _macos_ram_gb()
+            if mac_total > 0:
+                ram_total, ram_available = mac_total, mac_avail
+            budget = _apple_silicon_gpu_budget_gb(ram_total)
+            if budget > 0:
+                unified = True
+                cards = [{"card": "unified0", "total_gb": budget,
+                          "used_gb": 0.0, "percent": 0.0}]
+        elif sys.platform.startswith("win"):
+            win_total, win_avail = _windows_ram_gb()
+            if win_total > 0:
+                ram_total, ram_available = win_total, win_avail
+            if not cards:
+                cards = (_nvidia_smi_cards() or _rocm_smi_cards()
+                         or _wmi_video_cards())
+        elif not cards or saw_nvidia:
+            known = {c["card"] for c in cards}
+            for card in _nvidia_smi_cards():
+                if card["card"] not in known:
+                    cards.append(card)
+            if not cards:
+                cards = _rocm_smi_cards()
+
+    ram_used = max(0.0, ram_total - ram_available)
+    ram = {
+        "total_gb": round(ram_total, 2),
+        "used_gb": round(ram_used, 2),
+        "available_gb": round(ram_available, 2),
+        "percent": _pct(ram_used, ram_total),
+    }
     vram_total = sum(c["total_gb"] for c in cards)
     vram_used = sum(c["used_gb"] for c in cards)
     vram = {
@@ -424,6 +739,8 @@ def get_hardware_memory(meminfo_path=None, drm_root=None) -> dict:
         "vram_percent": vram["percent"],
         "gpus": cards,
         "available": bool(ram["total_gb"] or vram["total_gb"]),
+        # True on Apple Silicon: the "VRAM" budget is wired system RAM.
+        "unified": unified,
         "time": time.time(),
     }
 
@@ -563,10 +880,12 @@ def configured_local_servers(config) -> list[dict]:
         if not base:
             # A profile that only names a model lives on the config's server.
             base = str(_mapping_get(config, "base_url", "") or "")
-        if not base or not is_local_url(base):
+        provider = provider_hint or _provider_of(name, body)
+        # Pass the provider label through: an explicit local provider keeps a
+        # tunneled / non-loopback GPU endpoint classified as local (ARCH-09).
+        if not base or not is_local_url(base, provider):
             return
         key = normalize_url(base)
-        provider = provider_hint or _provider_of(name, body)
         new_kind = _kind_for(name, provider, base)
         if key not in servers:
             servers[key] = {
@@ -1606,6 +1925,16 @@ def load_server_model(server, model: str = "", config=None, *,
     return result
 
 
+def _unload_skipped(server, model: str, detail: str) -> dict:
+    """The JSON-safe refusal result for a lease-protected unload."""
+    return {"ok": False, "action": "unload", "skipped": True,
+            "server": _mapping_get(server, "name"),
+            "base_url": _mapping_get(server, "base_url", ""),
+            "kind": _mapping_get(server, "kind", ""),
+            "model": model, "method": "none",
+            "detail": detail}
+
+
 def unload_server_model(server, model: str = "", config=None, *,
                         kind: str = "") -> dict:
     """Unload one model (or every resident model) from a local server.
@@ -1616,7 +1945,11 @@ def unload_server_model(server, model: str = "", config=None, *,
     then the optional `unload_cmd`. Returns a JSON-safe result dict.
 
     `kind` overrides the configured kind when a probe already identified the
-    server; leave it empty to use the profile's own classification."""
+    server; leave it empty to use the profile's own classification.
+
+    The unload runs under the lease manager's eviction guard (ARCH-14
+    TOCTOU): the protection check and the HTTP unload are one atomic
+    handshake, so a session cannot acquire the model in between."""
     if kind:
         server = _with_kind(server, kind, config)
     if not model:
@@ -1639,14 +1972,26 @@ def unload_server_model(server, model: str = "", config=None, *,
                     "models": loaded, "results": results,
                     "detail": f"unloaded {sum(1 for r in results if r.get('ok'))}"
                               f" of {len(loaded)} model(s)"}
+    leased_detail = ("model is leased by an active session; refusing "
+                     "to unload")
     if _lease_protected(server, model, config):
-        return {"ok": False, "action": "unload", "skipped": True,
-                "server": _mapping_get(server, "name"),
-                "base_url": _mapping_get(server, "base_url", ""),
-                "kind": _mapping_get(server, "kind", ""),
-                "model": model, "method": "none",
-                "detail": "model is leased by an active session; refusing "
-                          "to unload"}
+        return _unload_skipped(server, model, leased_detail)
+    mgr = None
+    url = ""
+    try:
+        from . import leases
+        url = _target_url(server, config)
+        if not url and isinstance(server, dict):
+            url = normalize_url(str(server.get("base_url") or ""))
+        if url:
+            mgr = leases.default_lease_manager()
+    except Exception:
+        mgr = None
+    if mgr is not None and url:
+        with mgr.eviction_lease(url, model) as allowed:
+            if not allowed:
+                return _unload_skipped(server, model, leased_detail)
+            return _server_action(server, "unload", model, config)
     return _server_action(server, "unload", model, config)
 
 
@@ -1853,27 +2198,26 @@ def evict_other_local_servers(target_provider, config,
             skipped.append(str(state.get("name") or state.get("base_url")))
             continue
         loaded = [str(m) for m in (state.get("loaded_models") or []) if m]
-        # A live session's lease protects its model from auto-evict: report it
-        # as skipped and unload only the unleased residents.
+        # A live session's lease protects its model from auto-evict, and a
+        # server-reported pin protects it too -- the two coexist: a leased
+        # model on the same server must never drag a pinned resident down
+        # with it (ARCH-14). Report both and unload only the rest.
         leased = [m for m in loaded if _lease_protected(state, m, config)]
+        pinned = {str(m) for m in (state.get("pinned_models") or []) if m}
         if leased:
             skipped.append(
                 f"{state.get('name') or state.get('base_url')} "
                 f"(leased: {', '.join(sorted(leased))})")
-            remaining = [m for m in loaded if m not in leased]
-            for model_id in remaining:
-                evicted.append(unload_server_model(state, model_id, config))
-            continue
-        pinned = {str(m) for m in (state.get("pinned_models") or []) if m}
         if pinned:
             # A pin is the user telling every manager, Lemonade's LRU and
             # Pedacito's switch handshake alike, to keep that model resident.
-            # Unload only the unpinned residents and report the kept ones.
             skipped.append(
                 f"{state.get('name') or state.get('base_url')} "
                 f"(pinned: {', '.join(sorted(pinned))})")
+        if leased or pinned:
+            keep = set(leased) | pinned
             for model_id in loaded:
-                if model_id not in pinned:
+                if model_id not in keep:
                     evicted.append(unload_server_model(state, model_id, config))
             continue
         evicted.append(unload_server_model(state, "", config))

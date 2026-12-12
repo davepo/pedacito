@@ -60,9 +60,10 @@ from .types import (
     _READ_STEP_REFETCH,
     EvidenceSpan,
     EvidenceStore,
-    _agent_attr,
     _norm_key,
     sha256_text,
+    LoopServices,
+    _agent_attr,
 )
 
 
@@ -1249,9 +1250,14 @@ def run_gather(agent, task: str, verbose: bool = True,
         print(f"  [scout: gather runs on profile "
               f"'{getattr(agent.cfg, 'scout_profile', '')}']",
               file=sys.stderr)
-    if agent.events is None:
+    # B-05: refresh any framework EventLog / _SessionEventAdapter at the start
+    # of a gather and re-attach the client, so a reused GUI `STATE.agent` never
+    # logs Turn 2+ events under Turn 1's stale session_id — while preserving
+    # custom collector/spy objects injected directly by tests.
+    if agent.events is None or isinstance(
+            agent.events, (events_mod.EventLog, events_mod._SessionEventAdapter)):
         agent.events = events_mod.get(root, agent.cfg)
-        events_mod.attach(agent.client, agent.events)
+    events_mod.attach(agent.client, agent.events)
     if gclient is not agent.client:
         events_mod.attach(gclient, agent.events)
     agent._set_site("gather", gclient)
@@ -1391,7 +1397,7 @@ def run_gather(agent, task: str, verbose: bool = True,
                 "system:memory-lessons", "\n\n" + lesson_notes,
                 reason="anti-pattern lessons",
                 matched=prompt_inspect_mod.memory_ids(lesson_notes))
-        if "skill" in _agent_attr("schema_for", schema_for)(agent.cfg)["properties"]["action"]["enum"]:
+        if "skill" in _svc.schema_for(agent.cfg)["properties"]["action"]["enum"]:
             skill_notes = skills_mod.catalog(root, agent.cfg, task=task)
             if skill_notes:
                 system += "\n\n" + skill_notes
@@ -1415,7 +1421,7 @@ def run_gather(agent, task: str, verbose: bool = True,
                      if getattr(agent.cfg, "allow_mcp", False) else "")
         # Named-server path: only the handful of the servers'
         # tools that match THIS task, each a compact one-line signature.
-        named_notes = _agent_attr("mcp_injection", mcp_injection)(agent.cfg)
+        named_notes = _svc.mcp_injection(agent.cfg)
         mcp_notes = "\n\n".join(x for x in (mcp_notes, named_notes) if x)
         if mcp_notes:
             system += "\n\n" + mcp_notes
@@ -1439,7 +1445,7 @@ def run_gather(agent, task: str, verbose: bool = True,
         prompt_inspect_mod.note_disabled("system:mcp", "lean prompt profile")
         prompt_inspect_mod.note_disabled("system:api", "lean prompt profile")
     if verbose:
-        print(f"  [map: {tier}, ~{_agent_attr('estimate_tokens', estimate_tokens)(repo_map)} tokens, "
+        print(f"  [map: {tier}, ~{_svc.estimate_tokens(repo_map)} tokens, "
               f"{len(agent.index.files)} files]", file=sys.stderr)
     # Orientation that changes per task (git state) or per index (the
     # brief) rides in the first user turn, not the system prompt, so the
@@ -1464,7 +1470,7 @@ def run_gather(agent, task: str, verbose: bool = True,
         # prefix of every step.
         examples = fewshot_block(
             agent._fewshot_shots(FEWSHOT_USER0_READ_LINES),
-            _agent_attr("schema_for", schema_for)(agent.cfg))
+            _svc.schema_for(agent.cfg))
     pinned_section = ""
     if agent.pinned_context:
         pinned_section = ("### Explicitly Pinned Context\n\n"
@@ -1482,6 +1488,14 @@ def run_gather(agent, task: str, verbose: bool = True,
         + f"PROJECT MAP\n\n{repo_map}\n\n" \
         + (examples + "\n\n" if examples else "") \
         + nested_section + f"TASK\n{task}"
+    # E-03: a follow-up turn in the same thread carries the prior turn's
+    # failure ledger as a compact `[Prior turn outcome]` note. It is redacted
+    # upstream and capped at ~800 chars, so it never bloats small-model
+    # prefixes (it only appears on a follow-up after a failed turn).
+    prior_failure = str(getattr(agent.cfg, "_prior_turn_failure", "") or "").strip()
+    if prior_failure:
+        prior_failure = prior_failure[:800]
+        user0 += "\n\n[Prior turn outcome]\n" + prior_failure
     if lead:
         prompt_inspect_mod.note_section(
             "user0:lead", lead + "\n\n", reason="git/index orientation")
@@ -1512,6 +1526,13 @@ def run_gather(agent, task: str, verbose: bool = True,
             "user0:nested-instructions", "no nested instruction files")
     prompt_inspect_mod.note_section("user0:task", f"TASK\n{task}",
                                      reason="user task text")
+    if prior_failure:
+        prompt_inspect_mod.note_section(
+            "user0:prior-outcome", "[Prior turn outcome]\n" + prior_failure,
+            reason="prior turn failure ledger (follow-up context)")
+    else:
+        prompt_inspect_mod.note_disabled(
+            "user0:prior-outcome", "no prior turn failure")
     if safety.has_secret(task) and is_hosted(agent.cfg) \
             and getattr(agent.cfg, "redact_secrets", True):
         print("  [warning: the task text looks like it contains a secret "
@@ -1630,7 +1651,7 @@ def run_gather(agent, task: str, verbose: bool = True,
                                       budget, nudge, verbose, gclient)
 
     step = 0
-    step_schema = _agent_attr("schema_for", schema_for)(agent.cfg)
+    step_schema = _svc.schema_for(agent.cfg)
     done_confirmed = False   # one-shot "are you really done?" after a truncated reply
     step_recoveries = 0      # re-asks after a step died at the output cap
     duplicate_reads = 0      # consecutive reads that added no new lines
@@ -1741,7 +1762,7 @@ def run_gather(agent, task: str, verbose: bool = True,
             payload["pattern"] = plan.get("pattern", "")
             detail = str(payload["pattern"])
         try:
-            obs = _agent_attr("dispatch", dispatch)(agent.index, agent.cfg, payload,
+            obs = _svc.dispatch(agent.index, agent.cfg, payload,
                            client=agent.client)
         except Exception as e:
             obs = (f"ERROR: {act} failed ({type(e).__name__}): "
@@ -2452,18 +2473,21 @@ def run_gather(agent, task: str, verbose: bool = True,
                                 args={k: v for k, v in stepjson.items()
                                       if v not in ("", 0, None)
                                       and k != "reasoning"})
-                if not hk.denied and action == "run":
+                if not hk.denied and action in ("run", "run_test"):
+                    # ARCH-19: `run_test` runs the same pre_run/post_run hooks
+                    # as `run` (a test subprocess is a command execution).
                     hk = agent._hook("pre_run", command=str(
                         stepjson.get("command", "")))
                 if hk.denied:
                     obs = (f"ERROR: `{action}` was blocked by a pre_tool "
                            f"hook: {hk.message}")
                 else:
-                    obs = _agent_attr("dispatch", dispatch)(agent.index, agent.cfg, stepjson,
+                    obs = _svc.dispatch(agent.index, agent.cfg, stepjson,
                                    client=agent.client)
-                    post = agent._hook("post_run" if action == "run"
-                                      else "post_tool", action=action,
-                                      ok=not obs.startswith("ERROR"))
+                    post = agent._hook("post_run"
+                                       if action in ("run", "run_test")
+                                       else "post_tool", action=action,
+                                       ok=not obs.startswith("ERROR"))
                     if post.context and not obs.startswith("ERROR"):
                         obs += f"\n[hook output: {post.context}]"
                 if (action in ("run", "run_test", "screenshot", "browser")
@@ -2878,6 +2902,13 @@ def compute_unread(agent, task: str) -> list[str]:
     wanted = agent._task_file_targets(task)
     if not wanted:
         return []
+    # Never nudge the model to "read files your task will change" when the task
+    # explicitly forbids editing that file (e.g. "Never edit test_calc.py").
+    try:
+        from ..verify import deny_paths_from_task
+        denied = [_norm_key(d) for d in (deny_paths_from_task(task or "") or ())]
+    except Exception:
+        denied = []
     matched: dict[str, str] = {}          # normalised rel -> canonical rel
     for rel in agent.index.files:
         r = _norm_key(rel)
@@ -2886,6 +2917,18 @@ def compute_unread(agent, task: str) -> list[str]:
                 matched[r] = rel
     if not matched:
         return []
+    # When the task names at least one editable target alongside explicitly
+    # forbidden files ("Fix calc.py; never edit test_calc.py"), drop the
+    # forbidden files from unread must-reads so gather doesn't tell the model
+    # it "will change" a forbidden file. Preserve legacy fallback when the task
+    # only mentions a forbidden file with no other file targets.
+    if denied:
+        non_denied = {
+            r: rel for r, rel in matched.items()
+            if not any(file_token_match(r, d) for d in denied)
+        }
+        if non_denied:
+            matched = non_denied
     missing = []
     for low, rel in sorted(matched.items()):
         if agent._read_spans.get(low):
@@ -2951,7 +2994,7 @@ def post_gather_prefetch(agent, task, messages, gathered, spans, nudge,
     stepjson = {"action": "read", "file": rel, "start": start,
                 "end": end, "reasoning": "prefetch"}
     try:
-        obs = _agent_attr("dispatch", dispatch)(agent.index, agent.cfg, stepjson, client=agent.client)
+        obs = _svc.dispatch(agent.index, agent.cfg, stepjson, client=agent.client)
     except Exception:
         return False
     obs = safety.frame("read", obs, agent.cfg)
@@ -3036,7 +3079,7 @@ def prefetch_step0(agent, task: str, messages: list, gathered: list,
         stepjson = {"action": "read", "file": rel, "start": start,
                     "end": end, "reasoning": "prefetch"}
         try:
-            obs = _agent_attr("dispatch", dispatch)(agent.index, agent.cfg, stepjson,
+            obs = _svc.dispatch(agent.index, agent.cfg, stepjson,
                            client=agent.client)
         except Exception:
             continue
@@ -3063,3 +3106,13 @@ def prefetch_step0(agent, task: str, messages: list, gathered: list,
         prefetched += 1
     agent._unread_files = agent._compute_unread(agent._targets_text)
     return budget
+
+
+# ARCH-24: explicit LoopServices DI (replaces the scattered
+# _loop_attr/_agent_attr sys.modules lookups).
+_svc = LoopServices()
+_svc.register("dispatch", dispatch, agent=True)
+_svc.register("estimate_tokens", estimate_tokens, agent=True)
+_svc.register("mcp_injection", mcp_injection, agent=True)
+_svc.register("schema_for", schema_for, agent=True)
+

@@ -372,6 +372,20 @@ def _mcp_server_test(q, body):
         return 400, {"ok": False, "detail": str(e)}
     return 200, {"ok": True, **result}
 
+
+@get("/api/mcp/recipes")
+def _mcp_recipes(q, body=None):
+    """Curated offline MCP recipes (no network, no plaintext tokens)."""
+    return 200, {"ok": True, **settings_api.mcp_recipes_payload()}
+
+
+@post("/api/mcp/recipes/add")
+def _mcp_recipe_add(q, body):
+    try:
+        return 200, {"ok": True, **settings_api.add_mcp_recipe(body)}
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
 @post("/api/thinking")
 def _thinking(q, body):
     """Set the active session tab's thinking_level (without persisting by default).
@@ -625,7 +639,10 @@ def _profile_switch(q, body):
 
 @post("/api/index")
 def _index(q, body):
-    summarise = bool(body.get("summarise", True))
+    # WP-9004 (E-04): Quick Index (structural, no model calls) is the DEFAULT.
+    # AI summaries cost one model call per eligible unit + per file, so they
+    # are an explicit opt-in (`summarise: true`), never the silent default.
+    summarise = bool(body.get("summarise", False))
     # A workspace with 0 indexable files is indexed synchronously: a valid
     # empty index is written and the project marked indexed, answered 200 with
     # a clear status. The old background job died silently on the empty case
@@ -649,7 +666,7 @@ def _reload_after_settings() -> dict:
         return {"reloaded": False}
     job = jobs.spawn("project", "applying settings",
                      lambda j: jobs.open_project(str(root), profile,
-                                                 announce=False))
+                                                 announce=False, job=j))
     return {"reloaded": bool(job),
             "reload_pending": job is None}
 
@@ -680,6 +697,12 @@ post("/api/settings/setup")(_settings_write(
     lambda b: settings_api.create_user_config(
         str(b.get("base_url", "")).strip(), str(b.get("model", "")).strip(),
         b.get("vram_gb"))))
+
+post("/api/settings/setup-hosted")(_settings_write(
+    lambda b: settings_api.create_hosted_config(
+        str(b.get("base_url", "")).strip(), str(b.get("model", "")).strip(),
+        str(b.get("provider", "")).strip(), str(b.get("api_key_env", "")).strip(),
+        str(b.get("api_key_ref", "")).strip())))
 
 post("/api/settings/trust")(_settings_write(
     lambda b: settings_api.trust_project_config()))
@@ -1005,3 +1028,37 @@ def _provider_refresh(q, body):
     """Force-refresh the cached models.dev provider catalog (model_catalog.json)."""
     res = settings_api.refresh_provider_catalog(body or {})
     return (200 if res.get("ok") else 502), res
+
+
+@get("/api/settings/credentials")
+def _credentials_get(q, body=None):
+    """List named credential slots (Keyring / Env / Missing); no secrets."""
+    return 200, settings_api.credentials_payload()
+
+
+@post("/api/settings/credentials")
+def _credentials_save(q, body):
+    """Store or rotate a named credential in the OS keyring (or as api_key_env).
+    A plaintext api_key is never written, and the project target is refused."""
+    try:
+        return 200, settings_api.save_credential(body or {})
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+
+@post("/api/settings/credentials/delete")
+def _credentials_delete(q, body):
+    """Delete a named credential's keyring secret and [credentials.<id>] table."""
+    try:
+        return 200, settings_api.delete_credential(body or {})
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+
+@post("/api/settings/credentials/test")
+def _credentials_test(q, body):
+    """Resolve a credential and, with a base_url, verify it live. No secret."""
+    try:
+        return 200, settings_api.test_credential(body or {})
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}

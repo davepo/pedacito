@@ -188,7 +188,10 @@ def test_high_contrast_borders_stay_visible(name):
 
 @pytest.mark.parametrize("name", HC_THEMES)
 def test_high_contrast_css_block_mirrors_the_engine_palette(name):
-    css = (STATIC / "app.css").read_text(encoding="utf-8")
+    css = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in ([STATIC / "app.css"] + sorted((STATIC / "styles").glob("*.css")))
+    )
     block = re.search(r'html\[data-theme="%s"\] \{(.*?)\n\}' % name, css, re.S)
     assert block, name
     props = dict(re.findall(r"--([a-z0-9-]+):\s*(#[0-9a-fA-F]{6})",

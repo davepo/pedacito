@@ -46,7 +46,6 @@ Design notes:
 from __future__ import annotations
 
 import json
-import queue
 import re
 import sys
 import threading
@@ -93,7 +92,7 @@ class _Prompt:
     """One in-flight ``session/prompt`` request."""
 
     __slots__ = ("jsonrpc_id", "session_id", "rpc_id", "event", "frame",
-                 "streamed", "task", "last_result_before")
+                 "streamed", "streamed_text", "task", "last_result_before")
 
     def __init__(self, jsonrpc_id: Any, session_id: str, rpc_id: str):
         self.jsonrpc_id = jsonrpc_id
@@ -102,6 +101,7 @@ class _Prompt:
         self.event = threading.Event()
         self.frame: Optional[dict] = None
         self.streamed = False
+        self.streamed_text = ""
         self.task = ""
         self.last_result_before = None
 
@@ -121,22 +121,6 @@ class AcpOut(rpc.RpcOut):
 
     def emit(self, obj: dict) -> None:  # noqa: D401 - interface method
         self._bridge._on_frame(obj)
-
-
-class _QueueInput:
-    """A queue-backed ``stdin`` stand-in for ``RpcServer.serve()``."""
-
-    def __init__(self):
-        self._q: "queue.Queue[str]" = queue.Queue()
-
-    def feed(self, obj: dict) -> None:
-        self._q.put(json.dumps(obj, ensure_ascii=False) + "\n")
-
-    def close(self) -> None:
-        self._q.put("")
-
-    def readline(self) -> str:  # noqa: D401 - file protocol
-        return self._q.get()
 
 
 class AcpServer:
@@ -168,8 +152,6 @@ class AcpServer:
         self._set_execution_mode = set_execution_mode
         self._on_images = on_images
 
-        self._rpc_in = _QueueInput()
-        server.bind_input(self._rpc_in)
         self.out = AcpOut(self, self._out)
         server.out = self.out
 
@@ -184,7 +166,7 @@ class AcpServer:
         self._perm_seq = 0
         self._req_seq = 0
         self._watchers: list[threading.Thread] = []
-        self._rpc_thread: Optional[threading.Thread] = None
+        self._prev_permission_hook = None
         self._initialized = False
 
     # ------------------------------------------------------------------ #
@@ -408,11 +390,12 @@ class AcpServer:
         except Exception:
             log = None
         ctx.event_bus = events_mod.SessionEventBus(sid, sink=log)
-        approval = str(getattr(cfg, "approval_policy", "ask") or "ask").lower()
-        ctx.permission_broker = security.SessionPermissionBroker(
-            sid, approval_policy=approval,
-            cancel_event=ctx.cancel_event, event_bus=ctx.event_bus,
-            interactive=approval != "never")
+        # WP-9009: the ACP bridge routes gated tool calls through the RPC
+        # permission broker (`server._permission_request`), which ACP translates
+        # into `session/request_permission`. The session must NOT carry its own
+        # `SessionPermissionBroker` here -- `security.request_permission` checks
+        # `current_session().permission_broker` FIRST, so a broker on this
+        # context would swallow every prompt and never reach the RPC broker.
         if cfg is not None:
             ctx.policy = policy_mod.PolicyEngine(
                 cfg, root=root, event_bus=ctx.event_bus,
@@ -719,6 +702,11 @@ class AcpServer:
                 raise AcpError(-32602, str(exc)) from exc
             except OSError as exc:
                 raise AcpError(-32602, f"cannot read {target!r}: {exc}") from exc
+            if security.is_sensitive_path(path):
+                # ARCH-07: a resolved (symlink-followed) sensitive file must
+                # never be embedded in a prompt, even via @mention.
+                raise AcpError(-32602,
+                               f"refusing to read sensitive file: {target}")
             if not path.is_file():
                 raise AcpError(-32602, f"resource not found: {target}")
             try:
@@ -733,6 +721,9 @@ class AcpServer:
                 rel = path.relative_to(root).as_posix()
             except (security.SecurityError, OSError, ValueError) as exc:
                 raise AcpError(-32602, str(exc)) from exc
+            if security.is_sensitive_path(path):
+                raise AcpError(-32602,
+                               f"refusing to read sensitive file: {target}")
             body = embedded
         body = body[:MAX_RESOURCE_CHARS]
         try:
@@ -819,8 +810,17 @@ class AcpServer:
                 "events": True,
             },
         }
+        # WP-9009 (ARCH-21): bind the session context while the task is launched
+        # so the RPC worker thread (spawned via `spawn_thread_with_context`)
+        # inherits the correct SessionContext -- `set_mode`/policy/taint/scoping
+        # then resolve against THIS session, never a sibling or the process.
+        ctx = session.get("ctx") or session.get("session_ctx")
         try:
-            frame = self.server.dispatch(msg)
+            if ctx is not None:
+                with session_ctx.use_session(ctx):
+                    frame = self.server.dispatch(msg)
+            else:
+                frame = self.server.dispatch(msg)
         except Exception as exc:           # dispatcher bug != dead session
             frame = {"kind": "rpc_response", "ok": False,
                      "error": f"internal error: {exc!r}"}
@@ -881,13 +881,19 @@ class AcpServer:
         result = frame.get("result") if isinstance(frame.get("result"),
                                                    dict) else {}
         reply = ""
-        if stop == "end_turn" and not prompt.streamed:
-            reply = str(result.get("reply") or "")
-            if reply:
-                self._session_update(prompt.session_id, {
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": reply},
-                })
+        if stop == "end_turn":
+            if prompt.streamed:
+                # WP-9009: the reply already went out as `agent_message_chunk`
+                # deltas; persist the ACCUMULATED text so the SessionStore keeps
+                # the full assistant turn instead of an empty one.
+                reply = str(getattr(prompt, "streamed_text", "") or "")
+            else:
+                reply = str(result.get("reply") or "")
+                if reply:
+                    self._session_update(prompt.session_id, {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": reply},
+                    })
         payload: dict = {"stopReason": stop}
         self._persist_acp_turn(prompt, prompt.task or "", reply)
         if stop == "end_turn":
@@ -972,6 +978,7 @@ class AcpServer:
         if content:
             if prompt is not None:
                 prompt.streamed = True
+                prompt.streamed_text += content
             self._session_update(sid, {
                 "sessionUpdate": "agent_message_chunk",
                 "content": {"type": "text", "text": content},
@@ -1051,6 +1058,21 @@ class AcpServer:
             elif current == "plan":
                 cfg.permission_mode = str(
                     getattr(cfg, "_permission_mode_before_plan", "") or "ask")
+        # WP-9009: the session's PolicyEngine cached its `mode` at construction,
+        # so flipping `cfg.permission_mode` alone left `ctx.policy` stale (a
+        # "plan" ceiling the policy still read as "ask"). Rebind it so the
+        # permission ceiling and the config stay in lockstep.
+        ctx = session.get("ctx")
+        if cfg is not None and ctx is not None:
+            try:
+                from . import policy as policy_mod
+                rebuilt = policy_mod.PolicyEngine(
+                    cfg, root=ctx.root, event_bus=ctx.event_bus,
+                    budget_ledger=ctx.budget_ledger)
+                ctx.policy = rebuilt
+                session["policy"] = rebuilt
+            except Exception:
+                pass
         permission_mode = str(getattr(cfg, "permission_mode", "ask") or "ask")
         self._session_update(session["id"], {
             "sessionUpdate": "current_mode_update",
@@ -1263,16 +1285,32 @@ class AcpServer:
             return
         self.handle(msg)
 
+    @staticmethod
+    def _read_line(stream) -> str:
+        """Read one input line with a hard size bound (a bounded `readline`),
+        so an oversized frame is refused before it is buffered whole in RAM."""
+        try:
+            return stream.readline(rpc.MAX_LINE + 1)
+        except TypeError:                     # queue-backed test input
+            return stream.readline()
+
     def serve(self) -> int:
         """Read ACP messages until stdin EOF, then drain and exit 0."""
-        self._rpc_thread = threading.Thread(
-            target=self._rpc_loop, daemon=True, name="pedacito-acp-rpc")
-        self._rpc_thread.start()
-        self.server.wait_ready(5.0)          # hook installed before any prompt
+        # WP-9009 (ARCH-21): install the RPC permission broker hook directly
+        # (the RPC `serve()` read loop was never fed by the ACP bridge and is
+        # now gone) so gated tool calls route through `_ask_permission`.
+        self._prev_permission_hook = security.permission_handler()
+        security.install_permission_hook(self.server._permission_request)
+        security.set_active_grant_providers(
+            external_write_roots=self.server.active_external_write_roots,
+            local_service_ports=self.server.active_local_service_ports,
+        )
+        self.server._set_active(None)
+        self.server._ready.set()
         try:
             while True:
                 try:
-                    line = self._in.readline()
+                    line = self._read_line(self._in)
                 except (EOFError, KeyboardInterrupt, ValueError, OSError):
                     break
                 if line == "":
@@ -1282,25 +1320,16 @@ class AcpServer:
             self._shutdown()
         return 0
 
-    def _rpc_loop(self) -> None:
-        try:
-            self.server.serve()
-        except Exception as exc:           # a broken loop must not hang EOF
-            try:
-                print(f"[acp:rpc-loop] {exc!r}", file=sys.stderr)
-            except (ValueError, OSError):
-                pass
-
     def _shutdown(self) -> None:
-        """EOF: stop the RPC reader, let terminal frames flush, close stdout."""
-        self._rpc_in.close()
-        if self._rpc_thread is not None:
-            self._rpc_thread.join(timeout=rpc.EOF_JOIN_GRACE + 5.0)
+        """EOF: restore the permission hook, close every session context and
+        watcher, let terminal frames flush, and close stdout."""
+        if security.permission_handler() == self.server._permission_request:
+            security.install_permission_hook(self._prev_permission_hook)
         with self._lock:
             watchers = list(self._watchers)
-        # The RPC thread waited for the active worker and emitted its terminal
-        # frame, so the watcher resolves on its own; give it a bounded grace
-        # first, then force-answer anything still wedged so the process exits.
+        # The worker already emitted its terminal frame; give each watcher a
+        # bounded grace first, then force-answer anything still wedged so the
+        # process exits.
         for watcher in watchers:
             watcher.join(timeout=5.0)
         with self._lock:
@@ -1313,6 +1342,21 @@ class AcpServer:
         with self._lock:
             self._prompts.clear()
             self._pending_perms.clear()
+        # WP-9009: close every SessionContext so resources (event buses, MCP/LSP
+        # sessions, worktrees) are torn down deterministically at EOF instead of
+        # leaking until process exit.
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for session in sessions:
+            ctx = session.get("ctx")
+            if ctx is not None:
+                close = getattr(ctx, "close", None)
+                if callable(close):
+                    try:
+                        close("acp shutdown")
+                    except (OSError, RuntimeError, ValueError):
+                        pass
         with self._write_lock:
             self._closed = True
         self.out.close()

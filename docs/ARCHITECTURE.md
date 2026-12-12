@@ -1698,6 +1698,100 @@ field. It is imported inside the GUI routes, so `import pedacito` and
 `faster_whisper` only inside transcription, and `pedacito[voice]` is never loaded by
 the core. Both are checked by `tests/test_v080_release_hygiene.py`.
 
+## v0.9.0 architecture
+
+Version 0.9.0 is a structural-decomposition and hardening release (WP-9001 through
+WP-9023). The headline changes are package splits, a shared data/DI layer, and a
+pure-static modular GUI, all behavior-preserving.
+
+### Package splits: `verify/` and `personas/`
+
+- **`pedacito/verify/`** replaces the former single-module `pedacito.verify`.
+  `__init__.py` is a 100% backwards-compatible facade that re-exports every public
+  and private symbol, and the entry points (`check`, `score_candidate`,
+  `parse_verdict`, `validate_structured_reply`) live on the package so
+  `monkeypatch.setattr(verify, ...)` call sites keep working. The work is split into
+  `common.py` (shared finding/span plumbing), `frontend.py` (browser/UI checks),
+  `desktop.py` (PySide6 shell checks) and `requirements.py` (environment/dependency
+  checks).
+- **`pedacito/personas/`** replaces the former single-module `pedacito.personas`.
+  `roles.py` keeps the declarative, capability-narrowing `AgentPersona` roles
+  (`planner`, `builder`, `reviewer`, `tester`, `documenter`, `creator`) parsed with a
+  pure-stdlib YAML subset. `packs.py` adds data-driven, strictly stylistic Persona
+  Packs: 5 built-in EN/ES archetypes (`the_captain`, `the_maverick`, `the_fixer`,
+  `the_atelier`, `the_alchemist`) from `pedacito/data/personas/*.json`, plus
+  user packs from `~/.config/pedacito/personas/`. Packs are bound to `<40`-token
+  nudges and can never alter permissions, sandbox or verification.
+
+### Shared data, storage and edit layers
+
+- **`pedacito/sqlite_store.py`** centralizes SQLite hygiene (`SQLiteStore`,
+  `connect`, `write_transaction`): `busy_timeout` before `journal_mode=WAL`,
+  `foreign_keys`/`secure_delete` on writable stores, `mode=ro` read-only opens, and
+  `BEGIN IMMEDIATE` write transactions. `IndexStore` and `SessionStore` both share it.
+- **`pedacito/recovery_store.py`** holds the content-addressed `RecoveryStore` that
+  backs checkpoint GC and journal rollback, so a recovered run can never be garbage
+  collected out from under the replayer.
+- **`pedacito/edits/guards.py`** shares the edit guards across every edit entry point
+  (the ordinary/incremental answer path, `edits.commit_batch`, and `edits.structured`):
+  negative file-scope refusal and git merge-conflict refusal.
+- **`pedacito/arch_defaults.py` + `pedacito/data/arch_library.json`** make the
+  base-architecture library data, not code. The JSON is schema-validated at import and
+  merged with optional `~/.config/pedacito/arch_overrides.{json,toml}`, so a Qwen/Gemma
+  family ships its recommended sampler, window, specialty tags and KV geometry without
+  an import cycle.
+- **`pedacito/net.py`** is the shared IP-pinned SSRF-safe HTTP layer (`webfetch`, MCP's
+  HTTP session and `mcp_oauth`), so the SSRF guard cannot drift between sinks.
+
+### Interleaved engine and explicit runtime state
+
+- **`LLMClient.chat_turn()`** is the single native tool-calling turn for the
+  interleaved loop (ARCH-08/16). It routes through the same transports as `chat()` —
+  strict `RunBudget` reservation, pre-send cancel checks, secret guards, prompt-cache
+  markers and live streaming telemetry — and returns a normalized dict
+  (`content`, `tool_calls`, `usage`, `finish_reason`).
+- **`pedacito/loop/types.py`** introduces `TaskRunContext` (the explicit per-run
+  runtime blackboard, replacing the mutable `cfg._*` alias soup) and `LoopServices`
+  (an explicit dependency-injection container that replaces the scattered
+  `_loop_attr`/`_agent_attr` reflection lookups). `detach_task_context` gives a child
+  `copy.copy(cfg)` a fresh, non-aliased blackboard.
+
+### Grounding, RLM composition and evolution
+
+- **`pedacito/grounding_gate.py`** is the source-grounded material-hallucination gate
+  (WP-9019): deterministic Stage-1 extraction of file/line/symbol claims verified
+  against the index and disk, plus an opt-in strict-JSON judge that can only add
+  findings. It blocks auto-acceptance of fabricated files, false test-pass claims and
+  inverted conclusions across `ask`/`explain`, audit, review, campaign handoffs and
+  eval rows.
+- **`pedacito/rlm_exec.py`** is the bounded, local-only, read-only RLM composition
+  engine (WP-9020): recursive sub-LM programs with hard caps on depth, call count,
+  tokens, cost and fan-out, never routed to a hosted model, with every sub-query
+  redacted and taint-tagged as untrusted data.
+- **`pedacito/evolve.py`** powers `pdc evolve` (WP-9021): copy-and-adapt one harness
+  mechanism at a time in isolated worktrees, archive to `.pedacito/evolve/<run_id>/`,
+  and promote only on a `min_delta` noise-margin gate. `LOCKED_SECURITY_PATHS` and
+  `is_evolution_allowed_path` hard-block security/sandbox/policy/secret/taint/recovery/
+  auth files and `.git`/`.github`.
+
+### Pure-static modular GUI
+
+The browser GUI is pure static ES modules with zero Node/bundler/CDN. Native view
+modules live in `pedacito/gui/static/views/` (`agents`, `artifacts`, `benchmarks`,
+`campaign`, `chat`, `dialogs`, `file_viewer`, `help`, `index_scope`, `markdown`,
+`palette`, `permission`, `plan`, `review`, `runner_drawer`, `security`, `sessions`,
+`settings_mcp`, `settings_providers`, `themes`, `trace`, `workspace`), styled by
+`pedacito/gui/static/styles/{themes,workspace,components}.css`, and precached by
+`sw.js`. The PySide6 desktop shell reuses the same views over a local CORS/Wayland-
+fixed server.
+
+### Black-box dogfood runner
+
+`scripts/dogfood_smoke.py` executes the black-box user journeys `DJ-01`–`DJ-10` from
+`tests/dogfood/DOGFOOD_JOURNEYS.md` at $0 LLM spend: Tier A is the deterministic
+CLI/TUI/core tier and Tier C is the live GUI + headless Chromium tier. Tier B
+(`DJ-11`–`DJ-15`) stays a human/agent live-model friction playbook.
+
 ## Known limits
 
 These are the real boundaries. Missing harness features are not on this list:

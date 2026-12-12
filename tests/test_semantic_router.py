@@ -112,6 +112,8 @@ def _install_fake_model2vec(monkeypatch):
     module.StaticModel = _FakeStaticModel
     monkeypatch.setitem(sys.modules, "model2vec", module)
     monkeypatch.setattr(semantic_router, "router_available", lambda: True)
+    monkeypatch.setattr(Model2VecSemanticRouter, "_resolve_model_path",
+                        lambda self: self.model_name)
 
 
 def _router():

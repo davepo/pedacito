@@ -283,7 +283,10 @@ def test_list_mcp_tools_descriptors():
 def test_list_mcp_tools_caches_per_session():
     cfg = _named_cfg()
     first = mcp.list_mcp_tools(cfg)
-    assert "fake" in mcp._NAMED_TOOLS            # cached for the session
+    assert any(
+        (k[1] == "fake" if isinstance(k, tuple) else k == "fake")
+        for k in mcp._NAMED_TOOLS
+    )            # cached for the session (WP-9009: root-scoped tuple key)
     second = mcp.list_mcp_tools(cfg)
     assert second == first
 

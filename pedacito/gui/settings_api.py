@@ -249,17 +249,26 @@ def payload() -> dict:
             cfg = STATE.global_config()
         except Exception:
             cfg = None
+    from .. import personas as personas_mod
+
+    eff_cfg = cfg if cfg is not None else config_mod.Config()
+    lang = i18n.detect_lang(None, eff_cfg)
+    pack_id = personas_mod.effective_pack_id(eff_cfg)
+    persona_packs = personas_mod.list_persona_packs(lang=lang)
+    persona_labels = personas_mod.persona_labels_map(eff_cfg, lang=lang)
     out = {
         "schema": settings.schema(),
         # Universal settings must always carry a concrete effective value:
         # the open project's resolved one when there is a config, else the
         # built-in `Config()` defaults (a GUI session can start without a
         # project open, and the user file may not exist yet).
-        "resolved": settings.resolved(cfg if cfg is not None
-                                      else config_mod.Config()),
+        "resolved": settings.resolved(eff_cfg),
         "active_profile": cfg.active_profile if cfg is not None else "",
-        "picard_mode": (bool(getattr(cfg, "picard_mode", False))
-                        if cfg is not None else False),
+        "persona_pack": pack_id,
+        "persona_packs": persona_packs,
+        "persona_labels": persona_labels,
+        "picard_mode": bool(getattr(eff_cfg, "picard_mode", False)
+                            or pack_id == "the_captain"),
         "show_update_reminder": (bool(getattr(cfg, "show_update_reminder", True))
                                  if cfg is not None else True),
         "tiers": list(config_mod.PRESET_TIERS),
@@ -308,26 +317,55 @@ def _changes_clean(changes: dict) -> dict:
 
 def apply_changes(which: str, profile: str | None, changes: dict,
                   removes: list[str]) -> dict:
+    from .. import personas as personas_mod
+
     path = config_path(which)
     text = _read_text(path)
     if not text and not path.exists() and which == "user":
         raise ConfigError("No user config file yet. Use \u201cCreate config\u201d "
                           "first.")
-    new = settings.set_values(text, _changes_clean(changes), removes,
+    cleaned = _changes_clean(changes)
+    if not profile:
+        if "persona_pack" in cleaned:
+            try:
+                pack_val = personas_mod.validate_persona_pack_id(
+                    cleaned["persona_pack"], allow_default=True)
+                if pack_val != personas_mod.DEFAULT_PACK_ID:
+                    personas_mod.load_persona_pack(pack_val)
+            except personas_mod.PersonaPackError as exc:
+                raise ConfigError(str(exc)) from exc
+            cleaned["persona_pack"] = pack_val
+            if "picard_mode" not in cleaned:
+                cleaned["picard_mode"] = (pack_val == "the_captain")
+        elif "picard_mode" in cleaned:
+            cleaned["persona_pack"] = (
+                "the_captain" if bool(cleaned["picard_mode"]) else "default"
+            )
+    new = settings.set_values(text, cleaned, removes,
                               profile=profile or None)
     write_config(path, new)
-    if which == "user" and not profile and "gui_high_contrast" in changes:
-        themes_mod.set_high_contrast(bool(changes["gui_high_contrast"]))
+    if which == "user" and not profile and "gui_high_contrast" in cleaned:
+        themes_mod.set_high_contrast(bool(cleaned["gui_high_contrast"]))
     with STATE.lock:
         STATE._user_cfg_stamp = None
         STATE._user_raw_prefs = None
         STATE._global_cfg_stamp = None
         if STATE.cfg is not None and not profile:
             for k in ("picard_mode", "show_update_reminder", "gui_high_contrast"):
-                if k in changes:
-                    setattr(STATE.cfg, k, bool(changes[k]))
+                if k in cleaned:
+                    setattr(STATE.cfg, k, bool(cleaned[k]))
                 elif k in removes:
                     setattr(STATE.cfg, k, getattr(config_mod.Config(), k))
+            if "persona_pack" in cleaned:
+                STATE.cfg.persona_pack = str(cleaned["persona_pack"])
+                STATE.cfg.sources = dict(getattr(STATE.cfg, "sources", {}) or {})
+                STATE.cfg.sources["persona_pack"] = "user config"
+                if "picard_mode" not in cleaned:
+                    STATE.cfg.picard_mode = (STATE.cfg.persona_pack == "the_captain")
+            elif "persona_pack" in removes:
+                STATE.cfg.persona_pack = config_mod.Config().persona_pack
+                if "picard_mode" not in cleaned:
+                    STATE.cfg.picard_mode = False
     return payload()
 
 
@@ -427,6 +465,43 @@ def create_user_config(base_url: str, model: str, vram_gb) -> dict:
     except (TypeError, ValueError):
         raise ConfigError("vram_gb must be a whole number of gigabytes.")
     write_config(USER_CONFIG, settings.new_user_config(base_url, model, vram))
+    return payload()
+
+
+def create_hosted_config(base_url: str, model: str, provider: str,
+                         api_key_env: str = "", api_key_ref: str = "") -> dict:
+    """GUI first-run Hosted Provider onboarding (GUI-01): write a hosted
+    ``[profiles.default]`` WITHOUT ``vram_gb``, pointing at ``api_key_env`` or
+    a named credential slot. A plaintext key is never written."""
+    if USER_CONFIG.exists():
+        raise ConfigError(f"{USER_CONFIG} already exists.")
+    if not base_url or not model:
+        raise ConfigError("Give the provider base URL and the model name.")
+    sample = (
+        '[profiles.default]\n'
+        '# The fallback profile. Replace these with your server and model.\n'
+        'base_url = "http://localhost:1234/v1"\n'
+        'model    = "google/gemma-3-27b"\n'
+    )
+    lines = [
+        "[profiles.default]",
+        f"base_url = {config_editor.literal(base_url)}",
+        f"model    = {config_editor.literal(model)}",
+        'tier     = "hosted"',
+    ]
+    if provider:
+        lines.append(f"provider = {config_editor.literal(provider)}")
+    if api_key_env:
+        lines.append(f"api_key_env = {config_editor.literal(api_key_env)}")
+    elif api_key_ref:
+        lines.append(f"api_key_ref = {config_editor.literal(api_key_ref)}")
+    text = config_mod.TEMPLATE
+    if sample in text:
+        text = text.replace(sample, "\n".join(lines) + "\n", 1)
+        text = text.replace('# default_profile = ""', 'default_profile = "default"', 1)
+    else:
+        text = "\n".join(lines) + "\n"
+    write_config(USER_CONFIG, text)
     return payload()
 
 
@@ -1149,6 +1224,75 @@ def test_mcp_server(body: dict) -> dict:
     return mcp.probe_named_server(name, raw, budget=5.0)
 
 
+def _curated_mcp_recipes() -> dict[str, dict]:
+    """Curated offline MCP recipes shared with `pedacito.cli.cmd_tools`."""
+    from ..cli.cmd_tools import MCP_RECIPES
+    return MCP_RECIPES
+
+
+def mcp_recipes_payload() -> dict:
+    """List curated offline MCP recipes (never includes secrets)."""
+    recipes = _curated_mcp_recipes()
+    out = []
+    for name, recipe in recipes.items():
+        env_keys = list((recipe.get("env") or {}).keys())
+        out.append({
+            "name": name,
+            "label": str(recipe.get("label") or name),
+            "command": str(recipe.get("command") or ""),
+            "args": [str(a) for a in (recipe.get("args") or ())],
+            "env": env_keys,
+            "trusted": False,
+        })
+    return {"recipes": out}
+
+
+def add_mcp_recipe(body: dict) -> dict:
+    """Add one curated offline MCP recipe to user (or trusted project) config.
+
+    Strictly enforces `trusted = false` and blank env placeholders (never
+    accepts or writes plaintext secrets).
+    """
+    from .. import mcp
+    body = body or {}
+    name = str(body.get("name") or body.get("recipe") or "").strip()
+    recipes = _curated_mcp_recipes()
+    if not name or name not in recipes:
+        raise ConfigError(
+            f"Unknown MCP recipe {name!r}. Available: {', '.join(recipes)}")
+    recipe = recipes[name]
+    path, which = _mcp_write_target(body)
+    text = _read_config_text(path)
+    existing = _mcp_specs(path)
+    if name in existing and not bool(body.get("force")):
+        raise ConfigError(
+            f"MCP server '{name}' already exists in {path}; remove it first "
+            "or pass force=true to replace it.")
+    # Always blank env placeholders and trusted = False (never plaintext secrets).
+    env_placeholders = {str(k): "" for k in (recipe.get("env") or {}).keys()}
+    spec = {
+        "command": str(recipe["command"]),
+        "args": [str(a) for a in (recipe.get("args") or ())],
+        "env": env_placeholders,
+        "enabled": True,
+        "trusted": False,
+    }
+    new = config_editor.upsert_mcp_server(text, name, spec)
+    write_config(path, new)
+    if which == "project":
+        config_mod.trust_project(path)
+    mcp.forget_server(name)
+    with STATE.lock:
+        keep = STATE.profile_request or None
+    reload_state_config(profile=keep)
+    out = mcp_servers_payload()
+    out["added"] = name
+    out["path"] = str(path)
+    out["env_keys"] = sorted(env_placeholders)
+    out["trusted"] = False
+    return out
+
+
 # --- Auto-Tune Universal Settings -----------------------------------------------
 
 # The wizard answers are closed vocabularies; anything else is refused.
@@ -1782,6 +1926,14 @@ def add_provider_preset(body: dict) -> dict:
     elif api_key_env:
         values["api_key_env"] = api_key_env
     which = "project" if str(body.get("file") or "user") == "project" else "user"
+    # SEC-02: a plaintext API key (or a named credential) must never be written
+    # into a repository's .pedacito.toml. Refuse the project target outright.
+    if api_key and which == "project":
+        raise ConfigError(
+            "API keys are stored in your USER config only, never in a "
+            "project's .pedacito.toml. Add the hosted provider while editing "
+            "the user config, or store the key in the OS keyring / an "
+            "environment variable.")
     path = config_path(which)
     text = _read_config_text(path)
     if name in config_editor.profile_names(text):
@@ -2157,6 +2309,178 @@ def refresh_provider_catalog(body: dict | None = None) -> dict:
     return model_catalog.refresh_catalog(force=True, cfg=cfg)
 
 
+# --- named credential slots (F-04 / WP-9012) ---------------------------------
+# A credential id may carry a provider + plan label (deepseek:coding_plan) and
+# is stored in the user config's [credentials.<id>] table. The secret itself
+# lives in the OS keyring (service "pedacito", account "credential:<id>") or in
+# an environment variable named by api_key_env -- never in a config file.
+
+_CREDENTIAL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:+\-]{0,127}")
+_BILLING_MODES = ("payg", "token_plan", "coding_plan", "free")
+
+
+def _credentials_from_text(text: str) -> dict:
+    """The ``[credentials.<id>]`` tables currently in the config text."""
+    try:
+        flat, _profiles = settings.validate_text(text)
+    except ConfigError:
+        return {}
+    creds = flat.get("credentials")
+    return creds if isinstance(creds, dict) else {}
+
+
+def _remove_credentials_table(text: str, cred_id: str) -> str:
+    """Delete a whole ``[credentials.<id>]`` table (and any sub-table)."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.replace("\r\n", "\n").split("\n")
+    target = "credentials" + config_editor.SEP + cred_id
+    drop = []
+    for r in config_editor._regions(lines):
+        if r["name"] == target or r["name"].startswith(target + config_editor.SEP):
+            drop.append((r["line"], r["end"]))
+    if not drop:
+        return text
+    for a, b in sorted(drop, reverse=True):
+        del lines[a:b]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return nl.join(lines) + nl
+
+
+def credentials_payload() -> dict:
+    """``GET /api/settings/credentials``: every named credential slot with its
+    resolution status (Keyring / Env / Missing) and billing mode. Secrets are
+    never included."""
+    from .. import secrets_store
+    text = _read_config_text(USER_CONFIG)
+    creds = _credentials_from_text(text)
+    rows = secrets_store.list_named_credentials(creds)
+    return {"ok": True, "credentials": rows, "billing_modes": list(_BILLING_MODES)}
+
+
+def save_credential(body: dict) -> dict:
+    """``POST /api/settings/credentials``: store or rotate a named credential.
+
+    ``store == "keyring"`` puts the secret in the OS keyring (``pedacito``
+    service, ``credential:<id>`` account); ``store == "env"`` records an
+    ``api_key_env`` name. A plaintext ``api_key`` is NEVER written to
+    config.toml, and the project config target is refused outright (SEC-02)."""
+    from .. import secrets_store
+    body = body or {}
+    cred_id = str(body.get("id") or "").strip()
+    if not cred_id or not _CREDENTIAL_ID_RE.fullmatch(cred_id) \
+            or ".." in cred_id or "/" in cred_id or "\\" in cred_id:
+        raise ConfigError(
+            "credential id must use letters, digits, '.', '_', ':', '+', '-' "
+            "(max 128 characters)")
+    if str(body.get("file") or "user") == "project":
+        raise ConfigError(
+            "Named credentials are USER-level only and can never be stored in "
+            "a project's .pedacito.toml.")
+    provider = str(body.get("provider") or "").strip()
+    label = str(body.get("label") or "").strip()
+    billing = str(body.get("billing_mode") or "payg").strip().lower()
+    if billing not in _BILLING_MODES:
+        raise ConfigError(
+            "billing_mode must be one of: " + ", ".join(_BILLING_MODES))
+    store = str(body.get("store") or "keyring").strip().lower()
+    spec: dict = {"provider": provider, "label": label, "billing_mode": billing}
+    if store == "env":
+        env = str(body.get("api_key_env") or "").strip()
+        if not env:
+            raise ConfigError("Give the environment variable name (api_key_env).")
+        spec["api_key_env"] = env
+    else:
+        secret = str(body.get("secret") or "").strip()
+        if not secret:
+            # Rotate with a blank secret means "keep the stored key".
+            try:
+                secret = secrets_store.resolve_named_credential(cred_id)
+            except secrets_store.SecretStoreError:
+                secret = ""
+        if not secret:
+            raise ConfigError(
+                "Give a key to store, or set api_key_env. If the `keyring` "
+                "package is not installed, install `pedacito[keyring]` or use "
+                "an environment variable instead.")
+        try:
+            account = secrets_store.store_named_credential(cred_id, secret)
+        except secrets_store.SecretStoreError as exc:
+            raise ConfigError(
+                f"Could not store the key in the OS keyring: {exc}. Install "
+                "`pedacito[keyring]` or use api_key_env instead.") from exc
+        spec["api_key_keyring"] = account
+
+    text = _read_config_text(USER_CONFIG)
+    text = config_editor._set_table_values(text, ("credentials", cred_id), spec)
+    write_config(USER_CONFIG, text)
+    with STATE.lock:
+        STATE._user_cfg_stamp = None
+        STATE._user_raw_prefs = None
+        STATE._global_cfg_stamp = None
+    return credentials_payload()
+
+
+def delete_credential(body: dict) -> dict:
+    """``POST /api/settings/credentials/delete``: remove a named credential's
+    keyring secret (when keyring-backed) AND its ``[credentials.<id>]`` table."""
+    from .. import secrets_store
+    cred_id = str((body or {}).get("id") or "").strip()
+    if not cred_id:
+        raise ConfigError("credential id is required")
+    text = _read_config_text(USER_CONFIG)
+    creds = _credentials_from_text(text)
+    spec = creds.get(cred_id) if isinstance(creds, dict) else None
+    uses_keyring = not isinstance(spec, dict) or bool(spec.get("api_key_keyring"))
+    if uses_keyring:
+        try:
+            secrets_store.delete_named_credential(cred_id)
+        except secrets_store.SecretStoreError as exc:
+            # An env-only credential or absent keyring still drops the table.
+            if isinstance(spec, dict) and spec.get("api_key_keyring"):
+                raise ConfigError(str(exc)) from exc
+    if cred_id in creds:
+        write_config(USER_CONFIG, _remove_credentials_table(text, cred_id))
+    with STATE.lock:
+        STATE._user_cfg_stamp = None
+        STATE._user_raw_prefs = None
+        STATE._global_cfg_stamp = None
+    return credentials_payload()
+
+
+def test_credential(body: dict) -> dict:
+    """``POST /api/settings/credentials/test``: resolve the credential and,
+    when a ``base_url`` is supplied, verify it live against the provider (one
+    bounded GET). The secret value is never returned."""
+    from .. import secrets_store
+    cred_id = str((body or {}).get("id") or "").strip()
+    if not cred_id:
+        raise ConfigError("credential id is required")
+    text = _read_config_text(USER_CONFIG)
+    creds = _credentials_from_text(text)
+    spec = creds.get(cred_id)
+    if not isinstance(spec, dict):
+        raise ConfigError(f"no credential named {cred_id!r}")
+    try:
+        key = secrets_store.resolve_named_credential(cred_id, spec)
+    except secrets_store.SecretStoreError as exc:
+        return {"ok": False, "id": cred_id, "resolved": False, "detail": str(exc)}
+    if not key:
+        return {"ok": False, "id": cred_id, "resolved": False,
+                "detail": "the credential is not set (no keyring value and no "
+                          "environment variable)."}
+    out = {"ok": True, "id": cred_id, "resolved": True,
+           "provider": str(spec.get("provider") or ""),
+           "billing_mode": str(spec.get("billing_mode") or "payg")}
+    base_url = str((body or {}).get("base_url") or "").strip()
+    if base_url:
+        probe = probe_server(base_url, key, "user", "")
+        out["verified"] = bool(probe.get("ok"))
+        out["error"] = probe.get("error", "")
+        out["models"] = [str(m) for m in (probe.get("models") or [])]
+    return out
+
+
 def import_hosted_models(body: dict) -> dict:
     """`POST /api/providers/import`: the hosted-provider dialog's "import N
     models in one click". Every selected model becomes its own profile, named
@@ -2185,6 +2509,13 @@ def import_hosted_models(body: dict) -> dict:
         or str((preset or {}).get("api_key_env") or ""))
     ctx = int((preset or {}).get("context_tokens") or 0)
     which = "project" if str(body.get("file") or "user") == "project" else "user"
+    # SEC-02: refuse a plaintext API key aimed at the project config.
+    if api_key and which == "project":
+        raise ConfigError(
+            "API keys are stored in your USER config only, never in a "
+            "project's .pedacito.toml. Import the hosted provider while "
+            "editing the user config, or store the key in the OS keyring / an "
+            "environment variable.")
     path = config_path(which)
     text = _read_config_text(path)
     known = set(config_editor.profile_names(text))

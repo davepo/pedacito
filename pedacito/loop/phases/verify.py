@@ -16,7 +16,7 @@ from pathlib import Path
 
 from ... import safety
 from ... import tools as tools_mod
-from ..types import _loop_attr
+from ..types import LoopServices
 from ..verify import pip_name, run_verify
 
 
@@ -273,7 +273,7 @@ def _noop_verify_already_green(root: Path, task: str, verify: str,
         return False
     gate_ran = bool(htmls or jss)
     if verify:
-        ok, _out = _loop_attr("run_verify", run_verify)(root, verify, cfg=cfg)
+        ok, _out = _svc.run_verify(root, verify, cfg=cfg)
         if not ok:
             return False
         gate_ran = True
@@ -354,7 +354,7 @@ def _evidence_hint(task: str, cfg=None) -> str:
     low = (task or "").lower()
     if not _EVIDENCE_WORDS.search(low):
         return ""
-    enabled = _loop_attr("_enabled_live_tools", _enabled_live_tools)(cfg)
+    enabled = _svc._enabled_live_tools(cfg)
     if not enabled:
         return ""
     listed = ", ".join(f"`{name}`" for name in enabled)
@@ -472,7 +472,7 @@ def _evidence_failure(task: str, tr) -> str:
     observation, a run/browser/screenshot step actually happened; and, for
     titles asking what the UI SHOWED, that step was a browser/screenshot
     observation rather than a command that only launched the process."""
-    if not _loop_attr("_is_verification_task", _is_verification_task)(task):
+    if not _svc._is_verification_task(task):
         return ""
     if (tr.reply or "").startswith("No prose report was produced"):
         return ("its report is empty (the answer phase produced no prose "
@@ -492,7 +492,7 @@ def _evidence_failure(task: str, tr) -> str:
                 "(could not be performed, or was performed and failed)")
     live_ok = getattr(tr, "live_ok", None)
     if live_ok is None:                 # callers/tests predating the flag
-        live_ok = _loop_attr("_used_live_evidence", _used_live_evidence)(getattr(tr, "steps", ()))
+        live_ok = _svc._used_live_evidence(getattr(tr, "steps", ()))
     if _needs_live_evidence(task) and not live_ok:
         return ("it never successfully drove the app (no run/browser/"
                 "screenshot step produced an observation); reading source "
@@ -510,7 +510,7 @@ def _evidence_miss_is_procedural(task: str, tr) -> bool:
     the app, or nobody opened it) rather than what the product did. Such a
     miss re-runs the check with the toolset spelled out; it must never send a
     repair task after a product nobody measured."""
-    return (not _loop_attr("_used_live_evidence", _used_live_evidence)(getattr(tr, "steps", ()))
+    return (not _svc._used_live_evidence(getattr(tr, "steps", ()))
             or (_needs_visual_evidence(task) and not _observed_the_app(tr)))
 
 
@@ -548,10 +548,8 @@ def _environment_blocker_reason(task: str, tr, cfg=None) -> str:
     executable launch errors from the result's report, steps, or blockers.
     """
     if cfg is not None:
-        needs_visual = _loop_attr(
-            "_needs_visual_evidence", _needs_visual_evidence)(task)
-        needs_live = _loop_attr(
-            "_needs_live_evidence", _needs_live_evidence)(task)
+        needs_visual = _svc._needs_visual_evidence(task)
+        needs_live = _svc._needs_live_evidence(task)
         if (needs_visual
                 and not (getattr(cfg, "allow_browser", False)
                          or getattr(cfg, "allow_screenshots", False))):
@@ -636,7 +634,7 @@ def _build_procedural_retry_note(drove: bool, cfg=None) -> str:
     if cfg is None:
         return _VISUAL_RETRY_NOTE if drove else _VERIFY_RETRY_NOTE
 
-    enabled = _loop_attr("_enabled_live_tools", _enabled_live_tools)(cfg)
+    enabled = _svc._enabled_live_tools(cfg)
     tools = set(enabled)
     listed = ", ".join(f"`{name}`" for name in enabled)
     if drove:
@@ -680,7 +678,7 @@ def install_modules(packages: list[str], root: Path) -> tuple[bool, str]:
 
     Only called when the user opted in (``--auto-install``): the module names
     come from model-generated code."""
-    dists = sorted({_loop_attr("pip_name", pip_name)(p) for p in packages
+    dists = sorted({_svc.pip_name(p) for p in packages
                     if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", p or "")})
     if not dists:
         return False, "no valid package names to install"
@@ -849,3 +847,15 @@ __all__ = [
     "_REPORT_EVIDENCE_RE", "_report_prose", "_looks_like_unexecuted_promise",
     "_unusable_report", "_prose_collapse",
 ]
+
+
+# ARCH-24: explicit LoopServices DI (replaces the scattered
+# _loop_attr/_agent_attr sys.modules lookups).
+_svc = LoopServices()
+_svc.register("_enabled_live_tools", _enabled_live_tools)
+_svc.register("_is_verification_task", _is_verification_task)
+_svc.register("_needs_live_evidence", _needs_live_evidence)
+_svc.register("_needs_visual_evidence", _needs_visual_evidence)
+_svc.register("_used_live_evidence", _used_live_evidence)
+_svc.register("pip_name", pip_name)
+_svc.register("run_verify", run_verify)

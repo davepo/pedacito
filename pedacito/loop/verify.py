@@ -18,8 +18,8 @@ from .types import (
     _LSPGate,
     _LSP_GATE_MAX_BYTES,
     _journal_append,
-    _loop_attr,
     fileio_norm,
+    LoopServices,
 )
 
 
@@ -38,7 +38,7 @@ def run_verify(root: Path, command: str, timeout: int = 600, cfg=None
         return False, "(safe mode: command execution is disabled)"
     # WP-8104: a verify binary that cannot resolve is an infrastructure fact,
     # reported in canonical English regardless of the shell's locale.
-    missing_exe = _loop_attr("_verify_command_missing", _verify_command_missing)(
+    missing_exe = _svc._verify_command_missing(
         root, command, cfg)
     if missing_exe:
         return False, ("(could not run verification: command not found: "
@@ -46,7 +46,7 @@ def run_verify(root: Path, command: str, timeout: int = 600, cfg=None
     rc, out, stopped, _ = proc_mod.run(
         command, cwd=root, timeout=timeout, shell=True, max_output=200_000,
         env=safety.child_env(cfg))
-    _loop_attr("_journal_append", _journal_append)(cfg, "subprocess", command=command, returncode=rc,
+    _svc._journal_append(cfg, "subprocess", command=command, returncode=rc,
                     stopped=stopped)
     if stopped == "timeout":
         return False, f"(verification timed out after {timeout}s)"
@@ -58,8 +58,8 @@ def run_verify(root: Path, command: str, timeout: int = 600, cfg=None
             memory.observe_command(root, command, rc == 0, cfg, kind="test")
         except Exception:
             pass
-    if rc == 5 and _loop_attr("_pytest_no_tests_ran", _pytest_no_tests_ran)(out):
-        if not _loop_attr("_project_has_tests", _project_has_tests)(root):
+    if rc == 5 and _svc._pytest_no_tests_ran(out):
+        if not _svc._project_has_tests(root):
             # pytest exit code 5 means "no tests collected". During early
             # scaffold tasks no test files exist yet, so this is not a product
             # failure and must not trigger a green-ratchet rollback of valid
@@ -260,7 +260,7 @@ def missing_modules(output: str, root=None) -> list[str]:
         name = m.group(1).split(".")[0].strip()
         if not name or name in out:
             continue
-        if root is not None and _loop_attr("_is_local_module", _is_local_module)(Path(root), name):
+        if root is not None and _svc._is_local_module(Path(root), name):
             continue
         out.append(name)
     return out
@@ -400,7 +400,7 @@ def _note_tests_not_run(root, cfg, task: str,
     a user-granted test command) and the only missing piece is a DETECTED
     command -- blaming allow_shell there sent the user to adjust a knob that
     was not the blocker (chiptune run 3, task 1)."""
-    named = _loop_attr("_task_named_tests", _task_named_tests)(task)
+    named = _svc._task_named_tests(task)
     if not named:
         return
     if granted:
@@ -447,7 +447,7 @@ def _test_files_on_disk(root) -> bool:
     try:
         if testsel.has_test_files_on_disk(Path(root)):
             return True
-        return _loop_attr("_project_has_tests", _project_has_tests)(Path(root))
+        return _svc._project_has_tests(Path(root))
     except Exception:
         return False
 
@@ -467,12 +467,12 @@ def _infer_task_checks(root, cfg, task: str) -> dict[str, bool]:
     once at least one actual test file exists on disk; until then the run
     reports tests_not_run instead of executing a runner that collects zero
     tests and exits green."""
-    scoped = _loop_attr("_strip_carried_context", _strip_carried_context)(task)
+    scoped = _svc._strip_carried_context(task)
     saved: dict[str, bool] = {}
     shell = bool(getattr(cfg, "allow_shell", False))
-    named = _loop_attr("_task_named_tests", _task_named_tests)(scoped)
+    named = _svc._task_named_tests(scoped)
     if named and not getattr(cfg, "verify_tests", False):
-        if not _loop_attr("_test_files_on_disk", _test_files_on_disk)(root):
+        if not _svc._test_files_on_disk(root):
             print(f"  [task names '{named}' but no test file exists on disk "
                   "yet; verify_tests stays off -- tests will run once real "
                   "test files are written]", file=sys.stderr)
@@ -484,7 +484,7 @@ def _infer_task_checks(root, cfg, task: str) -> dict[str, bool]:
         else:
             saved["verify_tests"] = False
             cfg.verify_tests = True
-            if shell or _loop_attr("_test_run_consent", _test_run_consent)(cfg):
+            if shell or _svc._test_run_consent(cfg):
                 print(f"  [task names '{named}'; enabling verify_tests for this "
                       "run]", file=sys.stderr)
                 workspace.log_event(root, f"verify_tests enabled: the task names "
@@ -546,7 +546,7 @@ def _static_errors(root, cfg, files: list[str]) -> list[str]:
     """Fast static gate (ruff or AST fallback) over project-relative paths.
     Returns [] when disabled; never raises -- a broken gate must not sink a
     task it cannot check."""
-    if not _loop_attr("_static_enabled", _static_enabled)(cfg) or not files:
+    if not _svc._static_enabled(cfg) or not files:
         return []
     try:
         from .. import spec as spec_mod
@@ -562,7 +562,7 @@ def _new_static_errors(root, cfg, files: list[str]) -> list[str]:
     step (`cfg._static_baseline`); with no baseline recorded every error is
     treated as new -- the safe direction for a gate, since pre-existing
     breakage in a file about to be tested wastes the subprocess anyway."""
-    errors = _loop_attr("_static_errors", _static_errors)(root, cfg, files)
+    errors = _svc._static_errors(root, cfg, files)
     if not errors:
         return []
     from .. import spec as spec_mod
@@ -603,7 +603,7 @@ def _capture_static_baseline(root, cfg) -> None:
     only problems the current step introduces can trigger the fast repair
     microloop. Bounded and cheap on repeat steps: the gate caches results per
     file mtime/size, so untouched files cost nothing from step 2 onward."""
-    if not _loop_attr("_static_enabled", _static_enabled)(cfg):
+    if not _svc._static_enabled(cfg):
         cfg._static_baseline = None
         return
     try:
@@ -627,7 +627,7 @@ def _frontend_errors(root, cfg, files: list[str]) -> list[str]:
     """Deterministic HTML/JS DOM contract check over the touched files
     (asset links, DOM id queries, JS parse). Never raises: a broken gate
     must not sink the task it cannot check."""
-    if not _loop_attr("_frontend_enabled", _frontend_enabled)(cfg) or not files:
+    if not _svc._frontend_enabled(cfg) or not files:
         return []
     try:
         from .. import spec as spec_mod
@@ -640,7 +640,7 @@ def _new_frontend_errors(root, cfg, files: list[str]) -> list[str]:
     """Frontend contract errors MINUS the ones the project already had
     before this task (`cfg._frontend_baseline`); with no baseline recorded,
     every error counts as new -- the safe direction for a gate."""
-    errors = _loop_attr("_frontend_errors", _frontend_errors)(root, cfg, files)
+    errors = _svc._frontend_errors(root, cfg, files)
     if not errors:
         return []
     from .. import spec as spec_mod
@@ -680,7 +680,7 @@ def _capture_frontend_baseline(root, cfg) -> None:
     tree scan), so only breakage the current task introduces can gate it.
     Cheap: regexes over a handful of HTML/JS files, one `node --check` each
     at most, and a repo without a frontend returns before any of it."""
-    if not _loop_attr("_frontend_enabled", _frontend_enabled)(cfg):
+    if not _svc._frontend_enabled(cfg):
         cfg._frontend_baseline = None
         return
     try:
@@ -721,7 +721,7 @@ def _capture_dom_baseline(root, cfg, edit_files: list[str]) -> None:
     are in play; a check that cannot run leaves no baseline (every error
     then counts as new -- the safe direction for a gate)."""
     cfg._dom_baseline = None
-    if not _loop_attr("_dom_wanted", _dom_wanted)(cfg) or not _loop_attr("_web_files", _web_files)(edit_files):
+    if not _svc._dom_wanted(cfg) or not _svc._web_files(edit_files):
         return
     try:
         from .. import domcheck
@@ -748,7 +748,7 @@ def _capture_dom_baseline(root, cfg, edit_files: list[str]) -> None:
 def _new_dom_errors(root, cfg, files: list[str]) -> list[str]:
     """Headless DOM smoke errors MINUS the ones the page already had before
     this task. Never raises: a broken gate must not sink the task."""
-    if not _loop_attr("_dom_wanted", _dom_wanted)(cfg) or not _loop_attr("_web_files", _web_files)(files):
+    if not _svc._dom_wanted(cfg) or not _svc._web_files(files):
         return []
     try:
         from .. import domcheck
@@ -793,7 +793,7 @@ def _new_contract_errors(root, cfg, files: list[str]) -> list[str]:
     not blamed on the current task. A pre-existing violation inside a file
     this task actually changed still reports: the task touched that file, and
     leaving it broken is not something the baseline excuses."""
-    errors = _loop_attr("_contract_errors", _contract_errors)(root, cfg, files)
+    errors = _svc._contract_errors(root, cfg, files)
     if not errors:
         return []
     baseline = getattr(cfg, "_contract_baseline", None)
@@ -871,7 +871,7 @@ def _capture_lang_baseline(root, cfg) -> None:
     problems the current task introduces can gate it. A no-op (no baseline)
     when the gates are off or the project has no non-Python manifest -- a
     Python-only repo never pays for a toolchain scan."""
-    if not _loop_attr("_lang_gates_enabled", _lang_gates_enabled)(cfg):
+    if not _svc._lang_gates_enabled(cfg):
         cfg._lang_baseline = None
         return
     try:
@@ -881,7 +881,7 @@ def _capture_lang_baseline(root, cfg) -> None:
                    ("package.json", "tsconfig.json", "Cargo.toml", "go.mod")):
             cfg._lang_baseline = None
             return
-        files = _loop_attr("_lang_source_files", _lang_source_files)(root)
+        files = _svc._lang_source_files(root)
         if not files:
             cfg._lang_baseline = None
             return
@@ -899,9 +899,9 @@ def _new_lang_errors(root, cfg, files: list[str]) -> list[str]:
     and diffs against `cfg._lang_baseline`; with no baseline recorded every
     diagnostic counts as new (the safe direction for a gate). Never raises: a
     missing tool or broken gate must not sink the task it cannot check."""
-    if not _loop_attr("_lang_gates_enabled", _lang_gates_enabled)(cfg):
+    if not _svc._lang_gates_enabled(cfg):
         return []
-    changed = _loop_attr("_lang_changed", _lang_changed)(files)
+    changed = _svc._lang_changed(files)
     if not changed:
         return []
     try:
@@ -958,7 +958,7 @@ def _lsp_gate_begin(root, cfg, files, *, written: bool = False) -> _LSPGate | No
     if written:
         return _LSPGate(rels, None, {}, "unavailable", (), 0.0)
     env = env_resolve.resolve_environment(root)
-    texts = _loop_attr("_lsp_gate_texts", _lsp_gate_texts)(root, rels)
+    texts = _svc._lsp_gate_texts(root, rels)
     deadline = time.monotonic() + lsp_mod.GATE_BUDGET_SECONDS
     status, before = lsp_mod.collect_gate_diagnostics(
         root, list(rels), cfg=cfg, environment=env, deadline=deadline)
@@ -988,7 +988,7 @@ def _lsp_gate_finish(gate, root, cfg) -> list:
         if status == "ok":
             changed: dict = {}
             maps: dict = {}
-            now = _loop_attr("_lsp_gate_texts", _lsp_gate_texts)(root, gate.rels)
+            now = _svc._lsp_gate_texts(root, gate.rels)
             for rel in gate.rels:
                 old, new = gate.texts.get(rel), now.get(rel)
                 if old is None or new is None:
@@ -1023,7 +1023,7 @@ def _lsp_gate_settle(root, cfg, *gates) -> list:
     """Actionable findings of every LSP gate a task ran (None entries skipped)."""
     out: list = []
     for gate in gates:
-        out.extend(_loop_attr("_lsp_gate_finish", _lsp_gate_finish)(gate, root, cfg))
+        out.extend(_svc._lsp_gate_finish(gate, root, cfg))
     return out
 
 
@@ -1090,9 +1090,35 @@ def _post_edit_lint_incremental(root, cfg, agent, task, results, reply,
         # (#46), exempting the files the lint itself proved broken.
         agent._arm_repair_test_lock(task, found)
         new = agent._apply_once(fix, False, backup_dir)
-        results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+        results = _svc._merge_repair_results(results, new)
         if not any(r.ok for r in new):
             break
         reply = (reply.rstrip() + "\n\n" + fix) if reply.strip() else fix
     return results, reply
 
+
+# ARCH-24: explicit LoopServices DI (replaces the scattered
+# _loop_attr/_agent_attr sys.modules lookups).
+_svc = LoopServices()
+_svc.register("_contract_errors", _contract_errors)
+_svc.register("_dom_wanted", _dom_wanted)
+_svc.register("_frontend_enabled", _frontend_enabled)
+_svc.register("_frontend_errors", _frontend_errors)
+_svc.register("_is_local_module", _is_local_module)
+_svc.register("_journal_append", _journal_append)
+_svc.register("_lang_changed", _lang_changed)
+_svc.register("_lang_gates_enabled", _lang_gates_enabled)
+_svc.register("_lang_source_files", _lang_source_files)
+_svc.register("_lsp_gate_finish", _lsp_gate_finish)
+_svc.register("_lsp_gate_texts", _lsp_gate_texts)
+_svc.register("_merge_repair_results", _merge_repair_results)
+_svc.register("_project_has_tests", _project_has_tests)
+_svc.register("_pytest_no_tests_ran", _pytest_no_tests_ran)
+_svc.register("_static_enabled", _static_enabled)
+_svc.register("_static_errors", _static_errors)
+_svc.register("_strip_carried_context", _strip_carried_context)
+_svc.register("_task_named_tests", _task_named_tests)
+_svc.register("_test_files_on_disk", _test_files_on_disk)
+_svc.register("_test_run_consent", _test_run_consent)
+_svc.register("_verify_command_missing", _verify_command_missing)
+_svc.register("_web_files", _web_files)

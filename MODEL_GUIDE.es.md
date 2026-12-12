@@ -594,16 +594,41 @@ Son ejemplos. Revisa la tarjeta del modelo y la plantilla de chat para el interr
 
 | Familia | Qué esperar |
 |---|---|
+| **Qwen4 / Qwen3.8** | `reasoning_effort` multinivel (`qwen4`: `off`/`low`/`high`/`xhigh`; `qwen3.8`: `off`/`low`/`medium`/`xhigh`) descubierto mediante `arch_library.json` y sondeo en vivo de la plantilla de chat de `llama-server`. |
 | **Qwen3 / 3.5** | Razonamiento híbrido, que se cambia con `enable_thinking` o `/no_think`. Excelente uso de herramientas. Un buen trabajador con el razonamiento desactivado y un buen planificador con él activado. |
 | **Gemma 3 / 4** | Gemma 3 no tiene razonamiento. Gemma 4 tiene el razonamiento desactivado por defecto y es opcional. Buen seguimiento de instrucciones. |
 | **Nanbeige 4.x** | El razonamiento está activado por defecto, y la salida incluye bloques `<think>`. Fuerte para su tamaño, pero con alto consumo de tokens. Desactívalo para el trabajador. |
 | **LiquidAI LFM2.5 / LFM3** | Muy pequeños y rápidos. LFM2.5-Thinking y LFM2.5-24B-A2B siempre razonan. LFM3 admite `enable_thinking`. Prefiere una variante Instruct para la edición rutinaria. |
 | **DeepSeek R1 y V3.x** | Los modelos estilo R1 siempre piensan y pueden ser lentos. V3.1 y los híbridos posteriores exponen un interruptor `thinking`. Presupuéstalo, o usa un modelo de código sin razonamiento como trabajador. |
 | **GLM 4.x / 5** | `enable_thinking` híbrido y excelente uso de herramientas. Las variantes grandes necesitan bastante VRAM. |
-| **GPT-OSS** | Siempre razona. `reasoning_effort` reduce el costo pero no lo apaga. Buen uso de herramientas. El tamaño de 20B es la opción local realista. |
+| **GPT-OSS / Inkling** | Siempre razona (`always_on_levels`: `low`/`medium`/`high`). `reasoning_effort` reduce el costo pero no lo apaga. Buen uso de herramientas. El tamaño de 20B es la opción local realista. |
 | **Mistral / Magistral** | Los modelos estilo Magistral usan su propio formato de razonamiento y a menudo siempre razonan. Mistral Small 4 tiene un interruptor de esfuerzo. |
 | **Granite** | 3.2 y 4.2 tienen interruptores de razonamiento. Pequeños y orientados a instrucciones. Revisa la versión. |
 | **Phi-4 reasoning** | El razonamiento se escribe en etiquetas estilo `<think>`, impuestas por el prompt. No hay un interruptor de apagado estándar. Puede ser lento con razonamientos largos. |
+
+### Descubrimiento local de razonamiento multinivel
+
+Pedacito expone los niveles exactos de razonamiento por modelo en el selector
+de la barra superior de la GUI y en `/think` de la TUI sin configuración manual:
+
+1. **Biblioteca de familias guiada por datos (`arch_library.json`):**
+   `pedacito/data/arch_library.json` define el `thinking_spec` de cada familia
+   (`qwen4` `off`/`low`/`high`/`xhigh`, `qwen3.8` `off`/`low`/`medium`/`xhigh`,
+   `inkling`/`gpt-oss` `low`/`medium`/`high`, `qwen3`/`qwen3.5` interruptor
+   `off`/`on`), temperaturas, geometría KV y formato nativo de herramientas.
+   Puedes sobrescribir o añadir ajustes propios en `~/.config/pedacito/arch_overrides.toml`
+   (o `.json`).
+2. **Sondeo en vivo de plantillas de chat en `llama-server`:** Durante la
+   calibración o sonda, Pedacito prueba los niveles de `reasoning_effort` y
+   analiza el diagnóstico `supported levels: ...` de `llama-server` (o mide
+   diferencias en la longitud del razonamiento entre niveles) para que los GGUF
+   personalizados muestren su conjunto exacto admitido.
+3. **Manejo de stubs de proxy:** Cuando un proxy compatible con Ollama delante de
+   `llama-server` (como Lemonade o `llama-swap`) emite un stub sintético con
+   plantilla vacía y `details.family == "llamacpp"`, Pedacito ignora ese stub en
+   lugar de fijar el modelo en `none`, recurriendo a `arch_library.json` y al
+   sondeo en vivo. Las tarjetas antiguas de `toggle` sin verificar también se
+   actualizan automáticamente cuando coincide una especificación multinivel más rica.
 
 ---
 
@@ -612,6 +637,18 @@ Son ejemplos. Revisa la tarjeta del modelo y la plantilla de chat para el interr
 La calibración mide un modelo en las cosas de las que depende Pedacito y luego guarda el
 resultado como una **tarjeta de modelo**. La tarjeta ajusta los valores por defecto de Pedacito para ese modelo. No
 reemplaza tus propias mediciones.
+
+### Autocalibración en 2 niveles (Tier-0 + Tier-1)
+
+- **Microsonda automática Tier-0 (`auto_micro_calibrate = true`):** En la primera
+  ejecución contra un modelo local no visto, Pedacito ejecuta una microsonda de ~6s
+  antes de despachar: mide `tok/s` de prefill y decode, comportamiento de acierto en
+  caché KV, capacidad de razonamiento y sanidad básica de herramientas/edición, y guarda
+  una tarjeta Tier-0 automáticamente (los endpoints alojados nunca se sondean).
+- **Calibración profunda Tier-1 (`pedacito calibrate`):** Ejecuta la suite completa
+  con repeticiones descrita abajo para agujas de contexto largo, etiquetas de especialidad
+  y selección multi-brazo de `edit_mode`. La monitorización pasiva de deriva avisa si la
+  velocidad real o los truncamientos se desvían de la tarjeta.
 
 ```bash
 pedacito calibrate --profile worker          # full run, about a few minutes
@@ -730,6 +767,63 @@ Para los modelos alojados, define el plan y la política de gasto en el perfil:
   los roles auxiliares. Un límite solo reduce un presupuesto.
 
 Los servidores locales nunca se limitan con ninguno de estos ajustes.
+
+## Motor de ejecución, hardware y Eval Harness v3 (v0.9.0)
+
+### Doble bucle `execution_mode = "auto"`
+
+`execution_mode = "auto"` (el valor predeterminado en v0.9.0) elige el bucle adecuado
+según la banda del modelo y su tarjeta medida:
+
+- **Modelos locales de 4B–14B (banda `<=14b`, o tarjetas sin calibrar/solo gramática):**
+  permanecen en `two_phase` (`gather` restringido por gramática seguido de ediciones
+  acotadas por hunk o símbolo).
+- **MoE (`local-moe`), modelos locales grandes calibrados (`15b-39b` / `40b+` con
+  llamadas nativas a herramientas verificadas) y modelos alojados:** desbloquea
+  `interleaved` en streaming sobre `LLMClient.chat_turn()` unificado, con pensamiento
+  y herramientas nativas de Gemini/Responses/Anthropic.
+
+### Consejos de hardware, presupuesto de latencia y telemetría
+
+- **`pdc models recommend`:** imprime consejos de hardware según VRAM/RAM sin conexión
+  desde `arch_library.json` más una sugerencia de equipo especialista local (`--vram-gb GB`,
+  `--json`).
+- **`pdc models update-catalog`:** actualización opcional del catálogo alojado
+  `models.dev` y de la biblioteca local de familias (nunca se ejecuta sin pedirlo).
+- **VRAM multiplataforma y telemetría de velocidad separada:** sondea memoria de GPU
+  en NVIDIA (`nvidia-smi`), AMD (`rocm-smi` / sysfs de Linux), Windows (DXGI + WMI)
+  y memoria unificada de Apple Silicon en macOS, separando **TTFT**,
+  **Prefill tok/s** y **Decode tok/s**.
+- **Presupuesto de latencia `max_prefill_seconds`:** limita los presupuestos de tokens
+  de prompt según la velocidad de prefill medida del modelo para que los contextos
+  grandes no bloqueen turnos interactivos en GPUs lentas.
+- **Credenciales con nombre por proveedor:** las tablas `[credentials.<id>]` en la
+  configuración del usuario enlazan ranuras `api_key_ref` a claves en el llavero del
+  SO o variables de entorno junto con `billing_mode` (`payg` frente a `coding_plan` /
+  `token_plan` / `free`), manteniendo sin estrangulamiento los planes de tarifa plana
+  (`pdc config --keys`, Ajustes de la GUI).
+
+### Eval Harness v3
+
+Eval Harness v3 (`pedacito eval` y `pedacito bench --scorecard`) añade métricas de
+alta señal y comprobaciones de transferencia junto a las tasas clásicas:
+
+- **Puntuación densa por subcriterios:** `pooled_criterion_pass_rate` (peso de
+  criterios aprobados / peso total para optimización continua),
+  `hallucination_gated_all_pass_rate` (todos los criterios aprobados con cero
+  alucinaciones materiales de `grounding_gate.py`) y proporciones `near_pass`
+  (`missing_0`, `missing_le_1`, `missing_le_2`).
+- **Barras de fiabilidad a 3 intentos:** `all_n_pass_rate` (estabilidad en
+  `DEFAULT_RELIABILITY_TRIALS = 3` ejecuciones) frente a `at_least_1_pass_rate`, más
+  detección de `flakes`.
+- **Contabilidad de tokens en 5 cubetas:** separa tokens de `input`, `cache_hit`,
+  `cache_write`, `reasoning` y `answer` para medir de forma independiente el gasto
+  de razonamiento y el acierto de caché.
+- **Divisiones estratificadas, suite con ruido y matrices de transferencia:**
+  `stratified_split` determinista por densidad de tokens (dev/test), tareas en espacios
+  de trabajo con ruido (`build_noisy_workspace_suite`), matrices de transferencia entre
+  modelos (`build_transfer_matrix`) y ablaciones con razonamiento activado vs
+  desactivado (`build_thinking_ablation`).
 
 ## Modelos pequeños, MoE disperso y equipos remotos (v0.3.3)
 

@@ -90,6 +90,9 @@ jobs:
             node --check pedacito/gui/static/app.js \
               pedacito/gui/static/settings.js \
               pedacito/gui/static/theme.js
+            for f in pedacito/gui/static/views/*.js; do
+              node --check "$f"
+            done
           fi
       - name: Install the wheel into an isolated target
         run: |

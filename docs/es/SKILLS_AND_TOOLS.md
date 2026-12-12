@@ -11,6 +11,10 @@ las skills personalizadas, los servidores MCP con nombre, los hooks JSON y la so
 - [Skills incluidas](#skills-incluidas)
 - [Skills personalizadas](#skills-personalizadas)
 - [Servidores MCP con nombre](#servidores-mcp-con-nombre)
+- [Importadores drop-in (`pdc import`)](#importadores-drop-in-pdc-import)
+- [Recetas MCP seleccionadas (`pdc mcp add`)](#recetas-mcp-seleccionadas-pdc-mcp-add)
+- [Plantillas de prompt slash (`.pedacito/commands/*.md`)](#plantillas-de-prompt-slash-pedacitocommandsmd)
+- [Exposición de herramientas respaldada por el corredor](#exposición-de-herramientas-respaldada-por-el-corredor)
 - [Codemode MCP (`mcp_code`)](#codemode-mcp-mcp_code)
 - [Hooks JSON](#hooks-json)
 - [Acción de generación de imágenes](#acción-de-generación-de-imágenes)
@@ -113,6 +117,70 @@ Cuando un servidor expone más de cuatro herramientas, el catálogo se reemplaza
 acción `tool_search` que trae las mejores coincidencias a demanda. Gestiona el ciclo de vida
 con `pedacito mcp status|login|logout|restart`, y sirve las herramientas de solo lectura de
 Pedacito (`find`, `outline`, `callers`, `context`, `read`) con `pedacito mcp serve --root .`.
+
+## Importadores drop-in (`pdc import`)
+
+`pedacito import` convierte convenciones de agentes de codificación en archivos `.pedacito/`
+inertes. Es de solo lectura por defecto y solo escribe con `--apply`, omite archivos existentes
+salvo con `--overwrite`, y nunca activa hooks.
+
+```bash
+pedacito import claude        # CLAUDE.md, .claude/commands, .claude/skills, hooks de settings.json, MCP
+pedacito import opencode      # AGENTS.md, .opencode/commands, .opencode/skills, MCP de opencode.json
+pedacito import mcp           # solo servidores MCP de .mcp.json o claude_desktop_config.json
+pedacito import pi            # .pi/prompts, .pi/skills, .pi/instructions.md
+pedacito import cursor        # .cursor/rules/*.mdc
+```
+
+Dos reglas de seguridad se aplican a cada origen. **Borrado de secretos:** los valores env
+integrados de MCP cuyo nombre parece un token/clave/secreto (o cuyo valor ya parece un secreto)
+se escriben como cadena vacía con un comentario que te dice que los definas en tu entorno, para
+que una importación nunca copie una credencial en bruto. **Confianza:** cada tabla de servidor
+MCP importada se escribe con `trusted = false`, y los comandos, skills y hooks importados
+permanecen inertes hasta que los revises y (para servidores de proyecto) ejecutes
+`pedacito trust`. Los archivos de comandos importados van a `.pedacito/commands/` y las skills
+importadas a `.pedacito/skills/`. Véase [USAGE.md](USAGE.md) para la superficie completa de
+comandos.
+
+## Recetas MCP seleccionadas (`pdc mcp add`)
+
+`pdc mcp add <receta>` escribe una tabla `[mcp_servers.<name>]` lista para revisar desde una
+receta seleccionada sin conexión — sin red, sin escribir ningún token:
+
+```bash
+pdc mcp add filesystem    # npx @modelcontextprotocol/server-filesystem .
+pdc mcp add github        # npx @modelcontextprotocol/server-github (requiere GITHUB_PERSONAL_ACCESS_TOKEN)
+pdc mcp add sqlite        # npx @modelcontextprotocol/server-sqlite --db-path ./data.db
+pdc mcp add postgres      # npx @modelcontextprotocol/server-postgres (requiere DATABASE_URL)
+pdc mcp add playwright    # npx @playwright/mcp@latest
+pdc mcp add fetch         # uvx mcp-server-fetch
+```
+
+`--project` escribe al `.pedacito.toml` del proyecto en lugar de a la configuración de usuario;
+`--force` reemplaza una tabla de servidor existente; `--dry-run` muestra la receta sin
+escribir; y `--list-recipes` imprime las seis recetas. Cada servidor añadido queda
+`trusted = false`. Las mismas seis recetas se ofrecen en el selector de recetas de
+**Settings → MCP Servers** de la GUI.
+
+## Plantillas de prompt slash (`.pedacito/commands/*.md`)
+
+Los prompts slash personalizados viven en `.pedacito/commands/*.md` (o en los recursos
+`commands/` de un paquete). El nombre de cada archivo se convierte en un comando slash
+descubrible a través del popup `/` en la TUI y del selector de plantillas `/` en el compositor
+de la GUI — por ejemplo `.pedacito/commands/review.md` aparece como `/review`. Una plantilla es
+Markdown plano, inyectado en el prompt cuando la invocas; es dato inerte, nunca se ejecuta.
+`pdc import` llena esta carpeta desde `.claude/commands` y `.opencode/commands`, y el Modo
+creador (`pdc create-skill --kind command`) puede crear una nueva.
+
+## Exposición de herramientas respaldada por el corredor
+
+En una sesión interactiva (GUI, TUI o RPC) el corredor de permisos en vivo puede exponer
+herramientas que la configuración dejó desactivadas — `run`, `write`/`append`/`move`/`delete`,
+`browser` y `screenshot` — para que puedas aprobar una ad hoc. Las ofertas son solo del
+corredor: headless, `safe_mode` y `plan` permanecen a prueba de fallos, y una herramienta
+ofrecida de este modo sigue pasando por la misma comprobación de destino, diferencia depurada
+y cuarentena de contaminación que una configurada. Véase
+[SECURITY.md](SECURITY.md#la-escalada-de-capacidades-respaldada-por-el-corredor-permanece-a-prueba-de-fallos).
 
 ## Codemode MCP (`mcp_code`)
 

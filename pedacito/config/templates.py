@@ -494,8 +494,10 @@ update_channel = "stable"
 # show_update_reminder: show a 1-line active-development reminder on interactive
 # exit and a subtle dismissible notice in the GUI. false opts out.
 # show_update_reminder = true
-# picard_mode: Cosmetic Captain Picard Mode: relabels GUI/TUI submit, OK, Save,
-# Apply, Run, and Commit buttons to 'Make it so.'
+# persona_pack: Stylistic Persona Pack ("default", "the_captain", "the_maverick",
+# "the_fixer", "the_atelier", "the_alchemist", or a user pack id).
+# persona_pack = "default"
+# picard_mode: Backwards-compatible alias for persona_pack = "the_captain".
 # picard_mode = false
 # screen_reader_mode: linear plain-text TUI output for screen readers ([STATUS],
 # [TOOL], [DIFF], [PERMISSION] lines; no cursor movement, box drawing or
@@ -1126,6 +1128,15 @@ def _ask(prompt: str, default: str = "") -> str:
     return raw or default
 
 
+def _is_claude_endpoint(base_url: str, model: str = "") -> bool:
+    """True for an Anthropic/Claude endpoint, whose OpenAI-compatible surface
+    rejects ``json_mode = "object"`` (CLI-02)."""
+    url = str(base_url or "").lower()
+    m = str(model or "").lower()
+    return ("anthropic.com" in url or "claude" in m
+            or (m.startswith("anthropic") and "/openai" not in url))
+
+
 def interactive_setup(path: Path | None = None, force: bool = False,
                       stdin=input, stdout=None) -> Path:
     """Ask for server, model, hosted-or-local and VRAM, then write the starter
@@ -1214,7 +1225,8 @@ def interactive_setup(path: Path | None = None, force: bool = False,
             raise ConfigError(f"{prompt}: must be greater than zero")
         return value
 
-    vram_gb = _gb("GPU VRAM on the model server, in GB", "8")
+    # Hosted APIs need no GPU VRAM on this machine (CLI-02): never ask for it.
+    vram_gb = 0 if hosted else _gb("GPU VRAM on the model server, in GB", "8")
 
     if scan:
         # The first listed model becomes the default profile; the rest are
@@ -1243,7 +1255,9 @@ def interactive_setup(path: Path | None = None, force: bool = False,
     ]
     if api_key_env:
         lines.append(f"api_key_env = {_toml_literal(api_key_env)}")
-    if hosted:
+    if hosted and not _is_claude_endpoint(base_url, model):
+        # Most hosted APIs reject json_schema; Claude's OpenAI-compat endpoint
+        # rejects json_object instead, so it must stay at the schema default.
         lines.append('json_mode = "object"   # hosted APIs lack llama.cpp schemas')
     body = TEMPLATE.replace(
         '''[profiles.default]
@@ -1252,14 +1266,16 @@ base_url = "http://localhost:1234/v1"
 model    = "google/gemma-3-27b"
 ''',
         "[profiles.default]\n" + "\n".join(lines[3:]) + "\n")
-    body = body.replace("vram_gb = 8\n", f"vram_gb = {vram_gb}\n", 1)
+    if not hosted:
+        body = body.replace("vram_gb = 8\n", f"vram_gb = {vram_gb}\n", 1)
     # The starter selects the generated default profile explicitly; the
     # reference template documents "" (the built-in default) instead.
     body = body.replace('# default_profile = ""',
                         'default_profile = "default"', 1)
     # Fallback if the template shape changes: still write a valid file.
     if body == TEMPLATE:
-        body = "\n".join(lines) + f"\n\n[universal]\nvram_gb = {vram_gb}\n"
+        body = "\n".join(lines) + \
+            ("" if hosted else f"\n\n[universal]\nvram_gb = {vram_gb}\n")
 
     if scan_extra:
         from .. import config_editor
@@ -1298,9 +1314,10 @@ model    = "google/gemma-3-27b"
     else:
         say(f"  base_url = {base_url}")
         say(f"  model    = {model}")
-        say(f"  vram_gb  = {vram_gb}")
+        if not hosted:
+            say(f"  vram_gb  = {vram_gb}")
         say(f"  tier     = {tier}"
-            + ("  (api_key_env set, json_mode=object)" if api_key_env else ""))
+            + ("  (api_key_env set)" if api_key_env else ""))
     say("Test it any time with:  pedacito config --check")
     return p
 

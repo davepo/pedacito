@@ -363,7 +363,7 @@ def test_allow_always_persists_to_user_state(tmp_path, monkeypatch):
 def test_user_only_fields_declared():
     assert "allowed_read_roots" in EXEC_FIELDS
     assert "allowed_write_roots" in EXEC_FIELDS
-    assert USER_ONLY_FIELDS == ("allowed_read_roots", "allowed_write_roots")
+    assert USER_ONLY_FIELDS == ("allowed_read_roots", "allowed_write_roots", "credentials")
     assert "USER_ONLY_FIELDS" in config_mod.__all__
 
 

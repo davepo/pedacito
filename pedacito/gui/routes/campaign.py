@@ -11,11 +11,33 @@ from __future__ import annotations
 from . import get, post
 from ._context import *  # noqa: F403
 from ... import campaign_cockpit as cockpit
+from ... import campaign_journal as _campaign_journal
 
 
 def _campaign_root():
     with STATE.lock:
         return STATE.root
+
+
+def _campaign_planner_profile() -> str:
+    with STATE.lock:
+        cfg = STATE.cfg
+    if cfg is None:
+        return ""
+    roles = getattr(cfg, "roles", None) or {}
+    return str(roles.get("planner") or getattr(cfg, "active_profile", "") or "")
+
+
+def _branch_guidance(root, campaign_id: str, *, is_git: bool,
+                     use_worktrees: bool) -> dict:
+    branch = _campaign_journal.current_git_branch(root) if root else ""
+    protected = bool(is_git and use_worktrees and branch in ("main", "master"))
+    suggested = f"campaign/{campaign_id}" if campaign_id else ""
+    return {
+        "current_branch": branch,
+        "protected_branch": protected,
+        "suggested_branch": suggested,
+    }
 
 
 def _campaign_call(fn, *args, **kwargs):
@@ -57,7 +79,22 @@ def _campaign_detail(q, body=None):
     root = _campaign_root()
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
-    return _campaign_call(cockpit.detail_payload, root, _campaign_id(q, body))
+    status, payload = _campaign_call(
+        cockpit.detail_payload, root, _campaign_id(q, body))
+    if status == 200 and isinstance(payload, dict):
+        camp = payload.get("campaign")
+        if isinstance(camp, dict):
+            camp.update(_branch_guidance(
+                root,
+                str(camp.get("campaign_id") or ""),
+                is_git=bool(camp.get("is_git")),
+                use_worktrees=bool(camp.get("use_worktrees")),
+            ))
+            if not camp.get("planner_profile"):
+                planner = _campaign_planner_profile()
+                if planner:
+                    camp["planner_profile"] = planner
+    return status, payload
 
 
 @post("/api/campaign/plan")
@@ -66,13 +103,29 @@ def _campaign_plan(q, body):
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
     body = body or {}
-    return _campaign_call(
+    use_worktrees = body.get("use_worktrees", True) is not False
+    status, payload = _campaign_call(
         cockpit.plan_campaign_action, root, body.get("goal"),
         body.get("work_packages"), max_cost=body.get("max_cost"),
         max_minutes=body.get("max_minutes"),
-        use_worktrees=body.get("use_worktrees", True) is not False,
+        use_worktrees=use_worktrees,
         campaign_id=str(body.get("campaign_id") or ""),
         spec=body.get("spec"))
+    if status == 200 and isinstance(payload, dict):
+        is_git = (Path(root) / ".git").exists()
+        guide = _branch_guidance(
+            root,
+            str(payload.get("campaign_id") or ""),
+            is_git=is_git,
+            use_worktrees=use_worktrees,
+        )
+        payload.update(guide)
+        if guide["protected_branch"]:
+            payload["branch_warning"] = (
+                f"Checked out on protected branch '{guide['current_branch']}'. "
+                f"Create and switch to '{guide['suggested_branch']}' before running with worktrees."
+            )
+    return status, payload
 
 
 @post("/api/campaign/approve")

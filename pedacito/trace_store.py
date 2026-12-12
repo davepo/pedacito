@@ -202,7 +202,10 @@ def _file_started_at(path: Path) -> float:
     try:
         date_part, time_part = path.stem.split("-")[:2]
         dt = datetime.strptime(f"{date_part}-{time_part}", "%Y%m%d-%H%M%S")
-        return dt.replace(tzinfo=timezone.utc).timestamp()
+        # WP-9009: the filename stamp is LOCAL wall-clock time. Interpret it as
+        # local time and convert to UTC for the epoch -- never label local time
+        # as `timezone.utc`, which shifted `started_at` by the host UTC offset.
+        return dt.astimezone(timezone.utc).timestamp()
     except (ValueError, IndexError, AttributeError):
         pass
     try:
@@ -524,17 +527,26 @@ def _build_spans(events, result, run_key: str, meta: dict | None,
         children.append((ev, kind, name, start_ms))
 
     child_spans: list[TraceSpan] = []
+    # WP-9009: a real incrementing `turn_index` per LLM turn (each `call` /
+    # `llm_start` opens a new turn), instead of hardcoding every span to 0.
+    turn_idx = 0
     for i, (ev, kind, name, start_ms) in enumerate(children):
-        if i + 1 < len(children):
+        if str(ev.get("kind") or "") in ("call", "llm_start"):
+            turn_idx += 1
+        # WP-9009: honor an explicit duration on EVERY span, not just the last
+        # one; only fall back to the gap-to-next / 0.0 when it is absent.
+        explicit = _explicit_duration_ms(ev)
+        if explicit is not None:
+            duration_ms = explicit
+        elif i + 1 < len(children):
             duration_ms = round(children[i + 1][3] - start_ms, 3)
         else:
-            explicit = _explicit_duration_ms(ev)
-            duration_ms = explicit if explicit is not None else 0.0
+            duration_ms = 0.0
         tin, tout, cache = _tokens(ev)
         child_spans.append(TraceSpan(
             span_id=f"span-{1 + i}",
             parent_id=root_id,
-            turn_index=0,
+            turn_index=turn_idx,
             kind=kind,
             name=name,
             start_ms=start_ms,

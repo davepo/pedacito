@@ -348,7 +348,7 @@ def _install_fake_keyring(monkeypatch, initial: dict | None = None):
 def test_keyring_resolution_across_llm_servers_and_settings_api(monkeypatch):
     store = _install_fake_keyring(monkeypatch, {
         ("pedacito", "openai"): "sk-from-keyring",
-        ("customsvc", "local-strata"): "sk-strata-kr",
+        ("pedacito-customsvc", "local-strata"): "sk-strata-kr",
     })
 
     # secrets_store helpers
@@ -358,11 +358,15 @@ def test_keyring_resolution_across_llm_servers_and_settings_api(monkeypatch):
     secrets_store.delete_secret("pedacito", "extra")
     assert ("pedacito", "extra") not in store
 
+    # Non-pedacito OS keyring services are refused (ARCH-07 / WP-9001b).
+    with pytest.raises(secrets_store.SecretStoreError):
+        secrets_store.parse_keyring_ref("customsvc/local-strata", allow_bare=True)
+
     # llm._api_key() resolves keyring:<service>/<account> and api_key_keyring
     cfg1 = config_mod.Config(api_key="keyring:pedacito/openai", api_key_env="")
     assert _api_key(cfg1) == "sk-from-keyring"
 
-    cfg2 = config_mod.Config(api_key="", api_key_env="", api_key_keyring="customsvc/local-strata")
+    cfg2 = config_mod.Config(api_key="", api_key_env="", api_key_keyring="pedacito-customsvc/local-strata")
     assert _api_key(cfg2) == "sk-strata-kr"
 
     # api_key_env still beats api_key_keyring and api_key
@@ -370,14 +374,14 @@ def test_keyring_resolution_across_llm_servers_and_settings_api(monkeypatch):
     cfg3 = config_mod.Config(
         api_key="keyring:pedacito/openai",
         api_key_env="KR_TEST_ENV",
-        api_key_keyring="customsvc/local-strata",
+        api_key_keyring="pedacito-customsvc/local-strata",
     )
     assert _api_key(cfg3) == "sk-from-env"
 
     # servers._headers_for() resolves keyring references
     h1 = servers._headers_for({"api_key": "keyring:pedacito/openai"})
     assert h1 == {"Authorization": "Bearer sk-from-keyring"}
-    h2 = servers._headers_for({"api_key_keyring": "customsvc/local-strata"})
+    h2 = servers._headers_for({"api_key_keyring": "pedacito-customsvc/local-strata"})
     assert h2 == {"Authorization": "Bearer sk-strata-kr"}
 
     # settings_api._endpoint_auth() resolves keyring references
@@ -385,7 +389,7 @@ def test_keyring_resolution_across_llm_servers_and_settings_api(monkeypatch):
         {},
         {
             "p1": {"base_url": "http://127.0.0.1:8090/v1", "api_key": "keyring:pedacito/openai"},
-            "p2": {"base_url": "http://127.0.0.1:8091/v1", "api_key_keyring": "customsvc/local-strata"},
+            "p2": {"base_url": "http://127.0.0.1:8091/v1", "api_key_keyring": "pedacito-customsvc/local-strata"},
         },
     )
     assert auth["http://127.0.0.1:8090"] == {"Authorization": "Bearer sk-from-keyring"}

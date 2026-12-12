@@ -1,42 +1,39 @@
 🌐 [English](README.md) | **Español**
 
-<p align="center">
-  <img src="pedacito/gui/static/icons/pedacito.png" alt="Pedacito" width="96" />
-</p>
+# <img src="pedacito/gui/static/icons/pedacito.png" alt="" width="32" height="32" align="absmiddle" /> Pedacito
 
-# Pedacito
-
-[![PyPI](https://img.shields.io/badge/PyPI-v0.8.6-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.9.0-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
 ![EN / ES](https://img.shields.io/badge/Docs-EN%20%2F%20ES-orange)
 
-**Pedacito** (`pdc`) es un arnés de programación con IA, local primero, y orquestador especialista multimodelo diseñado para GPUs locales (desde modelos densos de 4B hasta modelos MoE dispersos de 35B+), servidores de inferencia en LAN/Tailscale y modelos alojados de frontera opcionales — todo en un núcleo puro de Python 3.11+ sin Node.js. Corta tu código en piezas pequeñas y con límites precisos para que los modelos locales lean y editen solo las líneas que importan.
+**Pedacito** (`pdc`) es un **arnés de programación con IA, local primero, y orquestador multimodelo** diseñado desde cero para GPUs locales (desde modelos densos de 4B hasta modelos MoE dispersos de 35B+), servidores de inferencia en LAN/Tailscale y modelos alojados de frontera opcionales — todo en **Python 3.11+ puro sin Node.js**.
 
-### Capacidades principales
+A diferencia de los agentes pensados para la nube que añaden modelos locales como un extra, Pedacito corta tu código en piezas AST con límites precisos, autocalibra la caché KV y los niveles de razonamiento de tu servidor, y te permite combinar GPUs locales con modelos de frontera opcionales bajo límites de gasto explícitos — con **cero desvío silencioso a la nube**.
 
-1. **Cada interfaz, un solo motor:** Lanzamiento de GUI en 2 niveles (aplicación de escritorio nativa `pedacito[desktop]` con `PySide6` en Windows, macOS y Linux, o GUI web sin compilación en el navegador predeterminado con `--browser`), TUI en pantalla dividida sin dependencias, CLI de un solo comando, daemon de sesiones headless y puentes `rpc`/`acp` para VS Code y Zed.
-2. **Diseñado para modelos locales, LAN/Tailscale e híbridos:** Recuperación acotada por AST e indexación multirepo en SQLite FTS5, calibración automática de modelos, enrutamiento especialista **✦ Auto-delegate**, compactación **EoCC** con prefijo caliente, orquestación de VRAM entre servidores (LM Studio, Ollama, Lemonade Server, llama.cpp, vLLM, Strata/Avalon) y minimización del costo alojado con topes de gasto (Claude, OpenAI, DeepSeek, Qwen, Gemini, OpenRouter).
-3. **Transparente, revisable y extensible:** Compositor de chat unificado (Ask / Task / Auto-route / Plan + cajón `? Help`), Inspector de Trazas de Ejecución, Inspector del Presupuesto del Prompt, revisión por bloque preparado, árbol de checkpoints con reversión, Modo Creador (`pedacito create-skill`), DAG de auditoría de seguridad (`pedacito audit`) y DAGs de flujos de trabajo y personas declarativas.
-4. **Seguro y sin conexión por defecto:** Sandbox del sistema operativo en Linux, macOS y Windows (`win_restricted`), escaneo de secretos salientes, configuraciones de proyecto sujetas a confianza, voz local opcional (`pedacito[voice]`), 7 idiomas de interfaz (EN, ES, FR, DE, PT-BR, JA, ZH) con documentación completa en EN y ES.
+### Por qué Pedacito
 
-![Espacio de trabajo de la GUI de Pedacito v0.8.0: Compositor de chat unificado con píldoras de modo Ask/Task/Auto-route/Plan, ✦ Auto-delegate, paneles Activity/Trace/Plan/Files, revisión de diff preparado y barra de telemetría en vivo](docs/assets/gui-workspace.png)
+- **Pensado primero para GPUs locales, listo para frontera cuando tú decides:** El doble bucle `execution_mode = "auto"` mantiene la fiabilidad de los modelos locales de 4B–14B con ediciones `two_phase` y desbloquea uso de herramientas `interleaved` en streaming + pensamiento nativo para modelos locales MoE de 27B–35B+ y proveedores alojados (Anthropic, OpenAI, Gemini, DeepSeek, OpenRouter, xAI). Validado de extremo a extremo en proyectos multiarchivo completos: **$0.00** 100% local en GPU doméstica y **$1.44** en total en una campaña híbrida 35B-local + frontera.
+- **Una sola instalación, todas las interfaces (sin Node.js):** Lanzamiento directo con `pdc` (asistente `setup` la primera vez, `tui` no bloqueante en pantalla dividida cuando ya está configurado), `pdc init` en un comando, autorreparación con `pdc doctor --fix`, **app de escritorio nativa PySide6** (`pedacito[desktop]`) o GUI web sin compilación (Paleta de comandos `Ctrl+K`, tarjetas en vivo de Razonamiento y Herramientas, Ejecutor de comandos en streaming, Árbol de archivos/visor, comentarios por hunk + **Request Revision**, Cockpit de Campañas), CLI de un comando, daemon y puentes `rpc`/`acp`.
+- **Seguro, fundamentado y sin conexión por defecto:** Permisos interactivos en 4 niveles con broker (`run`/`write`/`browser`/`screenshot`), sandboxes del SO en Linux, macOS y Windows (`win_restricted`), escaneo de secretos salientes, Compuerta de Alucinaciones Materiales Fundamentada en Código, valores en `.git/info/exclude` sin ensuciar `.gitignore`, credenciales con nombre en el llavero del SO, **5 Paquetes de Persona EN/ES**, voz local opcional (`pedacito[voice]`) y 7 idiomas de interfaz (EN, ES, FR, DE, PT-BR, JA, ZH) con documentación completa en EN y ES.
 
-![TUI de Pedacito v0.8.0 en pantalla dividida: transcripción junto a la barra lateral Activity & Plan, medidor de contexto y selector de idioma EN|ES en el encabezado](docs/assets/tui-split.png)
+![Espacio de trabajo de la GUI de Pedacito v0.9.0: barra superior unificada con icono Frameless Ocean & Mint, Paleta de comandos (Ctrl+K), selector de pensamiento, revisión de diff lado a lado con comentarios por hunk, paneles Activity/Plan/Files y telemetría en vivo](docs/assets/gui-workspace.png)
+
+![TUI de Pedacito v0.9.0 en pantalla dividida: transcripción en vivo con diffs integrados junto a la barra lateral Activity & Plan, nivel de pensamiento, medidor de contexto y selector EN|ES](docs/assets/tui-split.png)
 
 ## Inicio rápido en 30 segundos
 
 ```bash
 pip install pedacito                 # CLI, TUI y GUI web base (Windows: py -m pip install pedacito)
 pip install "pedacito[desktop]"      # app de escritorio nativa independiente opcional (PySide6)
+pdc                                  # inicio directo: asistente de configuración si es nuevo, o TUI si ya está configurado
+pdc init                             # incorporación de repo en un comando (.pedacitoignore, AGENTS.md, .git/info/exclude)
 pdc gui ~/code/your-project          # app de escritorio nativa (o panel de control en navegador)
-pdc tui ~/code/your-project          # terminal en pantalla dividida
 pdc ask "where is login handled?"    # CLI de un solo comando, desde la carpeta del proyecto
 ```
 
-Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp). Luego, en la GUI abre
-**Settings → Model discovery → Scan local servers**, o ejecuta `pdc models scan`.
+Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp) — o añade una clave de API alojada durante el asistente `pdc`. Luego, en la GUI abre **Settings → Model discovery → Scan local servers**, o ejecuta `pdc models scan` / `pdc doctor --fix`.
 
 > [!TIP]
 > ¿Prefieres español? Usa el selector `EN | ES` en la barra superior de la GUI, presiona `F3` en la TUI o ejecuta
@@ -62,6 +59,21 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp).
 
 Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
 
+## Novedades en 0.9.0
+
+**v0.9.0** ofrece una **experiencia diaria donde todo "simplemente funciona"**, **paridad de doble bucle local + alojado**, **5 Paquetes de Persona EN/ES integrados**, la **Compuerta de Alucinaciones Materiales Fundamentada en Código**, **Eval Harness v3**, **Composición RLM Acotada** y evolución automatizada del arnés a nivel de código con **`pdc evolve`**, manteniendo la instalación núcleo en Python 3.11+ puro sin Node.js:
+
+| Función | Resumen | Enlace a la documentación |
+|---|---|---|
+| **Experiencia diaria "simplemente funciona" (GUI, TUI y CLI)** | Ejecución directa de `pdc` (`tui`/`setup`), `pdc init` en un comando, autorreparación `pdc doctor --fix`, permisos interactivos en 4 niveles con broker (exponiendo `run`/`write`/`browser`/`screenshot` para disparar modales reales de aprobación), **Paleta de comandos (`Ctrl+K`)**, **tarjetas de Razonamiento y Llamadas a herramientas** en streaming en línea, **cajón de Ejecutor de comandos / Terminal** en streaming, **Árbol de archivos del workspace y visor numerado**, Markdown GFM completo + resaltado de sintaxis sin conexión, comentarios en bloques diff + **Request Revision**, **Clear Plan** (`pdc plan --clear`, GUI, `/plan clear` en TUI), **selector Index Scope** y desconflito no intrusivo en `.git/info/exclude`, y TUI renovada no bloqueante (`Esc` cancela, `Ctrl+C` seguro, redimensión `SIGWINCH`, `/resume`, `/copy`, `/auth`, `/ignore`, `/persona`). | [USAGE.md](docs/es/USAGE.md) |
+| **Doble bucle local + alojado y autocalibración en 2 niveles** | `execution_mode = "auto"` (mantiene `two_phase` en modelos locales de 4B–14B y desbloquea `interleaved` en streaming con pensamiento y herramientas nativas de Gemini/Responses/Anthropic en modelos capaces o alojados) sobre `LLMClient.chat_turn()` unificado. Añade **autocalibración en 2 niveles** (microsonda automática Tier-0 de ~6s + Tier-1 `pdc calibrate`), `arch_library.json` guiada por datos + descubrimiento local multinivel de razonamiento (`Qwen4` `off/low/high/xhigh`, `Qwen3.8` `off/low/medium/xhigh`, sondeo en vivo de `supported levels:` en la plantilla de chat de `llama-server`), telemetría multiplataforma de VRAM y TTFT/prefill/decode separados, y **credenciales con nombre por proveedor** (`api_key_ref`, `billing_mode`, interfaz del llavero del SO). | [MODEL_GUIDE.es.md](MODEL_GUIDE.es.md) |
+| **5 Paquetes de Persona EN/ES integrados** | Capas estilísticas y de flujo de trabajo libres de marcas (**El Capitán / The Captain**, **El Audaz / The Maverick**, **La Estratega / The Fixer**, **El Taller / The Atelier**, **El Alquimista / The Alchemist**) con indicaciones de `<40` tokens y paquetes de usuario en `~/.config/pedacito/personas/`, separados de los roles restrictivos de capacidad `AgentPersona` (`pedacito/personas/{roles,packs}`). | [TECHNIQUES.es.md](TECHNIQUES.es.md) |
+| **Compuerta de Alucinaciones Materiales Fundamentada en Código** | Verificación en dos etapas (`pedacito/grounding_gate.py`) que combina comprobación determinista en milisegundos de rutas, símbolos, líneas, pruebas y métricas con un juez opcional en Etapa 2. Clasifica hallazgos en **Materiales** frente a **Menores**, bloquea la autoaceptación desatendida ante marcas materiales y se integra en `ask`, `audit`, `review`, informes de entrega de Campañas y `scorecard.json`. | [TECHNIQUES.es.md](TECHNIQUES.es.md) |
+| **Eval Harness v3, Composición RLM Acotada y `pdc evolve`** | **Eval Harness v3** agrega Pooled Criterion Pass Rate denso, Hallucination-Gated All-Pass Rate, Near-Pass (`0`/`<=1`/`<=2`), barras de fiabilidad a 3 intentos, contabilidad de costo en 5 cubetas, divisiones estratificadas y matrices de transferencia entre modelos y con razonamiento desactivado. La **Composición RLM Acotada** (`pedacito/rlm_exec.py`) habilita `sub_query`/`map_chunks`/`chunk_text` de solo lectura dentro del sandbox AST de `mcp_codemode` más trayectorias de currículo de descomposición en 3 etapas. **`pdc evolve`** automatiza la evolución a nivel de código del arnés con archivo en disco (`.pedacito/evolve/`), frontera de Pareto precisión-vs-contexto, compuerta `min_delta` y bloqueos de seguridad no anulables. | [TECHNIQUES.es.md](TECHNIQUES.es.md) |
+
+<details>
+<summary>Versiones anteriores (v0.3.0 – v0.8.6)</summary>
+
 ## Novedades en 0.8.6
 
 **v0.8.6** consolida **v0.8.1–v0.8.6** en un lanzamiento unificado: controles unificados de pensamiento y razonamiento entre proveedores locales y alojados, escrituras externas por diff y sandbox dinámico para servicios locales, Modo Campaña plan-first con Cockpit en vivo en la GUI, enrutamiento semántico solo en CPU y mejoras de arquitectura modular y confianza de edición:
@@ -73,9 +85,6 @@ Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para
 | **Modo Campaña plan-first y Cockpit en vivo (v0.8.4)** | DAGs de paquetes de trabajo respaldados por índice, aislamiento con worktrees de git y checkpoints/VirtualWorkspace sin git, enrutamiento híbrido por paquete, paquetes de revisión sin bucles de herramientas, `CampaignJournal` resistente a fallos, Cockpit de Campaña en la GUI con Pausar/Tomar el control/Reanudar y alertas por `--channels`. | [CAMPAIGNS.md](docs/es/CAMPAIGNS.md) |
 | **Enrutamiento semántico solo en CPU (`pedacito[router]`, v0.8.3)** | Enrutador de embeddings estáticos `model2vec` EN/ES con carga diferida (cero VRAM de GPU), límite de seguridad asesor en 3 niveles y benchmark de enrutamiento de 260 prompts EN/ES. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md) |
 | **Arquitectura, confianza de edición y alto contraste (v0.8.1–v0.8.2)** | Descomposición modular en paquetes (`tools/`, `edits/`, `llm/transports/`, `gui/routes/`, `loop/phases/`), consolidación de `SessionStore`, WAL de revisión atómico, compuertas de verificación conscientes de creación y seguras ante parámetros flecha, traspaso de VRAM de Lemonade para generación de imágenes y conmutador universal WCAG AAA de alto contraste en los 7 locales de la interfaz. | [CONTRIBUTING.md](docs/es/CONTRIBUTING.md) |
-
-<details>
-<summary>Versiones anteriores (v0.3.0 – v0.8.0)</summary>
 
 ## Novedades en 0.8.0
 

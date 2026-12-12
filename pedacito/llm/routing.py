@@ -54,9 +54,22 @@ def _api_key(cfg) -> str:
     explicit key is set (the built-in default is LM Studio's dummy
     "lm-studio"), matching ``servers._headers_for`` and
     ``settings_api._endpoint_auth``."""
-    env = getattr(cfg, "api_key_env", "") or ""
+    env = (getattr(cfg, "api_key_env", "") or "").strip()
     if env:
-        return os.environ.get(env, "")
+        value = os.environ.get(env, "")
+        if not value and is_external_provider(cfg):
+            # WP-9014 (CLI-06): never send an unauthenticated request for a
+            # hosted profile and fail later with an opaque 401. Name the exact
+            # missing variable and the two supported ways to provide it.
+            from .errors import LLMError
+            raise LLMError(
+                f"Environment variable {env} is not set, but this hosted "
+                f"profile uses api_key_env = \"{env}\".\n"
+                f"  - Export it for this shell: export {env}=...\n"
+                f"    (PowerShell: $env:{env}=\"...\")\n"
+                "  - Or store it in the OS keyring: pdc config --keys\n"
+                "  - Or point api_key_env at the variable that holds your key")
+        return value
     kr_ref = getattr(cfg, "api_key_keyring", "") or ""
     raw_key = getattr(cfg, "api_key", "") or ""
     if kr_ref or (isinstance(raw_key, str)

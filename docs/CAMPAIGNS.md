@@ -73,6 +73,36 @@ A gated package is decided in one of three places:
 use **Restore Checkpoint** for that. Every decision is recorded on the package with its reason and
 time, and a `gate_decided` alert goes out if channels are configured.
 
+### Gate before merge, autofix and rollback are worktree-scoped
+
+In worktree mode the gate runs **inside the package's own worktree, before the branch merges back**
+into the campaign root. Nothing is committed to the campaign root, and no root ratchet/status
+advances, until the gate clears and the runner merges the branch. A package that fails the gate
+keeps its worktree for inspection; its changes never touch your main checkout.
+
+The same scoping applies to the two repair paths. **Autofix** applies a bounded fix inside the
+package worktree and re-runs the gate on the worktree diff, never on the live root. **Rollback**
+discards the worktree's changes (or restores the serial-mode checkpoint) and returns the package
+to `pending`, so the next resume starts it again from a clean state.
+
+### Handoff reports are source-grounded
+
+The Campaign Handoff Report (`pdc campaign report`, and the report panel in the cockpit) embeds a
+**Grounding Check** per work package. `verify_handoff_grounding` runs each package's handoff brief
+through the source-grounded material-hallucination gate: fabricated file paths, invented symbols
+and false test-pass claims are flagged as **material** and block auto-acceptance, while small
+line-offset slips are marked **minor**. A report with material flags tells the release owner to
+re-review that package before signing off; see
+[SECURITY.md](SECURITY.md#source-grounded-hallucination-gate).
+
+### Persona Pack briefing and handoff headers
+
+When a Persona Pack is active, its labels flow into the campaign too. The package **briefing
+header** and the report's **handoff header** are resolved through the active pack (for example
+`the_captain`), so the operator-facing copy matches the chosen persona. A pack can only change
+these cosmetic labels — it can never alter permissions, sandbox, budgets or verification rules.
+See [Personas](USAGE.md#personas).
+
 ## Crash-proof resume
 
 The journal is written atomically (temporary file, `fsync`, then `os.replace`) under a

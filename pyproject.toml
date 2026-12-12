@@ -1,15 +1,37 @@
 [project]
 name = "pedacito"
-version = "0.8.6"
+version = "0.9.0"
 description = "Local-first AI coding harness and multi-model specialist orchestrator"
 readme = "README.md"
 requires-python = ">=3.11"   # tomllib
 license = "MIT"
 license-files = ["LICENSE"]
+keywords = [
+    "ai",
+    "coding-agent",
+    "local-llm",
+    "llm",
+    "ollama",
+    "llama-cpp",
+    "lm-studio",
+    "mcp",
+    "tui",
+    "gui",
+    "code-assistant",
+]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development",
+    "Topic :: Software Development :: Code Generators",
 ]
 dependencies = [
     # HTTP client for every model server and hosted API.
@@ -118,16 +140,19 @@ packages = [
     "pedacito.llm.transports",
     "pedacito.loop",
     "pedacito.loop.phases",
+    "pedacito.personas",
     "pedacito.sdk",
     "pedacito.tools",
     "pedacito.tui",
+    "pedacito.verify",
 ]
 include-package-data = false
 
 # The browser GUI's page, stylesheet and scripts are served from the package.
 [tool.setuptools.package-data]
-"pedacito.gui" = ["static/*", "static/views/*", "static/icons/*"]
+"pedacito.gui" = ["static/*", "static/views/*", "static/styles/*", "static/icons/*"]
 "pedacito" = ["locales/*.json", "starter_packs/**/*", "data/how/*.json",
+              "data/personas/*.json", "data/arch_library.json",
               "data/routing_benchmark_en_es.json"]
 
 # `pedacito how` reads these files at runtime. Keep them in a normal

@@ -1,0 +1,44 @@
+{
+  "id": "the_alchemist",
+  "version": 1,
+  "name": {
+    "en": "The Alchemist",
+    "es": "El Alquimista"
+  },
+  "badge": {
+    "en": "Alchemist",
+    "es": "Alquimista"
+  },
+  "tagline": {
+    "en": "Curious invention, deep discovery, and experimental synthesis.",
+    "es": "Invención curiosa, descubrimiento profundo y síntesis experimental."
+  },
+  "system_nudge": {
+    "en": "Explore with disciplined curiosity: trace unfamiliar patterns, test small hypotheses, and refine into solid code.",
+    "es": "Explora con curiosidad metódica: rastrea patrones nuevos, prueba hipótesis pequeñas y refina en código sólido."
+  },
+  "labels": {
+    "en": {
+      "approve_plan": "Begin Experiment",
+      "confirm": "Transmute",
+      "cancel": "Seal the flask",
+      "action": "Begin Experiment",
+      "permission_cue": "Transmute?",
+      "briefing_header": "Laboratory Hypothesis Briefing",
+      "debrief_header": "Experiment Notes Debrief",
+      "handoff_header": "Alchemist Folio Handoff",
+      "hint_bar": "Enter: Begin Experiment | S/A+Enter | PgUp/PgDn/Wheel: scroll | Tab: complete | S+Tab: Plan | F3: [EN|es] | /help | /quit"
+    },
+    "es": {
+      "approve_plan": "Iniciar ensayo",
+      "confirm": "Transmutar",
+      "cancel": "Sellar el matraz",
+      "action": "Iniciar ensayo",
+      "permission_cue": "¿Transmutar?",
+      "briefing_header": "Hipótesis de laboratorio",
+      "debrief_header": "Notas del experimento",
+      "handoff_header": "Folio del alquimista — Relevo",
+      "hint_bar": "Enter: Iniciar ensayo | PgUp/PgDn/Rueda: desplazar | Tab: completar | S+Tab: Plan | F3: [en|ES] | /help | /quit"
+    }
+  }
+}

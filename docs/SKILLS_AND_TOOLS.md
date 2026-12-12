@@ -11,6 +11,10 @@ custom skills, named MCP servers, JSON hooks, and prompt overrides. Settings liv
 - [Bundled skills](#bundled-skills)
 - [Custom skills](#custom-skills)
 - [Named MCP servers](#named-mcp-servers)
+- [Drop-in importers (`pdc import`)](#drop-in-importers-pdc-import)
+- [Curated MCP recipes (`pdc mcp add`)](#curated-mcp-recipes-pdc-mcp-add)
+- [Slash prompt templates (`.pedacito/commands/*.md`)](#slash-prompt-templates-pedacitocommandsmd)
+- [Broker-backed tool exposure](#broker-backed-tool-exposure)
 - [MCP Codemode (`mcp_code`)](#mcp-codemode-mcp_code)
 - [JSON hooks](#json-hooks)
 - [Image generation action](#image-generation-action)
@@ -113,6 +117,67 @@ the catalog is replaced by a single `tool_search` action that fetches the top-K 
 demand. Manage the lifecycle with `pedacito mcp status|login|logout|restart`, and serve
 Pedacito's own read-only tools (`find`, `outline`, `callers`, `context`, `read`) with
 `pedacito mcp serve --root .`.
+
+## Drop-in importers (`pdc import`)
+
+`pedacito import` converts coding-agent conventions into inert `.pedacito/` files. It is
+read-only by default and writes only with `--apply`, skips existing files unless `--overwrite`,
+and never activates hooks.
+
+```bash
+pedacito import claude        # CLAUDE.md, .claude/commands, .claude/skills, settings.json hooks, MCP
+pedacito import opencode      # AGENTS.md, .opencode/commands, .opencode/skills, opencode.json MCP
+pedacito import mcp           # .mcp.json or claude_desktop_config.json MCP servers only
+pedacito import pi            # .pi/prompts, .pi/skills, .pi/instructions.md
+pedacito import cursor        # .cursor/rules/*.mdc
+```
+
+Two safety rules apply to every source. **Secret blanking:** inline MCP env values whose
+name looks like a token/key/secret (or whose value already looks like a secret) are written
+as an empty string with a comment telling you to set them in your environment, so an import
+never copies a raw credential. **Trust:** every imported MCP server table is written with
+`trusted = false`, and imported commands, skills and hooks stay inert until you review them
+and (for project servers) run `pedacito trust`. Imported command files land under
+`.pedacito/commands/` and imported skills under `.pedacito/skills/`. See
+[USAGE.md](USAGE.md) for the full command surface.
+
+## Curated MCP recipes (`pdc mcp add`)
+
+`pdc mcp add <recipe>` writes a ready-to-review `[mcp_servers.<name>]` table from a curated
+offline recipe — no network, no token written:
+
+```bash
+pdc mcp add filesystem    # npx @modelcontextprotocol/server-filesystem .
+pdc mcp add github        # npx @modelcontextprotocol/server-github (needs GITHUB_PERSONAL_ACCESS_TOKEN)
+pdc mcp add sqlite        # npx @modelcontextprotocol/server-sqlite --db-path ./data.db
+pdc mcp add postgres      # npx @modelcontextprotocol/server-postgres (needs DATABASE_URL)
+pdc mcp add playwright    # npx @playwright/mcp@latest
+pdc mcp add fetch         # uvx mcp-server-fetch
+```
+
+`--project` writes to the project `.pedacito.toml` instead of the user config; `--force`
+replaces an existing server table; `--dry-run` shows the recipe without writing; and
+`--list-recipes` prints the six recipes. Every added server is `trusted = false`. The same
+six recipes are offered by the **Settings → MCP Servers** recipe picker in the GUI.
+
+## Slash prompt templates (`.pedacito/commands/*.md`)
+
+Custom slash prompts live in `.pedacito/commands/*.md` (or in a package's `commands/`
+assets). Each file's stem becomes a slash command discoverable through the `/` popup in the
+TUI and the `/` template picker in the GUI composer — for example `.pedacito/commands/review.md`
+surfaces as `/review`. A template is plain Markdown, injected into the prompt when you invoke
+it; it is inert data, never executed. `pdc import` populates this folder from `.claude/commands`
+and `.opencode/commands`, and Creator Mode (`pdc create-skill --kind command`) can author a
+new one.
+
+## Broker-backed tool exposure
+
+In an interactive session (GUI, TUI or RPC) the live permission broker may expose tools the
+config left off — `run`, `write`/`append`/`move`/`delete`, `browser` and `screenshot` — so you
+can approve one ad hoc. The offers are broker-only: headless, `safe_mode` and `plan` runs
+stay fail-closed, and a tool offered this way still goes through the same target check,
+scrubbed diff and taint quarantine as a configured one. See
+[SECURITY.md](SECURITY.md#broker-backed-capability-escalation-stays-fail-closed).
 
 ## MCP Codemode (`mcp_code`)
 

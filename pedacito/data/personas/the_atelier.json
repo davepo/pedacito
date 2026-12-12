@@ -1,0 +1,44 @@
+{
+  "id": "the_atelier",
+  "version": 1,
+  "name": {
+    "en": "The Atelier",
+    "es": "El Taller"
+  },
+  "badge": {
+    "en": "Atelier",
+    "es": "Taller"
+  },
+  "tagline": {
+    "en": "Expressive craft, visual identity, and resilient iteration.",
+    "es": "Oficio expresivo, identidad visual e iteración resiliente."
+  },
+  "system_nudge": {
+    "en": "Craft with visual intent: honor clean layout, typography, and tactile polish, leaving no wasted strokes.",
+    "es": "Crea con intención visual: cuida composición, tipografía y detalle táctil, sin trazos innecesarios."
+  },
+  "labels": {
+    "en": {
+      "approve_plan": "Commit to Canvas",
+      "confirm": "Shape It",
+      "cancel": "Scrap the sketch",
+      "action": "Commit to Canvas",
+      "permission_cue": "Shape It?",
+      "briefing_header": "Studio Critique Briefing",
+      "debrief_header": "Studio Restored — No Wasted Strokes",
+      "handoff_header": "Studio Folio Handoff",
+      "hint_bar": "Enter: Commit to Canvas | S/A+Enter | PgUp/PgDn/Wheel: scroll | Tab: complete | S+Tab: Plan | F3: [EN|es] | /help | /quit"
+    },
+    "es": {
+      "approve_plan": "Al lienzo",
+      "confirm": "Dar forma",
+      "cancel": "Descartar boceto",
+      "action": "Al lienzo",
+      "permission_cue": "¿Dar forma?",
+      "briefing_header": "Crítica de taller — Plan",
+      "debrief_header": "Taller restaurado — Sin trazos en vano",
+      "handoff_header": "Folio del taller — Relevo",
+      "hint_bar": "Enter: Al lienzo | PgUp/PgDn/Rueda: desplazar | Tab: completar | S+Tab: Plan | F3: [en|ES] | /help | /quit"
+    }
+  }
+}

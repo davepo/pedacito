@@ -538,8 +538,10 @@ def test_agent_view_is_wired_into_the_topbar_and_polls_only_when_open():
 
 
 def test_notify_events_reach_the_page():
-    assert "on('notify'" in APP_JS
-    assert "PDC.toast(e.body ? e.title" in APP_JS
+    ws_js = (ROOT / "pedacito" / "gui" / "static" / "views" / "workspace.js").read_text(encoding="utf-8")
+    combined = APP_JS + "\n" + ws_js
+    assert "on('notify'" in combined
+    assert "PDC.toast(e.body ? e.title" in combined
 
 
 def test_agent_css_classes_exist():

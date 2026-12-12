@@ -16,8 +16,9 @@ from .types import (
     _NUMBERED_LINE_RX,
     _PackItem,
     _READ_HEAD_RX,
-    _agent_attr,
     _norm_key,
+    LoopServices,
+    _agent_attr,
 )
 
 
@@ -762,6 +763,11 @@ def fit_messages(agent, messages: list[dict], client=None) -> bool:
         max_chars = max(500, min(2500, int(room * 3.6 * 0.10)))
         while True:
             before = estimate_messages(messages, est)
+            pre = agent._hook("pre_compact", mode="fold_middle") \
+                if callable(getattr(agent, "_hook", None)) else None
+            if getattr(pre, "denied", False):
+                # A pre_compact hook may veto the fold; fall through to eviction.
+                break
             compacted = manager.compact(
                 messages, mode="fold_middle", keep_pairs=keep,
                 max_chars=max_chars, hypotheses=agent._failed_hypotheses)
@@ -828,6 +834,10 @@ def maybe_eocc_compact(agent, messages: list[dict], client=None) -> bool:
     else:
         brief = cm.build_eocc_handoff_brief(cfg, **anchors)
     manager = cm.ContextManager(cfg, provider_kind=str(getattr(cfg, "provider", "") or ""))
+    pre = agent._hook("pre_compact", mode=regime) \
+        if callable(getattr(agent, "_hook", None)) else None
+    if getattr(pre, "denied", False):
+        return False
     if regime == "sac":
         state = getattr(agent, "_sac_state", None)
         result = manager.compact(messages, mode="sac", sac_state=state)
@@ -854,6 +864,7 @@ def maybe_eocc_compact(agent, messages: list[dict], client=None) -> bool:
                     tokens_after=tokens_after)
     except Exception:
         pass
+    agent._hook("post_compact", mode=regime, folds=agent.fold_count)
     return True
 
 def _eocc_anchors(agent, messages: list[dict]) -> dict:
@@ -1053,6 +1064,10 @@ def idle_compact_if_due(agent, now=None) -> fold_mod.IdleCompactResult | None:
     manager = context_manager_mod.ContextManager(
         cfg, provider_kind=str(getattr(cfg, "provider", "") or ""))
     before_chars = fold_mod._total_chars(msgs)
+    pre = agent._hook("pre_compact", mode="idle_compact") \
+        if callable(getattr(agent, "_hook", None)) else None
+    if getattr(pre, "denied", False):
+        return None
     compacted = manager.compact(msgs, mode="idle_compact", keep_pairs=2)
     res = fold_mod.IdleCompactResult(
         compacted=compacted.compacted,
@@ -1067,6 +1082,7 @@ def idle_compact_if_due(agent, now=None) -> fold_mod.IdleCompactResult | None:
                    messages_after=res.messages_after,
                    chars_reclaimed=res.chars_reclaimed)
         agent._lossy = True
+        agent._hook("post_compact", mode="idle_compact")
     return res
 
 def model_state(agent, state_msg: str, client=None) -> str:
@@ -1095,3 +1111,9 @@ def model_state(agent, state_msg: str, client=None) -> str:
         agent._set_site("gather", client)
     text = (text or "").strip()
     return (fold_mod_.STATE_HEAD + "\n" + text[:1600]) if text else ""
+
+
+# ARCH-24: explicit LoopServices DI (replaces the scattered
+# _loop_attr/_agent_attr sys.modules lookups).
+_svc = LoopServices()
+

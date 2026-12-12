@@ -253,7 +253,7 @@ def test_allowlist_entries_land_in_expected_sections():
     assert "pedacito.sdk" in categories["public_api"]["modules"]
     assert "pedacito.sdk.conformance" in categories["public_api"]["modules"]
     for key in (
-        "pedacito/edits.py::duplicate_tail_refusal",
+        "pedacito/edits/apply_group.py::duplicate_tail_refusal",
         "pedacito/sandbox_win.py::run_sandboxed",
         "pedacito/sandbox_win.py::JOBOBJECT_BASIC_UI_RESTRICTIONS",
     ):

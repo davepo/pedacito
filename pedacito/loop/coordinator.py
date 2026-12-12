@@ -50,8 +50,9 @@ from .types import (
     _cancel_requested,
     _emit_run_cancelled,
     _fire,
-    _loop_attr,
     _transport_outage,
+    LoopServices,
+    task_context,
 )
 from .verify import (
     _capture_contract_baseline,
@@ -342,20 +343,24 @@ class RunCoordinator:
         partial_tasks: list[tuple[str, int, int]] = []
         red_tasks: list[str] = []   # WP-8104: marked [?] unverified (gate RED / tests not run)
         started_at = time.monotonic()
+        # Attach the run's explicit TaskRunContext (ARCH-23) before any model
+        # work, so the legacy cfg._* blackboard and its isolated per-run home
+        # agree for the whole run.
+        task_context(cfg)
         # Establish the run's deadline + strict cost budget from the same anchor
         # the loop already uses, before any model load or lease, so gates, tests,
         # backoff and child launches are all clamped to it.
-        _loop_attr("ensure_run_budget", ensure_run_budget)(cfg, max_minutes, now=started_at)
+        _svc.ensure_run_budget(cfg, max_minutes, now=started_at)
         # Reports/edit summaries carried into later task prompts so a fresh
         # context still benefits from earlier findings.
         context_notes: list[str] = []
         workspace.log_event(root, f"auto loop: plan={plan_path.name}"
                                   f" verify={verify or '(none)'}")
-        _loop_attr("_lint_plan_titles", _lint_plan_titles)(root, plan_path)
+        _svc._lint_plan_titles(root, plan_path)
 
         def plan_changed(path: Path, reason: str = "updated") -> None:
             """A box just changed on disk: push it to the page immediately."""
-            _loop_attr("emit_plan_updated", emit_plan_updated)(path, root=Path(root), cfg=cfg, reason=reason)
+            _svc.emit_plan_updated(path, root=Path(root), cfg=cfg, reason=reason)
 
         # The plan may have been generated just before the loop started; announce
         # the current checklist so the Plan panel fills before Task 1's first
@@ -479,7 +484,7 @@ class RunCoordinator:
                 f"deleted: {', '.join(info['deleted'][:12]) or 'nothing'}). The "
                 "workspace is at the last verified-green state -- re-read files "
                 "before building on them.")
-            _loop_attr("_prune_notes", _prune_notes)(context_notes)
+            _svc._prune_notes(context_notes)
             # BUG-003 (v0.5.2 dogfood): a rollback can restore a test file to its
             # one-line skeleton stub (or delete the only test file). pytest then
             # collects 0 tests and exits 5 -- name the file(s) so "no tests ran"
@@ -505,7 +510,7 @@ class RunCoordinator:
                     + "\nThe rollback left these test file(s) with no executable "
                     "tests. `pytest` collects 0 tests (exit 5) -- that is NOT a "
                     "green verification; rewrite the tests before relying on it.")
-                _loop_attr("_prune_notes", _prune_notes)(context_notes)
+                _svc._prune_notes(context_notes)
 
         def offer_remediation(task: str, tr, miss: str) -> bool:
             """Record a failed verification's report as a context note and insert
@@ -527,9 +532,9 @@ class RunCoordinator:
                 f"The report's suggested fix is only a hypothesis: if it would "
                 f"change behavior the goal freezes (timing, movement, rules), "
                 f"do NOT apply it -- explain the conflict in your reply "
-                f"instead:\n{_loop_attr('_clip_report', _clip_report)(tr.reply)}")
-            _loop_attr("_prune_notes", _prune_notes)(context_notes)     # run anchor + latest two
-            _loop_attr("insert_task_before", insert_task_before)(plan_path, task, _REMEDIATION_TITLE,
+                f"instead:\n{_svc._clip_report(tr.reply)}")
+            _svc._prune_notes(context_notes)     # run anchor + latest two
+            _svc.insert_task_before(plan_path, task, _REMEDIATION_TITLE,
                                notify=plan_changed)
             pending_check[:] = [task]       # the repair's outcome belongs to THIS check
             print(f"  [verification task failed: {miss} -- inserted a repair "
@@ -551,9 +556,7 @@ class RunCoordinator:
             the same, still-unchecked task up again, "retire" when the caller must
             count and mark the failure, and "" when the miss is NOT procedural
             and the normal remediation/failure path applies."""
-            blocker = _loop_attr(
-                "_environment_blocker_reason",
-                _environment_blocker_reason)(task, tr, cfg)
+            blocker = _svc._environment_blocker_reason(task, tr, cfg)
             if blocker:
                 events_mod.get(root, cfg).emit(
                     "verification_retired",
@@ -567,17 +570,15 @@ class RunCoordinator:
                     root, f"verification check retired (environment blocker): "
                           f"{blocker}", "WARN")
                 return "retire"
-            if not _loop_attr("_evidence_miss_is_procedural", _evidence_miss_is_procedural)(task, tr):
+            if not _svc._evidence_miss_is_procedural(task, tr):
                 return ""
-            drove = _loop_attr("_used_live_evidence", _used_live_evidence)(tr.steps)
+            drove = _svc._used_live_evidence(tr.steps)
             gap = ("it ran the app but never observed it" if drove
                    else "it never drove the app")
             tries = retried.get(task, 0)
             if tries < _MAX_TASK_RETRIES:
                 retried[task] = tries + 1
-                retry_note[:] = [_loop_attr(
-                    "_build_procedural_retry_note",
-                    _build_procedural_retry_note)(drove, cfg)]
+                retry_note[:] = [_svc._build_procedural_retry_note(drove, cfg)]
                 print(f"  [verification task failed: {miss} -- but {gap}, so the "
                       f"failure describes the check run, not the product; "
                       f"re-running it once]", file=sys.stderr)
@@ -604,7 +605,7 @@ class RunCoordinator:
             from .. import spec as spec_mod
 
         def _open_task_count() -> int:
-            return sum(1 for ln in _loop_attr("read_plan", read_plan)(plan_path) if _is_unchecked(ln))
+            return sum(1 for ln in _svc.read_plan(plan_path) if _is_unchecked(ln))
 
         final_state = {"ran": False}     # did the real shell check ever run?
         if verify and verify_final:
@@ -627,7 +628,7 @@ class RunCoordinator:
                 # cfg rides along so the check gets the configured environment
                 # (env_passthrough / scrub_env) and run_verify records the outcome
                 # in project memory exactly once.
-                ok, out = _loop_attr("run_verify", run_verify)(root, verify, cfg=cfg)
+                ok, out = _svc.run_verify(root, verify, cfg=cfg)
                 final_state["ran"] = True
                 if verify_final:
                     # Tell `auto`'s post-run pass that the whole-goal check has
@@ -648,22 +649,21 @@ class RunCoordinator:
                     pass
 
         while max_tasks == 0 or attempted < max_tasks:
-            if _loop_attr("_cancel_requested", _cancel_requested)(cfg, client):
+            if _svc._cancel_requested(cfg, client):
                 print(f"\n[stopped by user; {plan_path.name} keeps its "
                       f"remaining unchecked tasks]", file=sys.stderr)
                 workspace.log_event(root, "auto stopped by user", "WARN")
-                _loop_attr("_emit_run_cancelled", _emit_run_cancelled)(root, cfg, "loop", plan=str(plan_path))
+                _svc._emit_run_cancelled(root, cfg, "loop", plan=str(plan_path))
                 break
-            nxt = _loop_attr("next_task", next_task)(_loop_attr("read_plan", read_plan)(plan_path))
+            nxt = _svc.next_task(_svc.read_plan(plan_path))
             if nxt is None:
                 # TUI-01/P3-01: a scaffold build that still has failed tasks
                 # gets a bounded final repair pass -- reopen the [!] boxes and
                 # re-attempt them once, instead of leaving the build half-done.
                 if (final_repairs_left > 0 and failed and max_tasks == 0
-                        and not _loop_attr("_cancel_requested",
-                                           _cancel_requested)(cfg, client)):
+                        and not _svc._cancel_requested(cfg, client)):
                     final_repairs_left -= 1
-                    reopened = _loop_attr("reopen_failed", reopen_failed)(
+                    reopened = _svc.reopen_failed(
                         plan_path, notify=plan_changed)
                     if reopened:
                         print(f"\n[final repair pass: re-attempting "
@@ -724,12 +724,12 @@ class RunCoordinator:
             try:
                 from .. import verify as _verify_mod
                 cfg._plan_pending_files = _verify_mod.queued_plan_files(
-                    [ln for ln in _loop_attr("read_plan", read_plan)(plan_path)
-                     if _loop_attr("_is_unchecked", _is_unchecked)(ln)] + [goal])
+                    [ln for ln in _svc.read_plan(plan_path)
+                     if _svc._is_unchecked(ln)] + [goal])
             except Exception:
                 cfg._plan_pending_files = []
-            if _loop_attr("_is_noop_verify_item", _is_noop_verify_item)(task) and \
-                    _loop_attr("_noop_verify_already_green", _noop_verify_already_green)(root, task, verify, cfg):
+            if _svc._is_noop_verify_item(task) and \
+                    _svc._noop_verify_already_green(root, task, verify, cfg):
                 # A "Run tests / Verify the page" re-check the planner should
                 # not have emitted: the loop already verified after every edit
                 # task, and the disk evidence says nothing is owed. Tick it
@@ -744,7 +744,7 @@ class RunCoordinator:
                 workspace.log_event(
                     root, "no-op verification item ticked done: workspace "
                           "already green on disk (no diff needed)")
-                _loop_attr("mark_done", mark_done)(plan_path, task, notify=plan_changed)
+                _svc.mark_done(plan_path, task, notify=plan_changed)
                 done += 1
                 notify(task)
                 continue
@@ -784,15 +784,15 @@ class RunCoordinator:
             # taken here (before the worker's first write, and once per step so
             # the step's own errors are repairable, not "pre-existing").
             cfg._auto_step = attempted
-            _loop_attr("_capture_static_baseline", _capture_static_baseline)(root, cfg)
-            _loop_attr("_capture_frontend_baseline", _capture_frontend_baseline)(root, cfg)
-            _loop_attr("_capture_contract_baseline", _capture_contract_baseline)(root, cfg)
-            _loop_attr("_capture_lang_baseline", _capture_lang_baseline)(root, cfg)
+            _svc._capture_static_baseline(root, cfg)
+            _svc._capture_frontend_baseline(root, cfg)
+            _svc._capture_contract_baseline(root, cfg)
+            _svc._capture_lang_baseline(root, cfg)
 
-            investigate = _loop_attr("_is_investigation_task", _is_investigation_task)(task)
+            investigate = _svc._is_investigation_task(task)
             # Pass cfg so the hint never promises a disabled live tool; a 1-arg
             # monkeypatched _evidence_hint keeps working through the fallback.
-            _eh = _loop_attr("_evidence_hint", _evidence_hint)
+            _eh = _svc._evidence_hint
             try:
                 _hint = _eh(task, cfg)
             except TypeError:
@@ -823,7 +823,7 @@ class RunCoordinator:
                 task_for_agent = (
                     "ORIGINAL USER GOAL (background -- the CURRENT TASK below is "
                     "the step to do now; every constraint in the goal still "
-                    "binds it):\n" + _loop_attr("_clip_report", _clip_report)(goal, budget=4000)
+                    "binds it):\n" + _svc._clip_report(goal, budget=4000)
                     + "\n\nCURRENT TASK\n" + task_for_agent)
             if context_notes:
                 task_for_agent = (
@@ -847,19 +847,19 @@ class RunCoordinator:
                 # the worker for the next task; this task may run on a
                 # specialist instead. Scored on the clean title, before the
                 # goal/context blocks are layered on.
-                task_client, _ = _loop_attr("_specialist_route", _specialist_route)(root, cfg, client, None, idx,
+                task_client, _ = _svc._specialist_route(root, cfg, client, None, idx,
                                                    task)
                 agent = Agent(idx, task_client, cfg)
                 # Forced reads are mined from the clean title only: prior reports
                 # mention files descriptively and would bloat the must-read list.
                 agent.task_targets = task
-                task_lessons = _loop_attr("_injected_lessons", _injected_lessons)(root)
+                task_lessons = _svc._injected_lessons(root)
                 if investigate:
-                    tr = _loop_attr("run_investigation_task", run_investigation_task)(
+                    tr = _svc.run_investigation_task(
                         root, cfg, agent, idx,
                         task_for_agent, answer_system=answer_system)
                 else:
-                    tr = _loop_attr("run_task", run_task)(root, cfg, task_client, agent, idx,
+                    tr = _svc.run_task(root, cfg, task_client, agent, idx,
                                   task_for_agent, apply=apply, review=False,
                                   answer_system=answer_system)
             except CancelledError:
@@ -878,17 +878,17 @@ class RunCoordinator:
                     failed += 1
                     if stop_on_fail:
                         break
-                    _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                    _svc.mark_failed(plan_path, task, notify=plan_changed)
                     continue
                 undo_step(attempted, task, f"task failed: {e}", None)
                 failed += 1
                 if stop_on_fail:
                     break
-                _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                _svc.mark_failed(plan_path, task, notify=plan_changed)
                 continue
             idx = tr.idx
 
-            if _loop_attr("_policy_denied", _policy_denied)(tr):
+            if _svc._policy_denied(tr):
                 if getattr(cfg, "safe_mode", False):
                     print("  [SAFE MODE REFUSAL: the requested edit/apply was "
                           "blocked by policy; no changes were applied]",
@@ -905,14 +905,14 @@ class RunCoordinator:
                 failed += 1
                 if stop_on_fail:
                     break
-                _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                _svc.mark_failed(plan_path, task, notify=plan_changed)
                 continue
 
             if investigate:
                 # The report is the deliverable; there is no code change to apply
                 # or verify. A failed/empty run is still a failure.
                 if (tr.reply or "").strip():
-                    miss = _loop_attr("_evidence_failure", _evidence_failure)(task, tr)
+                    miss = _svc._evidence_failure(task, tr)
                     if miss:
                         # A check nobody executed -- or nobody OPENED -- says
                         # nothing about the product: re-run it once with the
@@ -923,7 +923,7 @@ class RunCoordinator:
                             continue
                         if outcome == "retire":
                             failed += 1
-                            _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                            _svc.mark_failed(plan_path, task, notify=plan_changed)
                             repair_outcome.pop(task, None)
                             continue
                         if (tr.reply or "").startswith(
@@ -956,7 +956,7 @@ class RunCoordinator:
                                       "phase produced no prose on two attempts",
                                 "ERROR")
                             failed += 1
-                            _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                            _svc.mark_failed(plan_path, task, notify=plan_changed)
                             repair_outcome.pop(task, None)
                             continue
                         if repair_outcome.get(task) is False:
@@ -973,7 +973,7 @@ class RunCoordinator:
                                 root, "verification check retired after a "
                                       f"no-edit repair: {miss}", "ERROR")
                             failed += 1
-                            _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                            _svc.mark_failed(plan_path, task, notify=plan_changed)
                             repair_outcome.pop(task, None)
                             continue
                         if offer_remediation(task, tr, miss):
@@ -988,12 +988,12 @@ class RunCoordinator:
                         failed += 1
                         if stop_on_fail:
                             break
-                        _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                        _svc.mark_failed(plan_path, task, notify=plan_changed)
                         continue
-                    context_notes.append(f"### {task}\n{_loop_attr('_clip_report', _clip_report)(tr.reply)}")
-                    _loop_attr("_prune_notes", _prune_notes)(context_notes)   # run anchor + latest two
+                    context_notes.append(f"### {task}\n{_svc._clip_report(tr.reply)}")
+                    _svc._prune_notes(context_notes)   # run anchor + latest two
                     mark_green(attempted, task)
-                    _loop_attr("mark_done", mark_done)(plan_path, task, notify=plan_changed)
+                    _svc.mark_done(plan_path, task, notify=plan_changed)
                     done += 1
                     workspace.log_event(root, "investigation done")
                     notify(task)
@@ -1005,7 +1005,7 @@ class RunCoordinator:
                 failed += 1
                 if stop_on_fail:
                     break
-                _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                _svc.mark_failed(plan_path, task, notify=plan_changed)
                 continue
 
             ok_edits = [r for r in tr.results if r.ok]
@@ -1038,7 +1038,7 @@ class RunCoordinator:
                                       f"{', '.join(sorted(set(creation_miss))[:6])};"
                                       " retrying with creation guidance", "WARN")
                             continue
-                if task != _REMEDIATION_TITLE and _loop_attr("_declares_incomplete", _declares_incomplete)(tr.reply):
+                if task != _REMEDIATION_TITLE and _svc._declares_incomplete(tr.reply):
                     # A reply describing work still required is never a no-op,
                     # even if it incidentally contains "already". The deferred
                     # work was possible in the lookup phase, so retry once with
@@ -1064,7 +1064,7 @@ class RunCoordinator:
                     failed += 1
                     if stop_on_fail:
                         break
-                    _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                    _svc.mark_failed(plan_path, task, notify=plan_changed)
                     continue
                 if tr.fabricated and task != _REMEDIATION_TITLE:
                     # The reply's only blocks were null edits and it did not
@@ -1093,10 +1093,10 @@ class RunCoordinator:
                     failed += 1
                     if stop_on_fail:
                         break
-                    _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                    _svc.mark_failed(plan_path, task, notify=plan_changed)
                     continue
-                if (_loop_attr("_is_noop", _is_noop)(tr.reply) and task != _REMEDIATION_TITLE
-                        and _loop_attr("_is_verification_task", _is_verification_task)(task)):
+                if (_svc._is_noop(tr.reply) and task != _REMEDIATION_TITLE
+                        and _svc._is_verification_task(task)):
                     # "Nothing to change" is still a CLAIM about live behavior,
                     # and this branch used to tick it done before any gate ran:
                     # the same title with an edit applied goes through
@@ -1105,7 +1105,7 @@ class RunCoordinator:
                     # alone. Repair tasks stay exempt -- refusing to edit is
                     # their sanctioned conflict report, and the check that
                     # retries after them does the observing.
-                    miss = _loop_attr("_evidence_failure", _evidence_failure)(task, tr)
+                    miss = _svc._evidence_failure(task, tr)
                     if miss:
                         outcome = procedural_rerun(task, tr, miss)
                         if outcome == "rerun":
@@ -1115,7 +1115,7 @@ class RunCoordinator:
                             # about the product: counted and marked exactly like
                             # the investigation path, and the plan carries on.
                             failed += 1
-                            _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                            _svc.mark_failed(plan_path, task, notify=plan_changed)
                             repair_outcome.pop(task, None)
                             continue
                         if offer_remediation(task, tr, miss):
@@ -1130,9 +1130,9 @@ class RunCoordinator:
                         failed += 1
                         if stop_on_fail:
                             break
-                        _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                        _svc.mark_failed(plan_path, task, notify=plan_changed)
                         continue
-                if _loop_attr("_is_noop", _is_noop)(tr.reply):
+                if _svc._is_noop(tr.reply):
                     # "Already complete" is a CLAIM about the code, and prose
                     # alone is not evidence (BUG-202): a broken task title once
                     # let "the function is already correct" tick a step whose
@@ -1167,7 +1167,7 @@ class RunCoordinator:
                         failed += 1
                         if stop_on_fail:
                             break
-                        _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                        _svc.mark_failed(plan_path, task, notify=plan_changed)
                         continue
                     print("  [model reports the task is already complete; "
                           "marking it done]", file=sys.stderr)
@@ -1177,7 +1177,7 @@ class RunCoordinator:
                         # that retries next.
                         repair_outcome[pending_check.pop()] = False
                     mark_green(attempted, task)
-                    _loop_attr("mark_done", mark_done)(plan_path, task, notify=plan_changed)
+                    _svc.mark_done(plan_path, task, notify=plan_changed)
                     done += 1
                     continue
                 if (not (getattr(tr, "results", None) or ())
@@ -1213,7 +1213,7 @@ class RunCoordinator:
                 failed += 1
                 if stop_on_fail:
                     break
-                _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                _svc.mark_failed(plan_path, task, notify=plan_changed)
                 continue
 
             if task == _REMEDIATION_TITLE and pending_check:
@@ -1229,7 +1229,7 @@ class RunCoordinator:
             verify_failures: list[str] = []   # failure blobs this task's check saw
             check_unverified = False          # WP-8104: check retired unlaunchable
             if (verify or use_diag or spec_mod is not None
-                    or _loop_attr("_frontend_enabled", _frontend_enabled)(cfg)):
+                    or _svc._frontend_enabled(cfg)):
                 from .. import verify as verify_mod
 
                 def _gated_check(result):
@@ -1242,7 +1242,7 @@ class RunCoordinator:
                     syntax = verify_mod.check_syntax(
                         getattr(result, "results", None))
                     if not syntax:
-                        static = _loop_attr("_new_static_errors", _new_static_errors)(
+                        static = _svc._new_static_errors(
                             root, cfg, getattr(result, "changed", None) or [])
                         if static:
                             workspace.log_event(
@@ -1259,7 +1259,7 @@ class RunCoordinator:
                                 "`__all__` entry); no test or lint subprocess "
                                 "was run. Fix these first:\n"
                                 + "\n".join(f"- {e}" for e in static[:25]))
-                        fe = _loop_attr("_new_frontend_errors", _new_frontend_errors)(
+                        fe = _svc._new_frontend_errors(
                             root, cfg, getattr(result, "changed", None) or [])
                         if fe:
                             # WP-8104: creation-order awareness -- evaluate the
@@ -1298,7 +1298,7 @@ class RunCoordinator:
                                 + "\n".join(f"- {e}" for e in fe[:25]))
                         bad: list[str] = []
                         if spec_mod is not None:
-                            bad = _loop_attr("_new_contract_errors", _new_contract_errors)(
+                            bad = _svc._new_contract_errors(
                                 root, cfg, result.changed or [])
                         if bad:
                             workspace.log_event(
@@ -1335,7 +1335,7 @@ class RunCoordinator:
                 # round that raises it gets undone from its own snapshot (which
                 # holds the state before that round's writes), keeping the
                 # better earlier state, and repair stops.
-                prev_score = None if passed else _loop_attr("_failure_score", _failure_score)(output, use_diag)
+                prev_score = None if passed else _svc._failure_score(output, use_diag)
                 lesson_seen = "" if passed else str(output)[:6000]
                 while not passed:
                     # BUG-1009: a check that cannot even LAUNCH -- the verify
@@ -1347,7 +1347,7 @@ class RunCoordinator:
                     # `python -m pytest`), then the green ratchet rolled the
                     # valid steps back over the broken check. Retire the check
                     # once, loudly; the gates and the remaining tasks continue.
-                    if _loop_attr("_verify_unlaunchable", _verify_unlaunchable)(output):
+                    if _svc._verify_unlaunchable(output):
                         print(f"  [verification check retired: `{check_label}` "
                               "could not launch (the command is missing from "
                               "this environment) -- no code change can install "
@@ -1364,9 +1364,9 @@ class RunCoordinator:
                     # A missing third-party package is NOT a code bug: editing
                     # source cannot add a dependency. Install it if the user opted
                     # in, otherwise report and stop.
-                    missing = _loop_attr("missing_modules", missing_modules)(output, root=root)
+                    missing = _svc.missing_modules(output, root=root)
                     if missing:
-                        dists = ", ".join(_loop_attr("pip_name", pip_name)(m) for m in missing)
+                        dists = ", ".join(_svc.pip_name(m) for m in missing)
                         if auto_install and not installed.issuperset(missing):
                             installed.update(missing)
                             print(f"  [verify needs missing dependencies: {dists}; "
@@ -1374,7 +1374,7 @@ class RunCoordinator:
                             workspace.log_event(
                                 root, f"verify missing deps: {dists}; installing",
                                 "WARN")
-                            ok, _ = _loop_attr("install_modules", install_modules)(missing, root)
+                            ok, _ = _svc.install_modules(missing, root)
                             workspace.log_event(
                                 root, f"pip install {'ok' if ok else 'FAILED'}: {dists}",
                                 "INFO" if ok else "ERROR")
@@ -1412,7 +1412,7 @@ class RunCoordinator:
                         f"head before answering, and only then emit search/replace "
                         f"blocks for the files that need changing.")
                     try:
-                        tr2 = _loop_attr("run_task", run_task)(root, cfg, client, Agent(idx, client, cfg),
+                        tr2 = _svc.run_task(root, cfg, client, Agent(idx, client, cfg),
                                        idx, fix_task, apply=apply, review=False,
                                        answer_system=answer_system, is_repair=True)
                     except CancelledError:
@@ -1426,7 +1426,7 @@ class RunCoordinator:
                     if not passed:
                         verify_failures.append(str(output)[:6000])
                     if not passed and prev_score is not None:
-                        score = _loop_attr("_failure_score", _failure_score)(output, use_diag)
+                        score = _svc._failure_score(output, use_diag)
                         if score > prev_score and tr2.backup_dir \
                                 and tr2.backup_dir.is_dir():
                             restored = workspace.restore(root, tr2.backup_dir)
@@ -1452,21 +1452,21 @@ class RunCoordinator:
                     # This task's own repair rounds turned a failing check green:
                     # distill what it was into the lesson ledger, while the
                     # evidence is fresh. One line, mechanical, no LLM prose.
-                    _loop_attr("_record_repair_lesson", _record_repair_lesson)(root, cfg, [("verify", lesson_seen)])
+                    _svc._record_repair_lesson(root, cfg, [("verify", lesson_seen)])
                 lesson_seen = ""
                 # One observed run against the lesson effectiveness counters
                 # (R5): a clean check counts as "avoided" for every live lesson,
                 # a recurring failure kind as "recurred".
                 kinds = set()
                 for blob in verify_failures:
-                    lesson = _loop_attr("distill_repair_lesson", distill_repair_lesson)(blob, "verify")
+                    lesson = _svc.distill_repair_lesson(blob, "verify")
                     if lesson is not None:
                         kinds.add(lesson[0])
-                _loop_attr("_note_lesson_run", _note_lesson_run)(root, cfg, kinds, task_lessons)
+                _svc._note_lesson_run(root, cfg, kinds, task_lessons)
 
             if not passed:
                 if dep_blocked:
-                    dists = ", ".join(_loop_attr("pip_name", pip_name)(m) for m in dep_blocked)
+                    dists = ", ".join(_svc.pip_name(m) for m in dep_blocked)
                     print(f"  [verification blocked by missing dependencies: "
                           f"{dists}]", file=sys.stderr)
                     workspace.log_event(
@@ -1484,23 +1484,23 @@ class RunCoordinator:
                 # that never verified is a failed step whatever blocked it.
                 undo_step(attempted, task,
                           (f"verification blocked by missing dependencies: "
-                           f"{', '.join(_loop_attr('pip_name', pip_name)(m) for m in dep_blocked)}"
+                           f"{', '.join(_svc.pip_name(m) for m in dep_blocked)}"
                            if dep_blocked else
                            f"verification still failing: {check_label}"), tr)
                 failed += 1
                 if stop_on_fail:
                     break
-                _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                _svc.mark_failed(plan_path, task, notify=plan_changed)
                 continue
 
-            miss = _loop_attr("_evidence_failure", _evidence_failure)(task, tr)
+            miss = _svc._evidence_failure(task, tr)
             if miss:
                 outcome = procedural_rerun(task, tr, miss)
                 if outcome == "rerun":
                     continue
                 if outcome == "retire":
                     failed += 1
-                    _loop_attr("mark_failed", mark_failed)(
+                    _svc.mark_failed(
                         plan_path, task, notify=plan_changed)
                     repair_outcome.pop(task, None)
                     continue
@@ -1517,7 +1517,7 @@ class RunCoordinator:
                 failed += 1
                 if stop_on_fail:
                     break
-                _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                _svc.mark_failed(plan_path, task, notify=plan_changed)
                 continue
 
             if getattr(tr, "settled", tr.applied) and tr.changed:
@@ -1530,7 +1530,7 @@ class RunCoordinator:
                     "Earlier notes predate these writes; their line numbers and "
                     "defect descriptions may be stale -- re-read the current file "
                     "state before quoting it.")
-                _loop_attr("_prune_notes", _prune_notes)(context_notes)   # run anchor + latest two
+                _svc._prune_notes(context_notes)   # run anchor + latest two
 
                 if any(f.endswith((".html", ".htm", ".js", ".mjs", ".cjs"))
                        for f in tr.changed):
@@ -1587,7 +1587,7 @@ class RunCoordinator:
                 failed += 1
                 if stop_on_fail:
                     break
-                _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                _svc.mark_failed(plan_path, task, notify=plan_changed)
                 continue
 
             # WP-8104: a task whose last gate round was RED, whose tests never
@@ -1633,7 +1633,7 @@ class RunCoordinator:
 
             # WP-8103: even a settled task is refused the done tick when its only
             # product was a plan-file change, or when nothing actually landed.
-            settle_ok, settle_why = _loop_attr("_settled_for_plan", _settled_for_plan)(
+            settle_ok, settle_why = _svc._settled_for_plan(
                 tr, plan_rel)
             if not settle_ok:
                 print(f"  [task not ticked done: {settle_why}]", file=sys.stderr)
@@ -1643,14 +1643,14 @@ class RunCoordinator:
                 failed += 1
                 if stop_on_fail:
                     break
-                _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+                _svc.mark_failed(plan_path, task, notify=plan_changed)
                 continue
 
             if gate_unverified:
                 # WP-8104: [?] in the plan -- terminal like [!], but explicitly
                 # NOT done. No green checkpoint either: the ratchet target stays
                 # at the last VERIFIED-green step.
-                _loop_attr("mark_unverified", mark_unverified)(
+                _svc.mark_unverified(
                     plan_path, task, notify=plan_changed)
                 workspace.log_event(
                     root, f"task unverified ({len(red_tasks)}): edits stand, "
@@ -1659,7 +1659,7 @@ class RunCoordinator:
                 continue
 
             mark_green(attempted, task)
-            _loop_attr("mark_done", mark_done)(plan_path, task, notify=plan_changed)
+            _svc.mark_done(plan_path, task, notify=plan_changed)
             done += 1
             workspace.log_event(root, f"task done ({done})")
             notify(task)
@@ -1670,7 +1670,7 @@ class RunCoordinator:
             # inside the loop, so pay for it once now, for the record. Repair
             # and exit-code responsibility after the loop stays with the
             # caller (auto's post-run verification pass).
-            ok, out = _loop_attr("run_verify", run_verify)(root, verify, cfg=cfg)
+            ok, out = _svc.run_verify(root, verify, cfg=cfg)
             cfg._verify_final_ran = True
             cfg._verify_final_ok = ok
             print(f"  [final-only check was not reached inside the loop; running "
@@ -1699,7 +1699,7 @@ class RunCoordinator:
         # unverified at a glance.
         print("\n" + _auto_finish_tally(done, len(red_tasks), failed,
                                         rolled_back, strict_bad), file=sys.stderr)
-        remaining = sum(1 for ln in _loop_attr("read_plan", read_plan)(plan_path) if _is_unchecked(ln))
+        remaining = sum(1 for ln in _svc.read_plan(plan_path) if _is_unchecked(ln))
         if remaining:
             # Stopped with work outstanding (a cap, a time limit, or a failed
             # task): say how to resume.
@@ -1737,7 +1737,7 @@ class RunCoordinator:
             workspace.log_event(root, f"auto loop finished with "
                                       f"{len(red_tasks)} verification-red "
                                       f"task(s)", "WARN")
-        _loop_attr("_fire", _fire)(cfg, root, "notification", message=f"pedacito auto finished: "
+        _svc._fire(cfg, root, "notification", message=f"pedacito auto finished: "
               f"{done} done"
               + (f", {len(red_tasks)} unverified (gate RED)" if red_tasks else "")
               + f", {failed} failed, {remaining} left"
@@ -1779,3 +1779,59 @@ __all__ = [
     "RunCoordinator",
     "run_loop",
 ]
+
+
+# ARCH-24: explicit LoopServices DI (replaces the scattered
+# _loop_attr/_agent_attr sys.modules lookups).
+_svc = LoopServices()
+_svc.register("_build_procedural_retry_note", _build_procedural_retry_note)
+_svc.register("_cancel_requested", _cancel_requested)
+_svc.register("_capture_contract_baseline", _capture_contract_baseline)
+_svc.register("_capture_frontend_baseline", _capture_frontend_baseline)
+_svc.register("_capture_lang_baseline", _capture_lang_baseline)
+_svc.register("_capture_static_baseline", _capture_static_baseline)
+_svc.register("_clip_report", _clip_report)
+_svc.register("_declares_incomplete", _declares_incomplete)
+_svc.register("_emit_run_cancelled", _emit_run_cancelled)
+_svc.register("_environment_blocker_reason", _environment_blocker_reason)
+_svc.register("_evidence_failure", _evidence_failure)
+_svc.register("_evidence_hint", _evidence_hint)
+_svc.register("_evidence_miss_is_procedural", _evidence_miss_is_procedural)
+_svc.register("_failure_score", _failure_score)
+_svc.register("_fire", _fire)
+_svc.register("_frontend_enabled", _frontend_enabled)
+_svc.register("_injected_lessons", _injected_lessons)
+_svc.register("_is_investigation_task", _is_investigation_task)
+_svc.register("_is_noop", _is_noop)
+_svc.register("_is_noop_verify_item", _is_noop_verify_item)
+_svc.register("_is_unchecked", _is_unchecked)
+_svc.register("_is_verification_task", _is_verification_task)
+_svc.register("_lint_plan_titles", _lint_plan_titles)
+_svc.register("_new_contract_errors", _new_contract_errors)
+_svc.register("_new_frontend_errors", _new_frontend_errors)
+_svc.register("_new_static_errors", _new_static_errors)
+_svc.register("_noop_verify_already_green", _noop_verify_already_green)
+_svc.register("_note_lesson_run", _note_lesson_run)
+_svc.register("_policy_denied", _policy_denied)
+_svc.register("_prune_notes", _prune_notes)
+_svc.register("_record_repair_lesson", _record_repair_lesson)
+_svc.register("_settled_for_plan", _settled_for_plan)
+_svc.register("_specialist_route", _specialist_route)
+_svc.register("_used_live_evidence", _used_live_evidence)
+_svc.register("_verify_unlaunchable", _verify_unlaunchable)
+_svc.register("distill_repair_lesson", distill_repair_lesson)
+_svc.register("emit_plan_updated", emit_plan_updated)
+_svc.register("ensure_run_budget", ensure_run_budget)
+_svc.register("insert_task_before", insert_task_before)
+_svc.register("install_modules", install_modules)
+_svc.register("mark_done", mark_done)
+_svc.register("mark_failed", mark_failed)
+_svc.register("mark_unverified", mark_unverified)
+_svc.register("missing_modules", missing_modules)
+_svc.register("next_task", next_task)
+_svc.register("pip_name", pip_name)
+_svc.register("read_plan", read_plan)
+_svc.register("reopen_failed", reopen_failed)
+_svc.register("run_investigation_task", run_investigation_task)
+_svc.register("run_task", run_task)
+_svc.register("run_verify", run_verify)

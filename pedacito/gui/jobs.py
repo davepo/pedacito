@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import json
 import logging
 import re
 import threading
@@ -38,7 +39,8 @@ from ..config import ConfigError
 from ..llm import CancelledError, LLMClient, LLMError
 from ..llm.errors import RateLimitPausedError
 from .core import (REGISTRY, RUN_KINDS, STATE, Job, apply_thinking_override,
-                   args_for, remember_recent, thinking_status_fields)
+                   args_for, remember_recent, saved_thread_profile,
+                   thinking_status_fields)
 
 logger = logging.getLogger(__name__)
 _GUI_JOB_ERRORS = (
@@ -194,14 +196,27 @@ def stall_status(job: Job | None, llm_call: dict | None, now: float) -> str:
             f"{int(idle)}s. Check the active profile or press Stop.")
 
 
+_FORCE_CANCEL_GRACE_S = 5.0
+_MANUAL_FORCE_CANCEL_S = 2.0
+
+
 def _watch_stall(job: Job, target_state) -> None:
     """Keep a silent job visible: publish `stall_status` into the session's
     note (carried by /api/state) and the transcript while the job is quiet."""
     noted = ""
     was_waiting = False
     while job.active:
-        time.sleep(_STALL_POLL_S)
+        done_ev = getattr(job, "done_event", None)
+        if done_ev is not None:
+            if done_ev.wait(_STALL_POLL_S):
+                break
+        else:
+            time.sleep(_STALL_POLL_S)
         if not job.active:
+            break
+        cancelled_at = float(getattr(job, "cancelled_at", 0.0) or 0.0)
+        if job.cancelled and cancelled_at and (time.time() - cancelled_at) >= _FORCE_CANCEL_GRACE_S:
+            target_state.force_end_cancelled_job(job)
             break
         try:
             now = time.time()
@@ -321,14 +336,32 @@ def _merge_client_usage(shared, isolated) -> None:
             except (TypeError, ValueError):
                 pass
         for key in ("last_prompt_tokens", "last_completion_tokens",
-                    "last_total_tokens", "last_reasoning_tokens",
-                    "last_elapsed_s", "last_tok_per_s"):
+                    "last_total_tokens", "last_elapsed_s", "last_tok_per_s",
+                    "last_ttft_s", "last_prefill_tok_per_s",
+                    "last_thinking_level", "last_thinking_mechanism",
+                    "last_thinking_ui_hint"):
             val = getattr(isolated, key, None)
             if val not in (None, 0, 0.0, ""):
                 try:
                     setattr(shared, key, val)
                 except (AttributeError, TypeError):
                     pass
+        # Dictionaries are copied, never aliased (they belong to the isolated
+        # client that is about to be discarded).
+        for key in ("last_timings", "active_model_role"):
+            val = getattr(isolated, key, None)
+            if isinstance(val, dict):
+                try:
+                    setattr(shared, key, dict(val))
+                except (AttributeError, TypeError):
+                    pass
+        # `last_reasoning_tokens` always overwrites (including 0) so a stale
+        # non-zero reasoning count from a previous turn never sticks.
+        try:
+            setattr(shared, "last_reasoning_tokens",
+                    int(getattr(isolated, "last_reasoning_tokens", 0) or 0))
+        except (AttributeError, TypeError, ValueError):
+            pass
     except Exception:  # noqa: BLE001 - usage merging must never break a run
         pass
 
@@ -451,6 +484,7 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             except (ConfigError, LLMError) as e:
                 err = str(e)
                 STATE.add_message("error", err)
+                record_turn_failure(error=err)
             except SystemExit as e:
                 # index.build signals a fatal condition (e.g. the model cannot
                 # respond) with SystemExit. It is a BaseException, so without
@@ -458,10 +492,15 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 # leave the page stuck with no error shown.
                 err = str(e).strip() or "The job stopped before finishing."
                 STATE.add_message("error", err)
+                record_turn_failure(error=err)
             except Exception as e:  # surface it in the UI, keep the server up
                 traceback.print_exc()
                 err = f"{type(e).__name__}: {e}"
                 STATE.add_message("error", err)
+                # E-03: keep a bounded stderr tail in the ledger so a follow-up
+                # question sees the actual exception, not just its class name.
+                stderr_tail = traceback.format_exc()
+                record_turn_failure(error=err, stderr=stderr_tail)
         except KeyboardInterrupt:
             pass            # a Stop that arrived after the job body finished
         finally:
@@ -513,6 +552,37 @@ def spawn(kind: str, title: str, fn, *, echo=None,
     return job
 
 
+def _split_queued_attachments(raw_attachments: list) -> tuple[list[dict], list[dict]]:
+    """Separate queued text attachments from image attachments safely."""
+    text_items: list[dict] = []
+    raw_images: list[dict] = []
+    for item in raw_attachments or []:
+        if not isinstance(item, dict):
+            continue
+        is_img = (
+            item.get("kind") == "image"
+            or str(item.get("mime") or "").lower().startswith("image/")
+            or (bool(item.get("data_b64") or item.get("data_url"))
+                and "text" not in item)
+        )
+        if is_img:
+            raw_images.append(item)
+        else:
+            text_items.append(item)
+    images: list[dict] = []
+    if raw_images:
+        try:
+            from .. import imagegen as imagegen_mod
+            images = imagegen_mod.normalize_image_attachments(raw_images)
+            for norm, raw in zip(images, raw_images):
+                thumb = raw.get("thumb")
+                if isinstance(thumb, str) and thumb.startswith("data:image/"):
+                    norm["thumb"] = thumb[:40_000]
+        except Exception:
+            images = []
+    return text_items, images
+
+
 def _dispatch_queued_prompt(target_state, nxt: dict) -> None:
     """Auto-fire one queued prompt on ``target_state`` after a clean settle.
 
@@ -522,26 +592,65 @@ def _dispatch_queued_prompt(target_state, nxt: dict) -> None:
     the raw user intent (never redacted before it reaches the model); it was
     redacted on every outbound copy while it sat in the queue.
     """
-    mode = str(nxt.get("mode") or "task").strip().lower() or "task"
-    if mode not in ("task", "explain", "ask", "auto", "new"):
-        mode = "task"
+    raw_mode = str(nxt.get("mode") or "task").strip().lower() or "task"
     text = str(nxt.get("text") or "").strip()
-    if not text:
+    attachments_raw = list(nxt.get("attachments") or [])
+    if not text and not attachments_raw:
         return
     pinned = list(nxt.get("pinned") or [])
+    creative = bool(nxt.get("creative", False))
+    text_attachments, images = _split_queued_attachments(attachments_raw)
+    route_meta: dict = {}
+    if raw_mode in ("auto-route", "plan"):
+        from .. import intent_router
+        with target_state.lock:
+            root = target_state.root
+            cfg = target_state.cfg
+            previous = str(getattr(target_state, "last_resolved_route", "") or "")
+        if cfg is None:
+            cfg = target_state.global_config()
+        decision = intent_router.route_intent(
+            text, root, cfg, pinned_mode=raw_mode, previous_route=previous)
+        mode = {"ask": "explain", "task": "task", "auto": "auto",
+                "plan": "auto"}.get(decision.resolved_route, "task")
+        route_meta = {
+            "resolved_route": decision.resolved_route,
+            "route_badge": decision.badge_label,
+            "pinned_mode": decision.pinned_mode,
+            "previous_route": previous,
+            "escalation_required": bool(decision.escalation_required),
+        }
+        if decision.resolved_route == "plan":
+            route_meta["plan_only"] = True
+    else:
+        mode = raw_mode
+    if mode not in ("task", "explain", "ask", "auto", "new"):
+        mode = "task"
     fn = {"task": run_task, "explain": run_explain, "ask": run_explain,
           "auto": run_auto, "new": run_new}[mode]
     title = {"task": "running queued task", "explain": "answering queued prompt",
              "ask": "answering queued prompt", "auto": "running queued auto",
              "new": "creating project"}[mode]
     kind = mode if mode in ("task", "explain", "auto", "new") else "task"
-    opts = {"text": text, "pinned": pinned, "_echoed": True}
+    opts = {
+        "text": text,
+        "pinned": pinned,
+        "attachments": text_attachments,
+        "images": images,
+        "creative": creative,
+        "_echoed": True,
+        **route_meta,
+    }
     if mode == "auto":
-        opts["plan_only"] = False
-        opts["apply"] = True
+        opts.setdefault("plan_only", False)
+        opts["apply"] = not bool(opts["plan_only"])
     return spawn(kind, title, lambda job: fn(job, opts),
-                 echo=lambda: echo_submission(kind, {"text": text,
-                                                     "pinned": pinned}))
+                 echo=lambda: echo_submission(kind, {
+                     "text": text,
+                     "pinned": pinned,
+                     "attachments": text_attachments,
+                     "images": images,
+                 }))
 
 
 def _route_fields(opts: dict) -> dict:
@@ -565,6 +674,122 @@ def _record_resolved_route(cfg, route: str) -> None:
     except (AttributeError, TypeError, ValueError) as exc:
         logger.debug("Could not remember intent route: %s", exc)
         pass
+
+
+# --- turn-failure ledger & follow-up context (E-03) --------------------------
+_PRIOR_FAILURE_MAX_CHARS = 800
+
+
+def _plan_issue_text(issue) -> str:
+    """One human-readable blocker line from a PlanIssue dict or object."""
+    if isinstance(issue, dict):
+        severity = str(issue.get("severity") or "")
+        task_index = issue.get("task_index") or 0
+        file_ = str(issue.get("file") or "")
+        symbol = str(issue.get("symbol") or "")
+        message = str(issue.get("message") or "")
+    else:
+        severity = str(getattr(issue, "severity", "") or "")
+        task_index = getattr(issue, "task_index", 0) or 0
+        file_ = str(getattr(issue, "file", "") or "")
+        symbol = str(getattr(issue, "symbol", "") or "")
+        message = str(getattr(issue, "message", "") or "")
+    where = file_
+    if where and symbol:
+        where += ":" + symbol
+    prefix = f"task {task_index}: " if task_index else ""
+    middle = f"{where}: " if where else ""
+    sev = f"[{severity}] " if severity else ""
+    return f"- {prefix}{sev}{middle}{message}" if message else ""
+
+
+def _scrub_ledger_text(text: str, root=None) -> str:
+    """Union secret scrub for ledger fields that may carry command output."""
+    try:
+        from .. import safety
+        return safety.scrub(str(text or ""), root=root)
+    except (OSError, ValueError, TypeError, RuntimeError, ImportError):
+        return str(text or "")
+
+
+def record_turn_failure(*, exit_code: int = 0, plan_issues=None,
+                        error: str = "", stderr: str = "") -> None:
+    """Persist a compact, redacted turn-failure ledger (E-03).
+
+    `exit_code`, blocking `PlanIssue`s, an error summary and a bounded stderr
+    tail are the exact bits a follow-up question needs to answer
+    "what caused that to fail?" without re-reading logs. Cleared (None) when
+    there is nothing to record.
+    """
+    plan_issues = list(plan_issues or [])
+    error = str(error or "").strip()
+    stderr = str(stderr or "").strip()
+    if not exit_code and not plan_issues and not error and not stderr:
+        STATE.record_turn_failure(None)
+        return
+    ledger = {
+        "exit_code": int(exit_code or 0),
+        "plan_issues": [_plan_issue_dict(i) for i in plan_issues][:6],
+        "error": _scrub_ledger_text(error)[:2000],
+        "stderr": _scrub_ledger_text(stderr)[:4000],
+    }
+    STATE.record_turn_failure(ledger)
+
+
+def _prior_failure_context() -> str:
+    """A compact, redacted follow-up summary of the last failed turn, or ''."""
+    try:
+        with STATE.lock:
+            ledger = STATE.last_turn_failure
+    except Exception:
+        return ""
+    if not ledger:
+        return ""
+    lines: list[str] = []
+    code = ledger.get("exit_code")
+    if code:
+        lines.append(f"exit code: {code}")
+    for issue in (ledger.get("plan_issues") or []):
+        line = _plan_issue_text(issue)
+        if line:
+            lines.append(line)
+    err = str(ledger.get("error") or "").strip()
+    if err:
+        lines.append(f"error: {err}")
+    stderr = str(ledger.get("stderr") or "").strip()
+    if stderr:
+        lines.append("stderr tail:\n" + stderr)
+    text = "\n".join(lines).strip()
+    if len(text) > _PRIOR_FAILURE_MAX_CHARS:
+        text = text[:_PRIOR_FAILURE_MAX_CHARS - 3].rstrip() + "..."
+    return text
+
+
+def _attach_prior_turn_failure(cfg) -> str:
+    """Attach the last failed turn's summary to `cfg` for the current turn.
+
+    `loop.gather` (and the follow-up Explain path) fold it into the prompt as a
+    compact `[Prior turn outcome]` note, so a follow-up question sees the exact
+    gate_plan error / exit code / stderr instead of guessing (E-03). Returns the
+    note ('' when there is no prior failure), so callers can also inline it.
+    """
+    note = _prior_failure_context()
+    if not note:
+        return ""
+    try:
+        cfg._prior_turn_failure = note
+    except (AttributeError, TypeError, ValueError) as exc:
+        logger.debug("Could not attach prior turn failure: %s", exc)
+        pass
+    return note
+
+
+def _begin_turn(cfg) -> str:
+    """Start a fresh turn: capture the prior failure as follow-up context and
+    reset the ledger so it only ever reflects the turn that just finished."""
+    note = _attach_prior_turn_failure(cfg)
+    STATE.record_turn_failure(None)
+    return note
 
 
 def _escalation_blocked(cfg, root, opts: dict, to_route: str) -> str:
@@ -630,48 +855,57 @@ def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
         pass
 
 
-def stop_job() -> bool:
+def stop_job(force: bool = False) -> bool:
     """Ask the running job to stop. The model client is told to drop an
-    in-flight stream, and a KeyboardInterrupt (what Ctrl-C does on the command
-    line) is raised in the worker thread.
+    in-flight stream, all blocked wait events (_perm_slots, _answers, review)
+    are woken immediately, and a KeyboardInterrupt is raised in the worker.
 
-    The job's `cancel_event` is set first: the LLM transport checks it on every
-    SSE line and closes the live socket, so a 3,000-token generation stops
-    within milliseconds instead of finishing.
+    If a cancelled job stays wedged past `_MANUAL_FORCE_CANCEL_S` (or `force`
+    is True), a subsequent Stop detaches the job slot so Stop and the
+    composer never remain permanently disabled.
     """
+    now = time.time()
     with STATE.lock:
         job = STATE.job
-        if job is None or not job.active or job.cancelled:
+        if job is None or not job.active:
             return False
-        job.cancelled = True
-        job.stop_reason = "Stopped by user"
-        job.stream_phase = "stopped"
-        event = getattr(job, "cancel_event", None)
-        if event is not None:
-            try:
-                event.set()
-            except (RuntimeError, ValueError, AttributeError) as exc:
-                logger.debug("Could not signal job cancellation event: %s", exc)
-                pass
-        # WP-8102 (F10): only the job's own client is signalled -- never fall
-        # back to STATE.client, which a concurrent tab's job may be using.
-        client = getattr(job, "client", None)
-        if client is not None and hasattr(client, "cancel_event"):
-            try:
-                client.cancel_event = event
-            except (AttributeError, TypeError, ValueError) as exc:
-                logger.debug("Could not attach cancellation event to client: %s", exc)
-                pass
-        thread = job.thread
-        if thread is not None and thread.is_alive() and thread.ident:
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(
-                ctypes.c_ulong(thread.ident), ctypes.py_object(KeyboardInterrupt))
+        if job.cancelled:
+            cancelled_at = float(getattr(job, "cancelled_at", 0.0) or 0.0)
+            if not force and (not cancelled_at or (now - cancelled_at) < _MANUAL_FORCE_CANCEL_S):
+                return False
+            force_target = job
+        else:
+            force_target = None
+            job.cancelled = True
+            job.cancelled_at = now
+            job.stop_reason = "Stopped by user"
+            job.stream_phase = "stopped"
+            event = getattr(job, "cancel_event", None)
+            if event is not None:
+                try:
+                    event.set()
+                except (RuntimeError, ValueError, AttributeError) as exc:
+                    logger.debug("Could not signal job cancellation event: %s", exc)
+            client = getattr(job, "client", None)
+            if client is not None and hasattr(client, "cancel_event"):
+                try:
+                    client.cancel_event = event
+                except (AttributeError, TypeError, ValueError) as exc:
+                    logger.debug("Could not attach cancellation event to client: %s", exc)
+            thread = job.thread
+            if thread is not None and thread.is_alive() and thread.ident:
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                    ctypes.c_ulong(thread.ident), ctypes.py_object(KeyboardInterrupt))
+    if force_target is not None:
+        return STATE.force_end_cancelled_job(force_target)
     try:
         if client is not None:
             client.cancel()
     except (OSError, RuntimeError, ValueError, AttributeError) as exc:
         logger.debug("Client cancellation failed: %s", exc)
-        pass
+    cancel_waiters = getattr(STATE, "cancel_waiters", None)
+    if callable(cancel_waiters):
+        cancel_waiters("Stopped by user")
     STATE.bus.publish("job", job=job.id, state="stopping", kind=job.kind,
                       reason=job.stop_reason)
     return True
@@ -709,8 +943,157 @@ def model_transcript_snapshot(messages) -> list[dict]:
     return out
 
 
+def _job_inline_meta(job: Job | None) -> dict:
+    """Reasoning + tool-call timeline + subagents snapshot from `job` for
+    inline chat cards (E-05 / F-03 / F-11)."""
+    if job is None:
+        return {}
+    out: dict = {}
+    with STATE.lock:
+        r_text = str(getattr(job, "reasoning_text", "") or "")
+        r_ms = int(getattr(job, "reasoning_elapsed_ms", 0) or 0)
+        tl = [dict(x) for x in (getattr(job, "tool_timeline", None) or [])[-80:]]
+        subs = [dict(x) for x in (getattr(job, "subagents", None) or [])[-32:]]
+    if r_text:
+        out["reasoning_text"] = r_text
+        out["reasoning_ms"] = r_ms
+    if tl:
+        out["tool_timeline"] = tl
+    if subs:
+        out["subagents"] = subs
+    return out
+
+
+_TOOL_PROTOCOL_ACTIONS = frozenset({
+    "read", "write", "edit", "edit_file", "write_file", "delete", "delete_file",
+    "move", "rename", "run", "shell", "command", "bash", "grep", "glob", "find",
+    "list", "search", "fetch", "finish", "done", "ask", "question", "patch",
+    "create", "remove", "inspect", "verify", "test", "tests",
+})
+_TOOL_WATCH_KEYS = frozenset({
+    "tool_calls", "tool", "tool_name", "action", "name",
+    "arguments", "parameters", "args", "function",
+})
+_TOOL_XML_RE = re.compile(r"<tool_call\b[^>]*>.*?</tool_call>", re.DOTALL | re.IGNORECASE)
+_FIRST_JSON_KEY_RE = re.compile(r'^\{\s*"([^"\\]{1,40})"\s*:')
+
+
+def _is_tool_protocol_obj(obj) -> bool:
+    if isinstance(obj, list):
+        return bool(obj) and all(_is_tool_protocol_obj(item) for item in obj)
+    if not isinstance(obj, dict):
+        return False
+    if "tool_calls" in obj and isinstance(obj["tool_calls"], list):
+        return True
+    tool = obj.get("tool") or obj.get("tool_name")
+    if isinstance(tool, str) and tool.strip():
+        return True
+    action = obj.get("action")
+    if isinstance(action, str) and action.strip():
+        low_act = action.strip().lower()
+        if low_act in _TOOL_PROTOCOL_ACTIONS or any(
+            k in obj for k in (
+                "file", "path", "rel", "command", "cmd", "args", "arguments",
+                "pattern", "query", "summary", "text", "content", "target",
+            )
+        ):
+            return True
+    if isinstance(obj.get("name"), str) and obj.get("name").strip() and (
+        "arguments" in obj or "parameters" in obj or "args" in obj
+    ):
+        return True
+    if isinstance(obj.get("function"), dict) and "name" in obj["function"]:
+        return True
+    return False
+
+
+def _is_tool_protocol_json(raw: str) -> bool:
+    s = (raw or "").strip()
+    if not s or s[0] not in "{[":
+        return False
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return False
+    return _is_tool_protocol_obj(obj)
+
+
+def _find_json_end(text: str, start: int) -> int:
+    n = len(text)
+    if start >= n:
+        return -1
+    opener = text[start]
+    closer = "}" if opener == "{" else "]" if opener == "[" else ""
+    if not closer:
+        return -2
+    depth = 0
+    in_str = False
+    escape = False
+    i = start
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == opener:
+                depth += 1
+            elif ch == closer:
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+        i += 1
+    return -1
+
+
+def strip_tool_protocol_json(text: str) -> str:
+    """Remove raw protocol tool-call JSON / XML envelopes from assistant prose."""
+    if not text:
+        return ""
+    s = _TOOL_XML_RE.sub("", str(text))
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s.startswith("```", i):
+            nl = s.find("\n", i + 3)
+            if nl != -1:
+                lang = s[i + 3:nl].strip().lower()
+                if lang in ("", "json", "tool", "tool_call"):
+                    close = s.find("\n```", nl)
+                    if close != -1:
+                        inner = s[nl + 1:close].strip()
+                        if _is_tool_protocol_json(inner):
+                            end_idx = close + 4
+                            while end_idx < n and s[end_idx] in " \t\r\n":
+                                end_idx += 1
+                            i = end_idx
+                            continue
+        if s[i] == "{":
+            m = _FIRST_JSON_KEY_RE.match(s[i:i + 80])
+            if m and m.group(1) in _TOOL_WATCH_KEYS:
+                end = _find_json_end(s, i)
+                if end > i and _is_tool_protocol_json(s[i:end]):
+                    while end < n and s[end] in " \t\r\n":
+                        end += 1
+                    i = end
+                    continue
+        out.append(s[i])
+        i += 1
+    cleaned = "".join(out)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
 class _Feed:
     """Routes one job's streamed tokens and lookup steps into the chat."""
+
+    _MAX_BUF = 65_536
 
     def __init__(self, client, job: Job):
         self.client = client
@@ -718,18 +1101,136 @@ class _Feed:
         self.stream_mid = 0
         self.stream_site = None
         self.activity_mid = 0
+        self._buf = ""
 
-    def token(self, delta: str) -> None:
+    def _emit_clean(self, text: str) -> None:
+        if not text:
+            return
         site = getattr(self.client, "site", "") or "answer"
         if not self.stream_mid or site != self.stream_site:
             msg = STATE.add_message("stream", "", site=site, job=self.job.id)
             self.stream_mid, self.stream_site = msg["id"], site
-        STATE.append_message(self.stream_mid, delta)
-        STATE.term_write(delta)
+        STATE.append_message(self.stream_mid, text)
+        STATE.term_write(text)
+
+    def _drain(self, *, final: bool = False) -> None:
+        while self._buf:
+            idx_brace = self._buf.find("{")
+            idx_fence = self._buf.find("```")
+            idx_xml = self._buf.lower().find("<tool_call")
+            candidates = [i for i in (idx_brace, idx_fence, idx_xml) if i >= 0]
+            if not candidates:
+                self._emit_clean(self._buf)
+                self._buf = ""
+                return
+            pos = min(candidates)
+            if pos > 0:
+                self._emit_clean(self._buf[:pos])
+                self._buf = self._buf[pos:]
+            # Now self._buf starts with '{', '```', or '<tool_call'.
+            if self._buf.lower().startswith("<tool_call"):
+                end_xml = self._buf.lower().find("</tool_call>")
+                if end_xml != -1:
+                    self._buf = self._buf[end_xml + len("</tool_call>"):].lstrip("\r\n")
+                    continue
+                if not final and len(self._buf) < self._MAX_BUF:
+                    return
+                self._emit_clean(self._buf)
+                self._buf = ""
+                return
+            if self._buf.startswith("```"):
+                nl = self._buf.find("\n")
+                if nl == -1:
+                    if not final and len(self._buf) < 64:
+                        return
+                    self._emit_clean(self._buf)
+                    self._buf = ""
+                    return
+                lang = self._buf[3:nl].strip().lower()
+                if lang not in ("", "json", "tool", "tool_call"):
+                    self._emit_clean(self._buf[:nl + 1])
+                    self._buf = self._buf[nl + 1:]
+                    continue
+                after_nl = self._buf[nl + 1:].lstrip()
+                if not after_nl:
+                    if not final and len(self._buf) < 256:
+                        return
+                    self._emit_clean(self._buf)
+                    self._buf = ""
+                    return
+                if after_nl[0] not in "{[":
+                    self._emit_clean(self._buf[:nl + 1])
+                    self._buf = self._buf[nl + 1:]
+                    continue
+                close = self._buf.find("\n```", nl)
+                if close == -1:
+                    if not final and len(self._buf) < self._MAX_BUF:
+                        return
+                    # Final flush: strip if the fenced body is a tool JSON.
+                    if _is_tool_protocol_json(after_nl.rstrip("` \r\n")):
+                        self._buf = ""
+                        return
+                    self._emit_clean(self._buf)
+                    self._buf = ""
+                    return
+                inner = self._buf[nl + 1:close].strip()
+                if _is_tool_protocol_json(inner):
+                    self._buf = self._buf[close + 4:].lstrip("\r\n")
+                    continue
+                self._emit_clean(self._buf[:close + 4])
+                self._buf = self._buf[close + 4:]
+                continue
+            # Starts with '{'. Wait briefly until first key or non-JSON syntax appears.
+            after_brace = self._buf[1:].lstrip()
+            if not after_brace:
+                if not final and len(self._buf) < 64:
+                    return
+                self._emit_clean(self._buf)
+                self._buf = ""
+                return
+            if after_brace[0] != '"':
+                self._emit_clean(self._buf[0])
+                self._buf = self._buf[1:]
+                continue
+            key_match = _FIRST_JSON_KEY_RE.match(self._buf[:120])
+            if key_match is None:
+                # Key not yet finished (no ':' yet).
+                if not final and ":" not in self._buf[:120] and len(self._buf) < 120:
+                    return
+                self._emit_clean(self._buf[0])
+                self._buf = self._buf[1:]
+                continue
+            if key_match.group(1) not in _TOOL_WATCH_KEYS:
+                self._emit_clean(self._buf[:key_match.end()])
+                self._buf = self._buf[key_match.end():]
+                continue
+            end = _find_json_end(self._buf, 0)
+            if end == -1:
+                if not final and len(self._buf) < self._MAX_BUF:
+                    return
+                self._emit_clean(self._buf)
+                self._buf = ""
+                return
+            if end > 0 and _is_tool_protocol_json(self._buf[:end]):
+                self._buf = self._buf[end:].lstrip("\r\n")
+                continue
+            step = end if end > 0 else 1
+            self._emit_clean(self._buf[:step])
+            self._buf = self._buf[step:]
+
+    def token(self, delta: str) -> None:
+        if not delta:
+            return
+        self._buf += str(delta)
+        self._drain(final=False)
 
     def end_stream(self) -> int:
+        self._drain(final=True)
         mid, self.stream_mid, self.stream_site = self.stream_mid, 0, None
         return mid
+
+    def _inline_meta(self) -> dict:
+        return _job_inline_meta(self.job)
 
     def finish(self, text: str = "", **fields):
         """Promote the current stream to the final assistant message.
@@ -738,11 +1239,14 @@ class _Feed:
         answer, so a table of tokens already on screen is never replaced by
         an empty bubble. With no stream, a normal assistant message is added.
         """
+        meta = self._inline_meta()
+        for k, v in meta.items():
+            fields.setdefault(k, v)
         mid = self.end_stream()
-        text = (text or "").strip()
+        text = strip_tool_protocol_json(text or "")
         if mid:
             if not text:
-                text = STATE.message_text(mid).strip()
+                text = strip_tool_protocol_json(STATE.message_text(mid))
             if text:
                 fields["text"] = text
             STATE.set_message(mid, role="assistant", **fields)
@@ -1156,8 +1660,9 @@ def _ensure_index(job: Job) -> None:
 
 
 def _prose(reply: str) -> str:
-    """The model's reply without its search/replace blocks."""
+    """The model's reply without its search/replace blocks or tool JSON."""
     text = _EDIT_BLOCK_RE.sub("", reply or "")
+    text = strip_tool_protocol_json(text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
@@ -1225,7 +1730,9 @@ def _echo_user(mode: str, text: str, attachments: list | None,
                opts: dict | None = None, images: list | None = None) -> None:
     if opts is not None and opts.get("_echoed"):
         return                      # already recorded synchronously by spawn
-    shown = text if len(text) <= 4000 else text[:4000] + "\n[...]"
+    # E-08: persist the FULL prompt text (the UI collapses long messages
+    # visually); truncation here used to destroy prompt history for replay.
+    shown = text
     combined = list(attachments or ()) + list(images or ())
     STATE.add_message("user", shown, mode=mode, attachments=[
         _attachment_summary(a) for a in combined if isinstance(a, dict)])
@@ -1278,13 +1785,30 @@ def _sync_index_watcher(idx, cfg) -> None:
             STATE.index_watcher = None
 
 
-def open_project(path: str, profile: str, announce: bool = True) -> None:
+def open_project(path: str, profile: str, announce: bool = True,
+                 job: Job | None = None) -> None:
     """Make a directory the active project: load its config, ensure workspace
     scaffolding, load (never build) its index, and test the server cheaply."""
     p = Path(path).expanduser()
     if not p.is_dir():
         raise ConfigError(f"not a directory: {p}")
-    args = args_for(str(p), profile)
+    # E-08: restore the thread's own profile on reopen (local-only policy).
+    # Only when the caller passed no explicit profile, and only when the saved
+    # name still exists in the project's config -- never silently switching a
+    # local session to a hosted profile the thread did not explicitly choose.
+    requested = str(profile or "").strip()
+    restored = ""
+    if not requested:
+        candidate = saved_thread_profile(p)
+        if candidate:
+            try:
+                probe = cli_mod._config(args_for(str(p), candidate))
+                if candidate in (probe.profiles or {}):
+                    restored = candidate
+            except (ConfigError, OSError, ValueError):
+                restored = ""
+    active_profile = requested or restored
+    args = args_for(str(p), active_profile)
     cfg = cli_mod._config(args)
     root = cli_mod._root(args)
     STATE.set_root(root)            # adopt + auto-detect any existing index
@@ -1295,12 +1819,19 @@ def open_project(path: str, profile: str, announce: bool = True) -> None:
         idx = cli_mod._refresh(idx, args, cfg, root, verbose=False)
 
     client = LLMClient(cfg)
+    with STATE.lock:
+        active_job = job if job is not None else (
+            STATE.job if STATE.job is not None and STATE.job.active else None)
+        if active_job is not None:
+            active_job.client = client
+            if hasattr(client, "cancel_event"):
+                client.cancel_event = active_job.cancel_event
     agent = Agent(idx, client, cfg) if idx is not None else None
 
     with STATE.lock:
         STATE.args, STATE.cfg = args, cfg
         STATE.client, STATE.idx, STATE.agent = client, idx, agent
-        STATE.profile_request = profile or ""
+        STATE.profile_request = active_profile or ""
         STATE.thinking_override = None
         STATE.index_gen += 1
         STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
@@ -1315,7 +1846,11 @@ def open_project(path: str, profile: str, announce: bool = True) -> None:
     STATE.apply_index(idx)
     _sync_index_watcher(idx, cfg)
     remember_recent(str(root))
+    if active_job is not None and active_job.cancel_event.is_set():
+        raise CancelledError("Stopped by user")
     _probe_server(client, cfg)
+    if active_job is not None and active_job.cancel_event.is_set():
+        raise CancelledError("Stopped by user")
     if announce:
         bits = [f"model {cfg.model}"]
         if cfg.active_profile:
@@ -1446,8 +1981,20 @@ def check_model(job: Job) -> None:
     """Server reachable and the model actually generates (loads it), like
     `pedacito config --check`."""
     p = _project(need_index=False)
-    loaded = p.client.check(warn=False)
-    p.client.warmup()
+    client = _isolated_client(p.client, p.cfg)
+    if client is not None:
+        try:
+            client.cancel_event = job.cancel_event
+        except (AttributeError, TypeError, ValueError):
+            pass
+    with STATE.lock:
+        job.client = client
+    loaded = client.check(warn=False)
+    if job.cancel_event.is_set():
+        raise CancelledError("Stopped by user")
+    client.warmup()
+    if job.cancel_event.is_set():
+        raise CancelledError("Stopped by user")
     with STATE.lock:
         STATE.model_checked, STATE.model_ok = True, True
         STATE.model_status = (
@@ -1787,13 +2334,100 @@ def empty_workspace_index() -> "dict | None":
 
 def build_index(job: Job, summarise: bool = True) -> None:
     """Build the index, like `pedacito index` (summaries cost one model call
-    per unit, so it is an explicit action)."""
+    per unit, so it is an explicit action).
+
+    WP-9004 (B-01): while summaries generate, the chat token stream is
+    DETACHED and `llm_stream` telemetry is suppressed -- thousands of
+    per-token deltas used to flood the chat transcript (megabytes of stream
+    bubbles) and the JSONL event trace (tens of megabytes). Progress is
+    reported as short system status notes plus the Terminal tab instead.
+    The structural build (`summarise=False`, the Quick Index default) never
+    touches the model and finishes in seconds."""
     p = _project(need_index=False)
-    with session(p, job, interactive=False, lock=False):
-        idx = index_mod.build(
-            p.args.paths, p.cfg, client=p.client if summarise else None,
-            root=p.root, summarise=summarise,
-            matcher=cli_mod._matcher(p.args, p.root))
+    with session(p, job, interactive=False, lock=False) as feed:
+        client = p.client
+        # (obj, name, original_value, was_instance_attr). Class-method shadows
+        # (emit/_emit_direct/event) are removed on restore, not re-set, so the
+        # log/feed objects are left exactly as they were found.
+        restore: list[tuple] = []
+
+        def _patch(obj, name, value):
+            restore.append((obj, name, getattr(obj, name),
+                            name in obj.__dict__))
+            setattr(obj, name, value)
+
+        if summarise:
+            prog_msg = STATE.add_message(
+                "system",
+                "Building index with AI summaries: one model call per "
+                "eligible unit and per file. Live progress is in the "
+                "Terminal tab; the chat stays quiet until it finishes.",
+                kind="indexing")
+            prog_mid = int((prog_msg or {}).get("id") or 0)
+            prog_state = {"calls": 0, "last_at": time.monotonic()}
+            if client is not None:
+                # Detach the chat stream + terminal echo for the build
+                # (session() restores the originals when the job ends).
+                _patch(client, "stream_callback", None)
+                _patch(client, "echo_stream", False)
+            # Drop `llm_stream` at the root EventLog: covers the JSONL sink,
+            # the direct listeners and the session-bus sink (all funnel into
+            # these two methods on the one registry instance).
+            elog = events_mod.get(p.root, p.cfg)
+            log = getattr(elog, "_log", elog)
+            orig_emit, orig_direct = log.emit, log._emit_direct
+
+            def _note_summary_progress() -> None:
+                prog_state["calls"] += 1
+                now_m = time.monotonic()
+                if (prog_state["calls"] % 25 == 0
+                        or (now_m - prog_state["last_at"]) >= 1.0):
+                    prog_state["last_at"] = now_m
+                    note = (f"Indexing with AI summaries: "
+                            f"{prog_state['calls']} model call(s) completed...")
+                    with STATE.lock:
+                        STATE.note = note
+                    if prog_mid:
+                        STATE.set_message(prog_mid, text=note)
+                    STATE.bus.publish("status")
+
+            def _quiet_emit(kind, _full=False, session_id="", seq=0, **fields):
+                if kind == "llm_stream":
+                    return None
+                return orig_emit(kind, _full=_full, session_id=session_id,
+                                 seq=seq, **fields)
+
+            def _quiet_direct(kind, _full=False, session_id="", seq=0, **fields):
+                if kind == "llm_stream":
+                    return None
+                if kind == "call":
+                    _note_summary_progress()
+                return orig_direct(kind, _full=_full, session_id=session_id,
+                                   seq=seq, **fields)
+
+            _patch(log, "emit", _quiet_emit)
+            _patch(log, "_emit_direct", _quiet_direct)
+            # The session-bus listener calls `feed.event` by attribute at
+            # event time, so an instance-level filter covers that path too.
+            orig_feed_event = feed.event
+
+            def _quiet_event(kind, f):
+                if kind == "llm_stream":
+                    return
+                orig_feed_event(kind, f)
+
+            _patch(feed, "event", _quiet_event)
+        try:
+            idx = index_mod.build(
+                p.args.paths, p.cfg, client=p.client if summarise else None,
+                root=p.root, summarise=summarise,
+                matcher=cli_mod._matcher(p.args, p.root))
+        finally:
+            for obj, name, value, was_own in reversed(restore):
+                if was_own:
+                    setattr(obj, name, value)
+                else:
+                    obj.__dict__.pop(name, None)
     with STATE.lock:
         STATE.idx = idx
         STATE.agent = Agent(idx, p.client, p.cfg)
@@ -1848,6 +2482,30 @@ def restore_snapshot(name: str = "") -> tuple[bool, str]:
     if name:
         found = [s for s in snaps if s.name == name]
         if not found:
+            from .. import checkpoints as checkpoints_mod
+            try:
+                cp_id = checkpoints_mod.resolve_id(root, name)
+            except checkpoints_mod.CheckpointError:
+                cp_id = ""
+            if cp_id:
+                out = checkpoints_mod.restore_checkpoint(root, cp_id)
+                restored_cp = out.get("restored") or []
+                deleted_cp = out.get("deleted") or []
+                if idx is not None and cfg is not None:
+                    for rel in restored_cp:
+                        idx = index_mod.reindex_file(idx, rel, cfg)
+                    for rel in deleted_cp:
+                        idx.forget(rel)
+                    _swap_index(idx)
+                detail = f"Restored {out['files']} file(s) from {out['checkpoint']}."
+                if deleted_cp:
+                    detail += f" Removed {len(deleted_cp)} created file(s)."
+                external_restored = _undo_external_writes(root)
+                if external_restored:
+                    detail += (f" Reverted {len(external_restored)} external file(s): "
+                               + ", ".join(external_restored) + ".")
+                STATE.add_message("system", detail, kind="restored")
+                return True, detail
             return False, f"Snapshot {name!r} no longer exists."
         snap = found[0]
     restored = workspace.restore(root, snap)
@@ -2027,6 +2685,8 @@ def run_task(job: Job, opts: dict) -> None:
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
     _apply_execution_mode(cfg, opts)
+    # E-03: a follow-up task in the same thread sees the prior failure ledger.
+    _begin_turn(cfg)
     blocked = _escalation_blocked(cfg, root, opts, "task")
     if blocked:
         STATE.add_message("assistant", blocked, kind="error", level="warn",
@@ -2088,7 +2748,7 @@ def run_task(job: Job, opts: dict) -> None:
                     "Plan tab and terminal.",
                     kind="result", level="ok" if code == 0 else "warn",
                     plan=True, stats=_usage_stats(client),
-                    **_route_fields(opts))
+                    **_job_inline_meta(job), **_route_fields(opts))
                 return
             tr = loop.run_task(root, cfg, client, p.agent, idx, task,
                                apply=apply, review=reviewing,
@@ -2100,7 +2760,7 @@ def run_task(job: Job, opts: dict) -> None:
                 # count are current the moment the job ends.
                 _refresh_index(p)
             feed.end_stream()
-            _post_task_result(tr, client, reviewing, opts)
+            _post_task_result(tr, client, reviewing, opts, job=job)
     finally:
         lease.release()
         cfg.max_steps = saved_steps
@@ -2139,7 +2799,8 @@ def _usage_stats(client) -> dict:
     return out
 
 
-def _post_task_result(tr, client, reviewing: bool, opts: dict | None = None) -> None:
+def _post_task_result(tr, client, reviewing: bool, opts: dict | None = None,
+                      *, job: Job | None = None) -> None:
     results = [{"file": r.file, "ok": r.ok, "message": r.message}
                for r in tr.results
                if r.ok or "renamed" not in (r.message or "")]
@@ -2163,7 +2824,8 @@ def _post_task_result(tr, client, reviewing: bool, opts: dict | None = None) -> 
         prose = head or "The task finished. See the diff and activity panes."
     STATE.add_message("assistant", prose, kind="result", level=level,
                       head=head, results=results, stats=tr.stats or
-                      _usage_stats(client), **_route_fields(opts or {}))
+                      _usage_stats(client), **_job_inline_meta(job),
+                      **_route_fields(opts or {}))
 
 
 SCRATCH_SYSTEM = """\
@@ -2197,6 +2859,10 @@ def run_explain(job: Job, opts: dict) -> None:
                opts.get("attachments"), opts, images=images)
     _set_pinned_refs(p.cfg, opts)
     _record_resolved_route(p.cfg, "ask")
+    # E-03: a follow-up question in the same thread sees the prior failure.
+    prior_note = _begin_turn(p.cfg)
+    if prior_note:
+        question = question + "\n\n[Prior turn outcome]\n" + prior_note
     _evict_other_servers(p.cfg)
     with session(p, job, interactive=False, lock=False) as feed:
         p.client.warmup()
@@ -2205,10 +2871,21 @@ def run_explain(job: Job, opts: dict) -> None:
                                         stream=True, images=images or None)
         else:
             p.client.site = "answer"
+            # CORE-05: the Scratchpad Ask keeps real multi-turn memory --
+            # prior user/assistant turns ride along (bounded to ~12 turns), so
+            # a follow-up question in the same chat is answered in context.
+            history = model_transcript_snapshot(STATE.messages_snapshot())
+            prior = [m for m in history
+                     if str(m.get("role") or "") in ("user", "assistant")
+                     and str(m.get("text") or "").strip()][-12:]
             user_content = imagegen_mod.make_multimodal_content(question, images)
+            messages = [{"role": "system", "content": SCRATCH_SYSTEM}]
+            for m in prior:
+                messages.append({"role": str(m.get("role") or "user"),
+                                 "content": str(m.get("text") or "")})
+            messages.append({"role": "user", "content": user_content})
             answer = p.client.chat(
-                [{"role": "system", "content": SCRATCH_SYSTEM},
-                 {"role": "user", "content": user_content}],
+                messages,
                 max_tokens=p.cfg.max_tokens_answer, stream=True)
     text = (answer or "").strip()
     if not text and feed.stream_mid:
@@ -2234,6 +2911,28 @@ def auto_plan_only(opts: dict) -> bool:
     return run in ("plan", "plan-only", "plan_only")
 
 
+def _plan_issue_dict(issue) -> dict:
+    """A `plan.PlanIssue` (or duck-typed struct) as a JSON-safe dict."""
+    return {
+        "code": getattr(issue, "code", ""),
+        "severity": getattr(issue, "severity", ""),
+        "task_index": getattr(issue, "task_index", 0),
+        "file": getattr(issue, "file", ""),
+        "symbol": getattr(issue, "symbol", ""),
+        "message": getattr(issue, "message", ""),
+    }
+
+
+def _plan_issue_line(issue) -> str:
+    """One human-readable blocker line for the chat result card."""
+    where = getattr(issue, "file", "") or ""
+    if where and getattr(issue, "symbol", ""):
+        where += ":" + getattr(issue, "symbol", "")
+    prefix = f"task {issue.task_index}: " if getattr(issue, "task_index", 0) else ""
+    middle = f"{where}: " if where else ""
+    return f"- {prefix}{middle}{getattr(issue, 'message', '')}"
+
+
 def _files_in_backups(dirs) -> list[str]:
     """Relative paths a set of backup snapshots recorded as written/created."""
     names: set[str] = set()
@@ -2255,18 +2954,24 @@ def _files_in_backups(dirs) -> list[str]:
 
 
 def _auto_changed_files(root: Path, before_backups: set,
-                        git_status: dict) -> list[str]:
-    """The files this auto run wrote, from its task backups (falling back to
-    git's dirty/untracked list when the project has no backup snapshots)."""
+                        before_git: dict, after_git: dict) -> list[str]:
+    """The files this auto run wrote.
+
+    Names come from the task backup snapshots created this run; when the run
+    took no snapshots (a custom runner, or a gate-blocked run that executed
+    nothing), fall back to the *diff* of the repository's dirty/untracked sets
+    before vs after -- never the whole pre-existing dirty list, so a stale
+    `.gitignore` edit is not blamed on a run that changed nothing (B-03)."""
     new_dirs = [d for d in workspace.list_backups(root)
                 if d not in before_backups]
     names = _files_in_backups(new_dirs)
-    if not names and not new_dirs:
-        # No task snapshot was taken (e.g. a custom runner): fall back to the
-        # repository's post-run dirty/untracked files.
-        names = sorted(set(git_status.get("dirty") or [])
-                       | set(git_status.get("untracked") or []))
-    return names
+    if names:
+        return sorted(names)
+    before_dirty = (set(before_git.get("dirty") or [])
+                    | set(before_git.get("untracked") or []))
+    after_dirty = (set(after_git.get("dirty") or [])
+                   | set(after_git.get("untracked") or []))
+    return sorted(after_dirty - before_dirty)
 
 
 def run_auto(job: Job, opts: dict) -> None:
@@ -2325,6 +3030,8 @@ def run_auto(job: Job, opts: dict) -> None:
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
     _apply_execution_mode(cfg, opts)
+    # E-03: a follow-up Auto turn in the same thread sees the prior failure.
+    _begin_turn(cfg)
     if apply:
         blocked = _escalation_blocked(cfg, root, opts, "auto")
         if blocked:
@@ -2341,6 +3048,9 @@ def run_auto(job: Job, opts: dict) -> None:
     # even if the user normally turns backups off -- otherwise Restore would
     # have nothing to roll back to.
     before_backups = set(workspace.list_backups(root)) if apply else set()
+    # B-03: snapshot git status BEFORE the run so a gate-blocked run (0 tasks,
+    # 0 backups) never blames pre-existing dirty files.
+    before_git = gitinfo.status(root) if apply else {}
     saved_backup = getattr(cfg, "backup", True)
     saved_creative = cfg.creative_mode
     if "creative" in opts:
@@ -2379,8 +3089,13 @@ def run_auto(job: Job, opts: dict) -> None:
     if apply:
         _refresh_index(p)
         git_status = gitinfo.status(root)
-        changed = _auto_changed_files(root, before_backups, git_status)
+        changed = _auto_changed_files(root, before_backups, before_git, git_status)
     done, total = plan_progress(plan_path)
+    # U-03: surface the exact `gate_plan()` blockers in the result card (and
+    # the Plan tab banner) instead of a bare "see the Plan tab and terminal".
+    gate_issues = list(getattr(cfg, "_last_gate_issues", None) or [])
+    with STATE.lock:
+        STATE.plan_issues = [_plan_issue_dict(i) for i in gate_issues]
     if not apply and code == 0:
         STATE.add_message(
             "assistant", f"Plan ready: {total} task(s). Review or edit it in "
@@ -2391,6 +3106,15 @@ def run_auto(job: Job, opts: dict) -> None:
                 if code == 0 else
                 f"Auto stopped: {done}/{total} task(s) done; see the Plan "
                 "tab and terminal.")
+        if gate_issues and code != 0:
+            shown_issues = gate_issues[:6]
+            lines = []
+            for i in shown_issues:
+                lines.append(_plan_issue_line(i))
+            text += ("\n\nPlan check blocked execution:\n"
+                     + "\n".join(lines))
+            if len(gate_issues) > len(shown_issues):
+                text += f"\n- ... and {len(gate_issues) - len(shown_issues)} more"
         if changed:
             shown = changed[:40]
             text += (f"\n\nApplied changes to {len(changed)} file(s):\n"
@@ -2403,7 +3127,14 @@ def run_auto(job: Job, opts: dict) -> None:
             "assistant", text, kind="result",
             level="ok" if code == 0 else "warn", auto=True,
             files=changed, changed=changed, git=git_status,
-            stats=_usage_stats(client), **_route_fields(opts))
+            stats=_usage_stats(client), **_job_inline_meta(job),
+            **_route_fields(opts))
+    # E-03: persist a compact turn-failure ledger (exit code + gate blockers)
+    # so a follow-up question in the same thread sees exactly why Auto stopped.
+    if code != 0:
+        record_turn_failure(
+            exit_code=code, plan_issues=gate_issues,
+            error=f"Auto stopped: {done}/{total} task(s) done.")
     _security_post_run(root, cfg, files=changed or None)
 
 

@@ -20,7 +20,6 @@ slot directory.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import time
 from dataclasses import dataclass
@@ -53,11 +52,25 @@ def prefix_hash(messages: list[dict]) -> str:
     The first two messages (system + task, or task + first user turn) are the
     byte-identical prompt prefix Pedacito never rewrites mid-gather, so hashing
     exactly that span names a cache file that stays valid across restarts.
+    Delegates to the one canonical implementation in ``context_manager`` so
+    compaction, folding and KV persistence correlate on the same digest.
     """
-    prefix = list(messages or [])[:2]
-    canonical = json.dumps(
-        prefix, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    from .context_manager import prefix_hash as _canonical
+    return _canonical(messages)
+
+
+def model_scoped_prefix_sha(prefix_sha: str, model_id: str) -> str:
+    """Namespace a canonical prefix hash per model (pure hex out).
+
+    Two models served with the same ``messages[:2]`` prefix must never restore
+    each other's KV files. Mixing the model id into the digest keeps the
+    ``<hex>.bin`` filename contract while making the cache model-scoped.
+    """
+    sha = _normalise_sha(prefix_sha)
+    mid = str(model_id or "").strip()
+    if not mid:
+        return sha
+    return hashlib.sha256(f"{sha}:{mid}".encode("utf-8")).hexdigest()
 
 
 def _normalise_sha(prefix_sha: str) -> str:
@@ -72,9 +85,16 @@ def _normalise_sha(prefix_sha: str) -> str:
     return hexed
 
 
-def _filename_for(prefix_sha: str) -> str:
-    """The safe ``<sha256[:16]>.bin`` filename for a prefix hash."""
-    return f"{_normalise_sha(prefix_sha)[:16]}.bin"
+def _filename_for(prefix_sha: str, model_id: str = "") -> str:
+    """The safe ``<sha256[:16]>.bin`` filename for a prefix hash.
+
+    With a non-empty ``model_id`` the digest is model-scoped first so two
+    models sharing a prefix never collide on disk. Callers that already pass
+    a model-scoped sha (see ``model_scoped_prefix_sha``) omit ``model_id``.
+    """
+    sha = (model_scoped_prefix_sha(prefix_sha, model_id) if model_id
+           else _normalise_sha(prefix_sha))
+    return f"{sha[:16]}.bin"
 
 
 def _server_root(base_url: str) -> str:
@@ -119,6 +139,16 @@ def _ok(resp) -> bool:
     return 200 <= status < 300
 
 
+def _close_resp(resp) -> None:
+    """Release the HTTP connection back to the pool; best-effort, never raises."""
+    close = getattr(resp, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
 def save_slot_cache(base_url: str, *, backend: str, model_id: str,
                     prefix_sha: str, slot_id: int = 0,
                     headers: dict | None = None,
@@ -131,19 +161,22 @@ def save_slot_cache(base_url: str, *, backend: str, model_id: str,
     """
     resp = _post(base_url, "save", prefix_sha=prefix_sha, slot_id=slot_id,
                  headers=headers, timeout=timeout)
-    if resp is None or not _ok(resp):
-        return None
-    sha = _normalise_sha(prefix_sha)
-    filename = _filename_for(prefix_sha)
-    return SlotCacheMeta(
-        cache_key=f"{str(backend or '')}:{str(model_id or '')}:{sha[:16]}",
-        backend=str(backend or ""),
-        model_id=str(model_id or ""),
-        prefix_sha256=sha,
-        slot_id=int(slot_id),
-        filename=filename,
-        saved_at=time.time(),
-    )
+    try:
+        if resp is None or not _ok(resp):
+            return None
+        sha = _normalise_sha(prefix_sha)
+        filename = _filename_for(prefix_sha)
+        return SlotCacheMeta(
+            cache_key=f"{str(backend or '')}:{str(model_id or '')}:{sha[:16]}",
+            backend=str(backend or ""),
+            model_id=str(model_id or ""),
+            prefix_sha256=sha,
+            slot_id=int(slot_id),
+            filename=filename,
+            saved_at=time.time(),
+        )
+    finally:
+        _close_resp(resp)
 
 
 def restore_slot_cache(base_url: str, *, backend: str, model_id: str,
@@ -158,7 +191,10 @@ def restore_slot_cache(base_url: str, *, backend: str, model_id: str,
     """
     resp = _post(base_url, "restore", prefix_sha=prefix_sha, slot_id=slot_id,
                  headers=headers, timeout=timeout)
-    return resp is not None and _ok(resp)
+    try:
+        return resp is not None and _ok(resp)
+    finally:
+        _close_resp(resp)
 
 
 def prefix_is_safe_filename(value: str) -> bool:
@@ -185,6 +221,7 @@ def endpoint_url(base_url: str, slot_id: int, action: str) -> str:
 
 
 __all__ = [
-    "SlotCacheMeta", "prefix_hash", "save_slot_cache", "restore_slot_cache",
+    "SlotCacheMeta", "prefix_hash", "model_scoped_prefix_sha",
+    "save_slot_cache", "restore_slot_cache",
     "prefix_is_safe_filename", "endpoint_url",
 ]

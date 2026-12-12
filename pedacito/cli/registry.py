@@ -40,6 +40,7 @@ COMMAND_HANDLERS = {
     "distill": ("cmd_models", "_cmd_distill"),
     "bundle": ("cmd_tools", "_cmd_bundle"),
     "setup": ("cmd_tools", "_cmd_setup"),
+    "init": ("cmd_tools", "_cmd_init"),
     "profile": ("cmd_models", "_cmd_profile"),
     # early, but a ConfigError must surface as exit 2 (R2-05)
     "workflow": ("cmd_ops", "_cmd_workflow"),
@@ -71,6 +72,7 @@ COMMAND_HANDLERS = {
     "prompt": ("cmd_tools", "_cmd_prompt"),
     "codemod": ("cmd_tools", "_cmd_codemod"),
     "redteam": ("cmd_tools", "_cmd_redteam"),
+    "evolve": ("cmd_tools", "_cmd_evolve"),
     "artifacts": ("cmd_tools", "_cmd_artifacts"),
     "rename": ("cmd_tools", "_cmd_rename"),
     "undo": ("cmd_state", "_cmd_undo"),
@@ -129,7 +131,7 @@ COMMAND_HANDLERS = {
 EARLY_COMMANDS = (
     "recover", "import", "daemon", "sessions", "agents", "worktree",
     "update", "deps", "dataset", "train", "distill", "bundle", "setup",
-    "profile",
+    "init", "profile",
 )
 
 # Early dispatch wrapped in ConfigError -> exit 2.
@@ -144,7 +146,7 @@ LIGHT_COMMANDS = frozenset({
     "rename", "undo", "checkpoints", "checkout", "tree", "export",
     "context", "history", "parsers", "serve", "procs", "lsp", "connect",
     "mcp", "image", "commit", "schedule", "watch", "pr", "issue", "review",
-    "fix-ci", "tune", "scorecard", "audit", "campaign",
+    "fix-ci", "tune", "scorecard", "audit", "campaign", "evolve",
 })
 
 # `models ACTION` sub-dispatch (list is normalized to show; unknown actions
@@ -156,4 +158,6 @@ MODELS_ACTION_HANDLERS = {
     "serve": "_cmd_models_serve",
     "pack": "_cmd_models_pack",
     "show": "_cmd_models_show",
+    "recommend": "_cmd_models_recommend",
+    "update-catalog": "_cmd_models_update_catalog",
 }

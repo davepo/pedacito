@@ -1,0 +1,157 @@
+"""Shared SQLite connection hygiene for the local stores (WP-9004).
+
+    from .sqlite_store import SQLiteStore, connect, write_transaction
+
+``IndexStore`` and ``SessionStore`` both keep one WAL connection guarded by
+an ``RLock``. This module centralises the three things they used to do
+slightly differently (and sometimes unsafely):
+
+* **Pragma order.** ``busy_timeout`` is set BEFORE the ``journal_mode=WAL``
+  switch: flipping the journal mode needs a brief exclusive lock, and a
+  concurrent opener must wait it out instead of failing with SQLITE_BUSY.
+  ``foreign_keys`` and ``secure_delete`` are on for every writable store, so
+  cascades work and freed pages never keep deleted source readable in the
+  raw ``.db`` bytes.
+* **Read-only opens.** ``connect(path, read_only=True)`` uses a ``mode=ro``
+  URI plus ``query_only``: no DDL, no meta writes, no WAL-mode switch -- a
+  dry inspection (``Index.load``, a GUI peek) never dirties the database.
+* **Write transactions.** ``write_transaction(conn)`` issues
+  ``BEGIN IMMEDIATE`` so a read-modify-write sequence takes the write lock
+  up front: two writers can never interleave their reads, and a deferred
+  transaction never has to upgrade a read lock mid-flight (the classic
+  SQLITE_BUSY deadlock).
+
+Pure stdlib; cross-platform (no POSIX-only calls here).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+BUSY_TIMEOUT_MS = 5000
+
+
+def connect(db_path: Path | str, *, read_only: bool = False) -> sqlite3.Connection:
+    """One connection with the shared pragma hygiene.
+
+    Writable: ``busy_timeout`` first, then WAL, ``foreign_keys=ON``,
+    ``secure_delete=ON``, ``synchronous=NORMAL`` (WAL's safe default).
+    Read-only: a ``mode=ro`` URI (the file must exist), connection-local
+    pragmas only, and ``query_only`` so an accidental write fails loudly
+    instead of dirtying the database. A ``mode=ro`` reader may create empty
+    ``-wal``/``-shm`` sidecars (WAL locking infrastructure; the next writable
+    close checkpoints them away) -- the database bytes never change. When
+    even that is impossible (read-only directory/media), fall back to
+    ``immutable=1``, which skips locking entirely; a concurrent writer's
+    uncheckpointed WAL tail is then invisible, an acceptable trade for a
+    dry inspection that must not fail on read-only media.
+    """
+    path = Path(db_path)
+    if read_only:
+        uri = path.resolve().as_uri()
+        conn = None
+        try:
+            conn = sqlite3.connect(uri + "?mode=ro", uri=True,
+                                   check_same_thread=False)
+            # Force the open now: connect() is lazy, and a WAL database on
+            # read-only media only fails when the -shm file is first needed.
+            conn.execute("PRAGMA schema_version").fetchone()
+        except sqlite3.OperationalError:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            conn = sqlite3.connect(uri + "?immutable=1", uri=True,
+                                   check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+    conn = sqlite3.connect(str(path), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    # busy_timeout BEFORE journal_mode: the WAL switch takes a short
+    # exclusive lock that a concurrent opener must wait out, not fail on.
+    conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    # Zero freed pages: pruned/deleted rows must not stay readable in the
+    # raw database bytes.
+    conn.execute("PRAGMA secure_delete=ON")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
+
+@contextmanager
+def write_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """``BEGIN IMMEDIATE`` ... ``COMMIT`` (``ROLLBACK`` on any exception).
+
+    Use around a whole read-modify-write critical section. The caller must
+    hold the store's lock (``SQLiteStore.write_transaction`` does both) and
+    must NOT nest this around code that uses ``with conn:`` -- the inner
+    context manager would commit this transaction early.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
+
+
+class SQLiteStore:
+    """Base for the local SQLite stores: one ``RLock``-guarded connection.
+
+    Subclasses compute their database path, call ``super().__init__(path,
+    read_only=...)`` and then run their own schema setup (writable opens
+    only). Lifecycle (``close`` / context manager) is shared.
+    """
+
+    def __init__(self, db_path: Path | str, *, read_only: bool = False) -> None:
+        self._db_path = Path(db_path)
+        self._lock = threading.RLock()
+        self._read_only = bool(read_only)
+        if not self._read_only:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        # One connection guarded by `self._lock`; `check_same_thread=False`
+        # lets it serve every thread without tripping sqlite's owner check.
+        self._conn = connect(self._db_path, read_only=self._read_only)
+        self._closed = False
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
+
+    # -- lifecycle ---------------------------------------------------------
+    def close(self) -> None:
+        with self._lock:
+            if not self._closed:
+                try:
+                    self._conn.close()
+                finally:
+                    self._closed = True
+
+    def __enter__(self) -> "SQLiteStore":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # -- writes ------------------------------------------------------------
+    @contextmanager
+    def write_transaction(self) -> Iterator[sqlite3.Connection]:
+        """The store lock plus a ``BEGIN IMMEDIATE`` transaction, together:
+        the whole read-modify-write section is atomic against both sibling
+        threads and other processes."""
+        if self._read_only:
+            raise sqlite3.OperationalError("store is open read-only")
+        with self._lock:
+            with write_transaction(self._conn):
+                yield self._conn

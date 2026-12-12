@@ -541,7 +541,12 @@ def test_tui_permission_handler_allow_and_deny(tmp_path):
         assert "Permission Required" in text
         assert "shell" in text
         assert "sensitive_file" in text
-        assert "y = once / a = session / n = deny" in text
+        # TUI-05 (WP-9015): single-key scheme y=once / s=session / a=always / n=deny
+        # (the banner wraps at the terminal width, so check each option token).
+        assert "y = once" in text
+        assert "s = session" in text
+        assert "a = always" in text
+        assert "n = deny" in text
     finally:
         session.close()
     assert security.permission_handler() is None

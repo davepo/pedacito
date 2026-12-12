@@ -974,7 +974,8 @@ def test_gui_settings_wires_manual_update_check():
     """R5.2/R4.5: the Settings tab calls both ready-made update endpoints,
     reports cache vs fresh, and the drawer offers Cancel while running."""
     static = Path(__file__).resolve().parents[1] / "pedacito" / "gui" / "static"
-    js = (static / "settings.js").read_text(encoding="utf-8")
+    js = ((static / "settings.js").read_text(encoding="utf-8")
+          + "\n" + (static / "views" / "settings_providers.js").read_text(encoding="utf-8"))
     assert "/api/update/check" in js and "Check for updates" in js
     assert "24 h cache" in js and "fresh check" in js
     assert "check_for_updates = false" in js

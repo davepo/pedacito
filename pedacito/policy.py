@@ -40,21 +40,26 @@ _SANDBOX_MODE_STRICTNESS = {
 }
 
 # Capabilities that mutate state or execute something: the budget gate and the
-# `plan` mode hard-deny apply to exactly these.
+# `plan` mode hard-deny apply to exactly these. `external_write` (WP-8501)
+# writes outside the project root and `local_service` (WP-8502b) reaches a
+# local admin CLI / loopback service, so both are mutating too.
 _MUTATING_CAPABILITIES = (
     "write", "delete", "run", "hook", "mcp", "network", "subagent",
-    "sensitive_write",
+    "sensitive_write", "external_write", "local_service",
 )
 
 # Workspace-mutating capabilities denied outright by `sandbox_mode =
-# "read-only"` (edit/move/codemod funnel into `write`/`delete`).
-_WORKSPACE_MUTATING = ("write", "delete", "sensitive_write")
+# "read-only"` (edit/move/codemod funnel into `write`/`delete`). An external
+# write or a local-service reach is refused by the same read-only ceiling.
+_WORKSPACE_MUTATING = ("write", "delete", "sensitive_write",
+                       "external_write", "local_service")
 
 # Every capability the engine knows. Anything else is refused outright
 # (`policy:unknown_capability`) -- never silently downgraded to "read".
 _KNOWN_CAPABILITIES = (
     "read", "write", "delete", "run", "hook", "mcp", "network", "subagent",
     "sensitive_write", "sensitive_read",
+    "external_read", "external_write", "local_service",
 )
 
 # Subagent roles that are read-only by construction.
@@ -268,15 +273,47 @@ def _strip_drive(p: str) -> str:
     return p.lstrip("/")
 
 
+def _strip_ntfs_tricks_path(raw: str) -> str:
+    """Strip Windows NTFS Alternate Data Stream suffixes (`file::$DATA`) and
+    trailing spaces/dots from every *non-drive* path component, matching
+    `security._strip_ntfs_tricks` so `env::$DATA` and `server.pem ` cannot slip
+    past a lexical `[paths].deny`. A leading drive letter and any `.`/empty
+    components are preserved."""
+    drive = ""
+    m = _DRIVE_RE.match(raw)
+    if m:
+        drive = m.group(1) + ":"
+        raw = m.group(2)
+    out: list[str] = []
+    for part in raw.split("/"):
+        if part in ("", ".", ".."):
+            out.append(part)
+            continue
+        s = part
+        if ":" in s:
+            s = s.split(":", 1)[0]
+        s = s.rstrip(" .")
+        out.append(s)
+    tail = "/".join(out)
+    if drive:
+        return drive + "/" + tail.lstrip("/")
+    return tail
+
+
 def _norm_path(target: str, root: Path | str | None = None) -> str | None:
     """Canonical root-relative POSIX path for `target`, or None when it escapes
-    `root` (a leading `..`, or an absolute path not under `root`).
+    `root` (a leading `..`, an absolute path not under `root`, or a symlink
+    inside `root` that resolves outside it).
 
     Windows spellings (`C:\\proj\\a`) are folded to POSIX, `\\` becomes `/`,
-    leading `./` is stripped, and the result is `posixpath.normpath`-cleaned.
+    leading `./` is stripped, NTFS ADS/trailing-space-dot tricks are removed,
+    and the result is `posixpath.normpath`-cleaned. When `root` is given the
+    path is also resolved through symlinks, so an in-repo link (`notes.txt ->
+    .env`) is matched under its real target rather than its lexical spelling.
     An empty target normalises to "" (the project root itself)."""
     raw = str(target or "").strip().strip("`\"'").replace("\\", "/")
     raw = raw.strip()
+    raw = _strip_ntfs_tricks_path(raw)
     while raw.startswith("./"):
         raw = raw[2:]
     if not raw:
@@ -306,6 +343,21 @@ def _norm_path(target: str, root: Path | str | None = None) -> str | None:
     if norm == ".":
         norm = ""
     norm = norm.lstrip("/")
+    if norm == ".." or norm.startswith("../"):
+        return None                              # escapes the root
+    # Resolve symlinks under `root` so an in-repo link cannot bypass a lexical
+    # `[paths].deny` (or escape the root without a `..` in its spelling).
+    if root is not None and norm:
+        try:
+            root_path = Path(str(root)).expanduser()
+            resolved_root = root_path.resolve()
+            resolved = (root_path / norm).resolve()
+            try:
+                norm = resolved.relative_to(resolved_root).as_posix()
+            except ValueError:
+                return None                      # a symlink escapes the root
+        except OSError:
+            pass        # unresolved (missing dir / unreadable): keep lexical
     if norm == ".." or norm.startswith("../"):
         return None                              # escapes the root
     return norm
@@ -366,20 +418,104 @@ def _argv0_exe(name: str) -> str:
 def _norm_command(command: str) -> tuple[list[str], str, str]:
     """`(tokens, exe, basename_form)` for `command`.
 
-    `tokens` is the argv with an `env FOO=1 ...` wrapper unwrapped; `exe` is
-    argv[0] reduced to its bare basename; `basename_form` is the whitespace-
-    normalised command with argv[0] already reduced (so `/usr/bin/git push` and
-    `git  push` both compare as `git push`)."""
+    `tokens` is the argv with a leading wrapper executable unwrapped (`env`,
+    `sudo`, `nohup`, `nice`, `timeout`, `command`); `exe` is argv[0] reduced to
+    its bare basename; `basename_form` is the whitespace-normalised command
+    with argv[0] already reduced (so `/usr/bin/git push` and `git  push` both
+    compare as `git push`)."""
     tokens = _command_tokens(command)
     if not tokens:
         return [], "", ""
-    if tokens[0].lower().removesuffix(".exe") == "env":
-        rest = [t for t in tokens[1:] if "=" not in t]
-        if rest:
-            tokens = rest
+    tokens = _unwrap_wrapper(tokens)
+    if not tokens:
+        return [], "", ""
     exe = _argv0_exe(tokens[0])
     basename_form = " ".join([exe] + tokens[1:]).casefold()
     return tokens, exe, basename_form
+
+
+# Executables that wrap the real command without changing what it does, so a
+# `[commands].deny = ["git push"]` rule still matches `sudo git push`,
+# `env FOO=1 git push`, `nohup git push`, etc. (ARCH-05 wrapper bypass).
+_WRAPPER_EXES = frozenset({"env", "sudo", "nohup", "nice", "timeout",
+                           "command"})
+
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _is_env_assignment(token: str) -> bool:
+    """`KEY=VAL` (a leading environment assignment), never an `--opt=value`
+    flag, so `env git push --flag=a=b` keeps its `--flag=a=b` argument."""
+    return bool(_ENV_ASSIGN_RE.match(token))
+
+
+def _is_duration(token: str) -> bool:
+    """A bare numeric `timeout` duration / `nice` adjustment (`5`, `5s`,
+    `1.5m`, `-5`), so a positional argument is skipped, never the command."""
+    return bool(re.fullmatch(r"[-+]?\d+(\.\d+)?[smhd]?", token or ""))
+
+
+def _unwrap_wrapper(tokens: list[str]) -> list[str]:
+    """Strip a leading wrapper executable (and its own arguments) so the inner
+    command is what a `[commands]` rule matches. Chained wrappers
+    (`sudo env FOO=1 git ...`) are unwrapped repeatedly. Only the LEADING
+    `KEY=VAL` assignments after `env` are dropped -- never an arbitrary later
+    argument that happens to contain `=`."""
+    result = list(tokens)
+    while result and _argv0_exe(result[0]) in _WRAPPER_EXES:
+        wrapper = _argv0_exe(result[0])
+        rest = result[1:]
+        i = 0
+        n = len(rest)
+        if wrapper == "env":
+            # Skip only leading `KEY=VAL` assignments and `env`'s own options
+            # (options that take a value consume the following token).
+            while i < n:
+                tok = rest[i]
+                if _is_env_assignment(tok) or tok in (
+                        "-i", "--ignore-environment", "-0", "--null", "-",
+                        "-S", "--split-string"):
+                    i += 1
+                    continue
+                if tok in ("-C", "--chdir", "-u", "--unset"):
+                    i += 2
+                    continue
+                break
+        elif wrapper == "command":
+            while i < n and rest[i] in ("-p", "-v", "-V"):
+                i += 1
+        elif wrapper == "sudo":
+            while i < n and rest[i].startswith("-") and rest[i] != "-":
+                if rest[i] in ("-u", "--user", "-g", "--group", "-h", "--host",
+                               "-p", "--prompt", "-C", "--chdir", "-D",
+                               "--chdir", "-T", "--command-timeout",
+                               "--close-from"):
+                    i += 2
+                else:
+                    i += 1
+        elif wrapper == "nice":
+            while i < n and rest[i].startswith("-") and rest[i] != "-":
+                if rest[i] in ("-n", "--adjustment"):
+                    i += 2
+                else:
+                    i += 1
+            if i < n and _is_duration(rest[i]):
+                i += 1                     # a bare positional adjustment
+        elif wrapper == "timeout":
+            while i < n and rest[i].startswith("-") and rest[i] != "-":
+                if rest[i] in ("-k", "--kill-after", "-s", "--signal"):
+                    i += 2
+                else:
+                    i += 1
+            if i < n and _is_duration(rest[i]):
+                i += 1                     # the positional duration
+        else:  # nohup
+            while i < n and rest[i].startswith("-") and rest[i] != "-":
+                i += 1
+        if i >= n:
+            return []
+        result = rest[i:]
+    return result
 
 
 def _word_token_match(got: str, want: str) -> bool:
@@ -1276,7 +1412,10 @@ class PolicyEngine:
         role = str(req.metadata.get("role") or req.target or "")
         read_only_sub = cap == "subagent" and role in _READ_ONLY_ROLES
 
-        if cap == "read":
+        # `external_read` widens WHERE the model may read from, but it is still
+        # a read: it is never budget-gated and never denied by `plan`/`read-only`
+        # (the external-read broker gate governs the actual approval).
+        if cap in ("read", "external_read"):
             return PolicyDecision("allow", f"mode:{self.mode}",
                                   "non-sensitive reads are always allowed",
                                   False)
@@ -1407,6 +1546,8 @@ class PolicyEngine:
         # is `allow` straight out of `_mode_decision`, and a quarantined turn
         # must still downgrade it to `ask` (or `deny` in unattended/never
         # mode) rather than silently auto-approving.
+        if d.decision == "deny":
+            return d
         taint_need, taint_reason = self._taint_gate(req)
         if taint_need:
             if self.approval_policy == "never" or req.is_background:

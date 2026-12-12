@@ -43,8 +43,13 @@ MODULAR_DOCS = (
 )
 
 
-def test_corpus_contains_docs_templates_and_source():
-    chunks = how.build_corpus()
+@pytest.fixture(scope="module")
+def corpus():
+    return how.build_corpus()
+
+
+def test_corpus_contains_docs_templates_and_source(corpus):
+    chunks = corpus
     files = {c.file for c in chunks}
     assert "README.md" in files
     assert "QUICKSTART.md" in files
@@ -62,10 +67,10 @@ def test_corpus_contains_docs_templates_and_source():
         assert c.start >= 1 and c.end >= c.start
 
 
-def test_corpus_includes_modular_docs():
+def test_corpus_includes_modular_docs(corpus):
     """The README split moved the long-form prose into docs/; those guides
     must be searchable, under their checkout-relative names, when present."""
-    chunks = how.build_corpus()
+    chunks = corpus
     files = {c.file for c in chunks}
     for name in MODULAR_DOCS:
         assert name in files, name
@@ -76,11 +81,11 @@ def test_corpus_includes_modular_docs():
                for c in chunks)
 
 
-def test_retrieval_grounds_installation_answer_in_docs():
+def test_retrieval_grounds_installation_answer_in_docs(corpus):
     """A docs-only installation answer must reach the selected references.
     'installs the full core' appears in docs/INSTALLATION.md, not the root
     guides, so this fails if the modular docs never enter the corpus."""
-    chunks = how.build_corpus()
+    chunks = corpus
     text, picked = how.select_references(
         "how do I install pedacito on a GPU server?", chunks,
         config_mod.Config())
@@ -90,8 +95,8 @@ def test_retrieval_grounds_installation_answer_in_docs():
     assert "pipx install pedacito" in text
 
 
-def test_retrieval_grounds_config_answer_in_docs_and_code():
-    chunks = how.build_corpus()
+def test_retrieval_grounds_config_answer_in_docs_and_code(corpus):
+    chunks = corpus
     text, picked = how.select_references(
         "how do I set up a config file with vram?", chunks, config_mod.Config())
     files = {c.file for c in picked}
@@ -102,8 +107,8 @@ def test_retrieval_grounds_config_answer_in_docs_and_code():
     assert "pedacito config" in text
 
 
-def test_retrieval_finds_command_answers():
-    chunks = how.build_corpus()
+def test_retrieval_finds_command_answers(corpus):
+    chunks = corpus
     text, picked = how.select_references(
         "what command do I run to index a project?", chunks,
         config_mod.Config())

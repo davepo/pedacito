@@ -965,6 +965,24 @@ def _tier_gate(cfg, pack: str) -> tuple[bool, bool]:
     return tiny, compact_tier
 
 
+def _broker_gated(cfg) -> bool:
+    """True when the interactive Permission Broker is live and this run may ask
+    it to approve gated capabilities (U-02).
+
+    A GUI/TUI/ACP session with a broker can prompt for shell, write, browser
+    and screenshot even when the static config flags are off -- otherwise the
+    model never sees the tools and silently gives up. Fail-closed everywhere
+    else: `safe_mode`, read-only `permission_mode == "plan"`, and a headless
+    CLI (no broker installed) never expose them.
+    """
+    if not security.permission_broker_active():
+        return False
+    if bool(getattr(cfg, "safe_mode", False)):
+        return False
+    perm_mode = str(getattr(cfg, "permission_mode", "ask") or "ask").strip().lower()
+    return perm_mode != "plan"
+
+
 def _offer_rows(cfg) -> list[tuple[str, str | None]]:
     """Every action this run could offer, in schema order, each paired with
     None when its gate passes or with the reason it is absent. `schema_for`
@@ -999,7 +1017,11 @@ def _offer_rows(cfg) -> list[tuple[str, str | None]]:
     gate("git", git_ok, git_reason)
     gate(GIT_DIFF_ACTION, git_ok and not compact_tier,
          git_reason if not git_ok else "policy_denied")
-    allow_shell = bool(getattr(cfg, "allow_shell", False))
+    # U-02: when an interactive Permission Broker is live (and not safe_mode /
+    # plan mode), expose the broker-gated capabilities even with the config
+    # flags off, so the model requests them and triggers real approval modals.
+    broker = _broker_gated(cfg)
+    allow_shell = bool(getattr(cfg, "allow_shell", False)) or broker
     gate("run", allow_shell)
     gate("diagnose", allow_shell)
     # Scoped, sandboxed pytest runner for the gather phase: offered when the
@@ -1008,7 +1030,7 @@ def _offer_rows(cfg) -> list[tuple[str, str | None]]:
     # tool_run_test itself.
     gate(RUN_TEST_ACTION, _run_test_offered(cfg), "not_relevant")
     gate("serve", bool(getattr(cfg, "allow_serve", False)))
-    allow_write = bool(getattr(cfg, "allow_write", False))
+    allow_write = bool(getattr(cfg, "allow_write", False)) or broker
     for action in ("write", "append", "move", "delete"):
         gate(action, allow_write)
     # On tiny/small tiers keep the deterministic AST-gated `rename_symbol`
@@ -1020,8 +1042,8 @@ def _offer_rows(cfg) -> list[tuple[str, str | None]]:
     # backups off would promise a recovery that cannot happen.
     gate("undo", allow_write and bool(getattr(cfg, "backup", False)),
          "config_disabled" if not allow_write else "missing_dependency")
-    gate("screenshot", bool(getattr(cfg, "allow_screenshots", False)))
-    gate("browser", bool(getattr(cfg, "allow_browser", False)))
+    gate("screenshot", bool(getattr(cfg, "allow_screenshots", False)) or broker)
+    gate("browser", bool(getattr(cfg, "allow_browser", False)) or broker)
     use_memory = bool(getattr(cfg, "use_memory", True))
     gate("remember", use_memory and not tiny,
          "config_disabled" if not use_memory else "policy_denied")
@@ -1191,12 +1213,16 @@ def schema_for(cfg) -> dict:
         if "run" not in actions:
             drop.add("command")
     else:
-        if not getattr(cfg, "allow_write", False):
+        # U-02: when the broker exposes run/write even with the flags off, the
+        # `command`/`to` fields must stay so the model can actually use them.
+        broker = _broker_gated(cfg)
+        if not (getattr(cfg, "allow_write", False) or broker):
             drop.add("to")
         if not (getattr(cfg, "allow_shell", False)
                 or getattr(cfg, "allow_serve", False)
                 or getattr(cfg, "allow_screenshots", False)
-                or getattr(cfg, "allow_browser", False)):
+                or getattr(cfg, "allow_browser", False)
+                or broker):
             drop.add("command")
     return build_gather_json_schema(
         actions, reasoning_first(cfg),

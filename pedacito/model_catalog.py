@@ -238,8 +238,10 @@ def parse_models_dev(payload) -> dict[str, dict]:
 def read_cache(now: float | None = None, *, allow_stale: bool = False) -> dict | None:
     """Read ``model_catalog.json`` from disk.
 
-    Returns ``{"fetched_at": float, "index": dict}`` or ``None`` when absent,
-    corrupt, or stale (unless ``allow_stale=True``).
+    Returns ``{"fetched_at": float, "index": dict, "source": str}`` or ``None``
+    when absent, corrupt, or stale (unless ``allow_stale=True``). ``source`` is
+    ``"models.dev"`` for a live fetch (or an older cache without the field) and
+    ``"offline-fallback"`` for the bundled air-gapped snapshot.
     """
     now = time.time() if now is None else now
     try:
@@ -255,15 +257,20 @@ def read_cache(now: float | None = None, *, allow_stale: bool = False) -> dict |
     if not allow_stale:
         if now - float(fetched_at) >= CACHE_TTL or float(fetched_at) > now + 60:
             return None
-    return {"fetched_at": float(fetched_at), "index": index}
+    source = data.get("source")
+    return {"fetched_at": float(fetched_at), "index": index,
+            "source": str(source) if isinstance(source, str) and source
+            else "models.dev"}
 
 
-def write_cache(index: dict, now: float | None = None) -> None:
+def write_cache(index: dict, now: float | None = None, *,
+                source: str = "models.dev") -> None:
     """Best-effort atomic write of the parsed index to ``model_catalog.json``."""
     now = time.time() if now is None else now
     payload = {
         "version": 1,
         "fetched_at": float(now),
+        "source": str(source or "models.dev"),
         "index": dict(index or {}),
     }
     try:
@@ -303,15 +310,19 @@ def refresh_catalog(
     if not force:
         fresh = read_cache(allow_stale=False)
         if fresh is not None:
-            return {
-                "ok": True,
-                "refreshed": False,
-                "cached": True,
-                "count": len(fresh["index"]),
-                "fetched_at": fresh["fetched_at"],
-                "path": str(cache_path()),
-            }
-        if not catalog_enabled(cfg):
+            # A bundled offline-fallback cache must not block a later live
+            # refresh while networking is enabled; a real fresh cache does.
+            if fresh.get("source") != "offline-fallback" \
+                    or not catalog_enabled(cfg):
+                return {
+                    "ok": True,
+                    "refreshed": False,
+                    "cached": True,
+                    "count": len(fresh["index"]),
+                    "fetched_at": fresh["fetched_at"],
+                    "path": str(cache_path()),
+                }
+        elif not catalog_enabled(cfg):
             return {
                 "ok": False,
                 "refreshed": False,
@@ -350,6 +361,158 @@ def refresh_catalog(
         "fetched_at": now,
         "path": str(cache_path()),
     }
+
+
+# WP-9006 (ARCH-26): bundled offline snapshot of well-known hosted models, in
+# the same parsed-index shape as `parse_models_dev` ("<provider>|<model>").
+# Approximate public context/output limits and list prices (USD per Mtok) at
+# bundle time; a live `models.dev` refresh always supersedes it. This keeps
+# hosted context/pricing lookups working on an air-gapped install.
+_OFFLINE_FALLBACK_INDEX: dict[str, dict] = {
+    "openai|gpt-5": {"context_tokens": 400000, "output_tokens": 128000,
+                     "price_input_per_mtok": 1.25, "price_cached_per_mtok": 0.125,
+                     "price_output_per_mtok": 10.0},
+    "openai|gpt-5-mini": {"context_tokens": 400000, "output_tokens": 128000,
+                          "price_input_per_mtok": 0.25, "price_cached_per_mtok": 0.025,
+                          "price_output_per_mtok": 2.0},
+    "openai|gpt-5-nano": {"context_tokens": 400000, "output_tokens": 128000,
+                          "price_input_per_mtok": 0.05, "price_cached_per_mtok": 0.005,
+                          "price_output_per_mtok": 0.4},
+    "openai|gpt-4.1": {"context_tokens": 1047576, "output_tokens": 32768,
+                       "price_input_per_mtok": 2.0, "price_cached_per_mtok": 0.5,
+                       "price_output_per_mtok": 8.0},
+    "openai|gpt-4o": {"context_tokens": 128000, "output_tokens": 16384,
+                      "price_input_per_mtok": 2.5, "price_cached_per_mtok": 1.25,
+                      "price_output_per_mtok": 10.0},
+    "openai|o3": {"context_tokens": 200000, "output_tokens": 100000,
+                  "price_input_per_mtok": 2.0, "price_cached_per_mtok": 0.5,
+                  "price_output_per_mtok": 8.0},
+    "openai|o4-mini": {"context_tokens": 200000, "output_tokens": 100000,
+                       "price_input_per_mtok": 1.1, "price_cached_per_mtok": 0.275,
+                       "price_output_per_mtok": 4.4},
+    "anthropic|claude-sonnet-4-5": {"context_tokens": 200000, "output_tokens": 64000,
+                                    "price_input_per_mtok": 3.0,
+                                    "price_cached_per_mtok": 0.3,
+                                    "price_output_per_mtok": 15.0},
+    "anthropic|claude-opus-4-1": {"context_tokens": 200000, "output_tokens": 32000,
+                                  "price_input_per_mtok": 15.0,
+                                  "price_cached_per_mtok": 1.5,
+                                  "price_output_per_mtok": 75.0},
+    "anthropic|claude-haiku-4-5": {"context_tokens": 200000, "output_tokens": 64000,
+                                   "price_input_per_mtok": 1.0,
+                                   "price_cached_per_mtok": 0.1,
+                                   "price_output_per_mtok": 5.0},
+    "google|gemini-2.5-pro": {"context_tokens": 1048576, "output_tokens": 65536,
+                              "price_input_per_mtok": 1.25,
+                              "price_cached_per_mtok": 0.31,
+                              "price_output_per_mtok": 10.0},
+    "google|gemini-2.5-flash": {"context_tokens": 1048576, "output_tokens": 65536,
+                                "price_input_per_mtok": 0.3,
+                                "price_cached_per_mtok": 0.075,
+                                "price_output_per_mtok": 2.5},
+    "google|gemini-2.0-flash": {"context_tokens": 1048576, "output_tokens": 8192,
+                                "price_input_per_mtok": 0.1,
+                                "price_cached_per_mtok": 0.025,
+                                "price_output_per_mtok": 0.4},
+    "gemini|gemini-2.5-pro": {"context_tokens": 1048576, "output_tokens": 65536,
+                              "price_input_per_mtok": 1.25,
+                              "price_cached_per_mtok": 0.31,
+                              "price_output_per_mtok": 10.0},
+    "deepseek|deepseek-chat": {"context_tokens": 65536, "output_tokens": 8192,
+                               "price_input_per_mtok": 0.27,
+                               "price_cached_per_mtok": 0.07,
+                               "price_output_per_mtok": 1.1},
+    "deepseek|deepseek-reasoner": {"context_tokens": 65536, "output_tokens": 8192,
+                                   "price_input_per_mtok": 0.55,
+                                   "price_cached_per_mtok": 0.14,
+                                   "price_output_per_mtok": 2.19},
+    "mistral|mistral-large-latest": {"context_tokens": 131072, "output_tokens": 8192,
+                                     "price_input_per_mtok": 2.0,
+                                     "price_cached_per_mtok": 0.2,
+                                     "price_output_per_mtok": 6.0},
+    "mistral|mistral-small-latest": {"context_tokens": 131072, "output_tokens": 8192,
+                                     "price_input_per_mtok": 0.1,
+                                     "price_cached_per_mtok": 0.01,
+                                     "price_output_per_mtok": 0.3},
+    "mistral|magistral-medium-latest": {"context_tokens": 40960, "output_tokens": 8192,
+                                        "price_input_per_mtok": 2.0,
+                                        "price_cached_per_mtok": 0.2,
+                                        "price_output_per_mtok": 5.0},
+    "xai|grok-4": {"context_tokens": 256000, "output_tokens": 32768,
+                   "price_input_per_mtok": 3.0, "price_cached_per_mtok": 0.75,
+                   "price_output_per_mtok": 15.0},
+    "xai|grok-3": {"context_tokens": 131072, "output_tokens": 16384,
+                   "price_input_per_mtok": 3.0, "price_cached_per_mtok": 0.75,
+                   "price_output_per_mtok": 15.0},
+    "moonshotai|kimi-k2": {"context_tokens": 131072, "output_tokens": 16384,
+                           "price_input_per_mtok": 0.6, "price_cached_per_mtok": 0.15,
+                           "price_output_per_mtok": 2.5},
+    "moonshotai|kimi-k2-thinking": {"context_tokens": 262144, "output_tokens": 32768,
+                                    "price_input_per_mtok": 0.6,
+                                    "price_cached_per_mtok": 0.15,
+                                    "price_output_per_mtok": 2.5},
+    "zai|glm-4.6": {"context_tokens": 204800, "output_tokens": 131072,
+                    "price_input_per_mtok": 0.6, "price_cached_per_mtok": 0.11,
+                    "price_output_per_mtok": 2.2},
+    "zai|glm-4.5-air": {"context_tokens": 131072, "output_tokens": 65536,
+                        "price_input_per_mtok": 0.2, "price_cached_per_mtok": 0.05,
+                        "price_output_per_mtok": 1.1},
+    "minimax|minimax-m2": {"context_tokens": 204800, "output_tokens": 131072,
+                           "price_input_per_mtok": 0.3, "price_cached_per_mtok": 0.03,
+                           "price_output_per_mtok": 1.2},
+    "groq|llama-3.3-70b-versatile": {"context_tokens": 131072, "output_tokens": 32768,
+                                     "price_input_per_mtok": 0.59,
+                                     "price_cached_per_mtok": 0.059,
+                                     "price_output_per_mtok": 0.79},
+}
+
+
+def offline_fallback_index() -> dict[str, dict]:
+    """A fresh copy of the bundled offline hosted-model index (no I/O)."""
+    return {key: dict(rec) for key, rec in _OFFLINE_FALLBACK_INDEX.items()}
+
+
+def update_catalog(cfg=None, *, force: bool = False,
+                   timeout: float = FETCH_TIMEOUT,
+                   url: str = CATALOG_URL) -> dict:
+    """Explicit, offline-safe catalog update -- the library surface behind
+    ``pdc models update-catalog``. Never raises and never blocks startup.
+
+    Order of evidence:
+      1. a live ``models.dev`` refresh (when catalog networking is enabled, or
+         ``force=True``);
+      2. any existing disk cache, even stale (marked ``offline=True``);
+      3. the bundled offline hosted-model snapshot, written to the cache with
+         ``source="offline-fallback"`` so hosted lookups keep working
+         air-gapped. A later enabled refresh supersedes the fallback.
+    """
+    enabled = catalog_enabled(cfg)
+    if enabled or force:
+        res = refresh_catalog(force=True, cfg=cfg, timeout=timeout, url=url)
+        if res.get("ok"):
+            return res
+    else:
+        res = {"ok": False, "refreshed": False, "cached": False,
+               "detail": "disabled", "path": str(cache_path())}
+
+    stale = read_cache(allow_stale=True)
+    if stale is not None and stale.get("index"):
+        out = dict(res)
+        out.update({"ok": True, "cached": True, "offline": True,
+                    "count": len(stale["index"]),
+                    "fetched_at": stale["fetched_at"],
+                    "source": stale.get("source") or "models.dev",
+                    "path": str(cache_path())})
+        return out
+
+    index = offline_fallback_index()
+    now = time.time()
+    write_cache(index, now=now, source="offline-fallback")
+    out = dict(res)
+    out.update({"ok": True, "cached": False, "offline": True, "fallback": True,
+                "count": len(index), "fetched_at": now,
+                "source": "offline-fallback", "path": str(cache_path())})
+    return out
 
 
 def lookup_model_meta(

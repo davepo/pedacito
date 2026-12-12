@@ -117,14 +117,14 @@ def test_emit_is_coalesced_per_frame():
 
 
 def test_live_buffers_capped_on_stream_delta():
-    app = _read("app.js")
+    app = _read("app.js") + "\n" + _read("views/workspace.js")
     assert "const MAX_LIVE_DISPLAY = 32768;" in app
     assert "delta_reasoning).slice(-MAX_LIVE_DISPLAY)" in app
     assert "delta_content).slice(-MAX_LIVE_DISPLAY)" in app
 
 
 def test_live_drawer_scroll_is_frame_throttled():
-    app = _read("app.js")
+    app = _read("app.js") + "\n" + _read("views/workspace.js")
     assert "const scrollRafRef = useRef(0);" in app
     assert "cancelAnimationFrame(scrollRafRef.current)" in app
 
@@ -138,14 +138,14 @@ def test_terminal_batches_lines_and_caps_replay():
 
 def test_foldmsg_memoizes_line_count():
     chat = _read("views/chat.js")
-    assert "useMemo(() => (m.text ? m.text.split('\\n').length : 0), [m.rev])" in chat
+    assert "useMemo(() => (shownText ? shownText.split('\\n').length : 0), [shownText])" in chat
 
 
 def test_reload_shortcut_handles_f5_and_ctrl_r():
     app = _read("app.js")
     listener = app.index("document.addEventListener('keydown', (e) => {")
     start = app.index("const reloadKey = e.key === 'F5'", listener)
-    body = app[start:start + 400]
+    body = app[start:start + 900]
     assert "e.key === 'F5'" in body
     assert "(e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey" in body
     assert "e.preventDefault();" in body

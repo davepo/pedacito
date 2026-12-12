@@ -168,6 +168,57 @@ def _fallback_profile_for_tui(root: Path, explicit: str | None) -> str:
 _OFFLINE_INDEX_COMMANDS = frozenset({"map", "files", "cost"})
 
 
+def _local_endpoint(cfg) -> bool:
+    """Whether `cfg` targets a self-hosted (non-hosted) endpoint, for the
+    Tier-0 auto-micro-calibration guard. Never raises."""
+    try:
+        from ..config import _endpoint_is_local
+        return bool(_endpoint_is_local(
+            str(getattr(cfg, "base_url", "") or ""),
+            str(getattr(cfg, "provider", "") or "")))
+    except Exception:
+        return False
+
+
+def _apply_cli_persona_overrides(cfg: Config, args, root_dir: Path | None = None) -> Config:
+    """Apply --persona-pack and --agent-role/--persona CLI overrides cleanly."""
+    from .. import personas as personas_mod
+
+    pack_arg = getattr(args, "persona_pack", None)
+    if pack_arg is not None:
+        try:
+            pack_id = personas_mod.validate_persona_pack_id(
+                pack_arg, allow_default=True)
+            if pack_id != personas_mod.DEFAULT_PACK_ID:
+                personas_mod.load_persona_pack(pack_id)
+        except personas_mod.PersonaPackError as exc:
+            raise ConfigError(str(exc)) from exc
+        cfg.persona_pack = pack_id
+        cfg.picard_mode = (pack_id == "the_captain")
+        cfg.sources = dict(getattr(cfg, "sources", {}) or {})
+        cfg.sources["persona_pack"] = "--persona-pack"
+
+    cmd_name = getattr(args, "cmd", "")
+    explicit_role = str(
+        getattr(args, "agent_role", None)
+        or getattr(args, "persona", None)
+        or ""
+    ).strip()
+    role_name = explicit_role or (
+        str(getattr(cfg, "default_persona", "") or "").strip()
+        if cmd_name in ("ask", "chat", "auto") else ""
+    )
+    allowed_cmds = ("ask", "chat", "auto", "explain", "plan")
+    if role_name and (cmd_name in allowed_cmds or explicit_role):
+        try:
+            persona = personas_mod.load_persona(role_name, root_dir)
+            cfg = personas_mod.apply_persona_to_config(
+                cfg, persona, root=root_dir)
+        except personas_mod.PersonaError as exc:
+            raise ConfigError(str(exc)) from exc
+    return cfg
+
+
 def _config(args) -> Config:
     """Load the Config from files/profile, then apply command-line overrides."""
     # `config` must be able to inspect a file that lacks the mandatory vram_gb.
@@ -296,6 +347,37 @@ def _config(args) -> Config:
         cfg.sources["sandbox"] = "--sandbox-mode"
     if getattr(args, "safe_mode", False):
         apply_safe_mode(cfg)
+    # A measured model card (`pedacito calibrate`) fills settings the user
+    # left at their defaults; explicit values always win. Applied BEFORE
+    # auto_fit so the fit sees the card's context window and speeds -- the
+    # same order `pdc config --profile NAME --resolved` uses, so live runs
+    # and the resolved display never disagree (ARCH-25).
+    if getattr(args, "cmd", "") not in ("config", "calibrate"):
+        modelcard.apply(cfg)
+    # WP-9012 (ARCH-25 / Tier-0): automatically micro-calibrate the FIRST time
+    # an unseen LOCAL model is loaded, on interactive model-run commands only.
+    # Best-effort and tightly guarded -- an unreachable or mocked server makes
+    # `auto_micro_calibrate` abstain (it returns None after failing its probes
+    # in milliseconds), and every step is wrapped so it can never break a run.
+    # The card is re-applied afterwards so auto_fit sees the measured speeds.
+    cmd_name = getattr(args, "cmd", "")
+    modality = str(getattr(cfg, "modality", "") or "").strip().lower()
+    if (cmd_name in _MODEL_RUN_COMMANDS
+            and cmd_name != "calibrate"
+            and modality != "image"
+            and not offline_static
+            and bool(getattr(cfg, "auto_micro_calibrate", True))
+            and _local_endpoint(cfg)):
+        try:
+            existing = modelcard.load(cfg)
+        except Exception:
+            existing = None
+        if existing is None or existing.get("_needs_recalibrate"):
+            try:
+                if modelcard.auto_micro_calibrate(cfg):
+                    modelcard.apply(cfg)
+            except Exception:
+                pass
     # Fit token budgets to the server's real context window before any request;
     # `config` skips this so it reports the true sources. `tui` starts before
     # any model connection and fits lazily when its first task runs.
@@ -305,20 +387,7 @@ def _config(args) -> Config:
         # every new non-run command has to remember to join) keeps `diagnose`,
         # `how`, `checkpoints`, `codemod`, `plan --check` and friends quiet.
         auto_fit(cfg, verbose=getattr(args, "cmd", "") in _MODEL_RUN_COMMANDS)
-    # A measured model card (`pedacito calibrate`) fills settings the user
-    # left at their defaults; explicit values always win.
-    if getattr(args, "cmd", "") not in ("config", "calibrate"):
-        modelcard.apply(cfg)
-    persona_name = str(getattr(args, "persona", None)
-                       or getattr(cfg, "default_persona", "") or "").strip()
-    if persona_name and getattr(args, "cmd", "") in ("ask", "chat", "auto"):
-        from .. import personas as personas_mod
-        try:
-            persona = personas_mod.load_persona(persona_name, _root(args))
-            cfg = personas_mod.apply_persona_to_config(
-                cfg, persona, root=_root(args))
-        except personas_mod.PersonaError as exc:
-            raise ConfigError(str(exc)) from exc
+    cfg = _apply_cli_persona_overrides(cfg, args, _root(args))
     cfg._root = str(_root(args)) \
         if (getattr(args, "paths", None) or getattr(args, "project", None)) \
         else ""
@@ -333,6 +402,7 @@ def _light_config(args) -> Config:
                       require_hardware=False, warn_budgets=False)
     if getattr(args, "safe_mode", False):
         apply_safe_mode(cfg)
+    cfg = _apply_cli_persona_overrides(cfg, args, _root(args))
     return cfg
 
 
@@ -679,16 +749,30 @@ _SKILL_ACTIONS = ("list", "show", "add", "create", "draft", "rm", "delete",
                   "doctor")
 
 
+_SYNC_ORIGINALS: dict[str, object] = {}
+
+
 def _sync_cli_overrides(target_globals: dict) -> None:
     package = sys.modules.get("pedacito.cli")
     if package is None:
         return
     names = ("LLMClient", "_get_index", "USER_CONFIG", "load_config",
              "auto_fit", "_ask", "_scan_hosted", "_scan_calibrate")
-    for namespace in (globals(), target_globals):
-        for name in names:
-            if name in vars(package):
-                namespace[name] = vars(package)[name]
+    pkg_vars = vars(package)
+    for name in names:
+        if name not in _SYNC_ORIGINALS and name in globals():
+            _SYNC_ORIGINALS[name] = globals()[name]
+        if name not in pkg_vars:
+            continue
+        pkg_val = pkg_vars[name]
+        orig = _SYNC_ORIGINALS.get(name)
+        for namespace in (globals(), target_globals):
+            cur = namespace.get(name)
+            # Only push package -> submodule when the package carries a real
+            # override (not a stale copy of the default) OR the target hasn't
+            # been monkeypatched directly on the submodule.
+            if pkg_val is not orig or cur is orig or cur is None:
+                namespace[name] = pkg_val
 
 
 def forward_handlers(namespace: dict, names: list[str]) -> None:

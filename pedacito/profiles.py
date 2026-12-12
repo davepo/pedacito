@@ -114,6 +114,26 @@ def _profile_size_bytes(body: dict, card: dict | None = None) -> int:
     return 0
 
 
+def _resolved_context_tokens(body: dict, card: dict | None, cfg) -> int | None:
+    """The resolved context window for a profile row (H5-03): the card's
+    measured/choice window first, then the profile's own pin -- so the context
+    column never shows '-' when the card or the profile actually knows the
+    window. `cfg` is accepted for symmetry but NOT consulted: its
+    `context_tokens` is the ACTIVE profile's resolved value, which would
+    mislabel every other row."""
+    if isinstance(card, dict):
+        measured = card.get("measured") or {}
+        choices = card.get("choices") or {}
+        for value in (choices.get("context_tokens"),
+                      measured.get("context_length"),
+                      measured.get("context_tokens")):
+            n = _int_or_zero(value)
+            if n > 0:
+                return n
+    n = _int_or_zero(body.get("context_tokens"))
+    return n or None
+
+
 def _tier_body(body: dict, size_bytes: int) -> dict:
     """The profile body plus a card-derived size for `_guess_tier`."""
     if size_bytes <= 0:
@@ -236,6 +256,7 @@ def list_profiles(cfg) -> list[dict]:
             rec["active_params_b"] = 0.0
         vram = body.get("vram_gb", getattr(cfg, "vram_gb", 0))
         local = rec["tier"] != "hosted"
+        ctx_fallback = _resolved_context_tokens(body, card, cfg)
         if rec["size_bytes"] and vram and local:
             # WP-8106: pass the K/V cache hints into the estimate so the
             # profile listing matches auto_fit and profiler.py (a quantized
@@ -246,9 +267,11 @@ def list_profiles(cfg) -> list[dict]:
                           getattr(cfg, "v_cache_quant", "")) or ""
             kvbt = body.get("kv_cache_bytes_per_token",
                             getattr(cfg, "kv_cache_bytes_per_token", 0)) or 0
-            rec["context_fits"] = hardware_context_tokens(
-                int(vram), int(rec["size_bytes"]),
-                str(kq), str(vq), int(kvbt))
+            rec["context_fits"] = (
+                hardware_context_tokens(
+                    int(vram), int(rec["size_bytes"]),
+                    str(kq), str(vq), int(kvbt))
+                or ctx_fallback)
         elif local:
             # VRAM is 0 / unset: fall back to the profile's declared context
             # (or the card's measured/choice window) so a local/LAN profile
@@ -266,9 +289,11 @@ def list_profiles(cfg) -> list[dict]:
                 ctx = int(ctx) if ctx is not None else None
             except (TypeError, ValueError):
                 ctx = None
-            rec["context_fits"] = ctx
+            rec["context_fits"] = ctx or ctx_fallback
         else:
-            rec["context_fits"] = None
+            # H5-03: even a hosted (or otherwise out-of-band) profile shows the
+            # resolved context when its card or profile pin names one.
+            rec["context_fits"] = ctx_fallback
         out.append(rec)
     return out
 

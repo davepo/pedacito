@@ -8,17 +8,23 @@
             ...
 
 One local SQLite database (WAL mode, ``synchronous = NORMAL``,
-``foreign_keys = ON``, ``busy_timeout = 5000``) holds every indexed file and
-its chunks at ``<root>/.pedacito/index.db``.  Full-text search uses an FTS5
-virtual table (``unicode61`` tokenizer) with ``bm25`` ranking and field
-weights mirroring ``search.FIELD_WEIGHTS``; when a SQLite build lacks FTS5 the
-same query degrades transparently to a parameterized ``LIKE`` scan over the
-``chunks`` table.
+``foreign_keys = ON``, ``secure_delete = ON``, ``busy_timeout = 5000`` --
+applied in that safe order by ``sqlite_store.connect``) holds every indexed
+file and its chunks at ``<root>/.pedacito/index.db``.  Full-text search uses
+an FTS5 virtual table (``unicode61`` tokenizer) with ``bm25`` ranking and
+field weights mirroring ``search.FIELD_WEIGHTS``; when a SQLite build lacks
+FTS5 the same query degrades transparently to a parameterized ``LIKE`` scan
+over the ``chunks`` table.
 
-The store is thread-safe (a single connection guarded by an ``RLock``) and
-must be closed -- via ``with IndexStore(root) as store:`` or an explicit
+The store is thread-safe (a single connection guarded by an ``RLock``,
+shared with ``SessionStore`` through ``sqlite_store.SQLiteStore``) and must
+be closed -- via ``with IndexStore(root) as store:`` or an explicit
 ``.close()`` -- so the WAL ``.db`` / ``.db-wal`` / ``.db-shm`` handles are
 released before a Windows temp-dir cleanup can hold them open.
+
+``IndexStore(root, read_only=True)`` opens the database without any DDL or
+meta writes (WP-9004 / ARCH-11): ``Index.load`` inspects the index without
+dirtying it, and an accidental write fails loudly (``query_only``).
 
 Chunk ``source`` text is never persisted: it stays ``""`` and is hydrated
 lazily by ``Index.hydrate`` when a unit is actually read.
@@ -29,13 +35,13 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-import threading
 import time
 from dataclasses import dataclass, fields as dataclass_fields
 from pathlib import Path
 from typing import Any
 
 from .chunker import Chunk
+from .sqlite_store import SQLiteStore
 
 logger = logging.getLogger(__name__)
 
@@ -142,27 +148,20 @@ def _loads(raw: str | None) -> list[Any]:
         return []
 
 
-class IndexStore:
+class IndexStore(SQLiteStore):
     """Thread-safe SQLite WAL + FTS5 backing store at ``<root>/.pedacito/index.db``."""
 
-    def __init__(self, root: Path, *, db_path: Path | None = None) -> None:
+    def __init__(self, root: Path, *, db_path: Path | None = None,
+                 read_only: bool = False) -> None:
         self.root = Path(root)
-        self._db_path = _db_path(self.root, db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
-        # One connection guarded by `self._lock`; `check_same_thread=False`
-        # lets it serve every thread without tripping sqlite's owner check.
-        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        # Zero freed pages: pruned/deleted source chunks must not stay readable
-        # in the raw `.pedacito/index.db` bytes.
-        self._conn.execute("PRAGMA secure_delete=ON")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self._conn.execute("PRAGMA busy_timeout=5000")
-        self._closed = False
+        super().__init__(_db_path(self.root, db_path), read_only=read_only)
         self._fts5_enabled = True
+        if self._read_only:
+            # ARCH-11: a read-only open runs NO DDL, NO FTS backfill and NO
+            # meta/user_version writes -- inspecting the index must never
+            # dirty the database bytes. FTS availability is probed, not built.
+            self._detect_fts_read_only()
+            return
         with self._lock:
             self._conn.executescript(_SCHEMA_SQL)
             self._create_fts()
@@ -177,20 +176,23 @@ class IndexStore:
                 ("root", str(self.root)))
             self._conn.commit()
 
+    def _detect_fts_read_only(self) -> None:
+        """Whether the existing database carries a usable ``chunks_fts``
+        (no writes): the table must exist AND this SQLite build must be able
+        to query the fts5 module."""
+        try:
+            row = self._conn.execute(
+                "SELECT name FROM sqlite_master"
+                " WHERE type = 'table' AND name = 'chunks_fts'").fetchone()
+            if row is None:
+                self._fts5_enabled = False
+                return
+            self._conn.execute("SELECT rowid FROM chunks_fts LIMIT 1").fetchone()
+        except sqlite3.Error:
+            self._fts5_enabled = False
+
     # -- lifecycle ---------------------------------------------------------
-    def close(self) -> None:
-        with self._lock:
-            if not self._closed:
-                try:
-                    self._conn.close()
-                finally:
-                    self._closed = True
-
-    def __enter__(self) -> "IndexStore":
-        return self
-
-    def __exit__(self, *exc: Any) -> None:
-        self.close()
+    # close() / __enter__ / __exit__ are inherited from SQLiteStore.
 
     @property
     def fts5_enabled(self) -> bool:
@@ -422,8 +424,17 @@ class IndexStore:
             if "." in s:
                 exact = self._call_chunks(s)
             bare = self._call_chunks(base)
-        seen = {id(c) for c in exact}
-        return exact + [c for c in bare if id(c) not in seen]
+        # WP-9004: dedupe by content identity, not id() -- every lookup
+        # builds fresh Chunk objects, so id()-based dedupe never matched and
+        # a chunk calling both `mod.fn` and `fn` came back twice.
+        out: list[Chunk] = []
+        seen: set[tuple[str, str, int, int]] = set()
+        for c in exact + bare:
+            key = (c.file, c.qualname, c.start, c.end)
+            if key not in seen:
+                seen.add(key)
+                out.append(c)
+        return out
 
     def _call_chunks(self, name: str) -> list[Chunk]:
         with self._lock:
@@ -513,6 +524,10 @@ class IndexStore:
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                     ("updated_at", str(time.time())))
 
+    def delete_file(self, rel: str) -> None:
+        """Alias of :meth:`remove_file` (the incremental-save vocabulary)."""
+        self.remove_file(rel)
+
     # -- full-text search -------------------------------------------------
     @staticmethod
     def _fts5_match(query: str) -> str:
@@ -551,6 +566,24 @@ class IndexStore:
                 return self._search_fts5(q, limit, kinds, files)
             return self._search_like(q, limit, kinds, files)
 
+    @staticmethod
+    def _bm25_score(raw: float) -> float:
+        """Map a raw FTS5 ``bm25()`` rank to a positive higher-is-better
+        score consistent with the in-memory BM25 index.
+
+        SQLite's bm25() returns NEGATIVE ranks (lower = better match), so
+        the old ``1/(1+rank)`` inverted the ordering and raised
+        ZeroDivisionError at rank == -1.0. The mapping is monotonic over
+        the negative range (-5 -> 0.833 > -1 -> 0.5 > -0.5 -> 0.333), a
+        zero rank (no discriminative match) scores 0.0, and a defensive
+        positive rank decays as 1/(1+rank). Never divides by zero."""
+        if raw < 0.0:
+            mag = abs(raw)
+            return mag / (1.0 + mag)
+        if raw > 0.0:
+            return 1.0 / (1.0 + raw)
+        return 0.0
+
     def _search_fts5(self, q: str, limit: int, kinds: set[str] | None,
                      files: set[str] | None) -> list[tuple[float, Chunk]]:
         clause, params = self._filters(kinds, files)
@@ -566,9 +599,7 @@ class IndexStore:
         for r in rows:
             c = self._chunk_from_row(r)
             if c is not None:
-                # bm25 rank is lower-is-better; map to a positive higher-is-
-                # better score consistent with the in-memory BM25 index.
-                out.append((1.0 / (1.0 + float(r["rank"] or 0.0)), c))
+                out.append((self._bm25_score(float(r["rank"] or 0.0)), c))
         return out
 
     def _search_like(self, q: str, limit: int, kinds: set[str] | None,

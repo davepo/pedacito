@@ -18,7 +18,22 @@ def _windows_key_sequence(code: str) -> str:
         "<": "\x1bOQ",           # F2 on the Windows console
         "=": "\x1bOR",           # F3 on the Windows console
         "R": "\x1b[2~",          # Insert (recognised as UNKNOWN)
+        "\x8f": "\x1b[Z",        # Shift+Tab (TUI-06)
     }.get(code, "")
+
+
+def _normalize_windows_paste(text: str) -> str:
+    """TUI-06: Windows console paste injects CR/LF directly (no bracketed
+    paste). CRLF pairs and multi-char `\r` bursts become newlines so a
+    multi-line paste inserts instead of submitting every line; a lone `\r`
+    (Enter) stays ENTER."""
+    if not text:
+        return text
+    normalized = text.replace("\r\n", "\n")
+    if len(normalized) > 1 and "\r" in normalized:
+        # A burst of characters: a paste. Remaining lone \r are line breaks.
+        normalized = normalized.replace("\r", "\n")
+    return normalized
 
 
 def parse_escape_sequence(buf: str) -> tuple[str, int]:
@@ -233,8 +248,18 @@ class InputMixin:
 
     # --- raw key input -----------------------------------------------------
     def _readline(self) -> str | None:
-        """One line, or None at EOF. Headless scripts use this stream reader."""
+        """One line, or None at EOF. Headless scripts use this stream reader.
+
+        A pipe can deliver several commands in one read, and a lone ``\\r`` is
+        a line break too (``printf '/status\\r/quit\\r'``). Split on any line
+        ending, keep the remainder FIFO for the next call, and never drop a
+        command (H5-37): ``_run_headless`` then executes every line in order,
+        with ``/quit`` last.
+        """
         with self._input_lock:
+            pending = getattr(self, "_line_pending", None)
+            if pending:
+                return pending.pop(0)
             stream = self.stdin
             if stream is None:
                 return None
@@ -251,10 +276,18 @@ class InputMixin:
                     return None
             if raw == "" or raw is None:
                 return None
-            return str(raw).rstrip("\r\n")
+            text = str(raw).replace("\r\n", "\n").replace("\r", "\n")
+            parts = text.split("\n")
+            if parts and parts[-1] == "":
+                parts.pop()
+            if not parts:
+                return ""
+            if len(parts) > 1:
+                self._line_pending = parts[1:]
+            return parts[0]
 
     def _enter_raw_mode(self) -> None:
-        """cbreak on POSIX (signals still work); msvcrt needs no mode."""
+        """cbreak on POSIX; msvcrt needs no mode."""
         if os.name == "nt":
             return
         try:
@@ -266,6 +299,11 @@ class InputMixin:
             # Disable ICRNL so Enter arrives as \r and Ctrl+J arrives as \n.
             attrs = termios.tcgetattr(fd)
             attrs[0] &= ~termios.ICRNL
+            # TUI-02: disable ISIG so Ctrl+C arrives as \x03 (decoded to the
+            # CTRL_C key) instead of raising KeyboardInterrupt straight out of
+            # the loop and killing the whole TUI. A safe SIGINT handler is
+            # installed as a fallback for external kill -INT.
+            attrs[3] &= ~termios.ISIG
             termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
             self._raw_mode = True
         except (AttributeError, ImportError, OSError, ValueError):
@@ -337,6 +375,7 @@ class InputMixin:
                 text += char
         if not text:
             return False
+        text = _normalize_windows_paste(text)
         self._raw_buf += text
         return True
 
@@ -521,6 +560,9 @@ class InputMixin:
         self.picker_items = []
         self.picker_index = 0
         self._picker_dismissed_at = None
+        self.slash_popup_open = False
+        self.slash_popup_items = []
+        self.slash_popup_index = 0
         self.scroll_offset = 0
         self.sidebar_scroll_offset = 0
         self._history_pos = len(self.command_history)
@@ -532,6 +574,12 @@ class InputMixin:
             self.command_history.append(line)
         self._history_pos = len(self.command_history)
         self._last_sent_input = line
+        # TUI-01: a line typed while a task runs steers mid-run instead of
+        # dispatching a competing task.
+        if getattr(self, "_task_running", False) and self.interactive:
+            self._steer_line(line)
+            self._dirty = True
+            return not self._quit
         result = self.handle_line(line)
         self._dirty = True
         return result
@@ -558,7 +606,9 @@ class InputMixin:
             if completion is None:
                 matches = [cmd for cmd in _SLASH_COMMANDS
                            if cmd.startswith(stripped)]
-                if len(matches) == 1:
+                if stripped in matches:
+                    completion = stripped + " "
+                elif len(matches) == 1:
                     completion = matches[0] + " "
                 elif len(matches) > 1:
                     common = os.path.commonprefix(matches)
@@ -673,6 +723,7 @@ class InputMixin:
 
     def _sync_picker(self) -> None:
         """Update the `@` fuzzy picker popup state from `input_buf` and `cursor_pos`."""
+        self._sync_slash_popup()
         extracted = extract_at_query(self.input_buf, self.cursor_pos)
         if extracted is None:
             self.picker_open = False
@@ -700,6 +751,92 @@ class InputMixin:
         self.picker_items = ranked
         self.picker_index = max(0, min(self.picker_index, len(ranked) - 1))
         self.picker_open = True
+
+    # --- inline `/` slash-command popup (F-01) -----------------------------
+    def _collect_slash_commands(self) -> list[str]:
+        """Built-in slash commands plus custom `.pedacito/commands/*.md`
+        templates (and package command assets), cached briefly."""
+        now = time.monotonic()
+        cached = getattr(self, "_slash_cmds_cache", None)
+        if cached is not None and now - cached[0] < 3.0:
+            return cached[1]
+        cmds: set[str] = set(_SLASH_COMMANDS)
+        try:
+            from .. import packages as packages_mod
+            paths = packages_mod.package_asset_paths("commands", cfg=self.cfg)
+            try:
+                paths += packages_mod.package_asset_paths(
+                    "commands",
+                    root=packages_mod._packages_root("project", self.root),
+                    cfg=self.cfg)
+            except Exception:
+                pass
+            for asset in paths:
+                if asset.is_file() and asset.suffix.lower() == ".md":
+                    cmds.add("/" + asset.stem)
+                elif asset.is_dir():
+                    for p in asset.rglob("*.md"):
+                        if p.is_file():
+                            cmds.add("/" + p.stem)
+        except Exception:
+            pass
+        result = sorted(cmds)
+        self._slash_cmds_cache = (now, result)
+        return result
+
+    def _sync_slash_popup(self) -> None:
+        """Show the filtered `/` command popup while the cursor is inside the
+        leading slash word; close it once an argument space appears."""
+        buf = self.input_buf
+        pos = max(0, min(int(self.cursor_pos), len(buf)))
+        if not buf.startswith("/") or " " in buf[:pos]:
+            self.slash_popup_open = False
+            self.slash_popup_query = ""
+            self.slash_popup_items = []
+            self.slash_popup_index = 0
+            return
+        query = buf[:pos]
+        matches = [c for c in self._collect_slash_commands()
+                   if c.startswith(query)]
+        # A single exact match with nothing typed after is not a popup.
+        if not matches or (len(matches) == 1 and matches[0] == query):
+            self.slash_popup_open = False
+            self.slash_popup_query = query
+            self.slash_popup_items = []
+            self.slash_popup_index = 0
+            return
+        self.slash_popup_open = True
+        self.slash_popup_query = query
+        self.slash_popup_items = matches[:8]
+        self.slash_popup_index = 0
+
+    def _slash_popup_move(self, delta: int) -> None:
+        if not self.slash_popup_items:
+            return
+        n = len(self.slash_popup_items)
+        self.slash_popup_index = (self.slash_popup_index + int(delta)) % n
+        self._dirty = True
+
+    def _slash_popup_accept(self) -> None:
+        """Insert the selected slash command (plus a trailing space)."""
+        if not self.slash_popup_open or not self.slash_popup_items:
+            return
+        idx = max(0, min(self.slash_popup_index,
+                         len(self.slash_popup_items) - 1))
+        chosen = self.slash_popup_items[idx]
+        self.input_buf = chosen + " " + self.input_buf[len(self.slash_popup_query):]
+        self.cursor_pos = len(chosen) + 1
+        self.slash_popup_open = False
+        self.slash_popup_items = []
+        self.slash_popup_index = 0
+        self._sync_picker()
+        self._dirty = True
+
+    def _slash_popup_dismiss(self) -> None:
+        self.slash_popup_open = False
+        self.slash_popup_items = []
+        self.slash_popup_index = 0
+        self._dirty = True
 
     def picker_state(self) -> dict:
         """Pure snapshot of the `@` fuzzy picker popup state for deterministic tests."""
@@ -891,6 +1028,21 @@ class InputMixin:
         key = str(key)
         if getattr(self, "_switcher_open", False):
             return self._switcher_handle_key(key)
+        # Inline `/` slash-command popup: Up/Down move, Enter accepts, Esc
+        # dismisses, while the user keeps typing to filter (F-01). Tab keeps
+        # the existing completion path (`_complete`).
+        if (getattr(self, "slash_popup_open", False)
+                and key in ("ENTER", "UP", "DOWN", "ESC")):
+            if key == "ENTER":
+                self._slash_popup_accept()
+            elif key == "ESC":
+                self._slash_popup_dismiss()
+            elif key == "UP":
+                self._slash_popup_move(-1)
+            elif key == "DOWN":
+                self._slash_popup_move(1)
+            self._dirty = True
+            return True
         width, height = self._size()
         half = max(1, self._transcript_viewport_height(height) // 2)
         side_half = max(1, self._body_height(height) // 2)
@@ -905,7 +1057,12 @@ class InputMixin:
         elif key == "SHIFT_TAB":
             self._toggle_plan_mode()
         elif key == "CTRL_O":
-            self.toggle_tool_card()
+            if getattr(self, "_live_reasoning", ""):
+                self._live_reasoning_expanded = not bool(
+                    getattr(self, "_live_reasoning_expanded", False))
+                self._dirty = True
+            else:
+                self.toggle_tool_card()
         elif key == "MOUSE_CLICK":
             use_col = self._last_mouse_col if col is None else int(col)
             use_row = self._last_mouse_row if row is None else int(row)
@@ -1173,42 +1330,66 @@ class InputMixin:
                          "system")
 
     def _read_answer_line(self) -> str | None:
-        """Permission/confirmation input: raw keystrokes when interactive."""
+        """Permission/confirmation input: raw keystrokes when interactive.
+
+        The user's unsent draft is preserved across the prompt (TUI-05): the
+        answer is collected into `input_buf` for display, then the draft is
+        restored before returning.
+        """
         if not self.interactive:
             return self._read_headless_answer()
+        if getattr(self, "screen_reader", False):
+            # Accessible linear mode: cooked line read (the worker answers
+            # permission prompts here while the main loop pumps events).
+            line = self._readline()
+            return None if line is None else str(line).rstrip("\r\n")
         buf = ""
+        saved_input = self.input_buf
+        saved_cursor = self.cursor_pos
         self.input_buf = ""
         self.cursor_pos = 0
-        while True:
-            key = self.read_key_event(0.05)
-            if key is None:
-                self._poll_events()
-                if self._dirty:
-                    self._redraw()
-                continue
-            if key == "PASTE_START":
-                pasted = self._read_bracketed_paste()
-                if pasted:
-                    cleaned = _untrusted_text(
-                        pasted.replace("\r\n", " ").replace("\r", " ")
-                        .replace("\n", " "))
-                    buf += cleaned
-                    self.input_buf = buf
-                    self.cursor_pos = len(buf)
-                    self._redraw(force=True)
-                continue
-            if key == "ENTER":
-                self.input_buf = ""
-                self.cursor_pos = 0
-                return buf
-            if key in ("CTRL_C", "ESC"):
-                self.input_buf = ""
-                self.cursor_pos = 0
-                return ""
-            if key in ("BACKSPACE", "DELETE"):
-                buf = buf[:-1] if buf else ""
-            elif len(key) == 1 and key >= " ":
-                buf += key
-            self.input_buf = buf
-            self.cursor_pos = len(buf)
-            self._redraw(force=True)
+        try:
+            while True:
+                # A cancelled prompt abandons its stdin read immediately, so a
+                # Ctrl+C on the main loop never leaves an orphaned worker
+                # competing with `_run_interactive()` for the tty (SEC-04).
+                cancel = getattr(self, "_perm_cancel", None)
+                if cancel is not None and cancel.is_set():
+                    self.input_buf = ""
+                    self.cursor_pos = 0
+                    return ""
+                key = self.read_key_event(0.05)
+                if key is None:
+                    self._poll_events()
+                    if self._dirty:
+                        self._redraw()
+                    continue
+                if key == "PASTE_START":
+                    pasted = self._read_bracketed_paste()
+                    if pasted:
+                        cleaned = _untrusted_text(
+                            pasted.replace("\r\n", " ").replace("\r", " ")
+                            .replace("\n", " "))
+                        buf += cleaned
+                        self.input_buf = buf
+                        self.cursor_pos = len(buf)
+                        self._redraw(force=True)
+                    continue
+                if key == "ENTER":
+                    self.input_buf = ""
+                    self.cursor_pos = 0
+                    return buf
+                if key in ("CTRL_C", "ESC"):
+                    self.input_buf = ""
+                    self.cursor_pos = 0
+                    return ""
+                if key in ("BACKSPACE", "DELETE"):
+                    buf = buf[:-1] if buf else ""
+                elif len(key) == 1 and key >= " ":
+                    buf += key
+                self.input_buf = buf
+                self.cursor_pos = len(buf)
+                self._redraw(force=True)
+        finally:
+            self.input_buf = saved_input
+            self.cursor_pos = saved_cursor

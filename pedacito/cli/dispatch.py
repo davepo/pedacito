@@ -35,19 +35,53 @@ def _ask_reply_for_stdout(reply: str, applied: bool) -> str:
     return text.split("--- FILE:", 1)[0].rstrip() if applied else text
 
 
+def _interleaved_ask(cfg) -> bool:
+    """True when this config resolves to the interleaved execution engine
+    (B-19): the native tool channel has no stdout echo sink, so the CLI must
+    print a read-only prose answer itself."""
+    try:
+        from .. import config as config_mod
+        return config_mod.resolve_execution_mode(cfg) == "interleaved"
+    except Exception:
+        return False
+
+
 def _resolve_ask_task(args):
-    """Fill ``args.task`` from ``--task-file`` (or stdin for '-') when given.
+    """Fill ``args.task`` from a positional prompt, ``--task-file`` or stdin.
 
     Returns None on success, or an exit code (2) when neither a task nor a
     readable task file is available. ``-t`` wins when both are given.
+
+    WP-9014 (CLI-04): `pdc ask "fix the bug"` used to treat the prompt as a
+    path and exit 2, and `echo "fix the bug" | pdc ask` ignored stdin. A
+    single positional that does not exist on disk is the task; otherwise a
+    piped stdin is read when no `-t`/`--task-file` was given.
     """
     task = str(getattr(args, "task", "") or "").strip()
+    path = getattr(args, "task_file", None)
+    if not task and not path:
+        paths = getattr(args, "paths", None)
+        if isinstance(paths, str):
+            paths = [paths]
+        paths = list(paths or [])
+        if len(paths) == 1:
+            candidate = str(paths[0]).strip()
+            if candidate and not Path(candidate).expanduser().exists():
+                task = candidate
+                root_arg = getattr(args, "root", None)
+                args.paths = ([str(Path(root_arg).expanduser().resolve())]
+                              if root_arg else ["."])
+        if not task and not sys.stdin.isatty():
+            try:
+                task = sys.stdin.read().strip()
+            except OSError:
+                task = ""
     if task:
         args.task = task
         return None
-    path = getattr(args, "task_file", None)
     if not path:
-        print("ERROR: `ask` needs a task: pass -t TEXT or --task-file PATH.",
+        print("ERROR: `ask` needs a task: pass -t TEXT, --task-file PATH, a "
+              "positional prompt, or pipe the prompt on stdin.",
               file=sys.stderr)
         return 2
     try:
@@ -212,6 +246,17 @@ def _tr_checkpoints(tr) -> tuple[str, str]:
             str(getattr(tr, "pre_checkpoint_id", "") or ""))
 
 
+def _cancel_client(locals_ref) -> None:
+    """Best-effort `client.cancel()` after Ctrl-C so a streamed request stops."""
+    client = (locals_ref or {}).get("client")
+    cancel = getattr(client, "cancel", None)
+    if callable(cancel):
+        try:
+            cancel()
+        except Exception:
+            pass
+
+
 class _SessionMirror:
     """Incremental SessionStore transcript for one CLI run (BUG-5106/5107).
 
@@ -243,13 +288,33 @@ class _SessionMirror:
         try:
             from .. import session_store
             self.store = session_store.SessionStore(self.root)
-            sess = self.store.create_session(title=self._title(), mode=self.mode)
+            sess = self.store.create_session(
+                title=self._title() or (self.mode if self.mode != "ask"
+                                         else "session"),
+                mode=self.mode)
             self.session_id = sess.session_id
-            turn = self.store.append_turn(self.session_id, "user", self.task)
-            self.user_turn_id = turn.turn_id
+            if self.task.strip():
+                turn = self.store.append_turn(self.session_id, "user", self.task)
+                self.user_turn_id = turn.turn_id
         except Exception:
             self.close()
         return self
+
+    def new_user_turn(self, text: str) -> None:
+        """Start the next user turn in the same session (interactive chat).
+
+        `_seen_assistant` is reset so two identical assistant replies on
+        different turns are never de-duplicated away.
+        """
+        self.task = str(text or "")
+        if self.store is None or not self.task.strip():
+            return
+        self._seen_assistant.clear()
+        try:
+            turn = self.store.append_turn(self.session_id, "user", self.task)
+            self.user_turn_id = turn.turn_id
+        except Exception:
+            pass
 
     def __enter__(self) -> "_SessionMirror":
         return self.start()
@@ -339,6 +404,226 @@ def main(argv=None) -> int:
             workspace.release_lock(_LOCKED.pop())
 
 
+# ---------------------------------------------------------------------------
+# Interactive TTY permission broker (CLI-03 / U-02)
+# ---------------------------------------------------------------------------
+# Plain `ask`/`chat`/`auto` on a terminal previously failed closed on gated
+# tools with no way to approve. This installs a clean prompt-bar broker:
+# `[y] once / [s] session / [p] project / [n] deny`, mirroring the GUI/TUI
+# tiers. Session grants, project shell patterns and Always-Allow external roots
+# persist exactly like the TUI broker's (taint quarantine still applies).
+
+_cli_broker = None
+_cli_broker_prev = None
+
+
+class _CliTtyBroker:
+    """Minimal interactive terminal broker (no terminal UI library needed)."""
+
+    def __init__(self, cfg, lang: str = "en"):
+        self.cfg = cfg
+        self.lang = lang
+        self._session_allows: set[str] = set()
+        self._external_write_allows: set[str] = set()
+        self._local_service_allows: set[str] = set()
+
+    @staticmethod
+    def _tainted(capability, key) -> bool:
+        try:
+            from .. import taint
+            quarantined, _reason = taint.quarantine_gate(capability, key)
+            return bool(quarantined)
+        except Exception:
+            return False
+
+    def __call__(self, info: dict):
+        category = str(info.get("category") or security.CAT_SHELL)
+        label = security.CATEGORY_LABELS.get(category, category)
+        detail = (str(info.get("detail") or "")
+                  or str(info.get("action_summary") or "")).strip()
+        key = str(info.get("key") or category)
+        target_path = str(info.get("target_path") or "")
+        diff_preview = str(info.get("diff_preview") or "")
+        always_allow_blocked = bool(info.get("always_allow_blocked"))
+        always_allow_block_reason = str(info.get("always_allow_block_reason") or "")
+
+        # Cached session grants, refused while taint-quarantined (SEC-03).
+        if category == security.CAT_EXTERNAL_WRITE:
+            if not always_allow_blocked and not self._tainted(
+                    "external_write", target_path or key):
+                check_target = target_path or key
+                if any(security._external_write_grant_matches(check_target, g)
+                       for g in self._external_write_allows):
+                    return True, f"Allowed for this session ({label})."
+        elif category == security.CAT_LOCAL_SERVICE:
+            if not self._tainted("local_service", key) \
+                    and key in self._local_service_allows:
+                return True, f"Allowed for this session ({label})."
+        elif key in self._session_allows or f"{category}:*" in self._session_allows:
+            capability = security._CATEGORY_CAPABILITY.get(category)
+            if capability is None or not self._tainted(capability, key):
+                return True, f"Allowed for this session ({label})."
+
+        pattern = str(info.get("suggested_pattern") or "")
+        if not pattern and category in (security.CAT_SHELL,
+                                        security.CAT_TEST_EXECUTION):
+            pattern = security.suggest_shell_pattern(detail)
+        root = (str(info.get("project_root") or "")
+                or str(getattr(self.cfg, "_root", "") or ""))
+
+        print(f"\n[Permission required: {category} ({label})]", file=sys.stderr)
+        if detail:
+            print(f"  {detail[:400]}", file=sys.stderr)
+        if diff_preview:
+            print(diff_preview[:2000], file=sys.stderr)
+        if category == security.CAT_EXTERNAL_WRITE:
+            target_shown = target_path or key or detail
+            print(f"  target: {target_shown}", file=sys.stderr)
+            if always_allow_blocked:
+                print(f"  (Always Allow blocked: "
+                      f"{always_allow_block_reason or 'protected host path'})",
+                      file=sys.stderr)
+                opts = "[y] allow this edit / [n] deny"
+            else:
+                opts = ("[y] allow this edit / [s] allow folder for session / "
+                        "[p] always allow folder for project / [n] deny")
+        elif category == security.CAT_LOCAL_SERVICE:
+            opts = "[y] allow once / [s] allow for session / [n] deny"
+        else:
+            opts = "[y] once / [s] session"
+            if pattern:
+                opts += f" / [p] project ({pattern})"
+            opts += " / [n] deny"
+        try:
+            raw = input(f"  Approve? {opts}: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            raw = "n"
+        first = (raw.split() or ["n"])[0]
+        if first in ("y", "yes", "once"):
+            first = "y"
+        elif first in ("s", "session", "a", "all"):
+            first = "s"
+        elif first in ("p", "project", "w", "always"):
+            first = "p"
+        else:
+            first = "n"
+
+        if category == security.CAT_EXTERNAL_WRITE:
+            if first == "y":
+                return True, f"Allowed once ({label})."
+            if first == "s":
+                if always_allow_blocked:
+                    return False, security.DENIED_MESSAGE
+                self._external_write_allows.add(key)
+                return True, f"Allowed for this session ({label})."
+            if first == "p":
+                if always_allow_blocked:
+                    return False, security.DENIED_MESSAGE
+                self._external_write_allows.add(key)
+                try:
+                    security.save_trusted_external_write_root(root, Path(key))
+                except (OSError, ValueError):
+                    pass
+                return True, f"Always allowed folder for this project ({label})."
+            return False, security.DENIED_MESSAGE
+        if category == security.CAT_LOCAL_SERVICE:
+            if first == "y":
+                return True, f"Allowed once ({label})."
+            if first == "s":
+                self._local_service_allows.add(key)
+                return True, f"Allowed for this session ({label})."
+            return False, security.DENIED_MESSAGE
+        if category == security.CAT_EXTERNAL_READ:
+            if first == "y":
+                return True, f"Allowed once ({label})."
+            if first == "s":
+                self._session_allows.add(key)
+                return True, f"Allowed for this session ({label})."
+            if first == "p":
+                try:
+                    security.save_trusted_external_root(root, Path(key))
+                except (OSError, ValueError):
+                    pass
+                self._session_allows.add(key)
+                return True, f"Always allowed folder for this project ({label})."
+            return False, security.DENIED_MESSAGE
+        if first == "y":
+            return True, f"Allowed once ({label})."
+        if first == "s":
+            self._session_allows.add(key)
+            if category != security.CAT_EXTERNAL_READ:
+                self._session_allows.add(f"{category}:*")
+            return True, f"Allowed for this session ({label})."
+        if first == "p" and pattern:
+            norm = security.normalize_project_root(root)
+            if norm and self.cfg is not None:
+                mapping = dict(getattr(self.cfg, "shell_allowlist_by_project",
+                                       None) or {})
+                pats = tuple(mapping.get(norm, ()) or ())
+                if pattern not in pats:
+                    mapping[norm] = pats + (pattern,)
+                self.cfg.shell_allowlist_by_project = mapping
+            try:
+                config.add_project_shell_pattern(root, pattern)
+            except Exception:
+                pass
+            self._session_allows.add(key)
+            return True, f"Allowed in this project ({pattern})."
+        return False, security.DENIED_MESSAGE
+
+
+def _apply_permission_flags(args, cfg) -> None:
+    """Apply the `--allow-shell`/`--allow-write`/`--permission-mode`/
+    `--approval-policy` overrides (None = not passed = leave config)."""
+    if getattr(args, "allow_shell", None):
+        cfg.allow_shell = True
+    if getattr(args, "allow_write", None):
+        cfg.allow_write = True
+    if getattr(args, "permission_mode", None):
+        cfg.permission_mode = args.permission_mode
+    if getattr(args, "approval_policy", None):
+        cfg.approval_policy = args.approval_policy
+
+
+def _install_tty_broker(args, cfg) -> None:
+    """Install the CLI TTY broker for interactive `ask`/`chat`/`auto` runs.
+
+    Fail-closed everywhere else: no broker on a pipe/redirect, `safe_mode`,
+    `--non-interactive`, `approval_policy == "never"`, an unattended run, or the
+    `--json`/`--jsonl` machine modes (which own stdout).
+    """
+    global _cli_broker, _cli_broker_prev
+    if _cli_broker is not None:
+        return
+    if args.cmd not in ("ask", "chat", "auto"):
+        return
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+    if bool(getattr(cfg, "safe_mode", False)):
+        return
+    if bool(getattr(args, "non_interactive", False)):
+        return
+    approval = str(getattr(cfg, "approval_policy", "ask") or "ask").strip().lower()
+    if approval == "never" or bool(getattr(cfg, "_unattended", False)):
+        return
+    if args.cmd == "ask" and (getattr(args, "json", False)
+                              or getattr(args, "jsonl", False)
+                              or getattr(args, "print_mode", False)):
+        return
+    _cli_broker_prev = security.permission_handler()
+    _cli_broker = _CliTtyBroker(cfg, lang=str(getattr(cfg, "language", "en") or "en"))
+    security.set_permission_handler(_cli_broker)
+
+
+def _restore_tty_broker() -> None:
+    global _cli_broker, _cli_broker_prev
+    if _cli_broker is None:
+        return
+    security.set_permission_handler(_cli_broker_prev)
+    _cli_broker = None
+    _cli_broker_prev = None
+
+
 def _main(argv=None) -> int:
     _load_runtime()
     _configure_stdio()
@@ -363,7 +648,11 @@ def _main(argv=None) -> int:
         args.setup = False
         args.reference = False
         args.upgrade = False
-        args.dry_run = False
+        # Preserve an explicit `pdc doctor --fix --dry-run`; the config
+        # surface's own --dry-run stays False unless the user asked for it.
+        args.dry_run = bool(getattr(args, "dry_run", False))
+        if not hasattr(args, "fix"):
+            args.fix = False
     if getattr(args, "safe_mode", False):
         print(i18n.t("cli.safe_mode.notice"), file=sys.stderr)
     # `pdc recipe list|show` (and any --dry-run) is offline; a real run
@@ -433,7 +722,10 @@ def _main(argv=None) -> int:
         paths = getattr(args, "paths", None)
         if isinstance(paths, str):
             paths = [paths]
-        if paths is None:
+        # B-20: `pdc index --no-summaries` parses an empty positional list
+        # (nargs="*"); default an empty/omitted target to "." like every other
+        # project command.
+        if paths is None or not paths:
             paths = [str(root_path)] if root_path is not None else ["."]
         elif root_path is not None:
             paths = [p if Path(str(p)).is_absolute()
@@ -446,6 +738,11 @@ def _main(argv=None) -> int:
         from .. import rpc as rpc_mod
         print(json.dumps(rpc_mod.describe(), indent=2))
         return 0
+
+    # `pdc index scope ...` is pure local scope management: no config, model
+    # or index needed. WP-9013 owns the tree/rules implementation.
+    if getattr(args, "index_scope", False):
+        return _cmd_index_scope(args, _root(args))
 
     # Early offline dispatch (WP-8203b): these commands need no config, model
     # or index. Recovery is a local journal operation (even the preview must
@@ -560,7 +857,7 @@ def _main(argv=None) -> int:
                 f"     with:  pedacito index {root}\n"
                 f"  2. then run: pedacito explain {root} -q \"your question\"\n",
                 file=sys.stderr)
-            return 0
+            return 2
 
     # `config --upgrade` edits one file and needs no model, hardware or even a
     # parseable existing config (it validates and reports that itself). Run it
@@ -656,6 +953,20 @@ def _main(argv=None) -> int:
         code = _resolve_ask_task(args)
         if code is not None:
             return code
+        if getattr(args, "print_mode", False):
+            # -p/--print: clean, script-friendly output. Quiet the telemetry
+            # ribbon and never open the review page or a permission prompt.
+            args.quiet = True
+            args.review = False
+            args.no_review = True
+            if hasattr(args, "review_plan"):
+                args.review_plan = False
+
+    # WP-9010 (CLI-03): apply the --allow-shell/--allow-write/--permission-mode/
+    # --approval-policy overrides, then install the interactive TTY broker for
+    # plain ask/chat/auto on a terminal.
+    _apply_permission_flags(args, cfg)
+    _install_tty_broker(args, cfg)
 
     # `ask`/`auto`/`new --background` submit to the daemon and print the
     # session id immediately: no client, index build or model load here.
@@ -669,6 +980,26 @@ def _main(argv=None) -> int:
         if args.cmd == "tui":
             from .. import tui as tui_mod
             root = _root(args)
+            resume_ref = getattr(args, "resume", None)
+            if resume_ref:
+                from .. import checkpoint as _cp
+                resume_context = _resume_from_session_store(
+                    root, "tui", str(resume_ref or "latest"))
+                if not resume_context:
+                    cp = (_cp.latest(root, "tui") or _cp.latest(root, "chat")
+                          or _cp.latest(root, "ask"))
+                    if cp is not None:
+                        resume_context = _cp.render(cp)
+                if resume_context:
+                    task = str(getattr(args, "task", "") or "")
+                    args.task = (resume_context + "\n\nNEW TASK\n" + task
+                                 if task else resume_context)
+                else:
+                    print("No prior TUI/chat session to resume.",
+                          file=sys.stderr)
+            if getattr(args, "yes", False):
+                cfg.review = False
+                cfg._tui_auto_yes = True
             try:
                 cli_images = _load_cli_images(args)
             except (OSError, ValueError) as e:
@@ -926,6 +1257,18 @@ def _main(argv=None) -> int:
                 if _new_verify and loop._task_named_tests(_new_verify):
                     # BUG-1006: same consent stamp as `auto` above.
                     cfg._tests_user_consent = True
+                if getattr(args, "verify", None) is not None \
+                        and str(args.verify).strip():
+                    # B-06: an explicit `--verify CMD` is the granted test
+                    # command for the autonomous loop -- set it so the
+                    # per-task impacted tests actually run via the internal
+                    # runner even when allow_shell=false (never dropped).
+                    cfg.test_command = str(args.verify).strip()
+                    cfg.verify_tests = True
+                    try:
+                        cfg.sources["test_command"] = "--verify"
+                    except Exception:
+                        pass
                 code = scaffold.run_new(
                     root, cfg, client, spec,
                     apply=args.apply, review=args.review,
@@ -960,6 +1303,20 @@ def _main(argv=None) -> int:
                 print(f"\n[{s['calls']} calls, "
                       f"{s['completion_tokens']} tokens out, "
                       f"{s['seconds']:.0f}s]", file=sys.stderr)
+            # H5-05: a `new --complex` build that left failed ([!]) or
+            # unverified ([?]) task boxes in the plan must exit non-zero,
+            # never silently 0 -- the caller relied on the run "finishing".
+            if code == 0 and args.complex and args.apply:
+                plan_file = root / getattr(cfg, "auto_plan_file", "PLAN.md")
+                try:
+                    if plan_file.is_file():
+                        for _ln in plan_file.read_text(
+                                encoding="utf-8").splitlines():
+                            if _ln.strip().startswith(("- [!]", "- [?]")):
+                                code = 1
+                                break
+                except OSError:
+                    pass
             return code
 
         if args.cmd == "index":
@@ -1146,6 +1503,17 @@ def _main(argv=None) -> int:
                     bool(getattr(tr, "applied", False)))
                 if reply:
                     print(reply)
+            elif args.cmd == "ask" and not getattr(args, "json", False) \
+                    and _interleaved_ask(cfg) \
+                    and not (getattr(tr, "results", None) or []):
+                # B-19: the interleaved engine speaks over the native tool
+                # channel (no stdout echo_stream sink), so a read-only
+                # question with 0 edit blocks would otherwise print only
+                # "[no edit blocks in the reply]" and drop the prose answer.
+                # Print the assistant's prose answer here, never swallow it.
+                reply = (getattr(tr, "reply", "") or "").strip()
+                if reply:
+                    print(reply)
             locals_ref["last_result"] = tr
             idx = tr.idx
             agent.index = idx
@@ -1301,6 +1669,7 @@ def _main(argv=None) -> int:
             try:
                 outcome = run(ask_task)
             except KeyboardInterrupt:
+                _cancel_client(locals_ref)
                 mirror.capture(getattr(agent, "_messages", None) or [])
                 if json_mode:
                     run_summary.update(events_mod.end_run())
@@ -1328,6 +1697,7 @@ def _main(argv=None) -> int:
             except (OSError, ValueError):
                 pass                 # checkpointing must not lose the task
             except KeyboardInterrupt:
+                _cancel_client(locals_ref)
                 mirror.capture(getattr(agent, "_messages", None) or [])
                 print("\nCancelled. Nothing further was applied; "
                       "`pedacito restore` undoes anything already written.",
@@ -1458,6 +1828,10 @@ def _main(argv=None) -> int:
             return code
 
         # chat: interactive loop with the index kept warm between tasks
+        try:
+            import readline  # noqa: F401  (arrow-key history/editing)
+        except ImportError:       # Windows without pyreadline: plain input
+            pass
         def banner():
             """One-line status shown at the start of a chat session."""
             bits = [f"model {cfg.model}"]
@@ -1468,6 +1842,13 @@ def _main(argv=None) -> int:
 
         print(f"Index is warm. {banner()}", file=sys.stderr)
         print("Type a task, or /help for commands.", file=sys.stderr)
+
+        # CORE-05: ONE durable SessionStore session for the whole interactive
+        # chat, instead of `store.create_session()` per turn (which split every
+        # prompt into its own session). `save_checkpoint` flushes each turn's
+        # assistant output into this same session via `locals_ref["mirror"]`.
+        mirror = _SessionMirror(root, "chat", "").start()
+        locals_ref["mirror"] = mirror
 
         while True:
             try:
@@ -1485,6 +1866,7 @@ def _main(argv=None) -> int:
                 cfg, client, agent = locals_ref["cfg"], locals_ref["client"], locals_ref["agent"]
                 continue
             try:
+                mirror.new_user_turn(task)
                 if steering.Steering.available() and cfg.allow_steering:
                     with steering.Steering() as steer:
                         locals_ref["cfg"]._steer = steer.queue
@@ -1509,6 +1891,7 @@ def _main(argv=None) -> int:
                       file=sys.stderr)
             except LLMError as e:
                 print(f"\nERROR: {e}", file=sys.stderr)
+        _close_session_mirror(locals_ref)
         if (sys.stdin.isatty() and sys.stdout.isatty()
                 and bool(getattr(cfg, "show_update_reminder", True))):
             reminder = update_mod.active_dev_reminder(
@@ -1528,4 +1911,6 @@ def _main(argv=None) -> int:
         except Exception:
             pass                       # no project root yet; nothing to log to
         return 1
+    finally:
+        _restore_tty_broker()
 

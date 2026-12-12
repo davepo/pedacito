@@ -11,6 +11,7 @@ import re
 import shutil
 import sys
 import textwrap
+import unicodedata
 
 _ALT_SCREEN_ON = ("\x1b[?1049h\x1b[?1007h\x1b[?1000l\x1b[?1006l"
                   "\x1b[?2004h\x1b[?25l\x1b[2J\x1b[H")
@@ -83,8 +84,8 @@ _TAB_PREFIX = {
     "/con": "/consolidate ",
     "/pro": "/profile ",
     "/pin": "/pin ",
+    "/per": "/persona ",
     "/pic": "/picard ",
-    "/ru": "/rules ",
     "/aut": "/auto-delegate ",
     "/auto-r": "/auto-route ",
     "/cre": "/creative ",
@@ -98,7 +99,6 @@ _TAB_PREFIX = {
     "/la": "/lang ",
     "/im": "/image ",
     "/at": "/attach ",
-    "/ex": "/expand ",
     "/col": "/collapse ",
     "/br": "/branch ",
     "/sw": "/switch ",
@@ -106,12 +106,13 @@ _TAB_PREFIX = {
 
 _SLASH_COMMANDS = [
     "/help", "/keys", "/status", "/telemetry", "/new", "/auto", "/auto!", "/plan",
+    "/plan clear", "/plan execute",
     "/goal", "/consolidate", "/compact", "/profile", "/profiles", "/model",
     "/auto-delegate", "/auto-route", "/think", "/effort", "/mode", "/exec-mode",
     "/creative", "/servers", "/unload",
     "/apply", "/verify", "/skills", "/skill", "/skill-doctor", "/memory",
     "/procs", "/campaign", "/security",
-    "/theme", "/lang", "/picard", "/image", "/attach",
+    "/theme", "/lang", "/persona", "/picard", "/image", "/attach",
     "/pin", "/rules", "/hybrid", "/arena",
     "/diff", "/btw", "/checkpoints", "/export", "/undo", "/checkout", "/run", "/fix", "/tools",
     "/tree", "/branch", "/switch", "/fork", "/clone", "/rewind",
@@ -132,7 +133,7 @@ _KNOWN_KEYS = {
     "SHIFT_LEFT", "SHIFT_RIGHT", "ALT_PAGE_UP", "ALT_PAGE_DOWN",
     "WHEEL_UP", "WHEEL_DOWN", "MOUSE_CLICK",
     "CTRL_C", "CTRL_D", "CTRL_K", "CTRL_L",
-    "CTRL_O", "CTRL_U", "CTRL_W", "F2", "F3", "SHIFT_TAB",
+    "CTRL_O", "CTRL_P", "CTRL_U", "CTRL_W", "F2", "F3", "SHIFT_TAB",
 }
 
 _PICKER_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
@@ -178,12 +179,27 @@ def _isatty(stream) -> bool:
     except (AttributeError, OSError, ValueError):
         return False
 
+def _char_width(ch: str) -> int:
+    """Cell width of one Unicode character: combining marks take 0, East
+    Asian Wide/Fullwidth glyphs (CJK, many emoji) take 2, everything else 1."""
+    if not ch:
+        return 0
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
 def _display_width(text: str) -> int:
-    """Printable width of a string that may contain CSI escape sequences."""
-    return len(_ANSI_RE.sub("", text))
+    """Printable width of a string that may contain CSI escape sequences,
+    honouring East Asian wide/fullwidth cells so box borders never misalign
+    on emoji/CJK content (TUI-06)."""
+    plain = _ANSI_RE.sub("", text)
+    return sum(_char_width(ch) for ch in plain)
+
 
 def _truncate_visible(text: str, width: int) -> str:
-    """Cut `text` to `width` printable characters without splitting ANSI."""
+    """Cut `text` to `width` printable cells without splitting ANSI or a
+    wide (2-cell) character, and never split a combining mark off its base."""
     width = max(0, int(width))
     out: list[str] = []
     used = 0
@@ -194,8 +210,12 @@ def _truncate_visible(text: str, width: int) -> str:
             out.append(match.group(0))
             i = match.end()
             continue
-        out.append(text[i])
-        used += 1
+        ch = text[i]
+        w = _char_width(ch)
+        if w and used + w > width:
+            break
+        out.append(ch)
+        used += w
         i += 1
     result = "".join(out)
     # Do not let a truncated colored string bleed into the next pane.

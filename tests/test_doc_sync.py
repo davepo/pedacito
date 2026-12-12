@@ -427,7 +427,8 @@ GUI_SERVER = ROOT / "pedacito" / "gui" / "server.py"
 
 
 def test_both_preview_iframes_are_script_sandboxed():
-    js = (GUI_STATIC / "app.js").read_text(encoding="utf-8")
+    js_files = [GUI_STATIC / "app.js"] + sorted((GUI_STATIC / "views").glob("*.js"))
+    js = "\n".join(p.read_text(encoding="utf-8") for p in js_files)
     tags = re.findall(r"<iframe\b[^>]*>", js, flags=re.S)
     previews = [tag for tag in tags
                 if "live-preview-frame" in tag or "runner-frame" in tag]

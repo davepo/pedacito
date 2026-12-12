@@ -114,7 +114,8 @@ def answer(agent, question: str, verbose: bool = True, on_step=None,
         from . import verify, workspace
         root = getattr(agent.index, "root", None)
         if root is not None:
-            for f in verify.prose_shadow(agent, question, reply):
+            for f in verify.prose_shadow(agent, question, reply,
+                                         read_only=True):
                 workspace.log_event(root, f"prose: {f.render()}", "WARN")
     except Exception:
         pass

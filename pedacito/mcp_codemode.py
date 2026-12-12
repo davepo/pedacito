@@ -106,6 +106,13 @@ _FORBIDDEN_BUILTINS = frozenset({
     "input", "memoryview", "object", "super",
 })
 
+# Names the interpreter owns: injecting an extra global that shadows one of
+# these would break the sandbox's safety-critical `mcp` object, its bounded
+# builtins, or the `result`/`print` output contract.
+_RESERVED_GLOBALS = frozenset({
+    "mcp", "json_loads", "json_dumps", "print", "result",
+})
+
 # Explicit per-type method allowlists. No `.format` / `.format_map` (attribute
 # traversal gadgets), no `encode`/`decode`, nothing that touches the OS.
 _STR_METHODS = frozenset({
@@ -198,7 +205,7 @@ def _clean_error(text: Any) -> str:
     """Redact and truncate an error string so a snippet's secrets can never
     leak through a reflected exception message."""
     from . import safety
-    return safety.redact(str(text or ""))[:500]
+    return safety.scrub(str(text or ""))[:500]
 
 
 # ---------------------------------------------------------------------------
@@ -269,6 +276,36 @@ def _validate_node(root: ast.AST) -> None:
         if isinstance(node, ast.comprehension) and node.is_async:
             raise CodemodeSecurityError("async comprehensions are forbidden")
         stack.extend(ast.iter_child_nodes(node))
+
+
+def _validate_extra_globals(extra: dict[str, Any] | None) -> dict[str, Any]:
+    """Validate an optional ``extra_globals`` map of read-only callables.
+
+    Extra globals are an extension point for *read-only* callables (RLM's
+    ``sub_query`` / ``map_chunks`` / ``chunk_text``): each name must be a plain
+    identifier, non-dunder, not a forbidden builtin, not a reserved sandbox
+    name, and each value must be callable. Nothing here weakens the AST
+    allowlist, import/dunder/attribute guards, loop budget, timeout or output
+    cap -- it only adds names to the interpreter's environment.
+    """
+    if not extra:
+        return {}
+    if not isinstance(extra, dict):
+        raise CodemodeSecurityError("extra_globals must be a dict")
+    out: dict[str, Any] = {}
+    for name, value in extra.items():
+        if not isinstance(name, str) or not name.isidentifier():
+            raise CodemodeSecurityError(f"invalid extra global name {name!r}")
+        if name.startswith("__") or name in _FORBIDDEN_BUILTINS:
+            raise CodemodeSecurityError(f"forbidden extra global name `{name}`")
+        if name in _RESERVED_GLOBALS:
+            raise CodemodeSecurityError(
+                f"extra global `{name}` shadows a reserved sandbox name")
+        if not callable(value):
+            raise CodemodeSecurityError(
+                f"extra global `{name}` must be callable")
+        out[name] = value
+    return out
 
 
 def validate_snippet(code: str) -> ast.Module:
@@ -398,7 +435,8 @@ class _MCP:
 
 
 class _Interp:
-    def __init__(self, cfg, root, max_calls, timeout_s, call_fn, search_fn):
+    def __init__(self, cfg, root, max_calls, timeout_s, call_fn, search_fn,
+                 extra_globals=None):
         self.cfg = cfg
         self.root = root
         self.max_calls = max_calls
@@ -437,6 +475,8 @@ class _Interp:
             "json_dumps": self._json_dumps,
             "print": self._capture_print,
         }
+        if extra_globals:
+            self.env.update(extra_globals)
 
     # -- budget / safety guards ------------------------------------------------
 
@@ -612,7 +652,7 @@ class _Interp:
         out = self._out
         if not out.strip() and "result" in self.env:
             out = self._str(self.env["result"])
-        text = safety.redact(out or "")
+        text = safety.scrub(out or "")
         if len(text) > MAX_OUTPUT_CHARS:
             text = text[:MAX_OUTPUT_CHARS] + "\n[... codemode output truncated]"
         return text
@@ -954,11 +994,11 @@ class _Interp:
         if name in ("zfill", "center", "ljust", "rjust") and args:
             self._check_width(args[0])
         elif name == "join" and args:
-            self._guard_join(obj, args[0])
+            args = (self._guard_join(obj, args[0]),) + args[1:]
         elif name == "replace" and len(args) >= 2 and isinstance(obj, str):
             self._guard_replace(obj, args)
         elif name in ("extend", "update") and args:
-            self._guard_extend(obj, args[0])
+            args = (self._guard_extend(obj, args[0]),) + args[1:]
         elif name == "sort":
             self._graph_budget(obj)
             key = kwargs.get("key")
@@ -975,20 +1015,36 @@ class _Interp:
             raise CodemodeSecurityError(f"string width {width} is too large")
 
     def _guard_join(self, sep, items):
+        sep_len = len(sep) if isinstance(sep, str) else 0
         try:
             n = len(items)
         except TypeError:
-            return
-        total = 0
-        for it in items:
-            if isinstance(it, str):
-                total += len(it)
+            n = None
+        if n is not None:
+            total = sum(len(it) for it in items if isinstance(it, str))
+            if isinstance(sep, str):
+                total += sep_len * max(0, n - 1)
             if total > _MAX_STR_LEN:
                 raise CodemodeSecurityError("join result too large")
-        if isinstance(sep, str):
-            total += len(sep) * max(0, n - 1)
-        if total > _MAX_STR_LEN:
-            raise CodemodeSecurityError("join result too large")
+            return items
+        # WP-9009: an unsized iterable (zip/enumerate/generator) is materialized
+        # and measured incrementally, so an oversized stream is refused BEFORE
+        # `str.join` allocates the whole result in RAM.
+        materialized: list = []
+        total = 0
+        count = 0
+        for it in items:
+            materialized.append(it)
+            count += 1
+            if count > _MAX_SEQ_LEN:
+                raise CodemodeSecurityError("join result too large")
+            if isinstance(it, str):
+                total += len(it)
+            if count > 1:
+                total += sep_len
+            if total > _MAX_STR_LEN:
+                raise CodemodeSecurityError("join result too large")
+        return materialized
 
     def _guard_replace(self, s, args):
         old, new = args[0], args[1]
@@ -1010,9 +1066,21 @@ class _Interp:
         try:
             n = len(rhs)
         except TypeError:
-            return
-        if len(obj) + n > _MAX_SEQ_LEN:
-            raise CodemodeSecurityError("container would grow too large")
+            n = None
+        if n is not None:
+            if len(obj) + n > _MAX_SEQ_LEN:
+                raise CodemodeSecurityError("container would grow too large")
+            return rhs
+        # WP-9009: an unsized iterable is materialized and counted incrementally
+        # so an oversized stream is refused BEFORE `list.extend`/`dict.update`
+        # allocates it all; the materialized list is what the method then sees.
+        materialized: list = []
+        base = len(obj)
+        for it in rhs:
+            materialized.append(it)
+            if base + len(materialized) > _MAX_SEQ_LEN:
+                raise CodemodeSecurityError("container would grow too large")
+        return materialized
 
     # -- comprehension ---------------------------------------------------------
 
@@ -1230,7 +1298,7 @@ def _gated_call(cfg, root, server, tool, args, timeout):
             taint.mark_from_text("mcp_call", f"{sname}.{tname}", result)
         except Exception:
             pass
-    return safety.redact(result)
+    return safety.scrub(result)
 
 
 def _default_call_fn(cfg, root):
@@ -1251,6 +1319,8 @@ def run_mcp_codemode(
     timeout_s: float | None = None,
     call_fn=None,
     search_fn=None,
+    extra_globals: dict[str, Any] | None = None,
+    rlm_ctx=None,
 ) -> CodemodeResult:
     """Validate and run one codemode snippet, returning a :class:`CodemodeResult`.
 
@@ -1259,6 +1329,13 @@ def run_mcp_codemode(
     and wall-clock time. ``call_fn`` (default: policy + broker + taint + redact
     gated ``mcp.call_mcp_tool``) receives ``(server, tool, args, timeout)``;
     ``search_fn`` (default: ``mcp.tool_search``) receives ``(cfg, query, limit)``.
+
+    ``extra_globals`` (or the shorthand ``rlm_ctx``, which contributes its
+    ``sub_query`` / ``map_chunks`` / ``chunk_text`` methods) adds read-only
+    callables to the interpreter environment. Every name is validated by
+    :func:`_validate_extra_globals`; nothing about the existing AST allowlist,
+    import/dunder/attribute guards, loop budget, timeout or output cap is
+    weakened when these are absent.
     """
     start = time.monotonic()
     try:
@@ -1280,7 +1357,16 @@ def run_mcp_codemode(
         from . import mcp
         search_fn = mcp.tool_search
 
-    interp = _Interp(cfg, root, max_calls, timeout_s, call_fn, search_fn)
+    merged: dict[str, Any] = dict(extra_globals) if extra_globals else {}
+    if rlm_ctx is not None:
+        for name in ("sub_query", "map_chunks", "chunk_text"):
+            fn = getattr(rlm_ctx, name, None)
+            if callable(fn):
+                merged.setdefault(name, fn)
+    validated_globals = _validate_extra_globals(merged)
+
+    interp = _Interp(cfg, root, max_calls, timeout_s, call_fn, search_fn,
+                     validated_globals)
     try:
         interp.run_module(tree)
     except CodemodeSecurityError as exc:

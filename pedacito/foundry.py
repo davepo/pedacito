@@ -21,6 +21,11 @@ from typing import Any
 from . import safety, security
 
 TRAIN_BACKENDS = ("unsloth", "mlx", "llama_factory", "axolotl")
+# First-class dataset/curriculum recipes exportable via pure-Python generation
+# (no GPU/torch): the three trajectory formats plus the decomposition
+# curriculum introduced by WP-9020.
+DATASET_RECIPES = ("chatml", "sharegpt", "tool_calls",
+                   "decomposition_curriculum")
 _GIB = 1024 ** 3
 _LICENSE_ALLOW = ("apache-2.0", "apache 2.0", "mit", "bsd", "llama",
                   "gemma", "qwen", "cc-by-4.0", "cc-by 4.0")
@@ -678,8 +683,26 @@ def run_distillation(root: Path, cfg, *, teacher_profile: str,
                          verified, cost, cap, stopped, tuple(paths))
 
 
+def build_curriculum_dataset(root, out_path, *, max_examples: int = 500,
+                             include_synthetic: bool = True) -> dict:
+    """Export a decomposition-curriculum dataset (WP-9020).
+
+    A first-class, pure-Python dataset/curriculum recipe (see
+    :data:`DATASET_RECIPES`): pulls verified multi-step / RLM /
+    gather-then-edit / map-reduce trajectories from a project's ``.pedacito/``
+    and writes compact ShareGPT/ChatML JSONL ordered by progressive difficulty
+    stages. No GPU or torch is imported during generation.
+    """
+    from . import dataset
+
+    return dataset.export_decomposition_curriculum(
+        root, out_path, max_examples=max_examples,
+        include_synthetic=include_synthetic)
+
+
 __all__ = [
-    "TRAIN_BACKENDS", "TrainPlan", "PromotionDecision", "DistillReport",
+    "TRAIN_BACKENDS", "DATASET_RECIPES", "TrainPlan", "PromotionDecision",
+    "DistillReport",
     "plan_training", "run_training", "backend_preflight",
-    "evaluate_and_promote", "run_distillation",
+    "evaluate_and_promote", "run_distillation", "build_curriculum_dataset",
 ]

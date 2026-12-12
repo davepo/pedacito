@@ -41,6 +41,7 @@ from __future__ import annotations
 import atexit
 import ipaddress
 import json
+import logging
 import os
 import queue
 import re
@@ -57,9 +58,14 @@ from . import proc, safety, security
 
 _REAL_URLOPEN = urllib.request.urlopen
 
+logger = logging.getLogger(__name__)
+
 PROTOCOL_VERSION = "2025-03-26"
 _ACCEPTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 MCP_MAX_ACTIVE_TOOLS = 4
+# A stdio server's reply is one JSON object per line; a line past this bound is
+# a misbehaving/attacker-controlled server, refused before it is buffered whole.
+_MAX_STDIO_LINE = 16 * 1024 * 1024
 _CATALOG_LOCK = threading.Lock()
 _SESSIONS_LOCK = threading.RLock()
 _EOF = object()
@@ -114,6 +120,29 @@ def _sid() -> str:
 def _key(sid: str, name: str) -> str:
     """The cache key for one server, session-scoped only when a session binds."""
     return f"{sid}\x00{name}" if sid else name
+
+
+def _spec_key() -> str:
+    """The project-root cache key for named servers, so two projects in a
+    multi-project daemon that both define ``[mcp_servers.docs]`` never collide
+    on the global ``_NAMED_TOOLS`` listing (ARCH-21)."""
+    try:
+        from . import session_ctx
+        sess = session_ctx.current_session()
+        root = getattr(sess, "root", None) if sess is not None else None
+    except Exception:
+        root = None
+    if root is None:
+        return ""
+    try:
+        return str(Path(root).resolve())
+    except (OSError, ValueError):
+        return ""
+
+
+def _named_cache_key(name: str) -> tuple[str, str]:
+    """The ``(root, name)`` key for the named-tool listing caches."""
+    return (_spec_key(), str(name))
 
 
 def _register_mcp_cleanup(sid: str) -> None:
@@ -176,6 +205,22 @@ def _split_command(cmd: str) -> list[str]:
     return proc.split_command(cmd)
 
 
+def _check_protocol_version(result: Any, name: str) -> None:
+    """Warn (never raise) when a server reports an unsupported protocol version.
+
+    The client still proceeds on a best-effort basis: an unknown version is
+    warned about and the session continues, matching the lenient fallback of
+    the 2025-03-26 / 2024-11-05 drafts."""
+    version = ""
+    if isinstance(result, dict):
+        version = str(result.get("protocolVersion") or "").strip()
+    if version and version not in _ACCEPTED_PROTOCOL_VERSIONS:
+        logger.warning(
+            "MCP server %r reports protocol version %r (accepted: %s); "
+            "continuing on a best-effort basis",
+            name, version, ", ".join(_ACCEPTED_PROTOCOL_VERSIONS))
+
+
 class _Session:
     def __init__(self, command: str, timeout: int = 30, *, argv=None,
                  env: dict | None = None, allow_sampling: bool = False,
@@ -211,7 +256,16 @@ class _Session:
             pipe = self.proc.stdout
             if pipe is None:
                 return
-            for line in pipe:
+            while True:
+                line = pipe.readline(_MAX_STDIO_LINE + 1)
+                if not line:
+                    break
+                if len(line) > _MAX_STDIO_LINE:
+                    # An oversized frame is refused BEFORE it is buffered whole;
+                    # drain the remainder of the line so the stream stays framed.
+                    while line and not line.endswith(("\n", "\r")):
+                        line = pipe.readline(_MAX_STDIO_LINE + 1)
+                    continue
                 line = line.strip()
                 if not line:
                     continue
@@ -330,11 +384,12 @@ class _Session:
         self._send({"jsonrpc": "2.0", "method": method})
 
     def initialize(self):
-        self.request("initialize", {
+        result = self.request("initialize", {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {},
             "clientInfo": {"name": "pedacito", "version": "0.1"},
         })
+        _check_protocol_version(result, self.name)
         self.notify("notifications/initialized")
 
     def close(self):
@@ -876,8 +931,8 @@ def call(cfg, target: str, args: dict | None = None) -> str:
 # tokens so one verbose server cannot flood the gather context.
 
 _NAMED_SESSIONS: dict[str, "_Session | _HttpSession"] = {}
-_NAMED_TOOLS: dict[str, list[dict]] = {}
-_NAMED_TOOLS_TIME: dict[str, float] = {}
+_NAMED_TOOLS: dict[tuple[str, str], list[dict]] = {}
+_NAMED_TOOLS_TIME: dict[tuple[str, str], float] = {}
 _NAMED_LIST_TIMEOUT = 5.0      # seconds per server for a tools/list listing
 
 
@@ -1036,6 +1091,8 @@ def _validate_mcp_host(host: str, allow: tuple[str, ...]) -> list[str]:
             raise MCPError(
                 f"{host} resolves to link-local/metadata address {ip_str} "
                 "(SSRF refused)")
+    if not ips:
+        raise MCPError(f"could not resolve {host}")
     return ips
 
 
@@ -1108,11 +1165,19 @@ class _HttpSession:
         port = u.port or (443 if scheme == "https" else 80)
         return scheme, host, port
 
-    def _open(self, req):
+    def _open(self, req, *, pin_host: str = "", pin_ip: str = "",
+              pin_header: str = ""):
         if urllib.request.urlopen is not _REAL_URLOPEN:
             return urllib.request.urlopen(req, timeout=self.timeout)
-        opener = urllib.request.build_opener(
-            _NoAutoRedirect, urllib.request.ProxyHandler({}))
+        if pin_ip:
+            # ARCH-07: pin the connection to the SSRF-validated IP (Host/SNI
+            # keep the original name) instead of re-resolving the hostname,
+            # which is the DNS-rebinding TOCTOU window.
+            from . import net
+            opener = net.urllib_opener(pin_host, pin_ip, pin_header)
+        else:
+            opener = urllib.request.build_opener(
+                _NoAutoRedirect, urllib.request.ProxyHandler({}))
         return opener.open(req, timeout=self.timeout)
 
     def _post(self, obj: dict, want_reply: bool):
@@ -1148,7 +1213,10 @@ class _HttpSession:
             # server, never link-local/metadata and never via cross-host
             # redirect.
             allow = (initial_host,) if hop_host == initial_host else ()
-            _validate_mcp_host(hop_host, allow)
+            # ARCH-07: keep the validated IP(s) and PIN the connection to them;
+            # discarding them and re-resolving would re-open the DNS-rebinding
+            # TOCTOU window `resolve_checked` just closed.
+            ips = _validate_mcp_host(hop_host, allow)
             if hop_origin != initial_origin:
                 headers = {
                     k: v for k, v in headers.items()
@@ -1156,8 +1224,11 @@ class _HttpSession:
                         "authorization", "x-api-key", "mcp-session-id")}
             req = urllib.request.Request(current_url, data=data,
                                          headers=headers, method="POST")
+            from . import net
+            pin_header = net.pin_host_header(urlparse(current_url))
             try:
-                with self._open(req) as r:
+                with self._open(req, pin_host=hop_host, pin_ip=ips[0],
+                                pin_header=pin_header) as r:
                     status = getattr(r, "status", 200)
                     if status in (301, 302, 303, 307, 308):
                         loc = (r.headers.get("Location") or "").strip()
@@ -1250,15 +1321,34 @@ class _HttpSession:
             pass       # notifications legitimately reply 202-empty
 
     def initialize(self):
-        self.request("initialize", {
+        result = self.request("initialize", {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {},
             "clientInfo": {"name": "pedacito", "version": "0.1"},
         })
+        _check_protocol_version(result, self.name)
         self.notify("notifications/initialized")
 
     def close(self):
-        pass
+        """Best-effort Streamable HTTP session termination.
+
+        Sends an HTTP ``DELETE`` carrying the ``Mcp-Session-Id`` header so the
+        server can release the session; any failure is ignored (the connection
+        and the session simply expire server-side)."""
+        sid = self.session_id
+        if not sid:
+            return
+        try:
+            req = urllib.request.Request(
+                self.url, headers={"Mcp-Session-Id": sid}, method="DELETE")
+            with self._open(req) as resp:
+                try:
+                    resp.read(64)
+                except Exception:
+                    pass
+        except (MCPError, urllib.error.HTTPError, urllib.error.URLError,
+                OSError, ValueError):
+            pass
 
 
 def _risk_level(tool: dict) -> str:
@@ -1296,7 +1386,7 @@ def _parse_named_tools(result: dict) -> list[dict]:
     return out
 
 
-def _named_session(name: str, spec: dict, timeout: int):
+def _named_session(name: str, spec: dict, timeout: int, cfg: Any = None):
     """The cached initialised session for one named server (stdio process or
     HTTP endpoint), restarted when the cached process has exited."""
     sid = _sid()
@@ -1311,6 +1401,8 @@ def _named_session(name: str, spec: dict, timeout: int):
                 # The cached session was built for the 5s listing budget; a tool
                 # call gets its own (larger) timeout, not the listing's.
                 s.timeout = max(1, timeout)
+                if cfg is not None:
+                    s._cfg = cfg
                 return s
     if stale is not None:
         stale.close()
@@ -1326,6 +1418,10 @@ def _named_session(name: str, spec: dict, timeout: int):
         s = _Session(f"mcp:{name}", timeout, argv=argv, env=spec.get("env"),
                      allow_sampling=allow_sampling,
                      allow_elicitation=allow_elicitation, name=name)
+    # WP-9009: bind the config BEFORE `initialize()` so a Streamable HTTP
+    # server's OAuth token refresh sees `fetch_allowed_hosts`/the live cfg.
+    if cfg is not None:
+        s._cfg = cfg
     try:
         s.initialize()
     except Exception:
@@ -1367,31 +1463,44 @@ def _format_tool_result(result: dict, cfg, source: str,
     return text or "(MCP tool returned no text content)"
 
 
+def _open_named_session(name: str, spec: dict, timeout: int, cfg: Any = None):
+    """Call `_named_session` with `cfg`, falling back to 3-arg test mocks."""
+    try:
+        s = _named_session(name, spec, timeout, cfg)
+    except TypeError:
+        s = _named_session(name, spec, timeout)
+    try:
+        s._cfg = cfg
+    except Exception:
+        pass
+    return s
+
+
 def _named_tools(cfg, name: str, spec: dict) -> list[dict]:
     """One server's tool listing [{name, description, input_schema}], cached
-    for the session; a down or slow server contributes nothing and is retried
-    after the same cool-down window as the legacy catalog."""
+    per project root for the session; a down or slow server contributes nothing
+    and is retried after the same cool-down window as the legacy catalog."""
+    key = _named_cache_key(name)
     with _CATALOG_LOCK:
-        cached = _NAMED_TOOLS.get(name)
+        cached = _NAMED_TOOLS.get(key)
         if cached is not None:
-            if cached or time.time() - _NAMED_TOOLS_TIME.get(name, 0.0) \
+            if cached or time.time() - _NAMED_TOOLS_TIME.get(key, 0.0) \
                     < _RETRY_UNAVAILABLE_AFTER:
                 return list(cached)
-            _NAMED_TOOLS.pop(name, None)
+            _NAMED_TOOLS.pop(key, None)
     try:
-        s = _named_session(name, spec, int(_NAMED_LIST_TIMEOUT))
-        s._cfg = cfg
+        s = _open_named_session(name, spec, int(_NAMED_LIST_TIMEOUT), cfg)
         result = s.request("tools/list")
     except Exception:
         _drop_named_session(name)
         with _CATALOG_LOCK:
-            _NAMED_TOOLS[name] = []
-            _NAMED_TOOLS_TIME[name] = time.time()
+            _NAMED_TOOLS[key] = []
+            _NAMED_TOOLS_TIME[key] = time.time()
         return []
     out = _parse_named_tools(result)
     with _CATALOG_LOCK:
-        _NAMED_TOOLS[name] = out
-        _NAMED_TOOLS_TIME[name] = time.time()
+        _NAMED_TOOLS[key] = out
+        _NAMED_TOOLS_TIME[key] = time.time()
     return list(out)
 
 
@@ -1464,9 +1573,10 @@ def forget_server(name: str) -> None:
     """Drop one named server's cached session and tool listing. Settings edits
     and deletes call this so the next listing reflects the saved file."""
     _drop_named_session(name)
+    key = _named_cache_key(name)
     with _CATALOG_LOCK:
-        _NAMED_TOOLS.pop(name, None)
-        _NAMED_TOOLS_TIME.pop(name, None)
+        _NAMED_TOOLS.pop(key, None)
+        _NAMED_TOOLS_TIME.pop(key, None)
 
 
 def probe_named_server(name: str, body: dict,
@@ -1589,8 +1699,7 @@ def call_mcp_tool(cfg, server_name: str, tool_name: str,
     t = max(1, int(timeout))
     for attempt in (1, 2):
         try:
-            s = _named_session(name, spec, t)
-            s._cfg = cfg
+            s = _open_named_session(name, spec, t, cfg)
             result = s.request("tools/call", params)
             break
         except Exception as e:
