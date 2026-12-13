@@ -2730,11 +2730,11 @@ def _cancel_live_scheduler_child(cid: str) -> bool:
     return False
 
 
-def _cancel_all_live_scheduler_children(fallback_ids=()) -> list[str]:
+def _cancel_all_live_scheduler_children(fallback_ids=(), root=None) -> list[str]:
     """Invoke live SubagentScheduler cancel-all hook when available."""
     try:
         from pedacito import subagent as _subagent_mod
-        res = _subagent_mod.cancel_all_active_children()
+        res = _subagent_mod.cancel_all_active_children(root=root)
         if isinstance(res, (list, tuple, set)):
             return [str(x) for x in res if str(x or "").strip()]
         return []
@@ -2783,7 +2783,7 @@ def _agents_cancel_all(body=None):
                 elif st not in _ACTIVE_CHILD_STATUSES and cid not in preserved_ids:
                     preserved_ids.append(cid)
 
-    live_cancelled = _cancel_all_live_scheduler_children(cancelled_ids)
+    live_cancelled = _cancel_all_live_scheduler_children(cancelled_ids, root=root)
     for live_cid in live_cancelled:
         if live_cid not in cancelled_ids and live_cid not in preserved_ids:
             with _CHILD_LOCK:

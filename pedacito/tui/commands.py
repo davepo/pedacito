@@ -4669,7 +4669,7 @@ class CommandsMixin:
                         preserved_ids.append(cid)
                 try:
                     from .. import subagent as _subagent_mod
-                    _subagent_mod.cancel_all_active_children()
+                    _subagent_mod.cancel_all_active_children(root=self.root)
                 except Exception:
                     pass
                 self._append(

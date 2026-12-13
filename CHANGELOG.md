@@ -2,6 +2,25 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.9.1 — 2026-12-13
+
+Release delivering **v0.9.1** across three hardening, parity, and delegation waves.
+
+### Wave 1 — Storage, State, Security & Control
+- **SQLite, Indexing & Migrations**: all-tag migrations, FTS5/BM25 query safety, and WAL/cross-process lock hardening.
+- **`/api/state` & Platform Fixes**: security/remote/checkpoint/platform fixes across Linux, macOS, and Windows.
+- **Stop, Force Stop, Undo, Review & Atomic Queue**: deterministic cancellation, atomic review batches, and queued turn handling.
+
+### Wave 2 — Onboarding, Hosted Reliability, Desktop & TUI
+- **Onboarding, Settings, WASM & MCP (LH1, LH5)**: streamlined setup, settings persistence, WASM sandbox, and MCP client/server polish.
+- **Unified Hosted Retries & Cooldowns (LH4, LH6)**: consistent exponential backoff, provider cooldowns, and rate-limit handling.
+- **PySide6 Desktop & TUI Parity**: PySide6 desktop shell parity, zero-deadlock TUI event loop, safe Ctrl+C/signals, and clipboard support.
+
+### Wave 3 — CLI, Scheduler, Delegation & Packaging
+- **CLI, Router, Deps, Scheduler (W036–W040) & Runner Heartbeat**: improved routing, dependency checks, scheduler stability, and live runner heartbeats.
+- **First-Class Multi-Role Delegation & Single-GPU Model Swapping**: `SubagentScheduler` multi-role delegation, `root`-scoped cancellation, and single-GPU model lease swapping.
+- **Static JS Integrity & Release Hygiene**: automated ES-module import/export static verification across `pedacito/gui/static/**/*.js`.
+
 ## v0.9.0 — 2026-12-11
 
 Release delivering **v0.9.0**, the largest capability and hardening pass since the modular rewrite. Four waves land together: security, sandboxes, recovery and SQLite; the dual-loop runtime, calibration and local multi-level thinking; broker-backed permissions, named credentials, index scope and the CLI/TUI/GUI/PySide6 overhaul; and the agent-quality wave with Persona Packs, Eval Harness v3, the grounding gate, bounded RLM composition, `pdc evolve` and structural decomposition. Core installs remain pure Python 3.11+, and every optional backend (keyring, desktop shell, voice, trace) stays strictly lazy-loaded.
