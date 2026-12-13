@@ -1278,7 +1278,20 @@ def _architect_client(cfg, editor):
     key = (provider, model)
     cache = cfg.__dict__.setdefault("_architect_clients", {})
     if key in cache:
-        return cache[key]
+        cached = cache[key]
+        if cached is not None:
+            # Turn 2+ (cached architect): Stage 2 rewarmed the editor, so the
+            # editor is resident again on the single GPU. Evict it before the
+            # architect re-runs, exactly like the cache-miss path, and re-warm
+            # the architect (LH2 / W096 single-GPU ordering).
+            _evict_before_architect(cfg, editor, cached.cfg)
+            try:
+                cached.warmup()
+            except (CancelledError, RunCancelledError, KeyboardInterrupt):
+                raise
+            except Exception:
+                pass
+        return cached
     new_cfg = roles_mod.resolve_model_config(cfg, provider, model)
     if new_cfg is None:
         cache[key] = None

@@ -298,6 +298,71 @@ def test_swap_client_unload_veto_reloads_parent(monkeypatch):
     assert reloaded == ["parent"]
 
 
+def test_swap_client_failed_child_load_resumes_parent_lease_before_reload(monkeypatch):
+    """Child OOM must resume (reclaim) the parent's lease BEFORE reloading it,
+    so the reloaded parent is never left unleased (active_leases == 0)."""
+    mgr = leases.ModelLeaseManager()
+    cfg = SimpleNamespace(max_concurrency=1)
+    parent_lease = mgr.acquire("parent", LOCAL, "qwen27b", cfg=cfg)
+    parent = _client(LOCAL, "qwen27b")
+    child_cfg = _cfg(LOCAL, "qwen9b")
+    monkeypatch.setattr("pedacito.llm.unload_model", lambda c: c.cfg.model)
+    reloaded = []
+
+    def parent_loader():
+        reloaded.append("parent")
+
+    def child_loader():
+        raise LLMError("child load failed (OOM)")
+
+    res = roles.swap_client(cfg, parent, child_cfg,
+                            child_loader=child_loader,
+                            parent_loader=parent_loader,
+                            parent_lease=parent_lease, mgr=mgr,
+                            verify_eviction=lambda u, m: True)
+    assert res["ok"] is False
+    assert res["reloaded_parent"] is True
+    assert reloaded == ["parent"]
+    # The reloaded parent holds a fresh lease (resume_parent reclaimed it).
+    assert res["parent_lease"] is not None
+    assert res["parent_lease"].key.model_id == "qwen27b"
+    snap = mgr.snapshot()
+    assert snap["handoffs"] == []
+    assert any(r["model_id"] == "qwen27b" for r in snap["active_leases"]), \
+        "reloaded parent must still hold a lease (active_leases == 1)"
+    res["parent_lease"].release()
+    assert mgr.snapshot()["active_leases"] == []
+
+
+def test_swap_client_cross_server_eviction_veto_aborts_child_load(monkeypatch):
+    """A vetoed/skipped eviction on a conflicting local server must abort the
+    child load and reload the parent cleanly, never load the child anyway."""
+    mgr = leases.ModelLeaseManager()          # single_gpu_pool=True
+    parent = _client(LOCAL, "qwen27b")
+    child_cfg = _cfg(OTHER, "qwen9b")
+    monkeypatch.setattr(servers, "evict_other_local_servers",
+                        lambda url, cfg: {
+                            "evicted": [],
+                            "skipped": [{"model": "m27b", "reason": "vetoed"}],
+                        })
+    reloaded = []
+    loaded = []
+
+    def child_loader():
+        loaded.append("child")
+        return _client(OTHER, "qwen9b")
+
+    res = roles.swap_client(SimpleNamespace(), parent, child_cfg,
+                            child_loader=child_loader,
+                            parent_loader=lambda: reloaded.append("parent"),
+                            mgr=mgr)
+    assert res["cross_server"] is True
+    assert res["ok"] is False
+    assert loaded == [], "child must NOT load over a vetoed eviction"
+    assert res["reloaded_parent"] is True
+    assert reloaded == ["parent"]
+
+
 def test_swap_client_cancel_mid_swap_leaks_zero_leases(monkeypatch):
     mgr = leases.ModelLeaseManager()
     parent = _client(LOCAL, "qwen27b")
@@ -415,6 +480,40 @@ def test_hybrid_evict_runs_before_architect_warmup(monkeypatch):
     arch = planner._architect_client(cfg, editor)
     assert arch is not None
     assert events == ["evict", "check", "warmup"], events
+
+
+def test_architect_client_cached_turn2_still_evicts_editor(monkeypatch):
+    """Turn 2+ (cached architect client) must still evict the re-resident
+    editor before re-running the architect (Hybrid single-GPU ordering)."""
+    editor = _client(LOCAL, "qwen9b")
+    events = []
+    monkeypatch.setattr(planner, "_evict_before_architect",
+                        lambda cfg, ed, ac: events.append("evict"))
+
+    class FakeLLMClient:
+        def __init__(self, cfg):
+            self.cfg = cfg
+
+        def check(self, warn=False):
+            events.append("check")
+
+        def warmup(self):
+            events.append("warmup")
+
+    monkeypatch.setattr("pedacito.llm.LLMClient", FakeLLMClient)
+    monkeypatch.setattr("pedacito.roles.resolve_model_config",
+                        lambda c, p, m: _cfg(LOCAL, "qwen27b"))
+    cfg = SimpleNamespace(architect_provider="", architect_model="qwen27b",
+                          auto_evict_servers=True, base_url=LOCAL, model="qwen9b")
+    arch1 = planner._architect_client(cfg, editor)
+    assert arch1 is not None
+    assert events == ["evict", "check", "warmup"], events
+
+    # Turn 2: the architect client is cached, but the editor is resident again.
+    events.clear()
+    arch2 = planner._architect_client(cfg, editor)
+    assert arch2 is arch1
+    assert events == ["evict", "warmup"], events
 
 
 def test_evict_before_architect_same_server_unloads_editor(monkeypatch):

@@ -365,6 +365,26 @@ def _valid_price(value: Any) -> float | None:
     return num
 
 
+def _is_known_hosted_provider(provider: str) -> bool:
+    """True when ``provider`` names a hosted (non-local) API by default.
+
+    Combines the default-env registry (A2) with the canonical hosted-provider
+    catalogue (which adds ``qwen``/``openrouter`` etc.). A profile that names
+    one of these and omits ``base_url`` is hosted — never a local
+    ``cfg.base_url`` inherited underneath it.
+    """
+    p = str(provider or "").strip().lower()
+    if not p:
+        return False
+    if p in _PROVIDER_DEFAULT_ENV:
+        return True
+    try:
+        from . import providers as providers_mod
+        return p in providers_mod.hosted_provider_ids()
+    except Exception:
+        return False
+
+
 def profile_endpoint_is_hosted(cfg: Any, profile_name: str,
                                body: Mapping[str, Any] | None = None) -> bool:
     """True iff the profile's *endpoint* is non-local (A2).
@@ -372,17 +392,29 @@ def profile_endpoint_is_hosted(cfg: Any, profile_name: str,
     Hosted-ness is strictly decided by ``servers.is_local_url(base_url, provider)``,
     never by model name or profile name. A local endpoint serving a model named
     ``deepseek-flash`` or ``gpt-4o`` returns ``False`` and stays local.
+
+    When a profile omits ``base_url`` but declares a known hosted ``provider``
+    (e.g. ``{"provider": "gemini"}``), it is classified hosted *without*
+    inheriting a local ``cfg.base_url`` — otherwise a local-only isolation
+    could be bypassed by naming a hosted provider on a profile with no URL.
     """
     if body is None:
         profiles = getattr(cfg, "profiles", None) or {}
         body = profiles.get(profile_name) if isinstance(profiles, Mapping) else None
     body = body if isinstance(body, Mapping) else {}
-    base_url = str(body.get("base_url") or getattr(cfg, "base_url", "") or "").strip()
-    provider = str(body.get("provider") or getattr(cfg, "provider", "") or "").strip()
+    body_base_url = str(body.get("base_url") or "").strip()
+    body_provider = str(body.get("provider") or "").strip()
+    provider = body_provider or str(getattr(cfg, "provider", "") or "").strip()
+    if body_base_url:
+        # An explicit profile base_url decides hosted-ness outright.
+        return not servers_mod.is_local_url(body_base_url, provider)
+    if _is_known_hosted_provider(body_provider):
+        # A known hosted provider with no explicit base_url is hosted; never
+        # fall back to the (possibly local) cfg.base_url (A2 isolation guard).
+        return True
+    base_url = str(getattr(cfg, "base_url", "") or "").strip()
     if not base_url:
-        # Without an explicit base_url, fall back to provider only if it is a
-        # known hosted provider without a local URL.
-        return provider.lower() in _PROVIDER_DEFAULT_ENV
+        return _is_known_hosted_provider(provider)
     return not servers_mod.is_local_url(base_url, provider)
 
 

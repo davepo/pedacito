@@ -818,6 +818,31 @@ def _invalidate_evictions(evicted, *, reason: str = "model_swap") -> int:
     return removed
 
 
+def _eviction_vetoed(evicted) -> bool:
+    """True when ``evict_other_local_servers`` reported a failed or vetoed/
+    skipped eviction on a conflicting local server (a sibling lease or pin),
+    meaning the target must NOT be loaded over a still-resident model."""
+    if not isinstance(evicted, dict):
+        return False
+    if evicted.get("ok") is False:
+        return True
+    for row in (evicted.get("evicted") or []):
+        if isinstance(row, dict) and row.get("ok") is False:
+            return True
+    for entry in (evicted.get("skipped") or []):
+        if isinstance(entry, dict):
+            reason = str(entry.get("reason") or "").strip().lower()
+            if reason in ("vetoed", "leased", "pinned", "failed"):
+                return True
+            if entry.get("vetoed") or entry.get("ok") is False:
+                return True
+        else:
+            s = str(entry).lower()
+            if any(k in s for k in ("vetoed", "leased", "pinned")):
+                return True
+    return False
+
+
 def _client_model(client, fallback: str = "") -> str:
     """The ``model`` id of a (possibly duck-typed) client, safe for test
     doubles that carry no ``.cfg`` attribute."""
@@ -883,7 +908,8 @@ def swap_client(cfg, parent, child_cfg, *,
            "same_server": same_server, "cross_server": cross_server,
            "skipped": False, "verified": True, "reloaded_parent": False,
            "parent_reload_ok": True, "parent_reload_error": "",
-           "error": "", "child_lease": None, "ticket": None}
+           "error": "", "child_lease": None, "ticket": None,
+           "parent_lease": None}
 
     def _reload_parent() -> bool:
         loader = parent_loader
@@ -893,6 +919,35 @@ def swap_client(cfg, parent, child_cfg, *,
             return True
         loader()
         return True
+
+    def _resume_parent_before_reload() -> None:
+        """Reclaim the parent's reserved slot BEFORE reloading it (M9 Rank 6).
+
+        On a failed child load or unload veto, releasing the child lease and
+        calling ``ticket.resume_parent()`` ahead of ``_reload_parent()`` keeps
+        the reloaded parent leased (``active_leases == 1``) instead of leaving
+        it unprotected so a sibling tab/process can steal the GPU mid-reload.
+        """
+        if child_lease is not None:
+            try:
+                child_lease.release()
+            except Exception:
+                pass
+            out["child_lease"] = None
+        if ticket is not None:
+            try:
+                out["parent_lease"] = ticket.resume_parent(
+                    cancel_event=cancel_event, timeout_s=timeout_s)
+            except Exception:
+                out["parent_lease"] = None
+            out["ticket"] = None
+        try:
+            _reload_parent()
+            out["reloaded_parent"] = True
+            out["parent_reload_ok"] = True
+        except Exception as pe:                 # noqa: BLE001 - structured
+            out["parent_reload_ok"] = False
+            out["parent_reload_error"] = str(pe).splitlines()[0][:200]
 
     if not need_unload:
         # Independent pools / hosted child / same-model no-swap: no unload.
@@ -925,9 +980,21 @@ def swap_client(cfg, parent, child_cfg, *,
         if cross_server:
             evicted = servers_mod.evict_other_local_servers(
                 str(getattr(child_cfg, "base_url", "") or ""), cfg)
+            evicted_rows = evicted.get("evicted") if isinstance(evicted, dict) \
+                else None
             out["unloaded"] = parent_model
-            out["verified"] = True
-            _invalidate_evictions(evicted.get("evicted"), reason="model_swap")
+            out["verified"] = bool(evicted.get("ok", True)) \
+                if isinstance(evicted, dict) else True
+            _invalidate_evictions(evicted_rows, reason="model_swap")
+            if _eviction_vetoed(evicted):
+                # A conflicting local server vetoed/skipped its eviction (a
+                # sibling's lease or pin): never load the child over a
+                # still-resident model -- abort the child load and resume the
+                # parent cleanly.
+                out["ok"] = False
+                out["error"] = "eviction vetoed on a conflicting local server"
+                _resume_parent_before_reload()
+                return out
         else:
             res = verified_unload_model(parent, cancel_event=cancel_event,
                                         verify_eviction=verify_eviction,
@@ -938,13 +1005,7 @@ def swap_client(cfg, parent, child_cfg, *,
                 out["ok"] = False
                 out["skipped"] = bool(res.get("skipped"))
                 out["error"] = str(res.get("error") or "unload refused")
-                try:
-                    _reload_parent()
-                    out["reloaded_parent"] = True
-                    out["parent_reload_ok"] = True
-                except Exception as pe:         # noqa: BLE001 - structured
-                    out["parent_reload_ok"] = False
-                    out["parent_reload_error"] = str(pe).splitlines()[0][:200]
+                _resume_parent_before_reload()
                 return out
 
         _cancel_if(cancel_event)
@@ -961,19 +1022,16 @@ def swap_client(cfg, parent, child_cfg, *,
         except Exception as exc:                # failed child load
             out["ok"] = False
             out["error"] = str(exc).splitlines()[0][:200]
-            try:
-                _reload_parent()
-                out["reloaded_parent"] = True
-                out["parent_reload_ok"] = True
-            except Exception as pe:             # noqa: BLE001 - structured
-                out["parent_reload_ok"] = False
-                out["parent_reload_error"] = str(pe).splitlines()[0][:200]
+            _resume_parent_before_reload()
             return out
         completed = True
         return out
     finally:
         # Unwind on cancel or any failure that left the handoff open: release
-        # the child lease and clear the reservation (zero leaked leases).
+        # the child lease and clear the reservation (zero leaked leases). The
+        # failure branches above already resumed the parent (``ticket`` is then
+        # no longer active), so ``ticket.abort()`` here only tears down a
+        # handoff that was never resumed (cancel / failed parent reload).
         if not completed:
             if ticket is not None:
                 try:

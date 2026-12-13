@@ -542,9 +542,11 @@ class ModelLeaseManager:
                        do_not_evict: bool, pin: bool, timeout_s: float,
                        cancel_event: threading.Event | None,
                        cfg: Any, *, handoff_ticket_id: str | None = None,
-                       handoff_resume: bool = False) -> LeaseHandle:
+                       handoff_resume: bool = False,
+                       pool_key_override: str | None = None) -> LeaseHandle:
         mc = self._max_concurrency(cfg, key)
-        pool_key = self._pool_key(key.server_url, cfg)
+        pool_key = (pool_key_override if pool_key_override is not None
+                    else self._pool_key(key.server_url, cfg))
         deadline = None
         if timeout_s and timeout_s > 0:
             deadline = self._clock() + float(timeout_s)
@@ -1198,7 +1200,7 @@ class ModelLeaseManager:
         return self._acquire_local(
             child_session_id, child_key, LeasePriority.HIGH, False,
             False, False, timeout_s, cancel_event, cfg,
-            handoff_ticket_id=ticket_id)
+            handoff_ticket_id=ticket_id, pool_key_override=pool.key)
 
     def _handoff_resume_parent(
         self, ticket_id: str, *, cancel_event: threading.Event | None = None,
@@ -1216,7 +1218,7 @@ class ModelLeaseManager:
         handle = self._acquire_local(
             session_id, key, priority, False, do_not_evict, pinned,
             timeout_s, cancel_event, None, handoff_ticket_id=ticket_id,
-            handoff_resume=True)
+            handoff_resume=True, pool_key_override=pool_key)
         # Reservation fulfilled: release the reserved slot for siblings.
         with self._cond:
             pool = self._pools.get(pool_key)
@@ -1607,12 +1609,18 @@ _default_manager: ModelLeaseManager | None = None
 _default_lock = threading.Lock()
 
 def default_lease_manager() -> ModelLeaseManager:
-    """The process-default lease manager (one GPU pool)."""
+    """The process-default lease manager (one GPU pool).
+
+    Cross-process arbitration (LH2) is ON by default so separate OS processes
+    (GUI/TUI/CLI/daemon/scheduler) automatically serialize incompatible local
+    loads via :class:`CrossProcessDeviceLease`. Tests isolate the lease dir via
+    the ``USER_STATE_DIR`` fixture; production must never silently disable it.
+    """
     global _default_manager
     if _default_manager is None:
         with _default_lock:
             if _default_manager is None:
-                _default_manager = ModelLeaseManager()
+                _default_manager = ModelLeaseManager(cross_process=True)
     return _default_manager
 
 

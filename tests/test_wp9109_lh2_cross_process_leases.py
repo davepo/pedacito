@@ -490,3 +490,56 @@ def test_handoff_ticket_state_and_snapshot_visibility():
     assert parent2.key.model_id == "model-x"
     assert mgr.snapshot()["handoffs"] == []
     parent2.release()
+
+
+# --------------------------------------------------------------------------- #
+# LH2 production default + split-device handoff pool-key preservation (9B)
+# --------------------------------------------------------------------------- #
+
+def test_default_lease_manager_enables_cross_process():
+    """The process-default lease manager arbitrates across OS processes by
+    default (LH2): a CrossProcessDeviceLease is wired, never disabled in
+    production."""
+    try:
+        mgr = leases.default_lease_manager()
+        assert mgr._device_lease is not None
+    finally:
+        leases.reset_default_lease_manager()
+
+
+def test_handoff_resume_preserves_split_device_pool_key():
+    """resume_parent() must reclaim the SAME split-device pool ("device:gpu0")
+    the parent handed off, not a fresh "http://127.0.0.1:8080" pool -- which
+    would let a sibling on the shared device steal GPU0 while the parent
+    resumes (A5 sibling theft)."""
+    cfg = SimpleNamespace(gpu_devices={
+        "http://127.0.0.1:8080": "gpu0",
+        "http://127.0.0.1:8081": "gpu0",      # same device
+    })
+    mgr = leases.ModelLeaseManager(single_gpu_pool=False)
+    parent = mgr.acquire("parent", "http://127.0.0.1:8080/v1", "model-x",
+                         cfg=cfg)
+    ticket = mgr.suspend_for_handoff(
+        parent, child_key=leases.ModelKey("http://127.0.0.1:8080/v1",
+                                          "model-y"))
+    child = ticket.acquire_child(
+        "child", leases.ModelKey("http://127.0.0.1:8080/v1", "model-y"),
+        cfg=cfg, timeout_s=5)
+    child.release()
+
+    parent2 = ticket.resume_parent()
+    assert parent2.key.model_id == "model-x"
+
+    # A sibling on the SAME device (8081 -> gpu0) must still serialize: the
+    # resumed parent holds "device:gpu0", so the sibling times out instead of
+    # stealing the GPU.
+    with pytest.raises(TimeoutError):
+        mgr.acquire("sibling", "http://127.0.0.1:8081/v1", "model-z",
+                    cfg=cfg, timeout_s=0.3)
+
+    parent2.release()
+    # Once released, the sibling can acquire the shared device normally.
+    sib = mgr.acquire("sibling", "http://127.0.0.1:8081/v1", "model-z",
+                      cfg=cfg, timeout_s=5)
+    assert sib is not None
+    sib.release()

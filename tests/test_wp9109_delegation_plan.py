@@ -248,6 +248,31 @@ def test_a2_local_endpoint_named_like_cloud_model_stays_local(monkeypatch):
     assert set(plan.local_profiles) == {"qwen35_local", "deepseek_strata", "local_gpt4o"}
 
 
+def test_a2_hosted_provider_without_base_url_never_inherits_local_url():
+    """A hosted provider that omits ``base_url`` is hosted, even when
+    ``cfg.base_url`` is a local endpoint (A2 isolation-bypass guard)."""
+    cfg = _multi_profile_cfg()          # cfg.base_url == http://127.0.0.1:8080/v1
+    assert dp.profile_endpoint_is_hosted(cfg, "gemini_hydrogen") is True
+    for provider in ("gemini", "openai", "deepseek", "anthropic",
+                     "openrouter", "qwen", "groq"):
+        cfg.profiles[f"{provider}_no_url"] = {"provider": provider,
+                                               "model": "cloud-model"}
+        assert dp.profile_endpoint_is_hosted(cfg, f"{provider}_no_url") is True, \
+            f"{provider} without base_url must be hosted, not local"
+
+    # local_only still refuses those hosted profiles (no local fallback).
+    plan = dp.build_delegation_plan(
+        cfg,
+        parent_ref="qwen35_local",
+        workers=[{"profile": "gemini_no_url", "role": "verifier",
+                  "brief": "review"}],
+        local_only=True,
+    )
+    assert not plan.valid
+    assert any(i.code == "hosted_denied" and i.subject == "gemini_no_url"
+               for i in plan.blocking_issues)
+
+
 # --------------------------------------------------------------------------- #
 # 4. Strict child policy narrowing & honesty (no parent-fallback verification)
 # --------------------------------------------------------------------------- #
