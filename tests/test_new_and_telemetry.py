@@ -434,7 +434,8 @@ def test_frontend_heartbeat_and_one_shot_complex_reset():
     assert "s elapsed)" in js
     # a real New build follows the server's immediate switch and resets the
     # Complex checkbox (it never persists into the next run)
-    assert "S.mode === 'new' && body.build !== 'preview'" in js
+    assert "let effectiveMode = S.mode;" in js
+    assert "effectiveMode === 'new' && body.build !== 'preview'" in js
     assert "S.opts.new.complex = false;" in js
     assert "saveOpts();" in js
     css = (Path(__file__).resolve().parents[1] / "pedacito" / "gui" / "static"

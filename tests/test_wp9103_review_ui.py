@@ -859,7 +859,7 @@ def test_playwright_w030_manual_message_and_stage_unstage_drift_409_without_draf
             assert commit_statuses == [409, 409, 200]
             committed_files = subprocess.run(
                 ["git", "ls-tree", "-r", "--name-only", "HEAD"],
-                cwd=tmp_path, capture_output=True, text=True, check=True,
+                cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", check=True,
             ).stdout.splitlines()
             assert sorted(committed_files) == ["a.txt", "b.txt"]
             assert "extra.txt" not in committed_files

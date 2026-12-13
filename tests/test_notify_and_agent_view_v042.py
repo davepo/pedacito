@@ -541,7 +541,8 @@ def test_notify_events_reach_the_page():
     ws_js = (ROOT / "pedacito" / "gui" / "static" / "views" / "workspace.js").read_text(encoding="utf-8")
     combined = APP_JS + "\n" + ws_js
     assert "on('notify'" in combined
-    assert "PDC.toast(e.body ? e.title" in combined
+    assert "const title =" in combined
+    assert "PDC.toast(e.body ? title" in combined
 
 
 def test_agent_css_classes_exist():

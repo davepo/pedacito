@@ -46,9 +46,9 @@ from pedacito.local_server import LocalHTTPServer  # noqa: E402
 
 def test_system_managed_policy_ceiling_blocks_env_bypass(tmp_path, monkeypatch):
     system = tmp_path / "system-managed.toml"
-    system.write_text('[policy]\npermission_mode = "plan"\n')
+    system.write_text('[policy]\npermission_mode = "plan"\n', encoding="utf-8")
     bypass = tmp_path / "bypass.toml"
-    bypass.write_text('[policy]\npermission_mode = "danger"\n')
+    bypass.write_text('[policy]\npermission_mode = "danger"\n', encoding="utf-8")
 
     monkeypatch.setattr(team_policy, "system_managed_policy_path",
                         lambda: system)
@@ -62,7 +62,7 @@ def test_system_managed_policy_ceiling_blocks_env_bypass(tmp_path, monkeypatch):
 
 def test_env_override_still_works_without_a_system_file(tmp_path, monkeypatch):
     override = tmp_path / "override.toml"
-    override.write_text('[policy]\npermission_mode = "workspace-write"\n')
+    override.write_text('[policy]\npermission_mode = "workspace-write"\n', encoding="utf-8")
     monkeypatch.setattr(team_policy, "system_managed_policy_path",
                         lambda: tmp_path / "nonexistent-system.toml")
     monkeypatch.setenv("PEDACITO_MANAGED_POLICY", str(override))
@@ -73,9 +73,9 @@ def test_resolved_permissions_never_exceed_system_ceiling(tmp_path, monkeypatch)
     from pedacito import policy
 
     system = tmp_path / "managed.toml"
-    system.write_text("[capabilities]\nallow_shell = false\n")
+    system.write_text("[capabilities]\nallow_shell = false\n", encoding="utf-8")
     bypass = tmp_path / "bypass.toml"
-    bypass.write_text("[capabilities]\nallow_shell = true\n")
+    bypass.write_text("[capabilities]\nallow_shell = true\n", encoding="utf-8")
     monkeypatch.setattr(team_policy, "system_managed_policy_path",
                         lambda: system)
     monkeypatch.setenv("PEDACITO_MANAGED_POLICY", str(bypass))
@@ -98,7 +98,7 @@ def test_save_user_language_writes_0600(tmp_path, monkeypatch):
 
     user_config = tmp_path / "cfg" / "config.toml"
     user_config.parent.mkdir()
-    user_config.write_text('language = "en"\n')
+    user_config.write_text('language = "en"\n', encoding="utf-8")
     os.chmod(user_config, 0o644)              # start looser, as a fresh save would
 
     monkeypatch.setattr(config_mod, "USER_CONFIG", user_config)
@@ -120,7 +120,7 @@ def test_write_config_hardens_config_backup_and_dirs(tmp_path, monkeypatch):
     os.chmod(state_dir, 0o755)
 
     user_config = cfg_dir / "config.toml"
-    user_config.write_text('language = "en"\n')
+    user_config.write_text('language = "en"\n', encoding="utf-8")
     os.chmod(user_config, 0o644)
 
     monkeypatch.setattr(settings_api, "USER_CONFIG", user_config)

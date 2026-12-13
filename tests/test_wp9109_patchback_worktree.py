@@ -183,8 +183,8 @@ def test_carry_over_child_only_diff_and_byte_accurate_undo(tmp_path):
         assert result.applied == ("child.txt", "clean.txt")
 
         # The child's changes landed...
-        assert (root / "clean.txt").read_text() == "clean edited\n"
-        assert (root / "child.txt").read_text() == "child new\n"
+        assert (root / "clean.txt").read_text(encoding="utf-8") == "clean edited\n"
+        assert (root / "child.txt").read_text(encoding="utf-8") == "child new\n"
         # ...and every user edit is preserved byte-for-byte.
         assert (root / "a.txt").read_bytes() == before["a.txt"]
         assert (root / "c.txt").read_bytes() == before["c.txt"]
@@ -195,7 +195,7 @@ def test_carry_over_child_only_diff_and_byte_accurate_undo(tmp_path):
         # Byte-accurate Undo: rollback restores the starting working state.
         rb = sp.rollback(root, diff)
         assert rb.ok and set(rb.restored) == {"child.txt", "clean.txt"}
-        assert (root / "clean.txt").read_text() == "clean base\n"
+        assert (root / "clean.txt").read_text(encoding="utf-8") == "clean base\n"
         assert not (root / "child.txt").exists()
         assert (root / "a.txt").read_bytes() == before["a.txt"]
 
@@ -248,7 +248,7 @@ def test_unborn_git_init_isolated_staging_no_autocommit(tmp_path):
         diff = sp.extract_child_diff(staging.path, staging.base_content)
         result = sp.patch_back(root, b, diff, child_id="u")
         assert result.ok and result.action == "applied"
-        assert (root / "a.txt").read_text() == "child edit\n"
+        assert (root / "a.txt").read_text(encoding="utf-8") == "child edit\n"
     finally:
         sp.cleanup_staging(staging)
 
@@ -273,7 +273,7 @@ def test_non_git_directory_staging_copy(tmp_path):
         diff = sp.extract_child_diff(staging.path, staging.base_content)
         result = sp.patch_back(root, b, diff, child_id="n")
         assert result.ok and result.action == "applied"
-        assert (root / "x.txt").read_text() == "x changed\n"
+        assert (root / "x.txt").read_text(encoding="utf-8") == "x changed\n"
     finally:
         sp.cleanup_staging(staging)
     assert not staging.path.exists()
@@ -308,9 +308,9 @@ def test_out_of_scope_and_sensitive_rejection(tmp_path):
         assert "in.txt" not in kinds
 
         # Nothing was written: the parent is unchanged.
-        assert (root / "in.txt").read_text() == "seed\n"
-        assert (root / ".env").read_text() == "SECRET=1\n"
-        assert (root / "other.txt").read_text() == "other\n"
+        assert (root / "in.txt").read_text(encoding="utf-8") == "seed\n"
+        assert (root / ".env").read_text(encoding="utf-8") == "SECRET=1\n"
+        assert (root / "other.txt").read_text(encoding="utf-8") == "other\n"
     finally:
         sp.cleanup_staging(staging)
 
@@ -328,7 +328,7 @@ def test_sensitive_path_rejected_even_in_scope(tmp_path):
         result = sp.patch_back(root, b, diff, child_id="s")
         assert not result.ok
         assert result.conflicts and result.conflicts[0].kind == "sensitive_path"
-        assert (root / ".env").read_text() == "SECRET=1\n"
+        assert (root / ".env").read_text(encoding="utf-8") == "SECRET=1\n"
     finally:
         sp.cleanup_staging(staging)
 
@@ -356,7 +356,7 @@ def test_two_workers_same_file_conflict_retains_both_proposals(tmp_path):
 
         res_a = sp.patch_back(root, b, diff_a, child_id="workerA")
         assert res_a.ok and res_a.action == "applied"
-        assert (root / "gen.txt").read_text() == "worker A proposal\n"
+        assert (root / "gen.txt").read_text(encoding="utf-8") == "worker A proposal\n"
 
         # Worker B's baseline no longer matches the parent: structured conflict,
         # never a clobber.
@@ -364,14 +364,14 @@ def test_two_workers_same_file_conflict_retains_both_proposals(tmp_path):
         assert not res_b.ok and res_b.action == "conflict"
         assert any(c.kind == "hash_drift" and c.rel == "gen.txt"
                    for c in res_b.conflicts)
-        assert (root / "gen.txt").read_text() == "worker A proposal\n"
+        assert (root / "gen.txt").read_text(encoding="utf-8") == "worker A proposal\n"
 
         # BOTH proposals are retained as recoverable .diff artifacts.
         recovery = root / ".pedacito" / "recovery"
         assert (recovery / "workerA.diff").exists()
         assert (recovery / "workerB.diff").exists()
-        assert "worker A proposal" in (recovery / "workerA.diff").read_text()
-        assert "worker B proposal" in (recovery / "workerB.diff").read_text()
+        assert "worker A proposal" in (recovery / "workerA.diff").read_text(encoding="utf-8")
+        assert "worker B proposal" in (recovery / "workerB.diff").read_text(encoding="utf-8")
     finally:
         sp.cleanup_staging(stage_a)
         sp.cleanup_staging(stage_b)

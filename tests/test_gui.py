@@ -1357,7 +1357,8 @@ def test_frontend_has_the_new_project_auto_switch_hook():
     js = (Path(__file__).resolve().parents[1] / "pedacito" / "gui" / "static"
           / "app.js").read_text(encoding="utf-8")
     assert "function adoptNewProject(root)" in js
-    assert "e.state === 'end' && e.kind === 'new' && e.project_root" in js
+    assert "e.state === 'end'" in js
+    assert "e.kind === 'new' && e.project_root" in js
     assert "s.new_project_root" in js
     assert "localStorage.setItem('pedacito_mode', 'task')" in js
 

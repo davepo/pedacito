@@ -177,10 +177,10 @@ def _init_dirty_repo(tmp_path: Path) -> tuple[Path, dict[str, bytes], str, str]:
         "calc.py": (root / "calc.py").read_bytes(),
     }
     staged_before = subprocess.check_output(
-        ["git", "diff", "--cached"], cwd=root, text=True
+        ["git", "diff", "--cached"], cwd=root, text=True, encoding="utf-8"
     )
     status_before = subprocess.check_output(
-        ["git", "status", "--porcelain"], cwd=root, text=True
+        ["git", "status", "--porcelain"], cwd=root, text=True, encoding="utf-8"
     )
     return root, before_bytes, staged_before, status_before
 
@@ -330,7 +330,7 @@ def test_e2e_27b_9b_27b_14b_27b_ordering_evidence_and_byte_accurate_undo(
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         proc = subprocess.run(
             [sys.executable, "-B", "-m", "pytest", "-p", "no:cacheprovider", "test_calc.py", "-q"],
-            cwd=wt, env=env, capture_output=True, text=True, check=False,
+            cwd=wt, env=env, capture_output=True, text=True, encoding="utf-8", check=False,
         )
         worker_test_output.append(proc.stdout + proc.stderr)
         assert proc.returncode == 0, f"9B test run failed: {proc.stdout}\n{proc.stderr}"
@@ -475,10 +475,10 @@ def test_e2e_27b_9b_27b_14b_27b_ordering_evidence_and_byte_accurate_undo(
     assert (root / "calc.py").read_bytes() == before_bytes["calc.py"]
     assert (root / "user_notes.txt").read_bytes() == before_bytes["user_notes.txt"]
     assert (root / "untracked.txt").read_bytes() == before_bytes["untracked.txt"]
-    assert subprocess.check_output(["git", "diff", "--cached"], cwd=root, text=True) == staged_before
+    assert subprocess.check_output(["git", "diff", "--cached"], cwd=root, text=True, encoding="utf-8") == staged_before
     status_after = "\n".join(
         line for line in subprocess.check_output(
-            ["git", "status", "--porcelain"], cwd=root, text=True
+            ["git", "status", "--porcelain"], cwd=root, text=True, encoding="utf-8"
         ).splitlines()
         if not line.endswith(".pedacito/") and ".pedacito/" not in line
     )
@@ -792,12 +792,12 @@ def test_fault_cancel_mid_swap_and_mid_child_zero_leaked_leases_or_worktrees(
     assert mgr_b.snapshot()["active_leases"] == []
     # Ephemeral worktree MUST be cleaned up (0 leaked worktrees!)
     assert seen_worktrees and not seen_worktrees[0].exists()
-    wt_list = subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=root, text=True)
+    wt_list = subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=root, text=True, encoding="utf-8")
     assert wt_list.count("worktree ") == 1
-    assert subprocess.check_output(["git", "diff", "--cached"], cwd=root, text=True) == staged_before
+    assert subprocess.check_output(["git", "diff", "--cached"], cwd=root, text=True, encoding="utf-8") == staged_before
     status_after = "\n".join(
         line for line in subprocess.check_output(
-            ["git", "status", "--porcelain"], cwd=root, text=True
+            ["git", "status", "--porcelain"], cwd=root, text=True, encoding="utf-8"
         ).splitlines()
         if not line.endswith(".pedacito/") and ".pedacito/" not in line
     )

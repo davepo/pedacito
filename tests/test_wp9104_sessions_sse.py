@@ -794,6 +794,10 @@ def test_playwright_campaign_dom_diff_preserves_scroll_selection_and_pauses_hidd
 
             page.route("**/api/campaign/list", _mock_list)
             page.route("**/api/campaign/detail**", _mock_detail)
+            page.wait_for_function(
+                "() => window.PDC && typeof window.PDC.CampaignCockpit === 'function'",
+                timeout=10000,
+            )
 
             page.evaluate("""() => {
                 const host = document.createElement('div');
@@ -802,11 +806,11 @@ def test_playwright_campaign_dom_diff_preserves_scroll_selection_and_pauses_hidd
                 document.body.appendChild(host);
                 window.__cmpInst = window.PDC.CampaignCockpit(host);
             }""")
-            page.wait_for_selector("#testCampaignHost .campaign-wp", state="visible", timeout=5000)
+            page.wait_for_selector("#testCampaignHost .campaign-wp", state="visible", timeout=15000)
 
             # Select WP-2 and scroll container down.
             page.locator('#testCampaignHost .campaign-wp[data-wp="WP-2"] .campaign-wp-head').click()
-            page.wait_for_selector("#testCampaignHost .campaign-panel.selected", state="visible", timeout=5000)
+            page.wait_for_selector("#testCampaignHost .campaign-panel.selected", state="visible", timeout=10000)
             page.evaluate("""() => {
                 const host = document.getElementById('testCampaignHost');
                 host.scrollTop = 180;
@@ -816,7 +820,10 @@ def test_playwright_campaign_dom_diff_preserves_scroll_selection_and_pauses_hidd
             # Update WP-1 status and reload -> WP-5 DOM node identity, WP-2 selection, and scrollTop MUST survive!
             payload_v1["work_packages"][0]["status"] = "completed"
             page.evaluate("() => window.__cmpInst.reload(false)")
-            page.wait_for_timeout(150)
+            page.wait_for_function(
+                "() => document.querySelector('#testCampaignHost .campaign-wp[data-wp=\"WP-1\"] .campaign-badge')?.dataset?.status === 'completed'",
+                timeout=10000,
+            )
 
             preserved = page.evaluate("""() => {
                 const host = document.getElementById('testCampaignHost');

@@ -273,6 +273,9 @@ def test_build_index_summarise_throttles_progress_and_suppresses_streams(tmp_pat
     monkeypatch.setattr(jobs.cli_mod, "_matcher", lambda a, r: None)
     monkeypatch.setattr(jobs, "Agent", lambda *a, **k: object())
     monkeypatch.setattr(jobs.STATE, "apply_index", lambda idx: None)
+    monkeypatch.setattr(jobs.STATE, "idx", None)
+    monkeypatch.setattr(jobs.STATE, "agent", None)
+    monkeypatch.setattr(jobs.STATE, "index_gen", 0)
     msgs: list[dict] = []
     updates: list[tuple] = []
     monkeypatch.setattr(
@@ -297,6 +300,7 @@ def test_build_index_summarise_throttles_progress_and_suppresses_streams(tmp_pat
 
     monkeypatch.setattr(jobs.index_mod, "build", fake_build)
     job = core.Job(99, "index", "test")
+    monkeypatch.setattr(jobs.STATE, "job", job)
     jobs.build_index(job, summarise=True)
     # 1 initial progress message + 1 final summary message (never 60 messages)
     assert len(msgs) == 2
@@ -314,8 +318,9 @@ def test_build_index_summarise_throttles_progress_and_suppresses_streams(tmp_pat
 def test_auto_route_pins_creative_and_queue_with_attachments(gui, tmp_path):  # noqa: F811
     ajs = _read("app.js")
     send_block = ajs[ajs.index("async function send("):ajs.index("// ---- review (staged diff)")]
-    assert "S.mode === 'auto-route'" in send_block
-    assert "S.mode === 'plan'" in send_block
+    assert "let effectiveMode = S.mode;" in send_block
+    assert "effectiveMode === 'auto-route'" in send_block
+    assert "effectiveMode === 'plan'" in send_block
 
     cjs = _read("views/chat.js")
     q_block = cjs[cjs.index("function queuePrompt()"):cjs.index("function editQueuedPrompt")]
@@ -624,8 +629,8 @@ def test_playwright_reset_project_layout_and_ui_controls(gui):  # noqa: F811
                             };
                         }"""
                     )
-                    assert mention_res["bare"] == {"query": "", "start": 0, "end": 1}
-                    assert mention_res["dotfile"] == {"query": ".gitignore", "start": 4, "end": 15}
+                    assert mention_res["bare"] == {"query": "", "start": 0, "end": 1, "quoted": False}
+                    assert mention_res["dotfile"] == {"query": ".gitignore", "start": 4, "end": 15, "quoted": False}
                     assert mention_res["email"] is None
                     assert mention_res["jpg"] == "image/jpeg"
                     assert mention_res["webp"] == "image/webp"

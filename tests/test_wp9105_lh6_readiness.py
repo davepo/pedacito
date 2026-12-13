@@ -10,7 +10,7 @@ import json
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,6 +24,7 @@ from pedacito.config import Config
 from pedacito.gui import core, jobs
 from pedacito.llm import LLMClient
 from pedacito.llm.transports import local as local_transport
+from pedacito.local_server import LocalHTTPServer
 
 
 # ------------------------------------------------------------------ fixtures
@@ -176,7 +177,7 @@ def _start_mock_server(state: dict):
                 return
             self._send_json(404, {"error": "not found"})
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LocalHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, f"http://127.0.0.1:{server.server_port}/v1"

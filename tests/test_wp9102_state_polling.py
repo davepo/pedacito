@@ -788,7 +788,7 @@ def test_import_gui_core_does_not_call_load_thread_records_synchronously():
     )
     res = subprocess.run(
         [sys.executable, "-c", code],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, encoding="utf-8", check=False,
     )
     assert res.returncode == 0, res.stderr
 

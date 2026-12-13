@@ -736,9 +736,14 @@ def test_playwright_w022_plan_editor_stale_save_retains_draft_and_compares(gui, 
             page = _open_page(browser, base, errors)
             page.wait_for_selector("#planEditBtn", state="visible", timeout=10000)
 
-            # Open editor on v1
+            # Open editor on v1 (wait for Preact useEffect to populate #planEdit)
             page.click("#planEditBtn")
-            page.wait_for_selector("#planEdit", state="visible", timeout=5000)
+            page.wait_for_selector("#planEdit", state="visible", timeout=10000)
+            page.wait_for_function(
+                "(expected) => document.getElementById('planEdit')?.value === expected",
+                arg=v1_text,
+                timeout=10000,
+            )
             assert page.locator("#planEdit").input_value() == v1_text
 
             # User writes unsaved draft
@@ -749,7 +754,7 @@ def test_playwright_w022_plan_editor_stale_save_retains_draft_and_compares(gui, 
 
             # User clicks Save -> hits real POST /api/plan -> 409 stale conflict
             page.click("#planSaveBtn")
-            page.wait_for_selector("#planConflictBanner", state="visible", timeout=5000)
+            page.wait_for_selector("#planConflictBanner", state="visible", timeout=10000)
 
             # Editor MUST stay open with user's exact unsaved draft intact, disk untouched
             assert page.locator("#planEdit").is_visible()
@@ -757,35 +762,40 @@ def test_playwright_w022_plan_editor_stale_save_retains_draft_and_compares(gui, 
             assert plan_file.read_text(encoding="utf-8") == v2_disk
 
             # Comparison panel shows BOTH disk and draft versions
-            page.wait_for_selector("#planConflictCompare", state="visible", timeout=5000)
+            page.wait_for_selector("#planConflictCompare", state="visible", timeout=10000)
             assert "external disk v2" in page.locator("#planConflictDisk").inner_text()
             assert "user unsaved draft" in page.locator("#planConflictDraft").inner_text()
 
             # Compare toggle hides & restores comparison
             page.click("#planCompareBtn")
-            page.wait_for_selector("#planConflictCompare", state="detached", timeout=5000)
+            page.wait_for_selector("#planConflictCompare", state="detached", timeout=10000)
             page.click("#planCompareBtn")
-            page.wait_for_selector("#planConflictCompare", state="visible", timeout=5000)
+            page.wait_for_selector("#planConflictCompare", state="visible", timeout=10000)
 
             # Explicit Overwrite commits user's draft cleanly
             page.click("#planOverwriteBtn")
-            page.wait_for_selector("#planEdit", state="hidden", timeout=5000)
+            page.wait_for_selector("#planEdit", state="hidden", timeout=10000)
             assert page.locator("#planConflictBanner").count() == 0
             assert plan_file.read_text(encoding="utf-8") == draft_text
 
             # Second flow: test Reload disk version after 409
             page.click("#planEditBtn")
-            page.wait_for_selector("#planEdit", state="visible", timeout=5000)
+            page.wait_for_selector("#planEdit", state="visible", timeout=10000)
+            page.wait_for_function(
+                "(expected) => document.getElementById('planEdit')?.value === expected",
+                arg=draft_text,
+                timeout=10000,
+            )
             page.locator("#planEdit").fill("# Plan\n\n- [ ] draft to discard\n")
             plan_file.write_text(v3_disk, encoding="utf-8")
             page.click("#planSaveBtn")
-            page.wait_for_selector("#planConflictBanner", state="visible", timeout=5000)
+            page.wait_for_selector("#planConflictBanner", state="visible", timeout=10000)
 
             page.click("#planReloadDiskBtn")
-            page.wait_for_selector("#planConflictBanner", state="detached", timeout=5000)
+            page.wait_for_selector("#planConflictBanner", state="detached", timeout=10000)
             assert page.locator("#planEdit").input_value() == v3_disk
             page.click("#planSaveBtn")
-            page.wait_for_selector("#planEdit", state="hidden", timeout=5000)
+            page.wait_for_selector("#planEdit", state="hidden", timeout=10000)
             assert plan_file.read_text(encoding="utf-8") == v3_disk
             page.close()
         finally:

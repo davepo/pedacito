@@ -304,7 +304,7 @@ def test_refresh_aborts_on_cancel(monkeypatch, tmp_path):
     cfg = SimpleNamespace(_cancel_event=threading.Event())
     cfg._cancel_event.set()
     root = tmp_path
-    (root / "a.py").write_text("x = 1\n")
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
     idx = index_mod.Index(root, [])
     idx.cancel_event = cfg._cancel_event
     idx.stale = lambda: (["a.py"], [])

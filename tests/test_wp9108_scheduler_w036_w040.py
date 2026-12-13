@@ -142,7 +142,7 @@ def test_record_occurrence_persists_a_structured_outcome(tmp_path, monkeypatch):
     scheduler.record_occurrence("s", due, {
         "event": "busy", "ok": False, "cost_usd": 0.0,
         "patch": "/tmp/x.diff", "error": "held"})
-    rec = json.loads(scheduler._occurrence_path("s", due).read_text("utf-8"))
+    rec = json.loads(scheduler._occurrence_path("s", due).read_text(encoding="utf-8"))
     assert rec["event"] == "busy"
     assert rec["state"] == "busy"
     assert rec["patch"] == "/tmp/x.diff"

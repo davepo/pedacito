@@ -676,7 +676,7 @@ def test_js_sdk_env_var_restart_and_forward_minor_compat(tmp_path):
     sdk_test = REPO_ROOT / "sdks" / "js" / "test" / "conformance.test.mjs"
     conf = subprocess.run(
         [node, "--test", str(sdk_test)],
-        cwd=str(REPO_ROOT), capture_output=True, text=True,
+        cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8",
     )
     assert conf.returncode == 0, conf.stdout + conf.stderr
 
@@ -734,6 +734,6 @@ await client.close();
 """
     proc = subprocess.run(
         [node, "--input-type=module", "-e", js_script],
-        cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20,
+        cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8", timeout=20,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
