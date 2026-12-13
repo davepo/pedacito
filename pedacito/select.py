@@ -64,7 +64,7 @@ DEFAULT_IGNORE = [
     "Library/", "Temp/", "Obj/", "Intermediate/", "Saved/",
     "DerivedDataCache/", "Binaries/", ".godot/",
     # pytest's per-run temp tree (BUG-009): never index or checkpoint it.
-    "pytest-of-*/",
+    "pytest-of-*/", ".pytest_tmp*/",
     # Pedacito's own files.
     ".pedacito.toml", "pedacito.toml", ".pedacitoignore",
     "*.pyc", "*.pyo", "*.so", "*.bak", ".DS_Store",

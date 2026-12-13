@@ -275,19 +275,20 @@ def test_app_css_theme_aware_button_contrast_and_high_contrast_guards():
     assert len(css.splitlines()) < 1000
 
     # Theme-aware color-mix contrast rules on button, hover, ghost, primary, danger
-    assert "background: color-mix(in srgb, var(--text) 7%, var(--surface-alt));" in css
-    assert "border-color: color-mix(in srgb, var(--text) 20%, var(--border));" in css
+    assert "background: color-mix(in srgb, var(--text) 14%, var(--surface-alt));" in css
+    assert "border-color: color-mix(in srgb, var(--text) 30%, var(--border));" in css
     assert "button:hover:not(:disabled)" in css
-    assert "background: color-mix(in srgb, var(--text) 13%, var(--surface-alt));" in css
-    assert "border-color: color-mix(in srgb, var(--accent) 48%, var(--border));" in css
+    assert "background: color-mix(in srgb, var(--text) 21%, var(--surface-alt));" in css
+    assert "border-color: color-mix(in srgb, var(--accent) 60%, var(--border));" in css
     assert "button:active:not(:disabled)" in css
     assert "@media (prefers-reduced-motion: no-preference)" in css
 
-    # Ghost, primary, danger button lift & hover rules
-    assert "background: color-mix(in srgb, var(--text) 4%, transparent);" in css
+    # Ghost, primary, danger button lift & hover rules + interactive chips
+    assert "background: color-mix(in srgb, var(--text) 9%, var(--surface-alt));" in css
     assert "button.ghost:hover:not(:disabled)" in css
     assert "button.primary:hover:not(:disabled)" in css
     assert "button.danger:hover:not(:disabled)" in css
+    assert "#subagentsChip" in css
 
     # Specialized borderless / tab buttons stay free of box-shadow chrome
     for sel in (

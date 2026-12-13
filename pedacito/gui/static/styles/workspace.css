@@ -295,8 +295,17 @@
 .panel-head .ws-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 1180px) { .panel-head .ws-sub { display: none; } }
 #wsTabs { display: flex; gap: 2px; flex: none; }
-#wsTabs button { border: 1px solid var(--border); border-radius: 6px; padding: 2px 10px;
-  font-size: 11.5px; background: var(--surface); color: var(--muted); }
+#wsTabs button {
+  border: 1px solid color-mix(in srgb, var(--text) 22%, var(--border));
+  border-radius: 6px; padding: 2px 10px; font-size: 11.5px;
+  background: color-mix(in srgb, var(--text) 8%, var(--surface));
+  color: color-mix(in srgb, var(--text) 82%, var(--muted));
+}
+#wsTabs button:hover:not(.on) {
+  background: color-mix(in srgb, var(--text) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
+  color: var(--text);
+}
 #wsTabs button.on { color: var(--accent); font-weight: 700; background: var(--accent-soft);
   border-color: var(--accent); }
 .ws-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
