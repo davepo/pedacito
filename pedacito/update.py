@@ -478,9 +478,13 @@ def run_upgrade(argv: list[str], on_line=None, timeout: float | None = None,
             emit(item.rstrip("\n"))
         try:
             # stdout is at EOF, so the child is exiting; a short grace wait only.
-            return proc.wait(timeout=5.0)
+            rc = proc.wait(timeout=5.0)
+            if rc != 0:
+                emit(failed_upgrade_summary(rc, " ".join(str(a) for a in argv)))
+            return rc
         except subprocess.TimeoutExpired:
             _stop_and_wait(group=isolated)
+            emit(failed_upgrade_summary(1, " ".join(str(a) for a in argv)))
             return 1
     finally:
         if proc.stdout is not None:
