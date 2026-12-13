@@ -115,6 +115,24 @@ def _require_repo(root) -> Path:
 
 # --- status --------------------------------------------------------------------
 
+def _parse_branch_header(header: str) -> str:
+    """Extract the branch name from a `git status -b` header line.
+
+    Returns ``""`` for detached HEAD (`HEAD`, `HEAD (no branch)`), and strips
+    `No commits yet on ` / `Initial commit on ` for unborn branches.
+    """
+    head = str(header or "").strip()
+    if not head:
+        return ""
+    if head.startswith("No commits yet on "):
+        return head[len("No commits yet on "):].strip()
+    if head.startswith("Initial commit on "):
+        return head[len("Initial commit on "):].strip()
+    if head == "HEAD" or head.startswith("HEAD "):
+        return ""
+    return head.split("...")[0].split(" ")[0]
+
+
 def _parse_status(text: str) -> dict:
     branch = ""
     staged: list[str] = []
@@ -123,11 +141,7 @@ def _parse_status(text: str) -> dict:
     conflicts: list[str] = []
     for line in text.splitlines():
         if line.startswith("## "):
-            head = line[3:].strip()
-            if head.startswith("No commits yet on "):
-                branch = head[len("No commits yet on "):].strip()
-            elif head:
-                branch = head.split("...")[0].split(" ")[0]
+            branch = _parse_branch_header(line[3:])
             continue
         if len(line) < 3:
             continue
@@ -571,6 +585,31 @@ def draft_commit_message(root, client=None, cfg=None) -> str:
 
 # --- commits and branches ------------------------------------------------------
 
+_CONFLICT_MARKER_RE = re.compile(
+    r"^(?:<{7}(?:$|\s+(?!SEARCH\b).*)|>{7}(?:$|\s+(?!REPLACE\b).*))")
+
+
+def _find_staged_conflict_markers(root: Path) -> list[tuple[str, int, str]]:
+    """Return [(path, line_no, marker_line)] for leftover merge conflict markers
+    in staged files (ignoring Pedacito's `<<<<<<< SEARCH` / `>>>>>>> REPLACE`
+    edit-protocol tokens)."""
+    hits: list[tuple[str, int, str]] = []
+    for rel in _staged_paths(root):
+        proc = _git(root, "show", f":{rel}")
+        if proc.returncode != 0:
+            continue
+        content = proc.stdout or ""
+        if "\x00" in content:
+            continue
+        for lineno, raw_line in enumerate(content.splitlines(), 1):
+            line = raw_line.rstrip("\r\n")
+            if _CONFLICT_MARKER_RE.match(line):
+                hits.append((rel, lineno, line[:80]))
+                if len(hits) >= 10:
+                    return hits
+    return hits
+
+
 def create_commit(root, message, *, stage_all: bool = False,
                   allow_secrets: bool = False) -> dict:
     """Commit locally after a secret pre-flight; never pushes."""
@@ -583,6 +622,14 @@ def create_commit(root, message, *, stage_all: bool = False,
     staged_artifacts = find_pedacito_artifacts(_staged_paths(resolved))
     if staged_artifacts:
         raise _artifact_refusal(staged_artifacts, "commit")
+    conflict_hits = _find_staged_conflict_markers(resolved)
+    if conflict_hits:
+        listed = ", ".join(f"{rel}:{ln}" for rel, ln, _ in conflict_hits[:5])
+        more = f" (+{len(conflict_hits) - 5} more)" if len(conflict_hits) > 5 else ""
+        raise GitOpsError(
+            f"refusing to commit: staged file(s) contain leftover merge "
+            f"conflict markers ({listed}{more}). Resolve all conflicts before "
+            f"committing.")
     findings = scan_staged_secrets(resolved)
     if findings and not allow_secrets:
         raise _secret_refusal(findings, "commit")

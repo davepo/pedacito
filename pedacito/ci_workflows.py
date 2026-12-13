@@ -337,10 +337,23 @@ def run_issue_to_pr(
 # --- PR review --------------------------------------------------------------
 
 def _deterministic_review(files: list[str], added: int, removed: int,
-                          findings: list) -> str:
+                          findings: list, *, diff_truncated: bool = False,
+                          full_diff_chars: int = 0,
+                          omitted_files: list[str] | None = None) -> str:
     lines = ["## Pedacito review (automated, redacted)", "",
              f"- Files changed: {len(files)}",
              f"- Lines added/removed: +{added} / -{removed}"]
+    if diff_truncated:
+        omitted = list(omitted_files or [])
+        scope_note = (
+            "omitted/partial review scope: "
+            + ", ".join(f"`{name}`" for name in omitted[:40])
+            if omitted else "some diff hunks were omitted from review context"
+        )
+        lines.append(
+            f"- Note: diff truncated to {_MAX_CONTEXT:,} chars "
+            f"(full diff {full_diff_chars:,} chars); {scope_note}"
+        )
     risky = [name for name in files
              if name.startswith((".github/", "docs/"))]
     if risky:
@@ -359,6 +372,58 @@ def _deterministic_review(files: list[str], added: int, removed: int,
         lines.extend(["", "### Files", ""])
         lines.extend(f"- `{name}`" for name in files[:40])
     return "\n".join(lines)[:20000]
+
+
+def _split_diff_by_file(diff: str) -> dict[str, str]:
+    """Map changed file path -> full diff block from unified git diff."""
+    blocks: dict[str, str] = {}
+    current_lines: list[str] = []
+    current_files: list[str] = []
+
+    def _flush():
+        if not current_lines:
+            return
+        text = "".join(current_lines)
+        for path in current_files:
+            blocks[path] = text
+
+    for line in str(diff or "").splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            _flush()
+            current_lines = [line]
+            current_files = []
+            m = re.match(r"^diff --git a/.+? b/(.+)$", line.rstrip("\r\n"))
+            if m:
+                current_files.append(m.group(1).strip())
+            continue
+        current_lines.append(line)
+        if line.startswith("+++ b/"):
+            name = line[len("+++ b/"):].strip()
+            if name and name != "/dev/null" and name not in current_files:
+                current_files.append(name)
+        elif line.startswith("rename to "):
+            name = line[len("rename to "):].strip()
+            if name and name not in current_files:
+                current_files.append(name)
+    _flush()
+    return blocks
+
+
+def _omitted_scope(redacted_full: str, safe_diff: str,
+                   all_files: list[str]) -> list[str]:
+    """Files whose diff block was omitted or only partially kept in `safe_diff`."""
+    if len(redacted_full) <= _MAX_CONTEXT:
+        return []
+    blocks = _split_diff_by_file(redacted_full)
+    omitted: list[str] = []
+    for name in all_files:
+        block = blocks.get(name, "")
+        if block:
+            if block not in safe_diff:
+                omitted.append(name)
+        elif f"+++ b/{name}" not in safe_diff and f"rename to {name}" not in safe_diff:
+            omitted.append(name)
+    return omitted
 
 
 def _diff_stats(diff: str) -> tuple[list[str], int, int]:
@@ -406,9 +471,17 @@ def run_review_pr(
     reader = diff_reader or _gh_pr_diff
     diff = reader(root, pr_ref, base_ref)
     findings = security.scan_text_for_secrets(diff, "<pull request diff>")
-    safe_diff = _bounded(_redacted(diff, root))
-    files, added, removed = _diff_stats(safe_diff)
-    body = _deterministic_review(files, added, removed, findings)
+    redacted_full = _redacted(diff, root)
+    files, added, removed = _diff_stats(redacted_full)
+    safe_diff = _bounded(redacted_full)
+    diff_truncated = len(redacted_full) > _MAX_CONTEXT
+    omitted_files = _omitted_scope(redacted_full, safe_diff, files)
+    body = _deterministic_review(
+        files, added, removed, findings,
+        diff_truncated=diff_truncated,
+        full_diff_chars=len(redacted_full),
+        omitted_files=omitted_files,
+    )
     model_reply = ""
     if not no_model and runner is not None:
         prompt = (
@@ -452,6 +525,8 @@ def run_review_pr(
         "files": files,
         "added": added,
         "removed": removed,
+        "diff_truncated": diff_truncated,
+        "omitted_files": omitted_files,
         "secret_findings": [finding.to_dict() for finding in findings],
         "body": body,
         "posted": bool(posted),

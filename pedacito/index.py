@@ -120,14 +120,15 @@ def _cwd_has_files(d: Path) -> bool:
 def infer_root(paths: list[str]) -> Path:
     """Project root when --root wasn't given.
 
-    A path that lives inside the current working directory walks upward to the
-    nearest enclosing project root (a folder carrying `.git`, `.pedacito`,
-    `.pedacito.toml`, `pyproject.toml`, `package.json`, `Cargo.toml` or
-    `go.mod`) -- so `pedacito ask tests/test_bookmarks.py` anchors at the repo
-    root instead of re-rooting the project at `tests/` (BUG-007). With no
-    marker anywhere (a standalone file in a temp dir), the old common-ancestor
-    rule still applies, and a path OUTSIDE the CWD keeps that rule too, so
-    `pedacito ask ~/code/anki` still uses that project, not the caller's CWD.
+    Every path (whether inside the current working directory or an external
+    repository subpath) walks upward past ``cwd`` to the nearest enclosing
+    project root (a folder carrying ``.git``, ``.pedacito``,
+    ``.pedacito.toml``, ``.pedacitoignore``, ``pyproject.toml``,
+    ``package.json``, ``Cargo.toml`` or ``go.mod``) -- preventing duplicate
+    ``.pedacito/`` state folders inside subdirectories. With no marker
+    anywhere up the tree, a markerless ``cwd`` with regular files anchors at
+    ``cwd`` for in-cwd paths, while standalone paths keep the
+    common-ancestor / single-path-parent rule.
     """
     if isinstance(paths, str):
         # A command whose positional is optional (`rpc`) hands one string;
@@ -135,7 +136,7 @@ def infer_root(paths: list[str]) -> Path:
         paths = [paths]
     resolved = []
     for p in paths:
-        q = Path(p).resolve()
+        q = Path(p).expanduser().resolve()
         resolved.append(q if q.is_dir() else q.parent)
     if not resolved:
         return Path.cwd().resolve()
@@ -149,34 +150,42 @@ def infer_root(paths: list[str]) -> Path:
         except ValueError:
             return False
 
-    # Every given path inside the CWD shares the CWD's enclosing project root:
-    # walk up from each one to the nearest marker, then use the deepest such
-    # root (the one closest to the paths, never shallower than the CWD itself).
-    if all(_inside_cwd(r) for r in resolved):
-        candidates: list[Path] = []
-        for r in resolved:
-            cur = r
-            while True:
-                if _has_project_marker(cur):
-                    candidates.append(cur)
-                    break
-                if cur == cwd:
-                    break
-                nxt = cur.parent
-                if nxt == cur:
-                    break
-                cur = nxt
-        if candidates:
-            # The deepest marker is the tightest enclosing project.
-            return max(candidates, key=lambda c: len(c.parts))
-        # No marker anywhere up to the CWD. If the CWD itself looks like a
-        # project (it has source files at the top level, even without a
-        # recognised marker), anchor there -- `pdc ask tests/foo.py` from a
-        # markerless project root must not re-root at `tests/`. Otherwise (a
-        # standalone file in an empty temp dir) fall through to the original
-        # common-ancestor / single-path-parent rule below.
-        if _cwd_has_files(cwd):
-            return cwd
+    # Walk upward from each path (past cwd, including external repo subpaths)
+    # to the nearest enclosing project root marker, never climbing into
+    # filesystem/home/shared-temp roots (e.g. `/`, `~`, `/tmp`) which can
+    # carry stray `.pedacito` folders from unrelated runs.
+    import tempfile
+    stop_ancestors = {Path("/")}
+    for base in (Path.home(), Path(tempfile.gettempdir()), Path("/tmp"), Path("/var/tmp")):
+        try:
+            stop_ancestors.add(base.resolve())
+        except OSError:
+            pass
+
+    candidates: list[Path] = []
+    for r in resolved:
+        cur = r
+        while True:
+            if cur in stop_ancestors:
+                break
+            if _has_project_marker(cur):
+                candidates.append(cur)
+                break
+            nxt = cur.parent
+            if nxt == cur:
+                break
+            cur = nxt
+    if candidates:
+        # The deepest marker is the tightest enclosing project.
+        return max(candidates, key=lambda c: len(c.parts))
+
+    # No marker anywhere up the tree. If every path is inside CWD and CWD
+    # itself looks like a markerless project (has source files at top level),
+    # anchor there -- `pdc ask tests/foo.py` from a markerless project root
+    # must not re-root at `tests/`. Otherwise (a standalone file in an empty
+    # temp dir) fall through to the common-ancestor / single-path-parent rule.
+    if all(_inside_cwd(r) for r in resolved) and _cwd_has_files(cwd):
+        return cwd
 
     if len(resolved) == 1:
         return resolved[0]

@@ -3,14 +3,18 @@
 
 from __future__ import annotations
 
+import json
+import os
+import re
 import sys
 import time
+import tomllib
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 
-from .common import *  # noqa: F401, F403
+from .. import i18n
 from . import registry as _registry
-from ..llm.errors import RateLimitPausedError
 
 
 def _rate_limit_banner(e) -> str:
@@ -67,6 +71,22 @@ def _interleaved_ask(cfg) -> bool:
         return False
 
 
+def _read_piped_stdin() -> str:
+    """Read piped stdin safely (returns '' on TTY, closed stdin, or capture IO)."""
+    stdin = sys.stdin
+    if stdin is None or getattr(stdin, "closed", False):
+        return ""
+    try:
+        if stdin.isatty():
+            return ""
+    except (AttributeError, OSError, ValueError):
+        return ""
+    try:
+        return str(stdin.read() or "").strip()
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
 def _resolve_ask_task(args):
     """Fill ``args.task`` from a positional prompt, ``--task-file`` or stdin.
 
@@ -76,7 +96,7 @@ def _resolve_ask_task(args):
     WP-9014 (CLI-04): `pdc ask "fix the bug"` used to treat the prompt as a
     path and exit 2, and `echo "fix the bug" | pdc ask` ignored stdin. A
     single positional that does not exist on disk is the task; otherwise a
-    piped stdin is read when no `-t`/`--task-file` was given.
+    piped stdin is read and preserved alongside any prompt arg (WP-9108 / W031).
     """
     task = str(getattr(args, "task", "") or "").strip()
     path = getattr(args, "task_file", None)
@@ -87,39 +107,57 @@ def _resolve_ask_task(args):
         paths = list(paths or [])
         if len(paths) == 1:
             candidate = str(paths[0]).strip()
-            if candidate and not Path(candidate).expanduser().exists():
+            root_arg = getattr(args, "root", None)
+            cand_path = Path(candidate).expanduser() if candidate else Path(".")
+            exists_on_disk = cand_path.exists() or (
+                bool(root_arg)
+                and not cand_path.is_absolute()
+                and (Path(root_arg).expanduser() / cand_path).exists()
+            )
+            if candidate and not exists_on_disk:
                 task = candidate
-                root_arg = getattr(args, "root", None)
                 args.paths = ([str(Path(root_arg).expanduser().resolve())]
                               if root_arg else ["."])
-        if not task and not sys.stdin.isatty():
-            try:
-                task = sys.stdin.read().strip()
-            except OSError:
-                task = ""
-    if task:
-        args.task = task
-        return None
     if not path:
-        print("ERROR: `ask` needs a task: pass -t TEXT, --task-file PATH, a "
-              "positional prompt, or pipe the prompt on stdin.",
-              file=sys.stderr)
+        piped = _read_piped_stdin()
+        if piped:
+            task = f"{task}\n\n{piped}" if task else piped
+        if task:
+            args.task = task
+            return None
+        msg = ("ERROR: `ask` needs a task: pass -t TEXT, --task-file PATH, a "
+               "positional prompt, or pipe the prompt on stdin.")
+        args._ask_task_error = msg
+        print(msg, file=sys.stderr)
         return 2
     try:
         if str(path) == "-":
-            text = sys.stdin.read()
+            if sys.stdin is None or getattr(sys.stdin, "closed", False):
+                text = ""
+            else:
+                text = sys.stdin.read()
         else:
             text = Path(path).expanduser().read_text(encoding="utf-8")
-    except OSError as exc:
-        print(f"ERROR: cannot read --task-file {path}: {exc}", file=sys.stderr)
+    except (OSError, ValueError, AttributeError) as exc:
+        msg = f"ERROR: cannot read --task-file {path}: {exc}"
+        args._ask_task_error = msg
+        print(msg, file=sys.stderr)
         return 2
     except UnicodeDecodeError as exc:
-        print(f"ERROR: --task-file {path} is not UTF-8: {exc}", file=sys.stderr)
+        msg = f"ERROR: --task-file {path} is not UTF-8: {exc}"
+        args._ask_task_error = msg
+        print(msg, file=sys.stderr)
         return 2
     text = text.strip()
     if not text:
-        print(f"ERROR: --task-file {path} is empty.", file=sys.stderr)
+        msg = f"ERROR: --task-file {path} is empty."
+        args._ask_task_error = msg
+        print(msg, file=sys.stderr)
         return 2
+    if str(path) != "-":
+        piped = _read_piped_stdin()
+        if piped:
+            text = f"{text}\n\n{piped}"
     args.task = text
     return None
 
@@ -413,16 +451,220 @@ def _close_session_mirror(locals_ref) -> None:
         pass
 
 
+def _configure_stdio_light() -> None:
+    """Make stdout/stderr UTF-8 with replacement without pulling runtime deps."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+def _user_config_path_light() -> Path:
+    """Resolve USER_CONFIG without eagerly importing pedacito.config.loader."""
+    cli_mod = sys.modules.get("pedacito.cli")
+    if cli_mod is not None and "USER_CONFIG" in vars(cli_mod):
+        return Path(vars(cli_mod)["USER_CONFIG"])
+    cfg_mod = sys.modules.get("pedacito.config")
+    if cfg_mod is not None and hasattr(cfg_mod, "USER_CONFIG"):
+        return Path(cfg_mod.USER_CONFIG)
+    from ..config import paths as _cfg_paths
+    return Path(_cfg_paths.USER_CONFIG)
+
+
+def _preparse_lang_light(argv=None) -> str:
+    """Resolve CLI language lightly (no full config load) before build_parser()."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    cli_lang = None
+    i = 0
+    while i < len(raw_argv):
+        tok = str(raw_argv[i])
+        if tok == "--lang" and i + 1 < len(raw_argv):
+            cli_lang = raw_argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--lang="):
+            cli_lang = tok.split("=", 1)[1]
+        i += 1
+    cfg_stub = None
+    if cli_lang is None and not os.environ.get("PEDACITO_LANG") \
+            and not os.environ.get("PEDACITO_LANGUAGE"):
+        try:
+            user_cfg = _user_config_path_light()
+            if user_cfg.is_file():
+                data = tomllib.loads(user_cfg.read_text(encoding="utf-8-sig"))
+                if isinstance(data, dict):
+                    raw_lang = data.get("language")
+                    if not raw_lang and isinstance(data.get("universal"), dict):
+                        raw_lang = data["universal"].get("language")
+                    if isinstance(raw_lang, str) and raw_lang.strip():
+                        cfg_stub = SimpleNamespace(language=raw_lang.strip())
+        except Exception:
+            cfg_stub = None
+    lang = i18n.detect_lang(cli_lang, cfg=cfg_stub)
+    i18n.set_current_lang(lang)
+    return lang
+
+
+def _default_codemod_action_light(argv: list[str]) -> list[str]:
+    """Insert `preview` when the codemod action is omitted (stdlib-only)."""
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token in ("--lang", "--config", "--profile"):
+            i += 2
+            continue
+        if token.startswith(("--lang=", "--config=", "--profile=")):
+            i += 1
+            continue
+        if token in ("--attach-daemon", "--safe-mode", "-h", "--help"):
+            i += 1
+            continue
+        break
+    if i >= len(argv) or argv[i] != "codemod":
+        return argv
+    if i + 1 < len(argv):
+        nxt = argv[i + 1]
+        if nxt not in ("list", "preview", "apply") and not nxt.startswith("-"):
+            return [*argv[:i + 1], "preview", *argv[i + 1:]]
+    return argv
+
+
+_WAIT_LOCK_NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
+_WAIT_LOCK_VALUE_FLAGS = frozenset({
+    "--lang", "--config", "--profile", "-t", "--task", "--task-file",
+    "--model", "--url", "--root", "--verify", "--verify-cmd", "--plan",
+    "--spec", "--role", "--exclude", "--include", "--ext", "--replay",
+    "--image", "--worktree", "--worktree-branch", "--channels",
+    "--allow-tool", "--persona", "--persona-pack", "--agent-role",
+    "--execution-mode", "--sandbox-mode", "--steps", "--max-tokens-budget",
+    "--max-cost", "--max-minutes", "--max-tasks", "--repair", "--tps",
+    "--tier", "--width", "--height", "--resume", "--question", "-q",
+    "--out", "-o", "--run", "--compare", "--var", "--format", "--fmt",
+    "--session", "--limit", "--search", "--file", "--base", "--branch",
+    "--pr", "--run-id", "--log", "--title", "--body", "--interval",
+    "--max-cycles", "--scope", "--from-pr", "--target-branch",
+    "--archive-days", "--tool-days", "--scratch-days", "--state-dir",
+    "--project", "--port", "--message", "-m", "--condition", "-c",
+    "--max-iterations", "--mode", "--permission-timeout", "--events",
+    "--effort", "--think", "--permission-mode", "--approval-policy",
+})
+
+
+def _extract_wait_lock_flag(argv: list[str]) -> tuple[list[str], float | None, str]:
+    """Strip ``--wait-lock [SECONDS]`` before argparse without modifying specs."""
+    import math
+    out: list[str] = []
+    timeout: float | None = None
+    i = 0
+    after_double_dash = False
+    while i < len(argv):
+        tok = str(argv[i])
+        if tok == "--":
+            after_double_dash = True
+            out.append(tok)
+            i += 1
+            continue
+        if not after_double_dash:
+            if tok in _WAIT_LOCK_VALUE_FLAGS and i + 1 < len(argv):
+                out.append(tok)
+                out.append(str(argv[i + 1]))
+                i += 2
+                continue
+            if tok == "--wait-lock":
+                val = 60.0
+                if i + 1 < len(argv) and _WAIT_LOCK_NUM_RE.match(str(argv[i + 1])):
+                    try:
+                        val = float(argv[i + 1])
+                    except ValueError:
+                        return argv, None, f"ERROR: invalid --wait-lock timeout: {argv[i + 1]!r}"
+                    if not math.isfinite(val) or val < 0:
+                        return argv, None, f"ERROR: --wait-lock must be >= 0, got {argv[i + 1]!r}"
+                    i += 2
+                else:
+                    i += 1
+                timeout = val
+                continue
+            if tok.startswith("--wait-lock="):
+                raw = tok.split("=", 1)[1]
+                try:
+                    val = float(raw)
+                except ValueError:
+                    return argv, None, f"ERROR: invalid --wait-lock timeout: {raw!r}"
+                if not math.isfinite(val) or val < 0:
+                    return argv, None, f"ERROR: --wait-lock must be >= 0, got {raw!r}"
+                timeout = val
+                i += 1
+                continue
+        out.append(tok)
+        i += 1
+    return out, timeout, ""
+
+
+def _silence_broken_pipe(stdout_stream, stderr_stream) -> None:
+    """Redirect OS pipe fds to devnull so Python exit flush prints no traceback."""
+    for stream in (stdout_stream, stderr_stream):
+        if stream is None:
+            continue
+        try:
+            fd = stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            continue
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(devnull, fd)
+            finally:
+                os.close(devnull)
+        except OSError:
+            pass
+    try:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _redact_cli_text(text: str, cfg=None) -> str:
+    """Best-effort secret redaction for CLI error/reply payloads."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    try:
+        if "loop" in globals():
+            return loop.safe_text(raw, cfg)
+    except Exception:
+        pass
+    try:
+        from .. import safety as _safety
+        return _safety.redact(raw)
+    except Exception:
+        return raw
+
+
 def main(argv=None) -> int:
     """Parse arguments and dispatch to the subcommand; returns the exit code."""
-    _load_runtime()
     real_stdout = sys.stdout
+    real_stderr = sys.stderr
+    broken_pipe = False
     try:
         return _main(argv)
+    except BrokenPipeError:
+        broken_pipe = True
+        _silence_broken_pipe(real_stdout, real_stderr)
+        return 0
+    except KeyboardInterrupt:
+        try:
+            print("\nCancelled.", file=sys.stderr)
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        return 130
     finally:
-        sys.stdout = real_stdout
-        while _LOCKED:
-            workspace.release_lock(_LOCKED.pop())
+        if not broken_pipe:
+            sys.stdout = real_stdout
+        if _RUNTIME is not None:
+            locked = globals().get("_LOCKED")
+            while locked:
+                workspace.release_lock(locked.pop())
 
 
 # ---------------------------------------------------------------------------
@@ -515,10 +757,14 @@ class _CliTtyBroker:
             if pattern:
                 opts += f" / [p] project ({pattern})"
             opts += " / [n] deny"
+        if (sys.stdin is None or getattr(sys.stdin, "closed", False)):
+            return False, (f"{security.DENIED_MESSAGE} "
+                           f"(missing interactive capability: stdin is closed for {category})")
         try:
             raw = input(f"  Approve? {opts}: ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            raw = "n"
+        except (EOFError, KeyboardInterrupt, OSError, ValueError, RuntimeError):
+            return False, (f"{security.DENIED_MESSAGE} "
+                           f"(missing interactive capability: stdin unavailable for {category})")
         first = (raw.split() or ["n"])[0]
         if first in ("y", "yes", "once"):
             first = "y"
@@ -618,7 +864,13 @@ def _install_tty_broker(args, cfg) -> None:
         return
     if args.cmd not in ("ask", "chat", "auto"):
         return
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if (sys.stdin is None or sys.stdout is None
+            or getattr(sys.stdin, "closed", False)):
+        return
+    try:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return
+    except (AttributeError, OSError, ValueError):
         return
     if bool(getattr(cfg, "safe_mode", False)):
         return
@@ -646,14 +898,29 @@ def _restore_tty_broker() -> None:
 
 
 def _main(argv=None) -> int:
-    _load_runtime()
-    _configure_stdio()
-    active_lang = _preparse_lang(argv)
+    _configure_stdio_light()
+    active_lang = _preparse_lang_light(argv)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    from .parser import _normalize_package_alias
+    from .parser import _normalize_package_alias, build_parser
     raw_argv = _normalize_package_alias(raw_argv)
+    raw_argv, wait_lock_timeout, wait_lock_err = _extract_wait_lock_flag(raw_argv)
+    if wait_lock_err and not any(t in ("-h", "--help", "--version") for t in raw_argv):
+        print(wait_lock_err, file=sys.stderr)
+        return 2
     args = build_parser(lang=active_lang).parse_args(
-        _default_codemod_action(raw_argv))
+        _default_codemod_action_light(raw_argv))
+    if wait_lock_timeout is not None:
+        args.wait_lock = wait_lock_timeout
+    # `pedacito rpc --describe` is a pure protocol-introspection command: no
+    # runtime, model, config or index is needed (and none must be touched).
+    if args.cmd == "rpc" and getattr(args, "describe", False):
+        from .. import rpc as rpc_mod
+        print(json.dumps(rpc_mod.describe(), indent=2))
+        return 0
+
+    _load_runtime()
+    from ..llm.errors import RateLimitPausedError
+
     if getattr(args, "lang", None):
         i18n.set_current_lang(args.lang)
     # `pdc doctor` is the documented alias of `pdc config --doctor`: map it
@@ -700,6 +967,33 @@ def _main(argv=None) -> int:
     # human line (indexing, progress, diffs, warnings) at stderr from the
     # start, reusing the same redirect the --jsonl path uses further down.
     json_stdout = sys.stdout
+    ask_json_emitted = False
+
+    def _emit_ask_json_early_error(error_msg: str, code: int, cfg_obj=None) -> int:
+        nonlocal ask_json_emitted
+        if not ask_json or ask_json_emitted:
+            return code
+        ask_json_emitted = True
+        try:
+            clean_err = _redact_cli_text(error_msg, cfg_obj)
+            summary = {}
+            try:
+                summary = events_mod.end_run()
+            except Exception:
+                summary = {}
+            payload = _ask_json_report(
+                cfg_obj, summary, ok=False, files_changed=[], diff="",
+                verify_passed=None, tests_status="not_run")
+            if clean_err:
+                payload["error"] = clean_err
+            json_stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            json_stdout.flush()
+        except BrokenPipeError:
+            raise
+        except Exception:
+            pass
+        return code
+
     if ask_json:
         # BUG-15: only an EXPLICIT --review is a conflict worth naming; the
         # `--json` contract already implies --no-review, and the config's
@@ -718,6 +1012,30 @@ def _main(argv=None) -> int:
     if getattr(args, "cmd", "") == "goal" and getattr(args, "json", False):
         args._json_stdout = sys.stdout
         sys.stdout = sys.stderr
+
+    # WP-9108: Resolve ask task & piped stdin BEFORE prefixing args.paths with
+    # --root, so `pdc ask --root <dir> "fix the bug"` never prepends `<dir>/`
+    # to the user's prompt. Also preserve piped stdin for `auto` and `new`.
+    if args.cmd == "ask":
+        code = _resolve_ask_task(args)
+        if code is not None:
+            return _emit_ask_json_early_error(
+                getattr(args, "_ask_task_error", "ask requires a task"),
+                code, None)
+        if getattr(args, "print_mode", False):
+            # -p/--print: clean, script-friendly output. Quiet the telemetry
+            # ribbon and never open the review page or a permission prompt.
+            args.quiet = True
+            args.review = False
+            args.no_review = True
+            if hasattr(args, "review_plan"):
+                args.review_plan = False
+    elif args.cmd in ("auto", "new"):
+        piped = _read_piped_stdin()
+        if piped:
+            cur_task = str(getattr(args, "task", "") or "").strip()
+            args.task = f"{cur_task}\n\n{piped}" if cur_task else piped
+
     # R2-BUG-02: resolve the project target exactly once, before any config
     # or index work. An omitted optional positional (`rpc`/`acp`/`tui`) is
     # NOT the same as an explicit ".": with `--root A` the target is A, never
@@ -752,13 +1070,6 @@ def _main(argv=None) -> int:
             paths = [p if Path(str(p)).is_absolute()
                      else str((root_path / str(p)).resolve()) for p in paths]
         args.paths = paths
-
-    # `pedacito rpc --describe` is a pure protocol-introspection command: no
-    # model, config or index is needed (and none must be touched to print it).
-    if args.cmd == "rpc" and getattr(args, "describe", False):
-        from .. import rpc as rpc_mod
-        print(json.dumps(rpc_mod.describe(), indent=2))
-        return 0
 
     # `pdc index scope ...` is pure local scope management: no config, model
     # or index needed. WP-9013 owns the tree/rules implementation.
@@ -890,8 +1201,9 @@ def _main(argv=None) -> int:
     try:
         cfg = _config(args)
     except ConfigError as e:
-        print(f"Config error: {e}", file=sys.stderr)
-        return 2
+        err_msg = _redact_cli_text(f"Config error: {e}")
+        print(err_msg, file=sys.stderr)
+        return _emit_ask_json_early_error(err_msg, 2, None)
 
     no_think = bool(getattr(args, "no_think", False))
     cli_effort = getattr(args, "effort", None)
@@ -967,22 +1279,6 @@ def _main(argv=None) -> int:
         if hasattr(args, "review"):
             args.review = False
 
-    # WP-8106: `ask --task-file PATH` (or '-') reads the task from a file/stdin
-    # so long tasks never fight PowerShell quoting. Resolve it into args.task
-    # before the background submit or the foreground run reads it.
-    if args.cmd == "ask":
-        code = _resolve_ask_task(args)
-        if code is not None:
-            return code
-        if getattr(args, "print_mode", False):
-            # -p/--print: clean, script-friendly output. Quiet the telemetry
-            # ribbon and never open the review page or a permission prompt.
-            args.quiet = True
-            args.review = False
-            args.no_review = True
-            if hasattr(args, "review_plan"):
-                args.review_plan = False
-
     # WP-9010 (CLI-03): apply the --allow-shell/--allow-write/--permission-mode/
     # --approval-policy overrides, then install the interactive TTY broker for
     # plain ask/chat/auto on a terminal.
@@ -994,6 +1290,7 @@ def _main(argv=None) -> int:
     if getattr(args, "background", False) and args.cmd in ("ask", "auto", "new"):
         return _submit_background(args, cfg)
 
+    locals_ref = None
     try:
         if args.cmd == "config":
             return _resolve_handler("config")(args, cfg)
@@ -1002,6 +1299,7 @@ def _main(argv=None) -> int:
             from .. import tui as tui_mod
             root = _root(args)
             resume_ref = getattr(args, "resume", None)
+            resume_context = ""
             if resume_ref:
                 from .. import checkpoint as _cp
                 resume_context = _resume_from_session_store(
@@ -1011,34 +1309,44 @@ def _main(argv=None) -> int:
                           or _cp.latest(root, "ask"))
                     if cp is not None:
                         resume_context = _cp.render(cp)
-                if resume_context:
-                    task = str(getattr(args, "task", "") or "")
-                    args.task = (resume_context + "\n\nNEW TASK\n" + task
-                                 if task else resume_context)
-                else:
+                if not resume_context:
                     print("No prior TUI/chat session to resume.",
                           file=sys.stderr)
             if getattr(args, "yes", False):
                 cfg.review = False
                 cfg._tui_auto_yes = True
+                if (not getattr(cfg, "safe_mode", False)
+                        and getattr(args, "apply", True)
+                        and not getattr(args, "permission_mode", None)):
+                    cur_mode = str(
+                        getattr(cfg, "permission_mode", "ask") or "ask"
+                    ).strip().lower()
+                    if cur_mode == "ask":
+                        cfg.permission_mode = "accept-edits"
+                        try:
+                            cfg.sources["permission_mode"] = "--yes"
+                        except Exception:
+                            pass
             try:
                 cli_images = _load_cli_images(args)
             except (OSError, ValueError) as e:
                 print(f"ERROR: {e}", file=sys.stderr)
                 return 2
+            wait_lock = float(getattr(args, "wait_lock", 0.0) or 0.0)
             if getattr(args, "apply", True):
                 try:
-                    workspace.acquire_lock(root)
+                    workspace.acquire_lock(root, wait_timeout=wait_lock)
                 except workspace.ProjectBusy as e:
                     print(f"ERROR: {e}", file=sys.stderr)
                     return 2
                 _LOCKED.append(root)
             headless = bool(getattr(args, "headless", False)) \
+                or sys.stdin is None or getattr(sys.stdin, "closed", False) \
                 or not sys.stdin.isatty()
             width = getattr(args, "width", None)
             height = getattr(args, "height", None)
             screen_reader = True if getattr(args, "screen_reader", False) else None
-            if width or height:
+            if width or height or resume_context:
                 session = tui_mod.TuiSession(
                     root, cfg, headless=headless, stdin=sys.stdin,
                     stdout=sys.stdout, apply=bool(getattr(args, "apply", True)),
@@ -1047,6 +1355,9 @@ def _main(argv=None) -> int:
                     width=width, height=height,
                     lang=getattr(args, "lang", None),
                     screen_reader=screen_reader)
+                if resume_context:
+                    session.resume_context = resume_context
+                    session._resume_ctx_from_store = False
                 return session.run()
             return tui_mod.run_tui(
                 root, cfg, initial_task=str(getattr(args, "task", "") or ""),
@@ -1228,8 +1539,9 @@ def _main(argv=None) -> int:
             try:
                 client = replay_mod.Replayer(args.replay)
             except OSError as e:
-                print(f"Cannot read the recording: {e}", file=sys.stderr)
-                return 2
+                msg = f"Cannot read the recording: {e}"
+                print(msg, file=sys.stderr)
+                return _emit_ask_json_early_error(msg, 2, cfg)
             client.cfg = cfg
             print(f"[replaying {args.replay}: no model server is used]",
                   file=sys.stderr)
@@ -1342,6 +1654,13 @@ def _main(argv=None) -> int:
 
         if args.cmd == "index":
             root = _root(args)
+            wait_lock = float(getattr(args, "wait_lock", 0.0) or 0.0)
+            try:
+                workspace.acquire_lock(root, wait_timeout=wait_lock)
+            except workspace.ProjectBusy as e:
+                print(f"ERROR: {e}", file=sys.stderr)
+                return 2
+            _LOCKED.append(root)
             workspace.ensure(root, cfg.manage_gitignore, cfg.create_ignore_file)
             idx = index_mod.build(args.paths, cfg,
                                   client=None if args.no_summaries
@@ -1411,9 +1730,10 @@ def _main(argv=None) -> int:
             if not resume_context:
                 cp = checkpoint.latest(root, "ask")
                 if cp is None:
-                    print("No ask checkpoint to continue. Run `pedacito ask` "
-                          "once first, or omit --continue.", file=sys.stderr)
-                    return 2
+                    msg = ("No ask checkpoint to continue. Run `pedacito ask` "
+                           "once first, or omit --continue.")
+                    print(msg, file=sys.stderr)
+                    return _emit_ask_json_early_error(msg, 2, cfg)
                 resume_context = checkpoint.render(cp)
         elif args.cmd == "chat" and getattr(args, "resume", None):
             resume_context = _resume_from_session_store(
@@ -1425,12 +1745,14 @@ def _main(argv=None) -> int:
                     return 2
                 resume_context = checkpoint.render(cp)
             print("\n" + resume_context, file=sys.stderr)
+        wait_lock = float(getattr(args, "wait_lock", 0.0) or 0.0)
         if args.cmd in ("ask", "chat", "auto") and getattr(args, "apply", False):
             try:
-                workspace.acquire_lock(root)
+                workspace.acquire_lock(root, wait_timeout=wait_lock)
             except workspace.ProjectBusy as e:
-                print(f"ERROR: {e}", file=sys.stderr)
-                return 2
+                msg = f"ERROR: {e}"
+                print(msg, file=sys.stderr)
+                return _emit_ask_json_early_error(msg, 2, cfg)
             _LOCKED.append(root)
         # Slash commands rebind these, so share them through a dict.
         locals_ref = {"cfg": cfg, "client": client, "agent": agent, "idx": idx,
@@ -1439,14 +1761,16 @@ def _main(argv=None) -> int:
         try:
             cli_images = _load_cli_images(args)
         except (OSError, ValueError) as e:
-            print(f"ERROR: {e}", file=sys.stderr)
-            return 2
+            msg = f"ERROR: {e}"
+            print(msg, file=sys.stderr)
+            return _emit_ask_json_early_error(msg, 2, cfg)
 
         if args.cmd in ("ask", "auto"):
             # --allow-tool: task-local, validated, and cleared after the run.
             forced = _allow_tool_names(args)
             if forced is None:
-                return 2
+                return _emit_ask_json_early_error(
+                    "unknown --allow-tool action", 2, cfg)
             cfg._force_tools = forced
 
         if args.cmd == "explain":
@@ -1476,6 +1800,12 @@ def _main(argv=None) -> int:
             else:
                 want_plan = bool(plan)
             if want_plan and not _wants_review(args, cfg):
+                if (getattr(args, "review_plan", False)
+                        and (sys.stdin is None
+                             or getattr(sys.stdin, "closed", False))):
+                    raise ConfigError(
+                        "ERROR: --review-plan requires interactive stdin "
+                        "(missing interactive capability: stdin is closed).")
                 if cli_images:
                     cfg._task_images = list(cli_images)
                 try:
@@ -1646,11 +1976,13 @@ def _main(argv=None) -> int:
                     state["diff"] = res_diff or snap_diff
                 return state["changed"], state["diff"]
 
-            def _finish(code, ok=None):
+            def _finish(code, ok=None, error: str = ""):
                 """Emit the one --json object (once) and return the exit code;
                 exit-code semantics stay exactly as they were."""
+                nonlocal ask_json_emitted
                 if json_mode and not state["emitted"]:
                     state["emitted"] = True
+                    ask_json_emitted = True
                     try:
                         changed, diff = _changes()
                         tr_now = locals_ref.get("last_result")
@@ -1671,6 +2003,22 @@ def _main(argv=None) -> int:
                                            if state["verify_ran"] else None),
                             tests_status=_tests_status(
                                 tr_now, state["verify"], state["verify_ran"]))
+                        if not ok:
+                            err_text = str(error or "").strip()
+                            if not err_text and tr_now is not None:
+                                err_text = str(
+                                    getattr(tr_now, "budget_reason", "") or ""
+                                ).strip()
+                            if not err_text and state["verify_ran"] \
+                                    and state["verify"] is False:
+                                err_text = "verification failed: --verify-cmd returned nonzero"
+                            if err_text:
+                                payload["error"] = loop.safe_text(err_text, cfg)
+                        if tr_now is not None and not getattr(tr_now, "applied", False):
+                            reply_text = str(getattr(tr_now, "reply", "") or "")
+                            if reply_text:
+                                payload["reply"] = loop.safe_text(
+                                    _ask_reply_for_stdout(reply_text, False), cfg)
                         json_stdout.write(
                             json.dumps(payload, ensure_ascii=False) + "\n")
                         json_stdout.flush()
@@ -1697,7 +2045,7 @@ def _main(argv=None) -> int:
                 print("\nCancelled. Nothing further was applied; "
                       "`pedacito restore` undoes anything already written.",
                       file=sys.stderr)
-                return _finish(130, ok=False)
+                return _finish(130, ok=False, error="cancelled")
             except RateLimitPausedError as e:
                 _cancel_client(locals_ref)
                 mirror.capture(getattr(agent, "_messages", None) or [])
@@ -1705,19 +2053,31 @@ def _main(argv=None) -> int:
                     run_summary.update(events_mod.end_run())
                 print(f"\n{_rate_limit_banner(e)}", file=sys.stderr)
                 elog.emit("exit", code=1)
-                _finish(1, ok=False)
+                _finish(1, ok=False, error=str(e))
                 raise
-            except LLMError:
+            except LLMError as e:
                 mirror.capture(getattr(agent, "_messages", None) or [])
                 if json_mode:
                     run_summary.update(events_mod.end_run())
                 elog.emit("exit", code=1)
-                _finish(1, ok=False)
+                _finish(1, ok=False, error=str(e))
                 raise
-            except BaseException:
-                # Unexpected failure: keep whatever turns happened.
+            except BrokenPipeError:
+                _cancel_client(locals_ref)
                 mirror.capture(getattr(agent, "_messages", None) or [])
                 _close_session_mirror(locals_ref)
+                if snapshot is not None:
+                    snapshot.cleanup()
+                raise
+            except BaseException as exc:
+                # Unexpected failure: keep whatever turns happened.
+                mirror.capture(getattr(agent, "_messages", None) or [])
+                if json_mode and not isinstance(exc, ConfigError):
+                    run_summary.update(events_mod.end_run())
+                    _finish(2 if isinstance(exc, ConfigError) else 1,
+                            ok=False, error=str(exc))
+                else:
+                    _close_session_mirror(locals_ref)
                 raise
             else:
                 if json_mode:
@@ -1732,16 +2092,17 @@ def _main(argv=None) -> int:
                 print("\nCancelled. Nothing further was applied; "
                       "`pedacito restore` undoes anything already written.",
                       file=sys.stderr)
-                return _finish(130, ok=False)
+                return _finish(130, ok=False, error="cancelled")
             print("\n" + _usage_line(client), file=sys.stderr)
             from .. import replay as replay_mod
             replay_mod.report(client)
             tr = locals_ref.get("last_result")
             if _safe_mode_policy_refusal(cfg, tr):
-                print("SAFE MODE REFUSAL: the requested edit/apply was blocked "
-                      "by policy; no changes were applied.", file=sys.stderr)
+                msg = ("SAFE MODE REFUSAL: the requested edit/apply was blocked "
+                       "by policy; no changes were applied.")
+                print(msg, file=sys.stderr)
                 elog.emit("exit", code=1)
-                return _finish(1, ok=False)
+                return _finish(1, ok=False, error=msg)
             changed, diff = _changes() if snapshot is not None else ([], "")
             applied_work = bool(
                 getattr(args, "apply", False)
@@ -1757,7 +2118,7 @@ def _main(argv=None) -> int:
             if strict:
                 print(f"ERROR: {strict}", file=sys.stderr)
                 elog.emit("exit", code=1)
-                return _finish(1, ok=False)
+                return _finish(1, ok=False, error=strict)
             # BUG-212: reserve exit 0 for runs that landed work. An --apply
             # run whose every edit block failed used to exit 0 with only
             # [FAIL] lines as the signal; an autonomous caller had no cheap
@@ -1770,39 +2131,42 @@ def _main(argv=None) -> int:
                     # tasks when --strict rejects a task's edits/tests; the
                     # old "reported failed tasks" text contradicted the
                     # loop's own "[N done, 0 failed]" summary.
-                    print("ERROR: the planned run did not finish cleanly "
-                          "(failed tasks, or --strict rejected a task's "
-                          "edits/tests)", file=sys.stderr)
+                    msg = ("ERROR: the planned run did not finish cleanly "
+                           "(failed tasks, or --strict rejected a task's "
+                           "edits/tests)")
+                    print(msg, file=sys.stderr)
                     elog.emit("exit", code=1)
-                    return _finish(1, ok=False)
+                    return _finish(1, ok=False, error=msg)
                 if getattr(tr, "budget_hit", False):
                     reason = str(getattr(tr, "budget_reason", "") or "")
                     stopped = _task_budget_stop_label(reason)
-                    print(f"stopped: {stopped} (task budget exhausted)",
-                          file=sys.stderr)
+                    msg = f"stopped: {stopped} (task budget exhausted)"
+                    print(msg, file=sys.stderr)
                     elog.emit("exit", code=1)
-                    return _finish(1, ok=False)
+                    return _finish(1, ok=False, error=msg)
                 if (getattr(args, "apply", False)
                         and not getattr(tr, "applied", False)
                         and not loop._is_noop(getattr(tr, "reply", "") or "")):
                     results = getattr(tr, "results", []) or []
                     if results:
-                        print(f"ERROR: NOTHING APPLIED: {len(results)}/"
-                              f"{len(results)} edit block(s) failed; zero "
-                              "files were changed", file=sys.stderr)
+                        msg = (f"ERROR: NOTHING APPLIED: {len(results)}/"
+                               f"{len(results)} edit block(s) failed; zero "
+                               "files were changed")
+                        print(msg, file=sys.stderr)
                         rejection = _schema_rejection_note(cfg, tr)
                         if rejection:
                             print(rejection, file=sys.stderr)
                         elog.emit("exit", code=1)
-                        return _finish(1, ok=False)
+                        return _finish(1, ok=False, error=msg)
                     if getattr(tr, "unaccepted", None):
-                        print("ERROR: NOTHING APPLIED: no task clause was "
-                              "addressed by an edit", file=sys.stderr)
+                        msg = ("ERROR: NOTHING APPLIED: no task clause was "
+                               "addressed by an edit")
+                        print(msg, file=sys.stderr)
                         rejection = _schema_rejection_note(cfg, tr)
                         if rejection:
                             print(rejection, file=sys.stderr)
                         elog.emit("exit", code=1)
-                        return _finish(1, ok=False)
+                        return _finish(1, ok=False, error=msg)
             elog.emit("exit", code=0)
             return _finish(0)
 
@@ -1881,9 +2245,12 @@ def _main(argv=None) -> int:
         locals_ref["mirror"] = mirror
 
         while True:
+            if sys.stdin is None or getattr(sys.stdin, "closed", False):
+                print(file=sys.stderr)
+                break
             try:
                 task = input("\n> ").strip()
-            except (EOFError, KeyboardInterrupt):
+            except (EOFError, KeyboardInterrupt, OSError, ValueError, RuntimeError):
                 print(file=sys.stderr)
                 break
             if not task:
@@ -1942,20 +2309,37 @@ def _main(argv=None) -> int:
             return 1
         return 0
 
+    except ConfigError as e:
+        err_msg = _redact_cli_text(str(e), cfg)
+        print(err_msg, file=sys.stderr)
+        return _emit_ask_json_early_error(err_msg, 2, cfg)
+    except BrokenPipeError:
+        _cancel_client(locals_ref)
+        if locals_ref is not None:
+            _close_session_mirror(locals_ref)
+        raise
+    except KeyboardInterrupt:
+        _cancel_client(locals_ref)
+        if locals_ref is not None:
+            _close_session_mirror(locals_ref)
+        print("\n" + i18n.t("cli.cancelled"), file=sys.stderr)
+        return _emit_ask_json_early_error("cancelled", 130, cfg)
     except RateLimitPausedError as e:
-        print(f"\n{_rate_limit_banner(e)}", file=sys.stderr)
+        banner = _redact_cli_text(_rate_limit_banner(e), cfg)
+        print(f"\n{banner}", file=sys.stderr)
         try:
-            workspace.log_event(_root(args), f"ERROR: {e}", "ERROR")
+            workspace.log_event(_root(args), f"ERROR: {banner}", "ERROR")
         except Exception:
             pass                       # no project root yet; nothing to log to
-        return 1
+        return _emit_ask_json_early_error(banner, 1, cfg)
     except LLMError as e:
-        print(f"\nERROR: {e}", file=sys.stderr)
+        err_msg = _redact_cli_text(str(e), cfg)
+        print(f"\nERROR: {err_msg}", file=sys.stderr)
         try:
-            workspace.log_event(_root(args), f"ERROR: {e}", "ERROR")
+            workspace.log_event(_root(args), f"ERROR: {err_msg}", "ERROR")
         except Exception:
             pass                       # no project root yet; nothing to log to
-        return 1
+        return _emit_ask_json_early_error(err_msg, 1, cfg)
     finally:
         _restore_tty_broker()
 

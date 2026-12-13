@@ -57,6 +57,20 @@ def head(root) -> str:
     return out.strip() if rc == 0 else ""
 
 
+def _parse_branch_header(header: str) -> str:
+    """Extract branch name from `git status -b` header, returning '' for detached HEAD."""
+    hdr = str(header or "").strip()
+    if not hdr:
+        return ""
+    if hdr.startswith("No commits yet on "):
+        return hdr[len("No commits yet on "):].strip()
+    if hdr.startswith("Initial commit on "):
+        return hdr[len("Initial commit on "):].strip()
+    if hdr == "HEAD" or hdr.startswith("HEAD "):
+        return ""
+    return hdr.split("...")[0].split(" ")[0]
+
+
 def status(root) -> dict:
     """{branch, dirty: [paths], untracked: [paths], conflicts: [paths]}."""
     out = {"branch": "", "dirty": [], "untracked": [], "conflicts": []}
@@ -67,7 +81,7 @@ def status(root) -> dict:
         return out
     for i, line in enumerate(text.splitlines()):
         if i == 0 and line.startswith("## "):
-            out["branch"] = line[3:].split("...")[0].split(" ")[0]
+            out["branch"] = _parse_branch_header(line[3:])
             continue
         code, path = line[:2], line[3:].strip()
         if " -> " in path:

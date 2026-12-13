@@ -67,7 +67,7 @@ def _load_cli_images(args) -> list[dict]:
 def _root(args) -> Path:
     """--root if given, otherwise inferred from the paths."""
     if getattr(args, "root", None):
-        return Path(args.root).resolve()
+        return Path(args.root).expanduser().resolve()
     paths = getattr(args, "paths", None) or getattr(args, "project", None) \
         or ["."]
     if isinstance(paths, str):
@@ -373,6 +373,10 @@ def _config(args) -> Config:
         except Exception:
             existing = None
         if existing is None or existing.get("_needs_recalibrate"):
+            model_name = str(getattr(cfg, "model", "") or "").strip()
+            if model_name:
+                print(f"[calibrating {model_name} (one-time micro-probe)...]",
+                      file=sys.stderr)
             try:
                 if modelcard.auto_micro_calibrate(cfg):
                     modelcard.apply(cfg)
@@ -672,6 +676,8 @@ def _preparse_lang(argv=None) -> str:
     """Resolve the active CLI language before `build_parser()` runs, so
     `pdc --lang es --help` and `pdc <subcmd> --lang es --help` print
     localized descriptions and help text."""
+    import tomllib
+
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     cli_lang = None
     i = 0
@@ -689,9 +695,13 @@ def _preparse_lang(argv=None) -> str:
             and not os.environ.get("PEDACITO_LANGUAGE"):
         try:
             if USER_CONFIG.is_file():
-                cfg_stub = load_config(root=None, require_hardware=False,
-                                       warn_budgets=False,
-                                       upgrade_user_config=False)
+                data = tomllib.loads(USER_CONFIG.read_text(encoding="utf-8-sig"))
+                if isinstance(data, dict):
+                    raw_lang = data.get("language")
+                    if not raw_lang and isinstance(data.get("universal"), dict):
+                        raw_lang = data["universal"].get("language")
+                    if isinstance(raw_lang, str) and raw_lang.strip():
+                        cfg_stub = SimpleNamespace(language=raw_lang.strip())
         except Exception:
             cfg_stub = None
     lang = i18n.detect_lang(cli_lang, cfg=cfg_stub)
