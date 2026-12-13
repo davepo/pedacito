@@ -3629,6 +3629,9 @@ def run_task(job: Job, opts: dict) -> None:
         sid, cfg.base_url, cfg.model, cfg=cfg,
         priority=leases_mod.LeasePriority.NORMAL,
         cancel_event=job.cancel_event)
+    prev_lease = getattr(sess, "model_lease", None) if sess is not None else None
+    if sess is not None:
+        sess.model_lease = lease
     _evict_other_servers(cfg)
     saved_steps = cfg.max_steps
     saved_creative = cfg.creative_mode
@@ -3690,7 +3693,15 @@ def run_task(job: Job, opts: dict) -> None:
             feed.end_stream()
             _post_task_result(tr, client, reviewing, opts, job=job)
     finally:
-        lease.release()
+        active_lease = getattr(sess, "model_lease", None) if sess is not None else lease
+        if sess is not None:
+            sess.model_lease = prev_lease
+        try:
+            if active_lease is not None:
+                active_lease.release()
+        finally:
+            if active_lease is not lease:
+                lease.release()
         cfg.max_steps = saved_steps
         cfg.creative_mode = saved_creative
         (cfg.hybrid_routing, cfg.architect_provider,
@@ -4033,6 +4044,9 @@ def run_auto(job: Job, opts: dict) -> None:
         sid, cfg.base_url, cfg.model, cfg=cfg,
         priority=leases_mod.LeasePriority.NORMAL,
         cancel_event=job.cancel_event)
+    prev_lease = getattr(sess, "model_lease", None) if sess is not None else None
+    if sess is not None:
+        sess.model_lease = lease
     _evict_other_servers(cfg)
     # Snapshot the backup names before the run so the files this run writes
     # can be reported afterwards. Forcing cfg.backup on while applying makes
@@ -4069,7 +4083,15 @@ def run_auto(job: Job, opts: dict) -> None:
         if images and hasattr(cfg, "_task_images"):
             delattr(cfg, "_task_images")
         cfg.creative_mode = saved_creative
-        lease.release()
+        active_lease = getattr(sess, "model_lease", None) if sess is not None else lease
+        if sess is not None:
+            sess.model_lease = prev_lease
+        try:
+            if active_lease is not None:
+                active_lease.release()
+        finally:
+            if active_lease is not lease:
+                lease.release()
         if apply:
             cfg.backup = saved_backup
             for name, value in saved_optins.items():

@@ -2290,7 +2290,12 @@ def _build_child_cfg(
     parent_cfg,
 ):
     from .. import session_ctx
+    from ..loop.types import detach_task_context
     child = session_ctx.clone_config(base_cfg)
+    try:
+        child._task_context = detach_task_context(parent_cfg)
+    except Exception:
+        pass
     parent_depth = int(getattr(parent_cfg, "_depth", 0) or 0)
     child._depth = parent_depth + 1
     child.allow_subagents = False
@@ -2653,6 +2658,37 @@ def _run_prepared_child(
     files_touched: list[str] = []
     steps_summary = ""
     prev_site = getattr(item_client, "site", "")
+    step_counter = [0]
+
+    def _emit_step(action_name: str, summary_text: str, *, status: str = "running") -> None:
+        step_counter[0] += 1
+        usage = getattr(item_client, "usage", None)
+        tok_in = int(getattr(usage, "prompt_tokens", 0) or 0) if usage is not None else 0
+        tok_out = int(getattr(usage, "completion_tokens", 0) or 0) if usage is not None else 0
+        cost_usd = float(getattr(usage, "cost_usd", 0.0) or 0.0) if usage is not None else 0.0
+        _emit_subagent_event(
+            child_root, parent_cfg, "subagent_step",
+            parent_bus=parent_bus,
+            parent_agent=parent_agent,
+            run_id=run_id,
+            parent_session_id=parent_session_id,
+            child_id=sid,
+            step_index=step_counter[0],
+            action=str(action_name or "step")[:60],
+            summary=str(summary_text or "")[:200],
+            status=status,
+            tokens_in=tok_in,
+            tokens_out=tok_out,
+            cost_usd=cost_usd,
+        )
+
+    def _emit_steps_log(agent_obj) -> None:
+        for entry in list(getattr(agent_obj, "steps_log", None) or []):
+            text = str(entry or "").strip()
+            if not text:
+                continue
+            parts = text.split(None, 1)
+            _emit_step(parts[0], text)
 
     def _run_in_root(eff_root: Path | None, eff_idx) -> None:
         nonlocal ok, digest, error, spans, files_touched, steps_summary
@@ -2662,12 +2698,24 @@ def _run_prepared_child(
         if use_interleaved:
             from .. import interleaved as interleaved_mod
             apply_flag = (role == "general") and bool(getattr(child_cfg, "allow_write", False))
+
+            def _on_iv_event(kind: str, fields: dict) -> None:
+                if kind == "tool_call":
+                    tool_name = str(fields.get("tool") or fields.get("name") or "tool")
+                    arg_preview = str(fields.get("path") or fields.get("command")
+                                      or fields.get("query") or fields.get("summary") or "")
+                    summary = f"{tool_name} {arg_preview}".strip() if arg_preview else tool_name
+                    _emit_step(tool_name, summary)
+                elif kind == "finish":
+                    _emit_step("finish", str(fields.get("summary") or "finish")[:160], status="running")
+
             res = interleaved_mod.run_interleaved(
                 child_agent,
                 brief,
                 apply=apply_flag,
                 checkpoint=False,
                 cancel_event=cancel_event,
+                on_event=_on_iv_event,
             )
             ok = bool(getattr(res, "ok", False))
             digest = str(getattr(res, "summary", "") or "").strip()
@@ -2689,6 +2737,7 @@ def _run_prepared_child(
                 brief,
                 apply=apply_flag,
             )
+            _emit_steps_log(child_agent)
             digest = str(getattr(tr, "reply", "") or "").strip()
             files_touched = list(getattr(tr, "changed", None) or [])
             tr_ok = getattr(tr, "ok", True)
@@ -2720,6 +2769,7 @@ def _run_prepared_child(
                 base=EXPLAIN_GATHER_BASE + "\n\n" + subagent.SUBAGENT_BASE_NOTE,
                 prefix_messages=seed or None,
             )
+            _emit_steps_log(child_agent)
             raw_digest = child_agent.answer(
                 brief,
                 gathered,
@@ -2728,6 +2778,7 @@ def _run_prepared_child(
                 stream=False,
                 max_tokens=700,
             )
+            _emit_step("answer", str(raw_digest or "")[:160])
         finally:
             try:
                 del child_agent._messages[len(seed):]
@@ -3066,6 +3117,28 @@ def tool_task_dispatch(
             return err or "ERROR: subagent preparation failed."
         prepared_list.append(prep)
 
+    def _build_parent_ctx():
+        if cur_sess is not None:
+            if cur_sess.client is None and client is not None:
+                return session_ctx.SessionContext(
+                    session_id=cur_sess.session_id,
+                    root=root_path or cur_sess.root,
+                    cfg=cfg,
+                    idx=index,
+                    client=client,
+                    event_bus=cur_sess.event_bus,
+                    permission_broker=cur_sess.permission_broker,
+                    cancel_event=cur_sess.cancel_event,
+                    policy=parent_policy,
+                    parent_session_id=cur_sess.parent_session_id,
+                    model_lease=getattr(cur_sess, "model_lease", None),
+                    mode=cur_sess.mode,
+                ), True
+            return cur_sess, False
+        return session_ctx.SessionContext(
+            root=root_path, cfg=cfg, idx=index, client=client, policy=parent_policy,
+        ), False
+
     if is_batch:
         specs = [
             subagent.SubagentSpec(
@@ -3081,26 +3154,7 @@ def tool_task_dispatch(
         except ValueError as exc:
             return f"ERROR: {exc}"
 
-        if cur_sess is not None:
-            parent_ctx = cur_sess
-            if parent_ctx.client is None and client is not None:
-                parent_ctx = session_ctx.SessionContext(
-                    root=root_path or parent_ctx.root,
-                    cfg=cfg,
-                    idx=index,
-                    client=client,
-                    event_bus=parent_ctx.event_bus,
-                    permission_broker=parent_ctx.permission_broker,
-                    cancel_event=parent_ctx.cancel_event,
-                    policy=parent_policy,
-                    parent_session_id=parent_ctx.parent_session_id,
-                    mode=parent_ctx.mode,
-                )
-        else:
-            parent_ctx = session_ctx.SessionContext(
-                root=root_path, cfg=cfg, idx=index, client=client, policy=parent_policy,
-            )
-
+        parent_ctx, wrapped_sess = _build_parent_ctx()
         outcomes_meta: dict[str, dict] = {}
         cancel_ev = getattr(cfg, "_cancel_event", None) or getattr(parent_ctx, "cancel_event", None)
         runner = make_subagent_runner(
@@ -3114,7 +3168,11 @@ def tool_task_dispatch(
             cancel_event=cancel_ev,
             outcomes_meta=outcomes_meta,
         )
-        outcomes = subagent.run_parallel_subagents(parent_ctx, specs, runner=runner)
+        try:
+            outcomes = subagent.run_parallel_subagents(parent_ctx, specs, runner=runner)
+        finally:
+            if wrapped_sess and cur_sess is not None:
+                cur_sess.model_lease = parent_ctx.model_lease
         return _format_batch_outcomes(outcomes, outcomes_meta)
 
     # Single-item execution
@@ -3125,21 +3183,40 @@ def tool_task_dispatch(
     )
     parent_sid = str(getattr(cur_sess, "session_id", "") or "") if cur_sess is not None else ""
 
-    # Route single `general` task on a git repo through run_parallel_subagents so it
-    # gets isolated git worktree execution rather than mutating the parent tree directly.
-    if prep["role"] == "general" and root_path is not None and subagent._is_git_repo(root_path):
+    # Legacy single-string explore helper (compact/tiny two_phase with no active
+    # SessionContext, overlay, or extended multi-role options).
+    if (
+        prep["role"] == "explore"
+        and not prep["profile_ref"]
+        and not prep["evidence_scope"]
+        and not prep["is_followup"]
+        and not getattr(cfg, "allow_subagents", False)
+        and not getattr(cfg, "_delegation_plan", None)
+        and ws is None
+        and cur_sess is None
+        and not _child_uses_interleaved(cfg, client)
+    ):
+        return subagent.tool_task(index, cfg, client, prep["brief"], parent=parent)
+
+    # Route single `general` task on a git repo OR any single cross-profile task
+    # under an active parent GPU lease through run_parallel_subagents so it gets
+    # isolated git worktree execution and verified single-GPU lease handoff.
+    needs_scheduler = (
+        (prep["role"] == "general" and root_path is not None and subagent._is_git_repo(root_path))
+        or (
+            cur_sess is not None
+            and getattr(cur_sess, "model_lease", None) is not None
+            and bool(prep["profile_ref"])
+        )
+    )
+    if needs_scheduler:
         spec = subagent.SubagentSpec(
-            role="general",
+            role=prep["role"],
             brief=prep["brief"],
             evidence_scope=prep["evidence_scope"],
             profile=prep["profile_ref"],
         )
-        parent_ctx = (
-            cur_sess if cur_sess is not None else
-            session_ctx.SessionContext(
-                root=root_path, cfg=cfg, idx=index, client=client, policy=parent_policy,
-            )
-        )
+        parent_ctx, wrapped_sess = _build_parent_ctx()
         outcomes_meta = {}
         runner = make_subagent_runner(
             [prep],
@@ -3152,16 +3229,20 @@ def tool_task_dispatch(
             cancel_event=cancel_ev,
             outcomes_meta=outcomes_meta,
         )
-        out = subagent.run_parallel_subagents(parent_ctx, [spec], runner=runner)[0]
+        try:
+            out = subagent.run_parallel_subagents(parent_ctx, [spec], runner=runner)[0]
+        finally:
+            if wrapped_sess and cur_sess is not None:
+                cur_sess.model_lease = parent_ctx.model_lease
         meta = outcomes_meta.get(out.session_id)
         if meta is not None:
             if out.worktree_branch and not meta.get("worktree_branch"):
                 meta["worktree_branch"] = out.worktree_branch
             return _format_single_outcome(meta, parent_agent=parent)
         if not out.ok:
-            err = out.error or "general subagent failed"
+            err = out.error or f"{prep['role']} subagent failed"
             return err if err.startswith("ERROR") else f"ERROR: {err}"
-        return f"SUBAGENT RESULT (role=general, session_id={out.session_id}):\n{out.digest}"
+        return f"SUBAGENT RESULT (role={prep['role']}, session_id={out.session_id}):\n{out.digest}"
 
     res = _run_prepared_child(
         prep,

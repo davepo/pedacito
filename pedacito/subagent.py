@@ -756,10 +756,6 @@ def _step_completed(outcome: SubagentOutcome) -> bool:
     return bool(getattr(patch, "ok", False)) or action == "review"
 
 
-class SubagentResumePaused(RuntimeError):
-    """A durable resume hit an ambiguous in-flight step; pause, never guess."""
-
-
 @dataclass
 class SchedulerRunResult:
     """The ordered results of one dependency-first scheduler pass."""
@@ -769,6 +765,8 @@ class SchedulerRunResult:
     resumed_children: tuple[str, ...] = ()
     paused: bool = False
     pause_reason: str = ""
+    parent_reload_failed: bool = False
+    parent_reload_error: str = ""
 
 
 def read_subagent_checkpoint(path: Path | str) -> dict[str, Any] | None:
@@ -849,7 +847,22 @@ class SubagentScheduler:
         cap = int(max_workers or configured or 3)
         self.max_workers = max(1, cap)
         self.runner = runner or _default_runner
+        if budget_guard is None:
+            raw_budget = getattr(parent_ctx, "budget", None) or (
+                getattr(cfg, "_run_budget", None) if cfg is not None else None
+            )
+            if isinstance(raw_budget, session_ctx.RunBudget):
+                from . import delegation_plan as _dp_mod
+                budget_guard = _dp_mod.DelegationBudgetGuard(raw_budget)
         self.budget_guard = budget_guard
+        self.profile_roster = ""
+        if cfg is not None:
+            try:
+                from . import delegation_plan as _dp_mod
+                self.profile_roster = _dp_mod.build_profile_roster(
+                    cfg, plan=getattr(cfg, "_delegation_plan", None))
+            except Exception:
+                self.profile_roster = ""
         self.keep_going = bool(keep_going)
         self.run_id = str(run_id or "")
         self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir is not None \
@@ -874,6 +887,10 @@ class SubagentScheduler:
         self._ran = False
         self._general_mutex = threading.Lock()
         self._ticket = None          # persistent parent->child handoff across waves
+        self.parent_reload_failed = False
+        self.parent_reload_error = ""
+        self._kv_saved = False
+        self._kv_restored = False
         self.run_result: SchedulerRunResult | None = None
 
     # ------------------------------------------------------------- helpers
@@ -1080,7 +1097,7 @@ class SubagentScheduler:
 
     def _emit_swap(self, from_state: str, to_state: str, *, unloaded_model: str = "",
                    loaded_model: str = "", server_url: str = "", kv_saved: bool = False,
-                   kv_restored: bool = False) -> None:
+                   kv_restored: bool = False, error: str = "") -> None:
         if not self.emit_events:
             return
         _emit_event(self.parent_ctx, "subagent_swap", run_id=self.run_id,
@@ -1088,7 +1105,7 @@ class SubagentScheduler:
                     from_state=from_state, to_state=to_state,
                     unloaded_model=unloaded_model, loaded_model=loaded_model,
                     server_url=server_url, same_server=True,
-                    kv_saved=kv_saved, kv_restored=kv_restored, error="")
+                    kv_saved=kv_saved, kv_restored=kv_restored, error=error)
 
     def _emit_conflict(self, spec: SubagentSpec, conflict: Any, branch: str,
                        proposal_path: str) -> None:
@@ -1318,12 +1335,35 @@ class SubagentScheduler:
             client, cancel_event=self._global_cancel,
             verify_eviction=self.verify_eviction, reason="model_swap")
 
+    def _kv_persist_enabled(self) -> bool:
+        cfg = getattr(self.parent_ctx, "cfg", None)
+        return bool(getattr(cfg, "kv_cache_persist", False)) if cfg is not None else False
+
     def _kv_save(self, client: Any) -> bool:
+        if not self._kv_persist_enabled():
+            return False
         save = getattr(client, "save_slot_cache", None)
         if not callable(save):
             return False
         try:
-            return bool(save())
+            ok = bool(save())
+            if ok:
+                self._kv_saved = True
+            return ok
+        except Exception:
+            return False
+
+    def _kv_restore(self, client: Any) -> bool:
+        if not self._kv_persist_enabled():
+            return False
+        restore = getattr(client, "restore_slot_cache", None)
+        if not callable(restore):
+            return False
+        try:
+            ok = bool(restore())
+            if ok:
+                self._kv_restored = True
+            return ok
         except Exception:
             return False
 
@@ -1334,7 +1374,7 @@ class SubagentScheduler:
         parent_key = self._parent_model_key()
         child_lease = None
         try:
-            for group in groups:
+            for g_idx, group in enumerate(groups):
                 if self._cancelled():
                     break
                 key = _model_key(self._targets[group[0].child_id])
@@ -1358,17 +1398,39 @@ class SubagentScheduler:
                     self._ticket = self._mgr().suspend_for_handoff(
                         parent_lease, key, cancel_event=self._global_cancel,
                         timeout_s=300.0)
+                    if self._cancelled():
+                        break
                     kv_saved = self._kv_save(parent_client)
                     if parent_client is not None:
                         unload = self._unload_model(parent_client)
+                        if not unload.get("ok"):
+                            err = str(unload.get("error") or "parent unload vetoed")[:240]
+                            self._emit_swap(
+                                "SUSPENDING_PARENT", "ACTIVE",
+                                unloaded_model=parent_key.model_id if parent_key else "",
+                                server_url=parent_key.server_url if parent_key else "",
+                                kv_saved=kv_saved, error=err)
+                            for rem_group in groups[g_idx:]:
+                                for spec in rem_group:
+                                    if self._outcomes.get(spec.child_id) is None:
+                                        self._record(spec.child_id, SubagentOutcome(
+                                            spec.role, "", False, "", [],
+                                            child_id=spec.child_id,
+                                            status="failed",
+                                            error=f"parent unload refused: {err}"))
+                            break
                         self._emit_swap(
                             "SUSPENDING_PARENT", "PARENT_UNLOADED",
                             unloaded_model=str(unload.get("model") or ""),
                             server_url=key.server_url, kv_saved=kv_saved)
+                    if self._cancelled():
+                        break
 
                 try:
                     child_lease = self._acquire_child_lease(self._ticket, key,
                                                             group[0].child_id)
+                    if self._cancelled():
+                        break
                     current_child_client = self._make_child_client(
                         group[0], self._targets[group[0].child_id])
                 except BaseException as exc:
@@ -1399,7 +1461,11 @@ class SubagentScheduler:
                 self._emit_swap("CHILD_BATCH_RUNNING", "CHILD_UNLOADED",
                                 unloaded_model=key.model_id, server_url=key.server_url)
                 if current_child_client is not None:
-                    self._unload_model(current_child_client)
+                    try:
+                        self._unload_model(current_child_client)
+                    except Exception:
+                        if not self._cancelled():
+                            raise
                 if child_lease is not None:
                     child_lease.release()
                     child_lease = None
@@ -1414,27 +1480,118 @@ class SubagentScheduler:
 
     def _finish_local(self) -> None:
         """Reclaim the parent's reserved lease and reload the parent ONCE, after
-        every local group across all waves has run (never idle the GPU)."""
+        every local group across all waves has run (never idle the GPU).
+
+        On parent reload failure, preserves all completed child results, releases
+        the lease cleanly, records ``FAILED_RELOAD_RECOVERABLE`` (never falling
+        back to hosted), and allows ``retry_parent_reload()`` to retry reload
+        alone.
+        """
         ticket = self._ticket
         self._ticket = None
         if ticket is None:
             return
+        parent_key = self._parent_model_key()
+        parent_model = parent_key.model_id if parent_key else ""
+        parent_url = parent_key.server_url if parent_key else ""
+        resumed = None
+        if self._cancelled():
+            try:
+                ticket.abort()
+            except Exception:
+                pass
+            try:
+                setattr(self.parent_ctx, "model_lease", None)
+            except Exception:
+                pass
+            self._emit_swap("CHILD_UNLOADED", "CANCELLED",
+                            unloaded_model=parent_model, server_url=parent_url)
+            return
+
+        self._emit_swap("CHILD_UNLOADED", "RELOADING_PARENT",
+                        loaded_model=parent_model, server_url=parent_url)
         try:
-            if not self._cancelled():
+            resumed = ticket.resume_parent(
+                cancel_event=self._global_cancel, timeout_s=300.0)
+            try:
+                setattr(self.parent_ctx, "model_lease", resumed)
+            except Exception:
+                pass
+            self._reload_parent()
+            kv_restored = self._kv_restore(getattr(self.parent_ctx, "client", None))
+            self.parent_reload_failed = False
+            self.parent_reload_error = ""
+            self._emit_swap("RELOADING_PARENT", "ACTIVE",
+                            loaded_model=parent_model, server_url=parent_url,
+                            kv_restored=kv_restored)
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"[:300]
+            self.parent_reload_failed = True
+            self.parent_reload_error = err
+            if resumed is not None:
                 try:
-                    resumed = ticket.resume_parent(
-                        cancel_event=self._global_cancel, timeout_s=300.0)
-                    try:
-                        setattr(self.parent_ctx, "model_lease", resumed)
-                    except Exception:
-                        pass
+                    resumed.release()
                 except Exception:
                     pass
-                self._reload_parent()
-            else:
-                ticket.abort()
-        finally:
-            pass
+            try:
+                setattr(self.parent_ctx, "model_lease", None)
+            except Exception:
+                pass
+            self._emit_swap("RELOADING_PARENT", "FAILED_RELOAD_RECOVERABLE",
+                            loaded_model=parent_model, server_url=parent_url,
+                            error=err)
+
+    def retry_parent_reload(self) -> bool:
+        """Retry ONLY parent reload after ``FAILED_RELOAD_RECOVERABLE``.
+
+        Never re-runs completed children and never falls back to hosted models.
+        """
+        parent_key = self._parent_model_key()
+        parent_model = parent_key.model_id if parent_key else ""
+        parent_url = parent_key.server_url if parent_key else ""
+        lease = getattr(self.parent_ctx, "model_lease", None)
+        acquired_here = False
+        try:
+            if lease is None and parent_key is not None:
+                cfg = getattr(self.parent_ctx, "cfg", None)
+                lease = self._mgr().acquire(
+                    self.parent_ctx.session_id,
+                    parent_key.server_url,
+                    parent_key.model_id,
+                    cfg=cfg,
+                    cancel_event=self._global_cancel,
+                    timeout_s=300.0,
+                )
+                acquired_here = True
+                setattr(self.parent_ctx, "model_lease", lease)
+            self._reload_parent()
+            kv_restored = self._kv_restore(getattr(self.parent_ctx, "client", None))
+            self.parent_reload_failed = False
+            self.parent_reload_error = ""
+            if self.run_result is not None:
+                self.run_result.parent_reload_failed = False
+                self.run_result.parent_reload_error = ""
+            self._emit_swap("FAILED_RELOAD_RECOVERABLE", "ACTIVE",
+                            loaded_model=parent_model, server_url=parent_url,
+                            kv_restored=kv_restored)
+            return True
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"[:300]
+            self.parent_reload_failed = True
+            self.parent_reload_error = err
+            if acquired_here and lease is not None:
+                try:
+                    lease.release()
+                except Exception:
+                    pass
+                try:
+                    setattr(self.parent_ctx, "model_lease", None)
+                except Exception:
+                    pass
+            self._emit_swap("FAILED_RELOAD_RECOVERABLE", "FAILED_RELOAD_RECOVERABLE",
+                            loaded_model=parent_model, server_url=parent_url,
+                            error=err)
+            return False
 
     def _acquire_child_lease(self, ticket: Any, key: Any, child_id: str) -> Any:
         target = self._targets.get(child_id, {})
@@ -1582,7 +1739,9 @@ class SubagentScheduler:
         return SchedulerRunResult(outcomes,
                                   tuple(sorted(self._cancelled_children)),
                                   tuple(self._resumed), self._paused,
-                                  self._pause_reason)
+                                  self._pause_reason,
+                                  self.parent_reload_failed,
+                                  self.parent_reload_error)
 
 
 def _re_root_index(idx: Any, root: Path) -> Any:
