@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -376,12 +377,16 @@ def extract_traceback(*streams: str) -> str:
 
 def _failure_result(command: str, argv: list[str], *, exit_code: int,
                     stdout: str = "", stderr: str = "", detail: str = "",
-                    duration_ms: int = 0, timed_out: bool = False) -> dict:
+                    duration_ms: int = 0, elapsed_seconds: float | None = None,
+                    timed_out: bool = False, cancelled: bool = False,
+                    stopped: str = "", expected_silent: bool = False) -> dict:
     tb = extract_traceback(stderr, stdout)
     if detail:
         stderr = (stderr + ("\n" if stderr else "") + detail).strip()
+    secs = (float(elapsed_seconds) if elapsed_seconds is not None
+            else float(duration_ms) / 1000.0)
     return {
-        "ok": exit_code == 0 and not tb and not timed_out,
+        "ok": exit_code == 0 and not tb and not timed_out and not cancelled,
         "exit_code": exit_code,
         "stdout": _clip(stdout),
         "stderr": _clip(stderr),
@@ -389,18 +394,58 @@ def _failure_result(command: str, argv: list[str], *, exit_code: int,
         "command": command,
         "argv": argv,
         "duration_ms": int(duration_ms),
+        "elapsed_seconds": round(secs, 6),
         "timed_out": bool(timed_out),
+        "cancelled": bool(cancelled),
+        "stopped": str(stopped or ""),
+        "expected_silent": bool(expected_silent),
     }
 
 
-def run_project_command(root, cmd=None, timeout: int = DEFAULT_TIMEOUT) -> dict:
+def _resolve_wall_seconds(timeout: float | None,
+                          max_wall_seconds: float | None) -> float:
+    if max_wall_seconds is not None:
+        try:
+            wall_limit = float(max_wall_seconds)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid max_wall_seconds: {max_wall_seconds!r}") from exc
+        if wall_limit <= 0:
+            raise ValueError("max_wall_seconds must be positive")
+    else:
+        wall_limit = None
+
+    if timeout is not None:
+        try:
+            t_val = max(0.1, float(timeout))
+        except (TypeError, ValueError):
+            t_val = float(DEFAULT_TIMEOUT)
+        return min(t_val, wall_limit) if wall_limit is not None else t_val
+    if wall_limit is not None:
+        return wall_limit
+    return float(DEFAULT_TIMEOUT)
+
+
+def run_project_command(
+    root,
+    cmd=None,
+    timeout: float | None = None,
+    idle_timeout: float = 0.0,
+    max_wall_seconds: float | None = None,
+    expected_silent: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> dict:
     """Run one project command from `root` without a shell.
 
     Returns ``{ok, exit_code, stdout, stderr, traceback_summary, command,
-    duration_ms, timed_out}``.  ``cmd`` may be a command string, an argv list,
+    argv, duration_ms, elapsed_seconds, timed_out, cancelled, stopped,
+    expected_silent}``. ``cmd`` may be a command string, an argv list,
     a detected target dict, or None (the first detected command is used).
-    Timeouts and missing executables are reported like ordinary failures so
-    the caller can always offer a repair task.
+
+    `timeout` / `max_wall_seconds` enforce a finite wall-clock ceiling
+    (defaulting to `DEFAULT_TIMEOUT` when neither is provided); `idle_timeout`
+    stops silent hangs after that many seconds without output unless
+    `expected_silent=True`, which disables idle killing while preserving
+    the bounded finite wall deadline and `cancel_event`.
     """
     root = _project_root(root)
     if not root.is_dir():
@@ -427,42 +472,73 @@ def run_project_command(root, cmd=None, timeout: int = DEFAULT_TIMEOUT) -> dict:
         if display.startswith(("python ", "python3 ")):
             display = "python " + " ".join(argv[1:])
 
+    wall_s = _resolve_wall_seconds(timeout, max_wall_seconds)
     try:
-        timeout_s = float(timeout)
+        idle_s = max(0.0, float(idle_timeout or 0.0))
     except (TypeError, ValueError):
-        timeout_s = float(DEFAULT_TIMEOUT)
-    timeout_s = max(0.1, timeout_s)
-    started = time.monotonic()
-    # `proc.run` reaps the whole process group on timeout and bounds output
-    # (the head and tail), unlike subprocess.run(capture_output=True).
-    rc, out, stopped, _elapsed = proc.run(
-        argv, cwd=str(root), timeout=timeout_s, idle_timeout=0,
-        max_output=MAX_OUTPUT, env=_child_env())
+        idle_s = 0.0
+    silent = bool(expected_silent)
 
-    elapsed = int((time.monotonic() - started) * 1000)
+    started = time.monotonic()
+    # `proc.run` reaps the whole process group on timeout/idle/cancel and bounds
+    # output (the head and tail), unlike subprocess.run(capture_output=True).
+    rc, out, stopped, run_elapsed = proc.run(
+        argv, cwd=str(root), timeout=wall_s, idle_timeout=idle_s,
+        max_wall_seconds=wall_s, expected_silent=silent,
+        max_output=MAX_OUTPUT, env=_child_env(),
+        cancel_event=cancel_event)
+
+    elapsed_s = float(run_elapsed if run_elapsed is not None
+                      else (time.monotonic() - started))
+    elapsed = int(elapsed_s * 1000)
     if stopped == "error":
         return _failure_result(
             display, argv, exit_code=127,
-            detail=f"Could not run {argv[0]!r}: {out}", duration_ms=elapsed)
+            detail=f"Could not run {argv[0]!r}: {out}",
+            duration_ms=elapsed, elapsed_seconds=elapsed_s,
+            stopped="error", expected_silent=silent)
     if stopped == "timeout":
         return _failure_result(
             display, argv, exit_code=124, stdout=out,
-            detail=f"Command timed out after {timeout_s:g}s.",
-            duration_ms=elapsed, timed_out=True)
+            detail=f"Command timed out after {wall_s:g}s (wall limit).",
+            duration_ms=elapsed, elapsed_seconds=elapsed_s,
+            timed_out=True, stopped="timeout", expected_silent=silent)
+    if stopped == "idle":
+        return _failure_result(
+            display, argv, exit_code=124, stdout=out,
+            detail=f"Command timed out after {idle_s:g}s with no output (idle limit).",
+            duration_ms=elapsed, elapsed_seconds=elapsed_s,
+            timed_out=True, stopped="idle", expected_silent=silent)
+    if stopped == "cancelled":
+        return _failure_result(
+            display, argv, exit_code=130, stdout=out,
+            detail="Command cancelled.",
+            duration_ms=elapsed, elapsed_seconds=elapsed_s,
+            cancelled=True, stopped="cancelled", expected_silent=silent)
+    if stopped == "unreaped":
+        return _failure_result(
+            display, argv, exit_code=1, stdout=out,
+            detail="Command did not exit cleanly after termination.",
+            duration_ms=elapsed, elapsed_seconds=elapsed_s,
+            stopped="unreaped", expected_silent=silent)
 
     stdout = out
     stderr = ""
     tb = extract_traceback(stderr, stdout)
     return {
         "ok": rc == 0 and not tb,
-        "exit_code": int(rc),
+        "exit_code": int(rc) if rc is not None else 1,
         "stdout": _clip(stdout),
         "stderr": _clip(stderr),
         "traceback_summary": tb,
         "command": display,
         "argv": argv,
         "duration_ms": elapsed,
+        "elapsed_seconds": round(elapsed_s, 6),
         "timed_out": False,
+        "cancelled": False,
+        "stopped": "",
+        "expected_silent": silent,
     }
 
 
@@ -482,6 +558,8 @@ def crash_prompt(result: dict, task: str = "") -> str:
     ]
     if result.get("timed_out"):
         lines.append("The command timed out.")
+    elif result.get("cancelled"):
+        lines.append("The command was cancelled.")
     if tb:
         lines += ["", "Traceback:", tb]
     elif stderr:
