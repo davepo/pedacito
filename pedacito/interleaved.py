@@ -1120,30 +1120,22 @@ class _ModelIO:
         stream = bool(getattr(client, "stream_callback", None)
                       or getattr(client, "on_stream", None)
                       or getattr(client, "on_stream_event", None))
-        attempts = 0
-        while True:
-            attempts += 1
-            try:
-                data = client.chat_turn(
-                    messages, tools=tools, max_tokens=max_tokens,
-                    cancel_event=external, stream=stream)
-                break
-            except llm_mod._Transient as exc:
-                if attempts > 5:
-                    raise llm_mod.LLMError(
-                        f"The server kept refusing requests: {exc}") from exc
-                wait = exc.retry_after if exc.retry_after is not None \
-                    else min(2.0 * 2 ** (attempts - 1), 20.0)
-                client._sleep_cancelable(wait, cancel_event=external)
-            except llm_mod.LLMError as exc:
-                if not isinstance(exc, (llm_mod.ContextOverflowError,
-                                        llm_mod.CancelledError,
-                                        llm_mod.RunCancelledError,
-                                        llm_mod.BudgetExceeded)) \
-                        and client._tools_rejected(exc):
-                    client._native_ok = False
-                    raise NativeUnsupported(str(exc)) from exc
-                raise
+        # Rate-limit & transient-HTTP retries live in LLMClient's single
+        # `_execute_with_retry()` (shared with chat()); this loop must NOT
+        # add a second, nested retry around chat_turn() (WP-9105).
+        try:
+            data = client.chat_turn(
+                messages, tools=tools, max_tokens=max_tokens,
+                cancel_event=external, stream=stream)
+        except llm_mod.LLMError as exc:
+            if not isinstance(exc, (llm_mod.ContextOverflowError,
+                                    llm_mod.CancelledError,
+                                    llm_mod.RunCancelledError,
+                                    llm_mod.BudgetExceeded)) \
+                    and client._tools_rejected(exc):
+                client._native_ok = False
+                raise NativeUnsupported(str(exc)) from exc
+            raise
         content = data.get("content") or ""
         calls = _calls_from_native(data.get("tool_calls") or [], valid, turn)
         usage = dict(data.get("usage") or {})

@@ -22,6 +22,7 @@ Only dependency is ``requests``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import sys
@@ -29,6 +30,8 @@ import threading
 import time
 import uuid
 from urllib.parse import urlparse
+
+from . import cooldowns as _cooldowns
 
 from .errors import (
     BudgetExceeded,
@@ -52,7 +55,7 @@ from .tokens import (
     merge_consecutive,
     repair_truncated_json,
 )
-from .streaming import CallTiming
+from .streaming import CallTiming, RetryPolicy
 from .routing import (
     _api_key,
     _is_local_server,
@@ -708,9 +711,10 @@ class LLMClient(
         try:
             # _chat_once does the budget check, pre-send cancel check, cost
             # routing, strict RunBudget reservation and native transport
-            # dispatch itself; we only add the arbitrary tool list.
-            text = self._chat_once(
-                messages, max_tokens, stream=stream,
+            # dispatch itself; _execute_with_retry owns the single retry
+            # pipeline (rate-limit & transient-HTTP) shared with chat().
+            text = self._execute_with_retry(
+                self._chat_once, messages, max_tokens, stream=stream,
                 thinking_level=thinking_level, cancel_event=cancel_event,
                 on_stream=on_stream, tools=tools, tool_choice="auto")
         finally:
@@ -1164,6 +1168,219 @@ class LLMClient(
             return None
         return budget.deadline_monotonic
 
+    def _credential_identity(self) -> tuple[str, str]:
+        """The ``(provider, credential_id)`` key for the shared cooldown
+        registry. A named credential slot (``api_key_ref``) or an
+        ``api_key_env``/``api_key_keyring`` name is the identity; a bare inline
+        key falls back to a short non-reversible fingerprint (never the secret
+        value itself)."""
+        provider = (str(getattr(self.cfg, "provider", "") or "").strip().lower()
+                    or str(getattr(self._provider(), "id", "") or "").strip().lower()
+                    or (urlparse(str(getattr(
+                        self.cfg, "base_url", "") or "")).hostname or "")
+                    or "hosted")
+        ref = (str(getattr(self.cfg, "api_key_ref", "") or "").strip()
+               or str(getattr(self.cfg, "api_key_env", "") or "").strip()
+               or str(getattr(self.cfg, "api_key_keyring", "") or "").strip())
+        if ref:
+            credential_id = ref
+        else:
+            key = ""
+            try:
+                key = _api_key(self.cfg) or ""
+            except Exception:
+                key = ""
+            credential_id = ("key:" + hashlib.sha256(
+                key.encode("utf-8")).hexdigest()[:12]) if key else ""
+        return provider, credential_id
+
+    def _wait_until(self, target: float, *, cancel_event=None, emit=None) -> None:
+        """Sleep until wall-clock ``target`` in 0.25s slices, cancelling
+        promptly. ``emit`` (optional) runs once per slice so a long in-place
+        cooldown publishes a live ``rate_limit`` countdown event. Idle cooldown
+        time is NOT clamped to the run deadline: the caller pre-authorizes the
+        wait against the wall-clock budget, so waiting out a rate limit never
+        extends a shared active-work deadline (and never lets a concurrent
+        sleeper do so either)."""
+        if self._cancel_requested(cancel_event):
+            raise RunCancelledError("Stopped by user during the rate-limit wait.")
+        remaining = max(0.0, float(target) - time.time())
+        if remaining <= 0:
+            return
+        if time.sleep is not _REAL_SLEEP:
+            # A mocked clock (tests): one call mirrors _sleep_cancelable. A
+            # real FakeClock advances on its own; a plain no-op cannot wait, so
+            # we treat the wait as satisfied instead of looping forever.
+            time.sleep(remaining)
+            if emit is not None:
+                emit()
+            if self._cancel_requested(cancel_event):
+                raise RunCancelledError(
+                    "Stopped by user during the rate-limit wait.")
+            return
+        while remaining > 0:
+            if self._cancel_requested(cancel_event):
+                raise RunCancelledError(
+                    "Stopped by user during the rate-limit wait.")
+            chunk = min(0.25, remaining)
+            time.sleep(chunk)
+            if emit is not None:
+                emit()
+            remaining = max(0.0, float(target) - time.time())
+
+    def _await_shared_cooldown(self, cancel_event=None) -> None:
+        """Wait out an active shared cooldown for this client's credential slot
+        (staggered), before sending. Returns immediately when the slot is free,
+        so an unaffected credential proceeds without waiting (W019)."""
+        provider, cred_id = self._credential_identity()
+        wake = _cooldowns.join(provider, cred_id)
+        if wake is None:
+            return
+        self._wait_until(wake, cancel_event=cancel_event)
+
+    def _in_place_wait_authorized(self, retry_after_s: float) -> bool:
+        """True when a LONG cooldown may be waited out in-place: auto_resume is
+        on AND the wait fits within the run's wall-clock deadline (monotonic).
+        Without a deadline the wait is unbounded, so it is never done in-place
+        (the surface parks the task instead)."""
+        if not bool(getattr(self.cfg, "auto_resume_rate_limits", False)):
+            return False
+        deadline = self._run_deadline()
+        if deadline is None:
+            return False
+        return time.monotonic() + float(retry_after_s) <= float(deadline)
+
+    def _rate_limit_paused(self, cause, provider: str, cred_id: str,
+                           reset_at: float, retry_after_s: float,
+                           hard_quota: bool) -> RateLimitPausedError:
+        """A ``RateLimitPausedError`` carrying the full cooldown context the
+        surface needs (provider, credential_id, hard_quota, exact reset time)."""
+        err = RateLimitPausedError(
+            f"Rate limit cooldown is {retry_after_s:.0f}s; task paused for "
+            "automatic resume.",
+            provider=provider, retry_after_s=retry_after_s, reset_at=reset_at)
+        err.credential_id = str(cred_id or "")
+        err.hard_quota = bool(hard_quota)
+        err.__cause__ = cause
+        return err
+
+    def _execute_with_retry(self, fn, *args, **kwargs):
+        """Run ``fn(*args, **kwargs)`` (one request attempt) under the SINGLE
+        call-level retry pipeline shared by ``chat()`` and ``chat_turn()``:
+        bounded rate-limit & transient-HTTP retries with ``RetryPolicy``
+        exponential backoff + jitter, run-deadline clamping
+        (``_check_run_deadline()``), cancellable sleep, and typed ``rate_limit``
+        events. Long cooldowns (> ``_MAX_INLINE_RATE_WAIT``) are waited out
+        in-place when auto_resume is on and within budget, else handed back to
+        the surface as ``RateLimitPausedError``. Never retries after partial
+        output or a hard-quota/auth failure."""
+        cancel_event = kwargs.get("cancel_event")
+        policy = RetryPolicy(max_attempts=_MAX_RATE_LIMIT_RETRIES + 1,
+                             base_s=2.0, cap_s=30.0)
+        delay = 2.0
+        started = time.time()
+        announced = False
+        attempt = 0
+        rate_waits = 0
+        # Wait out a sibling's active cooldown ONCE, before the first send. A
+        # retry after THIS worker's own 429 already slept through its inline
+        # wait, so re-joining the shared slot here would double-wait.
+        self._await_shared_cooldown(cancel_event=cancel_event)
+        while True:
+            attempt += 1
+            if attempt > 1:
+                self._check_run_deadline()
+            try:
+                return fn(*args, **kwargs)
+            except _Transient as e:
+                if e.rate_limited:
+                    rate_waits += 1
+                    provider, cred_id = self._credential_identity()
+                    raw = getattr(e, "retry_after_s", None)
+                    if raw is None:
+                        raw = getattr(e, "retry_after", None)
+                    # The raw (unclamped) server delay drives the pause-vs-inline
+                    # decision; RetryPolicy only caps the synthetic backoff.
+                    retry_after_s = policy.retry_delay(rate_waits, raw, rng=random)
+                    reset_at = time.time() + retry_after_s
+                    hard_quota = bool(getattr(e, "hard_quota", False))
+                    is_429 = getattr(e, "status_code", None) == 429
+                    self._emit_event(
+                        "rate_limit", retry_after_s=retry_after_s,
+                        reset_at=reset_at, provider=provider,
+                        credential_id=cred_id, hard_quota=hard_quota)
+                    auto_resume = bool(getattr(
+                        self.cfg, "auto_resume_rate_limits", False))
+                    if retry_after_s > _MAX_INLINE_RATE_WAIT:
+                        if auto_resume and self._in_place_wait_authorized(
+                                retry_after_s):
+                            # A real 429 marks the shared slot so siblings wait
+                            # it out too (staggered, never in lockstep).
+                            if is_429:
+                                _cooldowns.register(provider, cred_id, reset_at)
+                            print(f"[rate limited by {provider}; waiting "
+                                  f"{retry_after_s:.0f}s in place "
+                                  "(auto-resume)]", file=sys.stderr)
+
+                            def _countdown() -> None:
+                                self._emit_event(
+                                    "rate_limit", retry_after_s=retry_after_s,
+                                    reset_at=reset_at, provider=provider,
+                                    credential_id=cred_id, hard_quota=hard_quota,
+                                    phase="waiting",
+                                    remaining_s=max(0.0, reset_at - time.time()))
+                            self._wait_until(reset_at, cancel_event=cancel_event,
+                                             emit=_countdown)
+                            continue
+                        # Pause: hand the cooldown back to the surface. It owns
+                        # the cross-surface resume, so no in-process registry
+                        # entry is left behind to stale a later sibling.
+                        raise self._rate_limit_paused(
+                            e, provider, cred_id, reset_at, retry_after_s,
+                            hard_quota)
+                    # A real 429 marks the shared slot (siblings wait) before
+                    # the inline retry.
+                    if is_429:
+                        _cooldowns.register(provider, cred_id, reset_at)
+                    if rate_waits > _MAX_RATE_LIMIT_RETRIES:
+                        if auto_resume:
+                            raise self._rate_limit_paused(
+                                e, provider, cred_id, reset_at, retry_after_s,
+                                hard_quota)
+                        raise LLMError(
+                            f"The server kept rate-limiting requests "
+                            f"({_MAX_RATE_LIMIT_RETRIES} retries). Last "
+                            f"response: {e}") from e
+                    wait = retry_after_s
+                    wait += random.uniform(0, 0.25 * max(wait, 1.0))
+                    print(f"[rate limited by the server; waiting {wait:.0f}s "
+                          f"({rate_waits}/{_MAX_RATE_LIMIT_RETRIES})]",
+                          file=sys.stderr)
+                    self._sleep_cancelable(wait, cancel_event=cancel_event)
+                    continue
+                # rate_limited=False: the local model is still loading.
+                waited = time.time() - started
+                if waited >= self.cfg.load_wait_seconds:
+                    raise LLMError(
+                        f"The model server was still not ready for "
+                        f"'{self.cfg.model}' after {waited:.0f}s.\n"
+                        "  If you are switching models, the server may be waiting "
+                        "for the previous one\n"
+                        "  to unload. Check its model-management UI, or raise "
+                        "load_wait_seconds in your config.\n"
+                        f"  Last response: {e}") from e
+                if not announced:
+                    print(f"[waiting for '{self.cfg.model}' to load -- switching "
+                          f"models can take a minute or two]", file=sys.stderr)
+                    announced = True
+                elif attempt % 5 == 0:
+                    print(f"[still waiting, {waited:.0f}s elapsed]",
+                          file=sys.stderr)
+                self._sleep_cancelable(delay + random.uniform(0, 0.5),
+                                       cancel_event=cancel_event)
+                delay = min(delay * 1.6, 10.0)
+                continue
+
     def chat(self, messages: list[dict], max_tokens: int, schema: dict | None = None,
              stream: bool | None = None, disable_thinking: bool | None = None,
              thinking_level: str | None = None,
@@ -1208,16 +1425,10 @@ class LLMClient(
         if self._no_system_role:
             messages = fold_system(messages)
         self._slot_cache_restore(messages)
-        delay = 2.0
-        started = time.time()
-        announced = False
-        attempt = 0
         trimmed_once = False
         shrunk_once = False
         empty_streak = 0        # consecutive empty streamed replies
-        rate_waits = 0          # rate-limit retries, budgeted apart from loading
         while True:
-            attempt += 1
             # Fit the REPLY to the window: llama.cpp/LM Studio reject requests
             # whose prompt + max_tokens exceed it. Only max_tokens moves.
             window = self.cfg.context_tokens
@@ -1231,12 +1442,11 @@ class LLMClient(
                     max_tokens = fit
             try:
                 self._call_disable_thinking = disable_thinking
-                text = self._chat_once(messages, max_tokens, schema, stream,
-                                       disable_thinking, json_schema=json_schema,
-                                       thinking_level=thinking_level,
-                                       cancel_event=cancel_event,
-                                       on_stream=on_stream,
-                                       trip_circuit=trip_circuit)
+                text = self._execute_with_retry(
+                    self._chat_once, messages, max_tokens, schema, stream,
+                    disable_thinking, json_schema=json_schema,
+                    thinking_level=thinking_level, cancel_event=cancel_event,
+                    on_stream=on_stream, trip_circuit=trip_circuit)
             except ContextOverflowError as e:
                 # The server's window is smaller than our budgets assumed
                 # (stock LM Studio 8192 / Ollama 4096). Halve the reply budget
@@ -1317,70 +1527,6 @@ class LLMClient(
                     "in itself.\nTry a different quant or a different model; "
                     "Gemma and Qwen templates are\nmore permissive than "
                     "Mistral's.") from e
-            except _Transient as e:
-                if e.rate_limited:
-                    # A provider asking us to slow down is not a model load:
-                    # own budget, honour Retry-After, add jitter.
-                    rate_waits += 1
-                    retry_after_s = max(
-                        0.0, float(e.retry_after if e.retry_after is not None
-                                   else min(2.0 * 2 ** (rate_waits - 1), 30.0)))
-                    reset_at = time.time() + retry_after_s
-                    provider = (str(getattr(self.cfg, "provider", "") or "")
-                                or urlparse(str(getattr(
-                                    self.cfg, "base_url", "") or "")).hostname
-                                or "hosted")
-                    self._emit_event(
-                        "rate_limit", retry_after_s=retry_after_s,
-                        reset_at=reset_at, provider=provider)
-                    auto_resume = bool(getattr(
-                        self.cfg, "auto_resume_rate_limits", False))
-                    if auto_resume and retry_after_s > _MAX_INLINE_RATE_WAIT:
-                        raise RateLimitPausedError(
-                            f"Rate limit cooldown is {retry_after_s:.0f}s; "
-                            "task paused for automatic resume.",
-                            provider=provider, retry_after_s=retry_after_s,
-                            reset_at=reset_at) from e
-                    if rate_waits > _MAX_RATE_LIMIT_RETRIES:
-                        if auto_resume:
-                            raise RateLimitPausedError(
-                                "Rate-limit retries exhausted; task paused "
-                                "for automatic resume.",
-                                provider=provider,
-                                retry_after_s=retry_after_s,
-                                reset_at=reset_at) from e
-                        raise LLMError(
-                            f"The server kept rate-limiting requests "
-                            f"({_MAX_RATE_LIMIT_RETRIES} retries). Last "
-                            f"response: {e}") from e
-                    wait = retry_after_s
-                    wait += random.uniform(0, 0.25 * max(wait, 1.0))
-                    print(f"[rate limited by the server; waiting {wait:.0f}s "
-                          f"({rate_waits}/{_MAX_RATE_LIMIT_RETRIES})]",
-                          file=sys.stderr)
-                    self._sleep_cancelable(wait, cancel_event=cancel_event)
-                    continue
-                waited = time.time() - started
-                if waited >= self.cfg.load_wait_seconds:
-                    raise LLMError(
-                        f"The model server was still not ready for "
-                        f"'{self.cfg.model}' after {waited:.0f}s.\n"
-                        "  If you are switching models, the server may be waiting "
-                        "for the previous one\n"
-                        "  to unload. Check its model-management UI, or raise "
-                        "load_wait_seconds in your config.\n"
-                        f"  Last response: {e}") from e
-                if not announced:
-                    print(f"[waiting for '{self.cfg.model}' to load -- switching "
-                          f"models can take a minute or two]", file=sys.stderr)
-                    announced = True
-                elif attempt % 5 == 0:
-                    print(f"[still waiting, {waited:.0f}s elapsed]", file=sys.stderr)
-                self._sleep_cancelable(delay + random.uniform(0, 0.5),
-                                       cancel_event=cancel_event)
-                delay = min(delay * 1.6, 10.0)
-                continue
-
             if not stream or (text or "").strip():
                 self._slot_cache_save(messages)
                 return text
