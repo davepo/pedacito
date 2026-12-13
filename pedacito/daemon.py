@@ -257,6 +257,11 @@ class WorkspaceSession:
     _rate_limit_resume: threading.Event = field(
         default_factory=threading.Event, repr=False, compare=False)
     _rate_limit_worker_parked: bool = False
+    # True when a live worker surfaced ``RateLimitPausedError`` and STOPPED
+    # (``_park_for_rate_limit(parked_worker=False)``). Such a session must be
+    # resumed explicitly; the cooldown watcher never blind-replays it via
+    # ``_spawn_prompt`` (which would duplicate already-completed edits).
+    _rate_limit_worker_exited: bool = False
     changed_files: list[str] = field(default_factory=list)
     background: bool = False
     # WP-5104: the per-session webhook permission relay (None when the session
@@ -1587,6 +1592,12 @@ class DaemonServer:
                             # In-place resume: wake the parked worker. Never
                             # re-dispatch the whole task.
                             ws._rate_limit_resume.set()
+                        elif ws._rate_limit_worker_exited:
+                            # A live worker surfaced RateLimitPausedError and
+                            # stopped. Surface the paused/exhausted state and
+                            # require explicit continuation: NEVER blind-replay
+                            # the already-started task (which duplicates edits).
+                            continue
                         else:
                             # Restored session (no live worker): re-dispatch.
                             self._spawn_prompt(ws, ws.task, ws.rate_limit_apply,
@@ -1741,6 +1752,7 @@ class DaemonServer:
         with self._lock:
             ws.state = "paused_rate_limit"
             ws._rate_limit_worker_parked = bool(parked_worker)
+            ws._rate_limit_worker_exited = not bool(parked_worker)
             ws._rate_limit_resume.clear()
         return ws.auto_resume_rate_limits
 

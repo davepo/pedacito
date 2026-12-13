@@ -241,6 +241,50 @@ def test_daemon_w041_parked_worker_stops_without_top_level_replay(tmp_path):
         srv.stop()
 
 
+def test_daemon_w041_escaped_rate_limit_does_not_replay_on_cooldown_expiry(tmp_path):
+    edits = []
+    spawn_calls = []
+    (tmp_path / "file.txt").write_text("orig\n", encoding="utf-8")
+
+    def runner(ctx, task, apply_):
+        edits.append(1)
+        with (tmp_path / "file.txt").open("a", encoding="utf-8") as f:
+            f.write(f"edit-{len(edits)}\n")
+        raise _rl_err(reset_at=time.time() + 300.0)
+
+    srv, ws, _root = _daemon(tmp_path, runner, auto_resume=True)
+    original_spawn = srv._spawn_prompt
+
+    def spy_spawn(w, task, apply_, pinned=None):
+        spawn_calls.append(task)
+        return original_spawn(w, task, apply_, pinned=pinned)
+
+    srv._spawn_prompt = spy_spawn
+    try:
+        srv._spawn_prompt(ws, "edit then pause", False)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and ws.state != "paused_rate_limit":
+            time.sleep(0.05)
+        assert ws.state == "paused_rate_limit"
+        # The worker must park and STOP (never a while-True runner replay).
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and ws.workers:
+            time.sleep(0.05)
+        assert ws.workers == []
+        assert edits == [1]
+
+        # Expire the cooldown: the watcher must NOT re-dispatch the task from
+        # the top, which would duplicate the already-completed edit.
+        ws.rate_limit_reset_at = time.time() - 0.1
+        time.sleep(2.0)                  # a full _cooldown_watch poll cycle
+        assert spawn_calls == ["edit then pause"]  # zero _spawn_prompt replay
+        assert edits == [1]              # runner never re-run from the top
+        assert (tmp_path / "file.txt").read_text(encoding="utf-8") \
+            == "orig\nedit-1\n"
+    finally:
+        srv.stop()
+
+
 class _ResumeThatCancels(threading.Event):
     """A resume Event whose ``wait`` also sets the cancel event, modelling the
     wakeup race: the resume signal and a user cancel land in the same slice."""

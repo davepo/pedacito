@@ -10,6 +10,42 @@ from ..tokens import estimate_messages
 from .http import _classify_error
 
 
+class _ToolDeltaTrackingProxy:
+    """Notes OpenAI Responses tool-call SSE deltas while forwarding ``iter_lines``.
+
+    Tool-call deltas (``response.output_item.added`` / ``function_call`` and
+    ``response.function_call_arguments.delta``) are parsed inside
+    ``transport_openai.parse_sse_stream`` and never reach ``on_text`` /
+    ``on_reasoning``, so a committed tool-call partial that is followed by an
+    SSE ``error`` would otherwise look like a clean (retryable) 0-token drop.
+    This proxy flags any emitted tool-call delta on ``self`` so
+    ``_guard_native_stream`` can treat the subsequent ``StreamError`` as
+    non-retryable (WP-9105 5A)."""
+
+    def __init__(self, resp, on_tool_delta):
+        self._resp = resp
+        self._on_tool_delta = on_tool_delta
+
+    def iter_lines(self, *args, **kwargs):
+        for raw in self._resp.iter_lines(*args, **kwargs):
+            text = (raw.decode("utf-8", "replace")
+                    if isinstance(raw, bytes) else str(raw or ""))
+            if text.startswith("data:") and (
+                '"functionCall"' in text
+                or '"response.function_call_arguments.delta"' in text
+                or ('"response.output_item.added"' in text
+                    and '"function_call"' in text)
+            ):
+                self._on_tool_delta()
+            yield raw
+
+    def close(self):
+        return self._resp.close()
+
+    def __getattr__(self, name):
+        return getattr(self._resp, name)
+
+
 class _OpenAIResponsesTransportMixin:
     """One OpenAI ``/v1/responses`` request."""
 
@@ -145,6 +181,7 @@ class _OpenAIResponsesTransportMixin:
         r = self._native_http_post(url, payload, headers, stream=True,
                                    auth_hint=auth_hint,
                                    trip_circuit=trip_circuit)
+        r = self._track_tool_deltas(r)
         return self._guard_native_stream(
             lambda: self._run_native_stream_resilient(
                 r,
@@ -160,14 +197,16 @@ class _OpenAIResponsesTransportMixin:
 
     def _guard_native_stream(self, call):
         """Run a ``_run_native_stream_resilient`` invocation and turn an SSE
-        rate-limit ``StreamError`` that arrived AFTER partial output into a
-        non-retryable ``LLMError``, so committed text/reasoning is never
-        re-emitted by ``_execute_with_retry`` (WP-9105 5A)."""
+        rate-limit ``StreamError`` that arrived AFTER partial output (text,
+        reasoning, or a committed tool-call delta) into a non-retryable
+        ``LLMError``, so committed output is never re-emitted by
+        ``_execute_with_retry`` (WP-9105 5A)."""
         try:
             return call()
         except _Transient as e:
-            if getattr(e, "rate_limited", False) \
-                    and self.first_token_at is not None:
+            if getattr(e, "rate_limited", False) and (
+                    self.first_token_at is not None
+                    or getattr(self, "stream_tokens_committed", False)):
                 self.stream_tokens_committed = True
                 self.stream_truncated = True
                 raise _classify_error(
@@ -177,6 +216,14 @@ class _OpenAIResponsesTransportMixin:
                     retryable=False, hard_quota=False,
                     tokens_committed=True) from e
             raise
+
+    def _track_tool_deltas(self, resp):
+        """Wrap a streamed Responses response so any committed tool-call SSE
+        delta marks ``stream_tokens_committed`` (see ``_ToolDeltaTrackingProxy``)."""
+        def _on_tool_delta() -> None:
+            self.stream_tokens_committed = True
+
+        return _ToolDeltaTrackingProxy(resp, _on_tool_delta)
 
     def _consume_openai_responses_data(self, data: dict, *, native: bool,
                                        prompt_est: int, t0: float) -> str:

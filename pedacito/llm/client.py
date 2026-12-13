@@ -1294,6 +1294,16 @@ class LLMClient(
             try:
                 return fn(*args, **kwargs)
             except _Transient as e:
+                if getattr(self, "stream_tokens_committed", False):
+                    # Partial output was already committed to the caller:
+                    # NEVER retry or re-emit it, even if a transport still
+                    # surfaced a transient (WP-9105 5A defense-in-depth).
+                    err = LLMError(
+                        f"stream error after partial output: {e}")
+                    err.retryable = False
+                    err.hard_quota = False
+                    err.tokens_committed = True
+                    raise err from e
                 if e.rate_limited:
                     rate_waits += 1
                     provider, cred_id = self._credential_identity()
@@ -1380,6 +1390,12 @@ class LLMClient(
                           f"({rate_waits}/{_MAX_RATE_LIMIT_RETRIES})]",
                           file=sys.stderr)
                     self._sleep_cancelable(wait, cancel_event=cancel_event)
+                    # The inline (<= _MAX_INLINE_RATE_WAIT) cooldown finished
+                    # and the call resumes: clear the surface's rate-limit
+                    # indicator too, not only on the long in-place wait path.
+                    self._emit_event("rate_limit_resume",
+                                     provider=provider,
+                                     credential_id=cred_id)
                     continue
                 # rate_limited=False: the local model is still loading.
                 waited = time.time() - started

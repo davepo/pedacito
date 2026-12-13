@@ -692,6 +692,86 @@ def test_responses_stream_error_after_partial_output_never_retries(
     assert fault_server.calls == 1        # never retried / re-emitted
 
 
+def test_gemini_stream_error_after_partial_output_never_retries(
+        fault_server, monkeypatch):
+    monkeypatch.setattr("pedacito.llm.time.sleep", lambda s: None)
+    monkeypatch.setattr("pedacito.llm.random.uniform", lambda a, b: 0.0)
+    fault_server.plan = [
+        {"kind": "sse_ok", "chunks": [
+            'data: {"candidates":[{"content":{"parts":[{"text":"Partial gemini"}]}}]}\n\n',
+            'data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota"}}\n\n',
+        ]},
+        {"kind": "http", "status": 200, "body": _ok_body("SHOULD NOT BE SENT")},
+    ]
+    cfg = _cfg(base_url=f"http://127.0.0.1:{fault_server.server_address[1]}/v1",
+               provider="gemini", api_key="sk-test")
+    client = LLMClient(cfg)
+    client.echo_stream = False
+    with pytest.raises(LLMError) as exc:
+        client.chat([{"role": "user", "content": "hi"}], 50, stream=True)
+    assert getattr(exc.value, "tokens_committed", None) is True
+    assert getattr(exc.value, "retryable", None) is False
+    assert client.stream_tokens_committed is True
+    assert client.partial_text == "Partial gemini"
+    assert fault_server.calls == 1        # never retried / re-emitted 6x
+
+
+def test_responses_stream_error_after_partial_tool_call_never_retries(
+        fault_server, monkeypatch):
+    monkeypatch.setattr("pedacito.llm.time.sleep", lambda s: None)
+    monkeypatch.setattr("pedacito.llm.random.uniform", lambda a, b: 0.0)
+    fault_server.plan = [
+        {"kind": "sse_ok", "chunks": [
+            'data: {"type":"response.output_item.added","output_index":0,'
+            '"item":{"id":"fc_1","type":"function_call","name":"step"}}\n\n',
+            'data: {"type":"response.function_call_arguments.delta",'
+            '"output_index":0,"delta":"{\\"action\\":\\"x\\"}"}\n\n',
+            'data: {"type":"error","error":'
+            '{"code":"rate_limit_exceeded","message":"slow"}}\n\n',
+        ]},
+        {"kind": "http", "status": 200, "body": _ok_body("SHOULD NOT BE SENT")},
+    ]
+    cfg = _cfg(base_url=f"http://127.0.0.1:{fault_server.server_address[1]}/v1",
+               provider="openai-responses", api_key="sk-test",
+               openai_responses=True)
+    client = LLMClient(cfg)
+    client.echo_stream = False
+    with pytest.raises(LLMError) as exc:
+        client.chat([{"role": "user", "content": "hi"}], 50, stream=True)
+    assert getattr(exc.value, "tokens_committed", None) is True
+    assert getattr(exc.value, "retryable", None) is False
+    assert client.stream_tokens_committed is True
+    assert fault_server.calls == 1        # never retried / re-emitted
+
+
+def test_inline_short_rate_limit_wait_emits_rate_limit_resume(monkeypatch):
+    calls = []
+
+    def post(url, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            return _FakeResp(
+                429,
+                text='{"error": {"message": "slow", "code": "rate_limit_exceeded"}}',
+                headers={"Retry-After": "5"})
+        return _FakeResp(200, body=_ok_body("ok after short wait"))
+
+    monkeypatch.setattr("pedacito.llm.requests.post", post)
+    monkeypatch.setattr("pedacito.llm.time.sleep", lambda s: None)
+    monkeypatch.setattr("pedacito.llm.random.uniform", lambda a, b: 0.0)
+    cfg = _cfg(base_url="https://api.openai.com/v1", provider="openai",
+               api_key="sk-test", auto_resume_rate_limits=True)
+    client = LLMClient(cfg)
+    events = []
+    client._emit_event = lambda kind, **fields: events.append(kind)
+    out = client.chat([{"role": "user", "content": "hi"}], 10)
+    assert out == "ok after short wait"
+    assert "rate_limit" in events
+    # The inline (<=120s) cooldown finished and the call resumed: the surface's
+    # rate-limit indicator must clear too, not only on the long in-place path.
+    assert "rate_limit_resume" in events
+
+
 def test_repeated_long_429_respects_finite_attempt_cap(fake_clock, monkeypatch):
     calls = []
 
