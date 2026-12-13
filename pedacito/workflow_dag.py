@@ -161,9 +161,13 @@ class WorkflowNode:
     publish_topic: str = ""
     subscribe_topics: tuple[str, ...] = ()
     worktree_isolated: bool = False
+    role: str = "explore"
+    profile: str = ""
+    evidence_scope: tuple[str, ...] = ()
+    subagents: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "id": self.id,
             "kind": self.kind,
             "persona": self.persona,
@@ -177,6 +181,13 @@ class WorkflowNode:
             "subscribe_topics": list(self.subscribe_topics),
             "worktree_isolated": self.worktree_isolated,
         }
+        if self.role != "explore" or self.profile or self.evidence_scope or self.subagents:
+            out["role"] = self.role
+            out["profile"] = _clean_text(self.profile, 120)
+            out["evidence_scope"] = list(self.evidence_scope)
+            if self.subagents:
+                out["subagents"] = [dict(item) for item in self.subagents]
+        return out
 
 
 @dataclass(frozen=True)
@@ -216,6 +227,33 @@ def _coerce_node(raw: Any, index: int) -> WorkflowNode:
     if persona_name and not re.fullmatch(r"[A-Za-z0-9_-]+", persona_name):
         raise WorkflowSpecError(
             f"node {node_id!r} has an invalid persona name {persona_name!r}")
+    role = _as_str(raw.get("role") or "explore").lower()
+    if role not in ("explore", "general", "verifier"):
+        raise WorkflowSpecError(
+            f"node {node_id!r} has invalid role {role!r}; use explore, general, or verifier")
+    raw_subs = raw.get("subagents")
+    if raw_subs is None:
+        raw_subs = raw.get("tasks")
+    subs: list[dict[str, Any]] = []
+    if raw_subs is not None:
+        if not isinstance(raw_subs, list):
+            raise WorkflowSpecError(f"node {node_id!r} subagents must be a list of tables")
+        for s_idx, item in enumerate(raw_subs, 1):
+            if not isinstance(item, dict):
+                raise WorkflowSpecError(
+                    f"node {node_id!r} subagent #{s_idx} must be a table/mapping")
+            s_role = _as_str(item.get("role") or role).lower()
+            if s_role not in ("explore", "general", "verifier"):
+                raise WorkflowSpecError(
+                    f"node {node_id!r} subagent #{s_idx} has invalid role {s_role!r}")
+            subs.append({
+                "id": _as_str(item.get("id") or f"s{s_idx}"),
+                "role": s_role,
+                "profile": _as_str(item.get("profile") or raw.get("profile")),
+                "evidence_scope": _as_tuple(item.get("evidence_scope")),
+                "brief": _as_str(item.get("brief") or item.get("content") or item.get("prompt")),
+                "depends_on": _as_tuple(item.get("depends_on")),
+            })
     return WorkflowNode(
         id=node_id,
         kind=kind,
@@ -230,6 +268,10 @@ def _coerce_node(raw: Any, index: int) -> WorkflowNode:
         publish_topic=_as_str(raw.get("publish_topic")),
         subscribe_topics=_as_tuple(raw.get("subscribe_topics")),
         worktree_isolated=_as_bool(raw.get("worktree_isolated", False)),
+        role=role,
+        profile=_as_str(raw.get("profile")),
+        evidence_scope=_as_tuple(raw.get("evidence_scope")),
+        subagents=tuple(subs),
     )
 
 
@@ -478,6 +520,20 @@ def validate_workflow_dag(spec: WorkflowSpec, root: Path | None = None) -> list[
     for node in spec.nodes:
         if node.kind not in _NODE_KINDS:
             errors.append(f"node {node.id}: unknown kind {node.kind!r}")
+        if node.role not in ("explore", "general", "verifier"):
+            errors.append(f"node {node.id}: invalid role {node.role!r}")
+        if node.subagents:
+            sub_ids = [str(s.get("id") or f"s{i}") for i, s in enumerate(node.subagents, 1)]
+            known_subs = set(sub_ids)
+            for s in node.subagents:
+                s_role = str(s.get("role") or node.role or "explore").lower()
+                if s_role not in ("explore", "general", "verifier"):
+                    errors.append(f"node {node.id}: invalid subagent role {s_role!r}")
+                for dep in (s.get("depends_on") or ()):
+                    if dep not in known_subs:
+                        errors.append(
+                            f"node {node.id} subagent {s.get('id')!r} depends on unknown subagent {dep!r}"
+                        )
         for dep in node.depends_on:
             if dep not in known:
                 errors.append(
@@ -708,6 +764,7 @@ class WorkflowRunContext:
     blackboard: Any = None
     persona: personas.AgentPersona | None = None
     handoffs: tuple[dict[str, Any], ...] = ()
+    cancel_event: threading.Event | None = None
 
 
 def _new_run_id() -> str:
@@ -859,10 +916,14 @@ def _normalise_result(
 
 def _client_and_index(ctx: WorkflowRunContext) -> tuple[Any, Any]:
     cfg = ctx.cfg
-    client = getattr(cfg, "_workflow_client", None)
-    if client is None:
-        from .llm import LLMClient
-        client = LLMClient(cfg)
+    cfg_dict = getattr(cfg, "__dict__", {})
+    if "_workflow_client" in cfg_dict:
+        client = cfg_dict["_workflow_client"]
+    else:
+        client = getattr(cfg, "_workflow_client", None)
+        if client is None:
+            from .llm import LLMClient
+            client = LLMClient(cfg)
     index = getattr(cfg, "_workflow_index", None)
     if index is None:
         from .index import Index
@@ -941,8 +1002,15 @@ def _default_node_runner(node: WorkflowNode, ctx: WorkflowRunContext) -> Any:
         }
     if node.kind == "subagent_parallel":
         from . import subagent
+        from .tools import execution as exec_tools
+
+        if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+            return {"status": "failed", "error": "cancelled", "summary": ""}
+
         client, index = _client_and_index(ctx)
-        briefs = _parallel_briefs(node.prompt)
+        if client is None:
+            return {"status": "failed", "error": "missing model client", "summary": ""}
+
         run_root = ctx.root
         branch = ""
         if node.worktree_isolated:
@@ -966,22 +1034,203 @@ def _default_node_runner(node: WorkflowNode, ctx: WorkflowRunContext) -> Any:
             work_cfg = session_ctx.clone_config(cfg)
             work_cfg._root = str(run_root)
 
-        def _one(brief: str) -> str:
-            return subagent.tool_task(work_index, work_cfg, client, brief)
+        # Build structured worker entries with role, profile, evidence_scope, depends_on
+        entries: list[dict[str, Any]] = []
+        if node.subagents:
+            for s_idx, item in enumerate(node.subagents, 1):
+                entries.append({
+                    "id": str(item.get("id") or f"s{s_idx}"),
+                    "role": str(item.get("role") or node.role or "explore").strip().lower(),
+                    "profile": str(item.get("profile") or node.profile or "").strip(),
+                    "evidence_scope": tuple(item.get("evidence_scope") or ()),
+                    "brief": str(item.get("brief") or item.get("content") or item.get("prompt") or "").strip(),
+                    "depends_on": tuple(item.get("depends_on") or ()),
+                })
+        else:
+            briefs = _parallel_briefs(node.prompt)
+            node_role = str(node.role or "explore").strip().lower()
+            node_profile = str(node.profile or "").strip()
+            node_scope = tuple(node.evidence_scope or ())
+            for b_idx, brief in enumerate(briefs):
+                if len(briefs) > 1 and len(node_scope) == len(briefs):
+                    item_scope = (node_scope[b_idx],)
+                else:
+                    item_scope = node_scope
+                entries.append({
+                    "id": f"s{b_idx + 1}",
+                    "role": node_role,
+                    "profile": node_profile,
+                    "evidence_scope": item_scope,
+                    "brief": brief,
+                    "depends_on": (),
+                })
 
-        workers = max(1, min(len(briefs), int(ctx.spec.max_parallel or 1)))
-        from .session_ctx import ContextThreadPoolExecutor
-        with ContextThreadPoolExecutor(max_workers=workers) as pool:
-            digests = list(pool.map(_one, briefs))
-        joined = "\n\n".join(digests)
-        failed = bool(digests) and all(str(item).startswith("ERROR")
-                                       for item in digests)
-        summary = joined
+        parent_policy = getattr(work_cfg, "policy", None)
+        if parent_policy is None:
+            cur = session_ctx.current_session()
+            if cur is not None:
+                parent_policy = getattr(cur, "policy", None)
+
+        prepared_by_id: dict[str, dict[str, Any]] = {}
+        for entry in entries:
+            prep, prep_err = exec_tools._prepare_child_plan_item(
+                work_index,
+                work_cfg,
+                client,
+                {
+                    "role": entry["role"],
+                    "content": entry["brief"],
+                    "profile": entry["profile"],
+                    "evidence_scope": entry["evidence_scope"],
+                    "session_id": "",
+                },
+                parent_policy=parent_policy,
+                root=run_root,
+            )
+            if prep is None or prep_err:
+                return {
+                    "status": "failed",
+                    "error": prep_err or f"subagent {entry['id']} preparation failed",
+                    "summary": "",
+                }
+            prepared_by_id[entry["id"]] = prep
+
+        parent_ctx = session_ctx.SessionContext(
+            root=run_root,
+            cfg=work_cfg,
+            idx=work_index,
+            client=client,
+            policy=parent_policy,
+            parent_session_id=ctx.run.run_id,
+            mode="daemon",
+        )
+        if ctx.cancel_event is not None:
+            parent_ctx.cancel_event = ctx.cancel_event
+
+        max_par = max(1, int(ctx.spec.max_parallel or 1))
+        has_deps = any(entry["depends_on"] for entry in entries)
+        legacy_unpartitioned = (
+            not node.subagents
+            and not node.evidence_scope
+            and len(entries) > 1
+            and entries[0]["role"] == "explore"
+        )
+
+        statuses: dict[str, str] = {e["id"]: "pending" for e in entries}
+        ordered_outcomes: list[tuple[dict[str, Any], Any]] = []
+        outcomes_meta: dict[str, dict[str, Any]] = {}
+        cancelled = False
+
+        def _dispatch_wave(wave_entries: list[dict[str, Any]]) -> None:
+            specs = [
+                subagent.SubagentSpec(
+                    role=e["role"],
+                    brief=e["brief"],
+                    evidence_scope=e["evidence_scope"],
+                    profile=e["profile"],
+                )
+                for e in wave_entries
+            ]
+            wave_preps = [prepared_by_id[e["id"]] for e in wave_entries]
+            runner = exec_tools.make_subagent_runner(
+                wave_preps,
+                parent_cfg=work_cfg,
+                parent_client=client,
+                parent_root=ctx.root,
+                cancel_event=ctx.cancel_event,
+                run_id=ctx.run.run_id,
+                outcomes_meta=outcomes_meta,
+            )
+            workers = max(1, min(len(specs), max_par))
+            outs = subagent.run_parallel_subagents(
+                parent_ctx, specs, max_workers=workers, runner=runner,
+            )
+            for e, out in zip(wave_entries, outs):
+                statuses[e["id"]] = "done" if out.ok else "failed"
+                ordered_outcomes.append((e, out))
+
+        if has_deps:
+            while any(st == "pending" for st in statuses.values()):
+                if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+                    cancelled = True
+                    break
+                progressed = False
+                ready_wave: list[dict[str, Any]] = []
+                for e in entries:
+                    if statuses[e["id"]] != "pending":
+                        continue
+                    deps = e["depends_on"]
+                    if any(statuses.get(d) in ("failed", "skipped") for d in deps):
+                        statuses[e["id"]] = "skipped"
+                        ordered_outcomes.append((
+                            e,
+                            subagent.SubagentOutcome(
+                                e["role"], "", False, "", [],
+                                error="a dependency did not complete",
+                            ),
+                        ))
+                        progressed = True
+                        continue
+                    if all(statuses.get(d) == "done" for d in deps):
+                        ready_wave.append(e)
+                if ready_wave:
+                    _dispatch_wave(ready_wave)
+                    progressed = True
+                if not progressed:
+                    for e in entries:
+                        if statuses[e["id"]] == "pending":
+                            statuses[e["id"]] = "failed"
+                            ordered_outcomes.append((
+                                e,
+                                subagent.SubagentOutcome(
+                                    e["role"], "", False, "", [],
+                                    error="unresolved subagent dependency",
+                                ),
+                            ))
+                    break
+        elif legacy_unpartitioned:
+            for e in entries:
+                if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+                    cancelled = True
+                    break
+                _dispatch_wave([e])
+        else:
+            if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+                cancelled = True
+            else:
+                _dispatch_wave(entries)
+
+        if cancelled:
+            return {
+                "status": "failed",
+                "error": "cancelled",
+                "summary": "\n\n".join(
+                    o.digest for _, o in ordered_outcomes if o.ok and o.digest
+                ),
+            }
+
+        lines: list[str] = []
+        any_failed = False
+        all_failed = bool(ordered_outcomes)
+        for e, out in ordered_outcomes:
+            if out.ok:
+                all_failed = False
+                lines.append(out.digest or f"[{e['id']}] done")
+            else:
+                any_failed = True
+                lines.append(f"ERROR [{e['id']}]: {out.error or 'failed'}")
+        summary = "\n\n".join(lines)
         if branch:
             summary += f"\n[worktree branch: {branch}]"
-        return {"status": "failed" if failed else "done",
-                "summary": summary,
-                "error": "" if not failed else "all helpers failed"}
+        failed = all_failed or (has_deps and any_failed)
+        return {
+            "status": "failed" if failed else "done",
+            "summary": summary,
+            "error": (
+                "" if not failed else
+                ("all helpers failed" if all_failed else "one or more subagents failed")
+            ),
+        }
     # blackboard_sync: the result summary is published by the caller, after
     # `_publish`, so the board never receives a duplicate handoff.
     if ctx.blackboard is None:
@@ -1006,6 +1255,14 @@ def _execute_node(
     total_cost = max(0.0, float(prior.cost_usd or 0.0))
     execution = NodeExecution(node.id, status="running", attempts=base_attempts)
     for attempt in range(1, max(0, node.max_retries) + 2):
+        if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+            return NodeExecution(
+                node.id,
+                status=("pending" if attempt == 1 else "skipped"),
+                attempts=base_attempts + attempt - 1,
+                cost_usd=total_cost,
+                error=("" if attempt == 1 else "cancelled"),
+            )
         started = time.monotonic()
         execution = NodeExecution(
             node.id, status="running", attempts=base_attempts + attempt)
@@ -1183,7 +1440,8 @@ def run_workflow(
                                          node.subscribe_topics)
             ctx = WorkflowRunContext(
                 root=root, cfg=node_cfg, spec=spec, run=run, node=node,
-                blackboard=blackboard, persona=persona, handoffs=handoffs)
+                blackboard=blackboard, persona=persona, handoffs=handoffs,
+                cancel_event=cancel_event)
             return _execute_node(node, ctx, run_runner, _persist)
 
         if len(batch) > 1:

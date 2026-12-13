@@ -331,27 +331,33 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
             "Table of contents of one file (classes, functions with line "
             "ranges), or of a directory.",
             {"file": _STR}, ("file",)),
-        _fn("edit_file",
-            "Replace text in an existing file. `search` must match the file "
-            "EXACTLY and be unique (include enough surrounding lines). Or "
-            "anchor by `symbol` (replaces that whole definition) or by "
-            "start_line/end_line (replaces that range). The result reports "
-            "syntax, undefined-name and frontend-contract errors this edit "
-            "introduced: fix them in your next call.",
-            {"file": _STR,
-             "search": {**_STR, "description": "Exact existing text to "
-                        "replace (omit when using symbol or lines)."},
-             "replace": {**_STR, "description": "The new text (empty string "
-                         "deletes the matched text)."},
-             "symbol": {**_STR, "description": "Definition to replace "
-                        "instead of `search`, e.g. `Cart.total`."},
-             "start_line": _INT, "end_line": _INT},
-            ("file", "replace")),
-        _fn("write_file",
-            "Create a file, or replace a whole file with `content`. Prefer "
-            "edit_file for changes to an existing file.",
-            {"file": _STR, "content": _STR}, ("file", "content")),
-        _fn("delete_file", "Delete a file.", {"file": _STR}, ("file",)),
+    ]
+    readonly_subagent = bool(getattr(cfg, "_subagent_readonly", False))
+    if not readonly_subagent:
+        schemas.extend([
+            _fn("edit_file",
+                "Replace text in an existing file. `search` must match the file "
+                "EXACTLY and be unique (include enough surrounding lines). Or "
+                "anchor by `symbol` (replaces that whole definition) or by "
+                "start_line/end_line (replaces that range). The result reports "
+                "syntax, undefined-name and frontend-contract errors this edit "
+                "introduced: fix them in your next call.",
+                {"file": _STR,
+                 "search": {**_STR, "description": "Exact existing text to "
+                            "replace (omit when using symbol or lines)."},
+                 "replace": {**_STR, "description": "The new text (empty string "
+                             "deletes the matched text)."},
+                 "symbol": {**_STR, "description": "Definition to replace "
+                            "instead of `search`, e.g. `Cart.total`."},
+                 "start_line": _INT, "end_line": _INT},
+                ("file", "replace")),
+            _fn("write_file",
+                "Create a file, or replace a whole file with `content`. Prefer "
+                "edit_file for changes to an existing file.",
+                {"file": _STR, "content": _STR}, ("file", "content")),
+            _fn("delete_file", "Delete a file.", {"file": _STR}, ("file",)),
+        ])
+    schemas.append(
         _fn("run_test",
             "Run the project's tests (pytest or the Node runner), optionally "
             "scoped. Returns the pass/fail tally and the condensed "
@@ -361,9 +367,10 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
              "filter": {**_STR, "description": "pytest -k expression."},
              "command": {**_STR, "description": "Alternative: a full test "
                          "command such as `pytest -q tests/test_x.py`."}}),
-    ]
-    if apply and (getattr(cfg, "allow_write", False)
-                  or security.permission_broker_active()):
+    )
+    if not readonly_subagent and apply and (
+            getattr(cfg, "allow_write", False)
+            or security.permission_broker_active()):
         # The step schema advertises `move`, so the interleaved tool set must
         # offer the same action whenever writes are enabled (or a broker can
         # approve it) instead of rejecting it as unknown (F-15).
@@ -452,14 +459,10 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
             {"command": {**_STR, "description": "Executable and arguments."},
              "file": {**_STR, "description": "Optional output image path."}},
             ("command",)))
-    if bool(getattr(cfg, "allow_subagents", False)) or broker:
-        schemas.append(_fn(
-            "task",
-            "Delegate a self-contained sub-question to a read-only subagent "
-            "and return its findings.",
-            {"content": {**_STR, "description": "The question for the "
-                         "subagent."}},
-            ("content",)))
+    if (bool(getattr(cfg, "allow_subagents", False)) or broker) \
+            and int(getattr(cfg, "_depth", 0) or 0) < 1:
+        from .tools import schema as _schema_mod
+        schemas.append(_schema_mod.task_tool_schema(cfg))
     if bool(getattr(cfg, "_interactive", False)):
         schemas.append(_fn(
             "question",
@@ -2116,13 +2119,12 @@ class _ToolRunner:
         return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
 
     def _t_task(self, args: dict) -> ToolOutcome:
-        brief = _as_text(_arg(args, "content", "question")).strip()
-        if not brief:
-            return ToolOutcome("ERROR: task needs `content`.", ok=False)
         try:
-            from . import subagent
-            obs = subagent.tool_task(self.index, self.cfg, self.client, brief,
-                                     parent=self.agent)
+            from .tools import execution as _exec_mod
+            obs = _exec_mod.tool_task_dispatch(
+                self.index, self.cfg, self.client, args,
+                parent=self.agent, ws=self.ws,
+            )
         except Exception as exc:
             return ToolOutcome(
                 f"ERROR: task failed ({type(exc).__name__}: {str(exc)[:200]}).",
