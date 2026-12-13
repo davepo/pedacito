@@ -3,7 +3,7 @@
 // Activity & plan panel, checklist and engine V2 telemetry.
 
 import { html, useEffect, useMemo, useState } from '../vendor.js';
-import { LiveStreamDrawer, PDC, RT, S, callSettings, consolidateSession, emit, job, resolveTerminalStatus, stop, stopButtonLabel, useForceStopReady } from '../app.js';
+import { LiveStreamDrawer, PDC, RT, S, callSettings, consolidateSession, emit, job, resolveTerminalStatus, stop, stopButtonLabel, stopButtonTitle, useForceStopReady } from '../app.js';
 
 const planEdit = { current: null };
 let planDiff = '';
@@ -553,6 +553,7 @@ function ActivityPane() {
     : '';
   const phase = (termStatus && termStatus !== 'done') ? termStatus : rawPhase;
   const stopLabel = stopButtonLabel(j, forceStopReady);
+  const stopTitle = stopButtonTitle(j, forceStopReady);
   return html`
     <section class="panel" id="activityPanel">
       <div class="panel-head">
@@ -561,7 +562,7 @@ function ActivityPane() {
           <i class=${'dot ' + (j ? 'busy' : 'idle')}></i><b>${phase}</b></span>
         <span class="muted small-text grow" id="engCount">
           ${PDC.fmtInt(eng.calls || 0)} ${PDC.t('gui.calls', null, 'calls')} \u00B7 ${PDC.fmtInt(eng.steps || 0)} ${PDC.t('gui.steps', null, 'steps')}</span>
-        ${j ? html`<button id="activityStopBtn" class=${forceStopReady ? 'small danger' : 'ghost small'} disabled=${!!(j.cancelled && !forceStopReady)} onClick=${() => stop(forceStopReady)}>${stopLabel}</button>` : null}
+        ${j ? html`<button id="activityStopBtn" class=${forceStopReady ? 'small danger' : 'ghost small'} title=${stopTitle || null} disabled=${!!(j.cancelled && !forceStopReady)} onClick=${() => stop(forceStopReady)}>${stopLabel}</button>` : null}
       </div>
       <div id="activityBody">
         <${LiveStreamDrawer} />
@@ -651,6 +652,7 @@ function PlanPane() {
           : '';
   const forceStopReady = useForceStopReady(j);
   const stopLabel = stopButtonLabel(j, forceStopReady);
+  const stopTitle = stopButtonTitle(j, forceStopReady);
   const icons = { todo: '\u25CB', done: '\u2713', failed: '\u2717', skipped: '\u2013', unverified: '?' };
   useEffect(() => {
     if (S.ui.planEditing && planEdit.current) {
@@ -681,7 +683,7 @@ function PlanPane() {
                   onClick=${() => PDC.runPlan()}>${PDC.t('gui.run', null, 'Run')}</button>
           <button class="small" disabled=${running} title=${PDC.t('gui.plan.clear_title', null, 'Archive and remove the active plan')}
                   onClick=${() => clearPlan()}>${PDC.t('gui.plan.clear', null, 'Clear Plan')}</button>` : null}
-        ${j ? html`<button id="planStopBtn" class=${forceStopReady ? 'small danger' : 'ghost small'} disabled=${!!(j.cancelled && !forceStopReady)} onClick=${() => stop(forceStopReady)}>${stopLabel}</button>` : null}
+        ${j ? html`<button id="planStopBtn" class=${forceStopReady ? 'small danger' : 'ghost small'} title=${stopTitle || null} disabled=${!!(j.cancelled && !forceStopReady)} onClick=${() => stop(forceStopReady)}>${stopLabel}</button>` : null}
       </div>
       <div id="planBody" hidden=${S.ui.planEditing}>
         ${planDiff ? html`<details class="plan-diff"><summary>${PDC.t('gui.plan.diff', null, 'Plan revision diff')}</summary><pre>${planDiff}</pre></details>` : null}

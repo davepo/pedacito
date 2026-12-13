@@ -489,12 +489,13 @@ function requestRevision() {
           text: sc.file + ' (Hunk #' + ((sc.original_hunk || 0) + 1) + '): ' + sc.text,
         }))),
     );
+    const cancelSem = PDC.t('gui.cancel', null, PDC.lang === 'es' ? 'Cancelar' : 'Cancel');
     PDC.modal(
       PDC.t('gui.diff.stale_modal_title', null,
         PDC.lang === 'es' ? 'Comentarios desactualizados' : 'Stale review comments'),
       body,
       [
-        { label: PDC.t('gui.cancel', null, PDC.lang === 'es' ? 'Cancelar' : 'Cancel') },
+        { label: PDC.personaLabel('cancel', cancelSem), title: PDC.picardTitle(cancelSem) || null },
         {
           label: PDC.t('gui.diff.send_unanchored', null,
             PDC.lang === 'es' ? 'Enviar sin anclaje' : 'Send as unanchored'),
@@ -1589,7 +1590,7 @@ function DiffPane() {
     PDC.modal('Unsaved changes',
       h('p', { style: 'margin:0', text: 'Save your edits to ' + fromRel + ' before switching to ' + rel + '?' }),
       [
-        { label: 'Cancel' },
+        { label: PDC.personaLabel('cancel', PDC.t('gui.cancel', null, 'Cancel')), title: PDC.picardTitle(PDC.t('gui.cancel', null, 'Cancel')) || null },
         { label: 'Discard', danger: true, onclick: () => {
           S.editing = false;
           S.ui.editDraft = null;

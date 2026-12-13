@@ -1028,6 +1028,29 @@ class SessionStore(SQLiteStore):
                 return None
         return self.get_session(sid)
 
+    def update_session_metadata(
+        self, session_id: str, patch: dict[str, Any]
+    ) -> bool:
+        """Atomically merge ``patch`` into ``sessions.metadata_json`` without
+        touching turns or titles."""
+        sid = str(session_id or "").strip()
+        if not sid or self._missing or not isinstance(patch, dict) or not patch:
+            return False
+        with self.write_transaction():
+            row = self._conn.execute(
+                "SELECT metadata_json FROM sessions WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+            if row is None:
+                return False
+            merged = self._loads(row["metadata_json"])
+            merged.update(patch)
+            cur = self._conn.execute(
+                "UPDATE sessions SET metadata_json = ? WHERE session_id = ?",
+                (self._redact_json(merged), sid),
+            )
+            return bool(cur.rowcount)
+
     # -- full-text search --------------------------------------------------
     def search(self, query: str, *, limit: int = 20,
                include_archived: bool = False, git_branch: str = "",

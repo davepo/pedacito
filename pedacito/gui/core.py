@@ -247,6 +247,47 @@ class QueueFullError(ValueError):
     """Raised when a prompt queue is already at ``MAX_QUEUED_PROMPTS``."""
 
 
+_ACTIVE_SUBAGENT_STATUSES = frozenset({
+    "running", "starting", "swapping", "pending",
+})
+
+_CANONICAL_SESSION_STATUSES = frozenset({
+    "running",
+    "waiting_subagent",
+    "waiting_permission",
+    "waiting_review",
+    "paused_rate_limit",
+    "done",
+    "stopped",
+    "failed",
+    "idle",
+})
+
+_SESSION_STATUS_ALIASES = {
+    "cancelled": "stopped",
+    "canceled": "stopped",
+    "stop": "stopped",
+    "error": "failed",
+    "errored": "failed",
+    "fail": "failed",
+    "complete": "done",
+    "completed": "done",
+    "success": "done",
+    "ok": "done",
+}
+
+
+def normalize_session_status(raw: str | None) -> str:
+    """Normalize a session or subagent status string to one of the canonical
+    session status states, defaulting to ``'idle'``."""
+    s = str(raw or "").strip().lower()
+    if s in _CANONICAL_SESSION_STATUSES:
+        return s
+    if s in _SESSION_STATUS_ALIASES:
+        return _SESSION_STATUS_ALIASES[s]
+    return "idle"
+
+
 def _redact_queue_text(text) -> str:
     """Redact one queued prompt before it is serialised, logged or emitted.
 
@@ -2647,13 +2688,17 @@ class State:
                         if not branch_name:
                             branch_name = str(sess.active_branch or "main")
                     else:
+                        init_meta: dict[str, Any] = {
+                            "gui_tab_id": str(getattr(self, "session_id", "") or ""),
+                            "gui_thread_id": str(tid or ""),
+                        }
+                        cur_st = self._current_persist_status()
+                        if cur_st:
+                            init_meta["last_status"] = cur_st
                         sess = store.create_session(
                             title=title,
                             mode="gui",
-                            metadata={
-                                "gui_tab_id": str(getattr(self, "session_id", "") or ""),
-                                "gui_thread_id": str(tid or ""),
-                            },
+                            metadata=init_meta,
                         )
                         sid = sess.session_id
                         branch_name = str(sess.active_branch or "main")
@@ -2872,6 +2917,63 @@ class State:
         except (AttributeError, TypeError):
             pass
 
+    def _current_persist_status(self) -> str:
+        """Best-effort current normalized status suitable for persisting as
+        ``last_status`` on the active thread's ``SessionStore`` session, or
+        ``''`` when idle."""
+        if self.pending_permission is not None or self._perm_slots:
+            return "waiting_permission"
+        rv = self.review
+        if rv is not None and not rv.outcome and not rv.done.is_set():
+            return "waiting_review"
+        rq = self.review_queue
+        if rq is not None:
+            try:
+                if rq.pending_reviews():
+                    return "waiting_review"
+            except Exception:
+                pass
+        if self.rate_limit:
+            return "paused_rate_limit"
+        job = self.job
+        if job is not None and job.active:
+            return "running"
+        if self.last_job_terminal_status == "cancelled":
+            return "stopped"
+        if self.last_job_error or self.last_job_terminal_status in (
+            "failed", "blocked", "partial"
+        ):
+            return "failed"
+        if self.last_job_done:
+            return "done"
+        return ""
+
+    def _persist_session_status(self, status: str) -> None:
+        """Persist ``last_status`` into the active thread's ``SessionStore``
+        metadata. Best-effort: runs outside ``self.lock``, never raises."""
+        norm = normalize_session_status(status)
+        if not norm:
+            return
+        with self.lock:
+            root = self.root
+            rec = self.threads.get(self.thread_id)
+            sid = (
+                str(rec.get("session_store_id") or "")
+                if isinstance(rec, dict)
+                else ""
+            )
+        if root is None or not sid or _is_store_session_deleted(root, sid):
+            return
+        try:
+            from .. import session_store
+            with session_store.SessionStore(root) as store:
+                store.update_session_metadata(sid, {"last_status": norm})
+        except Exception as exc:
+            logger.debug(
+                "Could not persist session status %r for %s: %s",
+                norm, sid, exc,
+            )
+
     def begin_job(self, kind: str, title: str) -> Job | None:
         """Claim the single job slot; None while another job is running."""
         with self.lock:
@@ -2912,11 +3014,13 @@ class State:
             except (AttributeError, TypeError, RuntimeError) as exc:
                 logger.debug("Could not mark agent activity: %s", exc)
                 pass
+        self._persist_session_status("running")
         self.bus.publish("job", job=job.id, state="start", kind=kind,
                          title=title)
         return job
 
     def end_job(self, job: Job, error: str = "") -> None:
+        settled = ""
         with self.lock:
             job.active = False
             job.done_event.set()
@@ -2947,6 +3051,16 @@ class State:
                 self.phase = "done"    # the panel keeps the finished run's feed
             if job.kind == "new" and job.project_root:
                 self.new_project_root = job.project_root
+            if self.rate_limit and job.terminal_status == "blocked":
+                settled = "paused_rate_limit"
+            elif job.cancelled or job.terminal_status == "cancelled":
+                settled = "stopped"
+            elif error or job.terminal_status in ("failed", "blocked", "partial"):
+                settled = "failed"
+            else:
+                settled = "done"
+        if settled:
+            self._persist_session_status(settled)
         self.bus.publish("job", job=job.id, state="end", kind=job.kind,
                          error=error, project_root=job.project_root,
                          terminal_status=job.terminal_status)
@@ -3015,6 +3129,7 @@ class State:
             except Exception:
                 pass
         self.cancel_waiters(reason or "Stopped by user")
+        self._persist_session_status("stopped")
         self.add_message("system",
                          reason or "Stopped by user (session reset).",
                          kind="cancelled")
@@ -3041,9 +3156,13 @@ class State:
                     return "waiting_review"
             except Exception:
                 pass
+        if self.rate_limit:
+            return "paused_rate_limit"
         job = self.job
         if job is not None and job.active:
             return "running"
+        if self.last_job_terminal_status == "cancelled":
+            return "cancelled"
         if self.last_job_error:
             return "failed"
         # W089: a nonzero Auto exit ends with `err == ""` but
@@ -3053,6 +3172,27 @@ class State:
         if self.last_job_done:
             return "done"
         return "idle"
+
+    def live_session_status(self) -> str:
+        """Live in-flight status for this tab's active session, or ``''`` when
+        no job, modal, review, or rate-limit cooldown is active."""
+        attn = self.attention_state()
+        if attn in ("waiting_permission", "waiting_review", "paused_rate_limit"):
+            return attn
+        job = self.job
+        if job is not None and job.active:
+            try:
+                subagents = list(job.subagents or ())
+            except Exception:
+                subagents = []
+            for sa in subagents:
+                if not isinstance(sa, dict):
+                    continue
+                sa_st = str(sa.get("status") or "").strip().lower()
+                if sa_st in _ACTIVE_SUBAGENT_STATUSES or sa.get("ok") is None:
+                    return "waiting_subagent"
+            return "running"
+        return ""
 
     # --- busy-session prompt queue ------------------------------------------
 
@@ -3956,6 +4096,7 @@ class State:
             job = self.job
         self.bus.publish("permission", request=dict(req))
         self._notify_permission(req)
+        self._persist_session_status("waiting_permission")
         self.bus.publish("status")
         deadline = time.time() + PERMISSION_TIMEOUT
         # Short waits keep the thread interruptible by Stop (same rhythm as
@@ -4163,7 +4304,11 @@ class State:
             slot["decision"] = decision
             self._perm_slots.pop(slot_key, None)
             self._refresh_pending_locked()
+            still_pending = bool(self._perm_slots)
+            job_active = self.job is not None and self.job.active
         slot["event"].set()
+        if not still_pending and job_active:
+            self._persist_session_status("running")
         self.bus.publish(
             "permission_decided",
             id=pid,
@@ -4286,6 +4431,7 @@ class State:
                          kind="review_staged", review_id=rv.id, files=n)
         with self.lock:
             self.review = rv
+        self._persist_session_status("waiting_review")
         self.bus.publish("review", id=rv.id)
         return rv
 
@@ -4683,6 +4829,9 @@ class State:
             attached.outcome = outcome
             attached.detail = detail
             attached.done.set()
+        cur_st = self._current_persist_status()
+        if cur_st:
+            self._persist_session_status(cur_st)
         self.bus.publish("review_done", id=rv.id, outcome=outcome)
 
     # --- snapshots for the browser ---------------------------------------------
@@ -4694,7 +4843,17 @@ class State:
         auto_resume, job_id, credential_id, hard_quota}`` record; ``None``
         clears it (call resumed / completed / cancelled). Never raises."""
         with self.lock:
+            had = self.rate_limit is not None
             self.rate_limit = dict(fields) if fields else None
+            job_active = self.job is not None and self.job.active
+            last_term = self.last_job_terminal_status
+        if fields:
+            self._persist_session_status("paused_rate_limit")
+        elif had:
+            if job_active:
+                self._persist_session_status("running")
+            elif last_term == "blocked":
+                self._persist_session_status("stopped")
 
     def clear_rate_limit(self) -> None:
         """Clear the active rate-limit countdown metadata (resume/Stop)."""
@@ -5435,6 +5594,45 @@ class SessionRegistry:
                 "updated_at": float(st.updated_at or 0.0),
             })
         return rows
+
+    def live_status_for_session(self, session_store_id: str) -> str:
+        """Return the live status for a ``SessionStore`` session id if any open
+        GUI tab currently owns and runs/waits on it (or runs it as an active
+        subagent), else ``''``."""
+        sid = str(session_store_id or "").strip()
+        if not sid:
+            return ""
+        with self._lock:
+            states = list(self._states.values())
+        for st in states:
+            threads = st.threads
+            rec = threads.get(st.thread_id) if isinstance(threads, dict) else None
+            owned = (
+                str(rec.get("session_store_id") or "")
+                if isinstance(rec, dict)
+                else ""
+            )
+            if owned == sid:
+                live = st.live_session_status()
+                if live:
+                    return live
+        for st in states:
+            job = st.job
+            if job is None or not job.active:
+                continue
+            try:
+                subagents = list(job.subagents or ())
+            except Exception:
+                subagents = []
+            for sa in subagents:
+                if not isinstance(sa, dict):
+                    continue
+                if str(sa.get("session_id") or "").strip() != sid:
+                    continue
+                sa_st = str(sa.get("status") or "").strip().lower()
+                if sa_st in _ACTIVE_SUBAGENT_STATUSES or sa.get("ok") is None:
+                    return "running"
+        return ""
 
 
 class StateProxy:

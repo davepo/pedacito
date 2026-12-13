@@ -1887,5 +1887,14 @@
   "cli.opt.persona_pack": "pack persona stylistique (default, the_captain, the_maverick, the_fixer, the_atelier, the_alchemist ou identifiant utilisateur)",
   "cli.opt.agent_role": "rôle fonctionnel AgentPersona (planner, builder, reviewer, tester, documenter, creator) ; alias de --persona",
   "gui.session.subagent_pill": "sous-agent",
-  "gui.session.subagents_count": "{count} sous-agent(s)"
+  "gui.session.subagents_count": "{count} sous-agent(s)",
+  "gui.session.status_running": "En cours",
+  "gui.session.status_waiting_subagent": "En attente d’un sous-agent",
+  "gui.session.status_waiting_permission": "En attente d’autorisation",
+  "gui.session.status_waiting_review": "En attente de validation",
+  "gui.session.status_paused_rate_limit": "En pause (délai de limite de débit)",
+  "gui.session.status_done": "Terminée",
+  "gui.session.status_stopped": "Arrêtée",
+  "gui.session.status_failed": "Échouée",
+  "gui.session.status_idle": "Inactif"
 }

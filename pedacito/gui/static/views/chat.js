@@ -3,7 +3,7 @@
 // Chat transcript, message cards and the composer.
 
 import { html, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
-import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, lsSet, md, opt, refreshState, registerPendingAttach, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
+import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, lsSet, md, opt, refreshState, registerPendingAttach, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, stopButtonTitle, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
 import { AGENT_ACTIVE, CHILD_ACTIVE, agentsDialog, childStatusLabel, inspectChildDialog } from './agents.js';
 import { securityPreflight } from './dialogs.js';
 import { decide, reloadReview } from './review.js';
@@ -44,7 +44,7 @@ function askScratchpadProjectChoice(draftText) {
       es ? 'Se requiere un proyecto para editar' : 'Project needed for edits',
       h('div', {}, h('p', { style: 'margin:0', text: msg })),
       [
-        { label: PDC.personaLabel('cancel', 'Cancel'), onclick: () => done('cancel') },
+        { label: PDC.personaLabel('cancel', 'Cancel'), title: PDC.picardTitle('Cancel') || null, onclick: () => done('cancel') },
         { label: es ? 'Preguntar solo lectura' : 'Ask read-only', onclick: () => done('ask') },
         { label: es ? 'Crear proyecto…' : 'Create project…', onclick: () => done('new') },
         { label: es ? 'Abrir proyecto…' : 'Open project…', primary: true, onclick: () => done('open') },
@@ -2700,7 +2700,7 @@ function Composer() {
             : (S.mode === 'auto' ? (opt('auto', 'plan_only') ? PDC.t('gui.composer.plan_only', null, 'Plan only') : PDC.t('gui.mode.auto.send', null, 'Apply & run')) : PDC.t('gui.mode.' + S.mode + '.send', null, m.send));
           const usePicard = !j && !preflightBusy;
           const sendLabel = usePicard ? PDC.picardText(sendSem) : sendSem;
-          const sendTitle = usePicard ? PDC.picardTitle(sendSem) : '';
+          const sendTitle = j ? stopButtonTitle(j, forceStopReady) : (usePicard ? PDC.picardTitle(sendSem) : '');
           const sendClass = (j ? 'danger' : 'primary') + (preflightBusy ? ' busy' : '');
           return html`<button id="sendBtn" class=${sendClass}
                   title=${sendTitle || null}

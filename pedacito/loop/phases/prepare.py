@@ -33,18 +33,79 @@ def ensure_run_budget(cfg, max_minutes: int = 0, *, now: float | None = None):
         return existing
     deadline, _seconds = resolve_wall_clock_deadline(
         cfg, max_minutes, now=now)
+    is_whole_run = float(max_minutes or 0) > 0.0
     strict = bool(getattr(cfg, "strict_cost_budget", False))
     max_cost = float(getattr(cfg, "max_cost", 0) or 0)
     if not strict:
         max_cost = 0.0
     budget = session_ctx.RunBudget(
-        deadline_monotonic=deadline, max_cost_usd=max_cost,
+        deadline_monotonic=deadline,
+        max_cost_usd=max_cost,
         grace_seconds=max(0.0, float(getattr(
-            cfg, "budget_grace_seconds", 8.0) or 0.0)))
+            cfg, "budget_grace_seconds", 8.0) or 0.0)),
+        is_whole_run_deadline=is_whole_run,
+        whole_run_deadline_monotonic=deadline if is_whole_run else None,
+    )
     # The grace value is intentionally not a declared Config field (no docs/
     # settings parity churn); profiles may still provide it.
     session_ctx.set_run_budget(budget, cfg)
     return budget
+
+
+def refresh_task_run_budget(
+    cfg,
+    max_minutes: int = 0,
+    *,
+    now: float | None = None,
+    started_at: float | None = None,
+):
+    """Advance or refresh the active :class:`RunBudget` at a task boundary.
+
+    Returns ``(budget, expired)`` where ``expired`` is ``True`` iff a
+    whole-run wall-clock deadline (from ``max_minutes > 0`` or a pre-bound
+    whole-run ``RunBudget``) has already elapsed as of ``now``.
+
+    - Whole-run cap (``max_minutes > 0`` or ``budget.is_whole_run_deadline``):
+      never extends the whole-run deadline, reports ``expired=True`` once
+      passed, and otherwise clamps the task's effective ``deadline_monotonic``
+      to ``min(whole_run_deadline, now + max_task_seconds)`` when
+      ``max_task_seconds > 0``.
+    - Per-task cap only (``max_minutes <= 0`` and not a whole-run budget):
+      refreshes ``budget.deadline_monotonic`` to ``now + max_task_seconds``
+      (or ``None`` when ``max_task_seconds <= 0``) in place on the SAME
+      ``RunBudget`` instance, preserving accumulated spend and reservations so
+      later tasks in an unbounded multi-task Auto loop never inherit an expired
+      deadline from an earlier task.
+    """
+    from ... import session_ctx
+
+    anchor = time.monotonic() if now is None else float(now)
+    budget = session_ctx.current_run_budget(cfg)
+    if budget is None:
+        budget = ensure_run_budget(
+            cfg,
+            max_minutes,
+            now=anchor if started_at is None else float(started_at),
+        )
+    else:
+        # Keep the bound SessionContext (if any) and cfg._run_budget pointing
+        # at the exact same RunBudget instance so proc._run_deadline() and
+        # LLMClient._run_deadline() always observe the refreshed deadline.
+        session_ctx.set_run_budget(budget, cfg)
+
+    if float(max_minutes or 0) > 0.0:
+        run_anchor = anchor if started_at is None else float(started_at)
+        whole_cap = run_anchor + float(max_minutes) * 60.0
+        if hasattr(budget, "set_whole_run_deadline"):
+            budget.set_whole_run_deadline(whole_cap)
+
+    if hasattr(budget, "whole_run_expired") and budget.whole_run_expired(now=anchor):
+        return budget, True
+
+    task_seconds = max(0.0, float(getattr(cfg, "max_task_seconds", 0) or 0))
+    if hasattr(budget, "refresh_task_deadline"):
+        budget.refresh_task_deadline(task_seconds, now=anchor)
+    return budget, False
 
 
 def resolve_wall_clock_deadline(cfg, max_minutes: int = 0, *,
@@ -105,6 +166,7 @@ def _bind_task_checkpoints(tr, pre_entry, post_entry) -> None:
 
 __all__ = [
     "ensure_run_budget",
+    "refresh_task_run_budget",
     "resolve_wall_clock_deadline",
     "_restore_backups",
     "_rollback_attempt",

@@ -762,7 +762,7 @@ function PopoutAgents() {
             <div class="agent-actions">
               <button class="small" onClick=${() => act(a.session_id, 'attach', {}, PDC.t('gui.agents.attach_ok', { id: a.session_id }, 'Attached to ' + a.session_id + '.'))}>${PDC.t('gui.agents.attach', null, 'Attach')}</button>
               <button class="small" disabled=${!active} onClick=${() => PDC.prompt(PDC.t('gui.agents.steer_prompt', null, 'Steer this session'), '', PDC.t('gui.agents.steer_ok', null, 'Send'), PDC.t('gui.agents.steer_ph', null, 'e.g. skip the migration and focus on tests')).then((text) => { if (text) act(a.session_id, 'steer', { message: text }, PDC.t('gui.agents.steer_sent', null, 'Note queued for the session.')); })}>${PDC.t('gui.agents.steer', null, 'Steer')}</button>
-              <button class="small danger" disabled=${!active} onClick=${() => PDC.confirm(PDC.t('gui.agents.cancel_confirm', null, "Cancel this session's run? Anything it already wrote stays on disk."), PDC.t('gui.agents.cancel', null, 'Cancel'), true).then((ok) => { if (ok) act(a.session_id, 'cancel', {}, PDC.t('gui.agents.cancelled', null, 'Cancel requested.')); })}>${PDC.t('gui.agents.cancel', null, 'Cancel')}</button>
+              <button class="small danger" disabled=${!active} title=${PDC.picardTitle(PDC.t('gui.agents.cancel', null, 'Cancel')) || null} onClick=${() => PDC.confirm(PDC.t('gui.agents.cancel_confirm', null, "Cancel this session's run? Anything it already wrote stays on disk."), PDC.t('gui.agents.cancel', null, 'Cancel'), true).then((ok) => { if (ok) act(a.session_id, 'cancel', {}, PDC.t('gui.agents.cancelled', null, 'Cancel requested.')); })}>${PDC.personaLabel('cancel', PDC.t('gui.agents.cancel', null, 'Cancel'))}</button>
               <button class="small" onClick=${() => showDiff(a)}>${PDC.t('gui.agents.diff', null, 'Diff')}</button>
             </div>
           </div>`;
@@ -864,7 +864,8 @@ function agentsDialog() {
         h('button', { class: 'small', text: es ? 'Inspeccionar' : 'Inspect',
           onclick: () => inspectChildDialog(a, () => poll(true)) }),
         h('button', { class: 'small danger', disabled: !active,
-          text: PDC.t('gui.agents.cancel', null, 'Cancel'),
+          title: PDC.picardTitle(PDC.t('gui.agents.cancel', null, 'Cancel')) || null,
+          text: PDC.personaLabel('cancel', PDC.t('gui.agents.cancel', null, 'Cancel')),
           onclick: () => act(a, 'cancel', {}, es ? 'Hijo cancelado.' : 'Child cancelled.') }),
         h('button', { class: 'small', disabled: !retryable,
           text: es ? 'Reintentar' : 'Retry',
@@ -920,8 +921,8 @@ function agentsDialog() {
             PDC.t('gui.agents.steer_ok', null, 'Send'), PDC.t('gui.agents.steer_ph', null, 'e.g. skip the migration and focus on tests'))
             .then((text) => { if (text) act(a, 'steer', { message: text }, PDC.t('gui.agents.steer_sent', null, 'Note queued for the session.')); }) }),
         h('button', { class: 'small danger', disabled: !active,
-          title: PDC.t('gui.agents.cancel_title', null, "stop this session's current run"),
-          text: PDC.t('gui.agents.cancel', null, 'Cancel'),
+          title: PDC.picardTitle(PDC.t('gui.agents.cancel', null, 'Cancel'), PDC.t('gui.agents.cancel_title', null, "stop this session's current run")),
+          text: PDC.personaLabel('cancel', PDC.t('gui.agents.cancel', null, 'Cancel')),
           onclick: () => PDC.confirm(PDC.t('gui.agents.cancel_confirm', null, "Cancel this session's run? Anything it already wrote stays on disk."), PDC.t('gui.agents.cancel', null, 'Cancel'), true)
             .then((ok) => { if (ok) act(a, 'cancel', {}, PDC.t('gui.agents.cancelled', null, 'Cancel requested.')); }) }),
         h('button', { class: 'small', title: PDC.t('gui.agents.diff_title', null, "show the session's diff (redacted)"),

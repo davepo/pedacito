@@ -302,6 +302,22 @@ def _resolve_legacy_subagent_parents(
         r["parent_tab_id"] = ptab
 
 
+def _resolve_session_status(session_id: str, meta: dict | None) -> str:
+    """Resolve the normalized status string for a saved session row: live
+    in-flight state from ``REGISTRY`` first, then persisted metadata, else
+    ``'idle'``."""
+    live = ""
+    try:
+        live = REGISTRY.live_status_for_session(session_id)
+    except Exception:
+        live = ""
+    if live:
+        return gui_core.normalize_session_status(live)
+    m = meta if isinstance(meta, dict) else {}
+    raw = str(m.get("last_status") or m.get("status") or "").strip()
+    return gui_core.normalize_session_status(raw)
+
+
 def _session_summary_dict(s) -> dict:
     """One SessionStore session as the GUI picker renders it (additive)."""
     meta = getattr(s, "metadata", None)
@@ -317,6 +333,7 @@ def _session_summary_dict(s) -> dict:
         "archived": bool(s.archived),
         "git_branch": s.git_branch,
         "pr_url": s.pr_url,
+        "status": _resolve_session_status(s.session_id, meta),
         **_subagent_meta_fields(meta),
     }
 
@@ -377,6 +394,7 @@ def _sessions_search(query, body=None):
                     if key in seen:
                         continue
                     seen.add(key)
+                    h_meta = getattr(h, "metadata", None)
                     hits.append({
                         "session_id": h.session_id,
                         "title": h.title,
@@ -391,7 +409,8 @@ def _sessions_search(query, body=None):
                         "role": h.role,
                         "snippet": h.snippet,
                         "rank": h.rank,
-                        **_subagent_meta_fields(getattr(h, "metadata", None)),
+                        "status": _resolve_session_status(h.session_id, h_meta),
+                        **_subagent_meta_fields(h_meta),
                     })
         total = len(hits)
         page_hits = hits[offset:offset + limit]

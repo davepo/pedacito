@@ -1887,5 +1887,14 @@
   "cli.opt.persona_pack": "pacote de persona estilístico (default, the_captain, the_maverick, the_fixer, the_atelier, the_alchemist ou id do usuário)",
   "cli.opt.agent_role": "papel funcional AgentPersona (planner, builder, reviewer, tester, documenter, creator); alias para --persona",
   "gui.session.subagent_pill": "subagente",
-  "gui.session.subagents_count": "{count} subagente(s)"
+  "gui.session.subagents_count": "{count} subagente(s)",
+  "gui.session.status_running": "Em execução",
+  "gui.session.status_waiting_subagent": "Aguardando subagente",
+  "gui.session.status_waiting_permission": "Aguardando permissão",
+  "gui.session.status_waiting_review": "Aguardando revisão",
+  "gui.session.status_paused_rate_limit": "Pausada (aguardando limite de taxa)",
+  "gui.session.status_done": "Concluída",
+  "gui.session.status_stopped": "Parada",
+  "gui.session.status_failed": "Falhou",
+  "gui.session.status_idle": "Inativa"
 }

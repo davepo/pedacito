@@ -418,6 +418,69 @@ function formatSessionTime(ts) {
     + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
 }
 
+function sessionStatusMeta(status) {
+  let s = String(status || '').trim().toLowerCase();
+  if (s === 'cancelled' || s === 'canceled') s = 'stopped';
+  else if (s === 'error') s = 'failed';
+  else if (s === 'complete' || s === 'completed' || s === 'success') s = 'done';
+  switch (s) {
+    case 'running':
+      return {
+        glyph: '\u25cf',
+        cls: 'st-running',
+        label: PDC.t('gui.session.status_running', null, 'Running'),
+      };
+    case 'waiting_subagent':
+      return {
+        glyph: '\u21c4',
+        cls: 'st-waiting_subagent',
+        label: PDC.t('gui.session.status_waiting_subagent', null, 'Waiting for subagent'),
+      };
+    case 'waiting_permission':
+      return {
+        glyph: '\u23f8',
+        cls: 'st-waiting',
+        label: PDC.t('gui.session.status_waiting_permission', null, 'Waiting for permission'),
+      };
+    case 'waiting_review':
+      return {
+        glyph: '\u23f8',
+        cls: 'st-waiting',
+        label: PDC.t('gui.session.status_waiting_review', null, 'Waiting for review'),
+      };
+    case 'paused_rate_limit':
+      return {
+        glyph: '\u23f8',
+        cls: 'st-waiting',
+        label: PDC.t('gui.session.status_paused_rate_limit', null, 'Paused (rate limit cooldown)'),
+      };
+    case 'done':
+      return {
+        glyph: '\u2713',
+        cls: 'st-done',
+        label: PDC.t('gui.session.status_done', null, 'Complete'),
+      };
+    case 'stopped':
+      return {
+        glyph: '\u25a0',
+        cls: 'st-stopped',
+        label: PDC.t('gui.session.status_stopped', null, 'Stopped'),
+      };
+    case 'failed':
+      return {
+        glyph: '\u2715',
+        cls: 'st-failed',
+        label: PDC.t('gui.session.status_failed', null, 'Failed'),
+      };
+    default:
+      return {
+        glyph: '\u25cb',
+        cls: 'st-idle',
+        label: PDC.t('gui.session.status_idle', null, 'Idle'),
+      };
+  }
+}
+
 function groupSessionRows(rows) {
   const list = Array.isArray(rows) ? rows : [];
   const parentIds = new Set();
@@ -450,6 +513,7 @@ function groupSessionRows(rows) {
 
 function renderSubagentRow(row, isOrphan) {
   const tsLabel = formatSessionTime(row.updated_at || row.created_at);
+  const st = sessionStatusMeta(row.status);
   return html`
     <div key=${row.session_id}
          class=${'sess-row is-subagent' + (isOrphan ? ' is-orphan' : '') + (row.archived ? ' archived' : '')}>
@@ -458,6 +522,7 @@ function renderSubagentRow(row, isOrphan) {
            onClick=${() => sessionOpen(row)}
            onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sessionOpen(row); } }}>
         <div class="sess-row-title">
+          <span class=${'sess-status ' + st.cls} title=${st.label} aria-label=${st.label}>${st.glyph}</span>
           <span class="sess-pill sess-pill-sub">${PDC.t('gui.session.subagent_pill', null, 'subagent')}</span>
           ${row.subagent_role ? html`<span class="sess-pill sess-pill-role">${row.subagent_role}</span>` : null}
           ${row.subagent_model ? html`<span class="sess-pill sess-pill-model">${row.subagent_model}</span>` : null}
@@ -527,6 +592,7 @@ function SessionsSidebar() {
           const children = childrenByParent.get(row.session_id) || [];
           const expanded = children.length > 0 && isSubagentsExpanded(row.session_id);
           const tsLabel = formatSessionTime(row.updated_at || row.created_at);
+          const st = sessionStatusMeta(row.status);
           const parentRow = html`
             <div key=${row.session_id} class=${'sess-row' + (row.archived ? ' archived' : '')}>
               <div class="sess-row-main" role="button" tabindex="0"
@@ -534,6 +600,7 @@ function SessionsSidebar() {
                    onClick=${() => sessionOpen(row)}
                    onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sessionOpen(row); } }}>
                 <div class="sess-row-title">
+                  <span class=${'sess-status ' + st.cls} title=${st.label} aria-label=${st.label}>${st.glyph}</span>
                   ${row.pinned ? html`<span class="sess-pill">pinned</span>` : null}
                   ${row.archived ? html`<span class="sess-pill">${PDC.t('gui.session.archived_pill', null, 'archived')}</span>` : null}
                   <span class="sess-row-name">${row.title || row.session_id}</span>

@@ -35,10 +35,15 @@ function useForceStopReady(j) {
 }
 
 function stopButtonLabel(j, forceReady) {
-  if (!j || !j.cancelled) return PDC.t('gui.stop', null, 'Stop');
+  if (!j || !j.cancelled) return PDC.personaLabel('cancel', PDC.t('gui.stop', null, 'Stop'));
   return forceReady
     ? PDC.t('gui.force_stop', null, 'Force stop')
     : PDC.t('gui.stopping', null, 'Stopping\u2026');
+}
+
+function stopButtonTitle(j, forceReady) {
+  if (!j || !j.cancelled) return PDC.picardTitle(PDC.t('gui.stop', null, 'Stop')) || '';
+  return '';
 }
 
 function nonLlmPhaseLabel(kind) {
@@ -108,6 +113,7 @@ function LiveStreamDrawer() {
   const speed = Number(j.live_tok_per_sec || 0);
   const showStats = !isNonLlm || tokens > 0 || speed > 0;
   const stopLabel = stopButtonLabel(j, forceStopReady);
+  const stopTitle = stopButtonTitle(j, forceStopReady);
   return html`
     <div class=${'live-drawer' + (open ? ' open' : '') + (stopped ? ' stopped' : '')}
          id="liveStreamDrawer">
@@ -120,6 +126,7 @@ function LiveStreamDrawer() {
         ${showStats ? html`<span class="live-stat"><b>${speed.toFixed(1)}</b> tok/s</span>` : null}
         <span class="grow"></span>
         <button id="liveStopBtn" class=${'ghost small live-stop' + (forceStopReady ? ' danger' : '')}
+                title=${stopTitle || null}
                 disabled=${!!(stopped && !forceStopReady)}
                 onClick=${() => stop(forceStopReady)}>${stopLabel}</button>
       </div>
@@ -1169,6 +1176,6 @@ export {
   scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute,
   setComposerH, setPostEditVerify, setPreviewPage, setPromptDraft,
   setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop,
-  stopButtonLabel, swapTranscript, switchSessionProfile, switchToTaskMode,
+  stopButtonLabel, stopButtonTitle, swapTranscript, switchSessionProfile, switchToTaskMode,
   toggleComposer, useForceStopReady,
 };

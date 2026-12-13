@@ -313,9 +313,12 @@ export function CampaignCockpit(container) {
               }) })))));
     }
 
-    out.push(tagNode('actions', JSON.stringify([c.campaign_id, c.approved, c.status, !!(st.takeover || c.takeover_wp_id)]),
+    const approveSem = tt('act_approve_plan', null, 'Approve Plan');
+    const approveLabel = (PDC.personaLabel && PDC.personaLabel('approve_plan', '')) || approveSem;
+    const approveTitle = (PDC.picardTitle && PDC.picardTitle(approveSem)) || null;
+    out.push(tagNode('actions', JSON.stringify([c.campaign_id, c.approved, c.status, !!(st.takeover || c.takeover_wp_id), approveLabel]),
       PDC.h('div', { class: 'campaign-actions ws-tools' },
-        c.approved ? null : PDC.h('button', { class: 'small primary', text: tt('act_approve_plan', null, 'Approve Plan'),
+        c.approved ? null : PDC.h('button', { class: 'small primary', text: approveLabel, title: approveTitle,
           onclick: () => call('/api/campaign/approve', { campaign_id: c.campaign_id }, tt('done_approve', null, 'Plan approved.')) }),
         c.approved && !st.takeover && !c.takeover_wp_id && !['running', 'paused', 'completed'].includes(c.status)
           ? PDC.h('button', { class: 'small primary', text: tt('act_run', null, 'Run'),

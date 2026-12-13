@@ -2357,6 +2357,7 @@ def _persist_child_session_turns(
     brief: str,
     reply: str,
     evidence_scope: tuple[str, ...] | list[str] = (),
+    status: str = "",
 ) -> None:
     if root is None or not session_id:
         return
@@ -2367,6 +2368,7 @@ def _persist_child_session_turns(
         parent_store_id = str(getattr(cfg, "_parent_store_id", "") or "").strip()
         parent_tab_id = str(getattr(cfg, "_parent_tab_id", "") or "").strip()
         link_parent = parent_store_id or str(parent_session_id or "").strip()
+        status_val = str(status or "").strip()
         with session_store.SessionStore(root) as store:
             existing = store.get_session(session_id)
             if existing is None:
@@ -2391,12 +2393,16 @@ def _persist_child_session_turns(
                     meta["parent_store_id"] = parent_store_id
                 if parent_tab_id:
                     meta["parent_tab_id"] = parent_tab_id
+                if status_val:
+                    meta["status"] = status_val
                 store.create_session(
                     title=title,
                     mode="task",
                     session_id=session_id,
                     metadata=meta,
                 )
+            elif status_val:
+                store.update_session_metadata(session_id, {"status": status_val})
             store.append_turn(
                 session_id, "user", str(brief or ""),
                 model=model_id, profile=profile_name,
@@ -3027,6 +3033,7 @@ def _run_prepared_child(
         digest = digest[:subagent.DIGEST_MAX_CHARS].rsplit("\n", 1)[0] + "\n[digest clipped]"
 
     session_store_root = persist_root or child_root
+    child_status = "done" if ok else ("stopped" if error == "cancelled" else "failed")
     _persist_child_session_turns(
         session_store_root,
         parent_cfg,
@@ -3039,6 +3046,7 @@ def _run_prepared_child(
         brief=brief,
         reply=digest or error,
         evidence_scope=prepared.get("evidence_scope") or (),
+        status=child_status,
     )
 
     _emit_subagent_event(

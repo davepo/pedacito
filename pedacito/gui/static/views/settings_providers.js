@@ -1001,9 +1001,10 @@ function promptSecret(title, okLabel, placeholder) {
         onclick: () => { if (!done) { done = true; resolve(null); } },
       },
       {
-        label: PDC.picardText ? PDC.picardText(okLabel || 'OK') : (okLabel || 'OK'),
-        title: PDC.picardTitle ? PDC.picardTitle(okLabel || 'OK') : null,
+        label: (PDC.personaLabel && PDC.personaLabel('confirm', '')) || (PDC.picardText ? PDC.picardText(okLabel || 'OK') : (okLabel || 'OK')),
+        title: PDC.picardTitle ? (PDC.picardTitle(okLabel || 'OK') || null) : null,
         primary: true,
+        noPersona: true,
         onclick: () => { if (!done) { done = true; resolve(inp.value.trim()); } },
       },
     ], { narrow: true, onClose: () => { if (!done) resolve(null); } });

@@ -69,7 +69,7 @@ from .verify import (
     pip_name,
     run_verify,
 )
-from .phases.prepare import ensure_run_budget
+from .phases.prepare import ensure_run_budget, refresh_task_run_budget
 from .phases.finalize import _auto_finish_tally, _settled_for_plan
 from .phases.repair import (
     _EMPTY_REPORT_RETRY_NOTE,
@@ -171,6 +171,7 @@ class PhaseState:
     strict_bad: bool = False
     red_tasks: list = field(default_factory=list)
     partial_tasks: list = field(default_factory=list)
+    stop_reason: str = ""
 
 
 class RunCoordinator:
@@ -400,7 +401,7 @@ class RunCoordinator:
         # Establish the run's deadline + strict cost budget from the same anchor
         # the loop already uses, before any model load or lease, so gates, tests,
         # backoff and child launches are all clamped to it.
-        _svc.ensure_run_budget(cfg, max_minutes, now=started_at)
+        run_budget = _svc.ensure_run_budget(cfg, max_minutes, now=started_at)
         # Reports/edit summaries carried into later task prompts so a fresh
         # context still benefits from earlier findings.
         context_notes: list[str] = []
@@ -711,7 +712,11 @@ class RunCoordinator:
                 # gets a bounded final repair pass -- reopen the [!] boxes and
                 # re-attempt them once, instead of leaving the build half-done.
                 if (final_repairs_left > 0 and failed and max_tasks == 0
-                        and not _svc._cancel_requested(cfg, client)):
+                        and not _svc._cancel_requested(cfg, client)
+                        and not (run_budget is not None
+                                 and getattr(run_budget,
+                                             "is_whole_run_deadline", False)
+                                 and run_budget.whole_run_expired())):
                     final_repairs_left -= 1
                     reopened = _svc.reopen_failed(
                         plan_path, notify=plan_changed)
@@ -758,14 +763,31 @@ class RunCoordinator:
                     print("\nAll tasks complete.", file=sys.stderr)
                     workspace.log_event(root, "all tasks complete")
                 break
-            if max_minutes and \
-                    time.monotonic() - started_at >= max_minutes * 60:
-                print(f"\n[stopping: time limit reached "
-                      f"({max_minutes} min); remaining tasks are still "
-                      f"unchecked in {plan_path.name}]", file=sys.stderr)
-                workspace.log_event(
-                    root, f"auto stopped: {max_minutes}-minute limit reached",
-                    "WARN")
+            task_now = time.monotonic()
+            run_budget, budget_expired = _svc.refresh_task_run_budget(
+                cfg, max_minutes, now=task_now, started_at=started_at)
+            if budget_expired:
+                reason_code = "max_minutes" if max_minutes else "run_deadline"
+                self.state.stop_reason = reason_code
+                try:
+                    events_mod.get(root, cfg).emit(
+                        "budget_stop", reason_code=reason_code)
+                except Exception:
+                    pass
+                if max_minutes:
+                    print(f"\n[stopping: time limit reached "
+                          f"({max_minutes} min); remaining tasks are still "
+                          f"unchecked in {plan_path.name}]", file=sys.stderr)
+                    workspace.log_event(
+                        root, f"auto stopped: {max_minutes}-minute limit reached",
+                        "WARN")
+                else:
+                    print(f"\n[stopping: run budget deadline expired; "
+                          f"remaining tasks are still unchecked in "
+                          f"{plan_path.name}]", file=sys.stderr)
+                    workspace.log_event(
+                        root, "auto stopped: run budget deadline expired",
+                        "WARN")
                 break
             _, task = nxt
             # WP-8104: files the remaining plan tasks (and the goal) still queue
@@ -1451,6 +1473,15 @@ class RunCoordinator:
                         break
                     if rounds <= 0:
                         break
+                    if (run_budget is not None
+                            and getattr(run_budget, "is_whole_run_deadline", False)
+                            and run_budget.whole_run_expired()):
+                        print("  [stopping repair: run budget deadline expired]",
+                              file=sys.stderr)
+                        workspace.log_event(
+                            root, "repair stopped: run budget deadline expired",
+                            "WARN")
+                        break
                     print(f"  [verification failed; asking the model to fix it "
                           f"({rounds} round(s) left)]", file=sys.stderr)
                     workspace.log_event(root, f"verify failed: {check_label}",
@@ -1720,6 +1751,10 @@ class RunCoordinator:
             # inside the loop, so pay for it once now, for the record. Repair
             # and exit-code responsibility after the loop stays with the
             # caller (auto's post-run verification pass).
+            if (run_budget is not None
+                    and not getattr(run_budget, "is_whole_run_deadline", False)):
+                _svc.refresh_task_run_budget(
+                    cfg, max_minutes, started_at=started_at)
             ok, out = _svc.run_verify(root, verify, cfg=cfg)
             cfg._verify_final_ran = True
             cfg._verify_final_ok = ok
@@ -1869,6 +1904,7 @@ _svc.register("_verify_unlaunchable", _verify_unlaunchable)
 _svc.register("distill_repair_lesson", distill_repair_lesson)
 _svc.register("emit_plan_updated", emit_plan_updated)
 _svc.register("ensure_run_budget", ensure_run_budget)
+_svc.register("refresh_task_run_budget", refresh_task_run_budget)
 _svc.register("insert_task_before", insert_task_before)
 _svc.register("install_modules", install_modules)
 _svc.register("mark_done", mark_done)
