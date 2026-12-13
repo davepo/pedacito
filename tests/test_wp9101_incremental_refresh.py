@@ -230,7 +230,7 @@ def test_index_watcher_caches_matcher_by_ignore_stat(tmp_path, monkeypatch):
     assert calls["n"] == 1
     # Changing the ignore file invalidates the cache.
     p = tmp_path / ".gitignore"
-    p.write_text(p.read_text() + "extra/\n", encoding="utf-8")
+    p.write_text(p.read_text(encoding="utf-8") + "extra/\n", encoding="utf-8")
     w.poll_once(_sleep=lambda _s: None)
     assert calls["n"] == 2
 

@@ -8,7 +8,7 @@ publish sequence.
 
 | Item | State |
 |---|---|
-| Release branch | `wp/v091-10a` (Waves 1–3: SQLite/migrations, `/api/state` & security/platform fixes, Stop/Force Stop/Undo/Review/atomic queue, onboarding/settings/WASM/MCP, unified hosted retries/cooldowns, PySide6 Desktop parity, TUI zero-deadlock/signals/clipboard, CLI/router/deps/scheduler W036–W040/runner heartbeat, multi-role delegation & single-GPU model swapping) |
+| Release branch | `release/v0.9.1-dev` (Waves 1–3: SQLite/migrations, `/api/state` & security/platform fixes, Stop/Force Stop/Undo/Review/atomic queue, onboarding/settings/WASM/MCP, unified hosted retries/cooldowns, PySide6 Desktop parity, TUI zero-deadlock/signals/clipboard, CLI/router/deps/scheduler W036–W040/runner heartbeat, multi-role delegation & single-GPU model swapping) |
 | Version in the tree | `0.9.1` in `pyproject.toml` and `pedacito/__init__.py` (bump both together in this release; see step 2) |
 | CHANGELOG | `## v0.9.1 — 2026-12-13` covers all three v0.9.1 waves |
 | Merged to `main`, tagged, built for upload, or published | No. Each of these happens only after the release is approved (steps 1, 5, 6 and 9 below) |

@@ -665,8 +665,8 @@ def test_gui_update_dismissal_is_persisted_across_reloads():
     js = (Path(__file__).resolve().parents[1] / "pedacito" / "gui"
           / "static" / "app.js").read_text(encoding="utf-8")
     assert "pedacito_update_dismissed" in js
-    assert "localStorage.getItem(UPDATE_DISMISSED_KEY)" in js
-    assert "localStorage.setItem(UPDATE_DISMISSED_KEY, version)" in js
+    assert "lsGet(UPDATE_DISMISSED_KEY)" in js
+    assert "lsSet(UPDATE_DISMISSED_KEY, version)" in js
     assert "updateDismissed: savedUpdateDismissed" in js
     assert "writeUpdateDismissed(info.latest)" in js
     assert "isNewerVersion(info.latest, dismissed)" in js
