@@ -2411,14 +2411,19 @@ class State:
         except Exception:
             pass
 
-    def _load_threads(self) -> None:
+    def _load_threads(self, *, start_fresh: bool = False) -> None:
         """Restore the current scope's saved threads (used at startup);
         falls back to one fresh in-memory thread when there is nothing to
-        load. With no project open the scope is the per-user global folder."""
+        load. With no project open the scope is the per-user global folder.
+
+        When ``start_fresh=True`` (used for a new GUI session tab), the saved
+        threads remain available in ``self.threads`` for sidebar history and
+        switching, while the tab starts on a fresh empty active thread so it
+        never copies or overwrites another tab's conversation."""
         records = load_thread_records(self.root)
         with self.lock:
             self.threads = {r["id"]: r for r in records}
-            if records:
+            if records and not start_fresh:
                 self._attach_thread(records[0])
             else:
                 rec = self._new_thread_locked()
@@ -5008,6 +5013,8 @@ class State:
                 # specialist routing (#50): the topbar toggle's state
                 "auto_route_specialties": (bool(cfg.auto_route_specialties)
                                            if cfg else False),
+                "allow_subagents": (bool(getattr(cfg, "allow_subagents", False))
+                                    if cfg else False),
                 # Post-edit verify: auto_verify is a COMMAND string, so the
                 # topbar checkbox is on exactly when it is non-empty. The
                 # detected command feeds the tooltip and the enable-assist.
@@ -5223,9 +5230,10 @@ class SessionRegistry:
         else:
             st.root = base_root
         if st.root is not None:
-            # GUI-03: a `+ New Tab` on a project must see its saved threads
-            # (the most recent one becomes active), exactly like reopening it.
-            st._load_threads()
+            # GUI-03 + Bug #7: a `+ New Tab` on a project loads its saved
+            # threads for sidebar history/switching, then opens a fresh empty
+            # active thread so Tab 2 never copies or overwrites Tab 1's chat.
+            st._load_threads(start_fresh=True)
         if profile:
             # B14: honour the requested profile. Validate it against the base
             # tab's profile table, then load that profile's FULL config

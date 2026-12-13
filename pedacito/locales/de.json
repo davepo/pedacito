@@ -673,6 +673,8 @@
   "gui.scout": "Scout",
   "gui.auto_route": "Auto-Delegieren",
   "gui.auto_route_title": "Delegation an Spezialisten (auto_route_specialties): Jede Aufgabe geht an das Modellprofil, dessen Spezialisierungen am besten passen. Das Routing nach Chat-Modus (Ask/Task/Auto/Plan) ist davon getrennt.",
+  "gui.subagents": "Subagenten",
+  "gui.subagents_title": "Subagenten (allow_subagents): Erlaubt dem Agenten, isolierte Worker-Subagenten für parallele Recherche-, Programmier- oder Prüfaufgaben zu starten.",
   "gui.post_edit_verify": "Nach Änderung prüfen",
   "gui.indexed": "indiziert",
   "gui.no_index": "kein Index",

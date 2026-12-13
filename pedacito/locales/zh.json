@@ -673,6 +673,8 @@
   "gui.scout": "侦察",
   "gui.auto_route": "自动委派",
   "gui.auto_route_title": "专家模型委派（auto_route_specialties）：每个任务都会委派给专长最匹配的模型配置档。聊天模式路由（Ask/Task/Auto/Plan）与此无关。",
+  "gui.subagents": "子代理",
+  "gui.subagents_title": "子代理（allow_subagents）：允许代理派生隔离的工作子代理，以并行执行调研、编码或验证任务。",
   "gui.post_edit_verify": "编辑后验证",
   "gui.indexed": "已索引",
   "gui.no_index": "无索引",

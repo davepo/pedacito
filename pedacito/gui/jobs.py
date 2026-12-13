@@ -1188,7 +1188,22 @@ _TOOL_WATCH_KEYS = frozenset({
     "tool_calls", "tool", "tool_name", "action", "name",
     "arguments", "parameters", "args", "function",
 })
-_TOOL_XML_RE = re.compile(r"<tool_call\b[^>]*>.*?</tool_call>", re.DOTALL | re.IGNORECASE)
+_FENCED_TOOL_XML_RE = re.compile(
+    r"```(?:xml|tool|tool_call)?[ \t]*\r?\n\s*(?:"
+    r"<(?:[a-z0-9_-]+:)?tool_call\b[^>]*>.*?</(?:[a-z0-9_-]+:)?tool_call>"
+    r"|<(?:[a-z0-9_-]+:)?invoke\b[^>]*>.*?</(?:[a-z0-9_-]+:)?invoke>"
+    r"|<(?:[a-z0-9_-]+:)?function_calls\b[^>]*>.*?</(?:[a-z0-9_-]+:)?function_calls>"
+    r")\s*\r?\n```[ \t]*",
+    re.DOTALL | re.IGNORECASE,
+)
+_TOOL_XML_RE = re.compile(
+    r"<(?:[a-z0-9_-]+:)?tool_call\b[^>]*>.*?</(?:[a-z0-9_-]+:)?tool_call>"
+    r"|<(?:[a-z0-9_-]+:)?invoke\b[^>]*>.*?</(?:[a-z0-9_-]+:)?invoke>"
+    r"|<(?:[a-z0-9_-]+:)?function_calls\b[^>]*>.*?</(?:[a-z0-9_-]+:)?function_calls>"
+    r"|<(?:[a-z0-9_-]+:)?(?:tool_call|invoke)\b[^>]*/\s*>"
+    r"|<(?:[a-z0-9_-]+:)?(?:tool_call|invoke)\b[^>]*>\s*(?:<function\b|<parameter\b|\{).*$",
+    re.DOTALL | re.IGNORECASE,
+)
 _FIRST_JSON_KEY_RE = re.compile(r'^\{\s*"([^"\\]{1,40})"\s*:')
 
 
@@ -1270,7 +1285,8 @@ def strip_tool_protocol_json(text: str) -> str:
     """Remove raw protocol tool-call JSON / XML envelopes from assistant prose."""
     if not text:
         return ""
-    s = _TOOL_XML_RE.sub("", str(text))
+    s = _FENCED_TOOL_XML_RE.sub("", str(text))
+    s = _TOOL_XML_RE.sub("", s)
     out: list[str] = []
     i = 0
     n = len(s)
@@ -1334,9 +1350,17 @@ class _Feed:
 
     def _drain(self, *, final: bool = False) -> None:
         while self._buf:
+            low_buf = self._buf.lower()
             idx_brace = self._buf.find("{")
             idx_fence = self._buf.find("```")
-            idx_xml = self._buf.lower().find("<tool_call")
+            idx_xml = min(
+                (i for i in (
+                    low_buf.find("<tool_call"),
+                    low_buf.find("<invoke"),
+                    low_buf.find("<function_calls"),
+                ) if i >= 0),
+                default=-1,
+            )
             candidates = [i for i in (idx_brace, idx_fence, idx_xml) if i >= 0]
             if not candidates:
                 self._emit_clean(self._buf)
@@ -1346,15 +1370,24 @@ class _Feed:
             if pos > 0:
                 self._emit_clean(self._buf[:pos])
                 self._buf = self._buf[pos:]
-            # Now self._buf starts with '{', '```', or '<tool_call'.
-            if self._buf.lower().startswith("<tool_call"):
-                end_xml = self._buf.lower().find("</tool_call>")
+                low_buf = self._buf.lower()
+            # Now self._buf starts with '{', '```', or an XML tool tag.
+            xml_close = None
+            if low_buf.startswith("<tool_call"):
+                xml_close = "</tool_call>"
+            elif low_buf.startswith("<invoke"):
+                xml_close = "</invoke>"
+            elif low_buf.startswith("<function_calls"):
+                xml_close = "</function_calls>"
+            if xml_close is not None:
+                end_xml = low_buf.find(xml_close)
                 if end_xml != -1:
-                    self._buf = self._buf[end_xml + len("</tool_call>"):].lstrip("\r\n")
+                    self._buf = self._buf[end_xml + len(xml_close):].lstrip("\r\n")
                     continue
                 if not final and len(self._buf) < self._MAX_BUF:
                     return
-                self._emit_clean(self._buf)
+                cleaned = _TOOL_XML_RE.sub("", self._buf)
+                self._emit_clean(cleaned)
                 self._buf = ""
                 return
             if self._buf.startswith("```"):
@@ -1940,8 +1973,10 @@ def _ensure_index(job: Job) -> None:
 
 
 def _prose(reply: str) -> str:
-    """The model's reply without its search/replace blocks or tool JSON."""
+    """The model's reply without its search/replace blocks or tool JSON/XML."""
     text = _EDIT_BLOCK_RE.sub("", reply or "")
+    text = _FENCED_TOOL_XML_RE.sub("", text)
+    text = _TOOL_XML_RE.sub("", text)
     text = strip_tool_protocol_json(text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
@@ -2509,6 +2544,7 @@ def switch_profile(profile: str) -> dict:
     return {"ok": True, "profile": cfg.active_profile, "model": cfg.model,
             "profiles": sorted(cfg.profiles or {}),
             "auto_route_specialties": bool(cfg.auto_route_specialties),
+            "allow_subagents": bool(getattr(cfg, "allow_subagents", False)),
             **thinking_status_fields(cfg)}
 
 
@@ -2757,8 +2793,13 @@ def check_model(job: Job):
             f"window {ctx_tokens:,} ({ctx_src}) \u00b7 reply cap {step_cap:,}{models_part}"
         )
     elif status == "listed":
+        listed_note = (
+            "hosted; generation not probed \u2014 no billing"
+            if report.get("hosted")
+            else "not yet probed"
+        )
         status_text = (
-            f"listed ({'hosted; generation not probed \u2014 no billing' if report.get('hosted') else 'not yet probed'}) "
+            f"listed ({listed_note}) "
             f"\u2014 {evidence}"
             + (f" {next_step}" if next_step else "")
         )
@@ -3851,6 +3892,7 @@ def run_explain(job: Job, opts: dict) -> None:
     if root is None:
         p = _global_project(str(opts.get("profile") or ""))
     else:
+        _ensure_index(job)
         p = _project()
     current_turn_id = _echo_user(
         "explain", opts.get("text", "") or question,

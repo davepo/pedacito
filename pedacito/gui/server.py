@@ -635,6 +635,22 @@ class _Handler(BaseHTTPRequestHandler):
         if security.is_sensitive_path(p):
             self._send(403, b"sensitive file", "text/plain")
             return
+        if opaque_cors and p.resolve() == (STATIC / "index.html").resolve():
+            notice = (
+                b"<!doctype html><html><head><meta charset='utf-8'>"
+                b"<title>Preview unavailable</title></head>"
+                b"<body style='font-family:sans-serif;padding:1.5rem;color:#ccc;background:#111'>"
+                b"<p>Pedacito GUI cannot be previewed inside itself.</p></body></html>"
+            )
+            self._send_preview_headers(
+                "text/html; charset=utf-8", len(notice), ".html",
+                opaque_cors=opaque_cors,
+                preview_asset_cors=preview_asset_cors)
+            try:
+                self.wfile.write(notice)
+            except _CLIENT_DISCONNECT:
+                return
+            return
         ext = p.suffix.lower()
         ctype = (STATIC_TYPES.get(ext)
                  or mimetypes.guess_type(p.name)[0]

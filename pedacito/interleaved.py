@@ -567,6 +567,14 @@ def _json_catalog(schemas: list[dict]) -> str:
     return "\n".join(lines)
 
 
+_SUBAGENT_DELEGATION_RULE = """\
+- Delegation (`task`): when the user requests subagent delegation or isolated \
+multi-file work, call `task` with `role` (`"explore"`, `"general"`, or \
+`"verifier"`), optional `profile`, and `evidence_scope` (disjoint file paths). \
+Do not re-do work you delegated; verify and synthesize child results before \
+`finish`."""
+
+
 def build_system_prompt(cfg, schemas: list[dict], *, native: bool,
                         root=None) -> str:
     """The run's one system prompt. Deterministic: no clock, no counters."""
@@ -578,6 +586,9 @@ def build_system_prompt(cfg, schemas: list[dict], *, native: bool,
         text = prompts.lean_interleaved_system(cfg)
     else:
         text = SYSTEM_PROMPT
+        if bool(getattr(cfg, "allow_subagents", False)) \
+                and "task" in tool_names(schemas):
+            text += "\n" + _SUBAGENT_DELEGATION_RULE
         if prompts is not None:
             try:
                 text = prompts.with_project_rules(text, cfg, root)
@@ -935,6 +946,39 @@ def _parse_xml_tool_calls(text: str, valid) -> list[ToolCall]:
                 args[pkey] = _coerce_xml_param(pkey, pm.group(2))
         calls.append(ToolCall(f"text_{len(calls) + 1}", name, args))
     return calls
+
+
+_XML_TOOL_CALL_TAG_RE = re.compile(
+    r"<\s*/?\s*tool_call\b|<\s*function\s*=",
+    re.IGNORECASE,
+)
+_XML_FUNC_OPEN_RE = re.compile(
+    r"<\s*function\s*=\s*([A-Za-z0-9_.\-]+)\s*>",
+    re.IGNORECASE,
+)
+
+
+def xml_tool_call_error(text: str, valid) -> str:
+    """The corrective protocol diagnostic for an unparsed XML `<tool_call>` or
+    `<function=...>` block, or "" when no leaked XML tool call is present or
+    at least one runnable XML call parsed."""
+    body = str(text or "")
+    if not _XML_TOOL_CALL_TAG_RE.search(body):
+        return ""
+    if _parse_xml_tool_calls(body, valid):
+        return ""
+    unknown: list[str] = []
+    for m in _XML_FUNC_OPEN_RE.finditer(body):
+        raw_name = m.group(1).strip()
+        if raw_name and canonical_name(raw_name, valid) not in valid:
+            unknown.append(raw_name)
+    if unknown:
+        bad = ", ".join(f"`{n}`" for n in list(dict.fromkeys(unknown))[:4])
+        return f"XML tool call named unknown tool {bad}"
+    return (
+        "the XML `<tool_call>` block could not be parsed "
+        "(missing or malformed `<function=NAME>...</function>`)"
+    )
 
 
 def parse_text_tool_calls(text: str, valid) -> list[ToolCall]:
@@ -1968,7 +2012,10 @@ class _ToolRunner:
 
     @staticmethod
     def _pytest_args(command: str) -> tuple[str, str] | None:
-        """(target, filter) from a `pytest ...` command line, else None."""
+        """(target, filter) from a simple `pytest ...` command line when it
+        can be represented losslessly by `tool_run_test(target, filter)`,
+        else None (so callers route custom flags like `-o`, `-p`, `-m`, `-c`,
+        `--override-ini`, etc. through `run`)."""
         from . import proc
         try:
             parts = proc.split_command(command)
@@ -1985,12 +2032,26 @@ class _ToolRunner:
         i = 0
         while i < len(parts):
             tok = parts[i]
-            if tok == "-k" and i + 1 < len(parts):
+            if tok == "-k":
+                if i + 1 >= len(parts) or not parts[i + 1] or filt:
+                    return None
                 filt = parts[i + 1]
                 i += 2
                 continue
-            if not tok.startswith("-") and not target:
-                target = tok
+            if tok.startswith("-k="):
+                if filt or len(tok) <= 3:
+                    return None
+                filt = tok[3:]
+                i += 1
+                continue
+            if tok in ("-q", "--quiet", "-v", "--verbose", "--tb=short"):
+                i += 1
+                continue
+            if tok.startswith("-"):
+                return None
+            if target:
+                return None
+            target = tok
             i += 1
         return target, filt
 
@@ -1998,11 +2059,16 @@ class _ToolRunner:
         target = _as_text(_arg(args, "target", "file", "path")).strip()
         filt = _as_text(_arg(args, "filter", "pattern", "k")).strip()
         command = _as_text(_arg(args, "command")).strip()
-        if command and not target:
+        if command:
             parsed = self._pytest_args(command)
             if parsed is None:
                 return self._t_run({"command": command})
-            target, filt = parsed[0], filt or parsed[1]
+            cmd_target, cmd_filt = parsed
+            if (target and cmd_target and cmd_target != target) \
+                    or (filt and cmd_filt and cmd_filt != filt):
+                return self._t_run({"command": command})
+            target = target or cmd_target
+            filt = filt or cmd_filt
         obs = self._exec(tools_mod.tool_run_test, self.cfg, target, filt)
         return self._record_test(obs)
 
@@ -2266,6 +2332,8 @@ class _Loop:
         self.pre_stop_intercepts = 0       # bounded (max 2) pre-stop gate
         self.text_nudges = 0
         self.envelope_nudges = 0           # bounded (max 1) BUG-010 correction
+        self.wrapper_nudges = 0            # bounded (max 1) arguments_wrapper
+        self.xml_nudges = 0                # bounded (max 1) leaked XML call
         self.truncation_retries = 0        # bounded LH4 regeneration retries
         self.folds = 0
         self.t0 = time.time()
@@ -2611,8 +2679,10 @@ class _Loop:
         gate intercepts it (0 edits on an edit task, or edits after the last
         test run).
 
-        An unnamed ``{"arguments": ...}`` wrapper or a clearly code-shaped
-        reply fails on the FIRST turn: re-asking it would only burn budget.
+        Malformed tool-call envelopes (`tool_calls_text`, `xml_tool_call`,
+        `arguments_wrapper`) each get one corrective nudge showing valid
+        interleaved syntax; a second failure stops with `STOP_ERROR`. A
+        clearly code-shaped prose reply fails on the first turn.
         """
         text = turn.content.strip()
         # BUG-010: a bare text-emitted `{"tool_calls": [...]}` that could not
@@ -2630,7 +2700,6 @@ class _Loop:
                 '{"tool_calls": [{"name": "read", "arguments": '
                 '{"file": "a.py"}}]}\n'
                 f"Valid tool names: {names}.")
-            self.result.error = msg
             self.emit("schema_error", protocol="tool_calls_text",
                       message=msg)
             if self.envelope_nudges < 1:
@@ -2639,14 +2708,45 @@ class _Loop:
                               "content": text, "nudge": msg})
                 self.no_progress += 1
                 return self._progress_stop()
+            self.result.error = msg
+            self.result.summary = "ERROR: " + msg
+            return STOP_ERROR
+        xml_err = xml_tool_call_error(text, self.valid)
+        if xml_err:
+            names = ", ".join(sorted(self.valid))
+            msg = (
+                f"Your reply contained an unparsed XML tool call ({xml_err}). "
+                "Call a valid tool directly (or reply with "
+                '{"tool": "read", "arguments": {"file": "a.py"}}).\n'
+                f"Valid tool names: {names}.")
+            self.emit("schema_error", protocol="xml_tool_call", message=msg)
+            if self.xml_nudges < 1:
+                self.xml_nudges += 1
+                self._append({"turn": turn, "calls": [], "results": [],
+                              "content": text, "nudge": msg})
+                self.no_progress += 1
+                return self._progress_stop()
+            self.result.error = msg
             self.result.summary = "ERROR: " + msg
             return STOP_ERROR
         wrapper_err = arguments_wrapper_error(text)
         if wrapper_err:
-            self.result.error = wrapper_err
-            self.result.summary = "ERROR: " + wrapper_err
+            names = ", ".join(sorted(self.valid))
+            msg = (
+                'Your reply wrapped the arguments in {"arguments": {...}} '
+                "without a tool name. Include the tool name at the top level, "
+                'e.g. {"tool": "read", "arguments": {"file": "a.py"}}.\n'
+                f"Valid tool names: {names}.")
             self.emit("schema_error", protocol="arguments_wrapper",
-                      message=wrapper_err)
+                      message=msg)
+            if self.wrapper_nudges < 1:
+                self.wrapper_nudges += 1
+                self._append({"turn": turn, "calls": [], "results": [],
+                              "content": text, "nudge": msg})
+                self.no_progress += 1
+                return self._progress_stop()
+            self.result.error = msg
+            self.result.summary = "ERROR: " + msg
             return STOP_ERROR
         if _code_shaped_prose(text):
             msg = ("the reply contained code or an edit block but no tool "
@@ -2840,6 +2940,7 @@ class _Loop:
     def _run_calls(self, turn: ModelTurn, calls: list[ToolCall]) -> str:
         res = self.result
         self.text_nudges = 0
+        res.error = ""
         self.runner.turn = res.turns
         results: list[str | None] = [None] * len(calls)
         progressed = False
@@ -3046,7 +3147,13 @@ class _Loop:
                 res.summary = self._auto_summary()
         else:
             res.ok = False
-            if not res.error:
+            if stop == STOP_NO_PROGRESS:
+                res.error = (
+                    "stopped: max_no_progress_steps "
+                    f"({getattr(self.cfg, 'max_no_progress_steps', 0)}) "
+                    "turns in a row made no progress"
+                )
+            elif not res.error:
                 res.error = {
                     STOP_CALLS: "stopped: max_total_model_calls "
                                 f"({getattr(self.cfg, 'max_total_model_calls', 0)}) reached",

@@ -3,7 +3,7 @@
 // Chat transcript, message cards and the composer.
 
 import { html, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
-import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, lsSet, md, opt, refreshState, registerPendingAttach, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
+import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, lsSet, md, opt, refreshState, registerPendingAttach, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
 import { AGENT_ACTIVE, CHILD_ACTIVE, agentsDialog, childStatusLabel, inspectChildDialog } from './agents.js';
 import { securityPreflight } from './dialogs.js';
 import { decide, reloadReview } from './review.js';
@@ -2670,6 +2670,12 @@ function Composer() {
                  onChange=${(e) => setAutoRoute(e.target.checked)} />
           <b>\u2726 ${PDC.t('gui.auto_route', null, 'Auto-delegate')}</b>
         </label>
+        <label class="chip composer-toggle" id="subagentsChip"
+              title=${PDC.t('gui.subagents_title', null, 'Subagents (allow_subagents): allow the agent to spawn isolated worker subagents for parallel research, coding, or verification tasks.')}>
+          <input type="checkbox" checked=${!!s.allow_subagents}
+                 onChange=${(e) => setAllowSubagents(e.target.checked)} />
+          <b>${PDC.t('gui.subagents', null, 'Subagents')}</b>
+        </label>
         <label class="chip composer-toggle" id="postEditVerifyChip"
               title=${'Post-edit verification (auto_verify): '
                 + (s.auto_verify ? 'ON \u2014 ' + s.auto_verify : 'off')
@@ -2688,14 +2694,18 @@ function Composer() {
               disabled=${!!(j && j.cancelled && !forceStopReady)}
               onClick=${queuePrompt}>${PDC.t('gui.queue.queue', null, 'Queue')}</button>` : null}
         ${(() => {
+          const preflightBusy = !j && !!S.ui.preflightBusy;
           const sendSem = j ? stopButtonLabel(j, forceStopReady)
+            : preflightBusy ? PDC.t('gui.composer.sending', null, 'Sending\u2026')
             : (S.mode === 'auto' ? (opt('auto', 'plan_only') ? PDC.t('gui.composer.plan_only', null, 'Plan only') : PDC.t('gui.mode.auto.send', null, 'Apply & run')) : PDC.t('gui.mode.' + S.mode + '.send', null, m.send));
-          const usePicard = !j;
+          const usePicard = !j && !preflightBusy;
           const sendLabel = usePicard ? PDC.picardText(sendSem) : sendSem;
           const sendTitle = usePicard ? PDC.picardTitle(sendSem) : '';
-          return html`<button id="sendBtn" class=${j ? 'danger' : 'primary'}
+          const sendClass = (j ? 'danger' : 'primary') + (preflightBusy ? ' busy' : '');
+          return html`<button id="sendBtn" class=${sendClass}
                   title=${sendTitle || null}
-                  disabled=${!!(j && j.cancelled && !forceStopReady)}
+                  aria-busy=${preflightBusy ? 'true' : null}
+                  disabled=${preflightBusy || !!(j && j.cancelled && !forceStopReady)}
                   onClick=${() => { if (j) stop(forceStopReady); else submitComposer(); }}>
             ${sendLabel}
           </button>`;

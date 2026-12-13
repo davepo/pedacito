@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import base64
 import copy
-import hashlib
 import json
 import re
 import sys
@@ -15,7 +14,6 @@ from urllib.parse import quote, urlparse
 from ..caching import _load_mode_cache, _save_mode_cache
 from ..diagnostics import (
     CONNECT_HELP,
-    LOAD_HELP,
     _GIB,
     _OOM_MARKERS,
     _always_thinks,
@@ -25,7 +23,7 @@ from ..diagnostics import (
     _omit_hosted_temp,
     _positive_int,
 )
-from ..errors import CancelledError, ContextOverflowError, LLMError, ModelLoadError
+from ..errors import CancelledError, LLMError
 from ..routing import _api_key, _is_local_server, _server_root, requests
 from ..tokens import (
     _PROBE_SCHEMA,
@@ -60,6 +58,41 @@ _CONTEXT_OOM_HINTS = tuple(_OOM_MARKERS) + (
     "failed to load model",
     "error loading model",
 )
+
+# HuggingFace hub cache GGUF layout (normalized to POSIX "/" and lowercase):
+#   .../models--<org>--<repo>/snapshots/<hash>/[subdir/]<filename>.gguf
+_HF_CACHE_GGUF_RE = re.compile(
+    r"(?:^|/)models--([^/]+?)--([^/]+)/snapshots/[^/]+/(?:.+/)?([^/]+\.gguf)$"
+)
+# Multi-part GGUF shard suffix: -00001-of-00002
+_GGUF_SHARD_SUFFIX_RE = re.compile(r"[-_]\d{5}-of-\d{5}$")
+# Exact trailing GGUF quantization tag (e.g. Q6_K, Q4_K_M, UD-IQ4_XS, IQ3_S,
+# Q8_0, BF16, F16, Q2_0, MXFP4_MOE, TQ1_0, Q4_0_4_8).
+_GGUF_QUANT_RE = re.compile(
+    r"(?:^|[-_.:/@])("
+    r"(?:ud[_-])?"
+    r"(?:"
+    r"iq[1-4][_-](?:xxs|xs|s|m|l|xl|nl)"
+    r"|q[1-8][_-](?:k(?:[_-](?:xxs|xs|s|m|l|xl))?|[01](?:[_-][48][_-][48])?|nl)"
+    r"|tq[12][_-]0"
+    r"|mxfp[48](?:[_-]moe)?"
+    r"|(?:bf16|fp16|fp32|fp8(?:[_-]e[45]m[23])?|f16|f32)"
+    r")"
+    r")$"
+)
+
+
+def _normalize_model_tokens(text: str) -> str:
+    tokens = [
+        tok for tok in re.split(r"[^a-z0-9.]+", str(text or "").lower())
+        if tok and tok != "gguf"
+    ]
+    return "-".join(tokens)
+
+
+def _normalize_quant_tag(tag: str) -> str:
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", str(tag or "").lower()) if tok]
+    return "-".join(tokens)
 
 
 class _InFlightProbe:
@@ -924,14 +957,14 @@ class _LocalTransportMixin:
         raw: list[str] = []
         for key in ("id", "key", "name", "model", "model_name", "display_name",
                     "canonical_id", "canonical_model", "root", "alias",
-                    "model_path", "path"):
+                    "checkpoint", "model_path", "path"):
             val = entry.get(key)
-            if val:
+            if val and not isinstance(val, (dict, list, tuple, set)):
                 raw.append(str(val))
         aliases = entry.get("aliases")
         if isinstance(aliases, (list, tuple, set)):
             for a in aliases:
-                if a:
+                if a and not isinstance(a, (dict, list, tuple, set)):
                     raw.append(str(a))
         out: list[str] = []
         for item in raw:
@@ -1002,10 +1035,162 @@ class _LocalTransportMixin:
         if s.endswith(".gguf"):
             s = s[:-len(".gguf")]
         # Multi-part GGUF shard suffix: -00001-of-00002
-        s = re.sub(r"[-_]\d{5}-of-\d{5}$", "", s)
+        s = _GGUF_SHARD_SUFFIX_RE.sub("", s)
         # Normalize separators and drop standalone format marker "gguf"
-        tokens = [tok for tok in re.split(r"[^a-z0-9.]+", s) if tok and tok != "gguf"]
-        return "-".join(tokens)
+        return _normalize_model_tokens(s)
+
+    @staticmethod
+    def _split_quant_tag(stem: str) -> tuple[str, str]:
+        """Split a trailing GGUF quantization tag from a filename or recipe ID.
+
+        Returns ``(base_before_quant, normalized_quant)`` or ``(stem, "")``
+        when no recognized quantization tag is present.
+        """
+        s = str(stem or "").strip().lower()
+        if s.endswith(".gguf"):
+            s = s[:-len(".gguf")]
+        s = _GGUF_SHARD_SUFFIX_RE.sub("", s)
+        m = _GGUF_QUANT_RE.search(s)
+        if not m:
+            return s, ""
+        return s[:m.start()], _normalize_quant_tag(m.group(1))
+
+    @classmethod
+    def _parse_hf_cache_gguf(cls, raw: str) -> tuple[str, str, str] | None:
+        """Extract ``(org, repo_base, quant)`` from an HF hub cache GGUF path.
+
+        Recognizes both POSIX and Windows paths of the form:
+        ``.../models--<org>--<repo>/snapshots/<hash>/[subdir/]<filename>.gguf``
+
+        Returns ``None`` when ``raw`` is not an HF cache GGUF path, refers to
+        an ``mmproj`` projector file, or lacks a recognized quantization tag
+        in ``<filename>.gguf``.
+        """
+        s = str(raw or "").strip().replace("\\", "/").lower()
+        if not s or not s.endswith(".gguf"):
+            return None
+        m = _HF_CACHE_GGUF_RE.search(s)
+        if not m:
+            return None
+        filename = m.group(3)
+        if "mmproj" in filename:
+            return None
+        org = _normalize_model_tokens(m.group(1))
+        repo_base = _normalize_model_tokens(m.group(2))
+        _, quant = cls._split_quant_tag(filename)
+        if not repo_base or not quant:
+            return None
+        return org, repo_base, quant
+
+    @classmethod
+    def _parse_logical_gguf_id(cls, raw: str) -> tuple[str, str, str] | None:
+        """Extract ``(org, base, quant)`` from a logical recipe or checkpoint ID.
+
+        Supports forms such as:
+        - ``<repo>-<quant>`` (e.g. ``Qwopus3.5-9B-Coder-GGUF-Q6_K``)
+        - ``<org>/<repo>:<quant>`` (e.g. ``Jackrong/Qwopus3.5-9B-Coder-GGUF:Q6_K``)
+        - ``<org>/<repo>:<filename>.gguf``
+        - ``<org>/<repo>-<quant>`` or ``<org>/<repo>@<quant>``
+
+        Returns ``None`` for filesystem paths or IDs without a recognized
+        trailing quantization tag.
+        """
+        s = str(raw or "").strip().lower()
+        if not s:
+            return None
+        if s.startswith("models/"):
+            s = s[len("models/"):]
+        if s.endswith(":latest"):
+            s = s[:-len(":latest")]
+        # HF/Lemonade checkpoint "<org>/<repo>:<quant_or_gguf_filename>"
+        # (not a filesystem path: no leading "/", no "\", no Windows drive).
+        if (
+            ":" in s
+            and "/" in s
+            and not s.startswith("/")
+            and "\\" not in s
+            and not (len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\"))
+        ):
+            repo_part, _, spec_part = s.partition(":")
+            parts = repo_part.split("/")
+            if len(parts) == 2 and parts[0] and parts[1]:
+                org = _normalize_model_tokens(parts[0])
+                base = _normalize_model_tokens(parts[1])
+                _, quant = cls._split_quant_tag(spec_part)
+                if org and base and quant:
+                    return org, base, quant
+                return None
+        is_fs_path = (
+            s.endswith(".gguf")
+            or s.startswith("/")
+            or (len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\"))
+            or "\\" in s
+        )
+        if is_fs_path:
+            return None
+        org = ""
+        rest = s
+        if "/" in s:
+            parts = s.split("/")
+            if len(parts) != 2:
+                return None
+            org = _normalize_model_tokens(parts[0])
+            rest = parts[1]
+        base_raw, quant = cls._split_quant_tag(rest)
+        base = _normalize_model_tokens(base_raw)
+        if not base or not quant:
+            return None
+        return org, base, quant
+
+    @classmethod
+    def _gguf_ids_match(cls, na: str, nb: str) -> bool:
+        """Quantization-exact matching for GGUF paths, HF cache paths, and checkpoints."""
+        # 1. Normalized filename/recipe match when a GGUF/path/slash is involved
+        if (na.endswith(".gguf") or nb.endswith(".gguf")
+                or "/" in na or "/" in nb or "\\" in na or "\\" in nb):
+            ga = cls._normalize_gguf_id(na)
+            gb = cls._normalize_gguf_id(nb)
+            if ga and gb and ga == gb:
+                return True
+
+        # 2. HF cache GGUF path vs logical recipe / checkpoint ID:
+        #    .../models--<org>--<repo>/snapshots/<hash>/<filename>.gguf
+        #    matches <repo>-<quant> or <org>/<repo>:<quant> only when the
+        #    normalized <repo> (without -gguf) AND exact quant tag both match.
+        hf_a = cls._parse_hf_cache_gguf(na)
+        hf_b = cls._parse_hf_cache_gguf(nb)
+        if hf_a is not None and hf_b is None:
+            log_b = cls._parse_logical_gguf_id(nb)
+            if log_b is not None:
+                hf_org, hf_repo, hf_quant = hf_a
+                log_org, log_base, log_quant = log_b
+                if (hf_repo == log_base and hf_quant == log_quant
+                        and (not log_org or log_org == hf_org)):
+                    return True
+        if hf_b is not None and hf_a is None:
+            log_a = cls._parse_logical_gguf_id(na)
+            if log_a is not None:
+                hf_org, hf_repo, hf_quant = hf_b
+                log_org, log_base, log_quant = log_a
+                if (hf_repo == log_base and hf_quant == log_quant
+                        and (not log_org or log_org == hf_org)):
+                    return True
+
+        # 3. Logical recipe ID vs HF checkpoint ID (e.g.
+        #    Qwopus3.5-9B-Coder-GGUF-Q6_K vs Jackrong/Qwopus3.5-9B-Coder-GGUF:Q6_K)
+        if hf_a is None and hf_b is None and (
+            "/" in na or "/" in nb or ":" in na or ":" in nb
+        ):
+            log_a = cls._parse_logical_gguf_id(na)
+            log_b = cls._parse_logical_gguf_id(nb)
+            if log_a is not None and log_b is not None:
+                org_a, base_a, quant_a = log_a
+                org_b, base_b, quant_b = log_b
+                if (base_a == base_b and quant_a == quant_b
+                        and (not org_a or not org_b or org_a == org_b)):
+                    return True
+
+        return False
 
     def _model_ids_match(self, a: str, b: str,
                          entry: dict | None = None) -> bool:
@@ -1024,18 +1209,19 @@ class _LocalTransportMixin:
             names = set(self._entry_names(entry))
             if na in names and nb in names:
                 return True
+            if na in names and any(self._gguf_ids_match(nb, n) for n in names):
+                return True
+            if nb in names and any(self._gguf_ids_match(na, n) for n in names):
+                return True
         if "@" not in na and "@" in nb and nb.split("@", 1)[0] == na:
             return True
         if "@" not in nb and "@" in na and na.split("@", 1)[0] == nb:
             return True
-        # Match GGUF shard filesystem paths returned by llama-server / Lemonade
-        # against their logical recipe/alias ID while keeping quantization exact.
-        if (na.endswith(".gguf") or nb.endswith(".gguf")
-                or "/" in na or "/" in nb or "\\" in na or "\\" in nb):
-            ga = self._normalize_gguf_id(na)
-            gb = self._normalize_gguf_id(nb)
-            if ga and gb and ga == gb:
-                return True
+        # Match GGUF shard / HF cache filesystem paths returned by llama-server
+        # / Lemonade against logical recipe/checkpoint IDs while keeping
+        # quantization exact.
+        if self._gguf_ids_match(na, nb):
+            return True
         return False
 
     def _absorb_model_list(self, entries, source: str,

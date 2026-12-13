@@ -673,6 +673,8 @@
   "gui.scout": "Explorador",
   "gui.auto_route": "Auto-delegar",
   "gui.auto_route_title": "Delegación a especialistas (auto_route_specialties): cada tarea se envía al perfil de modelo cuyas especialidades encajan mejor. El enrutamiento por modo de chat (Ask/Task/Auto/Plan) es aparte.",
+  "gui.subagents": "Subagentes",
+  "gui.subagents_title": "Subagentes (allow_subagents): permite que el agente lance subagentes trabajadores aislados para tareas paralelas de investigación, código o verificación.",
   "gui.post_edit_verify": "Verificar al editar",
   "gui.indexed": "indexado",
   "gui.no_index": "sin índice",

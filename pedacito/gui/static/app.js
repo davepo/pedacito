@@ -24,7 +24,7 @@ import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
 import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal } from './views/themes.js';
 import { askBtw, browseDialog, btwClear, btwClose, btwToggle, checksDialog, consolidateSession, deleteCurrentThread, openMemoryDialog, openPruneDialog, openRenameSymbolDialog, openResetDialog, renameThread, restoreDialog, securityPreflight } from './views/dialogs.js';
-import { LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, switchSessionProfile, switchToTaskMode, toggleComposer, useForceStopReady } from './views/workspace.js';
+import { LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, switchSessionProfile, switchToTaskMode, toggleComposer, useForceStopReady } from './views/workspace.js';
 
 // ------------------------------------------------------------------ helpers ---
 const $ = (id) => document.getElementById(id);
@@ -592,7 +592,7 @@ const S = {
         diffMode: lsGet('pedacito_diff_mode', 'split') || 'split',
         view: 'chat', popout: null, popoutAgents: null, folds: {}, planEditing: false, pendingProfile: null,
         refining: false, previousPrompt: null, switchingProfile: false,
-        actionBusy: false, planGenerating: false, planGenFrom: null,
+        actionBusy: false, preflightBusy: false, planGenerating: false, planGenFrom: null,
         suggest: null, suggestSeq: 0,
         modeCheck: null, modeConfirm: null, autoAck: null,
         storageDenied: storageDenied,
@@ -1807,10 +1807,6 @@ async function send(forceAuto) {
 
   const needsProject = effectiveMode !== 'new' && effectiveMode !== 'explain' && effectiveMode !== 'how' && effectiveMode !== 'auto-route';
   if (needsProject && !s.root) { PDC.toast('Open a project first.', true); return; }
-  if (s.root && effectiveMode !== 'new' && effectiveMode !== 'how' && !s.has_index) {
-    PDC.toast('Build the index first.', true);
-    return;
-  }
   if (effectiveMode === 'new' && !(opt('new', 'project') || '').trim()) {
     PDC.toast('Choose a target directory for the new project.', true); return;
   }
@@ -1879,14 +1875,7 @@ async function send(forceAuto) {
   body.idempotency_key = idempotencyKey;
   sendInFlight = { token: idempotencyKey, epoch: RT.sessionEpoch };
   S.ui.preflightBusy = true;
-  const sendBtn = $('sendBtn');
-  const prevSendLabel = sendBtn ? sendBtn.textContent : '';
-  if (sendBtn) {
-    sendBtn.classList.add('busy');
-    sendBtn.setAttribute('aria-busy', 'true');
-    sendBtn.disabled = true;
-    sendBtn.textContent = PDC.t('gui.composer.sending', null, 'Sending\u2026');
-  }
+  emit();
   try {
     if (effectiveMode === 'auto' && !body.plan_only && !forceAuto && S.ui.autoAck !== text) {
       let mc = S.ui.modeCheck;
@@ -1973,12 +1962,6 @@ async function send(forceAuto) {
   } finally {
     sendInFlight = null;
     S.ui.preflightBusy = false;
-    if (sendBtn) {
-      sendBtn.classList.remove('busy');
-      sendBtn.removeAttribute('aria-busy');
-      sendBtn.disabled = false;
-      if (prevSendLabel) sendBtn.textContent = prevSendLabel;
-    }
     emit();
   }
 }
@@ -3154,7 +3137,7 @@ function WorkspacePane() {
         <${WorkspaceFilesView} />
       </div>
       <div class="ws-body" id="wsPreview" hidden=${tab !== 'preview'}>
-        <${WorkspacePreviewTab} />
+        ${tab === 'preview' ? html`<${WorkspacePreviewTab} />` : null}
       </div>
       <div class="ws-body" id="wsRunner" hidden=${tab !== 'runner'}>
         ${tab === 'runner' ? html`<${RunnerTabView} />` : null}
@@ -3418,8 +3401,16 @@ function App() {
 }
 
 // --------------------------------------------------------------- settings ----
+const IS_OPAQUE_PREVIEW_SANDBOX = (
+  (typeof window !== 'undefined' && window.origin === 'null')
+  || (typeof window !== 'undefined' && window.self !== window.top
+      && String((window.location && window.location.pathname) || '').startsWith('/preview/'))
+);
+
 let settingsReady = false;
-const settingsPromise = import('./settings.js').then(() => { settingsReady = true; }, () => {});
+const settingsPromise = IS_OPAQUE_PREVIEW_SANDBOX
+  ? Promise.resolve()
+  : import('./settings.js').then(() => { settingsReady = true; }, () => {});
 function callSettings(opts) {
   if (settingsReady) { if (PDC.openSettings) PDC.openSettings(opts); }
   else settingsPromise.then(() => { if (PDC.openSettings) PDC.openSettings(opts); });
@@ -3430,99 +3421,101 @@ function initViewState() {
   if (S.ui.view) document.body.dataset.view = S.ui.view;
 }
 
-(function initPopout() {
-  try {
-    const params = new URLSearchParams(location.search);
-    if (params.get('popout') !== '1') return;
-    const view = params.get('view') || '';
-    if (view !== 'agent' && view !== 'diff' && view !== 'trace') return;
-    S.ui.popout = view;
-    S.ui.view = view;
-    document.body.dataset.popout = '1';
-    document.body.dataset.view = view;
-  } catch (e) {}
-})();
+if (!IS_OPAQUE_PREVIEW_SANDBOX) {
+  (function initPopout() {
+    try {
+      const params = new URLSearchParams(location.search);
+      if (params.get('popout') !== '1') return;
+      const view = params.get('view') || '';
+      if (view !== 'agent' && view !== 'diff' && view !== 'trace') return;
+      S.ui.popout = view;
+      S.ui.view = view;
+      document.body.dataset.popout = '1';
+      document.body.dataset.view = view;
+    } catch (e) {}
+  })();
 
-render(html`<${App}/>`, $('root'));
-initViewState();
-loadI18n();
-loadActiveTheme();
-loadSnapshot();
-setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
-document.addEventListener('keydown', (e) => {
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
-      && (e.key === 'k' || e.key === 'K')) {
-    const blockingModal = document.querySelector('.overlay:not(.pal-overlay)');
-    if (!blockingModal) {
-      e.preventDefault();
-      if (S.ui.paletteOpen) closePalette();
-      else openPalette();
-      return;
-    }
-  }
-  if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    if (e.defaultPrevented) return;
-    if (S.ui.paletteOpen) {
-      e.preventDefault();
-      closePalette();
-      return;
-    }
-    const j = job();
-    const busyUi = document.querySelector('.overlay, #ctxMenu, #modeMenu, #optsBox');
-    const inSearch = document.activeElement && document.activeElement.id === 'inThreadSearch' && S.search.q;
-    const forceReady = isForceStopReady(j);
-    if (j && (!j.cancelled || forceReady) && !busyUi && !inSearch && !S.ui.suggest && !S.ui.slashSuggest && !S.ui.optsOpen) {
-      e.preventDefault();
-      stop(forceReady);
-      return;
-    }
-  }
-  const reloadKey = e.key === 'F5'
-    || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R'));
-  if (!reloadKey) {
+  render(html`<${App}/>`, $('root'));
+  initViewState();
+  loadI18n();
+  loadActiveTheme();
+  loadSnapshot();
+  setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
+  document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
-        && (e.key === 'f' || e.key === 'F')) {
-      const el = document.activeElement;
-      const typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
-        || (el.tagName === 'SELECT'));
-      if (!typing) {
+        && (e.key === 'k' || e.key === 'K')) {
+      const blockingModal = document.querySelector('.overlay:not(.pal-overlay)');
+      if (!blockingModal) {
         e.preventDefault();
-        const box = $('inThreadSearch');
-        if (box) { box.focus(); box.select(); }
+        if (S.ui.paletteOpen) closePalette();
+        else openPalette();
+        return;
       }
     }
-    return;
-  }
-  e.preventDefault();
-  window.location.reload();
-});
-window.addEventListener('storage', (e) => {
-  if (!e) return;
-  if (e.key === 'pedacito_lang' && e.newValue) PDC.setLang(e.newValue, false);
-  else if (e.key === 'pedacito_settings_sync') { loadI18n(); loadActiveTheme(); refreshState(); }
-});
-
-(function initRemote() {
-  if ('serviceWorker' in navigator &&
-      (location.protocol === 'https:' ||
-       ['localhost', '127.0.0.1', '::1'].includes(location.hostname))) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
-  }
-  const params = new URLSearchParams(location.search);
-  const code = params.get('pair');
-  if (code) {
-    history.replaceState(null, '', location.pathname + location.hash);
-    PDC.api('/api/remote/pair', { code: code }).then((j) => {
-      if (j.ok && j.token) {
-        PDC.remote = { token: j.token, csrf: j.csrf || '' };
-        PDC.toast(PDC.t('gui.remote.paired', null, 'Paired with the remote workspace.'));
-        refreshState();
-      } else {
-        PDC.toast(j.detail || 'Pairing failed', true);
+    if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.defaultPrevented) return;
+      if (S.ui.paletteOpen) {
+        e.preventDefault();
+        closePalette();
+        return;
       }
-    });
-  }
-})();
+      const j = job();
+      const busyUi = document.querySelector('.overlay, #ctxMenu, #modeMenu, #optsBox');
+      const inSearch = document.activeElement && document.activeElement.id === 'inThreadSearch' && S.search.q;
+      const forceReady = isForceStopReady(j);
+      if (j && (!j.cancelled || forceReady) && !busyUi && !inSearch && !S.ui.suggest && !S.ui.slashSuggest && !S.ui.optsOpen) {
+        e.preventDefault();
+        stop(forceReady);
+        return;
+      }
+    }
+    const reloadKey = e.key === 'F5'
+      || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R'));
+    if (!reloadKey) {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
+          && (e.key === 'f' || e.key === 'F')) {
+        const el = document.activeElement;
+        const typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
+          || (el.tagName === 'SELECT'));
+        if (!typing) {
+          e.preventDefault();
+          const box = $('inThreadSearch');
+          if (box) { box.focus(); box.select(); }
+        }
+      }
+      return;
+    }
+    e.preventDefault();
+    window.location.reload();
+  });
+  window.addEventListener('storage', (e) => {
+    if (!e) return;
+    if (e.key === 'pedacito_lang' && e.newValue) PDC.setLang(e.newValue, false);
+    else if (e.key === 'pedacito_settings_sync') { loadI18n(); loadActiveTheme(); refreshState(); }
+  });
+
+  (function initRemote() {
+    if ('serviceWorker' in navigator &&
+        (location.protocol === 'https:' ||
+         ['localhost', '127.0.0.1', '::1'].includes(location.hostname))) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+    const params = new URLSearchParams(location.search);
+    const code = params.get('pair');
+    if (code) {
+      history.replaceState(null, '', location.pathname + location.hash);
+      PDC.api('/api/remote/pair', { code: code }).then((j) => {
+        if (j.ok && j.token) {
+          PDC.remote = { token: j.token, csrf: j.csrf || '' };
+          PDC.toast(PDC.t('gui.remote.paired', null, 'Paired with the remote workspace.'));
+          refreshState();
+        } else {
+          PDC.toast(j.detail || 'Pairing failed', true);
+        }
+      });
+    }
+  })();
+}
 
 
-export { $, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, resolveTerminalStatus, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft };
+export { $, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, resolveTerminalStatus, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft };

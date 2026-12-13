@@ -1571,7 +1571,16 @@ class DaemonServer:
                 for ws in due:
                     ws.state = "idle"  # claim this cooldown exactly once
             for ws in due:
+                with self._lock:
+                    if (ws.state != "idle"
+                            or self._cooldown_stop.is_set()
+                            or ws.ctx.cancel_event.is_set()):
+                        continue
+                    if not ws.auto_resume_rate_limits:
+                        ws.state = "paused_rate_limit"
+                        continue
                 root = Path(ws.ctx.root or ws.project_root or Path.cwd())
+                journal = None
                 try:
                     from .journal import TaskJournal
                     journal = TaskJournal(root, ws.task or "rate-limit resume",
@@ -1579,20 +1588,26 @@ class DaemonServer:
                                           wal_id=ws.journal_wal_id or None)
                     journal.append("rate_limit_resume",
                                    provider=ws.rate_limit_provider)
-                    journal.close(status="paused_resumed")
                 except _DAEMON_BEST_EFFORT_ERRORS as exc:
                     logger.debug("Could not record rate-limit resume: %s", exc)
-                    pass
+                    journal = None
+                resumed = False
                 with self._lock:
                     if ws.state == "idle" and not self._cooldown_stop.is_set():
                         if ws.ctx.cancel_event.is_set():
                             # Cancelled while the resume was being journaled:
                             # never wake or respawn a cancelled task.
                             continue
+                        if not ws.auto_resume_rate_limits:
+                            # Opted out while the resume was being journaled:
+                            # restore paused_rate_limit and never wake or respawn.
+                            ws.state = "paused_rate_limit"
+                            continue
                         if ws._rate_limit_worker_parked:
                             # In-place resume: wake the parked worker. Never
                             # re-dispatch the whole task.
                             ws._rate_limit_resume.set()
+                            resumed = True
                         elif ws._rate_limit_worker_exited:
                             # A live worker surfaced RateLimitPausedError and
                             # stopped. Surface the paused/exhausted state and
@@ -1603,6 +1618,12 @@ class DaemonServer:
                             # Restored session (no live worker): re-dispatch.
                             self._spawn_prompt(ws, ws.task, ws.rate_limit_apply,
                                                pinned=getattr(ws, "pinned", None))
+                            resumed = True
+                if resumed and journal is not None:
+                    try:
+                        journal.close(status="paused_resumed")
+                    except _DAEMON_BEST_EFFORT_ERRORS as exc:
+                        logger.debug("Could not close rate-limit resume journal: %s", exc)
 
     def _on_bus_event(self, session_id: str, env: Any) -> None:
         """Mirror permission traffic and live run progress into the session."""

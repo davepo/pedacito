@@ -673,6 +673,8 @@
   "gui.scout": "Scout",
   "gui.auto_route": "Auto-delegate",
   "gui.auto_route_title": "Specialist delegation (auto_route_specialties): each task is sent to the model profile whose specialties fit it best. Chat-mode routing (Ask/Task/Auto/Plan) is separate.",
+  "gui.subagents": "Subagents",
+  "gui.subagents_title": "Subagents (allow_subagents): allow the agent to spawn isolated worker subagents for parallel research, coding, or verification tasks.",
   "gui.post_edit_verify": "Post-edit verify",
   "gui.indexed": "indexed",
   "gui.no_index": "no index",

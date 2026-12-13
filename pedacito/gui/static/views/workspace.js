@@ -636,6 +636,18 @@ function setAutoRoute(on) {
     });
 }
 
+function setAllowSubagents(on) {
+  PDC.api('/api/settings/set', { file: 'user', changes: { allow_subagents: !!on } })
+    .then((j) => {
+      if (!j.ok) { PDC.toast(j.detail || 'could not change Subagents (allow_subagents)', true); return; }
+      if (S.status) S.status.allow_subagents = !!on;
+      emit();
+      PDC.toast(on ? 'Subagents on: isolated worker subagents are enabled (allow_subagents = true).'
+                   : 'Subagents off: isolated worker subagents are disabled (allow_subagents = false).');
+      refreshState();
+    });
+}
+
 function setPostEditVerify(on) {
   const s = S.status || {};
   let cmd = String(s.auto_verify || '').trim();
@@ -1154,7 +1166,7 @@ export {
   loadPreview, loadSnapshot, markPlanGenerating, newThread, openProject, peek,
   placeDropdown, planIsComplete, previewSrc, reconcileMessages,
   refreshLiveAgents, restoreBackup, runAsTaskFromConfirm, runAutoAnyway,
-  scheduleModeCheck, selectThread, sessionPickItems, setAutoRoute,
+  scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute,
   setComposerH, setPostEditVerify, setPreviewPage, setPromptDraft,
   setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop,
   stopButtonLabel, swapTranscript, switchSessionProfile, switchToTaskMode,

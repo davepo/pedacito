@@ -288,7 +288,6 @@ async function resendMessage(m) {
   const modeKey = (m.mode && MODES[m.mode]) ? m.mode : (MODES[S.mode] ? S.mode : 'auto-route');
   const needsProject = modeKey !== 'new' && modeKey !== 'explain' && modeKey !== 'how';
   if (needsProject && !s.root) { PDC.toast('Open a project first.', true); return; }
-  if (needsProject && !s.has_index) { PDC.toast('Build the index first.', true); return; }
   const apiMode = (MODES[modeKey] && MODES[modeKey].api) || 'auto-route';
   const body = {
     mode: apiMode,

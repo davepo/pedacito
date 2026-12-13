@@ -5,9 +5,10 @@ Pedacito's optional features ship behind extras in ``pyproject.toml``:
     vision      -> Pillow >= 10         (screenshot capture / pixel analysis)
     browser     -> playwright >= 1.40   (headless browser automation)
     keyring     -> keyring >= 25        (OS keychain API-key storage)
+    voice       -> faster-whisper >= 1.0 (local speech recognition)
     desktop     -> PySide6 >= 6.7       (native QtWebEngine desktop shell)
     router      -> model2vec >= 0.3 + numpy >= 1.24 (CPU semantic routing)
-    full        -> vision + browser + keyring in one step
+    full        -> vision + browser + keyring + voice + router + desktop in one step
 
 This module reports, for each extra, whether its packages are importable in
 the current interpreter, the version of the primary package, and the exact
@@ -49,7 +50,15 @@ _EXTRA_SPECS: dict[str, tuple[str, ...]] = {
     "voice": ("faster-whisper>=1.0",),
     "desktop": ("PySide6>=6.7",),
     "router": ("model2vec>=0.3", "numpy>=1.24"),
-    "full": ("Pillow>=10", "playwright>=1.40", "keyring>=25"),
+    "full": (
+        "Pillow>=10",
+        "playwright>=1.40",
+        "keyring>=25",
+        "faster-whisper>=1.0",
+        "model2vec>=0.3",
+        "numpy>=1.24",
+        "PySide6>=6.7",
+    ),
 }
 _EXTRA_MODULES: dict[str, tuple[str, ...]] = {
     "vision": ("PIL",),
@@ -58,7 +67,15 @@ _EXTRA_MODULES: dict[str, tuple[str, ...]] = {
     "voice": ("faster_whisper",),
     "desktop": _DESKTOP_MODULES,
     "router": ("model2vec", "numpy"),
-    "full": ("PIL", "playwright", "keyring"),
+    "full": (
+        "PIL",
+        "playwright",
+        "keyring",
+        "faster_whisper",
+        "model2vec",
+        "numpy",
+        *_DESKTOP_MODULES,
+    ),
 }
 _EXTRA_VERSION_DIST: dict[str, str] = {
     "vision": "Pillow",

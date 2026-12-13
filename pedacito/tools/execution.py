@@ -1351,6 +1351,30 @@ def _test_runner_mismatch(root: Path, cfg, raw_target: str) -> str:
     return ""
 
 
+_PYTEST_PLUGIN_RETRY_RE = re.compile(
+    r"error importing plugin"
+    r"|unrecognized arguments:"
+    r"|missing required plugins?"
+    r"|no module named ['\"]?(?:xdist|pytest_)",
+    re.IGNORECASE,
+)
+
+
+def _needs_pytest_plugin_retry(rc: int, raw: str) -> bool:
+    """True when pytest aborted before executing tests because project config
+    (e.g. pyproject.toml `addopts` or `required_plugins`) references a missing
+    pytest plugin such as `xdist`."""
+    if not raw:
+        return False
+    low = raw.lower()
+    if rc == 4:
+        return bool(_PYTEST_PLUGIN_RETRY_RE.search(raw)
+                    or "no module named" in low)
+    if rc in (1, 3):
+        return "error importing plugin" in low
+    return False
+
+
 def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
     """Run ONE scoped test check in the project root during gather and return
     a compact pass/fail observation with the condensed failure output.
@@ -1507,6 +1531,7 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
     run_argv += testsel_mod._pytest_temp_args(testsel_mod._pytest_basetemp(scratch))
     env = dict(env)
     env.update(testsel_mod._pytest_temp_env(scratch))
+    plugin_retry_note = ""
     try:
         rc, out, stopped, _elapsed = proc.run(
             run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
@@ -1516,6 +1541,29 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
             sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
             writable_dirs=(Path(scratch),),
             bin_dirs=resolved.bin_dirs)
+        if stopped == "" and _needs_pytest_plugin_retry(rc, (out or "").strip()):
+            initial_rc = rc
+            retry_flags = ["-o", "addopts="]
+            if "required plugin" in (out or "").lower():
+                retry_flags += ["-o", "required_plugins="]
+            retry_env = dict(env)
+            if "error importing plugin" in (out or "").lower():
+                retry_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+            rc, out, stopped, _elapsed = proc.run(
+                run_argv + retry_flags, cwd=root, timeout=timeout,
+                idle_timeout=timeout, max_output=cap, env=retry_env,
+                cancel_event=_session_cancel_event(),
+                windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+                sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
+                writable_dirs=(Path(scratch),),
+                bin_dirs=resolved.bin_dirs)
+            flags_str = " ".join(retry_flags)
+            display = f"{display} {flags_str}"[:200]
+            plugin_retry_note = (
+                "[note: initial pytest run failed due to missing pytest "
+                f"plugin/addopts (exit {initial_rc}); automatically retried "
+                f"with `{flags_str}`]"
+            )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     if stopped == "error":
@@ -1542,6 +1590,8 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
 
     verdict = "OK" if rc == 0 else ("NOT COLLECTED" if rc == 5 else "FAILED")
     lines = [f"RUN TEST: {display}", f"EXIT: {rc} ({verdict})"]
+    if plugin_retry_note:
+        lines.append(plugin_retry_note)
     label = _PYTEST_EXIT_LABELS.get(rc)
     if rc and label:
         lines.append(f"EXIT CODE MEANS: {label}")

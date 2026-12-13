@@ -761,6 +761,10 @@ Rules:
   30-row height and the width unchanged"): a worker's attention goes to its
   title, and a numeric or visible constraint that lives only in the goal
   prose is easily lost mid-edit.
+- When the goal explicitly asks to delegate work to specific subagents,
+  roles (`explore`, `general`, `verifier`), or model profiles, preserve
+  those delegation instructions (role, profile name, and target file scope)
+  in the generated task titles rather than stripping them out.
 - A task may be investigation-only ("Reproduce...", "Locate the cause...",
   "Check..."). Keep such a title free of edit verbs and put the actual code
   change in a later task; the loop treats it as a checkpoint and does not
@@ -863,12 +867,21 @@ _CREATE_VERB_RE = re.compile(
     r"^\s*(?:create|add|write|scaffold)\b", re.IGNORECASE)
 
 
+_DELEGATION_WORD_RE = re.compile(
+    r"\b(?:delegate|delegated|delegation|subagent|sub-agent|profile|"
+    r"verifier|task\s+tool)\b",
+    re.IGNORECASE,
+)
+
+
 def _is_verify_only_filler(task: str) -> bool:
     """True for a verification-only filler task (no edit verb, nothing to
     implement): its deliverable is already covered by the loop's per-task
     verification."""
     low = (task or "").strip().lower()
     if not _VERIFY_ONLY_FILLER_RE.match(low):
+        return False
+    if _DELEGATION_WORD_RE.search(low):
         return False
     return not _EDIT_WORDS_RE.search(low)
 
@@ -926,6 +939,8 @@ def _trivial_append_goal(text: str) -> bool:
     Such a goal needs exactly one edit task -- any further planner tasks are
     redundant verification the loop already runs after the edit."""
     if not _TRIVIAL_APPEND_VERB_RE.match(text or ""):
+        return False
+    if _DELEGATION_WORD_RE.search(text or ""):
         return False
     if not _TRIVIAL_APPEND_QUOTE_RE.search(text or ""):
         return False

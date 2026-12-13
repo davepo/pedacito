@@ -673,6 +673,8 @@
   "gui.scout": "Scout",
   "gui.auto_route": "自動委任",
   "gui.auto_route_title": "スペシャリストへの委任（auto_route_specialties）: 各タスクは、専門分野が最も合うモデルプロファイルに委任されます。チャットモードのルーティング（Ask/Task/Auto/Plan）とは別です。",
+  "gui.subagents": "サブエージェント",
+  "gui.subagents_title": "サブエージェント（allow_subagents）: 並列の調査・コーディング・検証タスクのために、隔離されたワーカーサブエージェントをエージェントが起動できるようにします。",
   "gui.post_edit_verify": "編集後の検証",
   "gui.indexed": "インデックス済み",
   "gui.no_index": "インデックスなし",

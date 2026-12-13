@@ -726,6 +726,7 @@ def _profile_switch(q, body):
     anything."""
     name = str(body.get("profile", "")).strip()
     toggles = {k: body[k] for k in ("auto_route_specialties",
+                                    "allow_subagents",
                                     "disable_thinking") if k in body}
     with STATE.lock:
         root = STATE.root
@@ -754,6 +755,8 @@ def _profile_switch(q, body):
                      "profiles": sorted(cfg.profiles or {}),
                      "auto_route_specialties": bool(
                          cfg.auto_route_specialties),
+                     "allow_subagents": bool(
+                         getattr(cfg, "allow_subagents", False)),
                      **gui_core.thinking_status_fields(cfg)}
     known = sorted(cfg.profiles) if cfg else []
     if name and known and name not in known:
