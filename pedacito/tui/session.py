@@ -582,8 +582,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         """
         from .. import conversation_ctx as conv_ctx_mod
 
-        sid = str(session_id or self._store_sid or "").strip()
-        branch = str(branch_name or self._store_branch or "").strip()
+        sid = str(session_id or getattr(self, "_store_sid", "") or "").strip()
+        branch = str(branch_name or getattr(self, "_store_branch", "") or "").strip()
+        client = getattr(self, "client", None)
 
         def _build(st):
             b = branch
@@ -597,7 +598,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 branch_name=b,
                 current_turn_id=current_turn_id or None,
                 cfg=self.cfg,
-                client=self.client,
+                client=client,
                 purpose=purpose,
             )
 
@@ -614,7 +615,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 branch_name=branch,
                 current_turn_id=current_turn_id or None,
                 cfg=self.cfg,
-                client=self.client,
+                client=client,
                 purpose=purpose,
             )
 
@@ -645,7 +646,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         ctx = self._attach_conversation_context(
             current_turn_id=current_turn_id, purpose=purpose)
         block = str(getattr(ctx, "prompt_block", "") or "").strip()
-        if self.resume_context and self._resume_ctx_from_store and block:
+        if (getattr(self, "resume_context", "") and
+                getattr(self, "_resume_ctx_from_store", False) and block):
             self.resume_context = ""
             self._resume_ctx_from_store = False
         return block

@@ -785,7 +785,7 @@ def test_gate_g_9h_gui_and_tui_cancel_invoke_live_scheduler_hooks(gui, tmp_path,
             return True
         return False
 
-    def _cancel_all():
+    def _cancel_all(root=None):
         calls_all.append("all")
         ev_1.set()
         ev_2.set()

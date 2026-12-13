@@ -603,10 +603,6 @@ def _restart_process(argv: list[str], ready=None, outcome=None) -> dict:
         return result
     time.sleep(0.5)          # let the HTTP answer reach the page first
     if os.name == "nt":
-        result.update(ok=True, detail="")
-        if ready is not None:
-            ready.set()
-            time.sleep(0.2)      # let the route's answer flush first
         _close_for_restart()
         try:
             subprocess.Popen(argv)
@@ -614,7 +610,13 @@ def _restart_process(argv: list[str], ready=None, outcome=None) -> dict:
             result.update(ok=False,
                           detail="Could not start the restarted Pedacito: "
                                  f"{type(exc).__name__}: {str(exc)[:200]}")
+            if ready is not None:
+                ready.set()
             return result
+        result.update(ok=True, detail="")
+        if ready is not None:
+            ready.set()
+            time.sleep(0.2)      # let the route's answer flush first
         os._exit(0)
         return result
     if ready is not None:
@@ -2734,7 +2736,12 @@ def _cancel_all_live_scheduler_children(fallback_ids=(), root=None) -> list[str]
     """Invoke live SubagentScheduler cancel-all hook when available."""
     try:
         from pedacito import subagent as _subagent_mod
-        res = _subagent_mod.cancel_all_active_children(root=root)
+        hook = _subagent_mod.cancel_all_active_children
+        try:
+            res = hook(root=root)
+        except TypeError:
+            # 0-arg hooks (and test doubles) predate the `root` parameter.
+            res = hook()
         if isinstance(res, (list, tuple, set)):
             return [str(x) for x in res if str(x or "").strip()]
         return []

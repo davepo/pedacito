@@ -2339,13 +2339,13 @@ def answer_rebuild(agent, task: str, gathered: str, stream: bool,
         enforce_limit = ctx_tokens > 0
     user = assemble(notes_prefix, repo_map, src)
     notices: list[str] = []
-    if enforce_limit and est(user) > limit:
+    if enforce_limit and limit > 0 and est(user) > limit:
         # 1. project notes / memory / checklist are the first to go
         if notes_prefix and not hosted:
             notes_prefix = ""
             notices.append("project notes omitted")
             user = assemble(notes_prefix, repo_map, src)
-    if enforce_limit and est(user) > limit and not hosted:
+    if enforce_limit and limit > 0 and est(user) > limit and not hosted:
         # 2. a smaller map (the model can `outline`/`find` for the rest)
         import copy as _copy
         small = _copy.copy(agent.cfg)
@@ -2361,7 +2361,7 @@ def answer_rebuild(agent, task: str, gathered: str, stream: bool,
             user = assemble(notes_prefix, repo_map, src)
             notices.append(f"map shrunk to ~{small.flat_map_token_budget}"
                            " tokens")
-    if enforce_limit and est(user) > limit:
+    if enforce_limit and limit > 0 and est(user) > limit:
         # 3. pack source by evidence utility (pinned requirement anchors,
         # diagnostics, then keyword/graph/information-per-token score)
         head = assemble(notes_prefix, repo_map, "")
@@ -2374,7 +2374,7 @@ def answer_rebuild(agent, task: str, gathered: str, stream: bool,
             notices.append(f"{dropped} older source item(s) trimmed")
         user = assemble(notes_prefix, repo_map, src)
     effective_reply = agent._answer_max_tokens(max_tokens)
-    if enforce_limit and est(user) > limit and not hosted \
+    if enforce_limit and limit > 0 and est(user) > limit and not hosted \
             and getattr(agent, "_creative_task", False):
         # 4. creative mode boosts reply_room to >= 8192; on moderate-window
         # local models (e.g. 13k context), reclaim headroom from that boost
@@ -2391,7 +2391,8 @@ def answer_rebuild(agent, task: str, gathered: str, stream: bool,
             limit = (agent.cfg.context_tokens - reply_room
                      - agent.cfg.reserve_tokens // 2
                      - sys_tokens - img_tokens)
-    if enforce_limit and est(user) > limit and not hosted:
+    if enforce_limit and est(user) > limit and not hosted \
+            and (limit > 0 or not getattr(agent, "_creative_task", False)):
         usable_user = max(0, limit)
         over = est(user) - limit
         total_in = est(user) + sys_tokens + img_tokens

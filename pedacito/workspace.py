@@ -1218,14 +1218,12 @@ class ProjectLockManager:
                 return
             # `run.lock` already exists: take it over only when genuinely stale.
             holder = _read_lockfile(path)
-            # A racing first-owner claim in THIS process may already have
-            # written run.lock and registered (the per-root claim lock
-            # serializes the write, but a second thread can arrive after the
-            # first registered). When this process already holds the root
-            # in-process, the on-disk lockfile is already ours.
-            if holder is not None and _safe_int(holder.get("pid"), 0) == pid \
-                    and key is not None and _in_process_holds(key):
-                return
+            # An own-pid lockfile held by ANOTHER `ProjectLockManager` in this
+            # process (the in-process registry is shared across managers, but
+            # each manager's `_owners` is not) is a genuine conflict, not
+            # "already ours": `_is_stale` reports own-pid holders as non-stale
+            # whenever any in-process owner holds the key, so the check below
+            # raises `ProjectBusy` instead of silently sharing or stealing it.
             if holder is not None and not _is_stale(holder, pid, key):
                 raise ProjectBusy(
                     f"another pedacito run (pid {holder.get('pid')}) is using "
@@ -1649,12 +1647,19 @@ def atomic_update_text(
             text = _read_text_retry(p)
         except FileNotFoundError:
             text = ""
-        new = updater(text)
-        if not isinstance(new, str):
-            raise TypeError("atomic_update_text updater must return a str")
+        # Reuse the fast-path result when the file did not change in the gap
+        # between the two reads; otherwise re-run the updater against the
+        # latest content. This keeps impure updaters (a count captured in a
+        # closure) from double-counting while preserving the no-op fast path.
+        if text == before:
+            final = new
+        else:
+            final = updater(text)
+            if not isinstance(final, str):
+                raise TypeError("atomic_update_text updater must return a str")
         p.parent.mkdir(parents=True, exist_ok=True)
-        fileio.write_bytes(p, new.encode("utf-8"))
-        return new
+        fileio.write_bytes(p, final.encode("utf-8"))
+        return final
 
 
 # ------------------------------------------------------- maintenance lifecycle

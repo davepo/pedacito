@@ -779,6 +779,8 @@ def test_noop_open_and_normal_file_edits_create_zero_backups_and_zero_quick_chec
     monkeypatch.setattr(gui_jobs.cli_mod, "_config", lambda _args: cfg)
     monkeypatch.setattr(gui_jobs.cli_mod, "_root", lambda _args: root.resolve())
     prev_root = gui_jobs.STATE.root
+    saved_common_config = cli_mod._config
+    saved_common_root = cli_mod._root
     try:
         gui_jobs.open_project(str(root), "", announce=False)
         assert gui_jobs.STATE.idx is not None
@@ -786,6 +788,12 @@ def test_noop_open_and_normal_file_edits_create_zero_backups_and_zero_quick_chec
     finally:
         gui_jobs.STATE.root = prev_root
         gui_jobs.STATE.idx = None
+        # `open_project`'s forwarded CLI calls ran `_sync_runtime_overrides`,
+        # which copied the monkeypatched `_config`/`_root` into
+        # `pedacito.cli.common`; restore those too, or later tests (e.g. the
+        # 500-file budget test) refresh the wrong project root.
+        cli_mod._config = saved_common_config
+        cli_mod._root = saved_common_root
     assert qc_count[0] == 0
     assert _count_backup_files(root) == []
 

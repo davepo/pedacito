@@ -43,7 +43,7 @@ from ..config import (Config, ConfigError, REFERENCE_TEMPLATE, TEMPLATE,
                      is_project_config_path, load as load_config,
                      write_template)
 from ..llm import CancelledError, LLMClient, LLMError, estimate_tokens
-from ..select import Matcher, is_venv_dir, select
+from ..select import CODE_EXTS, REFERENCE_EXTS, Matcher, is_venv_dir, select
 
 
 

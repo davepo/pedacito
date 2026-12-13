@@ -189,30 +189,31 @@ _REFERENCE_ARCH = {"total_params_b": 14, "n_layers": 40, "n_kv_heads": 8,
 
 
 def test_shared_kv_model_agrees_on_dense_14b_q4_reference():
-    """The report's dense-14B-Q4-on-24GB case: the footprint used to assume
-    40,960 bytes/token; auto_fit used the file-size heuristic (213,623).
-    Both now come from the same helper and agree."""
+    """WP-9105 arch-first: with n_layers/n_kv_heads/head_dim present the
+    footprint uses the exact 2*L*H_kv*D formula (2*40*8*128 elements, times
+    the legacy q4 weight factor of 0.5 bytes/element) before the file-size
+    heuristic. auto_fit has no architecture metadata, so it keeps the
+    file-size heuristic; both still flow through the one shared kvcache
+    helper."""
     cfg = Config()
     cfg.vram_gb = 24
     cfg.model_size_bytes = _REFERENCE_SIZE
     fp = profiler.estimate_model_footprint(
         _REFERENCE_ARCH, "q4", 8192, cfg=cfg)
+    assert fp["kv_bytes_per_token"] == 40_960
+    assert fp["kv_gb_per_1k_tokens"] == pytest.approx(
+        40_960 * 1000.0 / GIB, abs=1e-6)
+    free = 24 * GIB - _REFERENCE_SIZE - GIB // 2
     expected = max(16 * 1024, _REFERENCE_SIZE // 32768)
     assert expected == 213_623
-    assert fp["kv_bytes_per_token"] == expected
-    assert fp["kv_gb_per_1k_tokens"] == pytest.approx(
-        expected * 1000.0 / GIB, abs=1e-6)
-    # The old architecture-only number (2*L*H*D * q4 bytes) is the 5.2x
-    # divergence the review measured.
-    assert fp["kv_bytes_per_token"] != 40_960
-    free = 24 * GIB - _REFERENCE_SIZE - GIB // 2
     assert config_mod.hardware_context_tokens(
         24, _REFERENCE_SIZE) == int(free // expected)
 
 
 def test_q8_cache_enlarges_the_kv_estimate_in_both_paths():
-    """q8_0 is a bigger cache than the q4_0 the old tuner assumed. Both the
-    footprint and auto_fit must honor it and reach the same bytes/token."""
+    """q8_0 is a bigger cache than q4_0. The footprint (arch-first) and
+    auto_fit (file-size heuristic) both honor it and reach a larger
+    bytes/token for q8."""
     q4_cfg = Config()
     q4_cfg.vram_gb = 24
     q4_cfg.model_size_bytes = _REFERENCE_SIZE
@@ -224,16 +225,17 @@ def test_q8_cache_enlarges_the_kv_estimate_in_both_paths():
     q8_fp = profiler.estimate_model_footprint(
         _REFERENCE_ARCH, "q4", 8192, cfg=q8_cfg)
     assert q8_fp["kv_bytes_per_token"] > q4_fp["kv_bytes_per_token"]
-    # It is also bigger than the old, quantization-blind footprint.
+    # It is also bigger than the quantization-blind (FP16-relative) footprint.
     legacy = profiler.estimate_model_footprint(_REFERENCE_ARCH, "q4", 8192)
     assert legacy["kv_bytes_per_token"] == 40_960
     assert q8_fp["kv_bytes_per_token"] > legacy["kv_bytes_per_token"]
     # config.auto_fit's path sees the same larger cache in tokens.
     assert (config_mod.hardware_context_tokens(24, _REFERENCE_SIZE, "q8_0")
             < config_mod.hardware_context_tokens(24, _REFERENCE_SIZE, "q4_0"))
+    # Arch-first q8: 2*40*8*128 elements * (8.5+16)/16 bytes = 125,440.
+    assert q8_fp["kv_bytes_per_token"] == 125_440
     base = max(16 * 1024, _REFERENCE_SIZE // 32768)
     expected_q8 = max(4 * 1024, int(base * (8.5 + 16) / 32.0))
-    assert q8_fp["kv_bytes_per_token"] == expected_q8
     free = 24 * GIB - _REFERENCE_SIZE - GIB // 2
     assert (config_mod.hardware_context_tokens(24, _REFERENCE_SIZE, "q8_0")
             == int(free // expected_q8))

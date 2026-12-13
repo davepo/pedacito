@@ -517,9 +517,10 @@ def test_retry_after_parses_delta_and_http_date_and_clamps():
     assert parse_retry_after("Wed, 01 Jan 2025 11:00:00 GMT",
                              now_utc=fixed_now) == 0.0
     # WP-9105.2: _retry_after preserves raw server cooldowns (>120s) without
-    # clamping to 120s so long-cooldown auto-pause is reachable.
+    # clamping to 120s so long-cooldown auto-pause is reachable; a 24h sanity
+    # ceiling (_MAX_COOLDOWN_SECONDS) still bounds absurd server values.
     resp = Resp(200, headers={"Retry-After": "999999"})
-    assert _retry_after(resp) == 999999.0
+    assert _retry_after(resp) == 86400.0
 
 
 def test_how_synthesis_route_probe_gating():

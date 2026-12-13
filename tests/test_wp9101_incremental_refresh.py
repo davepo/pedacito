@@ -150,10 +150,10 @@ def test_save_releases_lock_during_sqlite_io(tmp_path, monkeypatch):
     release = threading.Event()
     orig = IndexStore.upsert_files_batch
 
-    def slow_upsert(self, records):
+    def slow_upsert(self, records, cancel_event=None):
         entered.set()                       # we are now in the store write
         assert release.wait(timeout=10)
-        return orig(self, records)
+        return orig(self, records, cancel_event=cancel_event)
 
     monkeypatch.setattr(IndexStore, "upsert_files_batch", slow_upsert)
 
