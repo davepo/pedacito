@@ -319,6 +319,10 @@ class LLMClient(
         # OpenAI-compatible transport's downgrade re-sends keep the tool list
         # without threading it through every recursive call.
         self._turn_local = threading.local()
+        # LH3: per-thread scratch & last verified live slot observation.
+        self._kv_local = threading.local()
+        self._last_verified_slot_id: int | None = None
+        self._observed_server_generation: str = ""
         # Text streamed before a cancel or a mid-stream disconnect.
         self.partial_text = ""
         # Temporary sampling temperature (best-of-N candidates); None = config.
@@ -678,6 +682,13 @@ class LLMClient(
             json_schema=json_schema,
             cancel_event=cancel_event, on_stream=on_stream)
 
+    def _post(self, payload: dict, stream: bool = False, trip_circuit: bool = True):
+        """Wrap transport ``_post`` to route/observe verified LH3 KV slot identity."""
+        payload = self._prepare_kv_post_payload(payload)
+        resp = super()._post(payload, stream=stream, trip_circuit=trip_circuit)
+        self._observe_kv_post_response(resp, stream=stream)
+        return resp
+
     def chat_turn(self, messages: list[dict], *, tools=None, max_tokens: int = 1024,
                   stream: bool | None = None, cancel_event=None,
                   thinking_level: str | None = None, on_stream=None) -> dict:
@@ -702,6 +713,7 @@ class LLMClient(
         self._call_thinking_level = thinking_level
         self._call_disable_thinking = None
         self.last_tool_calls = []
+        self._slot_cache_restore(messages)
         # Stash the tool list in per-thread scratch so the OpenAI-compatible
         # transport's downgrade re-sends (cache-marker / acceleration
         # rejection) keep the tools without threading them through every
@@ -720,6 +732,8 @@ class LLMClient(
         finally:
             self._turn_local.tools = None
             self._turn_local.tool_choice = None
+        if not stream or (text or "").strip() or self.last_tool_calls:
+            self._slot_cache_save(messages)
         usage = {
             "prompt_tokens": int(self.last_prompt_tokens or 0),
             "completion_tokens": int(self.last_completion_tokens or 0),
@@ -1885,6 +1899,7 @@ class LLMClient(
         reported_prefill = float((timings or {}).get("prompt_per_second") or 0.0)
         reported_decode = float((timings or {}).get("predicted_per_second") or 0.0)
         self.last_timings = dict(timings or {})
+        self._observe_kv_timings(timings)
         ttft = 0.0
         started = float(getattr(self, "request_started_at", 0.0) or 0.0)
         first = getattr(self, "first_token_at", None)

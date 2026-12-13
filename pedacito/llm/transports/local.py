@@ -188,6 +188,43 @@ def invalidate_readiness(endpoint_url: str, model_id: str | None = None, *,
         })
         if len(_INVALIDATION_LOG) > 200:
             del _INVALIDATION_LOG[:-200]
+    # LH3 / A3: couple readiness invalidation to persisted KV slot ownership.
+    # Clean model unload/swap bumps the readiness epoch (clearing stale restore
+    # suppression so reload can restore), while server restart, drift, alias
+    # repointing, or global clear purges incompatible slot ownership records.
+    low_reason = str(reason or "").strip().lower()
+    purge_kv = (
+        endpoint == "*"
+        or low_reason in (
+            "server_restart",
+            "server_generation_changed",
+            "test_setup",
+            "test_teardown",
+        )
+        or low_reason.startswith((
+            "fingerprint",
+            "alias_repointed",
+            "card_identity_drift",
+            "live_fingerprint",
+            "template",
+            "config",
+            "wrong_served_model",
+            "wrong_resident_model",
+            "legacy_card",
+            "kv_card_unverified",
+            "clear",
+        ))
+    )
+    if purge_kv:
+        try:
+            from ... import kv_persist
+            kv_persist.invalidate_slot_ownership(
+                endpoint,
+                None if (endpoint == "*" or not target_model) else model_id,
+                reason=low_reason or "readiness_invalidated",
+            )
+        except Exception:
+            pass
     return removed
 
 
@@ -399,52 +436,452 @@ class _LocalTransportMixin:
             kv_persist.prefix_hash(messages),
             str(getattr(self.cfg, "model", "") or ""))
 
-    def _slot_cache_restore(self, messages: list[dict]) -> None:
-        """Best-effort restore of a saved llama.cpp slot KV cache (opt-in).
+    def _kv_local_state(self):
+        """Per-thread scratch for verified live slot observation & routing."""
+        st = getattr(self, "_kv_local", None)
+        if st is None:
+            st = threading.local()
+            self._kv_local = st
+        return st
 
-        No-op unless `kv_cache_persist` is on and the endpoint is a llama.cpp
-        local server; the HTTP call is time-boxed and a server without the
-        slot API is silently skipped. Restores at most once per cold prefix
-        per client: on Turn 2+ the slot is already warm in VRAM and a stale
-        disk restore would clobber it. Never mutates `messages`, never raises.
+    def _kv_session_id(self) -> str:
+        """Authorized session scope for KV slot ownership (LH3).
+
+        Uses an explicit client/config/SessionContext ``session_id`` when
+        present, falling back to a unique per-client instance token so distinct
+        conversations never cross-restore each other's slots.
         """
-        if not self._kv_persist_enabled():
-            return
-        if not messages or not isinstance(messages, list):
+        for candidate in (
+            getattr(self, "session_id", ""),
+            getattr(self.cfg, "_session_id", ""),
+            getattr(self.cfg, "session_id", ""),
+        ):
+            text = str(candidate or "").strip()
+            if text:
+                return text
+        try:
+            from ... import session_ctx
+            sess = session_ctx.current_session()
+            if sess is not None:
+                sid = str(getattr(sess, "session_id", "") or "").strip()
+                if sid:
+                    return sid
+        except Exception:
+            pass
+        token = getattr(self, "_kv_client_session_id", "")
+        if not token:
+            token = f"client:{id(self)}"
+            self._kv_client_session_id = token
+        return token
+
+    def _kv_readiness_epoch(self) -> int:
+        """Current readiness invalidation epoch for this client's endpoint/model."""
+        endpoint = _canonical_endpoint(getattr(self.cfg, "base_url", ""))
+        wire_model = _canonical_model(
+            getattr(self, "_wire_model", "") or getattr(self.cfg, "model", ""))
+        with _READINESS_LOCK:
+            return _epoch_for_locked(endpoint, wire_model)
+
+    def _kv_current_identity(self, *, probe_if_missing: bool = False) -> dict:
+        """Collect current live identity for KV compatibility checks without
+        sending redundant warmup or tokenizer probes."""
+        from ... import kv_persist
+        endpoint = _canonical_endpoint(getattr(self.cfg, "base_url", ""))
+        model_id = str(getattr(self.cfg, "model", "") or "").strip()
+        wire_model = _canonical_model(getattr(self, "_wire_model", "") or model_id)
+        cfg_fp = _cfg_identity_tuple(self.cfg)
+        cached_entry = None
+        with _READINESS_LOCK:
+            epoch = _epoch_for_locked(endpoint, wire_model)
+            for key, entry in _READINESS_CACHE.items():
+                if (
+                    key[0] == endpoint
+                    and key[1] == wire_model.lower()
+                    and entry.get("epoch") == epoch
+                    and entry.get("cfg_fp") == cfg_fp
+                ):
+                    cached_entry = dict(entry)
+                    break
+
+        observed_gen = str(getattr(self, "_observed_server_generation", "") or "").strip()
+        cached_gen = str((cached_entry or {}).get("server_generation") or "").strip()
+        server_gen = observed_gen or cached_gen
+
+        resolved_model = (
+            str(getattr(self, "_resolved_model_id", "") or "").strip()
+            or str((cached_entry or {}).get("resolved_model") or "").strip()
+            or wire_model
+        )
+        absorbed = dict((cached_entry or {}).get("absorbed_info") or {})
+        obs_info = getattr(self, "_observed_absorbed_info", None)
+        if isinstance(obs_info, dict):
+            for k, v in obs_info.items():
+                if v and not absorbed.get(k):
+                    absorbed[k] = v
+
+        # When readiness cache is cold (e.g. fresh client after unload/reload)
+        # and a persisted slot ownership record exists, perform a read-only
+        # metadata/health check (zero generation/tokenizer probes) so we verify
+        # live server_generation and model fingerprint before any restore.
+        if probe_if_missing and cached_entry is None and not obs_info and hasattr(self, "_active_response_lock"):
+            try:
+                mprobe = self._probe_models_endpoint()
+                if isinstance(mprobe, dict) and mprobe.get("ok"):
+                    mgen = str(mprobe.get("server_generation") or "").strip()
+                    if mgen and not server_gen:
+                        server_gen = mgen
+                    entries = mprobe.get("entries") or []
+                    m_entry = self._pick_model(entries, wire_model)
+                    if m_entry is not None:
+                        canon = self._entry_canonical_id(m_entry)
+                        if canon:
+                            resolved_model = canon
+                            self._resolved_model_id = canon
+                        got = self._absorb_model_list(entries, "openai-models", wire_model)
+                        if got:
+                            absorbed.update(got)
+                            self._observed_absorbed_info = dict(absorbed)
+                if not server_gen:
+                    live = self._probe_live_identity(paths=("/health",))
+                    lgen = str(live.get("server_generation") or "").strip()
+                    if lgen:
+                        server_gen = lgen
+                if server_gen:
+                    self._observed_server_generation = server_gen
+            except Exception:
+                pass
+
+        live_info = dict(absorbed)
+        if resolved_model:
+            live_info["resolved_model"] = resolved_model
+        runtime = str(getattr(self.cfg, "server_kind", "") or "").strip().lower() or "llamacpp"
+        quant = (
+            str(live_info.get("quantization") or "").strip().lower()
+            or str(getattr(self.cfg, "model_quant", "") or "").strip().lower()
+        )
+        tokenizer = (
+            str(live_info.get("tokenizer") or "").strip()
+            or str(getattr(self.cfg, "tokenizer", "") or "").strip()
+        )
+        template = (
+            str(live_info.get("template") or "").strip()
+            or str(getattr(self.cfg, "chat_template", "") or getattr(self.cfg, "template", "") or "").strip()
+        )
+        ctx_len = int(
+            live_info.get("context_length")
+            or getattr(self.cfg, "context_tokens", 0)
+            or 0
+        )
+        size_bytes = int(
+            live_info.get("size_bytes")
+            or getattr(self.cfg, "model_size_bytes", 0)
+            or 0
+        )
+        model_digest = (
+            str(live_info.get("digest") or live_info.get("model_digest") or "").strip()
+            or str(getattr(self.cfg, "model_digest", "") or "").strip()
+        )
+        if quant:
+            live_info["quantization"] = quant
+        if tokenizer:
+            live_info["tokenizer"] = tokenizer
+        if template:
+            live_info["template"] = template
+        if ctx_len:
+            live_info["context_length"] = ctx_len
+        if size_bytes:
+            live_info["size_bytes"] = size_bytes
+        if model_digest:
+            live_info["model_digest"] = model_digest
+        live_info["runtime"] = runtime
+
+        fp_sig = kv_persist.fingerprint_signature(
+            live_info,
+            runtime=runtime,
+            model_id=model_id,
+            resolved_model=resolved_model,
+            quantization=quant,
+            tokenizer=tokenizer,
+            template=template,
+            context_length=ctx_len,
+            size_bytes=size_bytes,
+            model_digest=model_digest,
+        )
+        return {
+            "endpoint": endpoint,
+            "model_id": model_id,
+            "resolved_model": resolved_model,
+            "server_generation": server_gen,
+            "fingerprint_sig": fp_sig,
+            "live_info": live_info,
+            "epoch": epoch,
+            "session_id": self._kv_session_id(),
+        }
+
+    def _clear_observed_slot_for_call(self) -> None:
+        st = self._kv_local_state()
+        st.last_call_slot_id = None
+
+    def _observed_slot_for_call(self) -> int | None:
+        st = self._kv_local_state()
+        sid = getattr(st, "last_call_slot_id", None)
+        if sid is None or isinstance(sid, bool):
+            return None
+        try:
+            val = int(sid)
+            return val if val >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    def _record_live_slot_observation(
+        self,
+        *,
+        slot_id: int | None = None,
+        server_generation: str = "",
+        served_model: str = "",
+        system_fingerprint: str = "",
+    ) -> None:
+        """Record live slot_id & server generation observed from a completion response."""
+        st = self._kv_local_state()
+        if slot_id is not None and not isinstance(slot_id, bool):
+            try:
+                val = int(slot_id)
+                if val >= 0:
+                    st.last_call_slot_id = val
+                    self._last_verified_slot_id = val
+            except (TypeError, ValueError):
+                pass
+        gen = str(server_generation or "").strip()
+        if gen:
+            prev_gen = str(getattr(self, "_observed_server_generation", "") or "").strip()
+            self._observed_server_generation = gen
+            if prev_gen and prev_gen != gen:
+                invalidate_readiness(
+                    getattr(self.cfg, "base_url", ""),
+                    None,
+                    reason="server_generation_changed",
+                )
+        if served_model:
+            self._last_served_model = str(served_model).strip()
+        if system_fingerprint:
+            self._last_system_fingerprint = str(system_fingerprint).strip()
+
+    def _prepare_kv_post_payload(self, payload: dict) -> dict:
+        """Prepare a chat completions payload with verified ``id_slot`` if active."""
+        self._clear_observed_slot_for_call()
+        if getattr(self, "_in_warmup", False) or not self._kv_persist_enabled():
+            return payload
+        if not isinstance(payload, dict) or "id_slot" in payload:
+            return payload
+        st = self._kv_local_state()
+        target = getattr(st, "target_slot_id", None)
+        if target is not None and not isinstance(target, bool):
+            try:
+                val = int(target)
+                if val >= 0:
+                    return {**payload, "id_slot": val}
+            except (TypeError, ValueError):
+                pass
+        return payload
+
+    def _observe_kv_post_response(self, resp, *, stream: bool = False) -> None:
+        """Capture verified live ``slot_id`` and ``server_generation`` from HTTP responses."""
+        if getattr(self, "_in_warmup", False) or resp is None:
             return
         try:
             from ... import kv_persist
+            hdrs = getattr(resp, "headers", None)
+            hdr_gen = self._extract_server_generation(hdrs, None)
+            hdr_slot = kv_persist.extract_slot_id(None, headers=hdrs)
+            if hdr_slot is not None or hdr_gen:
+                self._record_live_slot_observation(
+                    slot_id=hdr_slot,
+                    server_generation=hdr_gen,
+                )
+            is_sse = bool(stream) or getattr(self, "_response_is_sse", lambda _r: False)(resp)
+            if not is_sse:
+                try:
+                    body = resp.json()
+                except Exception:
+                    body = None
+                if isinstance(body, dict):
+                    sid = kv_persist.extract_slot_id(body, headers=hdrs)
+                    gen = self._extract_server_generation(hdrs, body)
+                    self._record_live_slot_observation(
+                        slot_id=sid,
+                        server_generation=gen,
+                        served_model=str(body.get("model") or ""),
+                        system_fingerprint=str(body.get("system_fingerprint") or ""),
+                    )
+            else:
+                orig_iter = getattr(resp, "iter_lines", None)
+                if callable(orig_iter):
+                    def _tee_kv_lines(*ia, **ik):
+                        for line in orig_iter(*ia, **ik):
+                            try:
+                                s = (
+                                    line.decode("utf-8", errors="ignore")
+                                    if isinstance(line, (bytes, bytearray))
+                                    else str(line)
+                                )
+                                if s.startswith("data:") and "{" in s:
+                                    obj = json.loads(s[5:].strip())
+                                    if isinstance(obj, dict):
+                                        sid = kv_persist.extract_slot_id(obj)
+                                        gen = self._extract_server_generation(None, obj)
+                                        if sid is not None or gen or obj.get("model"):
+                                            self._record_live_slot_observation(
+                                                slot_id=sid,
+                                                server_generation=gen,
+                                                served_model=str(obj.get("model") or ""),
+                                                system_fingerprint=str(obj.get("system_fingerprint") or ""),
+                                            )
+                            except Exception:
+                                pass
+                            yield line
+                    resp.iter_lines = _tee_kv_lines
+        except Exception:
+            pass
+
+    def _observe_kv_timings(self, timings: dict | None) -> None:
+        """Secondary capture of live ``slot_id`` from server ``timings`` block."""
+        if getattr(self, "_in_warmup", False) or not isinstance(timings, dict):
+            return
+        try:
+            from ... import kv_persist
+            sid = kv_persist.extract_slot_id(timings=timings)
+            if sid is not None:
+                self._record_live_slot_observation(slot_id=sid)
+        except Exception:
+            pass
+
+    def _slot_cache_restore(self, messages: list[dict]) -> bool:
+        """Best-effort restore of a verified llama.cpp slot KV cache (opt-in, LH3).
+
+        No-op unless ``kv_cache_persist`` is on and the endpoint is a llama.cpp
+        local server. Restores at most once per cold prefix per readiness epoch
+        (so unloading/reloading invalidates stale restore suppression cleanly).
+        Before restoring, checks A3 ``modelcard.verify_card_identity`` and
+        verifies slot ownership against current ``server_generation``, model
+        fingerprint, and authorized ``session_id``; any mismatch cold-prefills
+        cleanly without touching an arbitrary slot. Never mutates ``messages``,
+        never raises.
+        """
+        st = self._kv_local_state()
+        st.target_slot_id = None
+        if getattr(self, "_in_warmup", False):
+            return False
+        if not self._kv_persist_enabled():
+            return False
+        if not messages or not isinstance(messages, list):
+            return False
+        try:
+            from ... import kv_persist
             sha = self._slot_prefix_sha(messages)
+            sess_id = self._kv_session_id()
+            has_candidate = kv_persist.has_slot_ownership(
+                self.cfg.base_url, prefix_sha=sha, session_id=sess_id,
+            )
+            ident = self._kv_current_identity(probe_if_missing=has_candidate)
+            epoch = ident["epoch"]
             seen = getattr(self, "_kv_restored_prefixes", None)
             if seen is None:
                 seen = set()
                 self._kv_restored_prefixes = seen
-            if sha in seen:
-                return
-            seen.add(sha)
-            kv_persist.restore_slot_cache(
-                self.cfg.base_url, backend="llamacpp",
-                model_id=str(getattr(self.cfg, "model", "") or ""),
-                prefix_sha=sha,
-                headers=self.headers, timeout=5.0)
-        except Exception:
-            pass
+            # A3 / readiness_invalidation_contract.md Section 3:
+            # verify saved model card identity before any KV restore.
+            try:
+                from ... import modelcard as modelcard_mod
+                saved_card = modelcard_mod.load(self.cfg, allow_stale=True)
+                if saved_card is not None:
+                    id_check = modelcard_mod.verify_card_identity(
+                        saved_card,
+                        info=ident["live_info"],
+                        cfg=self.cfg,
+                        invalidate_on_mismatch=True,
+                    )
+                    if not id_check.get("verified"):
+                        kv_persist.invalidate_slot_ownership(
+                            self.cfg.base_url,
+                            ident["model_id"],
+                            reason=str(id_check.get("status") or "unverified_identity"),
+                        )
+                        if not (id_check.get("drift") or id_check.get("alias_repointed")):
+                            invalidate_readiness(
+                                self.cfg.base_url,
+                                ident["model_id"],
+                                reason="kv_card_unverified",
+                            )
+                        return False
+            except Exception:
+                pass
 
-    def _slot_cache_save(self, messages: list[dict]) -> None:
-        """Best-effort save of the current prefix as a llama.cpp slot cache."""
+            record = kv_persist.lookup_slot_ownership(
+                self.cfg.base_url,
+                model_id=ident["model_id"],
+                prefix_sha=sha,
+                session_id=ident["session_id"],
+                server_generation=ident["server_generation"],
+                fingerprint_sig=ident["fingerprint_sig"],
+            )
+            slot_id = record.slot_id if record is not None else None
+
+            if (sha, epoch) in seen:
+                # Already warm in VRAM for this epoch; still route to our
+                # verified owned slot so multi-slot servers preserve locality.
+                if slot_id is not None:
+                    st.target_slot_id = slot_id
+                return False
+
+            seen.add((sha, epoch))
+            restored = bool(kv_persist.restore_slot_cache(
+                self.cfg.base_url,
+                backend="llamacpp",
+                model_id=ident["model_id"],
+                prefix_sha=sha,
+                slot_id=slot_id,
+                headers=self.headers,
+                timeout=5.0,
+                server_generation=ident["server_generation"],
+                session_id=ident["session_id"],
+                fingerprint_sig=ident["fingerprint_sig"],
+                require_verified_slot=True,
+            ))
+            if restored and slot_id is not None:
+                st.target_slot_id = slot_id
+            return restored
+        except Exception:
+            return False
+
+    def _slot_cache_save(self, messages: list[dict]):
+        """Best-effort save of the current prefix from its verified live slot."""
+        if getattr(self, "_in_warmup", False):
+            return None
         if not self._kv_persist_enabled():
-            return
+            return None
         if not messages or not isinstance(messages, list):
-            return
+            return None
         try:
             from ... import kv_persist
-            kv_persist.save_slot_cache(
-                self.cfg.base_url, backend="llamacpp",
-                model_id=str(getattr(self.cfg, "model", "") or ""),
+            slot_id = self._observed_slot_for_call()
+            ident = self._kv_current_identity()
+            slot_save_dir = getattr(self.cfg, "kv_slot_save_dir", None) or None
+            return kv_persist.save_slot_cache(
+                self.cfg.base_url,
+                backend="llamacpp",
+                model_id=ident["model_id"],
                 prefix_sha=self._slot_prefix_sha(messages),
-                headers=self.headers, timeout=5.0)
+                slot_id=slot_id,
+                headers=self.headers,
+                timeout=5.0,
+                server_generation=ident["server_generation"],
+                session_id=ident["session_id"],
+                fingerprint_sig=ident["fingerprint_sig"],
+                require_verified_slot=True,
+                slot_save_dir=slot_save_dir,
+            )
         except Exception:
-            pass
+            return None
 
     def loaded_models(self) -> dict[str, str] | None:
         """{model_id: state} from LM Studio's native /api/v0/models (the
@@ -914,6 +1351,10 @@ class _LocalTransportMixin:
             self._schema_supported = entry["schema_supported"]
         if entry.get("resolved_model"):
             self._resolved_model_id = entry["resolved_model"]
+        if entry.get("server_generation"):
+            self._observed_server_generation = str(entry["server_generation"])
+        if isinstance(entry.get("absorbed_info"), dict) and entry.get("absorbed_info"):
+            self._observed_absorbed_info = dict(entry["absorbed_info"])
 
     def invalidate_readiness(self, model_id: str | None = None, *,
                              reason: str = "") -> int:
@@ -1189,6 +1630,13 @@ class _LocalTransportMixin:
             live = self._probe_live_identity(paths=paths)
             probe_gen = str(live.get("server_generation") or "")
             if cached_gen and probe_gen and cached_gen != probe_gen:
+                try:
+                    from ... import kv_persist
+                    kv_persist.invalidate_slot_ownership(
+                        self.cfg.base_url, None, reason="server_generation_changed",
+                    )
+                except Exception:
+                    pass
                 return False
             if probe_gen:
                 live_gen = probe_gen
@@ -1225,6 +1673,13 @@ class _LocalTransportMixin:
             if mprobe.get("ok"):
                 mgen = str(mprobe.get("server_generation") or "")
                 if cached_gen and mgen and cached_gen != mgen:
+                    try:
+                        from ... import kv_persist
+                        kv_persist.invalidate_slot_ownership(
+                            self.cfg.base_url, None, reason="server_generation_changed",
+                        )
+                    except Exception:
+                        pass
                     return False
                 if mgen:
                     live_gen = mgen
@@ -1234,11 +1689,29 @@ class _LocalTransportMixin:
                 new_resolved = self._entry_canonical_id(m_entry)
                 old_resolved = str(entry.get("resolved_model") or "")
                 if old_resolved and new_resolved and new_resolved.lower() != old_resolved.lower():
+                    try:
+                        from ... import kv_persist
+                        kv_persist.invalidate_slot_ownership(
+                            self.cfg.base_url,
+                            entry.get("requested_model") or None,
+                            reason="alias_repointed",
+                        )
+                    except Exception:
+                        pass
                     return False
                 new_fp = self._absorb_model_list([m_entry], "openai-models", entry.get("requested_model"))
                 old_fp = entry.get("absorbed_info") or {}
                 for k in ("size_bytes", "context_length", "quantization", "digest", "tokenizer", "template"):
                     if old_fp.get(k) and new_fp.get(k) and old_fp[k] != new_fp[k]:
+                        try:
+                            from ... import kv_persist
+                            kv_persist.invalidate_slot_ownership(
+                                self.cfg.base_url,
+                                entry.get("requested_model") or None,
+                                reason="live_fingerprint_changed",
+                            )
+                        except Exception:
+                            pass
                         return False
                 if new_fp:
                     live_info = new_fp
@@ -1562,11 +2035,14 @@ class _LocalTransportMixin:
         self.on_call = None
         if has_post and orig_post is not None:
             self._post = _wrapped_post
+        prev_in_warmup = bool(getattr(self, "_in_warmup", False))
+        self._in_warmup = True
         try:
             self.chat([{"role": "system", "content": "You are a terse assistant."},
                        {"role": "user", "content": "Reply with the single word: ok"}],
                       max_tokens=warmup_tokens, disable_thinking=True)
         finally:
+            self._in_warmup = prev_in_warmup
             if has_post:
                 if "_post" in self.__dict__:
                     del self.__dict__["_post"]
@@ -1655,7 +2131,24 @@ class _LocalTransportMixin:
             or mprobe_gen
             or ""
         )
+        if server_gen:
+            self._observed_server_generation = server_gen
+        if absorbed_info:
+            self._observed_absorbed_info = dict(absorbed_info)
         final_resolved = resolved_model or wire_model
+        # LH3 / A3: purge any persisted slot ownership records that conflict
+        # with the newly verified live server_generation or model fingerprint.
+        try:
+            from ... import kv_persist
+            live_ident = self._kv_current_identity()
+            kv_persist.purge_incompatible_slots(
+                self.cfg.base_url,
+                model_id=str(getattr(self.cfg, "model", "") or ""),
+                server_generation=server_gen,
+                fingerprint_sig=live_ident["fingerprint_sig"],
+            )
+        except Exception:
+            pass
         verified_card_sig = None
         try:
             from ... import modelcard as modelcard_mod
