@@ -780,8 +780,11 @@ def _run_impl(q, body):
         text_attachments, images = _split_attachments(body)
     except (ValueError, OSError) as exc:
         return 400, {"ok": False, "detail": str(exc)}
+    prep_err, extra_opts = _prepare_delegation_run_opts(body, mode)
+    if prep_err is not None:
+        return prep_err
     fn, title = fns[mode]
-    opts = {**body, "attachments": text_attachments, "images": images,
+    opts = {**body, **extra_opts, "attachments": text_attachments, "images": images,
             "_echoed": True}
     if mode == "auto":
         # Auto applies by default (like `pedacito auto --apply`); only an
@@ -1668,3 +1671,1267 @@ def _runner_stop(q, body):
         "detail": detail,
         "processes": procs,
     }
+
+
+# --------------------------------------------------------------------------- #
+# WP-9109 / Task 9H: Upfront Run Preflight Confirmation & Child Control APIs
+# --------------------------------------------------------------------------- #
+
+import copy as _copy
+from . import sessions as _sessions_routes
+
+_DELEGATION_PLANS_LOCK = threading.Lock()
+_DELEGATION_PLANS: dict[str, tuple[float, Any, str, dict]] = {}
+_DELEGATION_PLANS_MAX = 128
+
+_CHILD_LOCK = threading.RLock()
+_CHILD_RECORDS: dict[str, dict] = {}
+_CHILD_CANCEL_EVENTS: dict[str, threading.Event] = {}
+_CHILD_CANCELLED_IDS: set[str] = set()
+_CHILD_RECORDS_MAX = 256
+
+_CANONICAL_CHILD_STATUSES = frozenset({
+    "queued", "loading", "running", "waiting", "review",
+    "done", "failed", "cancelled",
+})
+_ACTIVE_CHILD_STATUSES = frozenset({"queued", "loading", "running", "waiting"})
+_TERMINAL_CHILD_STATUSES = frozenset({"review", "done", "failed", "cancelled"})
+
+
+def _normalize_child_status(raw: Any, *, default: str = "running") -> str:
+    val = str(raw or "").strip().lower()
+    if val in _CANONICAL_CHILD_STATUSES:
+        return val
+    if val in ("waiting_permission", "pending_permission", "paused", "rate_limited"):
+        return "waiting"
+    if val in ("completed", "success", "ok", "finished"):
+        return "done"
+    if val in ("error", "timeout", "budget"):
+        return "failed"
+    if val in ("canceled", "stopped", "aborted"):
+        return "cancelled"
+    return default
+
+
+def _norm_root_key(root: Any) -> str:
+    if root is None or str(root).strip() == "":
+        return ""
+    try:
+        return security.normalize_project_root(root)
+    except Exception:
+        return str(root).strip()
+
+
+def _redact_child_text(value: Any, limit: int = 400) -> str:
+    text = security.redact_secrets_in_text(safety.redact(str(value or "")))
+    return text[:limit]
+
+
+def _sanitize_child_record(rec: dict) -> dict:
+    out = dict(rec)
+    cid = str(out.get("child_id") or out.get("session_id") or "")
+    out["kind"] = "subagent"
+    out["child_id"] = cid
+    out["session_id"] = cid
+    out["brief"] = _redact_child_text(out.get("brief") or out.get("task") or "", 400)
+    out["task"] = out["brief"]
+    out["role"] = str(out.get("role") or "explore")
+    out["profile"] = str(out.get("profile") or "")
+    out["model"] = str(out.get("model") or "")
+    out["status"] = _normalize_child_status(out.get("status"), default="running")
+    out["state"] = out["status"]
+    out["error"] = _redact_child_text(out.get("error") or "", 1000)
+    out["digest_preview"] = _redact_child_text(out.get("digest_preview") or "", 1000)
+    files = list(out.get("files_touched") or out.get("changed_files") or [])
+    safe_files = [_redact_child_text(f, 300) for f in files[:200]]
+    out["files_touched"] = safe_files
+    out["changed_files"] = safe_files
+    checks_out = []
+    for chk in (out.get("checks") or [])[:50]:
+        if isinstance(chk, dict):
+            checks_out.append({
+                "command": _redact_child_text(chk.get("command") or "", 300),
+                "ok": bool(chk.get("ok")),
+            })
+    out["checks"] = checks_out
+    steps_out = []
+    for st in (out.get("steps") or [])[-40:]:
+        if isinstance(st, dict):
+            steps_out.append({
+                "step_index": int(st.get("step_index") or 0),
+                "action": str(st.get("action") or ""),
+                "summary": _redact_child_text(st.get("summary") or "", 300),
+                "status": _normalize_child_status(st.get("status"), default="running"),
+                "ts": float(st.get("ts") or 0.0),
+                "tokens_in": int(st.get("tokens_in") or 0),
+                "tokens_out": int(st.get("tokens_out") or 0),
+                "cost_usd": float(st.get("cost_usd") or 0.0),
+            })
+    out["steps"] = steps_out
+    if isinstance(out.get("conflict"), dict):
+        cf = dict(out["conflict"])
+        cf["resolution_hint"] = _redact_child_text(cf.get("resolution_hint") or "", 400)
+        cf["paths"] = [_redact_child_text(p, 300) for p in (cf.get("paths") or [])[:100]]
+        cf["recoverable_patch_path"] = _redact_child_text(cf.get("recoverable_patch_path") or "", 300)
+        out["conflict"] = cf
+    if isinstance(out.get("swap"), dict):
+        sw = dict(out["swap"])
+        sw["error"] = _redact_child_text(sw.get("error") or "", 400)
+        out["swap"] = sw
+    out["tokens_in"] = int(out.get("tokens_in") or 0)
+    out["tokens_out"] = int(out.get("tokens_out") or 0)
+    out["tokens"] = {"total": out["tokens_in"] + out["tokens_out"],
+                     "in": out["tokens_in"], "out": out["tokens_out"]}
+    out["cost_usd"] = round(float(out.get("cost_usd") or 0.0), 6)
+    out["duration_s"] = round(float(out.get("duration_s") or 0.0), 3)
+    return out
+
+
+def _job_subagent_view(rec: dict) -> dict:
+    clean = _sanitize_child_record(rec)
+    return {
+        "child_id": clean["child_id"],
+        "session_id": clean["child_id"],
+        "run_id": str(clean.get("run_id") or ""),
+        "parent_session_id": str(clean.get("parent_session_id") or ""),
+        "role": clean["role"],
+        "brief": clean["brief"],
+        "task": clean["brief"],
+        "profile": clean["profile"],
+        "model": clean["model"],
+        "is_hosted": bool(clean.get("is_hosted")),
+        "status": clean["status"],
+        "ok": clean.get("ok"),
+        "files_touched": clean["files_touched"],
+        "checks": clean["checks"],
+        "cost_usd": clean["cost_usd"],
+        "tokens_in": clean["tokens_in"],
+        "tokens_out": clean["tokens_out"],
+        "duration_s": clean["duration_s"],
+        "worktree_branch": str(clean.get("worktree_branch") or ""),
+        "cross_family": bool(clean.get("cross_family")),
+        "independent_verification": bool(clean.get("independent_verification")),
+        "error": clean["error"],
+        "digest_preview": clean["digest_preview"],
+        "swap": clean.get("swap"),
+        "conflict": clean.get("conflict"),
+        "steps": clean["steps"][-8:],
+        "started_at": float(clean.get("started_at") or 0.0),
+    }
+
+
+def _prune_child_records_locked() -> None:
+    if len(_CHILD_RECORDS) <= _CHILD_RECORDS_MAX:
+        return
+    ordered = sorted(
+        _CHILD_RECORDS.items(),
+        key=lambda kv: (kv[1].get("status") in _ACTIVE_CHILD_STATUSES,
+                        float(kv[1].get("updated_at") or kv[1].get("started_at") or 0.0)),
+    )
+    while len(_CHILD_RECORDS) > _CHILD_RECORDS_MAX and ordered:
+        cid, rec = ordered.pop(0)
+        if rec.get("status") in _ACTIVE_CHILD_STATUSES:
+            continue
+        _CHILD_RECORDS.pop(cid, None)
+
+
+def _ingest_subagent_event(state_obj, kind: str, f: dict) -> None:
+    """Fold frozen M9 subagent events into child roster, Job.subagents & SSE."""
+    if not isinstance(f, dict):
+        return
+    now = float(f.get("ts") or time.time())
+    with state_obj.lock:
+        root_key = _norm_root_key(getattr(state_obj, "root", None))
+        active_job = (state_obj.job if state_obj.job is not None and state_obj.job.active
+                      else None)
+        job_id = active_job.id if active_job is not None else 0
+        default_parent_sid = str(getattr(state_obj, "session_id", "") or "")
+
+    run_id = str(f.get("run_id") or "")
+    parent_sid = str(f.get("parent_session_id") or default_parent_sid)
+
+    if kind == "subagent_swap":
+        swap_payload = {
+            "run_id": run_id,
+            "parent_session_id": parent_sid,
+            "from_state": str(f.get("from_state") or ""),
+            "to_state": str(f.get("to_state") or ""),
+            "unloaded_model": str(f.get("unloaded_model") or ""),
+            "loaded_model": str(f.get("loaded_model") or ""),
+            "server_url": str(f.get("server_url") or ""),
+            "same_server": bool(f.get("same_server")),
+            "kv_saved": bool(f.get("kv_saved")),
+            "kv_restored": bool(f.get("kv_restored")),
+            "duration_s": float(f.get("duration_s") or 0.0),
+            "error": _redact_child_text(f.get("error") or "", 400),
+            "ts": now,
+        }
+        cid = str(f.get("child_id") or f.get("session_id") or "").strip()
+        with _CHILD_LOCK:
+            targets = []
+            if cid and cid in _CHILD_RECORDS:
+                targets = [_CHILD_RECORDS[cid]]
+            else:
+                for rec in _CHILD_RECORDS.values():
+                    if run_id and rec.get("run_id") == run_id:
+                        targets.append(rec)
+                    elif not run_id and rec.get("project_root") == root_key and rec.get("status") in _ACTIVE_CHILD_STATUSES:
+                        targets.append(rec)
+            for rec in targets:
+                rec["swap"] = dict(swap_payload)
+                rec["updated_at"] = now
+                if swap_payload["to_state"] in ("PARENT_UNLOADED", "SUSPENDING_PARENT") and rec.get("status") == "queued":
+                    rec["status"] = "loading"
+            job_subs = [_job_subagent_view(r) for r in targets] if targets else []
+        if active_job is not None and job_subs:
+            with state_obj.lock:
+                for item in job_subs:
+                    idx_m = next((i for i, x in enumerate(active_job.subagents)
+                                  if (x.get("child_id") or x.get("session_id")) == item["child_id"]), -1)
+                    if idx_m >= 0:
+                        active_job.subagents[idx_m] = item
+                snapshot = [dict(x) for x in active_job.subagents]
+            state_obj.bus.publish("subagent", job=job_id, subagents=snapshot)
+        state_obj.bus.publish("subagent_swap", job=job_id, **swap_payload)
+        return
+
+    cid = str(f.get("child_id") or f.get("session_id") or f.get("id") or "").strip()
+    if not cid:
+        return
+
+    with _CHILD_LOCK:
+        rec = _CHILD_RECORDS.get(cid)
+        if rec is None:
+            rec = {
+                "kind": "subagent",
+                "child_id": cid,
+                "session_id": cid,
+                "run_id": run_id,
+                "parent_session_id": parent_sid,
+                "project_root": root_key,
+                "gui_session_id": default_parent_sid,
+                "role": str(f.get("role") or "explore"),
+                "brief": str(f.get("brief") or f.get("task") or ""),
+                "profile": str(f.get("profile") or ""),
+                "model": str(f.get("model") or ""),
+                "is_hosted": bool(f.get("is_hosted")),
+                "evidence_scope": list(f.get("evidence_scope") or []),
+                "status": "queued",
+                "ok": None,
+                "files_touched": [],
+                "checks": [],
+                "cost_usd": 0.0,
+                "tokens_in": 0,
+                "tokens_out": 0,
+                "duration_s": 0.0,
+                "worktree_branch": "",
+                "cross_family": False,
+                "independent_verification": False,
+                "error": "",
+                "digest_preview": "",
+                "steps": [],
+                "swap": None,
+                "conflict": None,
+                "started_at": now,
+                "updated_at": now,
+            }
+            _CHILD_RECORDS[cid] = rec
+            _prune_child_records_locked()
+
+        if run_id:
+            rec["run_id"] = run_id
+        if parent_sid:
+            rec["parent_session_id"] = parent_sid
+        if root_key and not rec.get("project_root"):
+            rec["project_root"] = root_key
+        if f.get("role"):
+            rec["role"] = str(f.get("role"))
+        if f.get("brief") or f.get("task"):
+            rec["brief"] = str(f.get("brief") or f.get("task"))
+        if f.get("profile"):
+            rec["profile"] = str(f.get("profile"))
+        if f.get("model"):
+            rec["model"] = str(f.get("model"))
+        if "is_hosted" in f:
+            rec["is_hosted"] = bool(f.get("is_hosted"))
+        if f.get("evidence_scope") is not None:
+            rec["evidence_scope"] = list(f.get("evidence_scope") or [])
+
+        explicitly_cancelled = cid in _CHILD_CANCELLED_IDS
+
+        if kind in ("subagent_start", "subagent_started"):
+            if not explicitly_cancelled:
+                rec["status"] = _normalize_child_status(f.get("status"), default="running")
+                rec["ok"] = None
+                rec["error"] = ""
+            rec["started_at"] = now
+        elif kind == "subagent_step":
+            if not explicitly_cancelled and rec.get("status") not in _TERMINAL_CHILD_STATUSES:
+                rec["status"] = _normalize_child_status(f.get("status"), default="running")
+            step_entry = {
+                "step_index": int(f.get("step_index") or (len(rec["steps"]) + 1)),
+                "action": str(f.get("action") or "step"),
+                "summary": str(f.get("summary") or ""),
+                "status": _normalize_child_status(f.get("status"), default="running"),
+                "ts": now,
+                "tokens_in": int(f.get("tokens_in") or 0),
+                "tokens_out": int(f.get("tokens_out") or 0),
+                "cost_usd": float(f.get("cost_usd") or 0.0),
+            }
+            rec["steps"].append(step_entry)
+            if len(rec["steps"]) > 40:
+                del rec["steps"][:-40]
+            if step_entry["tokens_in"] or step_entry["tokens_out"]:
+                rec["tokens_in"] = max(int(rec.get("tokens_in") or 0), step_entry["tokens_in"])
+                rec["tokens_out"] = max(int(rec.get("tokens_out") or 0), step_entry["tokens_out"])
+            if step_entry["cost_usd"]:
+                rec["cost_usd"] = max(float(rec.get("cost_usd") or 0.0), step_entry["cost_usd"])
+        elif kind == "subagent_conflict":
+            paths = list(f.get("paths") or [])
+            conflict_obj = {
+                "conflict_kind": str(f.get("conflict_kind") or "hash_drift"),
+                "paths": paths,
+                "recoverable_patch_path": str(f.get("recoverable_patch_path") or ""),
+                "worktree_branch": str(f.get("worktree_branch") or rec.get("worktree_branch") or ""),
+                "resolution_hint": str(f.get("resolution_hint") or ""),
+                "ts": now,
+            }
+            rec["conflict"] = conflict_obj
+            if conflict_obj["worktree_branch"]:
+                rec["worktree_branch"] = conflict_obj["worktree_branch"]
+            existing_files = list(rec.get("files_touched") or [])
+            for p in paths:
+                if p not in existing_files:
+                    existing_files.append(p)
+            rec["files_touched"] = existing_files
+            if rec.get("status") not in ("failed", "cancelled"):
+                rec["status"] = "review"
+                rec["ok"] = False
+        elif kind in ("subagent_finished", "subagent_failed"):
+            if kind == "subagent_failed":
+                st = "cancelled" if explicitly_cancelled else "failed"
+                ok_val = False
+            else:
+                ok_val = bool(f.get("ok", True))
+                raw_st = f.get("status")
+                if explicitly_cancelled:
+                    st = "cancelled"
+                    ok_val = False
+                elif raw_st:
+                    st = _normalize_child_status(raw_st, default=("done" if ok_val else "failed"))
+                else:
+                    st = "done" if ok_val else "failed"
+            rec["status"] = st
+            rec["ok"] = ok_val
+            if "files_touched" in f:
+                rec["files_touched"] = list(f.get("files_touched") or [])
+            if "checks" in f:
+                rec["checks"] = list(f.get("checks") or [])
+            if "cost_usd" in f:
+                rec["cost_usd"] = float(f.get("cost_usd") or 0.0)
+            if "duration_s" in f:
+                rec["duration_s"] = float(f.get("duration_s") or 0.0)
+            if "worktree_branch" in f and f.get("worktree_branch"):
+                rec["worktree_branch"] = str(f.get("worktree_branch") or "")
+            if "cross_family" in f:
+                rec["cross_family"] = bool(f.get("cross_family"))
+            if "independent_verification" in f:
+                rec["independent_verification"] = bool(f.get("independent_verification"))
+            if "error" in f:
+                rec["error"] = str(f.get("error") or "")
+            if "digest_preview" in f:
+                rec["digest_preview"] = str(f.get("digest_preview") or "")
+        elif kind == "subagent_evidence":
+            if f.get("files_touched"):
+                rec["files_touched"] = list(f.get("files_touched") or [])
+
+        rec["updated_at"] = now
+        job_entry = _job_subagent_view(rec)
+
+    if active_job is not None:
+        with state_obj.lock:
+            matched_idx = next(
+                (i for i, x in enumerate(active_job.subagents)
+                 if (x.get("child_id") or x.get("session_id")) == cid),
+                -1,
+            )
+            if matched_idx >= 0:
+                active_job.subagents[matched_idx] = job_entry
+            else:
+                active_job.subagents.append(job_entry)
+                if len(active_job.subagents) > 32:
+                    del active_job.subagents[:-32]
+            snapshot = [dict(x) for x in active_job.subagents]
+        state_obj.bus.publish("subagent", job=job_id, subagents=snapshot)
+
+    pub_fields = dict(job_entry)
+    pub_fields["event"] = kind
+    pub_fields["ts"] = now
+    if kind == "subagent_conflict" and isinstance(job_entry.get("conflict"), dict):
+        pub_fields.update(job_entry["conflict"])
+    if kind == "subagent_step" and job_entry.get("steps"):
+        pub_fields.update(job_entry["steps"][-1])
+    state_obj.bus.publish(kind, job=job_id, **pub_fields)
+
+
+def _install_delegation_hooks() -> None:
+    if not getattr(gui_core.State.note_event, "_wp9109_wrapped", False):
+        orig_note = gui_core.State.note_event
+
+        def _wrapped_note_event(self, kind: str, f: dict) -> None:
+            if kind in ("subagent_start", "subagent_started", "subagent_step",
+                        "subagent_finished", "subagent_failed",
+                        "subagent_swap", "subagent_conflict", "subagent_evidence"):
+                _ingest_subagent_event(self, kind, f or {})
+                return
+            orig_note(self, kind, f)
+
+        _wrapped_note_event._wp9109_wrapped = True
+        gui_core.State.note_event = _wrapped_note_event
+
+    if not getattr(jobs._apply_security_choices, "_wp9109_wrapped", False):
+        orig_apply = jobs._apply_security_choices
+
+        def _wrapped_apply_security(cfg, opts: dict) -> None:
+            from pedacito import delegation_plan, roles
+            orig_apply(cfg, opts)
+            if not isinstance(opts, dict) or cfg is None:
+                return
+            grants = opts.get("_delegation_grants")
+            if isinstance(grants, dict) and grants and cfg is not STATE.cfg:
+                isolated = delegation_plan.apply_approved_grants(cfg, grants)
+                for key in ("allow_subagents", "auto_route_allow_hosted",
+                            "allow_write", "allow_shell",
+                            "auto_resume_rate_limits", "max_cost"):
+                    if hasattr(isolated, key):
+                        setattr(cfg, key, getattr(isolated, key))
+            plan_obj = opts.get("_delegation_plan")
+            if plan_obj is not None and cfg is not STATE.cfg:
+                try:
+                    cfg._delegation_plan = plan_obj
+                except Exception:
+                    pass
+                parent_prof = getattr(getattr(plan_obj, "parent", None), "profile_name", "")
+                if parent_prof and parent_prof in (getattr(cfg, "profiles", None) or {}):
+                    if str(getattr(cfg, "active_profile", "") or "") != parent_prof:
+                        try:
+                            derived = roles.derive_config(cfg, parent_prof)
+                            if derived is not None:
+                                for attr in ("active_profile", "model", "base_url",
+                                             "provider", "api_key", "api_key_env",
+                                             "api_key_keyring"):
+                                    if hasattr(derived, attr):
+                                        setattr(cfg, attr, getattr(derived, attr))
+                        except Exception:
+                            pass
+
+        _wrapped_apply_security._wp9109_wrapped = True
+        jobs._apply_security_choices = _wrapped_apply_security
+
+
+_install_delegation_hooks()
+
+
+def _normalize_available_profiles(raw: Any):
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        out: dict[str, bool] = {}
+        for k, v in raw.items():
+            name = str(k or "").strip()
+            if not name:
+                continue
+            if isinstance(v, bool):
+                out[name] = v
+            else:
+                sv = str(v or "").strip().lower()
+                if sv in ("unavailable", "false", "0"):
+                    out[name] = False
+                elif sv in ("available", "online", "true", "1", "ok"):
+                    out[name] = True
+        return out or None
+    if isinstance(raw, (list, tuple, set)):
+        return {str(x).strip() for x in raw if str(x).strip()}
+    return None
+
+
+def _delegation_cfg_for_request(body: dict):
+    with STATE.lock:
+        cfg = STATE.cfg
+        root = STATE.root
+    if cfg is None:
+        cfg = STATE.global_config(profile=str(body.get("profile") or "").strip() or None)
+    else:
+        req_profile = str(body.get("profile") or "").strip()
+        if req_profile and req_profile in (getattr(cfg, "profiles", None) or {}):
+            cfg = _copy.copy(cfg)
+            cfg.active_profile = req_profile
+    return cfg, root
+
+
+def _build_preflight_payload(cfg, root, body: dict, *, lang: str = "en") -> tuple[Any, dict]:
+    from pedacito import delegation_plan
+
+    prompt = str(body.get("prompt") or body.get("text") or "").strip()
+    parent_ref = str(body.get("parent_ref") or "").strip()
+    workers = body.get("workers")
+    verify = str(body.get("verification_command") or body.get("verify") or "").strip()
+    local_only_raw = body.get("local_only")
+    local_only = None if local_only_raw is None else bool(local_only_raw)
+    max_cost_raw = body.get("max_cost_usd")
+    if max_cost_raw is None:
+        max_cost_raw = body.get("max_cost")
+    max_cost_usd = None
+    if max_cost_raw not in (None, ""):
+        try:
+            max_cost_usd = float(max_cost_raw)
+        except (TypeError, ValueError):
+            max_cost_usd = None
+    try:
+        max_tokens = int(body.get("max_tokens") or 0)
+    except (TypeError, ValueError):
+        max_tokens = 0
+    avail = _normalize_available_profiles(body.get("available_profiles"))
+
+    parsed = delegation_plan.parse_delegation_prompt(prompt) if prompt else None
+    plan = delegation_plan.build_delegation_plan(
+        cfg,
+        prompt,
+        parent_ref=parent_ref,
+        workers=workers,
+        available_profiles=avail,
+        verification_command=verify,
+        local_only=local_only,
+        max_cost_usd=max_cost_usd,
+        max_tokens=max_tokens,
+    )
+    is_delegation = bool(
+        plan.workers
+        or (parsed is not None and (parsed.worker_requests or parsed.parent_ref))
+        or workers
+    )
+    es = i18n.normalize_lang(lang) == "es"
+    plan_only = bool(body.get("plan_only"))
+    auto_apply_enabled = (plan.execution_mode == "auto") and not plan_only
+    checkpoint_enabled = bool(getattr(cfg, "backup", True))
+    eff_verify = plan.verification_command or str(getattr(cfg, "auto_verify", "") or "")
+    has_hosted = bool(plan.hosted_profiles)
+    hosted_list = list(plan.hosted_profiles)
+    hosted_requires_opt_in = (
+        has_hosted
+        and not plan.authority.auto_route_allow_hosted
+        and not plan.authority.local_only
+    )
+    hosted_summary = (
+        (
+            f"Compartir contexto del repositorio con perfiles alojados: {', '.join(hosted_list)}"
+            if es else
+            f"Share repo context with hosted profile(s): {', '.join(hosted_list)}"
+        )
+        if has_hosted else
+        ("Solo ejecucion local (sin trafico externo)." if es else "Local-only execution (zero external traffic).")
+    )
+    auto_apply_summary = (
+        (
+            f"Auto-aplicacion {'activa' if auto_apply_enabled else 'desactivada (solo plan)'} "
+            f"· Checkpoints {'activos' if checkpoint_enabled else 'desactivados'} "
+            f"· Preservar cambios del usuario: {'si' if plan.preserve_user_edits else 'no'}"
+        )
+        if es else
+        (
+            f"Auto-apply {'enabled' if auto_apply_enabled else 'off (plan-only)'} "
+            f"· Pre-edit checkpoints {'enabled' if checkpoint_enabled else 'off'} "
+            f"· Preserve user edits: {'yes' if plan.preserve_user_edits else 'no'}"
+        )
+    )
+    budgets = {
+        "max_cost_usd": plan.cost_contract.max_cost_usd,
+        "max_tokens": plan.cost_contract.max_tokens,
+        "strict_dollar_cap": plan.cost_contract.strict_dollar_cap,
+        "unpriced_hosted_profiles": list(plan.cost_contract.unpriced_hosted_profiles),
+        "max_task_seconds": int(getattr(cfg, "max_task_seconds", 900) or 900),
+        "max_wait_seconds": int(
+            getattr(cfg, "max_rate_limit_wait_s", 0)
+            or getattr(cfg, "rate_limit_max_wait_s", 0)
+            or 1800
+        ),
+        "max_minutes": int(body.get("max_minutes") or getattr(cfg, "auto_max_minutes", 0) or 0),
+        "max_steps": int(getattr(cfg, "subagent_max_steps", 8) or 8),
+    }
+
+    grant_meta = {
+        "allow_subagents": (
+            "Allow coding subagents (`general`) for this run",
+            "Permitir subagentes de codigo (`general`) en esta ejecucion",
+        ),
+        "auto_route_allow_hosted": (
+            f"Allow hosted repo-context sharing ({', '.join(hosted_list) or 'hosted'}) for this run",
+            f"Permitir compartir contexto con modelos alojados ({', '.join(hosted_list) or 'hosted'}) en esta ejecucion",
+        ),
+        "allow_write": (
+            "Allow isolated worktree edits & patch-back for this run",
+            "Permitir ediciones en worktree aislado y parcheo en esta ejecucion",
+        ),
+        "allow_shell": (
+            f"Allow verification command ({eff_verify or 'checks'}) for this run",
+            f"Permitir comando de verificacion ({eff_verify or 'pruebas'}) en esta ejecucion",
+        ),
+        "auto_resume_rate_limits": (
+            "Auto-resume hosted rate-limit cooldowns within finite wait budget",
+            "Reanudar automaticamente pausas por limite de tasa dentro del presupuesto finito",
+        ),
+    }
+    grant_options = []
+    for key in plan.authority.missing_authorities:
+        en_lbl, es_lbl = grant_meta.get(key, (key, key))
+        blocked = (
+            (plan.authority.safe_mode and key in ("allow_subagents", "allow_write", "allow_shell"))
+            or (plan.authority.local_only and key == "auto_route_allow_hosted")
+        )
+        grant_options.append({
+            "key": key,
+            "label": es_lbl if es else en_lbl,
+            "label_en": en_lbl,
+            "label_es": es_lbl,
+            "default_checked": not blocked,
+            "blocked": blocked,
+            "required": key != "auto_resume_rate_limits",
+        })
+
+    workers_dicts = [w.to_dict() for w in plan.workers]
+    local_workers = [w for w in workers_dicts if not w["profile"]["is_hosted"]]
+    hosted_workers = [w for w in workers_dicts if w["profile"]["is_hosted"]]
+
+    # Separate hard pre-launch blockers (missing/ambiguous/unavailable profile,
+    # invalid effort, missing credentials, overlapping scopes, unpriced budget,
+    # local_only hosted denial, safe_mode/plan general denial) from authorities
+    # that the consolidated run-only confirmation can grant.
+    grantable_codes: set[str] = set()
+    if not plan.authority.local_only:
+        grantable_codes.add("hosted_denied")
+    if not plan.authority.safe_mode and plan.authority.permission_mode not in ("plan", "read_only", "readonly"):
+        grantable_codes.add("general_role_denied")
+
+    hard_blockers = [
+        i.to_dict() for i in plan.blocking_issues
+        if i.code not in grantable_codes
+    ]
+    can_launch = len(hard_blockers) == 0
+    blockers = hard_blockers
+    issues = [i.to_dict() for i in plan.issues]
+
+    payload = {
+        "ok": True,
+        "plan_id": plan.plan_id,
+        "is_delegation": is_delegation,
+        "valid": can_launch,
+        "plan_valid_without_grants": plan.valid,
+        "can_launch": can_launch,
+        "execution_mode": plan.execution_mode,
+        "parent": plan.parent.to_dict(),
+        "workers": workers_dicts,
+        "local_workers": local_workers,
+        "hosted_workers": hosted_workers,
+        "roster": {
+            "parent": plan.parent.to_dict(),
+            "local_profiles": list(plan.local_profiles),
+            "hosted_profiles": hosted_list,
+            "workers": workers_dicts,
+        },
+        "blockers": blockers,
+        "issues": issues,
+        "hosted_context_sharing": {
+            "has_hosted": has_hosted,
+            "hosted_profiles": hosted_list,
+            "allowed": bool(plan.authority.auto_route_allow_hosted),
+            "local_only": bool(plan.authority.local_only),
+            "requires_opt_in": hosted_requires_opt_in,
+            "opt_in_key": "auto_route_allow_hosted",
+            "summary": hosted_summary,
+        },
+        "auto_apply": {
+            "enabled": auto_apply_enabled,
+            "plan_only": plan_only,
+            "checkpoint_enabled": checkpoint_enabled,
+            "preserve_user_edits": bool(plan.preserve_user_edits),
+            "summary": auto_apply_summary,
+        },
+        "verification_command": eff_verify,
+        "budgets": budgets,
+        "authority": plan.authority.to_dict(),
+        "requires_confirmation": bool(plan.authority.needs_preflight_confirmation),
+        "prior_authority_sufficient": bool(can_launch and not plan.authority.needs_preflight_confirmation),
+        "missing_authorities": list(plan.authority.missing_authorities),
+        "grant_options": grant_options,
+        "plan": plan.to_dict(),
+    }
+    return plan, payload
+
+
+@post("/api/delegation/preflight")
+def _delegation_preflight(q, body=None):
+    """Build an immutable DelegationRunPlan and return upfront preflight summary."""
+    body = body or {}
+    sid, err = gui_core.resolve_post_session(body)
+    if err is not None:
+        return err
+    with gui_core.use_session_scope(sid):
+        cfg, root = _delegation_cfg_for_request(body)
+        lang = STATE.user_language()
+        plan, payload = _build_preflight_payload(cfg, root, body, lang=lang)
+        sess_key = str(getattr(STATE, "session_id", "") or "")
+        with _DELEGATION_PLANS_LOCK:
+            _DELEGATION_PLANS[plan.plan_id] = (time.monotonic(), plan, sess_key, dict(body))
+            if len(_DELEGATION_PLANS) > _DELEGATION_PLANS_MAX:
+                oldest = sorted(_DELEGATION_PLANS.items(), key=lambda kv: kv[1][0])[:_DELEGATION_PLANS_MAX // 2]
+                for stale_id, _ in oldest:
+                    _DELEGATION_PLANS.pop(stale_id, None)
+        return 200, payload
+
+
+def _prepare_delegation_run_opts(body: dict, mode: str) -> tuple[tuple[int, dict] | None, dict]:
+    """Validate optional delegation preflight plan & run-only approved grants."""
+    from pedacito import delegation_plan
+
+    raw_grants = body.get("approved_grants")
+    if raw_grants is None:
+        raw_grants = body.get("delegation_grants")
+    plan_id = str(body.get("delegation_plan_id") or "").strip()
+    if raw_grants is None and not plan_id:
+        return None, {}
+    if raw_grants is not None and not isinstance(raw_grants, dict):
+        return (400, {"ok": False, "detail": "approved_grants must be an object."}), {}
+
+    grants = dict(raw_grants or {})
+    cached_entry = None
+    if plan_id:
+        with _DELEGATION_PLANS_LOCK:
+            cached_entry = _DELEGATION_PLANS.get(plan_id)
+
+    cfg, _root = _delegation_cfg_for_request(body)
+    isolated_cfg = delegation_plan.apply_approved_grants(cfg, grants)
+    req_body = dict((cached_entry[3] if cached_entry is not None else None) or body)
+    prompt = str(body.get("text") or body.get("prompt") or req_body.get("prompt") or req_body.get("text") or "")
+    verify = str(body.get("verify") or body.get("verification_command") or req_body.get("verification_command") or "")
+    post_plan = delegation_plan.build_delegation_plan(
+        isolated_cfg,
+        prompt,
+        parent_ref=str(req_body.get("parent_ref") or ""),
+        workers=req_body.get("workers"),
+        available_profiles=_normalize_available_profiles(req_body.get("available_profiles")),
+        verification_command=verify,
+        local_only=req_body.get("local_only"),
+    )
+    if not post_plan.valid:
+        blockers = [i.to_dict() for i in post_plan.blocking_issues]
+        detail = "; ".join(i.message for i in post_plan.blocking_issues) or "Delegation preflight blocked."
+        return (403, {"ok": False, "detail": detail, "blockers": blockers}), {}
+
+    extra = {
+        "_delegation_grants": grants,
+        "_delegation_plan": post_plan,
+    }
+    if post_plan.verification_command and not body.get("verify"):
+        extra["verify"] = post_plan.verification_command
+    return None, extra
+
+
+def _load_persisted_children(root: Path | None) -> list[dict]:
+    if root is None:
+        return []
+    try:
+        from pedacito import session_store
+        cur_root = _norm_root_key(root)
+        rows: list[dict] = []
+        with session_store.SessionStore(root, read_only=True) as store:
+            for rec in store.list_sessions(limit=100, include_archived=True):
+                meta = dict(getattr(rec, "metadata", None) or {})
+                if not meta.get("subagent"):
+                    continue
+                rec_root = _norm_root_key(getattr(rec, "project_root", ""))
+                if rec_root and cur_root and rec_root != cur_root:
+                    continue
+                cid = str(rec.session_id)
+                rows.append({
+                    "kind": "subagent",
+                    "child_id": cid,
+                    "session_id": cid,
+                    "run_id": str(meta.get("run_id") or ""),
+                    "parent_session_id": str(meta.get("parent_session_id") or ""),
+                    "project_root": rec_root or cur_root,
+                    "role": str(meta.get("role") or "explore"),
+                    "brief": str(getattr(rec, "title", "") or ""),
+                    "profile": str(meta.get("profile") or ""),
+                    "model": str(meta.get("model") or getattr(rec, "model", "") or ""),
+                    "is_hosted": bool(meta.get("is_hosted", False)),
+                    "status": _normalize_child_status(getattr(rec, "status", "done"), default="done"),
+                    "files_touched": list(meta.get("files_touched") or []),
+                    "checks": list(meta.get("checks") or []),
+                    "cost_usd": float(meta.get("cost_usd") or 0.0),
+                    "tokens_in": int(meta.get("tokens_in") or 0),
+                    "tokens_out": int(meta.get("tokens_out") or 0),
+                    "duration_s": float(meta.get("duration_s") or 0.0),
+                    "worktree_branch": str(meta.get("worktree_branch") or ""),
+                    "digest_preview": str(meta.get("digest_preview") or ""),
+                    "error": str(meta.get("error") or ""),
+                    "started_at": float(getattr(rec, "created_at", 0.0) or 0.0),
+                    "updated_at": float(getattr(rec, "updated_at", 0.0) or 0.0),
+                })
+        return rows
+    except Exception:
+        return []
+
+
+def _check_child_project_access(cid: str, current_root: Path | None) -> tuple[bool, str]:
+    """Reject cross-project child inspect/cancel/retry/followup (W085)."""
+    cur_key = _norm_root_key(current_root)
+    with _CHILD_LOCK:
+        rec = _CHILD_RECORDS.get(cid)
+        if rec is not None:
+            rec_root = str(rec.get("project_root") or "")
+            if rec_root and cur_key and rec_root != cur_key:
+                return False, (
+                    f"Refused cross-project child '{cid}' control "
+                    f"(child root {rec_root!r} != current project {cur_key!r})."
+                )
+            if rec_root and not cur_key:
+                return False, f"Refused cross-project child '{cid}' control without an open matching project."
+    try:
+        from pedacito import session_store
+        if current_root is not None:
+            with session_store.SessionStore(current_root, read_only=True) as store:
+                srec = store.get_session(cid)
+                if srec is not None:
+                    s_root = _norm_root_key(srec.project_root)
+                    if s_root and cur_key and s_root != cur_key:
+                        return False, (
+                            f"Refused cross-project child '{cid}' continuation "
+                            f"(session root {srec.project_root!r} != current project {str(current_root)!r})."
+                        )
+                    return True, ""
+        with session_store.SessionStore(None, read_only=True) as gstore:
+            grec = gstore.get_session(cid)
+            if grec is not None:
+                g_root = _norm_root_key(grec.project_root)
+                if g_root and g_root != cur_key:
+                    return False, (
+                        f"Refused cross-project child '{cid}' continuation "
+                        f"(session root {grec.project_root!r} != current project {str(current_root or '')!r})."
+                    )
+    except Exception:
+        pass
+    return True, ""
+
+
+def _get_child_for_current_project(cid: str, current_root: Path | None) -> tuple[dict | None, list[dict], tuple[int, dict] | None]:
+    ok_proj, err_msg = _check_child_project_access(cid, current_root)
+    if not ok_proj:
+        return None, [], (403, {"ok": False, "detail": err_msg})
+
+    cur_key = _norm_root_key(current_root)
+    found = None
+    with _CHILD_LOCK:
+        rec = _CHILD_RECORDS.get(cid)
+        if rec is not None:
+            rec_root = str(rec.get("project_root") or "")
+            if not rec_root or not cur_key or rec_root == cur_key:
+                found = dict(rec)
+
+    if found is None:
+        with STATE.lock:
+            job = STATE.job
+            if job is not None:
+                for item in (job.subagents or []):
+                    if (item.get("child_id") or item.get("session_id")) == cid:
+                        found = dict(item, project_root=cur_key)
+                        break
+
+    turns: list[dict] = []
+    if current_root is not None:
+        try:
+            from pedacito import session_store
+            with session_store.SessionStore(current_root, read_only=True) as store:
+                srec = store.get_session(cid)
+                if srec is not None:
+                    s_root = _norm_root_key(srec.project_root)
+                    if not s_root or not cur_key or s_root == cur_key:
+                        if found is None:
+                            meta = dict(getattr(srec, "metadata", None) or {})
+                            found = {
+                                "kind": "subagent",
+                                "child_id": cid,
+                                "session_id": cid,
+                                "project_root": s_root or cur_key,
+                                "role": str(meta.get("role") or "explore"),
+                                "brief": str(getattr(srec, "title", "") or ""),
+                                "profile": str(meta.get("profile") or ""),
+                                "model": str(meta.get("model") or getattr(srec, "model", "") or ""),
+                                "status": _normalize_child_status(getattr(srec, "status", "done"), default="done"),
+                            }
+                        for t in store.lineage(cid)[-20:]:
+                            turns.append({
+                                "role": str(getattr(t, "role", "user") or "user"),
+                                "content": _redact_child_text(getattr(t, "content", "") or "", 1200),
+                                "model": str(getattr(t, "model", "") or ""),
+                                "profile": str(getattr(t, "profile", "") or ""),
+                            })
+        except Exception:
+            pass
+    return found, turns, None
+
+
+def _list_project_children(current_root: Path | None) -> list[dict]:
+    cur_key = _norm_root_key(current_root)
+    by_id: dict[str, dict] = {}
+    for persisted in _load_persisted_children(current_root):
+        by_id[persisted["child_id"]] = persisted
+    with STATE.lock:
+        job = STATE.job
+        if job is not None:
+            for item in (job.subagents or []):
+                cid = str(item.get("child_id") or item.get("session_id") or "")
+                if cid:
+                    by_id[cid] = dict(item, project_root=cur_key)
+    with _CHILD_LOCK:
+        for cid, rec in _CHILD_RECORDS.items():
+            rec_root = str(rec.get("project_root") or "")
+            if rec_root and cur_key and rec_root != cur_key:
+                continue
+            if rec_root and not cur_key:
+                continue
+            by_id[cid] = dict(rec)
+    rows = [_sanitize_child_record(v) for v in by_id.values()]
+    rows.sort(key=lambda r: float(r.get("updated_at") or r.get("started_at") or 0.0), reverse=True)
+    return rows
+
+
+def _spawn_child_task_async(
+    state_obj,
+    *,
+    cid: str,
+    role: str,
+    brief: str,
+    profile: str,
+    evidence_scope: list[str],
+    is_followup: bool,
+) -> None:
+    """Run a child retry or follow-up on a background thread with isolated config."""
+    with state_obj.lock:
+        root = state_obj.root
+        base_cfg = state_obj.cfg
+        idx = state_obj.idx
+        client = state_obj.client
+        parent_sid = str(getattr(state_obj, "session_id", "") or "")
+    if base_cfg is None:
+        base_cfg = state_obj.global_config()
+    run_cfg = session_ctx.clone_config(base_cfg)
+    cancel_ev = threading.Event()
+    with _CHILD_LOCK:
+        _CHILD_CANCELLED_IDS.discard(cid)
+        _CHILD_CANCEL_EVENTS[cid] = cancel_ev
+    try:
+        run_cfg._cancel_event = cancel_ev
+    except Exception:
+        pass
+
+    _ingest_subagent_event(state_obj, "subagent_start", {
+        "child_id": cid,
+        "parent_session_id": parent_sid,
+        "role": role,
+        "brief": brief,
+        "profile": profile,
+        "model": str(getattr(run_cfg, "model", "") or ""),
+        "evidence_scope": evidence_scope,
+        "status": "running",
+        "ts": time.time(),
+    })
+
+    def _worker() -> None:
+        from pedacito.tools import execution as exec_mod
+        t0 = time.monotonic()
+        ok = False
+        err_text = ""
+        digest = ""
+        try:
+            args = {
+                "role": role,
+                "content": brief,
+                "evidence_scope": evidence_scope,
+            }
+            if profile:
+                args["profile"] = profile
+            if is_followup:
+                args["session_id"] = cid
+            out = exec_mod.tool_task_dispatch(idx, run_cfg, client, args)
+            text = str(out or "")
+            if cancel_ev.is_set():
+                ok = False
+                err_text = "cancelled"
+            elif text.startswith("ERROR:"):
+                ok = False
+                err_text = text
+            else:
+                ok = True
+                digest = text
+        except Exception as exc:
+            ok = False
+            err_text = f"{type(exc).__name__}: {exc}"
+        finally:
+            with _CHILD_LOCK:
+                _CHILD_CANCEL_EVENTS.pop(cid, None)
+            status_val = "cancelled" if cancel_ev.is_set() else ("done" if ok else "failed")
+            _ingest_subagent_event(state_obj, "subagent_finished", {
+                "child_id": cid,
+                "parent_session_id": parent_sid,
+                "role": role,
+                "profile": profile,
+                "ok": ok,
+                "status": status_val,
+                "duration_s": round(time.monotonic() - t0, 3),
+                "error": err_text,
+                "digest_preview": (digest or err_text)[:240],
+                "ts": time.time(),
+            })
+
+    run_ctx = session_ctx.SessionContext(
+        session_id=parent_sid or "gui-default",
+        root=root,
+        cfg=run_cfg,
+        idx=idx,
+        client=client,
+        cancel_event=cancel_ev,
+    )
+    with session_ctx.use_session(run_ctx):
+        session_ctx.spawn_thread_with_context(
+            _worker, daemon=True, name=f"pedacito-child-{cid[:16]}"
+        )
+
+
+def _agents_list(q, body=None):
+    daemon_rows = [_sessions_routes._agent_row(r)
+                   for r in _daemon_sessions() if isinstance(r, dict)]
+    with STATE.lock:
+        root = STATE.root
+    child_rows = _list_project_children(root)
+    return 200, {"ok": True, "agents": daemon_rows + child_rows}
+
+
+def _agents_cancel_all(body=None):
+    with STATE.lock:
+        root = STATE.root
+        active_job = STATE.job if STATE.job is not None and STATE.job.active else None
+    cur_key = _norm_root_key(root)
+    cancelled_ids: list[str] = []
+    preserved_ids: list[str] = []
+    to_finish: list[dict] = []
+
+    with _CHILD_LOCK:
+        for cid, rec in _CHILD_RECORDS.items():
+            rec_root = str(rec.get("project_root") or "")
+            if rec_root and cur_key and rec_root != cur_key:
+                continue
+            st = _normalize_child_status(rec.get("status"), default="running")
+            if st in _ACTIVE_CHILD_STATUSES:
+                _CHILD_CANCELLED_IDS.add(cid)
+                ev = _CHILD_CANCEL_EVENTS.get(cid)
+                if ev is not None:
+                    ev.set()
+                cancelled_ids.append(cid)
+                to_finish.append(dict(rec))
+            else:
+                preserved_ids.append(cid)
+
+    if active_job is not None:
+        with STATE.lock:
+            for item in (active_job.subagents or []):
+                cid = str(item.get("child_id") or item.get("session_id") or "")
+                if not cid:
+                    continue
+                st = _normalize_child_status(item.get("status"), default="running")
+                if st in _ACTIVE_CHILD_STATUSES and cid not in cancelled_ids:
+                    with _CHILD_LOCK:
+                        _CHILD_CANCELLED_IDS.add(cid)
+                    cancelled_ids.append(cid)
+                    to_finish.append(dict(item))
+                elif st not in _ACTIVE_CHILD_STATUSES and cid not in preserved_ids:
+                    preserved_ids.append(cid)
+
+    for rec in to_finish:
+        _ingest_subagent_event(STATE, "subagent_finished", {
+            "child_id": rec.get("child_id") or rec.get("session_id"),
+            "role": rec.get("role") or "explore",
+            "profile": rec.get("profile") or "",
+            "model": rec.get("model") or "",
+            "ok": False,
+            "status": "cancelled",
+            "error": "cancelled by user",
+            "ts": time.time(),
+        })
+    return 200, {
+        "ok": True,
+        "cancelled_ids": cancelled_ids,
+        "preserved_ids": preserved_ids,
+    }
+
+
+def _agents_route(method: str, path: str, query, body):
+    """Dispatch `/api/agents` + child inspect/cancel-one/cancel-all/retry/followup."""
+    query = query or {}
+    sid_scope = str(
+        ((body or {}).get("session_id") if isinstance(body, dict) else "")
+        or (query.get("session_id") or [""])[0]
+        or ""
+    ).strip()
+    scope_ctx = (
+        gui_core.use_session_scope(sid_scope)
+        if sid_scope and REGISTRY.get(sid_scope, create=False) is not None
+        else contextlib.nullcontext()
+    )
+    with scope_ctx:
+        parts = [p for p in path.split("/") if p]
+        if method == "GET":
+            if len(parts) == 2:
+                return _agents_list(query, body)
+            if len(parts) == 3:
+                cid = parts[2]
+                if not _agent_sid_ok(cid):
+                    return 400, {"ok": False, "detail": "bad session id"}
+                with STATE.lock:
+                    root = STATE.root
+                child, turns, err = _get_child_for_current_project(cid, root)
+                if err is not None:
+                    return err
+                if child is not None:
+                    return 200, {
+                        "ok": True,
+                        "agent": _sanitize_child_record(child),
+                        "turns": turns,
+                    }
+                for row in _daemon_sessions():
+                    if isinstance(row, dict) and row.get("session_id") == cid:
+                        return 200, {"ok": True, "agent": _sessions_routes._agent_row(row), "turns": []}
+                return 404, {"ok": False, "detail": f"unknown agent {cid!r}"}
+            return _sessions_routes._agents_route(method, path, query, body)
+
+        if method == "POST" and len(parts) == 3 and parts[2] == "cancel-all":
+            return _agents_cancel_all(body)
+
+        if len(parts) != 4:
+            return _sessions_routes._agents_route(method, path, query, body)
+
+        cid, action = parts[2], parts[3]
+        if not _agent_sid_ok(cid):
+            return 400, {"ok": False, "detail": "bad session id"}
+
+        with STATE.lock:
+            root = STATE.root
+
+        if action == "cancel":
+            child, _turns, err = _get_child_for_current_project(cid, root)
+            if err is not None:
+                return err
+            if child is not None:
+                st = _normalize_child_status(child.get("status"), default="running")
+                if st in _TERMINAL_CHILD_STATUSES:
+                    return 200, {
+                        "ok": True,
+                        "cancelled": False,
+                        "already_terminal": True,
+                        "child_id": cid,
+                        "agent": _sanitize_child_record(child),
+                    }
+                with _CHILD_LOCK:
+                    _CHILD_CANCELLED_IDS.add(cid)
+                    ev = _CHILD_CANCEL_EVENTS.get(cid)
+                    if ev is not None:
+                        ev.set()
+                _ingest_subagent_event(STATE, "subagent_finished", {
+                    "child_id": cid,
+                    "role": child.get("role") or "explore",
+                    "profile": child.get("profile") or "",
+                    "model": child.get("model") or "",
+                    "ok": False,
+                    "status": "cancelled",
+                    "error": "cancelled by user",
+                    "ts": time.time(),
+                })
+                updated, _t, _e = _get_child_for_current_project(cid, root)
+                return 200, {
+                    "ok": True,
+                    "cancelled": True,
+                    "child_id": cid,
+                    "agent": _sanitize_child_record(updated or child),
+                }
+            return _sessions_routes._agents_route(method, path, query, body)
+
+        if action == "retry":
+            child, _turns, err = _get_child_for_current_project(cid, root)
+            if err is not None:
+                return err
+            if child is None:
+                return 404, {"ok": False, "detail": f"unknown child {cid!r}"}
+            st = _normalize_child_status(child.get("status"), default="running")
+            if st not in ("failed", "cancelled"):
+                return 409, {
+                    "ok": False,
+                    "detail": f"Child '{cid}' is {st}; only failed or cancelled children can be retried.",
+                }
+            brief = str((body or {}).get("brief") or child.get("brief") or child.get("task") or "").strip()
+            if not brief:
+                return 400, {"ok": False, "detail": "Child has no brief to retry."}
+            _spawn_child_task_async(
+                STATE,
+                cid=cid,
+                role=str(child.get("role") or "explore"),
+                brief=brief,
+                profile=str(child.get("profile") or ""),
+                evidence_scope=list(child.get("evidence_scope") or []),
+                is_followup=False,
+            )
+            updated, _t, _e = _get_child_for_current_project(cid, root)
+            return 202, {
+                "ok": True,
+                "retrying": True,
+                "child_id": cid,
+                "agent": _sanitize_child_record(updated or child),
+            }
+
+        if action == "followup":
+            msg = str(
+                (body or {}).get("message")
+                or (body or {}).get("prompt")
+                or (body or {}).get("text")
+                or (body or {}).get("brief")
+                or ""
+            ).strip()
+            if not msg:
+                return 400, {"ok": False, "detail": "message is required"}
+            child, _turns, err = _get_child_for_current_project(cid, root)
+            if err is not None:
+                return err
+            if child is None:
+                return 404, {"ok": False, "detail": f"unknown child {cid!r}"}
+            st = _normalize_child_status(child.get("status"), default="running")
+            if st in _ACTIVE_CHILD_STATUSES:
+                return 409, {
+                    "ok": False,
+                    "detail": f"Child '{cid}' is currently {st}; wait or cancel before follow-up.",
+                }
+            _spawn_child_task_async(
+                STATE,
+                cid=cid,
+                role=str(child.get("role") or "explore"),
+                brief=msg,
+                profile=str(child.get("profile") or ""),
+                evidence_scope=list(child.get("evidence_scope") or []),
+                is_followup=True,
+            )
+            updated, _t, _e = _get_child_for_current_project(cid, root)
+            return 202, {
+                "ok": True,
+                "followup": True,
+                "child_id": cid,
+                "agent": _sanitize_child_record(updated or child),
+            }
+
+        return _sessions_routes._agents_route(method, path, query, body)

@@ -48,11 +48,12 @@ from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _FILES_LIMIT
 if "/create-skill" not in _tui_common._SLASH_COMMANDS:
     _tui_common._SLASH_COMMANDS.append("/create-skill")
 for _chat_cmd in ("/ask", "/how", "/chat-mode", "/resume", "/copy", "/auth",
-                  "/ignore", "/bell", "/think-view"):
+                  "/ignore", "/bell", "/think-view", "/agents"):
     if _chat_cmd not in _tui_common._SLASH_COMMANDS:
         _tui_common._SLASH_COMMANDS.append(_chat_cmd)
 for _prefix, _completion in (("/as", "/ask "),
-                             ("/ho", "/how ")):
+                             ("/ho", "/how "),
+                             ("/ag", "/agents ")):
     _tui_common._TAB_PREFIX.setdefault(_prefix, _completion)
 
 HELP_TEXT = """\
@@ -131,6 +132,8 @@ Pedacito TUI commands
                             remove skill:NAME or /pin clear unpins it
   /memory [list|add FACT|forget TEXT]
   /procs [list|logs NAME|stop NAME]
+  /agents [list|inspect ID|cancel ID|all|retry ID|followup ID MSG]
+                            inspect, cancel, retry or continue child subagents
   /campaign [ID|list]       live campaign DAG: status, leases, spend and time burn
   /campaign plan GOAL       plan a campaign (unapproved); approve it before running
   /campaign approve|pause|resume ID
@@ -337,6 +340,8 @@ Comandos de Pedacito TUI
   /skill NOMBRE             cargar la lista de verificación de una habilidad
   /memory [list|add|forget] consultar o actualizar la memoria del proyecto
   /procs [list|logs|stop]   administrar procesos en segundo plano
+  /agents [list|inspect ID|cancel ID|all|retry ID|followup ID MSG]
+                            inspeccionar, cancelar, reintentar o continuar subagentes
   /campaign [ID|list]       DAG de la campaña: estado, leases, gasto y tiempo
   /campaign plan OBJETIVO   planificar una campaña (sin aprobar); apruébala antes
   /campaign approve|pause|resume ID
@@ -2403,6 +2408,9 @@ class CommandsMixin:
         if cmd == "procs":
             self._procs(arg)
             return
+        if cmd == "agents":
+            self._agents_command(arg)
+            return
         if cmd == "campaign":
             self._campaign(arg)
             return
@@ -4300,6 +4308,582 @@ class CommandsMixin:
             self._append(tr("error", detail=exc.detail), "error")
             return
         self._append(tr("usage"), "error")
+
+    # --- child subagents control & observability (WP-9109 / Task 9H) -------
+    def _tui_child_store(self) -> dict[str, dict]:
+        store = getattr(self, "_tui_children", None)
+        if not isinstance(store, dict):
+            store = {}
+            self._tui_children = store
+        return store
+
+    def _tui_child_cancel_events(self) -> dict[str, threading.Event]:
+        evs = getattr(self, "_tui_child_cancels", None)
+        if not isinstance(evs, dict):
+            evs = {}
+            self._tui_child_cancels = evs
+        return evs
+
+    def _tui_check_child_project(self, child_id: str) -> str:
+        """Return an error string if `child_id` belongs to a different project."""
+        cid = str(child_id or "").strip()
+        if not cid or self.root is None:
+            return ""
+        cur_key = security.normalize_project_root(self.root)
+        in_mem = self._tui_child_store().get(cid)
+        if in_mem is not None:
+            m_root = str(in_mem.get("project_root") or "")
+            if m_root and cur_key and m_root != cur_key:
+                return (
+                    f"Rechazado: el hijo '{cid}' pertenece a otro proyecto ({m_root})."
+                    if self.lang == "es" else
+                    f"Refused cross-project child '{cid}' control (root {m_root!r} != {cur_key!r})."
+                )
+        try:
+            from .. import session_store
+            with session_store.SessionStore(self.root, read_only=True) as st:
+                rec = st.get_session(cid)
+                if rec is not None:
+                    r_key = security.normalize_project_root(rec.project_root)
+                    if r_key and cur_key and r_key != cur_key:
+                        return (
+                            f"Rechazado: el hijo '{cid}' pertenece a otro proyecto ({rec.project_root})."
+                            if self.lang == "es" else
+                            f"Refused cross-project child '{cid}' continuation (root {rec.project_root!r} != {str(self.root)!r})."
+                        )
+                    return ""
+            with session_store.SessionStore(None, read_only=True) as gst:
+                grec = gst.get_session(cid)
+                if grec is not None:
+                    g_key = security.normalize_project_root(grec.project_root)
+                    if g_key and cur_key and g_key != cur_key:
+                        return (
+                            f"Rechazado: el hijo '{cid}' pertenece a otro proyecto ({grec.project_root})."
+                            if self.lang == "es" else
+                            f"Refused cross-project child '{cid}' continuation (root {grec.project_root!r} != {str(self.root)!r})."
+                        )
+        except Exception:
+            pass
+        return ""
+
+    def _collect_tui_children(self) -> dict[str, dict]:
+        """Aggregate child subagents from SessionStore, events.jsonl, and live TUI state."""
+        import json as _json
+        children: dict[str, dict] = {}
+        cur_key = security.normalize_project_root(self.root) if self.root is not None else ""
+
+        def _ensure(cid: str) -> dict:
+            rec = children.get(cid)
+            if rec is None:
+                rec = {
+                    "child_id": cid,
+                    "role": "explore",
+                    "brief": "",
+                    "profile": "",
+                    "model": "",
+                    "is_hosted": False,
+                    "status": "done",
+                    "files_touched": [],
+                    "checks": [],
+                    "cost_usd": 0.0,
+                    "duration_s": 0.0,
+                    "worktree_branch": "",
+                    "independent_verification": False,
+                    "digest_preview": "",
+                    "error": "",
+                    "steps": [],
+                    "swap": None,
+                    "conflict": None,
+                    "evidence_scope": [],
+                    "project_root": cur_key,
+                    "turns": [],
+                }
+                children[cid] = rec
+            return rec
+
+        # 1. Persisted child sessions in SessionStore
+        if self.root is not None:
+            try:
+                from .. import session_store
+                with session_store.SessionStore(self.root, read_only=True) as st:
+                    for srec in st.list_sessions(limit=100, include_archived=True):
+                        meta = dict(getattr(srec, "metadata", None) or {})
+                        if not meta.get("subagent"):
+                            continue
+                        s_key = security.normalize_project_root(getattr(srec, "project_root", ""))
+                        if s_key and cur_key and s_key != cur_key:
+                            continue
+                        cid = str(srec.session_id)
+                        rec = _ensure(cid)
+                        rec["role"] = str(meta.get("role") or rec["role"])
+                        rec["brief"] = str(getattr(srec, "title", "") or rec["brief"])
+                        rec["profile"] = str(meta.get("profile") or rec["profile"])
+                        rec["model"] = str(meta.get("model") or getattr(srec, "model", "") or rec["model"])
+                        rec["status"] = str(getattr(srec, "status", "done") or "done")
+                        rec["turns"] = [
+                            {
+                                "role": str(getattr(t, "role", "user") or "user"),
+                                "content": safety.redact(str(getattr(t, "content", "") or ""))[:400],
+                            }
+                            for t in st.lineage(cid)[-10:]
+                        ]
+            except Exception:
+                pass
+
+        # 2. Structured M9 subagent events in .pedacito/events.jsonl
+        if self.root is not None:
+            ev_path = Path(self.root) / ".pedacito" / "events.jsonl"
+            if ev_path.is_file():
+                try:
+                    raw_lines = ev_path.read_text(encoding="utf-8", errors="replace").splitlines()[-500:]
+                except OSError:
+                    raw_lines = []
+                last_swap = None
+                for ln in raw_lines:
+                    if not ln.strip():
+                        continue
+                    try:
+                        ev = _json.loads(ln)
+                    except ValueError:
+                        continue
+                    kind = str(ev.get("event") or ev.get("kind") or "")
+                    if kind == "subagent_swap":
+                        last_swap = ev
+                        continue
+                    cid = str(ev.get("child_id") or ev.get("session_id") or "").strip()
+                    if not cid or kind not in (
+                        "subagent_start", "subagent_step", "subagent_finished", "subagent_conflict"
+                    ):
+                        continue
+                    rec = _ensure(cid)
+                    if ev.get("role"):
+                        rec["role"] = str(ev["role"])
+                    if ev.get("brief"):
+                        rec["brief"] = str(ev["brief"])
+                    if ev.get("profile"):
+                        rec["profile"] = str(ev["profile"])
+                    if ev.get("model"):
+                        rec["model"] = str(ev["model"])
+                    if "is_hosted" in ev:
+                        rec["is_hosted"] = bool(ev["is_hosted"])
+                    if ev.get("evidence_scope") is not None:
+                        rec["evidence_scope"] = list(ev.get("evidence_scope") or [])
+                    if kind == "subagent_start":
+                        rec["status"] = str(ev.get("status") or "running")
+                        if last_swap is not None and (not ev.get("run_id") or last_swap.get("run_id") == ev.get("run_id")):
+                            rec["swap"] = dict(last_swap)
+                    elif kind == "subagent_step":
+                        rec["status"] = str(ev.get("status") or "running")
+                        rec["steps"].append({
+                            "step_index": ev.get("step_index") or (len(rec["steps"]) + 1),
+                            "action": ev.get("action") or "step",
+                            "summary": safety.redact(str(ev.get("summary") or ""))[:200],
+                        })
+                        if ev.get("cost_usd") is not None:
+                            rec["cost_usd"] = max(float(rec["cost_usd"] or 0.0), float(ev.get("cost_usd") or 0.0))
+                    elif kind == "subagent_conflict":
+                        rec["conflict"] = dict(ev)
+                        rec["status"] = "review"
+                        for p in (ev.get("paths") or []):
+                            if p not in rec["files_touched"]:
+                                rec["files_touched"].append(p)
+                    elif kind == "subagent_finished":
+                        ok_val = bool(ev.get("ok", True))
+                        rec["status"] = str(ev.get("status") or ("done" if ok_val else "failed"))
+                        if "files_touched" in ev:
+                            rec["files_touched"] = list(ev.get("files_touched") or [])
+                        if "checks" in ev:
+                            rec["checks"] = list(ev.get("checks") or [])
+                        if "cost_usd" in ev:
+                            rec["cost_usd"] = float(ev.get("cost_usd") or 0.0)
+                        if "duration_s" in ev:
+                            rec["duration_s"] = float(ev.get("duration_s") or 0.0)
+                        if ev.get("worktree_branch"):
+                            rec["worktree_branch"] = str(ev["worktree_branch"])
+                        rec["independent_verification"] = bool(ev.get("independent_verification", False))
+                        rec["error"] = safety.redact(str(ev.get("error") or ""))
+                        rec["digest_preview"] = safety.redact(str(ev.get("digest_preview") or ""))
+
+        # 3. Overlay live in-memory TUI child state (cancels / retries / followups)
+        for cid, mem in self._tui_child_store().items():
+            rec = _ensure(cid)
+            for k, v in mem.items():
+                if v not in (None, "", []):
+                    rec[k] = v
+                elif k in ("status", "error", "digest_preview") and k in mem:
+                    rec[k] = v
+
+        return children
+
+    @staticmethod
+    def _tui_child_status_label(status: str, lang: str) -> str:
+        s = str(status or "running").strip().lower()
+        if i18n.normalize_lang(lang) == "es":
+            return {
+                "queued": "en cola",
+                "loading": "cargando",
+                "running": "en curso",
+                "waiting": "en espera",
+                "review": "revision",
+                "done": "terminada",
+                "failed": "fallida",
+                "cancelled": "cancelada",
+            }.get(s, s)
+        return s
+
+    def _agents_command(self, arg: str) -> None:
+        """`/agents [list|inspect ID|cancel ID|all|retry ID|followup ID MSG]`."""
+        es = i18n.normalize_lang(self.lang) == "es"
+        raw = str(arg or "").strip()
+        parts = raw.split(None, 2) if raw else []
+        sub = parts[0].lower() if parts else "list"
+
+        children = self._collect_tui_children()
+
+        if sub in ("", "list", "ls"):
+            if not children:
+                self._append(
+                    "No hay subagentes registrados en este proyecto."
+                    if es else
+                    "No child subagents recorded in this project.",
+                    "system",
+                )
+                return
+            lines = [
+                f"Subagentes ({len(children)}):" if es else f"Child subagents ({len(children)}):"
+            ]
+            for cid, rec in children.items():
+                st_lbl = self._tui_child_status_label(rec.get("status", "done"), self.lang)
+                files_n = len(rec.get("files_touched") or [])
+                cost = float(rec.get("cost_usd") or 0.0)
+                model = rec.get("model") or rec.get("profile") or "-"
+                brief = safety.redact(str(rec.get("brief") or ""))[:80]
+                lines.append(
+                    f"  {cid:<14} [{st_lbl}] {rec.get('role', 'explore'):<8} "
+                    f"model={model} files={files_n} ${cost:.4f} — {brief}"
+                )
+            self._append("\n".join(lines), "system")
+            return
+
+        if sub == "inspect":
+            cid = parts[1].strip() if len(parts) > 1 else ""
+            if not cid:
+                self._append("Uso: /agents inspect <id>" if es else "Usage: /agents inspect <id>", "error")
+                return
+            err = self._tui_check_child_project(cid)
+            if err:
+                self._append(err, "error")
+                return
+            rec = children.get(cid)
+            if rec is None:
+                self._append(
+                    f"No se encontro el subagente '{cid}' en este proyecto."
+                    if es else
+                    f"Unknown child subagent '{cid}' in this project.",
+                    "error",
+                )
+                return
+            st_lbl = self._tui_child_status_label(rec.get("status", "done"), self.lang)
+            files = rec.get("files_touched") or []
+            checks = rec.get("checks") or []
+            lines = [
+                f"{'Subagente' if es else 'Child'} {cid} [{st_lbl}]",
+                f"  {'Rol' if es else 'Role'}: {rec.get('role', 'explore')} | "
+                f"{'Perfil' if es else 'Profile'}: {rec.get('profile') or '-'} | "
+                f"{'Modelo' if es else 'Model'}: {rec.get('model') or '-'}",
+                f"  {'Encargo' if es else 'Brief'}: {safety.redact(str(rec.get('brief') or '-'))}",
+                f"  {'Coste' if es else 'Cost'}: ${float(rec.get('cost_usd') or 0.0):.4f} | "
+                f"{'Duracion' if es else 'Duration'}: {float(rec.get('duration_s') or 0.0):.2f}s",
+            ]
+            if rec.get("worktree_branch"):
+                lines.append(f"  worktree: {rec['worktree_branch']}")
+            if rec.get("role") == "verifier":
+                indep = bool(rec.get("independent_verification"))
+                lines.append(
+                    f"  {'Verificacion independiente' if es else 'Independent verification'}: {indep}"
+                )
+            if files:
+                lines.append(f"  {'Archivos' if es else 'Files touched'}: {', '.join(files)}")
+            if checks:
+                chk_txt = "; ".join(
+                    f"{'OK' if c.get('ok') else 'FAIL'}: {c.get('command', '')}"
+                    for c in checks if isinstance(c, dict)
+                )
+                lines.append(f"  {'Pruebas' if es else 'Checks'}: {chk_txt}")
+            if rec.get("swap"):
+                sw = rec["swap"]
+                lines.append(
+                    f"  swap: {sw.get('from_state', '?')} -> {sw.get('to_state', '?')} "
+                    f"({sw.get('unloaded_model', '')} -> {sw.get('loaded_model', '')})"
+                )
+            if rec.get("conflict"):
+                cf = rec["conflict"]
+                lines.append(
+                    f"  {'Conflicto' if es else 'Conflict'}: {cf.get('conflict_kind', '')} "
+                    f"{cf.get('recoverable_patch_path', '')} {cf.get('resolution_hint', '')}".rstrip()
+                )
+            if rec.get("error"):
+                lines.append(f"  {'Error' if es else 'Error'}: {rec['error']}")
+            if rec.get("digest_preview"):
+                lines.append(f"  {'Resultado' if es else 'Result'}: {rec['digest_preview']}")
+            for st in (rec.get("steps") or [])[-5:]:
+                lines.append(f"    #{st.get('step_index', '?')} {st.get('action', '')}: {st.get('summary', '')}")
+            for t in (rec.get("turns") or [])[-4:]:
+                lines.append(f"    [{t.get('role', 'user')}] {t.get('content', '')[:160]}")
+            self._append("\n".join(lines), "system")
+            return
+
+        if sub == "cancel":
+            target = parts[1].strip() if len(parts) > 1 else ""
+            if not target:
+                self._append(
+                    "Uso: /agents cancel <id|all>" if es else "Usage: /agents cancel <id|all>",
+                    "error",
+                )
+                return
+            active_states = {"queued", "loading", "running", "waiting"}
+            if target.lower() == "all":
+                cancelled_ids: list[str] = []
+                preserved_ids: list[str] = []
+                for cid, rec in children.items():
+                    if str(rec.get("status") or "").lower() in active_states:
+                        ev = self._tui_child_cancel_events().get(cid)
+                        if ev is not None:
+                            ev.set()
+                        mem = dict(rec, status="cancelled", error="cancelled by user")
+                        self._tui_child_store()[cid] = mem
+                        cancelled_ids.append(cid)
+                        if self.elog is not None:
+                            try:
+                                self.elog.emit(
+                                    "subagent_finished",
+                                    child_id=cid,
+                                    role=rec.get("role") or "explore",
+                                    ok=False,
+                                    status="cancelled",
+                                    error="cancelled by user",
+                                )
+                            except Exception:
+                                pass
+                    else:
+                        preserved_ids.append(cid)
+                self._append(
+                    (
+                        f"Cancelados {len(cancelled_ids)} hijo(s) activos; "
+                        f"preservados {len(preserved_ids)} hermano(s)."
+                    ) if es else (
+                        f"Cancelled {len(cancelled_ids)} active child(ren); "
+                        f"preserved {len(preserved_ids)} sibling(s)."
+                    ),
+                    "system",
+                )
+                return
+
+            err = self._tui_check_child_project(target)
+            if err:
+                self._append(err, "error")
+                return
+            rec = children.get(target)
+            if rec is None:
+                self._append(
+                    f"No se encontro el subagente '{target}'." if es else f"Unknown child '{target}'.",
+                    "error",
+                )
+                return
+            cur_st = str(rec.get("status") or "").lower()
+            if cur_st not in active_states:
+                self._append(
+                    (
+                        f"El hijo '{target}' ya esta en estado terminal ({cur_st})."
+                    ) if es else (
+                        f"Child '{target}' is already terminal ({cur_st})."
+                    ),
+                    "system",
+                )
+                return
+            ev = self._tui_child_cancel_events().get(target)
+            if ev is not None:
+                ev.set()
+            self._tui_child_store()[target] = dict(rec, status="cancelled", error="cancelled by user")
+            if self.elog is not None:
+                try:
+                    self.elog.emit(
+                        "subagent_finished",
+                        child_id=target,
+                        role=rec.get("role") or "explore",
+                        ok=False,
+                        status="cancelled",
+                        error="cancelled by user",
+                    )
+                except Exception:
+                    pass
+            self._append(
+                f"Hijo '{target}' cancelado (hermanos preservados)."
+                if es else
+                f"Cancelled child '{target}' (siblings preserved).",
+                "system",
+            )
+            return
+
+        if sub == "retry":
+            cid = parts[1].strip() if len(parts) > 1 else ""
+            if not cid:
+                self._append("Uso: /agents retry <id>" if es else "Usage: /agents retry <id>", "error")
+                return
+            err = self._tui_check_child_project(cid)
+            if err:
+                self._append(err, "error")
+                return
+            rec = children.get(cid)
+            if rec is None:
+                self._append(
+                    f"No se encontro el subagente '{cid}'." if es else f"Unknown child '{cid}'.",
+                    "error",
+                )
+                return
+            cur_st = str(rec.get("status") or "").lower()
+            if cur_st not in ("failed", "cancelled"):
+                self._append(
+                    (
+                        f"Solo se pueden reintentar hijos fallidos o cancelados (estado actual: {cur_st})."
+                    ) if es else (
+                        f"Only failed or cancelled children can be retried (current status: {cur_st})."
+                    ),
+                    "error",
+                )
+                return
+            brief = str(rec.get("brief") or "").strip()
+            if not brief:
+                self._append(
+                    "El hijo no tiene encargo para reintentar." if es else "Child has no brief to retry.",
+                    "error",
+                )
+                return
+            self._run_tui_child_async(
+                cid=cid,
+                rec=rec,
+                brief=brief,
+                is_followup=False,
+            )
+            return
+
+        if sub == "followup":
+            if len(parts) < 3 or not parts[1].strip() or not parts[2].strip():
+                self._append(
+                    "Uso: /agents followup <id> <mensaje>" if es else "Usage: /agents followup <id> <msg>",
+                    "error",
+                )
+                return
+            cid = parts[1].strip()
+            msg = parts[2].strip()
+            err = self._tui_check_child_project(cid)
+            if err:
+                self._append(err, "error")
+                return
+            rec = children.get(cid)
+            if rec is None:
+                self._append(
+                    f"No se encontro el subagente '{cid}'." if es else f"Unknown child '{cid}'.",
+                    "error",
+                )
+                return
+            cur_st = str(rec.get("status") or "").lower()
+            if cur_st in {"queued", "loading", "running", "waiting"}:
+                self._append(
+                    (
+                        f"El hijo '{cid}' sigue activo ({cur_st}); espera o cancelalo antes."
+                    ) if es else (
+                        f"Child '{cid}' is currently {cur_st}; wait or cancel before follow-up."
+                    ),
+                    "error",
+                )
+                return
+            self._run_tui_child_async(
+                cid=cid,
+                rec=rec,
+                brief=msg,
+                is_followup=True,
+            )
+            return
+
+        self._append(
+            "Uso: /agents [list|inspect ID|cancel ID|all|retry ID|followup ID MSG]"
+            if es else
+            "Usage: /agents [list|inspect ID|cancel ID|all|retry ID|followup ID MSG]",
+            "error",
+        )
+
+    def _run_tui_child_async(self, *, cid: str, rec: dict, brief: str, is_followup: bool) -> None:
+        from .. import session_ctx
+        from ..tools import execution as exec_mod
+
+        es = i18n.normalize_lang(self.lang) == "es"
+        role = str(rec.get("role") or "explore")
+        profile = str(rec.get("profile") or "")
+        scope = list(rec.get("evidence_scope") or [])
+        run_cfg = session_ctx.clone_config(self.cfg)
+        cancel_ev = threading.Event()
+        self._tui_child_cancel_events()[cid] = cancel_ev
+        try:
+            run_cfg._cancel_event = cancel_ev
+        except Exception:
+            pass
+        self._tui_child_store()[cid] = dict(rec, status="running", brief=brief, error="")
+        if self.elog is not None:
+            try:
+                self.elog.emit(
+                    "subagent_start",
+                    child_id=cid,
+                    role=role,
+                    brief=brief[:200],
+                    profile=profile,
+                    model=str(getattr(run_cfg, "model", "") or rec.get("model") or ""),
+                    evidence_scope=scope,
+                    status="running",
+                )
+            except Exception:
+                pass
+        self._append(
+            (
+                f"{'Continuando' if is_followup else 'Reintentando'} hijo {cid} ({role})..."
+                if es else
+                f"{'Follow-up on' if is_followup else 'Retrying'} child {cid} ({role})..."
+            ),
+            "system",
+        )
+
+        def work():
+            client, _agent, idx = self._ensure_backend()
+            args = {
+                "role": role,
+                "content": brief,
+                "evidence_scope": scope,
+            }
+            if profile:
+                args["profile"] = profile
+            if is_followup:
+                args["session_id"] = cid
+            return exec_mod.tool_task_dispatch(idx, run_cfg, client, args)
+
+        def on_done(holder):
+            self._tui_child_cancel_events().pop(cid, None)
+            err = holder.get("error")
+            res_text = str(holder.get("result") or "")
+            if cancel_ev.is_set() or isinstance(err, KeyboardInterrupt):
+                self._tui_child_store()[cid] = dict(rec, status="cancelled", error="cancelled")
+                self._append(f"[{cid}] {'cancelado' if es else 'cancelled'}", "system")
+            elif err is not None or res_text.startswith("ERROR:"):
+                msg = str(err) if err is not None else res_text
+                self._tui_child_store()[cid] = dict(rec, status="failed", error=msg)
+                self._append(f"[{cid}] {msg}", "error")
+            else:
+                self._tui_child_store()[cid] = dict(
+                    rec, status="done", digest_preview=res_text[:240], error=""
+                )
+                self._append(f"[{cid}] {res_text}", "assistant")
+            self._redraw(force=True)
+
+        self._dispatch_task(work, on_done)
 
     # --- git, checkpoints and runs -----------------------------------------
     def _diff(self) -> None:

@@ -4,9 +4,10 @@
 
 import { html, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
 import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, lsSet, md, opt, refreshState, registerPendingAttach, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
-import { AGENT_ACTIVE, agentsDialog } from './agents.js';
+import { AGENT_ACTIVE, CHILD_ACTIVE, agentsDialog, childStatusLabel, inspectChildDialog } from './agents.js';
+import { securityPreflight } from './dialogs.js';
 import { decide, reloadReview } from './review.js';
-import { openProject, startNewProject } from './workspace.js';
+import { openProject, refreshLiveAgents, startNewProject, startRun } from './workspace.js';
 
 const MAX_COMPOSE_TEXT_CHARS = 60000;
 const MAX_GUI_BODY_BYTES = 60 * 1024 * 1024;
@@ -751,14 +752,107 @@ function ToolTimelineList({ items }) {
     </div>`;
 }
 
+function _foldLiveSubagentSse(kind, ev) {
+  if (!ev || typeof ev !== 'object') return;
+  if (!S.ui.liveSubagentEvents || typeof S.ui.liveSubagentEvents !== 'object') {
+    S.ui.liveSubagentEvents = {};
+  }
+  const map = S.ui.liveSubagentEvents;
+  if (kind === 'subagent_swap') {
+    S.ui.lastSubagentSwap = { ...ev };
+    const cid = String(ev.child_id || ev.session_id || '').trim();
+    if (cid && map[cid]) {
+      map[cid] = { ...map[cid], swap: { ...ev } };
+    }
+    emit();
+    return;
+  }
+  const cid = String(ev.child_id || ev.session_id || '').trim();
+  if (!cid) return;
+  const prev = map[cid] || { child_id: cid, session_id: cid, steps: [], files_touched: [], checks: [] };
+  const next = { ...prev, ...ev, child_id: cid, session_id: cid };
+  if (kind === 'subagent_start') {
+    next.status = String(ev.status || 'running');
+  } else if (kind === 'subagent_step') {
+    const steps = Array.isArray(prev.steps) ? prev.steps.slice(-39) : [];
+    steps.push({
+      step_index: ev.step_index || (steps.length + 1),
+      action: ev.action || 'step',
+      summary: ev.summary || '',
+      status: ev.status || 'running',
+      tokens_in: ev.tokens_in || 0,
+      tokens_out: ev.tokens_out || 0,
+      cost_usd: ev.cost_usd || 0,
+    });
+    next.steps = steps;
+    if (ev.status) next.status = ev.status;
+    if (ev.cost_usd != null) next.cost_usd = Math.max(Number(prev.cost_usd || 0), Number(ev.cost_usd || 0));
+  } else if (kind === 'subagent_conflict') {
+    next.conflict = { ...ev };
+    next.status = 'review';
+    const curFiles = Array.isArray(prev.files_touched) ? prev.files_touched.slice() : [];
+    (ev.paths || []).forEach((p) => { if (p && curFiles.indexOf(p) < 0) curFiles.push(p); });
+    next.files_touched = curFiles;
+  } else if (kind === 'subagent_finished') {
+    next.status = String(ev.status || (ev.ok === false ? 'failed' : 'done'));
+  }
+  map[cid] = next;
+  emit();
+}
+
 function SubagentTree({ items, liveAgents }) {
+  const es = PDC.lang === 'es';
   const jobSubs = Array.isArray(items) ? items : [];
-  const bgAgents = Array.isArray(liveAgents) ? liveAgents : [];
-  if (!jobSubs.length && !bgAgents.length) return null;
+  const sseMap = (S.ui && S.ui.liveSubagentEvents) || {};
+  const bgRows = Array.isArray(liveAgents) ? liveAgents : [];
+  const childRows = [];
+  const byId = Object.create(null);
+  const mergeChild = (raw) => {
+    if (!raw || typeof raw !== 'object') return;
+    const cid = String(raw.child_id || raw.session_id || '');
+    if (!cid) { childRows.push(raw); return; }
+    if (!byId[cid]) {
+      byId[cid] = { ...raw, child_id: cid, session_id: cid };
+      childRows.push(byId[cid]);
+    } else {
+      Object.assign(byId[cid], raw);
+    }
+  };
+  jobSubs.forEach(mergeChild);
+  Object.keys(sseMap).forEach((k) => mergeChild(sseMap[k]));
+  const bgDaemons = [];
+  bgRows.forEach((ag) => {
+    if (ag && (ag.kind === 'subagent' || ag.child_id)) mergeChild(ag);
+    else if (ag) bgDaemons.push(ag);
+  });
+  const swapInfo = S.ui && S.ui.lastSubagentSwap;
+  if (!childRows.length && !bgDaemons.length && !swapInfo) return null;
+
+  const hasActiveChild = childRows.some((sub) => {
+    const st = String(sub.status || sub.state || 'running').toLowerCase();
+    return CHILD_ACTIVE.indexOf(st) >= 0;
+  });
   const cancelDaemon = (sid) => {
     PDC.api('/api/agents/' + encodeURIComponent(sid) + '/cancel', {}).then((j) => {
       if (j && j.ok) PDC.toast(PDC.t('gui.agents.cancelled', null, 'Cancel requested.'));
       else PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true);
+      refreshLiveAgents();
+      refreshState();
+    });
+  };
+  const cancelAll = () => {
+    PDC.api('/api/agents/cancel-all', {}).then((j) => {
+      if (j && j.ok) PDC.toast(es ? 'Hijos activos cancelados.' : 'Active children cancelled.');
+      else PDC.toast((j && j.detail) || (es ? 'No se pudo cancelar.' : 'Could not cancel children.'), true);
+      refreshLiveAgents();
+      refreshState();
+    });
+  };
+  const retryChild = (cid) => {
+    PDC.api('/api/agents/' + encodeURIComponent(cid) + '/retry', {}).then((j) => {
+      if (j && j.ok) PDC.toast(es ? 'Reintentando hijo.' : 'Retrying child.');
+      else PDC.toast((j && j.detail) || (es ? 'No se pudo reintentar.' : 'Could not retry child.'), true);
+      refreshLiveAgents();
       refreshState();
     });
   };
@@ -766,21 +860,47 @@ function SubagentTree({ items, liveAgents }) {
     <div class="inline-subagent-tree" role="region" aria-label=${PDC.t('gui.subagent.tree', null, 'Subagents & Background Jobs')}>
       <div class="ist-head">
         <b>${PDC.t('gui.subagent.tree', null, 'Subagents & Background Jobs')}</b>
-        <span class="muted small-text grow">(${jobSubs.length + bgAgents.length})</span>
+        <span class="muted small-text grow">(${childRows.length + bgDaemons.length})</span>
+        ${hasActiveChild ? html`<button type="button" class="small danger" onClick=${cancelAll}>${es ? 'Cancelar todos' : 'Cancel all'}</button>` : null}
         <button type="button" class="ghost small" onClick=${() => agentsDialog()}>${PDC.t('gui.agents.inspect', null, 'Inspect')}</button>
       </div>
+      ${swapInfo ? html`<div class="muted small-text" style="margin-bottom:4px">
+        ${(es ? 'Cambio GPU: ' : 'GPU swap: ') + (swapInfo.from_state || '?') + ' \u2192 ' + (swapInfo.to_state || '?')
+          + (swapInfo.loaded_model ? ' (' + swapInfo.loaded_model + ')' : '')}
+      </div>` : null}
       <div class="ist-list">
-        ${jobSubs.map((sub, i) => {
-          const st = sub.status || 'running';
-          return html`<div key=${'sub:' + (sub.session_id || i)} class=${'ist-node st-' + st}>
+        ${childRows.map((sub, i) => {
+          const cid = sub.child_id || sub.session_id || ('sub-' + i);
+          const st = String(sub.status || sub.state || 'running').toLowerCase();
+          const active = CHILD_ACTIVE.indexOf(st) >= 0;
+          const retryable = st === 'failed' || st === 'cancelled';
+          const pillCls = 'itc-pill st-' + (st === 'done' ? 'ok' : (st === 'failed' || st === 'cancelled' || st === 'review') ? 'error' : 'running');
+          const files = sub.files_touched || sub.changed_files || [];
+          const checks = Array.isArray(sub.checks) ? sub.checks : [];
+          const cost = Number(sub.cost_usd || 0);
+          const lastStep = (Array.isArray(sub.steps) && sub.steps.length) ? sub.steps[sub.steps.length - 1] : null;
+          return html`<div key=${'sub:' + cid} class=${'ist-node st-' + st} data-child-id=${cid} data-status=${st} style="flex-wrap:wrap">
             <span class="ist-branch" aria-hidden="true">\u251C\u2500</span>
+            <span class="mono small-text">${cid}</span>
             <span class="tag">${sub.role || 'subagent'}</span>
-            <span class="mono small-text ellip grow">${sub.task || sub.session_id || ''}</span>
-            <span class=${'itc-pill st-' + (st === 'done' ? 'ok' : st === 'failed' ? 'error' : 'running')}>${st}</span>
-            ${sub.error ? html`<span class="muted small-text ellip">${sub.error}</span>` : null}
+            ${sub.model ? html`<span class="tag">${sub.model}</span>` : null}
+            <span class="small-text ellip grow">${sub.brief || sub.task || cid}</span>
+            ${files.length ? html`<span class="muted small-text">${files.length} ${es ? 'arch.' : 'file(s)'}</span>` : null}
+            ${checks.length ? html`<span class="muted small-text">${checks.filter((c) => c && c.ok).length}/${checks.length} ${es ? 'pruebas' : 'checks'}</span>` : null}
+            ${cost > 0 ? html`<span class="muted small-text">$${cost.toFixed(4)}</span>` : null}
+            <span class=${pillCls}>${childStatusLabel(st)}</span>
+            <button type="button" class="ghost small" onClick=${() => inspectChildDialog(sub)}>${es ? 'Inspeccionar' : 'Inspect'}</button>
+            ${active ? html`<button type="button" class="small danger" onClick=${() => cancelDaemon(cid)}>${es ? 'Cancelar' : 'Cancel'}</button>` : null}
+            ${retryable ? html`<button type="button" class="small" onClick=${() => retryChild(cid)}>${es ? 'Reintentar' : 'Retry'}</button>` : null}
+            ${lastStep && active ? html`<div class="muted small-text" style="flex-basis:100%;padding-left:20px">${lastStep.action}: ${lastStep.summary}</div>` : null}
+            ${sub.conflict ? html`<div class="note-box err small-text" style="flex-basis:100%;margin-top:2px">
+              ${(es ? 'Conflicto: ' : 'Conflict: ') + (sub.conflict.conflict_kind || '') + ' ' + (sub.conflict.recoverable_patch_path || sub.conflict.resolution_hint || '')}
+            </div>` : null}
+            ${sub.error ? html`<div class="muted small-text ellip" style="flex-basis:100%;padding-left:20px">${sub.error}</div>` : null}
+            ${sub.digest_preview && !sub.error ? html`<div class="muted small-text ellip" style="flex-basis:100%;padding-left:20px">${sub.digest_preview}</div>` : null}
           </div>`;
         })}
-        ${bgAgents.map((ag) => {
+        ${bgDaemons.map((ag) => {
           const st = ag.state || 'idle';
           const active = AGENT_ACTIVE.indexOf(st) >= 0;
           return html`<div key=${'ag:' + ag.session_id} class=${'ist-node st-' + st}>
@@ -799,12 +919,30 @@ function SubagentTree({ items, liveAgents }) {
 function LiveInlineActivity() {
   const j = job();
   const liveAgents = S.liveAgents || [];
-  if (!j && !liveAgents.length) return null;
+  useEffect(() => {
+    const es = RT.es;
+    if (!es || typeof es.addEventListener !== 'function') return undefined;
+    const kinds = ['subagent_start', 'subagent_step', 'subagent_finished', 'subagent_swap', 'subagent_conflict'];
+    const handlers = kinds.map((kind) => {
+      const fn = (e) => {
+        try { _foldLiveSubagentSse(kind, JSON.parse(e.data)); } catch (err) {}
+      };
+      es.addEventListener(kind, fn);
+      return [kind, fn];
+    });
+    return () => {
+      handlers.forEach(([kind, fn]) => {
+        try { es.removeEventListener(kind, fn); } catch (err) {}
+      });
+    };
+  }, [RT.es]);
+  const hasSseSubs = !!(S.ui && S.ui.liveSubagentEvents && Object.keys(S.ui.liveSubagentEvents).length);
+  if (!j && !liveAgents.length && !hasSseSubs) return null;
   const rText = (j && (j.reasoning_text || j.live_reasoning)) || '';
   const rMs = (j && j.reasoning_ms) || 0;
   const tl = (j && j.tool_timeline) || [];
   const subs = (j && j.subagents) || [];
-  if (!rText && !tl.length && !subs.length && !liveAgents.length) return null;
+  if (!rText && !tl.length && !subs.length && !liveAgents.length && !hasSseSubs) return null;
   return html`
     <div class="msg assistant live-inline-card" id="liveInlineCard">
       <div class="bubble">
@@ -1825,6 +1963,245 @@ function VoiceMic(props) {
               : (st.busy ? '\u2026' : '\uD83C\uDFA4 ' + PDC.t('gui.voice.dictate', null, 'Dictate'))}</button>`;
 }
 
+function _initPreflightGrants(pf) {
+  const grants = {};
+  (pf.grant_options || []).forEach((g) => {
+    if (g && g.key) grants[g.key] = !!(g.default_checked && !g.blocked);
+  });
+  return grants;
+}
+
+async function launchApprovedDelegation(pfState) {
+  if (!pfState || !pfState.preflight || pfState.launching) return;
+  const pf = pfState.preflight;
+  const grants = { ...(pfState.grants || {}) };
+  const s = S.status || {};
+  const effectiveMode = pfState.mode || S.mode;
+  const text = String(pfState.prompt || S.drafts[effectiveMode] || '').trim();
+  const targetProfile = pfState.profile || (S.ui.pendingProfile !== null ? S.ui.pendingProfile : (s.profile || ''));
+  const wireAttachments = (S.attachments || []).map(wireAttachmentItem);
+  const runMode = pf.execution_mode === 'auto' ? 'auto' : (MODES[effectiveMode] ? MODES[effectiveMode].run : 'auto');
+  const body = {
+    mode: runMode,
+    text: text,
+    prompt: text,
+    attachments: wireAttachments,
+    profile: targetProfile,
+    creative: !!S.creative,
+    delegation_plan_id: pf.plan_id,
+    approved_grants: grants,
+  };
+  (OPTS[effectiveMode] || []).forEach((d) => { body[d.k] = opt(effectiveMode, d.k); });
+  if (pf.verification_command && !body.verify) body.verify = pf.verification_command;
+  if (runMode === 'auto') {
+    body.plan_only = !!(pf.auto_apply && pf.auto_apply.plan_only);
+    body.apply = !body.plan_only;
+    body.force_auto = true;
+  }
+  if (S.pinned && S.pinned.length) {
+    body.pinned = S.pinned.map((p) => p.insert || p.label)
+      .filter(Boolean).map((item) => String(item).replace(/^@/, '').replace(/^"([\s\S]*)"$/, '$1'));
+  }
+
+  pfState.launching = true;
+  pfState.error = '';
+  emit();
+  const capturedScope = currentScope();
+  const capturedEpoch = RT.sessionEpoch;
+  const capturedRev = RT.composerRev;
+  try {
+    const pre = await securityPreflight(body);
+    if (!pre || !pre.send) {
+      pfState.launching = false;
+      emit();
+      return;
+    }
+    if (pre.choice === 'ack') body.acknowledge_secrets = true;
+    else if (pre.choice === 'redact') body.redact_secrets = true;
+
+    const endpoint = runMode === 'auto' ? '/api/auto' : '/api/chat';
+    const r = await startRun(body, endpoint);
+    if (r && r.ok) {
+      S.ui.delegationPreflight = null;
+      clearScopedDraft(capturedScope);
+      if (RT.sessionEpoch === capturedEpoch && RT.composerRev === capturedRev) {
+        S.drafts[effectiveMode] = '';
+        if (inputEl) inputEl.value = '';
+        S.attachments = [];
+        S.pinned = [];
+      }
+      stick.current = true;
+      emit();
+      refreshState();
+    } else {
+      pfState.launching = false;
+      pfState.error = (r && r.detail) || (PDC.lang === 'es' ? 'No se pudo iniciar la ejecucion.' : 'Could not launch delegation run.');
+      emit();
+    }
+  } catch (e) {
+    pfState.launching = false;
+    pfState.error = PDC.t('errors.connection_failed', null, 'Could not reach the server.');
+    emit();
+  }
+}
+
+async function submitComposer() {
+  const s = S.status || {};
+  const j = job();
+  const text = (S.drafts[S.mode] || '').trim();
+  if (handleSideCommand(text)) return;
+  if (j) {
+    const steerable = j.kind === 'task' && s.allow_steering;
+    if (steerable) await send();
+    else await queuePrompt();
+    return;
+  }
+  if (!text || !s.root || !s.has_index || S.mode === 'explain' || S.mode === 'how' || S.mode === 'new') {
+    await send();
+    return;
+  }
+  const targetProfile = S.ui.pendingProfile !== null ? S.ui.pendingProfile : (s.profile || '');
+  const verify = (OPTS[S.mode] || []).some((d) => d.k === 'verify') ? (opt(S.mode, 'verify') || '') : '';
+  const planOnly = S.mode === 'plan' || (S.mode === 'auto' && !!opt('auto', 'plan_only'));
+  try {
+    const pf = await PDC.api('/api/delegation/preflight', {
+      prompt: text,
+      mode: S.mode,
+      profile: targetProfile,
+      verify: verify,
+      plan_only: planOnly,
+      available_profiles: S.profile_availability || null,
+    });
+    if (!pf || !pf.ok || !pf.is_delegation) {
+      await send();
+      return;
+    }
+    const pfState = {
+      preflight: pf,
+      grants: _initPreflightGrants(pf),
+      prompt: S.drafts[S.mode] || text,
+      mode: S.mode,
+      profile: targetProfile,
+      launching: false,
+      error: '',
+    };
+    if (pf.valid && pf.prior_authority_sufficient && !pf.requires_confirmation) {
+      await launchApprovedDelegation(pfState);
+      return;
+    }
+    S.ui.delegationPreflight = pfState;
+    emit();
+  } catch (e) {
+    await send();
+  }
+}
+
+function RunPreflightCard() {
+  const pfState = S.ui && S.ui.delegationPreflight;
+  if (!pfState || !pfState.preflight) return null;
+  const pf = pfState.preflight;
+  const es = PDC.lang === 'es';
+  const parent = pf.parent || {};
+  const workers = Array.isArray(pf.workers) ? pf.workers : [];
+  const blockers = Array.isArray(pf.blockers) ? pf.blockers : [];
+  const hosted = pf.hosted_context_sharing || {};
+  const autoApply = pf.auto_apply || {};
+  const budgets = pf.budgets || {};
+  const grantOptions = Array.isArray(pf.grant_options) ? pf.grant_options : [];
+  const grants = pfState.grants || {};
+  const missingReqGrant = grantOptions.some((g) => g.required && !g.blocked && !grants[g.key]);
+  const blocked = !pf.valid || blockers.length > 0 || missingReqGrant || !!pfState.launching;
+
+  return html`
+    <div id="runPreflightCard" class="note-box" role="region"
+         aria-label=${es ? 'Preverificacion de ejecucion' : 'Run Preflight'}
+         style="margin-bottom:8px;padding:10px 12px">
+      <div class="row" style="margin-bottom:6px;gap:6px;align-items:center">
+        <b>${es ? 'Preverificacion de ejecucion' : 'Run Preflight'}</b>
+        <span class="tag">${pf.execution_mode === 'auto' ? 'Auto' : 'Task'}</span>
+        <span class="mono muted small-text grow">${pf.plan_id || ''}</span>
+        <button id="cancelPreflightBtn" type="button" class="ghost small"
+                disabled=${!!pfState.launching}
+                onClick=${() => { S.ui.delegationPreflight = null; emit(); }}>${es ? 'Cancelar' : 'Cancel'}</button>
+      </div>
+
+      <div class="small-text" style="margin-bottom:6px">
+        <b>${es ? 'Orquestador padre:' : 'Parent orchestrator:'}</b>
+        ${' '}${parent.profile_name || '(none)'}${parent.model_id ? ' (' + parent.model_id + ')' : ''}
+        <span class="tag" style="margin-left:4px">${parent.is_hosted ? (es ? 'alojado' : 'hosted') : 'local'}</span>
+      </div>
+
+      ${workers.length ? html`
+        <div class="small-text" style="margin-bottom:6px">
+          <b>${es ? 'Equipo de trabajadores:' : 'Worker roster:'}</b>
+          <ul class="agent-files" style="margin:4px 0 0">
+            ${workers.map((w) => {
+              const p = w.profile || {};
+              return html`<li key=${w.worker_id}>
+                <span class="mono">${w.worker_id}</span>
+                ${' · '}<span class="tag">${w.role}</span>
+                ${' · '}<b>${p.profile_name || '?'}</b> (${p.model_id || '?'})
+                ${' · '}<span class="tag">${p.is_hosted ? (es ? 'alojado' : 'hosted') : 'local'}</span>
+                ${p.thinking_effort ? html`<span class="tag">${es ? 'esfuerzo: ' : 'effort: '}${p.thinking_effort}</span>` : null}
+                ${w.role === 'verifier' ? html`<span class="tag">${w.independent_verification ? (es ? 'verificacion independiente' : 'independent') : (es ? 'misma familia' : 'same-family')}</span>` : null}
+                ${(w.depends_on && w.depends_on.length) ? html`<span class="muted"> [${es ? 'depende de: ' : 'after: '}${w.depends_on.join(', ')}]</span>` : null}
+              </li>`;
+            })}
+          </ul>
+        </div>` : null}
+
+      ${blockers.length ? html`
+        <div id="delegationBlockers" class="note-box err small-text" role="alert" style="margin-bottom:6px">
+          <b>${es ? 'Bloqueadores previos al lanzamiento:' : 'Pre-launch blockers:'}</b>
+          <ul class="agent-files" style="margin:4px 0 0">
+            ${blockers.map((b, i) => html`<li key=${i}><span class="mono">[${b.code}]</span> ${b.message}</li>`)}
+          </ul>
+        </div>` : null}
+
+      <div class="muted small-text" style="margin-bottom:6px">
+        <div>${hosted.summary || ''}</div>
+        <div>${autoApply.summary || ''}</div>
+        <div>
+          <b>${es ? 'Verificacion:' : 'Verification:'}</b> ${pf.verification_command || (es ? 'ninguna' : 'none')}
+          ${' · '}<b>${es ? 'Presupuestos:' : 'Budgets:'}</b>
+          ${budgets.max_cost_usd > 0 ? '$' + Number(budgets.max_cost_usd).toFixed(2) + ' cap · ' : ''}
+          ${budgets.max_tokens > 0 ? budgets.max_tokens + ' tok · ' : ''}
+          ${budgets.max_task_seconds || 900}s ${es ? 'activo' : 'active'} / ${budgets.max_wait_seconds || 1800}s ${es ? 'espera' : 'wait'}
+          ${budgets.max_steps ? ' · ' + budgets.max_steps + ' steps' : ''}
+        </div>
+      </div>
+
+      ${grantOptions.length ? html`
+        <div class="small-text" style="margin-bottom:8px;display:flex;flex-direction:column;gap:4px">
+          <b>${es ? 'Autorizacion consolidada solo para esta ejecucion:' : 'Consolidated run-only confirmation:'}</b>
+          ${grantOptions.map((g) => html`
+            <label key=${g.key} class="chk">
+              <input type="checkbox"
+                     checked=${!!grants[g.key]}
+                     disabled=${!!g.blocked || !!pfState.launching}
+                     onChange=${(e) => {
+                       pfState.grants = { ...grants, [g.key]: !!e.currentTarget.checked };
+                       emit();
+                     }} />
+              <span>${es ? (g.label_es || g.label) : (g.label_en || g.label)}${g.blocked ? (es ? ' (bloqueado por politica)' : ' (blocked by policy)') : ''}</span>
+            </label>`)}
+          <span class="muted">${es ? 'Se aplica solo al entorno aislado de esta ejecucion; la configuracion global no cambia.' : 'Applies strictly to this isolated run config; global settings stay unchanged.'}</span>
+        </div>` : null}
+
+      ${pfState.error ? html`<div class="note-box err small-text" style="margin-bottom:6px">${pfState.error}</div>` : null}
+
+      <div class="row" style="gap:8px;justify-content:flex-end">
+        <button id="approvePreflightBtn" type="button" class="small primary"
+                disabled=${blocked}
+                onClick=${() => launchApprovedDelegation(pfState)}>
+          ${pfState.launching
+            ? (es ? 'Iniciando\u2026' : 'Launching\u2026')
+            : (es ? 'Aprobar y ejecutar' : 'Approve & Run')}
+        </button>
+      </div>
+    </div>`;
+}
+
 function Composer() {
   const s = S.status, j = job(), m = MODES[S.mode] || MODES['auto-route'];
   const taRef = useRef(null);
@@ -2019,6 +2396,7 @@ function Composer() {
                   onClick=${() => { S.ui.autoAck = autoText; emit(); }}>${PDC.t('gui.mode_nudge.continue', null, 'Continue with Auto')}</button>
         </div>` : null)}
       <${RateLimitCard} />
+      <${RunPreflightCard} />
       <div id="modeBar">
         <button id="modePill" type="button" class=${'mode-pill' + (menuOpen ? ' open' : '')}
                 aria-haspopup="menu" aria-expanded=${menuOpen ? 'true' : 'false'}
@@ -2156,6 +2534,7 @@ function Composer() {
                 oninput=${(e) => {
                   histRef.current.index = -1;
                   S.drafts[S.mode] = e.target.value;
+                  if (S.ui && S.ui.delegationPreflight) S.ui.delegationPreflight = null;
                   writeDraft(e.target.value);       // F5 must not lose it
                   scheduleModeCheck(e.target.value);
                   requestContextSuggest(e.target.value, e.target.selectionStart);
@@ -2254,7 +2633,7 @@ function Composer() {
                     const curJob = job();
                     const curSteerable = !!(curJob && curJob.kind === 'task' && S.status && S.status.allow_steering);
                     if (curJob && !curSteerable) queuePrompt();
-                    else send();
+                    else submitComposer();
                   }
                 }} />
       <div id="composerBtns">
@@ -2317,7 +2696,7 @@ function Composer() {
           return html`<button id="sendBtn" class=${j ? 'danger' : 'primary'}
                   title=${sendTitle || null}
                   disabled=${!!(j && j.cancelled && !forceStopReady)}
-                  onClick=${() => { if (j) stop(forceStopReady); else send(); }}>
+                  onClick=${() => { if (j) stop(forceStopReady); else submitComposer(); }}>
             ${sendLabel}
           </button>`;
         })()}
@@ -2385,4 +2764,4 @@ function OptField(props) {
 }
 
 
-export { inputEl, stick, MAX_COMPOSE_TEXT_CHARS, MAX_GUI_BODY_BYTES, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, inferImageMime, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, confirmAiSummaries, QuestionCard, ReviewCard, HandoffButtons, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, clearPinned, openRulesDialog, Composer, OptField, looksLikeScratchpadEdit, askScratchpadProjectChoice, composeTextPreview, askTruncatedInputDecision, profileSupportsVision, wireAttachmentItem, estimateJsonBytes, hasRedactedPlaceholder, restoreRedactedQueueText };
+export { inputEl, stick, MAX_COMPOSE_TEXT_CHARS, MAX_GUI_BODY_BYTES, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, inferImageMime, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, confirmAiSummaries, QuestionCard, ReviewCard, HandoffButtons, SubagentTree, RunPreflightCard, submitComposer, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, clearPinned, openRulesDialog, Composer, OptField, looksLikeScratchpadEdit, askScratchpadProjectChoice, composeTextPreview, askTruncatedInputDecision, profileSupportsVision, wireAttachmentItem, estimateJsonBytes, hasRedactedPlaceholder, restoreRedactedQueueText };

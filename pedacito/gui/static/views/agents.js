@@ -319,6 +319,168 @@ function procsDialog() {
 
 
 const AGENT_ACTIVE = ['running', 'waiting_permission'];
+const CHILD_ACTIVE = ['queued', 'loading', 'running', 'waiting'];
+const CHILD_RETRYABLE = ['failed', 'cancelled'];
+const CHILD_TERMINAL = ['review', 'done', 'failed', 'cancelled'];
+
+function isChildAgent(a) {
+  return !!(a && (a.kind === 'subagent' || a.child_id));
+}
+
+function childStatusLabel(st) {
+  const s = String(st || 'running').toLowerCase();
+  const es = PDC.lang === 'es';
+  const map = es ? {
+    queued: 'en cola',
+    loading: 'cargando',
+    running: 'en curso',
+    waiting: 'en espera',
+    review: 'revision',
+    done: 'terminada',
+    failed: 'fallida',
+    cancelled: 'cancelada',
+  } : {
+    queued: 'queued',
+    loading: 'loading',
+    running: 'running',
+    waiting: 'waiting',
+    review: 'review',
+    done: 'done',
+    failed: 'failed',
+    cancelled: 'cancelled',
+  };
+  return map[s] || s;
+}
+
+function childStatusTagClass(st) {
+  const s = String(st || 'running').toLowerCase();
+  if (s === 'running' || s === 'done') return 'tag agent-' + s + (s === 'running' ? ' act' : '');
+  if (s === 'waiting' || s === 'loading' || s === 'review') return 'tag warn agent-' + s;
+  if (s === 'failed' || s === 'cancelled') return 'tag err agent-' + s;
+  return 'tag agent-' + s;
+}
+
+function inspectChildDialog(a, onRefresh) {
+  const cid = String((a && (a.child_id || a.session_id)) || '');
+  if (!cid) return;
+  const es = PDC.lang === 'es';
+  const fallback = es ? 'No se pudo inspeccionar el subagente.' : 'Could not inspect child agent.';
+  PDC.api('/api/agents/' + encodeURIComponent(cid)).then((j) => {
+    if (!j || !j.ok || !j.agent) {
+      PDC.toast((j && j.detail) || fallback, true);
+      return;
+    }
+    const ag = j.agent;
+    const turns = Array.isArray(j.turns) ? j.turns : [];
+    const st = String(ag.status || ag.state || 'running').toLowerCase();
+    const files = ag.files_touched || ag.changed_files || [];
+    const checks = Array.isArray(ag.checks) ? ag.checks : [];
+    const steps = Array.isArray(ag.steps) ? ag.steps : [];
+    const tok = (ag.tokens && ag.tokens.total) || ((ag.tokens_in || 0) + (ag.tokens_out || 0));
+    const cost = Number(ag.cost_usd || 0);
+    const body = h('div', { class: 'child-inspect-body' },
+      h('div', { class: 'row', style: 'gap:6px;margin-bottom:8px;flex-wrap:wrap' },
+        h('span', { class: 'mono', text: cid }),
+        h('span', { class: 'tag', text: ag.role || 'explore' }),
+        ag.model ? h('span', { class: 'tag', text: ag.model }) : null,
+        ag.profile ? h('span', { class: 'tag', text: ag.profile }) : null,
+        h('span', { class: 'tag', text: ag.is_hosted ? (es ? 'alojado' : 'hosted') : 'local' }),
+        h('span', { class: childStatusTagClass(st), text: childStatusLabel(st) })),
+      ag.brief ? h('div', { class: 'note-box small-text', style: 'margin-bottom:8px' },
+        h('b', { text: (es ? 'Encargo: ' : 'Brief: ') }),
+        ag.brief) : null,
+      ag.role === 'verifier' ? h('div', { class: 'muted small-text', style: 'margin-bottom:6px',
+        text: ag.independent_verification
+          ? (es ? 'Verificacion independiente entre familias.' : 'Independent cross-family verification.')
+          : (es ? 'No es verificacion independiente (misma familia o respaldo del padre).' : 'Not independent verification (same family or parent fallback).') }) : null,
+      h('div', { class: 'muted small-text', style: 'margin-bottom:8px',
+        text: (es ? 'Coste: $' : 'Cost: $') + cost.toFixed(4)
+          + ' \u00b7 ' + PDC.fmtInt(tok) + ' tokens'
+          + (ag.duration_s ? ' \u00b7 ' + Number(ag.duration_s).toFixed(1) + 's' : '')
+          + (ag.worktree_branch ? ' \u00b7 branch ' + ag.worktree_branch : '') }),
+      ag.swap ? h('div', { class: 'note-box small-text', style: 'margin-bottom:8px',
+        text: (es ? 'Cambio de modelo: ' : 'Model swap: ')
+          + (ag.swap.from_state || '?') + ' -> ' + (ag.swap.to_state || '?')
+          + (ag.swap.unloaded_model ? ' (' + ag.swap.unloaded_model + ' -> ' + (ag.swap.loaded_model || '-') + ')' : '')
+          + (ag.swap.kv_saved ? ' \u00b7 KV saved' : '')
+          + (ag.swap.kv_restored ? ' \u00b7 KV restored' : '') }) : null,
+      ag.conflict ? h('div', { class: 'note-box err small-text', style: 'margin-bottom:8px' },
+        h('b', { text: (es ? 'Conflicto (' : 'Conflict (') + (ag.conflict.conflict_kind || 'conflict') + '): ' }),
+        ag.conflict.resolution_hint || '',
+        ag.conflict.recoverable_patch_path ? h('div', { class: 'mono', style: 'margin-top:4px',
+          text: (es ? 'Parche recuperable: ' : 'Recoverable patch: ') + ag.conflict.recoverable_patch_path }) : null) : null,
+      ag.error ? h('div', { class: 'note-box err small-text', style: 'margin-bottom:8px', text: ag.error }) : null,
+      ag.digest_preview ? h('div', { class: 'note-box small-text', style: 'margin-bottom:8px;white-space:pre-wrap' },
+        h('b', { text: (es ? 'Resultado: ' : 'Result: ') }),
+        ag.digest_preview) : null,
+      files.length ? h('div', { style: 'margin-bottom:8px' },
+        h('div', { class: 'muted small-text', text: (es ? 'Archivos tocados (' : 'Touched files (') + files.length + ')' }),
+        h('ul', { class: 'agent-files' }, files.map((f) => h('li', { class: 'mono', text: f })))) : null,
+      checks.length ? h('div', { style: 'margin-bottom:8px' },
+        h('div', { class: 'muted small-text', text: es ? 'Verificaciones' : 'Checks' }),
+        h('ul', { class: 'agent-files' }, checks.map((c) => h('li', {
+          class: 'mono',
+          text: (c.ok ? '\u2713 ' : '\u2717 ') + (c.command || '') })))) : null,
+      steps.length ? h('div', { style: 'margin-bottom:8px' },
+        h('div', { class: 'muted small-text', text: es ? 'Pasos recientes' : 'Recent steps' }),
+        h('ul', { class: 'agent-files' }, steps.map((s) => h('li', {
+          class: 'mono',
+          text: '#' + (s.step_index || '?') + ' [' + (s.action || 'step') + '] ' + (s.summary || '') })))) : null,
+      turns.length ? h('div', { style: 'margin-bottom:8px' },
+        h('div', { class: 'muted small-text', text: es ? 'Historial de turnos' : 'Turn history' }),
+        h('ul', { class: 'agent-files' }, turns.map((t) => h('li', {
+          text: (t.role || 'user') + ': ' + String(t.content || '').slice(0, 240) })))) : null);
+    const buttons = [];
+    if (CHILD_ACTIVE.indexOf(st) >= 0) {
+      buttons.push({
+        label: es ? 'Cancelar hijo' : 'Cancel child',
+        danger: true,
+        onclick: () => {
+          PDC.api('/api/agents/' + encodeURIComponent(cid) + '/cancel', {}).then((res) => {
+            if (res && res.ok) PDC.toast(es ? 'Hijo cancelado.' : 'Child cancelled.');
+            else PDC.toast((res && res.detail) || fallback, true);
+            if (onRefresh) onRefresh();
+          });
+        },
+      });
+    }
+    if (CHILD_RETRYABLE.indexOf(st) >= 0) {
+      buttons.push({
+        label: es ? 'Reintentar' : 'Retry',
+        primary: true,
+        onclick: () => {
+          PDC.api('/api/agents/' + encodeURIComponent(cid) + '/retry', {}).then((res) => {
+            if (res && res.ok) PDC.toast(es ? 'Reintentando hijo.' : 'Retrying child.');
+            else PDC.toast((res && res.detail) || fallback, true);
+            if (onRefresh) onRefresh();
+          });
+        },
+      });
+    }
+    if (CHILD_TERMINAL.indexOf(st) >= 0) {
+      buttons.push({
+        label: es ? 'Continuar…' : 'Follow-up…',
+        onclick: () => {
+          PDC.prompt(
+            es ? 'Seguimiento para ' + cid : 'Follow-up for ' + cid,
+            '',
+            es ? 'Enviar' : 'Send',
+            es ? 'p. ej., revisa también las pruebas unitarias' : 'e.g. also check the edge cases in tests'
+          ).then((msg) => {
+            if (!msg) return;
+            PDC.api('/api/agents/' + encodeURIComponent(cid) + '/followup', { message: msg }).then((res) => {
+              if (res && res.ok) PDC.toast(es ? 'Seguimiento enviado.' : 'Follow-up started.');
+              else PDC.toast((res && res.detail) || fallback, true);
+              if (onRefresh) onRefresh();
+            });
+          });
+        },
+      });
+    }
+    buttons.push({ label: es ? 'Cerrar' : 'Close' });
+    PDC.modal((es ? 'Subagente ' : 'Child ') + cid, body, buttons, { wide: true });
+  }, () => PDC.toast(fallback, true));
+}
 
 
 // Pedacito-owned git worktrees of this project: diff, merge or cherry-pick back
@@ -489,11 +651,18 @@ function PopoutAgents() {
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
+  const es = PDC.lang === 'es';
   const rows = S.ui.popoutAgents || [];
+  const childRows = rows.filter(isChildAgent);
+  const hasActiveChild = childRows.some((a) => CHILD_ACTIVE.indexOf(String(a.status || a.state || '').toLowerCase()) >= 0);
   const enc = (sid) => encodeURIComponent(sid);
   const act = (sid, verb, payload, okText) => PDC.api('/api/agents/' + enc(sid) + '/' + verb, payload)
     .then((j) => { if (j && j.ok) PDC.toast(okText); else PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true); },
       () => PDC.toast(PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true));
+  const cancelAllChildren = () => PDC.api('/api/agents/cancel-all', {}).then((j) => {
+    if (j && j.ok) PDC.toast(es ? 'Hijos activos cancelados.' : 'Active children cancelled.');
+    else PDC.toast((j && j.detail) || (es ? 'No se pudo cancelar.' : 'Could not cancel active children.'), true);
+  });
   const showDiff = (a) => PDC.api('/api/agents/' + enc(a.session_id) + '/diff').then((j) => {
     if (!j || !j.ok) { PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true); return; }
     const files = j.changed_files || [];
@@ -509,10 +678,47 @@ function PopoutAgents() {
   return html`
     <div class="popout-head">
       <h2>${PDC.t('gui.agents.title', null, 'Agents')}</h2>
-      <span class="muted small-text">${rows.length ? rows.length + ' session(s)' : ''}</span>
+      <span class="muted small-text grow">${rows.length ? rows.length + ' session(s)' : ''}</span>
+      ${childRows.length ? html`<button class="small danger" disabled=${!hasActiveChild} onClick=${cancelAllChildren}>${es ? 'Cancelar todos' : 'Cancel all'}</button>` : null}
     </div>
     <div class="popout-body">
       ${!rows.length ? html`<div class="tip">${PDC.t('gui.agents.empty', null, 'No live sessions. Background runs appear here while they run; start one with --background.')}</div>` : rows.map((a) => {
+        if (isChildAgent(a)) {
+          const cid = a.child_id || a.session_id || '';
+          const st = String(a.status || a.state || 'running').toLowerCase();
+          const cActive = CHILD_ACTIVE.indexOf(st) >= 0;
+          const cRetry = CHILD_RETRYABLE.indexOf(st) >= 0;
+          const cTerm = CHILD_TERMINAL.indexOf(st) >= 0;
+          const files = a.files_touched || a.changed_files || [];
+          const checks = Array.isArray(a.checks) ? a.checks : [];
+          const cost = Number(a.cost_usd || 0);
+          return html`
+            <div key=${cid} class="note-box agent-card child-agent-card" data-child-id=${cid} data-status=${st}>
+              <div class="row">
+                <b class="ellip">${a.brief || a.task || PDC.t('gui.agents.no_task', null, '(no task yet)')}</b>
+                <span class="tag">${a.role || 'explore'}</span>
+                ${a.model ? html`<span class="tag">${a.model}</span>` : null}
+                <span class=${childStatusTagClass(st)}>${childStatusLabel(st)}</span>
+                <span class="grow"></span>
+              </div>
+              <div class="muted small-text">
+                <span class="mono">${cid}</span>
+                ${a.profile ? ' \u00b7 ' + a.profile : ''}
+                ${' \u00b7 ' + (a.is_hosted ? (es ? 'alojado' : 'hosted') : 'local')}
+                ${' \u00b7 $' + cost.toFixed(4)}
+                ${checks.length ? ' \u00b7 ' + checks.filter((c) => c && c.ok).length + '/' + checks.length + (es ? ' pruebas' : ' checks') : ''}
+              </div>
+              ${a.error ? html`<div class="note-box err">${a.error}</div>` : null}
+              ${a.digest_preview && !a.error ? html`<div class="small-text" style="margin-top:4px">${a.digest_preview}</div>` : null}
+              ${files.length ? html`<ul class="agent-files">${files.slice(0, 12).map((f) => html`<li key=${f}>${f}</li>`)}</ul>` : null}
+              <div class="agent-actions">
+                <button class="small" onClick=${() => inspectChildDialog(a)}>${es ? 'Inspeccionar' : 'Inspect'}</button>
+                <button class="small danger" disabled=${!cActive} onClick=${() => act(cid, 'cancel', {}, es ? 'Hijo cancelado.' : 'Child cancelled.')}>${es ? 'Cancelar' : 'Cancel'}</button>
+                <button class="small" disabled=${!cRetry} onClick=${() => act(cid, 'retry', {}, es ? 'Reintentando hijo.' : 'Retrying child.')}>${es ? 'Reintentar' : 'Retry'}</button>
+                <button class="small" disabled=${!cTerm} onClick=${() => PDC.prompt(es ? 'Seguimiento para ' + cid : 'Follow-up for ' + cid, '', es ? 'Enviar' : 'Send', '').then((msg) => { if (msg) act(cid, 'followup', { message: msg }, es ? 'Seguimiento enviado.' : 'Follow-up started.'); })}>${es ? 'Continuar' : 'Follow-up'}</button>
+              </div>
+            </div>`;
+        }
         const st = a.state || 'idle';
         const active = AGENT_ACTIVE.indexOf(st) >= 0;
         const prog = a.progress || {};
@@ -549,10 +755,28 @@ function PopoutAgents() {
 
 
 function agentsDialog() {
+  const es = PDC.lang === 'es';
   const list = h('div', { class: 'agent-list' });
-  const status = h('div', { class: 'muted small-text', style: 'margin-bottom:8px' });
+  const status = h('div', { class: 'muted small-text grow' });
+  const cancelAllBtn = h('button', {
+    id: 'cancelAllAgentsBtn',
+    class: 'small danger',
+    style: 'display:none',
+    text: es ? 'Cancelar todos' : 'Cancel all',
+    onclick: () => {
+      PDC.api('/api/agents/cancel-all', {}).then((j) => {
+        if (j && j.ok) {
+          PDC.toast(es ? 'Hijos activos cancelados.' : 'Active children cancelled.');
+          poll(true);
+        } else {
+          PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true);
+        }
+      }, () => PDC.toast(PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true));
+    },
+  });
+  const headBar = h('div', { class: 'row', style: 'margin-bottom:8px;align-items:center' }, status, cancelAllBtn);
   const wt = worktreesSection();
-  const body = h('div', {}, status, list, wt.el);
+  const body = h('div', {}, headBar, list, wt.el);
   let timer = null;
   let closed = false;
   let inFlight = false;
@@ -565,7 +789,7 @@ function agentsDialog() {
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
   };
   const enc = (sid) => encodeURIComponent(sid);
-  const act = (a, verb, payload, okText) => PDC.api('/api/agents/' + enc(a.session_id) + '/' + verb, payload)
+  const act = (a, verb, payload, okText) => PDC.api('/api/agents/' + enc(a.child_id || a.session_id) + '/' + verb, payload)
     .then((j) => {
       if (j && j.ok) { PDC.toast(okText); poll(true); }
       else PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true);
@@ -579,7 +803,68 @@ function agentsDialog() {
     PDC.modal(PDC.t('gui.agents.diff_modal', { id: a.session_id }, 'Diff of ' + a.session_id), h('div', {}, names, note, pre),
       [{ label: 'Close' }], { wide: true });
   };
+  const childCard = (a) => {
+    const cid = a.child_id || a.session_id || '';
+    const st = String(a.status || a.state || 'running').toLowerCase();
+    const active = CHILD_ACTIVE.indexOf(st) >= 0;
+    const retryable = CHILD_RETRYABLE.indexOf(st) >= 0;
+    const terminal = CHILD_TERMINAL.indexOf(st) >= 0;
+    const files = a.files_touched || a.changed_files || [];
+    const checks = Array.isArray(a.checks) ? a.checks : [];
+    const cost = Number(a.cost_usd || 0);
+    const tokens = (a.tokens && a.tokens.total) || ((a.tokens_in || 0) + (a.tokens_out || 0));
+    const title = a.brief || a.task || PDC.t('gui.agents.no_task', null, '(no task yet)');
+    return h('div', { class: 'note-box agent-card child-agent-card', 'data-child-id': cid, 'data-status': st },
+      h('div', { class: 'row' },
+        h('b', { class: 'ellip', text: title }),
+        h('span', { class: 'tag', text: a.role || 'explore' }),
+        a.model ? h('span', { class: 'tag', text: a.model }) : null,
+        h('span', { class: childStatusTagClass(st), text: childStatusLabel(st) }),
+        h('span', { class: 'grow' })),
+      h('div', { class: 'muted small-text' },
+        h('span', { class: 'mono', text: cid }),
+        a.profile ? ' \u00b7 ' + a.profile : '',
+        ' \u00b7 ' + (a.is_hosted ? (es ? 'alojado' : 'hosted') : 'local'),
+        ' \u00b7 ' + PDC.t('gui.agents.tokens', { count: PDC.fmtInt(tokens) }, PDC.fmtInt(tokens) + ' tokens'),
+        ' \u00b7 $' + cost.toFixed(4),
+        a.duration_s ? ' \u00b7 ' + Number(a.duration_s).toFixed(1) + 's' : ''),
+      a.swap ? h('div', { class: 'muted small-text', style: 'margin-top:3px',
+        text: (es ? 'Swap: ' : 'Swap: ') + (a.swap.from_state || '?') + ' -> ' + (a.swap.to_state || '?')
+          + (a.swap.loaded_model ? ' (' + a.swap.loaded_model + ')' : '') }) : null,
+      a.conflict ? h('div', { class: 'note-box err small-text', style: 'margin-top:4px',
+        text: (es ? 'Conflicto (' : 'Conflict (') + (a.conflict.conflict_kind || 'conflict') + '): '
+          + (a.conflict.resolution_hint || '')
+          + (a.conflict.recoverable_patch_path ? ' [' + a.conflict.recoverable_patch_path + ']' : '') }) : null,
+      a.error ? h('div', { class: 'note-box err', text: a.error }) : null,
+      a.digest_preview && !a.error ? h('div', { class: 'small-text', style: 'margin-top:4px', text: a.digest_preview }) : null,
+      checks.length ? h('div', { class: 'muted small-text', style: 'margin-top:4px',
+        text: (es ? 'Pruebas: ' : 'Checks: ') + checks.map((c) => (c.ok ? '\u2713 ' : '\u2717 ') + (c.command || '')).join(' · ') }) : null,
+      files.length ? h('div', { class: 'muted small-text', style: 'margin-top:4px',
+        text: PDC.t('gui.agents.changed', { count: files.length }, 'Changed files (' + files.length + ')') }) : null,
+      files.length ? h('ul', { class: 'agent-files' }, files.slice(0, 20).map((f) => h('li', { text: f })),
+        files.length > 20 ? h('li', { class: 'muted', text: PDC.t('gui.agents.more_files', { count: files.length - 20 }, '+' + (files.length - 20) + ' more') }) : null) : null,
+      h('div', { class: 'agent-actions' },
+        h('button', { class: 'small', text: es ? 'Inspeccionar' : 'Inspect',
+          onclick: () => inspectChildDialog(a, () => poll(true)) }),
+        h('button', { class: 'small danger', disabled: !active,
+          text: PDC.t('gui.agents.cancel', null, 'Cancel'),
+          onclick: () => act(a, 'cancel', {}, es ? 'Hijo cancelado.' : 'Child cancelled.') }),
+        h('button', { class: 'small', disabled: !retryable,
+          text: es ? 'Reintentar' : 'Retry',
+          onclick: () => act(a, 'retry', {}, es ? 'Reintentando hijo.' : 'Retrying child.') }),
+        h('button', { class: 'small', disabled: !terminal,
+          text: es ? 'Continuar' : 'Follow-up',
+          onclick: () => PDC.prompt(
+            es ? 'Seguimiento para ' + cid : 'Follow-up for ' + cid,
+            '',
+            es ? 'Enviar' : 'Send',
+            es ? 'p. ej., revisa también las pruebas' : 'e.g. also verify the edge cases'
+          ).then((msg) => {
+            if (msg) act(a, 'followup', { message: msg }, es ? 'Seguimiento enviado.' : 'Follow-up started.');
+          }) })));
+  };
   const card = (a) => {
+    if (isChildAgent(a)) return childCard(a);
     const st = a.state || 'idle';
     const active = AGENT_ACTIVE.indexOf(st) >= 0;
     const prog = a.progress || {};
@@ -632,8 +917,16 @@ function agentsDialog() {
   function paint(j) {
     if (closed) return;
     clear(list);
-    if (!j || !j.ok) { status.textContent = (j && j.detail) || ''; return; }
+    if (!j || !j.ok) { status.textContent = (j && j.detail) || ''; cancelAllBtn.style.display = 'none'; return; }
     const rows = j.agents || [];
+    const children = rows.filter(isChildAgent);
+    const activeChildren = children.filter((c) => CHILD_ACTIVE.indexOf(String(c.status || c.state || '').toLowerCase()) >= 0);
+    if (children.length) {
+      cancelAllBtn.style.display = '';
+      cancelAllBtn.disabled = !activeChildren.length;
+    } else {
+      cancelAllBtn.style.display = 'none';
+    }
     status.textContent = rows.length ? PDC.t('gui.agents.count', { count: rows.length }, rows.length + ' session(s)') : '';
     if (!rows.length) {
       list.appendChild(h('div', { class: 'tip', text: PDC.t('gui.agents.empty', null, 'No live sessions. Background runs appear here while they run; start one with --background.') }));
@@ -643,7 +936,7 @@ function agentsDialog() {
   }
   function poll(force) {
     if (closed) return;
-    if (!force && (inFlight || (typeof document !== 'undefined' && document.hidden))) return;
+    if (force !== true && (inFlight || (typeof document !== 'undefined' && document.hidden))) return;
     if (inFlight) return;
     inFlight = true;
     PDC.api('/api/agents').then((j) => {
@@ -658,8 +951,8 @@ function agentsDialog() {
   PDC.modal(PDC.t('gui.agents.title', null, 'Agents'), body, [{ label: 'Close' }], { wide: true, onClose: stop });
   poll(true);
   wt.refresh();
-  timer = setInterval(() => poll(), 3000);
+  timer = setInterval(poll, 3000);
 }
 
 
-export { _gb, _gbShort, _memText, _memCompact, HardwareBadge, serversDialog, procsDialog, AGENT_ACTIVE, agentsDialog, PopoutAgents };
+export { _gb, _gbShort, _memText, _memCompact, HardwareBadge, serversDialog, procsDialog, AGENT_ACTIVE, CHILD_ACTIVE, childStatusLabel, inspectChildDialog, agentsDialog, PopoutAgents };
