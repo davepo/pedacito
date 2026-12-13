@@ -501,10 +501,55 @@ def test_plan_js_telemetry_multimodel_summary():
                     reason="node not available on PATH")
 def test_js_node_syntax_check_edited_views():
     failures: list[str] = []
-    for rel in ("views/agents.js", "views/plan.js"):
+    for rel in ("app.js", "settings.js", "views/agents.js", "views/plan.js"):
         js_file = STATIC / rel
         proc = subprocess.run(["node", "--check", str(js_file)],
                               capture_output=True, text=True, encoding="utf-8")
         if proc.returncode != 0:
             failures.append(f"{rel}: {proc.stderr.strip()}")
     assert not failures, "\n".join(failures)
+
+
+def test_gguf_shard_path_matches_recipe_id_without_false_wrong_served_model():
+    """Real Phase A repro: llama-server / Lemonade returns a full multi-shard
+    GGUF path when requested by recipe ID; identity matching must accept the
+    same model+quant while still rejecting a different quant or model."""
+    from pedacito.llm import LLMClient
+
+    client = LLMClient(config_mod.Config(
+        base_url="http://127.0.0.1:8000/api/v1",
+        model="Qwen4-35B-A3B-GGUF-UD-IQ4_XS",
+        provider="lemonade",
+    ))
+    served_shard = (
+        "/mnt/secondary/models/hf_models/models--unsloth--Qwen4-35B-A3B-GGUF/"
+        "snapshots/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/UD-IQ4_XS/"
+        "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+    )
+    assert client._model_ids_match("Qwen4-35B-A3B-GGUF-UD-IQ4_XS", served_shard) is True
+    assert client._model_ids_match(served_shard, "Qwen4-35B-A3B-GGUF-UD-IQ4_XS") is True
+    # Different quantization on same base model MUST still be rejected (A3/LH6).
+    wrong_quant = (
+        "/mnt/secondary/models/hf_models/models--unsloth--Qwen4-35B-A3B-GGUF/"
+        "snapshots/abc/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
+    )
+    assert client._model_ids_match("Qwen4-35B-A3B-GGUF-UD-IQ4_XS", wrong_quant) is False
+    # Different model MUST still be rejected.
+    wrong_model = "/mnt/secondary/models/Qwopus3.5-9B-Coder-Q6_K.gguf"
+    assert client._model_ids_match("Qwen4-35B-A3B-GGUF-UD-IQ4_XS", wrong_model) is False
+    # Entry carrying model_path matches via _entry_names too.
+    entry = {"id": "Qwen4-35B-A3B-GGUF-UD-IQ4_XS", "model_path": served_shard}
+    assert client._model_ids_match("Qwen4-35B-A3B-GGUF-UD-IQ4_XS", served_shard, entry) is True
+
+
+def test_lite_poll_preserves_calibration_and_hosted_flags_in_settings_and_app():
+    """Real Phase A repro: /api/state?lite=1 omits `calibration` in favor of
+    `calibration_hash`. Neither app.js:applyStatus() nor
+    settings.js:syncSettingsFromState() may wipe `calibration` to `{}` (which
+    dropped `is_hosted` and re-enabled Calibrate on hosted DeepSeek/Qwen)."""
+    app_js = (STATIC / "app.js").read_text(encoding="utf-8")
+    settings_js = (STATIC / "settings.js").read_text(encoding="utf-8")
+    assert "if (s.calibration === undefined)" in app_js
+    assert "s.calibration = prev.calibration;" in app_js
+    assert "if (hasCalObj) X.data.calibration = cal;" in settings_js
+    assert "status.calibration_hash" in settings_js

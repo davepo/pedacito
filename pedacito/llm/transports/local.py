@@ -5,6 +5,7 @@ import base64
 import copy
 import hashlib
 import json
+import re
 import sys
 import threading
 import time
@@ -922,7 +923,8 @@ class _LocalTransportMixin:
             return []
         raw: list[str] = []
         for key in ("id", "key", "name", "model", "model_name", "display_name",
-                    "canonical_id", "canonical_model", "root", "alias"):
+                    "canonical_id", "canonical_model", "root", "alias",
+                    "model_path", "path"):
             val = entry.get(key)
             if val:
                 raw.append(str(val))
@@ -968,6 +970,43 @@ class _LocalTransportMixin:
                     return entry
         return None
 
+    @staticmethod
+    def _normalize_gguf_id(raw: str) -> str:
+        """Canonicalize a model ID or GGUF shard path for identity comparison.
+
+        llama-server / Lemonade / Strata often report the loaded GGUF file path
+        (e.g. ``/.../UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf``)
+        when requested by recipe/alias ID (``Qwen4-35B-A3B-GGUF-UD-IQ4_XS``).
+        Stripping directory components, ``.gguf``, multi-part shard suffixes
+        (``-00001-of-00002``), ``:latest``, and the redundant ``-gguf`` format
+        tag preserves exact model + quantization identity (so ``UD-IQ4_XS``
+        still mismatches ``Q8_0`` or another model).
+        """
+        s = str(raw or "").strip().lower()
+        if not s:
+            return ""
+        if s.startswith("models/"):
+            s = s[len("models/"):]
+        if s.endswith(":latest"):
+            s = s[:-len(":latest")]
+        # Only strip directory components when the string is a filesystem path
+        # (Windows drive, leading slash, or .gguf/.bin/.safetensors file path).
+        is_fs_path = (
+            s.endswith(".gguf")
+            or s.startswith("/")
+            or (len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\"))
+            or "\\" in s
+        )
+        if is_fs_path:
+            s = s.replace("\\", "/").rsplit("/", 1)[-1]
+        if s.endswith(".gguf"):
+            s = s[:-len(".gguf")]
+        # Multi-part GGUF shard suffix: -00001-of-00002
+        s = re.sub(r"[-_]\d{5}-of-\d{5}$", "", s)
+        # Normalize separators and drop standalone format marker "gguf"
+        tokens = [tok for tok in re.split(r"[^a-z0-9.]+", s) if tok and tok != "gguf"]
+        return "-".join(tokens)
+
     def _model_ids_match(self, a: str, b: str,
                          entry: dict | None = None) -> bool:
         """True when two model IDs refer to the same served model or alias."""
@@ -989,6 +1028,14 @@ class _LocalTransportMixin:
             return True
         if "@" not in nb and "@" in na and na.split("@", 1)[0] == nb:
             return True
+        # Match GGUF shard filesystem paths returned by llama-server / Lemonade
+        # against their logical recipe/alias ID while keeping quantization exact.
+        if (na.endswith(".gguf") or nb.endswith(".gguf")
+                or "/" in na or "/" in nb or "\\" in na or "\\" in nb):
+            ga = self._normalize_gguf_id(na)
+            gb = self._normalize_gguf_id(nb)
+            if ga and gb and ga == gb:
+                return True
         return False
 
     def _absorb_model_list(self, entries, source: str,

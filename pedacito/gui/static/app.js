@@ -1159,6 +1159,37 @@ function _hydrateScopeState(id, overrideDraft) {
 
 function applyStatus(s) {
   const prev = S.status;
+  // WP-9102 / Phase A fix: routine `/api/state?lite=1` polls omit static
+  // catalogs (`calibration`, `profile_catalog`, `persona_packs`) and send
+  // compact hashes instead. Preserve the last full catalogs on `S.status` so
+  // hosted badges, calibration states, and vision checks are never wiped to `{}`
+  // on the next lite poll; trigger one full refresh only if a hash changed.
+  let needFullForHash = false;
+  if (s && typeof s === 'object') {
+    if (s.calibration === undefined) {
+      if (prev && prev.calibration !== undefined) {
+        s.calibration = prev.calibration;
+        if (s.calibration_hash && prev.calibration_hash && s.calibration_hash !== prev.calibration_hash) {
+          needFullForHash = true;
+        }
+      } else if (s.calibration_hash) {
+        needFullForHash = true;
+      }
+    }
+    if (s.profile_catalog === undefined && prev && prev.profile_catalog !== undefined) {
+      s.profile_catalog = prev.profile_catalog;
+    }
+    if (s.persona_packs === undefined) {
+      if (prev && prev.persona_packs !== undefined) {
+        s.persona_packs = prev.persona_packs;
+        if (s.persona_packs_hash && prev.persona_packs_hash && s.persona_packs_hash !== prev.persona_packs_hash) {
+          needFullForHash = true;
+        }
+      } else if (s.persona_packs_hash) {
+        needFullForHash = true;
+      }
+    }
+  }
   if (prev && prev.job && s && s.job && prev.job.id === s.job.id && prev.job.cancelled) {
     if (!s.job.cancelled && prev.job._localCancelledAt && (Date.now() - prev.job._localCancelledAt) < 5000) {
       s.job.cancelled = true;
@@ -1337,6 +1368,13 @@ function applyStatus(s) {
   if (s.needs_setup && !ssGet('pedacito_setup_shown', '')) {
     ssSet('pedacito_setup_shown', '1');
     callSettings();
+  }
+  if (needFullForHash && !RT.catalogRefreshPending) {
+    RT.catalogRefreshPending = true;
+    setTimeout(() => {
+      RT.catalogRefreshPending = false;
+      refreshState({ full: true });
+    }, 0);
   }
   emit();
 }

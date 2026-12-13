@@ -108,11 +108,18 @@ import {
 
   PDC.syncSettingsFromState = function (status) {
     if (!X || !X.data || !X.body || !document.body.contains(X.body) || !status) return;
-    var cal = status.calibration || {};
-    var fingerprint = JSON.stringify(Object.keys(cal).sort().map(function (name) {
-      var item = cal[name] || {};
-      return [name, item.calibrated_at || '', Number(item.card_score || 0), !!item.calibrated_stale];
-    }));
+    // `/api/state?lite=1` omits `status.calibration` and sends `calibration_hash`
+    // instead. Never overwrite `X.data.calibration` with `{}` when the field is
+    // absent (doing so strips `is_hosted` from every hosted profile in Settings).
+    var hasCalObj = !!(status.calibration && typeof status.calibration === 'object'
+      && Object.keys(status.calibration).length);
+    var cal = hasCalObj ? status.calibration : (X.data.calibration || {});
+    var fingerprint = status.calibration_hash
+      ? 'h:' + String(status.calibration_hash)
+      : JSON.stringify(Object.keys(cal).sort().map(function (name) {
+          var item = cal[name] || {};
+          return [name, item.calibrated_at || '', Number(item.card_score || 0), !!item.calibrated_stale, !!item.is_hosted];
+        }));
     var job = status.job && status.job.kind === 'calibrate'
       ? String(status.job.id || '') + ':' + String(status.job.title || '') : '';
     var changed = liveCalFingerprint !== null && fingerprint !== liveCalFingerprint;
@@ -120,7 +127,7 @@ import {
     var jobChanged = job !== liveCalJob;
     liveCalFingerprint = fingerprint;
     liveCalJob = job;
-    X.data.calibration = cal;
+    if (hasCalObj) X.data.calibration = cal;
     if (hasDirtyEdits()) return;
     if (changed || finished) refreshSettingsSnapshot();
     else if (jobChanged) PDC.rerenderSettings();
