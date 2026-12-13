@@ -301,6 +301,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # the client) and the active run context for subprocess termination.
         self._cancel_event: threading.Event | None = None
         self._run_ctx = None
+        # WP-9107 / W010: True when `_cancel_task()` already printed the
+        # user-visible cancellation notice for the current run, so the runner's
+        # `on_done` does not add a second "stopped by user" line.
+        self._cancel_notice_emitted = False
         # Worker stream capture (TUI-03): active only while a task runs.
         self._stream_capture_active = False
         self._prev_stdout = None
@@ -1260,7 +1264,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         )
 
     def _permission_hook(self, info: dict) -> tuple[bool, str]:
-        if self._perm_cancel.is_set():
+        # WP-9107: a stale `_perm_cancel` left by a previously cancelled turn
+        # must not silently auto-deny a fresh main-thread escalation. Only
+        # honour it while a task is actually running (an in-flight cancel).
+        if self._perm_cancel.is_set() and getattr(self, "_task_running", False):
             return False, "Cancelled."
         category = str(info.get("category") or security.CAT_SHELL)
         label = security.CATEGORY_LABELS.get(category, category)
@@ -1709,10 +1716,21 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
 
         Headless/scripted: a deterministic blocking join, unchanged.
         """
+        # WP-9107: a mid-run worker-spawning slash command must not clobber the
+        # active task's thread/holder/cancel event. Refuse cleanly and keep the
+        # in-flight task running (its thread and cancel token stay untouched).
+        if self.interactive and getattr(self, "_task_running", False):
+            self._append(
+                "a task is already running; press Esc/Ctrl+C to cancel it, "
+                "or use /queue add ...", "system")
+            self._dirty = True
+            return {"result": None, "error": None, "telemetry": {},
+                    "done": True, "cancelled": False}
         holder: dict = {"result": None, "error": None, "telemetry": {},
                         "done": False, "cancelled": False}
         self._reset_tool_dedupe()
         self._perm_cancel.clear()
+        self._cancel_notice_emitted = False
         self._install_run_runtime()
         self._start_watcher()
         self._install_stream_capture()
@@ -1894,11 +1912,27 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._stream_phase = ""
         self._append("cancelling the running task (the session stays open)",
                      "system")
+        self._cancel_notice_emitted = True
         self._dirty = True
+
+    def _cancel_was_announced(self) -> bool:
+        """WP-9107 / W010: True when `_cancel_task()` already printed the
+        user-visible cancellation notice for the current run."""
+        return bool(getattr(self, "_cancel_notice_emitted", False))
+
+    def _emit_cancelled(self, text: str) -> None:
+        """Append one cancellation line per run: suppressed when `_cancel_task()`
+        already announced cancellation, so the user sees exactly one message."""
+        if self._cancel_was_announced():
+            return
+        self._append(text, "system")
 
     def _finish_task(self, holder: dict) -> None:
         """Main-thread finalizer: fold the worker's telemetry, stop the
         watcher, restore streams, then run the command's on_done hook."""
+        # WP-9107: a cancelled run must not leave `_perm_cancel` set, or the
+        # next Ask -> Task/Auto/Goal escalation silently auto-denies.
+        self._perm_cancel.clear()
         self._stream_status = ""
         self._stream_phase = ""
         self._poll_events(force=True)
@@ -2444,6 +2478,15 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # Restore the process-global broker first: it must never leak even if
         # a later terminal/listener teardown step raises.
         self._restore_permission_handler()
+        # WP-9107 / W010: a SIGTERM (KeyboardInterrupt) that lands while a task
+        # runs must still cancel the active worker and terminate its child
+        # subprocesses before the process goes away, so no worker keeps the tty.
+        if getattr(self, "_task_running", False):
+            try:
+                self._cancel_task()
+            except Exception:
+                pass
+        self._terminate_active_procs()
         # TUI-06: every exit path -- SIGTERM'd headless run included -- hands
         # the project's run.lock back before the process goes away.
         self._release_project_lock()
@@ -2734,6 +2777,21 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 continue
             self.handle_line(line)
             self._redraw(force=True)
+        # A session exited mid-task must not leave the worker holding the tty
+        # (same teardown as `_run_interactive`, WP-9107 / W010).
+        if self._task_running:
+            self._cancel_task()
+            thread = self._task_thread
+            if thread is not None:
+                try:
+                    # H5-41: /quit must not wait on a slow worker or probe.
+                    thread.join(timeout=0.2 if self._quitting else 1.0)
+                except Exception:
+                    pass
+            holder = self._task_holder or {}
+            holder.setdefault("done", True)
+            holder.setdefault("error", None)
+            self._finish_task(holder)
         return 0
 
     def _run_interactive(self) -> int:

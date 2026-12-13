@@ -31,6 +31,7 @@ from pedacito import workspace  # noqa: E402
 from pedacito.config import Config  # noqa: E402
 from pedacito.tui import TuiSession  # noqa: E402
 from pedacito.tui.session import _TuiSignalExit  # noqa: E402
+from pedacito.llm.errors import RunCancelledError  # noqa: E402
 
 
 class FakeClient:
@@ -500,3 +501,205 @@ def test_undo_force_flag_forwards_to_undo_last_run(tmp_path, monkeypatch):
         assert captured["force"] is False
     finally:
         session.close()
+
+
+# --------------------------------------------------------------------------- #
+# 7. Gate G regression: stale `_perm_cancel`, duplicate cancel message,
+#    screen-reader SIGINT wedge, and mid-run worker clobber.
+# --------------------------------------------------------------------------- #
+def test_finish_task_clears_stale_perm_cancel(tmp_path):
+    session = _session(tmp_path, interactive=True)
+    try:
+        session._perm_cancel.set()
+        session._finish_task({"result": None, "error": None, "telemetry": {},
+                              "done": True, "cancelled": True})
+        assert session._perm_cancel.is_set() is False
+    finally:
+        session.close()
+
+
+def test_stale_perm_cancel_does_not_auto_deny_idle_escalation(tmp_path, monkeypatch):
+    """Blocker 1: after a cancelled turn, an Ask -> Task/Auto/Goal escalation on
+    the idle main thread must prompt normally, never auto-deny as 'Cancelled.'"""
+    session = _session(tmp_path, interactive=True)
+    prompted = []
+    monkeypatch.setattr(session, "_await_tui_answer",
+                        lambda *a, **kw: prompted.append(True) or "y")
+    try:
+        session._perm_cancel.set()       # stale flag from a prior cancelled turn
+        session._task_running = False    # nothing running now
+        allowed, msg = session._permission_hook({
+            "category": security.CAT_MODE_ESCALATION, "detail": "edit it",
+            "key": "unified_chat_escalation", "project_root": str(tmp_path)})
+        assert allowed is True
+        assert msg != "Cancelled."
+        assert prompted, "escalation was auto-denied without prompting"
+    finally:
+        session.close()
+
+
+def test_cancelled_error_after_cancel_emits_exactly_one_message(tmp_path, monkeypatch):
+    """Blocker 2 (W010): cancelling a running task, then the runner finishing
+    with a real `RunCancelledError`, prints exactly ONE cancellation message."""
+    session = _session(tmp_path, interactive=True)
+    session._evict_servers = lambda: None
+    session._ensure_backend = lambda: (session.client, None, None)
+    session._refresh_warmup = lambda client: None
+    monkeypatch.setattr(
+        loop, "run_task",
+        lambda *a, **kw: (_ for _ in ()).throw(RunCancelledError("cancelled")))
+    try:
+        session.run_task("do a thing")
+        deadline = time.monotonic() + 3.0
+        while not session._task_running and time.monotonic() < deadline:
+            time.sleep(0.01)
+        session._cancel_task()
+        while session._task_running and time.monotonic() < deadline:
+            session._poll_task()
+        assert not session._task_running
+        msgs = [line for _k, line in session.transcript
+                if "cancelling" in line or "stopped by user" in line]
+        assert msgs == ["cancelling the running task (the session stays open)"], msgs
+    finally:
+        session.close()
+
+
+def test_run_in_worker_refuses_when_task_already_running(tmp_path):
+    """Blocker 4: a worker-spawning slash command mid-run refuses cleanly and
+    never clobbers the active task's thread/holder/cancel event."""
+    session = _session(tmp_path, interactive=True)
+    session._task_running = True
+    original_cancel = threading.Event()
+    session._cancel_event = original_cancel
+    fake_thread = threading.Thread(target=lambda: None)
+    session._task_thread = fake_thread
+    original_holder = {"result": None, "error": None, "telemetry": {},
+                       "done": False, "cancelled": False}
+    session._task_holder = original_holder
+    try:
+        holder = session._run_in_worker(lambda: "should not run")
+        assert holder.get("done") is True and holder.get("result") is None
+        assert session._task_thread is fake_thread
+        assert session._task_holder is original_holder
+        assert session._cancel_event is original_cancel
+        assert session._task_running is True
+        assert any("already running" in line for _k, line in session.transcript)
+    finally:
+        session.close()
+
+
+def test_screen_reader_readline_returns_promptly_on_sigint(tmp_path):
+    """Blocker 3a (unit): `_readline` in screen-reader mode returns promptly when
+    `_sigint_pending` is set instead of wedging in a PEP 475-retried read."""
+    master, slave = pty.openpty()
+    stdin = os.fdopen(slave, "r", encoding="utf-8", errors="replace")
+    session = TuiSession(tmp_path, _cfg(), client=FakeClient(), headless=False,
+                         screen_reader=True, stdin=stdin, stdout=io.StringIO())
+    try:
+        session._prepare_terminal()
+        result = {}
+        def reader():
+            result["line"] = session._readline()
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 2.0
+        while not session._input_lock.locked() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        session._sigint_pending = True
+        t.join(2.0)
+        assert not t.is_alive(), "screen-reader `_readline` wedged on SIGINT"
+        assert result.get("line") == ""
+    finally:
+        session.close()
+        stdin.close()
+        os.close(master)
+
+
+def test_screen_reader_perm_prompt_aborts_on_perm_cancel(tmp_path):
+    """Blocker 3b: Ctrl+C during a screen-reader permission prompt aborts it
+    immediately (the worker's cooked read observes `_perm_cancel`)."""
+    master, slave = pty.openpty()
+    stdin = os.fdopen(slave, "r", encoding="utf-8", errors="replace")
+    session = TuiSession(tmp_path, _cfg(), client=FakeClient(), headless=False,
+                         screen_reader=True, stdin=stdin, stdout=io.StringIO())
+    try:
+        session._prepare_terminal()
+        result = {}
+        def worker():
+            result["answer"] = session._read_answer_line()
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 2.0
+        while not session._input_lock.locked() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        session._cancel_task()          # the main loop's Ctrl+C response
+        t.join(2.0)
+        assert not t.is_alive(), "permission read wedged on Ctrl+C"
+        assert result.get("answer") == ""
+    finally:
+        session.close()
+        stdin.close()
+        os.close(master)
+
+
+def test_screen_reader_idle_double_sigint_exits_cleanly(tmp_path):
+    """Blocker 3a (real pty + real SIGINT): an idle double Ctrl+C exits the
+    screen-reader loop cleanly instead of being swallowed."""
+    master, slave = pty.openpty()
+    stdin = os.fdopen(slave, "r", encoding="utf-8", errors="replace")
+    session = TuiSession(tmp_path, _cfg(), client=FakeClient(), headless=False,
+                         screen_reader=True, stdin=stdin, stdout=io.StringIO())
+    try:
+        session._prepare_terminal()
+        assert signal.getsignal(signal.SIGINT) == session._signal_handler
+        done = threading.Event()
+        def run_loop():
+            try:
+                session._run_screen_reader()
+            finally:
+                done.set()
+        t = threading.Thread(target=run_loop, daemon=True)
+        t.start()
+        time.sleep(0.2)
+        os.kill(os.getpid(), signal.SIGINT)          # first press: hint
+        deadline = time.monotonic() + 3.0
+        while session._last_ctrl_c == 0.0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert session._last_ctrl_c > 0.0, "first SIGINT was not handled"
+        os.kill(os.getpid(), signal.SIGINT)          # second press: exit
+        assert done.wait(3.0), "idle double Ctrl+C did not exit cleanly"
+        t.join(3.0)
+        assert not t.is_alive()
+    finally:
+        session.close()
+        stdin.close()
+        os.close(master)
+
+
+def test_screen_reader_run_cancels_worker_on_exit(tmp_path):
+    """Blocker 3c: `_run_screen_reader` cancels an active worker when it exits."""
+    session = _session(tmp_path, interactive=True, screen_reader=True)
+    session._task_running = True
+    session._cancel_event = threading.Event()
+    session._task_thread = threading.Thread(target=lambda: None)
+    session._task_holder = {"result": None, "error": None, "telemetry": {},
+                            "done": False, "cancelled": False}
+    try:
+        session._quit = True
+        session._run_screen_reader()
+        assert session._cancel_event.is_set()
+        assert session._task_running is False
+    finally:
+        session.close()
+
+
+def test_close_cancels_active_worker_and_terminates_procs(tmp_path):
+    """Blocker 3c: `close()` cancels an active worker on the way out (SIGTERM)."""
+    session = _session(tmp_path, interactive=True)
+    session._task_running = True
+    session._cancel_event = threading.Event()
+    try:
+        session.close()
+        assert session._cancel_event.is_set()
+    finally:
+        pass

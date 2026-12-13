@@ -263,28 +263,91 @@ class InputMixin:
             stream = self.stdin
             if stream is None:
                 return None
-            readline = getattr(stream, "readline", None)
-            if callable(readline):
-                try:
-                    raw = readline()
-                except (EOFError, KeyboardInterrupt, OSError):
-                    return None
-            else:
-                try:
-                    raw = next(iter(stream))
-                except (StopIteration, TypeError):
-                    return None
-            if raw == "" or raw is None:
+            # WP-9107 / W010: a screen-reader cooked read must never wedge on
+            # PEP 475's EINTR retry — poll the fd and honour the signal/cancel
+            # flags between polls (idle double Ctrl+C exits, Ctrl+C during a
+            # permission prompt aborts it).
+            if getattr(self, "screen_reader", False) and getattr(self, "interactive", False):
+                return self._readline_screen_reader(stream)
+            return self._readline_from_stream(stream)
+
+    def _readline_from_stream(self, stream) -> str | None:
+        readline = getattr(stream, "readline", None)
+        if callable(readline):
+            try:
+                raw = readline()
+            except (EOFError, KeyboardInterrupt, OSError):
                 return None
-            text = str(raw).replace("\r\n", "\n").replace("\r", "\n")
-            parts = text.split("\n")
-            if parts and parts[-1] == "":
-                parts.pop()
-            if not parts:
+        else:
+            try:
+                raw = next(iter(stream))
+            except (StopIteration, TypeError):
+                return None
+        if raw == "" or raw is None:
+            return None
+        text = str(raw).replace("\r\n", "\n").replace("\r", "\n")
+        parts = text.split("\n")
+        if parts and parts[-1] == "":
+            parts.pop()
+        if not parts:
+            return ""
+        if len(parts) > 1:
+            self._line_pending = parts[1:]
+        return parts[0]
+
+    def _readline_screen_reader(self, stream) -> str | None:
+        """Cooked line read for screen-reader mode that never wedges on Ctrl+C.
+
+        `stdin.readline()` blocks inside a PEP 475-retried syscall after EINTR,
+        so a bare read swallows `SIGINT` until Enter. Instead poll `select` and
+        check the signal/cancel/quit flags between polls (W010).
+
+        Returns a full line (newline stripped), ``""`` when an interrupt or
+        cancel arrived (the caller then observes the flag), or None at EOF.
+        """
+        fd = None
+        try:
+            fd = stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            fd = None
+        if fd is None:
+            # StringIO / fake-TTY stdin: no real fd to poll, fall back.
+            return self._readline_from_stream(stream)
+        import select
+        buf = getattr(self, "_sr_buf", b"")
+        while True:
+            if getattr(self, "_sigint_pending", False):
                 return ""
-            if len(parts) > 1:
-                self._line_pending = parts[1:]
-            return parts[0]
+            cancel = getattr(self, "_perm_cancel", None)
+            if cancel is not None and cancel.is_set():
+                return ""
+            if getattr(self, "_quit", False) or getattr(self, "_closed", False):
+                return None
+            if b"\n" in buf:
+                raw, self._sr_buf = buf.split(b"\n", 1)
+                return self._sr_line(raw)
+            try:
+                ready, _w, _x = select.select([fd], [], [], 0.05)
+            except (OSError, ValueError):
+                return None
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except (KeyboardInterrupt, OSError):
+                return None
+            if not chunk:
+                if buf:
+                    raw, self._sr_buf = buf, b""
+                    return self._sr_line(raw)
+                return None
+            buf += chunk
+
+    def _sr_line(self, raw: bytes) -> str:
+        try:
+            return raw.decode("utf-8", "replace").rstrip("\r")
+        except Exception:
+            return str(raw)
 
     def _enter_raw_mode(self) -> None:
         """cbreak on POSIX; msvcrt needs no mode."""

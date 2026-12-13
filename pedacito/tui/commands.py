@@ -1352,8 +1352,7 @@ class CommandsMixin:
             cancelled = (isinstance(error, llm_mod.LLMError)
                          and getattr(error, "kind", "") == "cancelled")
             if isinstance(error, KeyboardInterrupt) or cancelled:
-                self._append("stopped by user (the session stays open)",
-                             "system")
+                self._emit_cancelled("stopped by user (the session stays open)")
             else:
                 self._append(f"ERROR: {error}", "error")
             self._redraw(force=True)
@@ -1410,8 +1409,7 @@ class CommandsMixin:
                 if not isinstance(error, KeyboardInterrupt) and not cancelled:
                     self._append(f"ERROR: {error}", "error")
                 elif cancelled:
-                    self._append("stopped by user (the session stays open)",
-                                 "system")
+                    self._emit_cancelled("stopped by user (the session stays open)")
             else:
                 answer = str(holder.get("result") or "").strip()
                 if not answer:
@@ -1498,8 +1496,7 @@ class CommandsMixin:
                     pass
                 elif isinstance(error, llm_mod.LLMError) \
                         and getattr(error, "kind", "") == "cancelled":
-                    self._append("stopped by user (the session stays open)",
-                                 "system")
+                    self._emit_cancelled("stopped by user (the session stays open)")
                 elif isinstance(error, llm_mod.LLMError):
                     self._append(f"ERROR: {error}", "error")
                 else:
@@ -1651,8 +1648,7 @@ class CommandsMixin:
                 if not isinstance(error, KeyboardInterrupt) and not cancelled:
                     self._append(f"ERROR: {error}", "error")
                 elif cancelled:
-                    self._append("stopped by user (the session stays open)",
-                                 "system")
+                    self._emit_cancelled("stopped by user (the session stays open)")
             else:
                 result = holder.get("result")
                 if isinstance(result, int):
@@ -1760,8 +1756,7 @@ class CommandsMixin:
                 cancelled = (isinstance(error, llm_mod.LLMError)
                              and getattr(error, "kind", "") == "cancelled")
                 if isinstance(error, KeyboardInterrupt) or cancelled:
-                    self._append("goal cancelled (the session stays open)",
-                                 "system")
+                    self._emit_cancelled("goal cancelled (the session stays open)")
                 else:
                     self._append(f"ERROR: {error}", "error")
             else:
@@ -1882,8 +1877,7 @@ class CommandsMixin:
                 if not isinstance(error, KeyboardInterrupt) and not cancelled:
                     self._append(f"ERROR: {error}", "error")
                 elif cancelled:
-                    self._append("stopped by user (the session stays open)",
-                                 "system")
+                    self._emit_cancelled("stopped by user (the session stays open)")
             else:
                 code = holder.get("result")
                 if code == 0:
@@ -2088,8 +2082,8 @@ class CommandsMixin:
                 cancelled = (isinstance(error, llm_mod.LLMError)
                              and getattr(error, "kind", "") == "cancelled")
                 if isinstance(error, KeyboardInterrupt) or cancelled:
-                    self._append("plan execute cancelled (the session stays "
-                                 "open)", "system")
+                    self._emit_cancelled(
+                        "plan execute cancelled (the session stays open)")
                 else:
                     self._append(f"ERROR: {error}", "error")
             else:
