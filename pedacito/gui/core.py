@@ -1406,6 +1406,11 @@ class State:
         # after `job_payload` empties so /api/state, the tab badge and the
         # hidden-tab notification still see "failed"/"cancelled"/"success".
         self.last_job_terminal_status = ""
+        # Active rate-limit countdown metadata (WP-9105 5C): the single source
+        # of truth the page hydrates RateLimitCard from on reload/tab switch.
+        # None while no hosted call is parked; set by `gui.jobs` when a call
+        # pauses (or waits in-place) and cleared on resume/complete/cancel.
+        self.rate_limit: dict | None = None
         self.updated_at = 0.0
         # Root of the last completed `new` job: /api/state carries it so a
         # page that missed the SSE job-end event still adopts the project.
@@ -4612,6 +4617,19 @@ class State:
 
     # --- snapshots for the browser ---------------------------------------------
 
+    def set_rate_limit(self, fields: dict | None) -> None:
+        """Store (or clear) the active rate-limit countdown metadata.
+
+        ``fields`` is the full ``{provider, reset_at, retry_after_s,
+        auto_resume, job_id, credential_id, hard_quota}`` record; ``None``
+        clears it (call resumed / completed / cancelled). Never raises."""
+        with self.lock:
+            self.rate_limit = dict(fields) if fields else None
+
+    def clear_rate_limit(self) -> None:
+        """Clear the active rate-limit countdown metadata (resume/Stop)."""
+        self.set_rate_limit(None)
+
     def snapshot(self) -> dict:
         self._ensure_threads_loaded()
         status = self.status()          # resolves the project-less theme first
@@ -4659,6 +4677,7 @@ class State:
         with self.lock:
             cfg, client, idx = self.cfg, self.client, self._idx
             root = self.root
+            rate_limit = self.rate_limit
         if cfg is None and root is None:
             # No project open: the topbar still offers every global profile,
             # the selected model, and the auto-route/thinking toggles.
@@ -4894,6 +4913,9 @@ class State:
                 # Live LLM heartbeat ({provider, model, phase, started} while
                 # a request is in flight, else {}): the pulsing indicator.
                 "llm_call": dict(self.llm_call),
+                # Active rate-limit countdown (WP-9105 5C): reload/tab-switch
+                # hydration for RateLimitCard. None while no call is parked.
+                "rate_limit": (dict(rate_limit) if rate_limit else None),
                 # The last completed New project: the page's fallback hook
                 # for adopting the workspace when the SSE end event was missed.
                 "new_project_root": self.new_project_root,

@@ -57,6 +57,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import fileio, workspace
 from .session_ctx import SessionContext, spawn_thread_with_context, use_session
+from .llm.errors import RateLimitPausedError
 
 logger = logging.getLogger(__name__)
 _DAEMON_BEST_EFFORT_ERRORS = (
@@ -246,6 +247,16 @@ class WorkspaceSession:
     rate_limit_provider: str = ""
     journal_wal_id: str = ""
     rate_limit_apply: bool = True
+    # WP-9105 5C (W041/W074): credential-slot identity and hard-quota flag for
+    # the paused call, and the in-place resume signal. A worker parked on a
+    # cooldown sets `_rate_limit_worker_parked` and waits on `_rate_limit_resume`;
+    # the cooldown watcher signals it (resume the pending call) instead of
+    # re-dispatching the whole top-level task via `_spawn_prompt`.
+    rate_limit_credential_id: str = ""
+    rate_limit_hard_quota: bool = False
+    _rate_limit_resume: threading.Event = field(
+        default_factory=threading.Event, repr=False, compare=False)
+    _rate_limit_worker_parked: bool = False
     changed_files: list[str] = field(default_factory=list)
     background: bool = False
     # WP-5104: the per-session webhook permission relay (None when the session
@@ -295,6 +306,8 @@ class WorkspaceSession:
             "rate_limit_provider": self.rate_limit_provider,
             "journal_wal_id": self.journal_wal_id,
             "rate_limit_apply": bool(self.rate_limit_apply),
+            "rate_limit_credential_id": self.rate_limit_credential_id,
+            "rate_limit_hard_quota": bool(self.rate_limit_hard_quota),
             "background": bool(self.background),
             # --- WP-5104 additive relay supervision field ------------------
             "relay_channels": self._relay_channel_names(),
@@ -1535,7 +1548,13 @@ class DaemonServer:
                      "auto_resume_rate_limits": enabled}
 
     def _cooldown_watch(self) -> None:
-        """Re-dispatch opted-in sessions after provider cooldown expiry."""
+        """Resume opted-in sessions after their provider cooldown expires.
+
+        W041: a session whose worker is still parked on the cooldown resumes
+        IN-PLACE (signal ``_rate_limit_resume``) so the pending call continues
+        without resubmitting the top-level task. Only a *restored* session (no
+        live worker -- e.g. after a daemon restart) falls back to
+        ``_spawn_prompt``."""
         while not self._cooldown_stop.wait(1.5):
             now = time.time()
             with self._lock:
@@ -1560,8 +1579,14 @@ class DaemonServer:
                     pass
                 with self._lock:
                     if ws.state == "idle" and not self._cooldown_stop.is_set():
-                        self._spawn_prompt(ws, ws.task, ws.rate_limit_apply,
-                                           pinned=getattr(ws, "pinned", None))
+                        if ws._rate_limit_worker_parked:
+                            # In-place resume: wake the parked worker. Never
+                            # re-dispatch the whole task.
+                            ws._rate_limit_resume.set()
+                        else:
+                            # Restored session (no live worker): re-dispatch.
+                            self._spawn_prompt(ws, ws.task, ws.rate_limit_apply,
+                                               pinned=getattr(ws, "pinned", None))
 
     def _on_bus_event(self, session_id: str, env: Any) -> None:
         """Mirror permission traffic and live run progress into the session."""
@@ -1632,6 +1657,80 @@ class DaemonServer:
             logger.debug("Could not dispatch daemon notification: %s", exc)
             pass
 
+    def _clear_run_grants(self, ws: WorkspaceSession) -> None:
+        """W074: revalidate permissions after a long pause (never raises).
+
+        Clears run-scoped (`allow_run`) grants and run-scoped external-write
+        grants so an admin-revoked permission is never revived from a stale
+        grant when the paused call resumes."""
+        broker = getattr(ws.ctx, "permission_broker", None)
+        clear = getattr(broker, "clear_run_grants", None)
+        if callable(clear):
+            try:
+                clear()
+            except Exception as exc:
+                logger.debug("Could not clear run grants after pause: %s", exc)
+
+    def _wait_rate_limit_resume(self, ws: WorkspaceSession, ctx: Any) -> bool:
+        """W041: park the worker in-place until the cooldown watcher wakes it.
+
+        Returns True when the resume was signalled (retry the pending call);
+        False when cancelled during the wakeup race (zero further requests)."""
+        while True:
+            if ctx.cancel_event.is_set():
+                with self._lock:
+                    ws._rate_limit_worker_parked = False
+                return False
+            if ws._rate_limit_resume.wait(timeout=0.25):
+                with self._lock:
+                    ws._rate_limit_worker_parked = False
+                ws._rate_limit_resume.clear()
+                return True
+
+    def _park_for_rate_limit(self, ws: WorkspaceSession, exc: RateLimitPausedError,
+                             task: str, apply_: bool) -> bool:
+        """Record a rate-limit pause and report whether to auto-resume in-place.
+
+        W041: stores the pause metadata + journal WAL, clears run-scoped
+        permission grants (W074), and marks the session parked. Returns True
+        when auto_resume is on (the worker waits in-place and retries the
+        pending call), False otherwise (the session stays parked for a manual
+        re-run -- never a top-level replay via `_spawn_prompt`)."""
+        ws.error = str(exc)
+        ws.rate_limit_provider = exc.provider
+        ws.rate_limit_reset_at = exc.reset_at or (time.time() + exc.retry_after_s)
+        ws.rate_limit_apply = bool(apply_)
+        ws.rate_limit_credential_id = str(getattr(exc, "credential_id", "") or "")
+        ws.rate_limit_hard_quota = bool(getattr(exc, "hard_quota", False))
+        ws.auto_resume_rate_limits = bool(
+            getattr(ws.ctx.cfg, "auto_resume_rate_limits", False))
+        # W074: revalidate permissions before the next protected operation --
+        # an admin-revoked run-scoped grant must never survive the pause.
+        self._clear_run_grants(ws)
+        # Publish the paused WAL and its id BEFORE flipping the state: observers
+        # (tests, `agents list`, the cooldown watcher) treat `paused_rate_limit`
+        # as the signal that both are already in place.
+        ws.journal_wal_id = ""
+        try:
+            from .journal import TaskJournal
+            journal = TaskJournal(
+                Path(ws.ctx.root or ws.project_root or Path.cwd()),
+                task or "rate-limited task", session_id=ws.session_id)
+            journal.record_pause(
+                str(exc), provider=exc.provider,
+                retry_after_s=exc.retry_after_s,
+                reset_at=ws.rate_limit_reset_at,
+                resume_payload={"task": task, "apply": bool(apply_)})
+            ws.journal_wal_id = journal.wal_id
+        except _DAEMON_BEST_EFFORT_ERRORS as exc2:
+            logger.debug("Could not record rate-limit pause: %s", exc2)
+            pass
+        with self._lock:
+            ws.state = "paused_rate_limit"
+            ws._rate_limit_worker_parked = bool(ws.auto_resume_rate_limits)
+            ws._rate_limit_resume.clear()
+        return ws.auto_resume_rate_limits
+
     def _prompt_worker(self, session_id: str, task: str,
                        apply_: bool, pinned: list[str] | None = None) -> None:
         ws = self.get_session(session_id)
@@ -1651,21 +1750,55 @@ class DaemonServer:
                 pass
         # WP-5403b: only a clean, non-cancelled settle may auto-drain the queue.
         drained_cleanly = False
+        result = None
         try:
             if bus is not None:
                 bus.emit("prompt_started", task=task[:4000], apply=bool(apply_),
                          pinned=list(pins))
-            with use_session(ctx):
-                if self._runner is not None:
-                    try:
-                        result = self._runner(ctx, task, apply_, pins)
-                    except TypeError:
-                        try:
-                            result = self._runner(ctx, task, apply_)
-                        except TypeError:
-                            result = self._runner(ctx, task)
-                else:
-                    result = None
+            # W041: run the runner inside a retry boundary so a rate-limit pause
+            # resumes IN-PLACE -- this same worker retries the pending call --
+            # instead of re-dispatching the whole top-level task via _spawn_prompt.
+            while True:
+                try:
+                    with use_session(ctx):
+                        if self._runner is not None:
+                            try:
+                                result = self._runner(ctx, task, apply_, pins)
+                            except TypeError:
+                                try:
+                                    result = self._runner(ctx, task, apply_)
+                                except TypeError:
+                                    result = self._runner(ctx, task)
+                        else:
+                            result = None
+                    break
+                except RateLimitPausedError as exc:
+                    auto_resume = self._park_for_rate_limit(ws, exc, task, apply_)
+                    if not auto_resume:
+                        # auto_resume off (or hard quota / budget): the session
+                        # stays parked for a manual re-run -- never replayed.
+                        ws.progress = {"phase": "paused", "step": 0, "max_steps": 0}
+                        if bus is not None:
+                            bus.emit("prompt_error", ok=False,
+                                     error=ws.error[:1000])
+                        return
+                    if self._wait_rate_limit_resume(ws, ctx):
+                        # W074: run-scoped grants were cleared when the pause was
+                        # recorded; this retry re-requests them against the
+                        # current policy (an admin revocation is never revived).
+                        with self._lock:
+                            ws.state = "running"
+                        continue
+                    # Cancelled during the wakeup race: zero further requests.
+                    # Clear the paused state so the cooldown watcher never
+                    # re-dispatches a session whose worker already gave up.
+                    ws.error = "cancelled during the rate-limit wait"
+                    with self._lock:
+                        ws.state = "idle"
+                    ws.progress = {"phase": "cancelled", "step": 0, "max_steps": 0}
+                    if bus is not None:
+                        bus.emit("prompt_error", ok=False, error=ws.error[:1000])
+                    return
             reply = ""
             changed: list[str] = []
             tokens: dict = {"prompt": 0, "completion": 0, "total": 0}
@@ -1699,40 +1832,7 @@ class DaemonServer:
             drained_cleanly = not ctx.cancel_event.is_set()
         except Exception as exc:
             ws.error = f"{type(exc).__name__}: {exc}"
-            from .llm.errors import RateLimitPausedError
-            if isinstance(exc, RateLimitPausedError):
-                ws.rate_limit_provider = exc.provider
-                ws.rate_limit_reset_at = exc.reset_at or (
-                    time.time() + exc.retry_after_s)
-                ws.rate_limit_apply = bool(apply_)
-                ws.auto_resume_rate_limits = bool(
-                    getattr(cfg, "auto_resume_rate_limits", False))
-                # Publish the paused WAL and its id BEFORE flipping the state:
-                # observers (tests, `agents list`, the cooldown watcher) treat
-                # `paused_rate_limit` as the signal that both are already in
-                # place, so setting it first exposes a half-written pause.
-                ws.journal_wal_id = ""
-                try:
-                    from .journal import TaskJournal
-                    journal = TaskJournal(
-                        Path(ctx.root or ws.project_root or Path.cwd()),
-                        task or "rate-limited task", session_id=ws.session_id)
-                    journal.record_pause(
-                        str(exc), provider=exc.provider,
-                        retry_after_s=exc.retry_after_s,
-                        reset_at=ws.rate_limit_reset_at,
-                        resume_payload={"task": task, "apply": bool(apply_)})
-                    ws.journal_wal_id = journal.wal_id
-                    # A pause is intentionally non-terminal and remains discoverable.
-                except _DAEMON_BEST_EFFORT_ERRORS as exc:
-                    logger.debug("Could not record rate-limit pause: %s", exc)
-                    pass
-                # The cooldown watcher claims sessions under `self._lock`, so
-                # publish the state the same way to keep the claim coherent.
-                with self._lock:
-                    ws.state = "paused_rate_limit"
-            else:
-                ws.state = "failed" if ws.background else "idle"
+            ws.state = "failed" if ws.background else "idle"
             ws.progress = {"phase": "failed", "step": 0, "max_steps": 0}
             if bus is not None:
                 bus.emit("prompt_error", ok=False, error=ws.error[:1000])

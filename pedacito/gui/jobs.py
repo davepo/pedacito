@@ -63,77 +63,51 @@ _PARKED_RATE_LIMITS_LOCK = threading.RLock()
 
 
 def cancel_parked_rate_limit(session_id: str) -> None:
-    """Drop a parked prompt and cancel its cooldown timer, if any."""
+    """Drop a parked prompt and clear its visible rate-limit countdown.
+
+    WP-9105 5C: the cooldown is NEVER replayed by re-running ``fn(job)``. This
+    hook only forgets the parked record (kept for callers that still invoke it
+    on Stop / session close) and clears the active countdown metadata so the
+    card disappears once the call is cancelled."""
     with _PARKED_RATE_LIMITS_LOCK:
         record = _PARKED_RATE_LIMITS.pop(str(session_id), None)
     if record and record.get("timer") is not None:
         record["timer"].cancel()
-
-
-def _arm_parked_rate_limit(session_id: str) -> None:
-    """Arm an opted-in, settled parked prompt exactly once."""
-    with _PARKED_RATE_LIMITS_LOCK:
-        record = _PARKED_RATE_LIMITS.get(str(session_id))
-        if record is None or not record["ready"] or record.get("timer") is not None:
-            return
-        state = record["state"]
-        with state.lock:
-            cfg = state.cfg
-            enabled = bool(getattr(cfg, "auto_resume_rate_limits", False))
-        if not enabled:
-            return
-        delay = max(0.0, record["reset_at"] - time.time())
-        timer = threading.Timer(
-            delay, _resume_parked_rate_limit,
-            args=(str(session_id), record))
-        timer.daemon = True
-        record["timer"] = timer
-        timer.start()
-
-
-def _resume_parked_rate_limit(session_id: str, record: dict) -> None:
-    """Claim and re-dispatch a due prompt only if its GUI session is unchanged."""
-    with _PARKED_RATE_LIMITS_LOCK:
-        if _PARKED_RATE_LIMITS.get(session_id) is not record:
-            return
-        _PARKED_RATE_LIMITS.pop(session_id, None)
-    state = record["state"]
-    if REGISTRY.get(session_id, create=False) is not state:
-        return
-    with state.lock:
-        cfg = state.cfg
-        job = state.job
-        valid = (
-            str(state.session_id) == session_id
-            and state.root == record["root"]
-            and bool(getattr(cfg, "auto_resume_rate_limits", False))
-            and not (job is not None and job.active)
-        )
-    if not valid:
-        return
-    resumed = spawn(record["kind"], record["title"], record["fn"],
-                    _target_state=state)
-    if resumed is not None:
-        state.bus.publish("rate_limit_resume", reset_at=record["reset_at"])
+    state = record.get("state") if record else None
+    if state is None:
+        try:
+            state = REGISTRY.get(session_id, create=False)
+        except Exception:
+            state = None
+    if state is not None:
+        clear = getattr(state, "clear_rate_limit", None)
+        if callable(clear):
+            try:
+                clear()
+            except Exception:
+                pass
 
 
 def set_auto_resume_rate_limits(target_state, enabled: bool) -> None:
-    """Update the active GUI config and arm/cancel its parked prompt."""
+    """Update the active GUI config (no top-level replay) and mirror the
+    opt-in into the live countdown metadata so the card's toggle stays honest
+    across a reload. The actual in-place wait lives in
+    ``LLMClient._execute_with_retry`` (5A); this surface never re-runs the
+    task."""
     with target_state.lock:
         cfg = target_state.cfg
         if cfg is not None:
             cfg.auto_resume_rate_limits = bool(enabled)
-        sid = str(getattr(target_state, "session_id", "") or "")
-    if enabled:
-        _arm_parked_rate_limit(sid)
-    else:
-        with _PARKED_RATE_LIMITS_LOCK:
-            record = _PARKED_RATE_LIMITS.get(sid)
-            timer = record.get("timer") if record else None
-            if record is not None:
-                record["timer"] = None
-        if timer is not None:
-            timer.cancel()
+        rl = target_state.rate_limit
+    if isinstance(rl, dict):
+        rl = dict(rl)
+        rl["auto_resume"] = bool(enabled)
+        setter = getattr(target_state, "set_rate_limit", None)
+        if callable(setter):
+            try:
+                setter(rl)
+            except Exception:
+                pass
 
 
 def _uninterruptible(fn, *args, **kwargs):
@@ -493,7 +467,6 @@ def spawn(kind: str, title: str, fn, *, echo=None,
 
     def worker():
         err = ""
-        parked_record = None
         # One run-scoped telemetry collector per job: every LLM call the job
         # makes folds into it (events.note_call), and the result cards read
         # the aggregate while the run is still open.
@@ -522,23 +495,31 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             except RateLimitPausedError as e:
                 err = str(e)
                 job.terminal_status = "blocked"
+                reset_at = e.reset_at or time.time() + e.retry_after_s
                 fields = {
                     "provider": e.provider,
                     "retry_after_s": e.retry_after_s,
-                    "reset_at": e.reset_at,
+                    "reset_at": reset_at,
                     "auto_resume": bool(getattr(run_cfg,
                                                 "auto_resume_rate_limits",
                                                 False)),
+                    "credential_id": str(getattr(e, "credential_id", "") or ""),
+                    "hard_quota": bool(getattr(e, "hard_quota", False)),
+                    "job_id": job.id,
                 }
-                reset_at = e.reset_at or time.time() + e.retry_after_s
-                with _PARKED_RATE_LIMITS_LOCK:
-                    parked_record = {
-                        "fn": fn, "kind": kind, "title": title,
-                        "session_id": sid, "reset_at": reset_at,
-                        "state": target_state, "root": root, "timer": None,
-                        "ready": False,
-                    }
-                    _PARKED_RATE_LIMITS[sid] = parked_record
+                # WP-9105 5C: NEVER replay fn(job) from the top. Authorized
+                # auto-resume already waits in-place inside
+                # LLMClient._execute_with_retry() (5A); reaching this handler
+                # means auto_resume is off / hard quota / budget exceeded, so
+                # the surface only parks: store the countdown metadata for
+                # /api/state & /api/snapshot (RateLimitCard survives reload /
+                # tab switch) and stop. No timer re-runs the task.
+                setter = getattr(target_state, "set_rate_limit", None)
+                if callable(setter):
+                    try:
+                        setter(fields)
+                    except (OSError, ValueError, RuntimeError, AttributeError):
+                        pass
                 reset_label = time.strftime("%H:%M:%S", time.localtime(reset_at))
                 if _owns_state(target_state, job):
                     target_state.add_message(
@@ -601,11 +582,14 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             if _owns_state(target_state, job):
                 _uninterruptible(_merge_client_usage, STATE.client, job.client)
                 _uninterruptible(STATE.end_job, job, err)
-            if parked_record is not None:
-                with _PARKED_RATE_LIMITS_LOCK:
-                    if _PARKED_RATE_LIMITS.get(sid) is parked_record:
-                        parked_record["ready"] = True
-                _arm_parked_rate_limit(sid)
+            # WP-9105 5C: clear the rate-limit countdown on any non-parked
+            # settle (resume / complete / cancel). A blocked run keeps it so
+            # the card stays visible for a manual re-run or an auto-resume
+            # toggle.
+            if job.terminal_status != "blocked":
+                clear = getattr(target_state, "clear_rate_limit", None)
+                if callable(clear):
+                    _uninterruptible(clear)
             # Auto-fire the next queued prompt ONLY when this run settled as a
             # clean success (WP-9103 item 7). A Stop (cancelled), a failed Auto,
             # a blocked or a partial run never auto-drains: the queued items stay
@@ -1560,6 +1544,28 @@ class _Feed:
                           f"{f.get('loaded', '?')} ({f.get('elapsed_s', 0)}s)")
         elif kind == "call":
             STATE.bus.publish("usage", usage=STATE.usage_snapshot())
+        elif kind == "rate_limit":
+            # Live in-place cooldown (5A): mirror the countdown into STATE so
+            # /api/state & /api/snapshot carry the same card a reload would
+            # rebuild, and forward the typed event to the page for the live
+            # tick. `phase == "waiting"` events arrive once per 0.25s slice.
+            fields = {
+                "provider": str(f.get("provider") or ""),
+                "reset_at": float(f.get("reset_at") or 0.0),
+                "retry_after_s": float(f.get("retry_after_s") or 0.0),
+                "auto_resume": bool(
+                    getattr(STATE.cfg, "auto_resume_rate_limits", False)),
+                "job_id": self.job.id,
+                "credential_id": str(f.get("credential_id") or ""),
+                "hard_quota": bool(f.get("hard_quota")),
+            }
+            setter = getattr(STATE, "set_rate_limit", None)
+            if callable(setter):
+                try:
+                    setter(fields)
+                except Exception:
+                    pass
+            STATE.bus.publish("rate_limit", **fields)
         elif kind == "complex_auto":
             self.activity(str(f.get("text") or
                               "Auto-enabled Complex scaffolding."))

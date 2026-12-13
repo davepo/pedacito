@@ -4,11 +4,32 @@
 from __future__ import annotations
 
 import sys
+import time
 from importlib import import_module
 from pathlib import Path
 
 from .common import *  # noqa: F401, F403
 from . import registry as _registry
+from ..llm.errors import RateLimitPausedError
+
+
+def _rate_limit_banner(e) -> str:
+    """A clear, actionable rate-limit pause message with the true reset time.
+
+    WP-9105 5C: surfaces (TUI/CLI) never replay the pending task after a
+    ``RateLimitPausedError``; this banner tells the user when the provider
+    resets and what to do (enable auto-resume, or re-run once the cooldown
+    expires)."""
+    provider = str(getattr(e, "provider", "") or "provider")
+    try:
+        reset_at = float(getattr(e, "reset_at", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        reset_at = 0.0
+    label = time.strftime("%H:%M:%S", time.localtime(reset_at)) if reset_at \
+        else "unknown"
+    return (f"Rate limited by {provider}: limits reset at {label}. "
+            "Enable auto-resume (auto_resume_rate_limits = true) to continue "
+            "automatically, or re-run the task after the cooldown.")
 
 _RUNTIME = None
 _RUNTIME_DEFAULTS = None
@@ -1677,6 +1698,15 @@ def _main(argv=None) -> int:
                       "`pedacito restore` undoes anything already written.",
                       file=sys.stderr)
                 return _finish(130, ok=False)
+            except RateLimitPausedError as e:
+                _cancel_client(locals_ref)
+                mirror.capture(getattr(agent, "_messages", None) or [])
+                if json_mode:
+                    run_summary.update(events_mod.end_run())
+                print(f"\n{_rate_limit_banner(e)}", file=sys.stderr)
+                elog.emit("exit", code=1)
+                _finish(1, ok=False)
+                raise
             except LLMError:
                 mirror.capture(getattr(agent, "_messages", None) or [])
                 if json_mode:
@@ -1889,6 +1919,14 @@ def _main(argv=None) -> int:
                 print("\n  [cancelled; the session is still open -- edits "
                       "already written can be undone with `pedacito restore`]",
                       file=sys.stderr)
+            except RateLimitPausedError as e:
+                # WP-9105 5C: surface the pause, never re-run the prompt. The
+                # interactive loop stays open so the user can re-run later.
+                try:
+                    locals_ref["client"].cancel()
+                except Exception:
+                    pass
+                print(f"\n{_rate_limit_banner(e)}", file=sys.stderr)
             except LLMError as e:
                 print(f"\nERROR: {e}", file=sys.stderr)
         _close_session_mirror(locals_ref)
@@ -1904,6 +1942,13 @@ def _main(argv=None) -> int:
             return 1
         return 0
 
+    except RateLimitPausedError as e:
+        print(f"\n{_rate_limit_banner(e)}", file=sys.stderr)
+        try:
+            workspace.log_event(_root(args), f"ERROR: {e}", "ERROR")
+        except Exception:
+            pass                       # no project root yet; nothing to log to
+        return 1
     except LLMError as e:
         print(f"\nERROR: {e}", file=sys.stderr)
         try:

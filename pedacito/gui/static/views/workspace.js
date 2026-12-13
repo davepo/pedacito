@@ -360,6 +360,21 @@ function refreshLiveAgents() {
   }, () => {});
 }
 
+function hydrateRateLimit(rl) {
+  if (!rl) { S.rateLimit = null; return; }
+  const resetAt = Number(rl.reset_at)
+    || (Date.now() / 1000 + Number(rl.retry_after_s || 0));
+  S.rateLimit = {
+    provider: String(rl.provider || ''),
+    reset_at: resetAt,
+    retry_after_s: Number(rl.retry_after_s) || 0,
+    auto_resume: !!rl.auto_resume,
+    jobId: Number(rl.job_id) || (S.status && S.status.job ? S.status.job.id : 0),
+    credential_id: String(rl.credential_id || ''),
+    hard_quota: !!rl.hard_quota,
+  };
+}
+
 function loadSnapshot() {
   installTabEpochApiGuard();
   installSseHealthListeners();
@@ -388,6 +403,7 @@ function loadSnapshot() {
     RT.lastReviewKey = status.review ? status.review.id + ':' + status.review.outcome : '';
     RT.lastFilesSig = status.files_sig || '';
     applyStatus(status);
+    hydrateRateLimit(status.rate_limit || null);
     if (RT.term) RT.term.reset(snap.term || '');
     else RT.pendingTermText = snap.term || '';
     connect(snap.seq || 0);
@@ -515,19 +531,20 @@ function connect(seq) {
   on('permission_decided', () => refreshState());
   on('queue_updated', () => refreshState());
   on('plan', () => loadPlan());
-  ['step', 'call', 'fold', 'verify', 'gate_error', 'rate_limit_pause', 'finish'].forEach((t) => on(t, (e) => {
+  ['step', 'call', 'fold', 'verify', 'gate_error', 'rate_limit', 'rate_limit_pause', 'finish'].forEach((t) => on(t, (e) => {
     if (PDC.traceEvent) PDC.traceEvent(t, e);
   }));
+  on('rate_limit', (e) => { hydrateRateLimit(e); emit(); });
   on('rate_limit_pause', (e) => {
-    const resetAt = Number(e.reset_at) || (Date.now() / 1000 + Number(e.retry_after_s || 0));
-    S.rateLimit = {
-      provider: String(e.provider || ''), reset_at: resetAt,
-      auto_resume: !!e.auto_resume, jobId: S.status && S.status.job ? S.status.job.id : 0,
-    };
+    hydrateRateLimit(e);
     emit();
   });
   on('rate_limit_resume', () => { S.rateLimit = null; emit(); });
-  ['status', 'review', 'review_done'].forEach((t) => on(t, () => refreshState()));
+  on('status', () => {
+    const p = refreshState();
+    if (p && p.then) p.then(() => { if (S.status) hydrateRateLimit(S.status.rate_limit || null); });
+  });
+  ['review', 'review_done'].forEach((t) => on(t, () => refreshState()));
   stream.addEventListener('resync', () => {
     if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     stream.close();

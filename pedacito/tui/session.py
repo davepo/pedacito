@@ -23,6 +23,7 @@ from .. import workspace
 from .. import agent as agent_mod
 from .. import config as config_mod
 from .. import llm as llm_mod
+from ..llm.errors import RateLimitPausedError
 from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _SWAP_ARROW, _as_float, _as_int, _isatty, _safe_glyph, _screen_size, _untrusted_text, enable_vt_mode, screen_reader_requested
 from .commands import CommandsMixin
 from .input import InputMixin, _fuzzy_subsequence_score
@@ -746,12 +747,29 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self.activity.append(f"[llm] Waiting for {label}...{tail}")
         elif kind == "rate_limit":
             provider = str(fields.get("provider") or "provider")
+            phase = str(fields.get("phase") or "")
             try:
-                wait = max(0.0, float(fields.get("retry_after_s") or 0.0))
+                reset_at = float(fields.get("reset_at") or 0.0)
             except (TypeError, ValueError):
-                wait = 0.0
-            self._stream_status = f"[rate limited by {provider}; retry in {wait:.0f}s]"
-            self.activity.append(self._stream_status)
+                reset_at = 0.0
+            try:
+                remaining = float(fields.get("remaining_s"))
+            except (TypeError, ValueError):
+                remaining = max(0.0, reset_at - time.time()) if reset_at else 0.0
+            if remaining <= 0:
+                try:
+                    remaining = max(0.0, float(fields.get("retry_after_s") or 0.0))
+                except (TypeError, ValueError):
+                    remaining = 0.0
+            reset_txt = ""
+            if reset_at:
+                reset_txt = (", resets " +
+                             time.strftime("%H:%M:%S", time.localtime(reset_at)))
+            self._stream_status = (
+                f"[rate limited by {provider} \u2014 resuming in "
+                f"{remaining:.0f}s; press Esc/Ctrl+C to cancel{reset_txt}]")
+            if phase != "waiting":
+                self.activity.append(self._stream_status)
             self._dirty = True
             return
         elif kind == "rate_limit_resume":
@@ -1542,6 +1560,12 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             except KeyboardInterrupt:
                 holder["cancelled"] = True
                 holder["error"] = KeyboardInterrupt()
+            except RateLimitPausedError as exc:
+                # WP-9105 5C: a hosted call handed its pause back to the
+                # surface (auto_resume off / hard quota / budget). Show the
+                # true reset time + an actionable hint; never re-run work().
+                holder["error"] = exc
+                self._show_rate_limit_pause(exc)
             except BaseException as exc:          # shown, never silently lost
                 holder["error"] = exc
             finally:
@@ -1595,6 +1619,36 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             pass
         self._run_ctx = ctx
         return session_ctx.use_session(ctx)
+
+    def _show_rate_limit_pause(self, exc) -> None:
+        """Surface a clear, actionable rate-limit pause (WP-9105 5C).
+
+        Called from the worker thread when ``RateLimitPausedError`` escapes the
+        run (auto_resume off / hard quota / budget). Appends the true reset
+        time + a hint to the activity pane (the same list the ``rate_limit``
+        event handler already writes from the worker), never raises."""
+        try:
+            provider = str(getattr(exc, "provider", "") or "provider")
+            try:
+                reset_at = float(getattr(exc, "reset_at", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                reset_at = 0.0
+            label = (time.strftime("%H:%M:%S", time.localtime(reset_at))
+                     if reset_at else "unknown")
+            auto_resume = bool(getattr(self.cfg, "auto_resume_rate_limits", False))
+            hint = (
+                "auto-resume is on; the task will continue once the provider "
+                "cooldown expires"
+                if auto_resume
+                else "enable auto-resume (auto_resume_rate_limits = true) or "
+                     "re-run the task to continue")
+            msg = (f"Rate limited by {provider}: limits reset at {label}; the "
+                   f"task is paused. {hint}.")
+            self.activity.append(msg)
+            self._stream_status = f"[rate limited by {provider}; paused]"
+            self._dirty = True
+        except Exception:
+            pass
 
     # --- stream capture (TUI-03) ------------------------------------------
     def _install_stream_capture(self) -> None:
