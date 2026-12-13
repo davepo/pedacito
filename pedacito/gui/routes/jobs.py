@@ -489,15 +489,17 @@ def _update_cancel(q, body=None):
     return 200, {"ok": True, "cancelling": True}
 
 def _restart_argv() -> list[str]:
-    """The same GUI on the same port, project and profile."""
+    """The same GUI on the same port, project, profile and browser."""
     args = _RUN_ARGS
     argv = [sys.executable, "-m", "pedacito", "gui", "--port", str(args.port)]
-    if not args.open_browser:
+    if not getattr(args, "open_browser", True):
         argv.append("--no-open")
-    if args.project:
+    if getattr(args, "browser", None):
+        argv += ["--browser", str(args.browser)]
+    if getattr(args, "profile", None):
+        argv += ["--profile", str(args.profile)]
+    if getattr(args, "project", None):
         argv.append(str(args.project))
-        if args.profile:
-            argv += ["--profile", str(args.profile)]
     return argv
 
 def _close_for_restart() -> None:
@@ -536,20 +538,18 @@ def _restart_process(argv: list[str], ready=None, outcome=None) -> dict:
         return result
     time.sleep(0.5)          # let the HTTP answer reach the page first
     if os.name == "nt":
+        result.update(ok=True, detail="")
+        if ready is not None:
+            ready.set()
+            time.sleep(0.2)      # let the route's answer flush first
+        _close_for_restart()
         try:
             subprocess.Popen(argv)
         except OSError as exc:
             result.update(ok=False,
                           detail="Could not start the restarted Pedacito: "
                                  f"{type(exc).__name__}: {str(exc)[:200]}")
-            if ready is not None:
-                ready.set()
             return result
-        result.update(ok=True, detail="")
-        if ready is not None:
-            ready.set()
-            time.sleep(0.2)      # let the route's answer flush first
-        _close_for_restart()
         os._exit(0)
         return result
     if ready is not None:

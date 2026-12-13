@@ -909,10 +909,14 @@ def _cmd_deps(args) -> int:
             print(f"ERROR: unknown extra {extra!r}; extras: "
                   f"{', '.join(deps_mod.EXTRAS)}", file=sys.stderr)
             return 2
+        stream_cb = None if want_json else (
+            lambda line: print(line.rstrip("\r\n"), flush=True)
+        )
         result = deps_mod.install_extra(
             extra, confirm=bool(getattr(args, "yes", False)),
             dry_run=bool(getattr(args, "dry_run", False)),
-            timeout_s=int(getattr(args, "timeout", 300) or 300))
+            timeout_s=int(getattr(args, "timeout", 300) or 300),
+            on_line=stream_cb)
         if want_json:
             print(_json.dumps(result))
             return 0 if result.get("ok") else int(result.get("returncode", 1) or 1)
@@ -926,9 +930,15 @@ def _cmd_deps(args) -> int:
             return 0
         elif result.get("ok"):
             print(f"Installed '{extra}' (exit 0).")
+            if result.get("post_install_notice"):
+                print(result["post_install_notice"])
             return 0
         print(f"Install of '{extra}' failed (exit "
               f"{result.get('returncode', 1)}).", file=sys.stderr)
+        output = (result.get("output") or "").strip()
+        if output:
+            tail = "\n".join(output.splitlines()[-30:])
+            print(tail, file=sys.stderr)
         return int(result.get("returncode", 1) or 1)
 
     statuses = deps_mod.all_extras_status()
