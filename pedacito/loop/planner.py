@@ -1235,6 +1235,36 @@ def hybrid_active(cfg) -> bool:
             and model != str(getattr(cfg, "model", "") or "").strip())
 
 
+def _evict_before_architect(cfg, editor, arch_cfg) -> None:
+    """Unload the outgoing editor model BEFORE the architect loads (Hybrid
+    Stage 1 ordering, LH2 / W096). Same-server: verified unload of the editor;
+    cross-server: ``evict_other_local_servers`` when both endpoints are local
+    and ``auto_evict_servers`` is on. Never raises, so a dead eviction never
+    turns into a failed run."""
+    from .. import servers as servers_mod
+    from ..llm.diagnostics import verified_unload_model
+    try:
+        if not getattr(cfg, "auto_evict_servers", True):
+            return
+        editor_cfg = getattr(editor, "cfg", None)
+        if editor_cfg is None:
+            return
+        editor_url = servers_mod.normalize_url(
+            str(getattr(editor_cfg, "base_url", "") or ""))
+        arch_url = servers_mod.normalize_url(
+            str(getattr(arch_cfg, "base_url", "") or ""))
+        if not (servers_mod.is_local_url(editor_url)
+                and servers_mod.is_local_url(arch_url)):
+            return
+        if editor_url == arch_url:
+            # Same server: the architect replaces the editor's resident model.
+            verified_unload_model(editor, reason="model_swap")
+        else:
+            servers_mod.evict_other_local_servers(arch_url, cfg)
+    except Exception:
+        pass
+
+
 def _architect_client(cfg, editor):
     """The cached Stage-1 architect client for (architect_provider,
     architect_model). Unreachable servers cache None and warn once, exactly
@@ -1255,6 +1285,10 @@ def _architect_client(cfg, editor):
         return None
     from ..llm import LLMClient
     try:
+        # Hybrid Stage 1 ordering (LH2 / W096): unload/evict the outgoing
+        # editor model BEFORE the architect's warmup loads its weights, never
+        # after (which would warm up against a still-resident editor).
+        _evict_before_architect(cfg, editor, new_cfg)
         client = LLMClient(new_cfg)
         client.check(warn=False)
         client.warmup()
@@ -1317,8 +1351,8 @@ def _hybrid_stage1(root, cfg, client, agent, idx, task):
     if capture is not None:
         arch = capture.wrap(arch)
     acfg = arch.cfg
-    _svc._hybrid_evict(cfg, str(getattr(cfg, "base_url", "") or ""),
-                  str(getattr(acfg, "base_url", "") or ""))
+    # The editor->architect handoff already ran inside `_architect_client`
+    # (BEFORE warmup); nothing to evict here anymore.
     label = f"Hybrid Stage 1 (Architect): {acfg.model}"
     print(f"\n[{label}]", file=sys.stderr)
     workspace.log_event(root, label)

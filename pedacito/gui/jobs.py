@@ -2598,6 +2598,16 @@ def check_model(job: Job):
         str(getattr(p.cfg, "base_url", "") or ""),
     )
 
+    # LH2: a model check probes residency (warmup / generation), so it must
+    # hold the cross-process GPU lease for the probe's duration.
+    from .. import leases as leases_mod
+    sess = session_ctx.current_session()
+    sid = sess.session_id if sess is not None else "gui-default"
+    lease = leases_mod.default_lease_manager().acquire(
+        sid, p.cfg.base_url, p.cfg.model, cfg=p.cfg,
+        priority=leases_mod.LeasePriority.NORMAL,
+        cancel_event=job.cancel_event)
+
     try:
         if callable(getattr(client, "check_readiness", None)):
             report = client.check_readiness(probe_generation=True, force=True)
@@ -2701,6 +2711,8 @@ def check_model(job: Job):
                     STATE.model_ok = False
                     STATE.model_status = f"model check failed: {err_line}"
         raise
+    finally:
+        lease.release()
 
     if job.cancel_event.is_set():
         raise CancelledError("Stopped by user")
@@ -2840,7 +2852,6 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
     marks each profile done."""
     from .. import config as config_mod
     from .. import imagegen
-    from .. import llm as llm_mod
     from .. import modelcard, roles
     quick = str(opts.get("mode") or "quick") != "full"
     recalibrate = bool(opts.get("recalibrate"))
@@ -2920,11 +2931,20 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
             with STATE.lock:
                 job.client = client
             from .. import leases as leases_mod
+            from ..llm.diagnostics import verified_unload_model
             lease = leases_mod.default_lease_manager().acquire(
                 "gui-calibrate", cfg.base_url, cfg.model, cfg=cfg,
                 exclusive=True, priority=leases_mod.LeasePriority.EXCLUSIVE,
                 timeout_s=0.0, cancel_event=job.cancel_event)
             try:
+                # Under the pool reservation, evict conflicting idle weights on
+                # OTHER local servers BEFORE warmup (never evict before
+                # acquiring the lease).
+                try:
+                    from .. import servers as servers_mod
+                    servers_mod.evict_other_local_servers(cfg.base_url, cfg)
+                except Exception:
+                    pass
                 client.check(warn=False)
                 client.warmup()
                 card = modelcard.calibrate(client, cfg, verbose=True,
@@ -2945,10 +2965,27 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                     f"{str(exc).splitlines()[0][:240]} \u2014 skipping and "
                     "continuing.", kind="error")
             finally:
-                lease.release()
-                llm_mod.unload_model(client)
+                # Owner-authorized handoff: unload (verified + readiness-
+                # invalidated) while STILL holding the exclusive lease, then
+                # release. The exclusive lease never self-vetoes; releasing
+                # first would race a sibling acquisition against the unload.
+                try:
+                    verified_unload_model(client, reason="unload",
+                                          cancel_event=job.cancel_event)
+                finally:
+                    lease.release()
     except (CancelledError, KeyboardInterrupt):
         pass                    # spawn's handler reports the stop
+    # Reload the freshly saved calibration into the shared project config so
+    # the next job resolves the new card in place — no restart required.
+    if done:
+        try:
+            with STATE.lock:
+                active_cfg = STATE.cfg
+            if active_cfg is not None:
+                modelcard.apply(active_cfg)
+        except Exception:
+            pass
     fail_note = (f" ({len(failed)} failed: {', '.join(failed)})"
                  if failed else "")
     STATE.add_message(
@@ -3583,14 +3620,16 @@ def run_task(job: Job, opts: dict) -> None:
         return
     _record_resolved_route(cfg, "task")
 
-    _evict_other_servers(cfg)
     sess = session_ctx.current_session()
     sid = sess.session_id if sess is not None else "gui-default"
     from .. import leases as leases_mod
+    # LH2: reserve the cross-process GPU lease BEFORE any eviction — never
+    # evict before acquiring, or a sibling process can steal the GPU mid-race.
     lease = leases_mod.default_lease_manager().acquire(
         sid, cfg.base_url, cfg.model, cfg=cfg,
         priority=leases_mod.LeasePriority.NORMAL,
         cancel_event=job.cancel_event)
+    _evict_other_servers(cfg)
     saved_steps = cfg.max_steps
     saved_creative = cfg.creative_mode
     saved_hybrid = (cfg.hybrid_routing, cfg.architect_provider,
@@ -3763,8 +3802,17 @@ def run_explain(job: Job, opts: dict) -> None:
         _attach_conversation_context(
             p.cfg, root=p.root, current_turn_id=current_turn_id,
             purpose="prompt", client=p.client, opts=opts)
+    from .. import leases as leases_mod
+    sess = session_ctx.current_session()
+    sid = sess.session_id if sess is not None else "gui-default"
+    # LH2: reserve the cross-process GPU lease BEFORE any eviction — a sibling
+    # process must never steal the GPU between an eviction and this answer.
+    lease = leases_mod.default_lease_manager().acquire(
+        sid, p.cfg.base_url, p.cfg.model, cfg=p.cfg,
+        priority=leases_mod.LeasePriority.NORMAL,
+        cancel_event=job.cancel_event)
     _evict_other_servers(p.cfg)
-    with session(p, job, interactive=False, lock=False) as feed:
+    with session(p, job, interactive=False, lock=False) as feed, lease:
         p.client.warmup()
         if p.agent is not None:
             answer = explain_mod.answer(
@@ -3975,6 +4023,16 @@ def run_auto(job: Job, opts: dict) -> None:
         _record_resolved_route(cfg, "auto")
     else:
         _record_resolved_route(cfg, "plan")
+    # LH2: reserve the cross-process GPU lease BEFORE any eviction (matching
+    # run_task) — never evict before acquiring, or a sibling process can steal
+    # the GPU mid-race.
+    from .. import leases as leases_mod
+    sess = session_ctx.current_session()
+    sid = sess.session_id if sess is not None else "gui-default"
+    lease = leases_mod.default_lease_manager().acquire(
+        sid, cfg.base_url, cfg.model, cfg=cfg,
+        priority=leases_mod.LeasePriority.NORMAL,
+        cancel_event=job.cancel_event)
     _evict_other_servers(cfg)
     # Snapshot the backup names before the run so the files this run writes
     # can be reported afterwards. Forcing cfg.backup on while applying makes
@@ -4011,6 +4069,7 @@ def run_auto(job: Job, opts: dict) -> None:
         if images and hasattr(cfg, "_task_images"):
             delattr(cfg, "_task_images")
         cfg.creative_mode = saved_creative
+        lease.release()
         if apply:
             cfg.backup = saved_backup
             for name, value in saved_optins.items():

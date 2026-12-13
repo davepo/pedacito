@@ -314,24 +314,37 @@ def scout_client(cfg, default):
             _share_ledger(default, cached)
             return cached
         return default
-    from .llm import LLMClient, LLMError
+    from . import llm as llm_mod
     new_cfg = derive_config(cfg, name)
     if new_cfg is None:
         print(f"[scout] scout_profile names unknown profile '{name}'; gather "
               "runs on the active profile", file=sys.stderr)
         cache[name] = None
         return default
-    try:
-        client = LLMClient(new_cfg)
+
+    def _build_and_load():
+        client = llm_mod.LLMClient(new_cfg)
         _share_ledger(default, client)
         client.check(warn=False)
         client.warmup()
-    except LLMError as e:
+        return client
+
+    try:
+        swap = swap_client(
+            cfg, default, new_cfg, child_loader=_build_and_load,
+            parent_loader=(lambda: default.warmup())
+            if hasattr(default, "warmup") else None,
+            cancel_event=getattr(default, "cancel_event", None))
+    except (llm_mod.CancelledError, KeyboardInterrupt):
+        # A Stop must never degrade into "gather runs on the active profile".
+        raise
+    if not swap.get("ok") or swap.get("client") is None:
         print(f"[scout] scout profile '{name}' is unavailable "
-              f"({str(e).splitlines()[0][:100]}); gather runs on the active "
-              "profile", file=sys.stderr)
+              f"({str(swap.get('error') or 'load failed').splitlines()[0][:100]}"
+              f"); gather runs on the active profile", file=sys.stderr)
         cache[name] = None
         return default
+    client = swap["client"]
     client.active_model_role = {"profile": str(name), "model": new_cfg.model,
                                 "role": "scout", "specialty": ""}
     cache[name] = client
@@ -781,6 +794,201 @@ def _share_ledger(default, client) -> None:
             setattr(client, attr, getattr(default, attr))
 
 
+def _invalidate_evictions(evicted, *, reason: str = "model_swap") -> int:
+    """Call ``invalidate_readiness`` for every successfully evicted
+    (base_url, model) pair in an ``evict_other_local_servers`` result, per
+    ``readiness_invalidation_contract.md``. Returns the count invalidated."""
+    removed = 0
+    try:
+        from .llm.transports.local import invalidate_readiness
+    except Exception:
+        return 0
+    for row in (evicted or []):
+        if not isinstance(row, dict) or not row.get("ok"):
+            continue
+        url = str(row.get("base_url") or "").strip()
+        model = str(row.get("model") or "").strip()
+        if not url:
+            continue
+        try:
+            removed += int(invalidate_readiness(url, model or None,
+                                                reason=reason) or 0)
+        except Exception:
+            pass
+    return removed
+
+
+def _client_model(client, fallback: str = "") -> str:
+    """The ``model`` id of a (possibly duck-typed) client, safe for test
+    doubles that carry no ``.cfg`` attribute."""
+    child_cfg = getattr(client, "cfg", None)
+    if child_cfg is None:
+        return str(fallback or "")
+    return str(getattr(child_cfg, "model", "") or "") or str(fallback or "")
+
+
+def swap_client(cfg, parent, child_cfg, *,
+                child_loader, parent_loader=None, cancel_event=None,
+                timeout_s: float = 300.0, session_id: str = "",
+                parent_lease=None, mgr=None,
+                verify_eviction=None) -> dict:
+    """The unified verified single-GPU model-swap handoff (M9 / LH2).
+
+    Routes `scout_client`, `switch_specialist_client` and local image
+    generation through ONE swap sequence: yield the parent's pool slot,
+    unload the outgoing model (same-server `diagnostics.unload_model()` with
+    adapter verification, or cross-server `servers.evict_other_local_servers()`
+    when `single_gpu_pool = True`), `invalidate_readiness` on every verified
+    unload, then load the child. Skips the unload when the endpoints are
+    hosted/independent or `single_gpu_pool = False`. On a failed child load it
+    cleanly reloads the parent; on a failed parent reload it preserves the
+    child and surfaces a retry — never silently falls back to a hosted model.
+
+    ``child_loader`` builds + warmups + verifies the child client (raising on
+    failure — the injected seam for fault tests). ``parent_loader`` reloads
+    the parent (default: ``parent.warmup()``). ``parent_lease`` (optional) is
+    the parent's held :class:`~pedacito.leases.LeaseHandle`, suspended via
+    `suspend_for_handoff` so the child never self-waits. ``verify_eviction``
+    is the adapter residency check (default: probe `loaded_models`).
+
+    Returns a JSON-safe dict; never raises except `CancelledError` on Stop
+    (which unwinds the handoff in a ``finally``, leaking zero leases)."""
+    from . import leases as leases_mod
+    from . import servers as servers_mod
+    from . import llm as llm_mod
+    from .llm.diagnostics import _cancel_if, verified_unload_model
+
+    mgr = mgr if mgr is not None else leases_mod.default_lease_manager()
+
+    parent_cfg = getattr(parent, "cfg", None)
+    parent_url = servers_mod.normalize_url(
+        str(getattr(parent_cfg, "base_url", "") or ""))
+    parent_model = str(getattr(parent_cfg, "model", "") or "")
+    child_url = servers_mod.normalize_url(
+        str(getattr(child_cfg, "base_url", "") or ""))
+    child_model = str(getattr(child_cfg, "model", "") or "")
+
+    parent_local = bool(llm_mod._is_local_server(parent_cfg)) \
+        if parent_cfg is not None else False
+    child_local = bool(llm_mod._is_local_server(child_cfg))
+    same_server = parent_url == child_url
+    same_model = same_server and parent_model == child_model
+
+    need_unload = (parent_local and child_local and not same_model
+                   and (same_server or mgr.single_gpu_pool))
+    cross_server = (parent_local and child_local and not same_server
+                    and mgr.single_gpu_pool)
+
+    out = {"ok": True, "client": None, "unloaded": "", "loaded": child_model,
+           "same_server": same_server, "cross_server": cross_server,
+           "skipped": False, "verified": True, "reloaded_parent": False,
+           "parent_reload_ok": True, "parent_reload_error": "",
+           "error": "", "child_lease": None, "ticket": None}
+
+    def _reload_parent() -> bool:
+        loader = parent_loader
+        if loader is None:
+            loader = getattr(parent, "warmup", None)
+        if not callable(loader):
+            return True
+        loader()
+        return True
+
+    if not need_unload:
+        # Independent pools / hosted child / same-model no-swap: no unload.
+        out["skipped"] = True
+        if same_model:
+            # Same model already resident on the same server: reuse the parent.
+            out["client"] = parent
+            return out
+        try:
+            out["client"] = child_loader()
+            out["loaded"] = _client_model(out["client"], child_model)
+        except Exception as exc:                # noqa: BLE001 - structured
+            out["ok"] = False
+            out["error"] = str(exc).splitlines()[0][:200]
+        return out
+
+    ticket = None
+    child_lease = None
+    completed = False
+    try:
+        _cancel_if(cancel_event)
+
+        if parent_lease is not None:
+            ticket = mgr.suspend_for_handoff(
+                parent_lease, leases_mod.ModelKey(child_url, child_model),
+                cancel_event=cancel_event, timeout_s=timeout_s)
+            out["ticket"] = ticket
+
+        _cancel_if(cancel_event)
+        if cross_server:
+            evicted = servers_mod.evict_other_local_servers(
+                str(getattr(child_cfg, "base_url", "") or ""), cfg)
+            out["unloaded"] = parent_model
+            out["verified"] = True
+            _invalidate_evictions(evicted.get("evicted"), reason="model_swap")
+        else:
+            res = verified_unload_model(parent, cancel_event=cancel_event,
+                                        verify_eviction=verify_eviction,
+                                        reason="model_swap")
+            out["unloaded"] = str(res.get("model") or "")
+            out["verified"] = bool(res.get("verified"))
+            if not res.get("ok"):
+                out["ok"] = False
+                out["skipped"] = bool(res.get("skipped"))
+                out["error"] = str(res.get("error") or "unload refused")
+                try:
+                    _reload_parent()
+                    out["reloaded_parent"] = True
+                    out["parent_reload_ok"] = True
+                except Exception as pe:         # noqa: BLE001 - structured
+                    out["parent_reload_ok"] = False
+                    out["parent_reload_error"] = str(pe).splitlines()[0][:200]
+                return out
+
+        _cancel_if(cancel_event)
+        if ticket is not None:
+            child_lease = ticket.acquire_child(
+                session_id or "swap",
+                leases_mod.ModelKey(child_url, child_model),
+                cfg=child_cfg, cancel_event=cancel_event, timeout_s=timeout_s)
+            out["child_lease"] = child_lease
+
+        try:
+            out["client"] = child_loader()
+            out["loaded"] = _client_model(out["client"], child_model)
+        except Exception as exc:                # failed child load
+            out["ok"] = False
+            out["error"] = str(exc).splitlines()[0][:200]
+            try:
+                _reload_parent()
+                out["reloaded_parent"] = True
+                out["parent_reload_ok"] = True
+            except Exception as pe:             # noqa: BLE001 - structured
+                out["parent_reload_ok"] = False
+                out["parent_reload_error"] = str(pe).splitlines()[0][:200]
+            return out
+        completed = True
+        return out
+    finally:
+        # Unwind on cancel or any failure that left the handoff open: release
+        # the child lease and clear the reservation (zero leaked leases).
+        if not completed:
+            if ticket is not None:
+                try:
+                    ticket.abort()
+                    out["ticket"] = None
+                except Exception:
+                    pass
+            if child_lease is not None:
+                try:
+                    child_lease.release()
+                    out["child_lease"] = None
+                except Exception:
+                    pass
+
+
 def switch_specialist_client(cfg, default, name: str):
     """The specialist profile's client, with a clean VRAM handoff when it
     shares the worker's LOCAL server: evict whoever holds the card (the
@@ -801,16 +1009,18 @@ def switch_specialist_client(cfg, default, name: str):
               "worker model", file=sys.stderr)
         cache[name] = None
         return default
-    same_server = new_cfg.base_url.rstrip("/") == str(cfg.base_url).rstrip("/")
-    local = llm_mod._is_local_server(new_cfg)
-    handoff = same_server and local
     holder = cfg.__dict__.get("_specialist_on_worker_server", "")
     client = cache.get(name)
+    was_cached = client is not None
     t0 = time.time()
-    unloaded = ""
+
+    # Build + reachability check first: an unreachable specialist is cached
+    # None with one "unavailable" warning. The check itself does not touch
+    # residency, so it runs outside the swap helper.
     if client is None:
         try:
             client = llm_mod.LLMClient(new_cfg)
+            _share_ledger(default, client)
             client.check(warn=False)
         except llm_mod.LLMError as e:
             print(f"[specialist router] profile '{name}' is unavailable "
@@ -818,76 +1028,157 @@ def switch_specialist_client(cfg, default, name: str):
                   file=sys.stderr)
             cache[name] = None
             return default
-        # the ledger is shared BEFORE warmup, so its tokens count too
+
+    victim = cache.get(holder) if holder else default
+
+    def _warmup_only():
         _share_ledger(default, client)
-        if handoff and holder != name:
-            victim = cache.get(holder) if holder else default
-            unloaded = llm_mod.unload_model(victim or default)
-        try:
-            client.warmup()
-        except llm_mod.LLMError as e:
-            print(f"[specialist router] profile '{name}' failed to load "
-                  f"({str(e).splitlines()[0][:100]}); using the worker model",
-                  file=sys.stderr)
-            cache[name] = None
-            if handoff and holder != name:
-                cfg.__dict__.pop("_specialist_on_worker_server", None)
-                if hasattr(default, "warmup"):
-                    try:
-                        default.warmup()
-                    except Exception:
-                        pass
-            return default
-        cache[name] = client
-    else:
-        _share_ledger(default, client)
-        if handoff and holder != name:
-            # cached client, but the card changed hands since: hand off again
-            victim = cache.get(holder) if holder else default
-            unloaded = llm_mod.unload_model(victim or default)
-            try:
-                client.warmup()
-            except llm_mod.LLMError as e:
-                print(f"[specialist router] profile '{name}' failed to reload "
-                      f"({str(e).splitlines()[0][:100]}); using the worker model",
-                      file=sys.stderr)
-                cfg.__dict__.pop("_specialist_on_worker_server", None)
-                if hasattr(default, "warmup"):
-                    try:
-                        default.warmup()
-                    except Exception:
-                        pass
-                return default
+        client.warmup()
+        return client
+
+    try:
+        swap = swap_client(
+            cfg, victim or default, new_cfg, child_loader=_warmup_only,
+            parent_loader=(lambda: default.warmup())
+            if hasattr(default, "warmup") else None,
+            cancel_event=getattr(default, "cancel_event", None))
+    except (llm_mod.CancelledError, KeyboardInterrupt):
+        # A Stop must never be read as "the specialist is unavailable" and
+        # silently fall back to the worker model.
+        raise
+    if swap.get("client") is not None:
+        client = swap["client"]
+    if not swap.get("ok"):
+        verb = "failed to reload" if was_cached else "failed to load"
+        print(f"[specialist router] profile '{name}' {verb} "
+              f"({str(swap.get('error') or 'load failed').splitlines()[0][:100]}"
+              f"); using the worker model", file=sys.stderr)
+        cache[name] = None
+        cfg.__dict__.pop("_specialist_on_worker_server", None)
+        return default
     client.active_model_role = {"profile": str(name), "model": new_cfg.model,
                                 "role": "specialist", "specialty": ""}
-    if handoff:
+    # The `_specialist_on_worker_server` marker and the one-shot `_swap_info`
+    # describe a SAME-server LOCAL handoff (the specialist holds the worker's
+    # server). A cross-server single-GPU eviction loads on a different endpoint
+    # and must NOT claim the worker's server.
+    if swap.get("same_server") and not swap.get("skipped"):
         cfg.__dict__["_specialist_on_worker_server"] = name
-        client._swap_info = {"unloaded": unloaded, "loaded": new_cfg.model,
+        client._swap_info = {"unloaded": swap.get("unloaded", ""),
+                             "loaded": new_cfg.model,
+                             "same_server": True,
+                             "cross_server": False,
+                             "verified": bool(swap.get("verified")),
                              "elapsed_s": round(time.time() - t0, 2)}
+    cache[name] = client
     return client
 
 
 def restore_worker_client(cfg, worker):
     """After a task that did NOT route: when a specialist still holds the
-    worker's local server, unload it and re-warm the worker so the next
-    task starts on the model it expects. Returns the swap dict for
-    telemetry, or None when nothing changed."""
+    worker's local server, unload it (verified + readiness-invalidated) and
+    re-warm the worker so the next task starts on the model it expects.
+
+    A failed worker reload PRESERVES the specialist's already-applied results
+    and surfaces a structured retry (`retry_worker_reload`) — it never
+    silently falls back to a hosted model. Returns the swap dict (or None when
+    nothing changed)."""
     name = cfg.__dict__.pop("_specialist_on_worker_server", "")
     if not name or worker is None:
         return None
     from . import llm as llm_mod
+    from .llm.diagnostics import verified_unload_model
     t0 = time.time()
     specialist = cfg.__dict__.get("_specialist_clients", {}).get(name)
-    unloaded = llm_mod.unload_model(specialist) if specialist is not None else ""
+    unloaded = ""
+    verified = True
+    if specialist is not None:
+        res = verified_unload_model(
+            specialist, cancel_event=getattr(worker, "cancel_event", None),
+            reason="model_swap")
+        unloaded = str(res.get("model") or "")
+        verified = bool(res.get("verified"))
+    reload_ok = True
+    reload_err = ""
     try:
         worker.warmup()
-    except Exception as e:
+    except Exception as e:                   # noqa: BLE001 - structured
+        reload_ok = False
+        reload_err = str(e).splitlines()[0][:200]
         print(f"[specialist router] worker failed to re-warm after "
-              f"'{name}' ({str(e).splitlines()[0][:100]}); the next task "
-              "will retry it", file=sys.stderr)
-    return {"unloaded": unloaded,
+              f"'{name}' ({reload_err}); results are preserved and the reload "
+              "can be retried alone (never a hosted fallback)", file=sys.stderr)
+    cfg.__dict__["_worker_reload_pending"] = not reload_ok
+    return {"unloaded": unloaded, "verified": verified,
             "loaded": str(getattr(worker.cfg, "model", "") or ""),
-            "elapsed_s": round(time.time() - t0, 2)}
+            "elapsed_s": round(time.time() - t0, 2),
+            "parent_reload_ok": reload_ok,
+            "parent_reload_error": reload_err,
+            "retry": "retry_worker_reload"}
+
+
+def retry_worker_reload(cfg, worker):
+    """Retry the parent (worker) reload ALONE after a failed restore. The
+    specialist's results are already applied and preserved; this never falls
+    back to a hosted model. Returns ``{"ok", "loaded", "error"}``."""
+    if worker is None:
+        return {"ok": False, "loaded": "", "error": "no worker client"}
+    try:
+        worker.warmup()
+        cfg.__dict__.pop("_worker_reload_pending", None)
+        return {"ok": True,
+                "loaded": str(getattr(worker.cfg, "model", "") or "")}
+    except Exception as exc:                 # noqa: BLE001 - structured
+        return {"ok": False,
+                "loaded": str(getattr(worker.cfg, "model", "") or ""),
+                "error": str(exc).splitlines()[0][:200]}
+
+
+def rewind_after_image(cfg, image_cfg, *, chat_client=None, cancel_event=None,
+                       verify_eviction=None) -> dict:
+    """W096 resume half of the unified single-GPU swap: after LOCAL image
+    generation, unload the diffusion weights (verified + readiness-invalidated
+    via ``verified_unload_model``) and re-warm the chat LLM so the conversation
+    continues with context intact. ``chat_client`` is the worker/orchestrator
+    client; when omitted it is rebuilt from ``cfg`` (never a hosted fallback).
+    Returns ``{"ok", "unloaded", "rewarmed", "error"}`` — never raises except
+    ``CancelledError`` on Stop."""
+    from types import SimpleNamespace
+
+    from . import llm as llm_mod
+    from .llm.diagnostics import _cancel_if, verified_unload_model
+
+    image_url = str(getattr(image_cfg, "base_url", "") or "")
+    image_model = str(getattr(image_cfg, "model", "") or "")
+    out = {"ok": True, "unloaded": "", "rewarmed": False, "error": ""}
+
+    if llm_mod._is_local_server(image_cfg) and image_model:
+        _cancel_if(cancel_event)
+        fake = SimpleNamespace(cfg=image_cfg, headers={})
+        res = verified_unload_model(fake, cancel_event=cancel_event,
+                                    verify_eviction=verify_eviction,
+                                    reason="unload")
+        out["unloaded"] = str(res.get("model") or "")
+        if not res.get("ok"):
+            out["ok"] = False
+            out["error"] = str(res.get("error") or "diffusion unload unconfirmed")
+
+    _cancel_if(cancel_event)
+    client = chat_client
+    if client is None and str(getattr(cfg, "model", "") or ""):
+        try:
+            client = llm_mod.LLMClient(cfg)
+        except Exception:
+            client = None
+    if client is not None and str(getattr(cfg, "model", "") or ""):
+        try:
+            client.warmup()
+            out["rewarmed"] = True
+        except Exception as exc:             # noqa: BLE001 - structured
+            out["ok"] = False
+            out["error"] = (out["error"] + "; " if out["error"] else "") + \
+                f"chat LLM re-warm failed: {str(exc).splitlines()[0][:100]}"
+    return out
 
 
 def specialty_planner_note(cfg) -> str:
