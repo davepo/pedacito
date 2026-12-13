@@ -4667,6 +4667,18 @@ class CommandsMixin:
                                 pass
                     else:
                         preserved_ids.append(cid)
+                try:
+                    from .. import subagent as _subagent_mod
+                    fn_all = getattr(_subagent_mod, "cancel_all_active_children", None)
+                    if callable(fn_all):
+                        fn_all()
+                    else:
+                        fn_one = getattr(_subagent_mod, "cancel_active_child", None)
+                        if callable(fn_one):
+                            for cid in cancelled_ids:
+                                fn_one(cid)
+                except Exception:
+                    pass
                 self._append(
                     (
                         f"Cancelados {len(cancelled_ids)} hijo(s) activos; "
@@ -4704,6 +4716,13 @@ class CommandsMixin:
             ev = self._tui_child_cancel_events().get(target)
             if ev is not None:
                 ev.set()
+            try:
+                from .. import subagent as _subagent_mod
+                fn_one = getattr(_subagent_mod, "cancel_active_child", None)
+                if callable(fn_one):
+                    fn_one(target)
+            except Exception:
+                pass
             self._tui_child_store()[target] = dict(rec, status="cancelled", error="cancelled by user")
             if self.elog is not None:
                 try:

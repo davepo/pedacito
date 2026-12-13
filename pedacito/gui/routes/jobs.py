@@ -2098,6 +2098,10 @@ def _install_delegation_hooks() -> None:
             if not isinstance(opts, dict) or cfg is None:
                 return
             grants = opts.get("_delegation_grants")
+            if grants is None:
+                grants = opts.get("approved_grants")
+            if grants is None:
+                grants = opts.get("delegation_grants")
             if isinstance(grants, dict) and grants and cfg is not STATE.cfg:
                 isolated = delegation_plan.apply_approved_grants(cfg, grants)
                 for key in ("allow_subagents", "auto_route_allow_hosted",
@@ -2716,6 +2720,40 @@ def _agents_list(q, body=None):
     return 200, {"ok": True, "agents": daemon_rows + child_rows}
 
 
+def _cancel_live_scheduler_child(cid: str) -> bool:
+    """Invoke live SubagentScheduler child cancellation hook when available."""
+    try:
+        from pedacito import subagent as _subagent_mod
+        fn = getattr(_subagent_mod, "cancel_active_child", None)
+        if callable(fn):
+            return bool(fn(cid))
+    except Exception:
+        pass
+    return False
+
+
+def _cancel_all_live_scheduler_children(fallback_ids=()) -> list[str]:
+    """Invoke live SubagentScheduler cancel-all hook when available."""
+    try:
+        from pedacito import subagent as _subagent_mod
+        fn_all = getattr(_subagent_mod, "cancel_all_active_children", None)
+        if callable(fn_all):
+            res = fn_all()
+            if isinstance(res, (list, tuple, set)):
+                return [str(x) for x in res if str(x or "").strip()]
+            return []
+        fn_one = getattr(_subagent_mod, "cancel_active_child", None)
+        if callable(fn_one):
+            out: list[str] = []
+            for cid in fallback_ids:
+                if fn_one(cid):
+                    out.append(str(cid))
+            return out
+    except Exception:
+        pass
+    return []
+
+
 def _agents_cancel_all(body=None):
     with STATE.lock:
         root = STATE.root
@@ -2755,6 +2793,14 @@ def _agents_cancel_all(body=None):
                     to_finish.append(dict(item))
                 elif st not in _ACTIVE_CHILD_STATUSES and cid not in preserved_ids:
                     preserved_ids.append(cid)
+
+    live_cancelled = _cancel_all_live_scheduler_children(cancelled_ids)
+    for live_cid in live_cancelled:
+        if live_cid not in cancelled_ids and live_cid not in preserved_ids:
+            with _CHILD_LOCK:
+                _CHILD_CANCELLED_IDS.add(live_cid)
+            cancelled_ids.append(live_cid)
+            to_finish.append({"child_id": live_cid, "role": "explore"})
 
     for rec in to_finish:
         _ingest_subagent_event(STATE, "subagent_finished", {
@@ -2845,6 +2891,7 @@ def _agents_route(method: str, path: str, query, body):
                     ev = _CHILD_CANCEL_EVENTS.get(cid)
                     if ev is not None:
                         ev.set()
+                _cancel_live_scheduler_child(cid)
                 _ingest_subagent_event(STATE, "subagent_finished", {
                     "child_id": cid,
                     "role": child.get("role") or "explore",
@@ -2861,6 +2908,24 @@ def _agents_route(method: str, path: str, query, body):
                     "cancelled": True,
                     "child_id": cid,
                     "agent": _sanitize_child_record(updated or child),
+                }
+            if _cancel_live_scheduler_child(cid):
+                with _CHILD_LOCK:
+                    _CHILD_CANCELLED_IDS.add(cid)
+                _ingest_subagent_event(STATE, "subagent_finished", {
+                    "child_id": cid,
+                    "role": "explore",
+                    "ok": False,
+                    "status": "cancelled",
+                    "error": "cancelled by user",
+                    "ts": time.time(),
+                })
+                updated, _t, _e = _get_child_for_current_project(cid, root)
+                return 200, {
+                    "ok": True,
+                    "cancelled": True,
+                    "child_id": cid,
+                    "agent": _sanitize_child_record(updated or {"child_id": cid, "status": "cancelled"}),
                 }
             return _sessions_routes._agents_route(method, path, query, body)
 

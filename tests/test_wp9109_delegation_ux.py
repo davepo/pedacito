@@ -752,3 +752,228 @@ def test_tui_agents_commands_en_es_and_cross_project_refusal(tmp_path, monkeypat
         assert "Rechazado" in sess.transcript[-1][1]
     finally:
         sess.close()
+
+
+# --------------------------------------------------------------------------- #
+# 5. Gate G (9H) Regressions: Live Scheduler Cancel & run_auto Preflight Grants
+# --------------------------------------------------------------------------- #
+
+
+def test_gate_g_9h_gui_and_tui_cancel_invoke_live_scheduler_hooks(gui, tmp_path, monkeypatch):
+    """GUI /api/agents/<id>/cancel, /api/agents/cancel-all, and TUI /agents cancel
+    must invoke subagent.cancel_active_child / subagent.cancel_all_active_children
+    so live SubagentScheduler child cancel_events are actually set."""
+    import threading
+    from pedacito import subagent
+
+    _clear_child_state()
+    proj = tmp_path / "proj_live_cancel"
+    cfg = _setup_multi_project(gui, proj, _multi_profile_cfg(allow_subagents=True, allow_write=True))
+
+    ev_1 = threading.Event()
+    ev_2 = threading.Event()
+    calls_one: list[str] = []
+    calls_all: list[str] = []
+
+    def _cancel_one(cid: str) -> bool:
+        calls_one.append(cid)
+        if cid in ("sub_live_1", "sub_tui_1"):
+            ev_1.set()
+            return True
+        if cid in ("sub_live_2", "sub_tui_2"):
+            ev_2.set()
+            return True
+        return False
+
+    def _cancel_all():
+        calls_all.append("all")
+        ev_1.set()
+        ev_2.set()
+        return ["sub_live_2"]
+
+    monkeypatch.setattr(subagent, "cancel_active_child", _cancel_one, raising=False)
+    monkeypatch.setattr(subagent, "cancel_all_active_children", _cancel_all, raising=False)
+
+    job = core.STATE.begin_job("auto", "live cancel test")
+    assert job is not None
+    try:
+        core.STATE.note_event("subagent_start", {
+            "child_id": "sub_live_done", "role": "explore", "brief": "done",
+            "model": "Qwen3-27B", "status": "running",
+        })
+        core.STATE.note_event("subagent_finished", {
+            "child_id": "sub_live_done", "role": "explore", "model": "Qwen3-27B",
+            "ok": True, "status": "done",
+        })
+        core.STATE.note_event("subagent_start", {
+            "child_id": "sub_live_1", "role": "general", "brief": "worker 1",
+            "model": "Qwen3-27B", "status": "running",
+        })
+        core.STATE.note_event("subagent_start", {
+            "child_id": "sub_live_2", "role": "general", "brief": "worker 2",
+            "model": "Qwen3-27B", "status": "running",
+        })
+
+        st1, b1 = gui.post("/api/agents/sub_live_1/cancel", {})
+        assert st1 == 200 and b1["cancelled"] is True
+        assert calls_one == ["sub_live_1"]
+        assert ev_1.is_set() is True
+        assert ev_2.is_set() is False
+
+        st_all, b_all = gui.post("/api/agents/cancel-all", {})
+        assert st_all == 200
+        assert calls_all == ["all"]
+        assert ev_2.is_set() is True
+        assert "sub_live_done" in b_all["preserved_ids"]
+    finally:
+        core.STATE.end_job(job, "")
+        _clear_child_state()
+
+    # TUI /agents cancel <id> and /agents cancel all
+    ev_1.clear()
+    ev_2.clear()
+    calls_one.clear()
+    calls_all.clear()
+    sess = TuiSession(proj, cfg, headless=True, lang="en")
+    try:
+        sess._tui_child_store()["sub_tui_1"] = {
+            "child_id": "sub_tui_1", "role": "general", "brief": "tui 1",
+            "model": "Qwen3-27B", "status": "running",
+        }
+        sess._tui_child_store()["sub_tui_2"] = {
+            "child_id": "sub_tui_2", "role": "general", "brief": "tui 2",
+            "model": "Qwen3-27B", "status": "running",
+        }
+        sess.handle_line("/agents cancel sub_tui_1")
+        assert calls_one == ["sub_tui_1"]
+        assert ev_1.is_set() is True
+        assert ev_2.is_set() is False
+
+        sess.handle_line("/agents cancel all")
+        assert calls_all == ["all"]
+        assert ev_2.is_set() is True
+    finally:
+        sess.close()
+
+
+def test_gate_g_9h_run_auto_preserves_preflight_grants_and_readonly_posture(
+    gui, tmp_path, monkeypatch
+):
+    """run_auto() must NOT unconditionally force allow_write=True / allow_shell=True
+    when DelegationRunPlan / preflight grants or safe_mode / plan posture is active."""
+    import contextlib
+    from pedacito import leases
+
+    proj = tmp_path / "proj_auto_grants"
+    base_cfg = _multi_profile_cfg(allow_subagents=False, allow_write=False, allow_shell=False)
+    _setup_multi_project(gui, proj, base_cfg, git_init=True)
+
+    seen_runs: list[dict] = []
+
+    class _DummyLease:
+        def release(self):
+            pass
+
+    class _DummyMgr:
+        def acquire(self, *a, **kw):
+            return _DummyLease()
+
+    @contextlib.contextmanager
+    def _fake_session(p, job, **kw):
+        p.client = SimpleNamespace(
+            cfg=p.cfg, site="", stream_callback=None, echo_stream=False,
+            stats={"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0, "seconds": 0.0},
+            warmup=lambda: None, cancel=lambda: None,
+        )
+        yield SimpleNamespace(end_stream=lambda: None)
+
+    monkeypatch.setattr(leases, "default_lease_manager", lambda: _DummyMgr())
+    monkeypatch.setattr(gui_jobs, "_evict_other_servers", lambda cfg: None)
+    monkeypatch.setattr(gui_jobs, "session", _fake_session)
+    monkeypatch.setattr(gui_jobs, "_ensure_index", lambda job: None)
+    monkeypatch.setattr(gui_jobs, "_refresh_index", lambda p: None)
+
+    def _fake_cmd_auto(ns, cfg, client, idx, root):
+        seen_runs.append({
+            "allow_subagents": bool(cfg.allow_subagents),
+            "allow_write": bool(cfg.allow_write),
+            "allow_shell": bool(cfg.allow_shell),
+            "safe_mode": bool(cfg.safe_mode),
+            "permission_mode": str(getattr(cfg, "permission_mode", "")),
+        })
+        return 0
+
+    monkeypatch.setattr(gui_jobs.cli_mod, "_cmd_auto", _fake_cmd_auto)
+
+    # 1. Preflight grants with allow_write=True ONLY (allow_shell omitted/False):
+    #    run_auto must preserve allow_shell=False!
+    prompt = (
+        "Refactor the project in stages. Have local Qwen 35B orchestrate and "
+        "delegate to Qwen 27B. Have hosted Gemini Hydrogen review at low effort."
+    )
+    st_pf, pf = gui.post("/api/delegation/preflight", {"prompt": prompt})
+    assert st_pf == 200 and pf["valid"] is True
+
+    st_run, run_body = gui.post("/api/auto", {
+        "text": prompt,
+        "delegation_plan_id": pf["plan_id"],
+        "approved_grants": {
+            "allow_subagents": True,
+            "auto_route_allow_hosted": True,
+            "allow_write": True,
+        },
+        "force_auto": True,
+    })
+    assert st_run == 202 and run_body["ok"] is True
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not seen_runs:
+        time.sleep(0.02)
+    while core.STATE.job is not None and core.STATE.job.active:
+        time.sleep(0.02)
+
+    assert len(seen_runs) == 1
+    assert seen_runs[0]["allow_subagents"] is True
+    assert seen_runs[0]["allow_write"] is True
+    assert seen_runs[0]["allow_shell"] is False
+
+    # 2. Empty preflight grants ({}): both allow_write and allow_shell remain False
+    seen_runs.clear()
+    job2 = core.STATE.begin_job("auto", "empty grants")
+    assert job2 is not None
+    try:
+        gui_jobs.run_auto(job2, {"text": "check", "_delegation_grants": {}, "force_auto": True})
+    finally:
+        core.STATE.end_job(job2, "")
+    assert seen_runs[-1]["allow_write"] is False
+    assert seen_runs[-1]["allow_shell"] is False
+
+    # 3. safe_mode=True: run_auto must NOT force allow_write or allow_shell
+    _setup_multi_project(
+        gui, proj,
+        _multi_profile_cfg(safe_mode=True, allow_write=False, allow_shell=False),
+        git_init=False,
+    )
+    seen_runs.clear()
+    job3 = core.STATE.begin_job("auto", "safe mode")
+    assert job3 is not None
+    try:
+        gui_jobs.run_auto(job3, {"text": "check safe", "force_auto": True})
+    finally:
+        core.STATE.end_job(job3, "")
+    assert seen_runs[-1]["allow_write"] is False
+    assert seen_runs[-1]["allow_shell"] is False
+
+    # 4. permission_mode="plan": run_auto must NOT force allow_write or allow_shell
+    plan_cfg = _multi_profile_cfg(allow_write=False, allow_shell=False)
+    plan_cfg.permission_mode = "plan"
+    _setup_multi_project(gui, proj, plan_cfg, git_init=False)
+    seen_runs.clear()
+    job4 = core.STATE.begin_job("auto", "plan posture")
+    assert job4 is not None
+    try:
+        gui_jobs.run_auto(job4, {"text": "check plan", "force_auto": True})
+    finally:
+        core.STATE.end_job(job4, "")
+    assert seen_runs[-1]["allow_write"] is False
+    assert seen_runs[-1]["allow_shell"] is False

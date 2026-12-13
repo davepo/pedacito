@@ -2489,7 +2489,16 @@ def _prepare_child_plan_item(
         if same_as_parent:
             item_client = client
             item_base_cfg = cfg
-            probe_new = False
+            needs_client = False
+            cli_err = _verify_profile_client(
+                item_client,
+                prof_res.model_id,
+                prof_res.profile_name,
+                is_hosted=prof_res.is_hosted,
+                probe_new=False,
+            )
+            if cli_err:
+                return None, cli_err
         else:
             derived = roles.derive_config(cfg, prof_res.profile_name)
             if derived is None:
@@ -2497,25 +2506,11 @@ def _prepare_child_plan_item(
             if prof_res.thinking_effort:
                 derived.thinking_level = prof_res.thinking_effort
                 derived.disable_thinking = (prof_res.thinking_effort == "off")
-            try:
-                item_client = _create_profile_client(derived, parent_client=client)
-            except Exception as exc:
-                return None, (
-                    f"ERROR: failed to initialize client for profile "
-                    f"'{prof_res.profile_name}': {type(exc).__name__}: {exc}"
-                )
+            # Rank 1->4 contract: do NOT construct or probe/warmup child models
+            # before SubagentScheduler suspends and unloads the parent model.
+            item_client = None
             item_base_cfg = derived
-            probe_new = True
-
-        cli_err = _verify_profile_client(
-            item_client,
-            prof_res.model_id,
-            prof_res.profile_name,
-            is_hosted=prof_res.is_hosted,
-            probe_new=probe_new,
-        )
-        if cli_err:
-            return None, cli_err
+            needs_client = True
     else:
         if client is None:
             return None, "ERROR: task needs a model client."
@@ -2536,6 +2531,7 @@ def _prepare_child_plan_item(
         prof_res = parent_prof
         item_client = client
         item_base_cfg = cfg
+        needs_client = False
 
     independent = (
         delegation_plan.is_independent_verification(parent_prof, prof_res)
@@ -2547,9 +2543,12 @@ def _prepare_child_plan_item(
         "brief": brief,
         "evidence_scope": scope,
         "profile_ref": req_profile,
+        "effective_profile": eff_profile,
         "profile": prof_res,
         "parent_profile": parent_prof,
         "client": item_client,
+        "parent_client": client,
+        "needs_client": needs_client,
         "base_cfg": item_base_cfg,
         "narrowed_policy": narrowed_policy,
         "session_id": session_id,
@@ -2557,6 +2556,56 @@ def _prepare_child_plan_item(
         "history_text": history_text,
         "independent_verification": independent,
     }, ""
+
+
+def _resolve_and_verify_child_client(
+    prepared: dict,
+    *,
+    parent_client=None,
+    existing_client=None,
+    already_verified: bool = False,
+) -> tuple[Any, str]:
+    """Create and/or probe a deferred child client inside the worker/scheduler slot."""
+    item_client = prepared.get("client")
+    if item_client is not None:
+        return item_client, ""
+
+    prof_res = prepared["profile"]
+    if existing_client is not None and existing_client is not parent_client:
+        if not already_verified:
+            cli_err = _verify_profile_client(
+                existing_client,
+                prof_res.model_id,
+                prof_res.profile_name,
+                is_hosted=prof_res.is_hosted,
+                probe_new=True,
+            )
+            if cli_err:
+                return None, cli_err
+        return existing_client, ""
+
+    if prepared.get("needs_client"):
+        try:
+            new_client = _create_profile_client(
+                prepared["base_cfg"], parent_client=parent_client,
+            )
+        except Exception as exc:
+            return None, (
+                f"ERROR: failed to initialize client for profile "
+                f"'{prof_res.profile_name}': {type(exc).__name__}: {exc}"
+            )
+        cli_err = _verify_profile_client(
+            new_client,
+            prof_res.model_id,
+            prof_res.profile_name,
+            is_hosted=prof_res.is_hosted,
+            probe_new=True,
+        )
+        if cli_err:
+            return None, cli_err
+        return new_client, ""
+
+    return None, "missing model client"
 
 
 def _run_prepared_child(
@@ -2592,22 +2641,6 @@ def _run_prepared_child(
     independent = bool(prepared["independent_verification"])
     sid = child_session_id or prepared["session_id"] or f"ses_{_uuid.uuid4().hex[:12]}"
 
-    if item_client is None:
-        return {
-            "ok": False,
-            "role": role,
-            "session_id": sid,
-            "profile": prof_res.profile_name,
-            "model": prof_res.model_id,
-            "digest": "",
-            "error": "missing model client",
-            "spans": [],
-            "files_touched": [],
-            "worktree_branch": worktree_branch,
-            "independent_verification": False,
-            "cross_family": False,
-        }
-
     if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
         return {
             "ok": False,
@@ -2617,6 +2650,42 @@ def _run_prepared_child(
             "model": prof_res.model_id,
             "digest": "",
             "error": "cancelled",
+            "spans": [],
+            "files_touched": [],
+            "worktree_branch": worktree_branch,
+            "independent_verification": False,
+            "cross_family": False,
+        }
+
+    if item_client is None and prepared.get("needs_client"):
+        item_client, cli_err = _resolve_and_verify_child_client(
+            prepared, parent_client=prepared.get("parent_client"),
+        )
+        if cli_err or item_client is None:
+            return {
+                "ok": False,
+                "role": role,
+                "session_id": sid,
+                "profile": prof_res.profile_name,
+                "model": prof_res.model_id,
+                "digest": "",
+                "error": cli_err or "missing model client",
+                "spans": [],
+                "files_touched": [],
+                "worktree_branch": worktree_branch,
+                "independent_verification": False,
+                "cross_family": False,
+            }
+
+    if item_client is None:
+        return {
+            "ok": False,
+            "role": role,
+            "session_id": sid,
+            "profile": prof_res.profile_name,
+            "model": prof_res.model_id,
+            "digest": "",
+            "error": "missing model client",
             "spans": [],
             "files_touched": [],
             "worktree_branch": worktree_branch,
@@ -2881,6 +2950,73 @@ def _run_prepared_child(
     }
 
 
+def make_subagent_client_factory(
+    prepared_list: list[dict],
+    *,
+    parent_client=None,
+    verified_client_ids: set[int] | None = None,
+):
+    """Build ``client_factory(child_cfg, spec)`` for ``SubagentScheduler``.
+
+    Runs inside ``SubagentScheduler._run_local_batch`` only AFTER the parent
+    lease is suspended, the parent model is unloaded, and the child GPU lease
+    is acquired (Rank 1->4).
+    """
+    lock = threading.Lock()
+
+    def _find_prepared(spec) -> dict | None:
+        spec_prof = str(getattr(spec, "profile", "") or "").strip()
+        spec_role = str(getattr(spec, "role", "") or "").strip().lower()
+        spec_brief = str(getattr(spec, "brief", "") or "")
+        for item in prepared_list:
+            eff = str(item.get("effective_profile") or item.get("profile_ref") or "").strip()
+            prof_name = str(getattr(item.get("profile"), "profile_name", "") or "").strip()
+            if (
+                item.get("role") == spec_role
+                and item.get("brief") == spec_brief
+                and spec_prof in (item.get("profile_ref", ""), eff, prof_name)
+            ):
+                return item
+        for item in prepared_list:
+            eff = str(item.get("effective_profile") or item.get("profile_ref") or "").strip()
+            prof_name = str(getattr(item.get("profile"), "profile_name", "") or "").strip()
+            if spec_prof and spec_prof in (item.get("profile_ref", ""), eff, prof_name):
+                return item
+        return None
+
+    def _factory(child_cfg, spec):
+        prep = _find_prepared(spec)
+        if prep is not None:
+            eff_cfg = prep["base_cfg"]
+            prof_res = prep["profile"]
+            exp_model = prof_res.model_id
+            prof_name = prof_res.profile_name
+            is_hosted = bool(prof_res.is_hosted)
+            p_cli = prep.get("parent_client", parent_client)
+        else:
+            eff_cfg = child_cfg
+            exp_model = str(getattr(child_cfg, "model", "") or "")
+            prof_name = str(getattr(spec, "profile", "") or getattr(child_cfg, "active_profile", "") or "")
+            is_hosted = False
+            p_cli = parent_client
+        item_client = _create_profile_client(eff_cfg, parent_client=p_cli)
+        cli_err = _verify_profile_client(
+            item_client,
+            exp_model,
+            prof_name,
+            is_hosted=is_hosted,
+            probe_new=True,
+        )
+        if cli_err:
+            raise RuntimeError(cli_err)
+        if verified_client_ids is not None:
+            with lock:
+                verified_client_ids.add(id(item_client))
+        return item_client
+
+    return _factory
+
+
 def make_subagent_runner(
     prepared_list: list[dict],
     *,
@@ -2893,6 +3029,8 @@ def make_subagent_runner(
     cancel_event=None,
     run_id: str = "",
     outcomes_meta: dict[str, dict] | None = None,
+    verified_client_ids: set[int] | None = None,
+    parent_lease_active: bool = False,
 ):
     """Build a ``runner(child_ctx, spec) -> SubagentOutcome`` for ``run_parallel_subagents``."""
     from .. import subagent
@@ -2903,10 +3041,11 @@ def make_subagent_runner(
     def _take_prepared(spec) -> tuple[dict | None, str]:
         with queue_lock:
             for idx_item, item in enumerate(remaining):
+                eff_prof = item.get("effective_profile") or item["profile_ref"]
                 if (
                     item["role"] == spec.role
                     and item["brief"] == spec.brief
-                    and item["profile_ref"] == spec.profile
+                    and spec.profile in (item["profile_ref"], eff_prof)
                     and item["evidence_scope"] == spec.evidence_scope
                 ):
                     return remaining.pop(idx_item), ""
@@ -2940,6 +3079,33 @@ def make_subagent_runner(
         # with prepared["narrowed_policy"] so both root policy and evidence_scope apply.
         child_pol = getattr(child_ctx, "policy", None) or prepared["narrowed_policy"]
         eff_prepared = dict(prepared, narrowed_policy=child_pol)
+        ctx_client = getattr(child_ctx, "client", None)
+        with queue_lock:
+            already_verified = (
+                ctx_client is not None
+                and verified_client_ids is not None
+                and id(ctx_client) in verified_client_ids
+            )
+        scheduler_loaded = already_verified or (
+            parent_lease_active
+            and not eff_prepared["profile"].is_hosted
+            and ctx_client is not None
+            and ctx_client is not parent_client
+        )
+        if eff_prepared.get("client") is None and scheduler_loaded:
+            resolved_client, cli_err = _resolve_and_verify_child_client(
+                eff_prepared,
+                parent_client=parent_client,
+                existing_client=ctx_client,
+                already_verified=already_verified,
+            )
+            if cli_err or resolved_client is None:
+                return subagent.SubagentOutcome(
+                    spec.role, child_ctx.session_id, False, "", [],
+                    error=cli_err or "subagent client verification failed",
+                )
+            eff_prepared["client"] = resolved_client
+            eff_prepared["needs_client"] = False
         child_root = getattr(child_ctx, "root", None)
         child_idx = getattr(child_ctx, "idx", None)
         if child_idx is None and child_root is not None:
@@ -3145,7 +3311,7 @@ def tool_task_dispatch(
                 role=p["role"],
                 brief=p["brief"],
                 evidence_scope=p["evidence_scope"],
-                profile=p["profile_ref"] or (p["profile"].profile_name if p["profile_ref"] else ""),
+                profile=p.get("effective_profile") or p["profile_ref"],
             )
             for p in prepared_list
         ]
@@ -3157,6 +3323,10 @@ def tool_task_dispatch(
         parent_ctx, wrapped_sess = _build_parent_ctx()
         outcomes_meta: dict[str, dict] = {}
         cancel_ev = getattr(cfg, "_cancel_event", None) or getattr(parent_ctx, "cancel_event", None)
+        verified_ids: set[int] = set()
+        client_factory = make_subagent_client_factory(
+            prepared_list, parent_client=client, verified_client_ids=verified_ids,
+        )
         runner = make_subagent_runner(
             prepared_list,
             parent_cfg=cfg,
@@ -3167,9 +3337,13 @@ def tool_task_dispatch(
             ws=ws,
             cancel_event=cancel_ev,
             outcomes_meta=outcomes_meta,
+            verified_client_ids=verified_ids,
+            parent_lease_active=(getattr(parent_ctx, "model_lease", None) is not None),
         )
         try:
-            outcomes = subagent.run_parallel_subagents(parent_ctx, specs, runner=runner)
+            outcomes = subagent.run_parallel_subagents(
+                parent_ctx, specs, runner=runner, client_factory=client_factory,
+            )
         finally:
             if wrapped_sess and cur_sess is not None:
                 cur_sess.model_lease = parent_ctx.model_lease
@@ -3188,6 +3362,7 @@ def tool_task_dispatch(
     if (
         prep["role"] == "explore"
         and not prep["profile_ref"]
+        and not prep.get("effective_profile")
         and not prep["evidence_scope"]
         and not prep["is_followup"]
         and not getattr(cfg, "allow_subagents", False)
@@ -3198,15 +3373,25 @@ def tool_task_dispatch(
     ):
         return subagent.tool_task(index, cfg, client, prep["brief"], parent=parent)
 
-    # Route single `general` task on a git repo OR any single cross-profile task
-    # under an active parent GPU lease through run_parallel_subagents so it gets
-    # isolated git worktree execution and verified single-GPU lease handoff.
+    # Route ALL `general` tasks (git, unborn git, and non-git isolated staging)
+    # AND any single cross-profile / implicit-role task under an active parent
+    # GPU lease through run_parallel_subagents so it gets isolated staging and
+    # verified single-GPU lease handoff.
+    resolved_differs_from_parent = (
+        prep["profile"].profile_name != prep["parent_profile"].profile_name
+        or (
+            bool(prep["profile"].model_id)
+            and prep["profile"].model_id != prep["parent_profile"].model_id
+        )
+        or bool(prep.get("effective_profile"))
+        or bool(prep["profile_ref"])
+    )
     needs_scheduler = (
-        (prep["role"] == "general" and root_path is not None and subagent._is_git_repo(root_path))
+        (prep["role"] == "general")
         or (
             cur_sess is not None
             and getattr(cur_sess, "model_lease", None) is not None
-            and bool(prep["profile_ref"])
+            and resolved_differs_from_parent
         )
     )
     if needs_scheduler:
@@ -3214,10 +3399,14 @@ def tool_task_dispatch(
             role=prep["role"],
             brief=prep["brief"],
             evidence_scope=prep["evidence_scope"],
-            profile=prep["profile_ref"],
+            profile=prep.get("effective_profile") or prep["profile_ref"],
         )
         parent_ctx, wrapped_sess = _build_parent_ctx()
         outcomes_meta = {}
+        verified_ids = set()
+        client_factory = make_subagent_client_factory(
+            [prep], parent_client=client, verified_client_ids=verified_ids,
+        )
         runner = make_subagent_runner(
             [prep],
             parent_cfg=cfg,
@@ -3228,9 +3417,13 @@ def tool_task_dispatch(
             ws=ws,
             cancel_event=cancel_ev,
             outcomes_meta=outcomes_meta,
+            verified_client_ids=verified_ids,
+            parent_lease_active=(getattr(parent_ctx, "model_lease", None) is not None),
         )
         try:
-            out = subagent.run_parallel_subagents(parent_ctx, [spec], runner=runner)[0]
+            out = subagent.run_parallel_subagents(
+                parent_ctx, [spec], runner=runner, client_factory=client_factory,
+            )[0]
         finally:
             if wrapped_sess and cur_sess is not None:
                 cur_sess.model_lease = parent_ctx.model_lease

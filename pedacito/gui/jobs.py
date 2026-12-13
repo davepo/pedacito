@@ -4061,16 +4061,37 @@ def run_auto(job: Job, opts: dict) -> None:
     saved_creative = cfg.creative_mode
     if "creative" in opts:
         cfg.creative_mode = bool(opts.get("creative"))
-    # An applying Auto run accepts the tool trust boundary: the lookup phase
-    # may move, write, delete and run commands even when the global opt-ins
-    # are off. Plan-only keeps the user's real settings (it must not write).
+    # An applying Auto run without explicit preflight grant / read-only posture
+    # accepts the legacy tool trust boundary for the run; when a
+    # DelegationRunPlan / preflight grant or read-only/plan/safe_mode posture
+    # is active, preserve the isolated preflight grants instead of forcing
+    # allow_write=True / allow_shell=True (WP-9110 item 1.5).
     auto_optins = ("allow_write", "allow_shell")
     saved_optins = {name: cfg.__dict__.get(name, _MISSING)
                     for name in auto_optins}
+    has_delegation_grants = (
+        opts.get("_delegation_plan") is not None
+        or opts.get("_delegation_grants") is not None
+        or opts.get("approved_grants") is not None
+        or opts.get("delegation_grants") is not None
+        or getattr(cfg, "_delegation_plan", None) is not None
+    )
+    perm_mode = str(getattr(cfg, "permission_mode", "") or "").strip().lower()
+    pol = getattr(cfg, "policy", None)
+    pol_mode = str(getattr(pol, "mode", "") or "").strip().lower() if pol is not None else ""
+    pol_sandbox = str(getattr(pol, "sandbox_mode", "") or "").strip().lower() if pol is not None else ""
+    read_only_posture = (
+        bool(getattr(cfg, "safe_mode", False))
+        or perm_mode in ("plan", "read_only", "readonly")
+        or pol_mode in ("plan", "read_only", "readonly")
+        or pol_sandbox == "read-only"
+    )
+    force_auto_optins = apply and not has_delegation_grants and not read_only_posture
     if apply:
         cfg.backup = True
-        for name in auto_optins:
-            setattr(cfg, name, True)
+        if force_auto_optins:
+            for name in auto_optins:
+                setattr(cfg, name, True)
     if images:
         cfg._task_images = list(images)
     try:
@@ -4094,11 +4115,12 @@ def run_auto(job: Job, opts: dict) -> None:
                 lease.release()
         if apply:
             cfg.backup = saved_backup
-            for name, value in saved_optins.items():
-                if value is _MISSING:
-                    cfg.__dict__.pop(name, None)
-                else:
-                    setattr(cfg, name, value)
+            if force_auto_optins:
+                for name, value in saved_optins.items():
+                    if value is _MISSING:
+                        cfg.__dict__.pop(name, None)
+                    else:
+                        setattr(cfg, name, value)
     git_status: dict = {}
     changed: list[str] = []
     if apply:

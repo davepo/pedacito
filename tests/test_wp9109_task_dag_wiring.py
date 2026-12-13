@@ -904,3 +904,230 @@ def test_workflow_dag_subagent_parallel_honors_cancel_failure_missing_client_and
     run_cancel = workflow_dag.run_workflow(spec_dep, root, cfg, cancel_event=cancel)
     assert run_cancel.status == "cancelled"
     assert ran_ver == []
+
+
+# --------------------------------------------------------------------------- #
+# 10. Gate G (9E) Regressions: Rank 1->4 probe deferral & scheduler routing
+# --------------------------------------------------------------------------- #
+
+
+def test_gate_g_9e_defers_child_probe_until_after_parent_unload(tmp_path, monkeypatch):
+    """_prepare_child_plan_item must NEVER probe/warmup child models before
+    run_parallel_subagents suspends and unloads the parent (Rank 1->4)."""
+    from pedacito import leases
+
+    root, idx, cfg = _make_proj(
+        tmp_path,
+        allow_subagents=True,
+        allow_write=True,
+        permission_mode="workspace-write",
+    )
+    _init_git(root)
+
+    events_order: list[tuple[str, str]] = []
+
+    class _TrackingParentClient:
+        def __init__(self, c):
+            self.cfg = c
+            self.site = ""
+
+        def warmup(self):
+            events_order.append(("parent_reload", self.cfg.model))
+
+        def unload(self):
+            events_order.append(("parent_unload", self.cfg.model))
+            return True
+
+        def chat_json(self, *a, **k):
+            return {"action": "done"}
+
+        def chat(self, *a, **k):
+            return "parent"
+
+    class _TrackingChildClient:
+        def __init__(self, c):
+            self.cfg = c
+            self.site = ""
+            self.usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5, cost_usd=0.0)
+
+        def check_readiness(self, *, probe_generation=True, force=False):
+            events_order.append(("child_probe", f"{self.cfg.model}:gen={probe_generation}"))
+            return {"status": "generation_verified", "ok": True}
+
+        def chat_tools(self, messages, tools_list, max_tokens, **kw):
+            events_order.append(("child_chat_tools", self.cfg.model))
+            return {
+                "content": "",
+                "usage": {"completion_tokens": 5},
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "finish", "arguments": json.dumps({"summary": "child ok"})},
+                }],
+            }
+
+    parent_client = _TrackingParentClient(cfg)
+
+    def _fake_create_child(derived_cfg, parent_client=None):
+        events_order.append(("child_create", derived_cfg.model))
+        return _TrackingChildClient(derived_cfg)
+
+    monkeypatch.setattr(exec_tools, "_create_profile_client", _fake_create_child)
+
+    def _fake_unload(self, client):
+        model = getattr(getattr(client, "cfg", None), "model", "")
+        if client is parent_client:
+            events_order.append(("parent_unload", model))
+        else:
+            events_order.append(("child_unload", model))
+        return {"ok": True, "model": model}
+
+    monkeypatch.setattr(subagent.SubagentScheduler, "_unload_model", _fake_unload)
+
+    mgr = leases.ModelLeaseManager(cross_process=False)
+    monkeypatch.setattr(leases, "default_lease_manager", lambda: mgr)
+    parent_lease = mgr.acquire("ses_rank14", cfg.base_url, cfg.model, cfg=cfg)
+    parent_ctx = session_ctx.SessionContext(
+        session_id="ses_rank14", root=root, cfg=cfg, idx=idx,
+        client=parent_client, model_lease=parent_lease, mode="interactive",
+    )
+
+    # 1. _prepare_child_plan_item alone must emit ZERO child creations or probes
+    prep, err = exec_tools._prepare_child_plan_item(
+        idx, cfg, parent_client,
+        {"role": "general", "profile": "qwen9_local", "content": "inspect src/a.py"},
+        parent_policy=None, root=root,
+    )
+    assert err == "" and prep is not None
+    assert events_order == []
+
+    # 2. Full tool_task_dispatch must unload parent BEFORE child_create / child_probe
+    try:
+        with session_ctx.use_session(parent_ctx):
+            obs = exec_tools.tool_task_dispatch(
+                idx, cfg, parent_client,
+                {"role": "general", "profile": "qwen9_local", "content": "inspect src/a.py"},
+            )
+    finally:
+        if getattr(parent_ctx, "model_lease", None) is not None:
+            parent_ctx.model_lease.release()
+
+    assert "SUBAGENT RESULT" in obs
+    assert events_order[0] == ("parent_unload", "Qwen3-27B")
+    assert events_order.index(("parent_unload", "Qwen3-27B")) < events_order.index(("child_create", "Qwen3-9B"))
+    assert events_order.index(("child_create", "Qwen3-9B")) < events_order.index(("child_probe", "Qwen3-9B:gen=True"))
+    assert events_order.index(("child_probe", "Qwen3-9B:gen=True")) < events_order.index(("child_chat_tools", "Qwen3-9B"))
+    assert events_order[-1] == ("parent_reload", "Qwen3-27B")
+    # Child probe ran exactly once (not duplicated inside runner)
+    assert events_order.count(("child_probe", "Qwen3-9B:gen=True")) == 1
+
+
+def test_gate_g_9e_routes_implicit_role_verifier_and_non_git_general_through_scheduler(
+    tmp_path, monkeypatch,
+):
+    """Implicit cfg.roles['verifier'] (profile_ref=='') and non-git general
+    must route through run_parallel_subagents() instead of bypassing the scheduler."""
+    from pedacito import leases
+
+    # Non-git directory!
+    root, idx, cfg = _make_proj(
+        tmp_path,
+        allow_subagents=True,
+        allow_write=True,
+        permission_mode="workspace-write",
+        roles={"verifier": "deepseek_local"},
+    )
+    assert not (root / ".git").exists()
+
+    spy_specs: list[list[subagent.SubagentSpec]] = []
+    real_parallel = subagent.run_parallel_subagents
+
+    def _spy_parallel(parent_ctx, specs, **kw):
+        spy_specs.append(list(specs))
+        return real_parallel(parent_ctx, specs, **kw)
+
+    monkeypatch.setattr(subagent, "run_parallel_subagents", _spy_parallel)
+
+    events_order: list[tuple[str, str]] = []
+
+    class _ParentCli:
+        def __init__(self, c):
+            self.cfg = c
+            self.site = ""
+
+        def warmup(self):
+            events_order.append(("parent_reload", self.cfg.model))
+
+        def chat_json(self, *a, **k):
+            return {"action": "done"}
+
+        def chat(self, *a, **k):
+            return "parent"
+
+    class _ChildVerifierCli:
+        def __init__(self, c):
+            self.cfg = c
+            self.site = ""
+            self.usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5, cost_usd=0.0)
+
+        def check_readiness(self, *, probe_generation=True, force=False):
+            events_order.append(("child_probe", f"{self.cfg.model}:gen={probe_generation}"))
+            return {"status": "generation_verified", "ok": True}
+
+        def chat_tools(self, messages, tools_list, max_tokens, **kw):
+            events_order.append(("child_chat_tools", self.cfg.model))
+            return {
+                "content": "",
+                "usage": {"completion_tokens": 5},
+                "tool_calls": [{
+                    "id": "v1",
+                    "type": "function",
+                    "function": {"name": "finish", "arguments": json.dumps({"summary": "verified ok"})},
+                }],
+            }
+
+    parent_client = _ParentCli(cfg)
+    monkeypatch.setattr(
+        exec_tools, "_create_profile_client",
+        lambda c, parent_client=None: _ChildVerifierCli(c),
+    )
+    monkeypatch.setattr(
+        subagent.SubagentScheduler, "_unload_model",
+        lambda self, cli: (events_order.append(("unload", getattr(getattr(cli, "cfg", None), "model", ""))), {"ok": True})[1],
+    )
+
+    mgr = leases.ModelLeaseManager(cross_process=False)
+    monkeypatch.setattr(leases, "default_lease_manager", lambda: mgr)
+    parent_lease = mgr.acquire("ses_implicit_ver", cfg.base_url, cfg.model, cfg=cfg)
+    parent_ctx = session_ctx.SessionContext(
+        session_id="ses_implicit_ver", root=root, cfg=cfg, idx=idx,
+        client=parent_client, model_lease=parent_lease, mode="interactive",
+    )
+
+    try:
+        with session_ctx.use_session(parent_ctx):
+            # 1. Implicit cfg.roles["verifier"] with NO explicit profile
+            obs_ver = exec_tools.tool_task_dispatch(
+                idx, cfg, parent_client,
+                {"role": "verifier", "content": "verify src/a.py"},
+            )
+            assert "VERIFIER RESULT" in obs_ver
+            assert "independent_verification=True" in obs_ver
+            assert len(spy_specs) == 1
+            assert spy_specs[0][0].role == "verifier"
+            assert spy_specs[0][0].profile == "deepseek_local"
+            assert events_order.index(("unload", "Qwen3-27B")) < events_order.index(("child_probe", "DeepSeek-Flash:gen=True"))
+
+            # 2. Non-git `general` must ALSO enter run_parallel_subagents()
+            spy_specs.clear()
+            obs_gen = exec_tools.tool_task_dispatch(
+                idx, cfg, parent_client,
+                {"role": "general", "profile": "qwen9_local", "content": "inspect src/a.py"},
+            )
+            assert "SUBAGENT RESULT" in obs_gen
+            assert len(spy_specs) == 1
+            assert spy_specs[0][0].role == "general"
+            assert spy_specs[0][0].profile == "qwen9_local"
+    finally:
+        if getattr(parent_ctx, "model_lease", None) is not None:
+            parent_ctx.model_lease.release()
