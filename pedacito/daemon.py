@@ -1566,6 +1566,7 @@ class DaemonServer:
                 due = [ws for ws in self._sessions.values()
                        if ws.state == "paused_rate_limit"
                        and ws.auto_resume_rate_limits
+                       and not ws._rate_limit_worker_exited
                        and now >= ws.rate_limit_reset_at]
                 for ws in due:
                     ws.state = "idle"  # claim this cooldown exactly once
