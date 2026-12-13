@@ -105,7 +105,8 @@ def test_save_user_language_writes_0600(tmp_path, monkeypatch):
     i18n.save_user_language("es")
 
     assert user_config.read_text(encoding="utf-8").strip() == 'language = "es"'
-    assert stat.S_IMODE(user_config.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(user_config.stat().st_mode) == 0o600
 
 
 def test_write_config_hardens_config_backup_and_dirs(tmp_path, monkeypatch):
@@ -128,12 +129,13 @@ def test_write_config_hardens_config_backup_and_dirs(tmp_path, monkeypatch):
 
     settings_api.write_config(user_config, 'language = "es"\n')
 
-    assert stat.S_IMODE(user_config.stat().st_mode) == 0o600
     bak = Path(str(user_config) + ".bak")
     assert bak.exists()
-    assert stat.S_IMODE(bak.stat().st_mode) == 0o600
-    assert stat.S_IMODE(cfg_dir.stat().st_mode) == 0o700
-    assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+    if os.name != "nt":
+        assert stat.S_IMODE(user_config.stat().st_mode) == 0o600
+        assert stat.S_IMODE(bak.stat().st_mode) == 0o600
+        assert stat.S_IMODE(cfg_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
 
 
 # ---------------------------------------------------------------------------

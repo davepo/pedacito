@@ -859,16 +859,18 @@ def test_new_tab_route_avoids_sync_index_load_on_http_thread(gui, tmp_path, monk
 
 def test_static_js_lite_poll_and_preflight_sending_state():
     app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    chat_js = (STATIC_DIR / "views" / "chat.js").read_text(encoding="utf-8")
     dialogs_js = (STATIC_DIR / "views" / "dialogs.js").read_text(encoding="utf-8")
 
     # Stop forcing lite=false on empty chats.
     assert "const lite = !refreshNeedFull && !!RT.es && RT.es.readyState === 1;" in app_js
     assert "S.msgs.length > 0" not in app_js.split("function refreshState", 1)[1][:300]
 
-    # Subtle sending state on #sendBtn during preflight.
+    # Subtle sending state on #sendBtn during preflight (reactive via S.ui.preflightBusy).
     assert "S.ui.preflightBusy" in app_js
-    assert "sendBtn.setAttribute('aria-busy', 'true')" in app_js
-    assert "sendBtn.classList.add('busy')" in app_js
+    assert "const preflightBusy = !j && !!S.ui.preflightBusy;" in chat_js
+    assert "aria-busy=${preflightBusy ? 'true' : null}" in chat_js
+    assert "gui.composer.sending" in chat_js
 
     # securityPreflight forwards pending profile, architect, hybrid, and auto_route.
     assert "profile: body.profile || ''" in dialogs_js

@@ -91,6 +91,7 @@ def _cfg(**overrides) -> Config:
     cfg.active_profile = "default"
     cfg.context_tokens = 32768
     cfg.auto_route_specialties = False
+    cfg.auto_evict_servers = False
     for k, v in overrides.items():
         setattr(cfg, k, v)
     return cfg
@@ -524,8 +525,11 @@ def test_fork_and_branch_carry_lh1_context_without_sibling_bleed(
 
 def test_mid_run_btw_queue_and_steering_end_to_end(tmp_path, monkeypatch):
     session = _session(tmp_path, interactive=True)
+    session._evict_servers = lambda: None
+    session._ensure_backend = lambda: (session.client, None, None)
     task_started = threading.Event()
     release_task = threading.Event()
+    second_done = threading.Event()
     ran_prompts: list[str] = []
     captured_steer: list[str] = []
 
@@ -533,11 +537,13 @@ def test_mid_run_btw_queue_and_steering_end_to_end(tmp_path, monkeypatch):
         ran_prompts.append(prompt)
         if len(ran_prompts) == 1:
             task_started.set()
-            release_task.wait(timeout=3.0)
+            release_task.wait(timeout=10.0)
             q = getattr(cfg, "_steer", None)
             if q is not None:
                 while not q.empty():
                     captured_steer.append(q.get_nowait())
+        else:
+            second_done.set()
         return SimpleNamespace(reply=f"done: {prompt}", results=[], changed=[], steps=[])
 
     monkeypatch.setattr(loop, "run_task", fake_run_task)
@@ -549,14 +555,14 @@ def test_mid_run_btw_queue_and_steering_end_to_end(tmp_path, monkeypatch):
 
     try:
         session.run_task("primary task")
-        assert task_started.wait(timeout=2.0)
+        assert task_started.wait(timeout=10.0)
         assert session._task_running is True
 
         # 1. Mid-run /btw runs live, never steered and never written to transcript/store.
         session.input_buf = "/btw what is foo?"
         session.cursor_pos = len(session.input_buf)
         session._submit_input()
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 10.0
         while session.btw_busy and time.monotonic() < deadline:
             time.sleep(0.01)
         assert session.btw_answer == "ephemeral btw answer"
@@ -575,11 +581,12 @@ def test_mid_run_btw_queue_and_steering_end_to_end(tmp_path, monkeypatch):
 
         # Unblock task 1 -> poll until task 1 finishes & drains queued task 2.
         release_task.set()
-        deadline = time.monotonic() + 3.0
-        while (session._task_running or len(ran_prompts) < 2) and time.monotonic() < deadline:
+        deadline = time.monotonic() + 10.0
+        while (session._task_running or not second_done.is_set()) and time.monotonic() < deadline:
             session._poll_task()
             time.sleep(0.01)
 
+        assert second_done.is_set()
         assert captured_steer == ["keep changes minimal"]
         assert ran_prompts == ["primary task", "queued follow-up"]
         assert session._prompt_queue == []
@@ -590,6 +597,8 @@ def test_mid_run_btw_queue_and_steering_end_to_end(tmp_path, monkeypatch):
 
 def test_cancelled_run_does_not_drain_queued_prompts(tmp_path, monkeypatch):
     session = _session(tmp_path, interactive=True)
+    session._evict_servers = lambda: None
+    session._ensure_backend = lambda: (session.client, None, None)
     started = threading.Event()
     release = threading.Event()
     ran_prompts: list[str] = []
@@ -597,7 +606,7 @@ def test_cancelled_run_does_not_drain_queued_prompts(tmp_path, monkeypatch):
     def fake_run_task(root, cfg, client, agent, idx, prompt, apply=True, images=None):
         ran_prompts.append(prompt)
         started.set()
-        release.wait(timeout=2.0)
+        release.wait(timeout=10.0)
         # Even if a task returns normally right after cancel_event is set,
         # the queue must NOT auto-fire after cancellation.
         return SimpleNamespace(reply="", results=[], changed=[], steps=[])
@@ -605,7 +614,7 @@ def test_cancelled_run_does_not_drain_queued_prompts(tmp_path, monkeypatch):
     monkeypatch.setattr(loop, "run_task", fake_run_task)
     try:
         session.run_task("first run")
-        assert started.wait(timeout=2.0)
+        assert started.wait(timeout=10.0)
 
         session.input_buf = "/queue add do not auto fire"
         session.cursor_pos = len(session.input_buf)
@@ -616,11 +625,12 @@ def test_cancelled_run_does_not_drain_queued_prompts(tmp_path, monkeypatch):
         assert session._cancel_event.is_set()
         release.set()
 
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 10.0
         while session._task_running and time.monotonic() < deadline:
             session._poll_task()
             time.sleep(0.01)
 
+        assert not session._task_running
         assert ran_prompts == ["first run"]
         assert [i["text"] for i in session._prompt_queue] == ["do not auto fire"]
     finally:

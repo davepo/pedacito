@@ -34,7 +34,11 @@ requires_pw = pytest.mark.skipif(
 
 @pytest.fixture
 def gui(_shared_gui):  # noqa: F811
-    return _shared_gui
+    with core.STATE.lock:
+        core.STATE.last_resolved_route = ""
+    yield _shared_gui
+    with core.STATE.lock:
+        core.STATE.last_resolved_route = ""
 
 
 def _multi_profile_cfg(
@@ -122,6 +126,7 @@ def _setup_multi_project(gui, proj: Path, cfg: Config | None = None, *, git_init
     core.STATE.set_root(proj)
     with core.STATE.lock:
         core.STATE.cfg = eff_cfg
+        core.STATE.last_resolved_route = ""
         core.STATE.index_meta = {"indexed": True, "files": 1, "chunks": 1, "time": time.time()}
         core.STATE.idx = SimpleNamespace(root=proj, files={"app.py": {}}, chunks=[])
         core.STATE.agent = SimpleNamespace(index=core.STATE.idx, cfg=eff_cfg)
@@ -928,11 +933,13 @@ def test_gate_g_9h_run_auto_preserves_preflight_grants_and_readonly_posture(
 
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline and not seen_runs:
+        if core.STATE.job is None or not core.STATE.job.active:
+            break
         time.sleep(0.02)
     while core.STATE.job is not None and core.STATE.job.active:
         time.sleep(0.02)
 
-    assert len(seen_runs) == 1
+    assert len(seen_runs) == 1, f"run_auto did not invoke _cmd_auto; messages={core.STATE.messages!r}"
     assert seen_runs[0]["allow_subagents"] is True
     assert seen_runs[0]["allow_write"] is True
     assert seen_runs[0]["allow_shell"] is False

@@ -104,6 +104,7 @@ def test_modified_js_files_pass_node_syntax_check():
             ["node", "--check", str(STATIC / rel)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
         )
         assert res.returncode == 0, f"node --check failed for {rel}: {res.stderr}"
@@ -219,6 +220,7 @@ process.stdout.write(JSON.stringify(out));
         ["node", "-e", script],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     results = json.loads(res.stdout)

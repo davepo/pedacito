@@ -464,8 +464,8 @@ def test_pre_run_copy_failure_records_no_complete_checkpoint(
         tmp_path, monkeypatch):
     root = tmp_path / "proj"
     root.mkdir()
-    (root / "a.py").write_text("a\n", encoding="utf-8")
-    (root / "b.py").write_text("b\n", encoding="utf-8")
+    (root / "a.py").write_bytes(b"a\n")
+    (root / "b.py").write_bytes(b"b\n")
     real_put = recovery_store.RecoveryStore.put
 
     def fail_one(self, data, **kwargs):

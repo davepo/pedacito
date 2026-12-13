@@ -90,10 +90,21 @@ def test_macos_stale_lock_recovers_with_mocked_ps(tmp_path, monkeypatch):
     monkeypatch.setattr(workspace, "_pid_alive", lambda pid: True)
     monkeypatch.setattr(subprocess, "run", fake_ps)
 
+    # On Windows, workspace._process_start_time checks os.name == "nt" before
+    # falling through to /proc and ps. Proxy workspace.os so this test always
+    # exercises the macOS ps fallback without altering global os.name for Path.
+    class _PosixOsProxy:
+        name = "posix"
+
+        def __getattr__(self, attr):
+            return getattr(os, attr)
+
+    monkeypatch.setattr(workspace, "os", _PosixOsProxy())
+
     orig_read_text = Path.read_text
 
     def no_proc_stat(self, *args, **kwargs):
-        if str(self).startswith("/proc/"):
+        if self.as_posix().startswith("/proc/"):
             raise FileNotFoundError(str(self))
         return orig_read_text(self, *args, **kwargs)
 

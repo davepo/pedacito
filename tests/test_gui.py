@@ -1139,6 +1139,8 @@ def test_explain_populates_the_state_transcript_with_prompt_and_answer(project):
 
 @pytest.mark.network
 def test_explain_without_an_index_is_refused_with_guidance(gui, fake_port):
+    """Ask/explain on an unindexed project auto-builds the index on demand
+    and answers with an assistant reply (no error refusal)."""
     gui.post("/api/settings/setup", {"base_url": f"http://127.0.0.1:{fake_port}/v1",
                                      "model": "fake-model", "vram_gb": "8"})
     root = gui.tmp / "p2"
@@ -1146,12 +1148,15 @@ def test_explain_without_an_index_is_refused_with_guidance(gui, fake_port):
     (root / "a.py").write_text("x = 1\n", encoding="utf-8")
     gui.post("/api/project", {"path": str(root), "profile": ""})
     assert gui.wait_idle(30)
-    # Ask about code still needs an index; Task and Auto build one on demand
-    # (test_task_on_unindexed_dir_auto_indexes_and_runs below).
-    gui.post("/api/run", {"mode": "explain", "text": "what does a.py do?"})
-    assert gui.wait_idle(30)
+    assert gui.get("/api/state")[1]["has_index"] is False
+    status, _ = gui.post("/api/run", {"mode": "explain", "text": "what does a.py do?"})
+    assert status == 202 and gui.wait_idle(30)
+    state = gui.get("/api/state")[1]
+    assert not state["error"], state["messages"]
+    assert state["has_index"] is True and state["index_files"] == 1
+    assert any(m.get("kind") == "indexed" for m in state["messages"])
     last = core.STATE.messages[-1]
-    assert last["role"] == "error" and "index" in last["text"]
+    assert last["role"] == "assistant" and last["text"].strip()
 
 
 @pytest.mark.network
@@ -1280,10 +1285,23 @@ def test_new_job_completion_adopts_project_indexes_and_carries_the_turn(
     # the outgoing (project-less) scope kept its own flushed copy
     assert list(core.threads_dir(None).glob("*.json"))
     # the SSE job-end event carries the hook the page listens for
-    events, gap = core.STATE.bus.wait(0, timeout=1)
-    assert not gap
-    ends = [e for e in events if e.get("type") == "job"
-            and e.get("state") == "end" and e.get("kind") == "new"]
+    # (end_job clears job.active before persisting session status and
+    # publishing the terminal bus event, so advance the cursor until it lands)
+    ends = []
+    cursor = 0
+    deadline = time.monotonic() + 5.0
+    while not ends and time.monotonic() < deadline:
+        remaining = max(0.05, deadline - time.monotonic())
+        events, gap = core.STATE.bus.wait(cursor, timeout=remaining)
+        assert not gap
+        if events:
+            cursor = events[-1]["seq"]
+            ends.extend(
+                e for e in events
+                if e.get("type") == "job"
+                and e.get("state") == "end"
+                and e.get("kind") == "new"
+            )
     assert ends and ends[-1]["project_root"] == resolved
 
 

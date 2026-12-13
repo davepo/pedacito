@@ -329,7 +329,7 @@ def test_w022_plan_save_rejects_stale_version(gui):  # noqa: F811
     from pedacito.gui import core
     root = gui.tmp / "proj"
     root.mkdir()
-    (root / "PLAN.md").write_text("v1\n", encoding="utf-8")
+    (root / "PLAN.md").write_text("v1\n", encoding="utf-8", newline="\n")
     core.STATE.root = root
     core.STATE.cfg = SimpleNamespace(auto_plan_file="PLAN.md")
     core.STATE.plan_path = root / "PLAN.md"
@@ -362,7 +362,7 @@ def test_w022_plan_payload_returns_version(gui):  # noqa: F811
     root = gui.tmp / "proj"
     root.mkdir()
     plan_text = "# Plan\n\nGoal: build it\n\n- [ ] task\n"
-    (root / "PLAN.md").write_text(plan_text, encoding="utf-8")
+    (root / "PLAN.md").write_text(plan_text, encoding="utf-8", newline="\n")
     core.STATE.root = root
     core.STATE.cfg = SimpleNamespace(auto_plan_file="PLAN.md")
     core.STATE.plan_path = root / "PLAN.md"

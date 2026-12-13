@@ -16,7 +16,7 @@ import { HelpDrawer, HowPane } from './views/help.js';
 import { openBenchmarks } from './views/benchmarks.js';
 import { SecurityBanner } from './views/security.js';
 import { decidePermission, syncPermissionModal } from './views/permission.js';
-import { SearchMessageList, SessionsSidebar, loadRecentSessions, sessionStatusMeta, toggleSessionsSidebar } from './views/sessions.js';
+import { SearchMessageList, SessionTabItem, SessionsSidebar, clearScopedDraft, closeGuiSession, loadRecentSessions, persistSessionDrafts, pruneScopedMap, readScopedDraft, readSessionDrafts, safeJsonMap, scopeKey, threadScopeKey, toggleSessionsSidebar, writeScopedDraft } from './views/sessions.js';
 import { openIndexScopeModal } from './views/index_scope.js';
 import { md } from './views/markdown.js';
 import { CommandPalette, closePalette, openPalette } from './views/palette.js';
@@ -398,20 +398,9 @@ function ssRemove(key) {
   }
 })();
 
-function safeJsonMap(raw) {
-  if (!raw || typeof raw !== 'string') return {};
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch (e) { return {}; }
-}
-
 const GUI_DEFAULT_SESSION = 'gui-default';
 const DRAFT_KEY = 'pedacito_draft_prompt';
-const SCOPED_DRAFTS_KEY = 'pdc_scoped_drafts_v1';
 const SCOPED_OPTS_KEY = 'pdc_scoped_opts_v1';
-const SESSION_DRAFTS_KEY = 'pdc_session_drafts';
-const MAX_SCOPED_ENTRIES = 60;
 
 function scopeIdentityOf(s, sid) {
   s = s || S.status || {};
@@ -429,50 +418,6 @@ function currentScope(modeOverride) {
     thread: id.thread,
     mode: String(modeOverride || (typeof S !== 'undefined' ? S.mode : 'auto-route') || 'auto-route'),
   };
-}
-function scopeKey(sc) {
-  return JSON.stringify([
-    String((sc && sc.workspace) || '__scratchpad__'),
-    String((sc && sc.session) || GUI_DEFAULT_SESSION),
-    String((sc && sc.thread) || '__default__'),
-    String((sc && sc.mode) || 'auto-route'),
-  ]);
-}
-function threadScopeKey(sc) {
-  return JSON.stringify([
-    String((sc && sc.workspace) || '__scratchpad__'),
-    String((sc && sc.session) || GUI_DEFAULT_SESSION),
-    String((sc && sc.thread) || '__default__'),
-  ]);
-}
-function pruneScopedMap(map) {
-  const keys = Object.keys(map);
-  if (keys.length <= MAX_SCOPED_ENTRIES) return map;
-  keys.slice(0, keys.length - MAX_SCOPED_ENTRIES).forEach((k) => { delete map[k]; });
-  return map;
-}
-function readScopedDraft(sc) {
-  if (!sc) return '';
-  const k = scopeKey(sc);
-  const sessMap = safeJsonMap(ssGet(SCOPED_DRAFTS_KEY, '{}'));
-  if (typeof sessMap[k] === 'string') return sessMap[k];
-  const localMap = safeJsonMap(lsGet(SCOPED_DRAFTS_KEY, '{}'));
-  return typeof localMap[k] === 'string' ? localMap[k] : '';
-}
-function writeScopedDraft(sc, text) {
-  if (!sc) return;
-  const k = scopeKey(sc);
-  const val = String(text || '');
-  const sessMap = safeJsonMap(ssGet(SCOPED_DRAFTS_KEY, '{}'));
-  if (val) sessMap[k] = val; else delete sessMap[k];
-  ssSet(SCOPED_DRAFTS_KEY, JSON.stringify(pruneScopedMap(sessMap)));
-  const localMap = safeJsonMap(lsGet(SCOPED_DRAFTS_KEY, '{}'));
-  if (val) localMap[k] = val; else delete localMap[k];
-  lsSet(SCOPED_DRAFTS_KEY, JSON.stringify(pruneScopedMap(localMap)));
-}
-function clearScopedDraft(sc) {
-  if (!sc) return;
-  writeScopedDraft(sc, '');
 }
 
 function readDraft() {
@@ -552,13 +497,6 @@ function isNewerVersion(candidate, base) {
 const savedUpdateDismissed = readUpdateDismissed();
 const savedMode = lsGet('pedacito_mode', 'auto-route') || 'auto-route';
 const savedCreative = lsGet('pedacito_creative', '0') === '1';
-
-function readSessionDrafts() {
-  return safeJsonMap(ssGet(SESSION_DRAFTS_KEY, '{}'));
-}
-function persistSessionDrafts() {
-  ssSet(SESSION_DRAFTS_KEY, JSON.stringify(S.sessionDrafts));
-}
 
 const S = {
   status: {},
@@ -1450,25 +1388,6 @@ function newGuiSession() {
   });
 }
 
-function closeGuiSession(sid) {
-  if (!sid || sid === GUI_DEFAULT_SESSION) return;
-  if (sid === S.activeSessionId) switchGuiSession(GUI_DEFAULT_SESSION, { keep: false });
-  PDC.api('/api/gui/sessions/close', { session_id: sid }).then((j) => {
-    if (!j.ok) { PDC.toast(j.detail || 'Could not close that tab.', true); return; }
-    S.guiSessions = j.sessions || S.guiSessions;
-    delete S.sessionDrafts[sid];
-    delete S.sessionScroll[sid];
-    persistSessionDrafts();
-    emit();
-  });
-}
-
-const ATTN_LABELS = { running: 'running', waiting_permission: 'perm', waiting_review: 'review', done: 'done', failed: 'failed', cancelled: 'stopped', partial: 'partial', blocked: 'blocked' };
-function attentionBadge(state) {
-  const label = ATTN_LABELS[state];
-  return label ? html`<span class=${'attn attn-' + state} title=${state}>${label}</span>` : null;
-}
-
 function scrollSessionTabs(dir) {
   const track = $('sessionTabs');
   if (track) track.scrollBy({ left: dir * 180, behavior: 'smooth' });
@@ -1487,26 +1406,9 @@ function SessionTabBar() {
         <button class="sess-scroll" id="sessScrollL" title="scroll tabs left"
                 aria-label="scroll tabs left" onClick=${() => scrollSessionTabs(-1)}>\u2039</button>
         <div class="session-tabs" id="sessionTabs">
-          ${rows.map((row) => {
-            const on = row.session_id === S.activeSessionId;
-            const st = sessionStatusMeta(row.status || row.attention_state);
-            const urgentBadge = (row.attention_state === 'waiting_permission' || row.attention_state === 'waiting_review')
-              ? attentionBadge(row.attention_state) : null;
-            return html`
-              <div key=${row.session_id} class=${'sess-tab' + (on ? ' on' : '')}>
-                <button class="sess-tab-main" role="tab" aria-selected=${on ? 'true' : 'false'}
-                        title=${(row.root || row.title) + ' \u2014 ' + st.label}
-                        onClick=${() => switchGuiSession(row.session_id)}>
-                  <span class=${'sess-status ' + st.cls} title=${st.label} aria-label=${st.label}>${st.glyph}</span>
-                  ${urgentBadge}
-                  <span class="sess-tab-title">${row.title || row.session_id}</span>
-                </button>
-                ${row.session_id !== GUI_DEFAULT_SESSION ? html`
-                  <button class="sess-tab-close" title=${PDC.t('gui.session.close', null, 'Close tab')}
-                          aria-label=${PDC.t('gui.session.close', null, 'Close tab')}
-                          onClick=${() => closeGuiSession(row.session_id)}>\u00d7</button>` : null}
-              </div>`;
-          })}
+          ${rows.map((row) => html`
+            <${SessionTabItem} key=${row.session_id} row=${row} active=${row.session_id === S.activeSessionId}
+                               onSwitch=${switchGuiSession} onClose=${closeGuiSession} />`)}
         </div>
         <button class="sess-scroll" id="sessScrollR" title="scroll tabs right"
                 aria-label="scroll tabs right" onClick=${() => scrollSessionTabs(1)}>\u203a</button>

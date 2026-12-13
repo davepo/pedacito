@@ -95,9 +95,10 @@ def test_profile_names_ride_as_a_secondary_line():
 def test_load_unload_pin_still_route_by_the_registry_name():
     # The relabel is display-only: every action must keep sending the
     # registry key (s.name), which _resolve_server matches -- never the
-    # kind + host display title. Load, unload, Pin and Unpin: four payloads.
+    # kind + host display title. Load, header unload/eject-all, per-model
+    # unload (when multiple models are loaded), Pin and Unpin: five payloads.
     dialog = _dialog_src()
-    assert dialog.count("server: s.name") == 4
+    assert dialog.count("server: s.name") == 5
 
 
 def test_dialog_explains_that_load_creates_no_profile():

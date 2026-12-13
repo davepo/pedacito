@@ -64,8 +64,11 @@ def _init_repo(tmp_path: Path, commit: bool = True) -> Path:
                    check=True)
     subprocess.run(["git", "config", "user.name", "test"], cwd=tmp_path,
                    check=True)
+    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=tmp_path,
+                   check=True)
     if commit:
-        (tmp_path / "seed.txt").write_text("seed\n", encoding="utf-8")
+        (tmp_path / "seed.txt").write_text("seed\n", encoding="utf-8",
+                                           newline="\n")
         subprocess.run(["git", "add", "seed.txt"], cwd=tmp_path, check=True)
         subprocess.run(["git", "commit", "-qm", "init"], cwd=tmp_path,
                        check=True)
@@ -89,19 +92,24 @@ def _make_dirty_repo(root: Path) -> dict[str, bytes]:
     file, a staged rename and a staged deletion. Returns the exact working-tree
     bytes of each dirty path for later byte-for-byte comparison."""
     # a.txt: staged edit, then a further unstaged edit on top (same file).
-    (root / "a.txt").write_text("line1\nline2\n", encoding="utf-8")
-    (root / "b.txt").write_text("old-name\n", encoding="utf-8")
-    (root / "gone.txt").write_text("to delete\n", encoding="utf-8")
-    (root / "clean.txt").write_text("clean base\n", encoding="utf-8")
+    (root / "a.txt").write_text("line1\nline2\n", encoding="utf-8",
+                                newline="\n")
+    (root / "b.txt").write_text("old-name\n", encoding="utf-8", newline="\n")
+    (root / "gone.txt").write_text("to delete\n", encoding="utf-8",
+                                   newline="\n")
+    (root / "clean.txt").write_text("clean base\n", encoding="utf-8",
+                                    newline="\n")
     subprocess.run(["git", "add", "a.txt", "b.txt", "gone.txt", "clean.txt"],
                    cwd=root, check=True)
     subprocess.run(["git", "commit", "-qm", "init"], cwd=root, check=True)
 
-    (root / "a.txt").write_text("line1\nSTAGED\nline2\n", encoding="utf-8")
+    (root / "a.txt").write_text("line1\nSTAGED\nline2\n", encoding="utf-8",
+                                newline="\n")
     subprocess.run(["git", "add", "a.txt"], cwd=root, check=True)     # staged
     (root / "a.txt").write_text("line1\nSTAGED\nUNSTAGED\nline2\n",
-                                encoding="utf-8")                      # unstaged
-    (root / "new.txt").write_text("untracked\n", encoding="utf-8")     # untracked
+                                encoding="utf-8", newline="\n")       # unstaged
+    (root / "new.txt").write_text("untracked\n", encoding="utf-8",
+                                  newline="\n")                       # untracked
     subprocess.run(["git", "mv", "b.txt", "c.txt"], cwd=root, check=True)
     subprocess.run(["git", "rm", "-q", "gone.txt"], cwd=root, check=True)
 
@@ -229,7 +237,7 @@ def test_carry_over_leaves_parent_repo_untouched_during_delegation(tmp_path):
 
 def test_unborn_git_init_isolated_staging_no_autocommit(tmp_path):
     root = _init_repo(tmp_path, commit=False)   # git init, no first commit
-    (root / "a.txt").write_text("hello\n", encoding="utf-8")
+    (root / "a.txt").write_text("hello\n", encoding="utf-8", newline="\n")
 
     b = sp.capture_dirty_baseline(root)
     assert b.is_git and not b.has_head and b.head_sha == ""
@@ -244,7 +252,8 @@ def test_unborn_git_init_isolated_staging_no_autocommit(tmp_path):
     try:
         assert staging.kind == "staging_copy"
         assert staging.base_content["a.txt"] == b"hello\n"
-        (staging.path / "a.txt").write_text("child edit\n", encoding="utf-8")
+        (staging.path / "a.txt").write_text("child edit\n", encoding="utf-8",
+                                            newline="\n")
         diff = sp.extract_child_diff(staging.path, staging.base_content)
         result = sp.patch_back(root, b, diff, child_id="u")
         assert result.ok and result.action == "applied"
@@ -422,9 +431,10 @@ def test_proposal_artifact_survives_cleanup(tmp_path):
 
 def test_unborn_git_uall_captures_untracked_directory_files(tmp_path):
     root = _init_repo(tmp_path, commit=False)   # git init, no first commit
-    (root / "top.py").write_text("top\n", encoding="utf-8")
+    (root / "top.py").write_text("top\n", encoding="utf-8", newline="\n")
     (root / "src").mkdir()
-    (root / "src" / "app.py").write_text("app\n", encoding="utf-8")
+    (root / "src" / "app.py").write_text("app\n", encoding="utf-8",
+                                         newline="\n")
     (root / "src" / "__init__.py").write_bytes(b"")   # a real 0-byte file
 
     b = sp.capture_dirty_baseline(root)
@@ -451,7 +461,8 @@ def test_unborn_git_uall_captures_untracked_directory_files(tmp_path):
 def test_committed_repo_uall_captures_untracked_directory_files(tmp_path):
     root = _init_repo(tmp_path, commit=True)
     (root / "notes").mkdir()
-    (root / "notes" / "todo.txt").write_text("todo\n", encoding="utf-8")
+    (root / "notes" / "todo.txt").write_text("todo\n", encoding="utf-8",
+                                             newline="\n")
 
     b = sp.capture_dirty_baseline(root)
     assert b.is_git and b.has_head

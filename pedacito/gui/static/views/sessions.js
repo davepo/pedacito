@@ -7,7 +7,118 @@ import { html } from '../vendor.js';
 import { MessageView, inputEl } from './chat.js';
 import { securityPreflight } from './dialogs.js';
 import { startRun } from './workspace.js';
-import { MODES, PDC, S, emit, loadSnapshot, setView, writeDraft } from '../app.js';
+import { MODES, PDC, S, emit, loadSnapshot, lsGet, lsSet, setView, ssGet, ssSet, switchGuiSession, writeDraft } from '../app.js';
+
+const GUI_DEFAULT_SESSION = 'gui-default';
+const SCOPED_DRAFTS_KEY = 'pdc_scoped_drafts_v1';
+const SESSION_DRAFTS_KEY = 'pdc_session_drafts';
+const MAX_SCOPED_ENTRIES = 60;
+
+function safeJsonMap(raw) {
+  if (!raw || typeof raw !== 'string') return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (e) { return {}; }
+}
+
+function scopeKey(sc) {
+  return JSON.stringify([
+    String((sc && sc.workspace) || '__scratchpad__'),
+    String((sc && sc.session) || GUI_DEFAULT_SESSION),
+    String((sc && sc.thread) || '__default__'),
+    String((sc && sc.mode) || 'auto-route'),
+  ]);
+}
+
+function threadScopeKey(sc) {
+  return JSON.stringify([
+    String((sc && sc.workspace) || '__scratchpad__'),
+    String((sc && sc.session) || GUI_DEFAULT_SESSION),
+    String((sc && sc.thread) || '__default__'),
+  ]);
+}
+
+function pruneScopedMap(map) {
+  const keys = Object.keys(map);
+  if (keys.length <= MAX_SCOPED_ENTRIES) return map;
+  keys.slice(0, keys.length - MAX_SCOPED_ENTRIES).forEach((k) => { delete map[k]; });
+  return map;
+}
+
+function readScopedDraft(sc) {
+  if (!sc) return '';
+  const k = scopeKey(sc);
+  const sessMap = safeJsonMap(ssGet(SCOPED_DRAFTS_KEY, '{}'));
+  if (typeof sessMap[k] === 'string') return sessMap[k];
+  const localMap = safeJsonMap(lsGet(SCOPED_DRAFTS_KEY, '{}'));
+  return typeof localMap[k] === 'string' ? localMap[k] : '';
+}
+
+function writeScopedDraft(sc, text) {
+  if (!sc) return;
+  const k = scopeKey(sc);
+  const val = String(text || '');
+  const sessMap = safeJsonMap(ssGet(SCOPED_DRAFTS_KEY, '{}'));
+  if (val) sessMap[k] = val; else delete sessMap[k];
+  ssSet(SCOPED_DRAFTS_KEY, JSON.stringify(pruneScopedMap(sessMap)));
+  const localMap = safeJsonMap(lsGet(SCOPED_DRAFTS_KEY, '{}'));
+  if (val) localMap[k] = val; else delete localMap[k];
+  lsSet(SCOPED_DRAFTS_KEY, JSON.stringify(pruneScopedMap(localMap)));
+}
+
+function clearScopedDraft(sc) {
+  if (!sc) return;
+  writeScopedDraft(sc, '');
+}
+
+function readSessionDrafts() {
+  return safeJsonMap(ssGet(SESSION_DRAFTS_KEY, '{}'));
+}
+
+function persistSessionDrafts() {
+  ssSet(SESSION_DRAFTS_KEY, JSON.stringify(S.sessionDrafts));
+}
+
+function closeGuiSession(sid) {
+  if (!sid || sid === GUI_DEFAULT_SESSION) return;
+  if (sid === S.activeSessionId) switchGuiSession(GUI_DEFAULT_SESSION, { keep: false });
+  PDC.api('/api/gui/sessions/close', { session_id: sid }).then((j) => {
+    if (!j.ok) { PDC.toast(j.detail || 'Could not close that tab.', true); return; }
+    S.guiSessions = j.sessions || S.guiSessions;
+    delete S.sessionDrafts[sid];
+    delete S.sessionScroll[sid];
+    persistSessionDrafts();
+    emit();
+  });
+}
+
+const ATTN_LABELS = { running: 'running', waiting_permission: 'perm', waiting_review: 'review', done: 'done', failed: 'failed', cancelled: 'stopped', partial: 'partial', blocked: 'blocked' };
+
+function attentionBadge(state) {
+  const label = ATTN_LABELS[state];
+  return label ? html`<span class=${'attn attn-' + state} title=${state}>${label}</span>` : null;
+}
+
+function SessionTabItem({ row, active, onSwitch, onClose }) {
+  const st = sessionStatusMeta(row.status || row.attention_state);
+  const urgentBadge = (row.attention_state === 'waiting_permission' || row.attention_state === 'waiting_review')
+    ? attentionBadge(row.attention_state) : null;
+  return html`
+    <div class=${'sess-tab' + (active ? ' on' : '')}>
+      <button class="sess-tab-main" role="tab" aria-selected=${active ? 'true' : 'false'}
+              title=${(row.root || row.title) + ' \u2014 ' + st.label}
+              onClick=${() => onSwitch(row.session_id)}>
+        <span class=${'sess-status ' + st.cls} title=${st.label} aria-label=${st.label}>${st.glyph}</span>
+        ${urgentBadge}
+        <span class="sess-tab-title">${row.title || row.session_id}</span>
+      </button>
+      ${row.session_id !== GUI_DEFAULT_SESSION ? html`
+        <button class="sess-tab-close" title=${PDC.t('gui.session.close', null, 'Close tab')}
+                aria-label=${PDC.t('gui.session.close', null, 'Close tab')}
+                onClick=${() => onClose(row.session_id)}>\u00d7</button>` : null}
+    </div>`;
+}
 
 const SESSIONS_PAGE_SIZE = 50;
 let recentReqSeq = 0;
@@ -654,4 +765,4 @@ function SessionsSidebar() {
     </div>`;
 }
 
-export { SearchMessageList, SessionsSidebar, loadRecentSessions, sessionStatusMeta, toggleSessionsSidebar };
+export { ATTN_LABELS, SearchMessageList, SessionTabItem, SessionsSidebar, attentionBadge, clearScopedDraft, closeGuiSession, loadRecentSessions, persistSessionDrafts, pruneScopedMap, readScopedDraft, readSessionDrafts, safeJsonMap, scopeKey, sessionStatusMeta, threadScopeKey, toggleSessionsSidebar, writeScopedDraft };

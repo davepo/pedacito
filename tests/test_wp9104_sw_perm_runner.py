@@ -8,7 +8,8 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler
 
 import pytest
-from playwright.sync_api import sync_playwright
+
+sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 STATIC_DIR = ROOT / "pedacito" / "gui" / "static"
@@ -490,28 +491,28 @@ def test_fold_msg_stick_to_bottom_and_idempotency_retry_and_allow_truncate(stati
         # 1. Lost-ack retry keeps identical idempotency_key; success clears; editing generates new key
         page.fill("#input", "Explain async generators")
         page.click("#sendBtn")
-        page.wait_for_function("() => !document.getElementById('sendBtn').disabled", timeout=5000)
+        page.wait_for_function("() => !window.PDC.S.ui.preflightBusy && !document.getElementById('sendBtn').disabled", timeout=5000)
         assert len(chat_requests) == 1
         key1 = chat_requests[0]["idempotency_key"]
 
         # Retry after dropped connection -> SAME idempotency_key
         fail_mode["mode"] = "err"
         page.click("#sendBtn")
-        page.wait_for_function("() => !document.getElementById('sendBtn').disabled", timeout=5000)
+        page.wait_for_function("() => !window.PDC.S.ui.preflightBusy && !document.getElementById('sendBtn').disabled", timeout=5000)
         assert len(chat_requests) == 2
         assert chat_requests[1]["idempotency_key"] == key1
 
         # Retry after 502 error -> STILL SAME idempotency_key, now succeeds
         fail_mode["mode"] = "ok"
         page.click("#sendBtn")
-        page.wait_for_function("() => !document.getElementById('sendBtn').disabled && document.getElementById('input').value === ''", timeout=5000)
+        page.wait_for_function("() => !window.PDC.S.ui.preflightBusy && !document.getElementById('sendBtn').disabled && document.getElementById('input').value === ''", timeout=5000)
         assert len(chat_requests) == 3
         assert chat_requests[2]["idempotency_key"] == key1
 
         # Sending a new draft (even identical text after ack) gets a NEW idempotency_key
         page.fill("#input", "Explain async generators")
         page.click("#sendBtn")
-        page.wait_for_function("() => !document.getElementById('sendBtn').disabled && document.getElementById('input').value === ''", timeout=5000)
+        page.wait_for_function("() => !window.PDC.S.ui.preflightBusy && !document.getElementById('sendBtn').disabled && document.getElementById('input').value === ''", timeout=5000)
         assert len(chat_requests) == 4
         assert chat_requests[3]["idempotency_key"] != key1
 
@@ -519,12 +520,12 @@ def test_fold_msg_stick_to_bottom_and_idempotency_retry_and_allow_truncate(stati
         fail_mode["mode"] = "abort"
         page.fill("#input", "Draft A")
         page.click("#sendBtn")
-        page.wait_for_function("() => !document.getElementById('sendBtn').disabled", timeout=5000)
+        page.wait_for_function("() => !window.PDC.S.ui.preflightBusy && !document.getElementById('sendBtn').disabled", timeout=5000)
         key_a = chat_requests[4]["idempotency_key"]
         page.fill("#input", "Draft A edited")
         fail_mode["mode"] = "ok"
         page.click("#sendBtn")
-        page.wait_for_function("() => !document.getElementById('sendBtn').disabled && document.getElementById('input').value === ''", timeout=5000)
+        page.wait_for_function("() => !window.PDC.S.ui.preflightBusy && !document.getElementById('sendBtn').disabled && document.getElementById('input').value === ''", timeout=5000)
         assert chat_requests[5]["idempotency_key"] != key_a
 
         # 1b. >60,000 chars "Send clipped" sends both acknowledge_truncation=true and allow_truncate=true
@@ -536,7 +537,7 @@ def test_fold_msg_stick_to_bottom_and_idempotency_retry_and_allow_truncate(stati
         }""")
         page.click("#sendBtn")
         page.locator('.modal button:has-text("Send clipped")').click()
-        page.wait_for_function("() => !document.getElementById('sendBtn').disabled && document.getElementById('input').value === ''", timeout=5000)
+        page.wait_for_function("() => !window.PDC.S.ui.preflightBusy && !document.getElementById('sendBtn').disabled && document.getElementById('input').value === ''", timeout=5000)
         assert len(chat_requests) == 7
         assert chat_requests[6].get("acknowledge_truncation") is True
         assert chat_requests[6].get("allow_truncate") is True

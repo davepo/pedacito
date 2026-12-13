@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 
 from pedacito import config as config_mod
 from pedacito.llm import LLMClient
+from pedacito.local_server import LocalHTTPServer
 
 
 def _client(model: str = "Qwopus3.5-9B-Coder-GGUF-Q6_K") -> LLMClient:
@@ -308,7 +309,7 @@ def test_lemonade_readiness_accepts_hf_cache_gguf_and_rejects_wrong_quant():
                 return
             self._send(404, {"error": "not found"})
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv = LocalHTTPServer(("127.0.0.1", 0), _Handler)
     port = srv.server_address[1]
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
