@@ -1136,7 +1136,11 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
         # base_url, do NOT inherit a local active profile's base_url.
         if body_base:
             base_url = body_base
-            provider = body_provider or cfg_provider
+            # Phase-A: the profile's OWN endpoint decides locality. Never
+            # inherit the active config's provider label, which would
+            # misclassify a hosted base_url (api.deepseek.com) as local when
+            # cfg.provider is a local runtime like "lemonade".
+            provider = body_provider
             is_hosted = not config_mod._endpoint_is_local(base_url, provider)
         elif body_provider:
             if not providers_mod.is_local_runtime_label(body_provider):

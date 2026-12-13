@@ -1881,7 +1881,9 @@ def _push_hardware() -> None:
 
 
 def _evict_other_servers(cfg) -> None:
-    """Unload models resident on OTHER local servers before a run.
+    """Unload models resident on OTHER local servers before a run, and evict
+    conflicting residents on the SAME Lemonade server (an image model left
+    holding VRAM when an LLM is about to load, or vice versa).
 
     The handshake is a no-op with one server, with `auto_evict_servers` off,
     or when every other server is asleep. It runs in the job's worker thread,
@@ -1890,6 +1892,10 @@ def _evict_other_servers(cfg) -> None:
         from .. import servers
         result = servers.evict_other_local_servers(
             getattr(cfg, "active_profile", "") or cfg.base_url, cfg)
+        # A multi-model Lemonade server may hold an image model resident from a
+        # previous probe; evict it before this run loads a different model.
+        servers.evict_conflicting_same_server_models(
+            cfg.base_url, cfg.model, cfg)
         # The freed VRAM/RAM must reach the topbar chip right away.
         _push_hardware()
     except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
@@ -2244,9 +2250,16 @@ def open_project(path: str, profile: str, announce: bool = True,
     # WP-9101: auto-migrate a legacy JSON-era index or outdated
     # sessions/calibration state on open (idempotent, fast no-op when already
     # current). Best-effort: a migration failure must never abort opening.
+    migration_note = ""
     try:
         from .. import migrations as migrations_mod
-        migrations_mod.detect_and_migrate_workspace(root, cfg, refresh_index=False)
+        res = migrations_mod.detect_and_migrate_workspace(
+            root, cfg, refresh_index=False)
+        if getattr(res, "changed", False):
+            backups = [str(b) for b in (getattr(res, "backups", None) or []) if b]
+            suffix = (f" (backup: {', '.join(backups)})" if backups else "")
+            migration_note = ("Upgraded a legacy project index/state to the "
+                              f"current format safely{suffix}.")
     except Exception as exc:
         logger.warning("Workspace migration skipped on open (%s): %s", root, exc)
 
@@ -2300,6 +2313,8 @@ def open_project(path: str, profile: str, announce: bool = True,
         STATE.add_message("system", f"Opened {root} \u2014 {', '.join(bits)}; "
                           f"{state}.", kind="opened",
                           needs_index=idx is None)
+        if migration_note:
+            STATE.add_message("system", migration_note, kind="system")
 
 
 def _client_identity(cfg) -> tuple:
@@ -2667,6 +2682,12 @@ def check_model(job: Job):
                 }
             else:
                 try:
+                    try:
+                        from .. import servers as servers_mod
+                        servers_mod.evict_conflicting_same_server_models(
+                            p.cfg.base_url, p.cfg.model, p.cfg)
+                    except Exception:
+                        pass
                     client.warmup()
                 except LLMError as exc:
                     msg = str(exc)
@@ -2902,7 +2923,28 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                 with STATE.lock:
                     job.title = (f"probing image {n} "
                                  f"({idx + 1}/{len(todo)})")
+                cfg._cancel_event = job.cancel_event
+                client = LLMClient(cfg)
+                client.cancel_event = job.cancel_event
+                with STATE.lock:
+                    job.client = client
+                from .. import leases as leases_mod
+                from ..llm.diagnostics import verified_unload_model
+                lease = leases_mod.default_lease_manager().acquire(
+                    "gui-calibrate", cfg.base_url, cfg.model, cfg=cfg,
+                    exclusive=True, priority=leases_mod.LeasePriority.EXCLUSIVE,
+                    timeout_s=0.0, cancel_event=job.cancel_event)
                 try:
+                    # Under the pool reservation, evict conflicting residents on
+                    # OTHER servers and on THIS same server before the probe
+                    # (never evict before acquiring the lease).
+                    try:
+                        from .. import servers as servers_mod
+                        servers_mod.evict_other_local_servers(cfg.base_url, cfg)
+                        servers_mod.evict_conflicting_same_server_models(
+                            cfg.base_url, cfg.model, cfg)
+                    except Exception:
+                        pass
                     card = modelcard.calibrate_image_model(
                         cfg, verbose=True, cancel_event=job.cancel_event)
                     path = modelcard.save_card(card)
@@ -2921,6 +2963,16 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                         "system", f"Image probe of '{n}' failed: "
                         f"{str(exc).splitlines()[0][:240]} \u2014 skipping.",
                         kind="error")
+                finally:
+                    # The image model (e.g. Qwen-Image-2512-GGUF, ~18 GiB)
+                    # must NEVER stay resident for the next profile to load.
+                    # Unload (verified + readiness-invalidated) while STILL
+                    # holding the exclusive lease, then release.
+                    try:
+                        verified_unload_model(client, reason="unload",
+                                              cancel_event=job.cancel_event)
+                    finally:
+                        lease.release()
                 continue
             with STATE.lock:
                 job.title = (f"calibrating {n} "
@@ -2943,6 +2995,8 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                 try:
                     from .. import servers as servers_mod
                     servers_mod.evict_other_local_servers(cfg.base_url, cfg)
+                    servers_mod.evict_conflicting_same_server_models(
+                        cfg.base_url, cfg.model, cfg)
                 except Exception:
                     pass
                 client.check(warn=False)

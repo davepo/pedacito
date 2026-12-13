@@ -347,6 +347,10 @@ function TelemetryBar() {
   const role = t.active_model_role || {};
   const activeName = role.profile || role.model || s.model || '\u2014';
   const activeTag = role.specialty || role.role || 'worker';
+  const residents = Array.isArray(S.server_loaded_models)
+    ? S.server_loaded_models.filter((m) => m != null && String(m).trim())
+    : [];
+  const multiResident = residents.length > 1;
   const u = s.usage || {};
   const mem = s.hardware_memory || s.memory || S.memory || null;
   const vram = (mem && mem.vram) || {};
@@ -376,6 +380,7 @@ function TelemetryBar() {
         <div><span class="muted">${PDC.t('gui.tele.active_model', null, 'Active model')}</span><b>${activeName} (${activeTag})</b></div>
         <div><span class="muted">${PDC.t('gui.tele.orchestrator', null, 'Orchestrator')}</span><b>${s.planner_profile || '\u2014'}</b></div>
         ${s.scout_profile ? html`<div><span class="muted">${PDC.t('gui.tele.scout', null, 'Scout')}</span><b>${s.scout_profile}</b></div>` : null}
+        ${multiResident ? html`<div><span class="muted">${PDC.t('gui.tele.resident', null, 'Resident models')}</span><b>${residents.join(', ')}</b></div>` : null}
       </div>
     </div>` : null;
   return html`
@@ -394,6 +399,7 @@ function TelemetryBar() {
         ${mem ? html`<span class="tele-item">${PDC.t('gui.tele.hw_short', null, 'VRAM/RAM')}: <b>${fmt1(vram.used_gb)}/${fmt1(vram.total_gb)}G</b> \u00B7 ${fmt1(ram.used_gb)}/${fmt1(ram.total_gb)}G</span>` : null}
         <span class="tele-item">${PDC.t('gui.tele.active', null, 'Active')}: <b>${activeName}</b> (${activeTag})</span>
         ${s.planner_profile ? html`<span class="tele-item">${PDC.t('gui.tele.orchestrator', null, 'Orchestrator')}: <b>${s.planner_profile}</b></span>` : null}
+        ${multiResident ? html`<span class="tele-item">${PDC.t('gui.tele.resident_short', null, 'Resident')}: <b>${residents.length} loaded</b></span>` : null}
         <button id="consolidateBtn" class="small ghost"
                 title=${PDC.t('gui.tele.consolidate_title', null, 'Compact this session into a handoff checkpoint; the next turn starts from it alone')}
                 onClick=${(e) => { e.stopPropagation(); consolidateSession(); }}>${PDC.t('gui.tele.consolidate', null, 'Consolidate Session')}</button>

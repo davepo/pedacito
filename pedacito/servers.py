@@ -2161,6 +2161,116 @@ def evict_resident_llms_for_image(server, image_model: str = "",
 evict_same_server_llms_for_image = evict_resident_llms_for_image
 
 
+def _same_server_evict_enabled(config) -> bool:
+    """Whether the same-server conflict eviction should run at all.
+
+    On by default through `auto_evict_servers` (the config default) or the
+    lease manager's `single_gpu_pool` (the default topology). Both must be off
+    for the handshake to skip: a user who keeps every model loaded AND has
+    split the GPU pools explicitly opts out."""
+    if bool(_mapping_get(config, "auto_evict_servers", True)):
+        return True
+    try:
+        from . import leases
+        return bool(leases.default_lease_manager().single_gpu_pool)
+    except Exception:
+        return True
+
+
+def evict_conflicting_same_server_models(base_url, target_model, config) -> dict:
+    """Unload OTHER resident models from the SAME server before loading
+    `target_model`.
+
+    A multi-model local server (Lemonade) can hold an image/diffusion model
+    (``Qwen-Image-2512-GGUF``) resident while a chat LLM is about to load -- or
+    a chat LLM resident while an image model is about to load -- and the two
+    would fight for the same VRAM/RAM. This probes the server, keeps
+    `target_model` itself, pinned models and leased models, and unloads every
+    OTHER resident through the server's native unload. ``invalidate_readiness``
+    is called on each unloaded model so stale readiness/sampling state is
+    dropped. The target is never touched: only its neighbours are evicted.
+
+    Runs only when the auto-evict handshake is on (`auto_evict_servers`, the
+    default) or the lease manager still treats every local endpoint as one GPU
+    (`single_gpu_pool`, the default); with both off it is a clean no-op. A
+    non-Lemonade server is an ok no-op too: only Lemonade mixes chat and image
+    recipes on one endpoint.
+
+    Returns ``{"ok", "applicable", "server", "kind", "evicted", "skipped",
+    "message"}``. Never raises."""
+    if not _same_server_evict_enabled(config):
+        return {"ok": True, "applicable": False, "server": "",
+                "kind": "", "evicted": [], "skipped": [],
+                "message": "same-server eviction is disabled"}
+    state = None
+    try:
+        state = _resolve_server(base_url, config)
+    except Exception:
+        state = None
+    if not state:
+        return {"ok": True, "applicable": False, "server": str(base_url or ""),
+                "kind": "", "evicted": [], "skipped": [],
+                "message": "no local server to inspect"}
+    if "loaded_models" not in state or "online" not in state:
+        try:
+            state = _probe_server(state)
+        except Exception as exc:
+            return {"ok": True, "applicable": False,
+                    "server": state.get("name") or state.get("base_url", ""),
+                    "kind": state.get("kind", ""), "evicted": [], "skipped": [],
+                    "message": f"could not probe the server: {exc}"}
+    kind_name = _kind_for("", str(state.get("kind") or state.get("provider")
+                                  or ""), str(state.get("base_url") or ""))
+    server_name = state.get("name") or _host(state.get("base_url", ""))
+    if kind_name not in ("lemonade", "lemond"):
+        return {"ok": True, "applicable": False, "server": server_name,
+                "kind": kind_name, "evicted": [], "skipped": [],
+                "message": "same-server conflict eviction is Lemonade-only"}
+    if not state.get("online"):
+        return {"ok": True, "applicable": False, "server": server_name,
+                "kind": kind_name, "evicted": [], "skipped": [],
+                "message": "server is offline"}
+    loaded = [str(m) for m in (state.get("loaded_models") or []) if m]
+    pinned = {str(m) for m in (state.get("pinned_models") or []) if m}
+    target = str(target_model or "").strip()
+    keep: list[str] = []
+    targets: list[str] = []
+    for model_id in loaded:
+        if target and model_id == target:
+            keep.append(model_id)
+        elif model_id in pinned:
+            keep.append(model_id)
+        elif _lease_protected(state, model_id, config):
+            keep.append(model_id)
+        else:
+            targets.append(model_id)
+    evicted: list[dict] = []
+    for model_id in targets:
+        result = unload_server_model(state, model_id, config)
+        evicted.append(result)
+        if result.get("ok"):
+            try:
+                from .llm.transports.local import invalidate_readiness
+                invalidate_readiness(str(state.get("base_url") or ""),
+                                     model_id,
+                                     reason="same-server-conflict-evict")
+            except Exception:
+                pass
+    unloaded = [str(r.get("model") or "") for r in evicted
+                if r.get("ok") and r.get("model")]
+    ok = all(bool(r.get("ok")) for r in evicted) if evicted else True
+    if unloaded:
+        message = (f"same-server handoff: unloaded {', '.join(unloaded)} from "
+                   f"{server_name or 'Lemonade'} before loading "
+                   f"{target or 'the next model'}")
+    else:
+        message = ("same-server handoff: no conflicting resident model on "
+                   f"{server_name or 'Lemonade'}")
+    return {"ok": ok, "applicable": True, "server": server_name,
+            "kind": kind_name, "evicted": evicted, "skipped": keep,
+            "message": message}
+
+
 def evict_other_local_servers(target_provider, config,
                               wait_seconds: float = DEFAULT_EVICT_WAIT,
                               poll: bool = True) -> dict:

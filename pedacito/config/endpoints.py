@@ -189,6 +189,41 @@ _LOCAL_PROVIDER_COMPACT = frozenset(
                                            "tabbyapi", "koboldcpp", "localai"))
 
 
+# Known public hosted API hosts. These are the provider's own cloud endpoints
+# and MUST never be classified as local even when a stale local provider label
+# (e.g. "lemonade" inherited from the active config) is passed alongside: a
+# profile whose base_url points at api.deepseek.com is always a remote API,
+# whatever the runtime label says. A genuine private tunnel -- a LAN IP or a
+# custom host the user points at their own box -- still stays local through an
+# EXPLICIT local runtime label, because its host is not in this set.
+_HOSTED_API_HOSTS = frozenset((
+    "api.deepseek.com", "api.openai.com", "api.anthropic.com",
+    "generativelanguage.googleapis.com", "openrouter.ai", "api.groq.com",
+    "api.moonshot.cn", "api.z.ai", "api.x.ai", "api.mistral.ai",
+    "api.together.xyz", "api.together.ai",
+))
+
+# Hosts matched by domain suffix so subdomain spellings (dashscope vs
+# dashscope-intl on Alibaba Cloud, or any provider-owned API subdomain) all
+# count as hosted. A host that is not in either set still falls through to the
+# IP/loopback/label checks below.
+_HOSTED_API_SUFFIXES = tuple((
+    ".aliyuncs.com", ".deepseek.com", ".openai.com", ".anthropic.com",
+    ".googleapis.com", ".openrouter.ai", ".groq.com", ".moonshot.cn",
+    ".z.ai", ".x.ai", ".mistral.ai", ".together.xyz", ".together.ai",
+))
+
+
+def _is_known_hosted_host(host: str) -> bool:
+    """True when `host` is a known public hosted API endpoint."""
+    host = (host or "").lower().rstrip(".")
+    if not host:
+        return False
+    if host in _HOSTED_API_HOSTS:
+        return True
+    return any(host.endswith(suffix) for suffix in _HOSTED_API_SUFFIXES)
+
+
 def _endpoint_is_local(base_url: str, provider: str = "") -> bool:
     """True for a loopback/private-LAN/CGNAT/mDNS endpoint (the places a user
     self-hosts a model server), or for an explicit local provider label. The
@@ -204,6 +239,13 @@ def _endpoint_is_local(base_url: str, provider: str = "") -> bool:
     host = _hostname(base_url)
     if host in _LOCAL_HOSTS or host.endswith(".local"):
         return True
+    # A known public hosted API host is NEVER local, even when a stale local
+    # provider label (inherited from the active config) is passed alongside:
+    # only the ENDPOINT decides for these cloud hosts. A genuine tunnel on a
+    # private/custom host is not in this set, so an explicit local label there
+    # still falls through to the check below and stays local.
+    if _is_known_hosted_host(host):
+        return False
     try:
         addr = ipaddress.ip_address(host)
     except ValueError:

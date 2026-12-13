@@ -471,8 +471,27 @@ def profile_is_hosted(cfg, name: str) -> bool:
 
     from . import llm as llm_mod
     body = (cfg.profiles or {}).get(name) or {}
-    base = str(body.get("base_url") or cfg.base_url or "")
-    provider = str(body.get("provider") or getattr(cfg, "provider", "") or "")
+    body_base = str(body.get("base_url") or "")
+    body_provider = str(body.get("provider") or body.get("server_type") or "")
+    cfg_base = str(getattr(cfg, "base_url", "") or "")
+    cfg_provider = str(getattr(cfg, "provider", "") or "")
+    # A profile that names its OWN endpoint decides locality from that
+    # endpoint alone: never inherit the active config's provider label, which
+    # would misclassify api.deepseek.com as local when cfg.provider="lemonade".
+    if body_base:
+        base = body_base
+        provider = body_provider
+    elif body_provider:
+        # A profile that names a hosted provider without its own base_url is
+        # hosted: never inherit the active config's (possibly local) base_url.
+        from . import providers as providers_mod
+        if not providers_mod.is_local_runtime_label(body_provider):
+            return True
+        base = cfg_base
+        provider = body_provider
+    else:
+        base = cfg_base
+        provider = cfg_provider
     try:
         return not llm_mod._is_local_server(
             SimpleNamespace(base_url=base, provider=provider))

@@ -166,6 +166,19 @@ function serversDialog() {
       status.textContent = j.hardware_label || _memText(j.memory || {});
     }
     const rows = j.servers || [];
+    // Store resident models for telemetry: guard null/malformed payloads so a
+    // server reporting 2+ resident models never breaks the Telemetry bar.
+    const resident = [];
+    rows.forEach((s) => {
+      const loaded = (Array.isArray(s.all_models_loaded)
+        ? s.all_models_loaded : s.loaded_models) || [];
+      if (!Array.isArray(loaded)) return;
+      loaded.forEach((m) => {
+        const id = (m == null) ? '' : String(m).trim();
+        if (id && resident.indexOf(id) < 0) resident.push(id);
+      });
+    });
+    S.server_loaded_models = resident;
     if (!rows.length) {
       list.appendChild(h('div', { class: 'tip',
         text: 'No local servers are configured. Add a local profile in Settings \u2192 Profiles.' }));
@@ -224,6 +237,10 @@ function serversDialog() {
                               : 'no model resident') }),
         (canPin && loaded.length) ? h('div', { class: 'row', style: 'margin-top:6px' },
           pinSel,
+          (loaded.length > 1) ? h('button', { class: 'small danger', text: 'Unload',
+            title: 'unload this resident model',
+            onclick: () => act('/api/servers/unload',
+              { server: s.name, kind: s.kind, model: pinSel.value }) }) : null,
           h('button', { class: 'small', text: 'Pin',
             title: 'prevent Lemonade from evicting this model',
             onclick: () => act('/api/servers/pin',
