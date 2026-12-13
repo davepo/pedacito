@@ -1137,6 +1137,44 @@ class _LocalTransportMixin:
             "supported_paths": tuple(supported_paths),
         }
 
+    @staticmethod
+    def _card_identity_sig(card: dict | None) -> tuple | None:
+        if not isinstance(card, dict) or not card:
+            return None
+        fp = card.get("fingerprint")
+        fp_items = (
+            tuple(sorted((str(k), str(v)) for k, v in fp.items()))
+            if isinstance(fp, dict) and fp
+            else ()
+        )
+        measured = card.get("measured") if isinstance(card.get("measured"), dict) else {}
+        return (
+            str(card.get("key") or ""),
+            float(card.get("ts") or 0.0),
+            int(card.get("version") or 0),
+            fp_items,
+            measured.get("size_bytes"),
+            measured.get("context_length"),
+            measured.get("quantization") or card.get("quantization"),
+            card.get("resolved_model"),
+        )
+
+    @staticmethod
+    def _live_identity_sig(resolved_model: str = "", absorbed: dict | None = None,
+                           server_gen: str = "", cfg_fp: tuple = ()) -> tuple:
+        info = absorbed if isinstance(absorbed, dict) else {}
+        fp_fields = tuple(
+            (k, info.get(k))
+            for k in ("size_bytes", "context_length", "quantization", "digest", "tokenizer", "template")
+            if info.get(k) not in (None, "", 0)
+        )
+        return (
+            str(resolved_model or "").lower(),
+            fp_fields,
+            str(server_gen or ""),
+            cfg_fp,
+        )
+
     def _verify_cached_entry_live(self, entry: dict) -> bool:
         """Confirm a cached local readiness entry is still live (not unloaded,
         swapped, restarted, or alias-repointed). Never sends generation probes."""
@@ -1144,45 +1182,52 @@ class _LocalTransportMixin:
         loaded_overridden = "loaded_models" in self.__dict__ or (
             type(self).loaded_models is not _LocalTransportMixin.loaded_models
         )
-        if not paths and not loaded_overridden:
-            # No live residency/generation endpoint answered on cold probe; rely
-            # on epoch invalidation, TTL, and cfg fingerprint checks.
-            return True
-
-        live = self._probe_live_identity(paths=paths)
         cached_gen = str(entry.get("server_generation") or "")
-        live_gen = str(live.get("server_generation") or "")
-        if cached_gen and live_gen and cached_gen != live_gen:
-            return False
+        live_gen = cached_gen
 
-        # If a previously reachable /health or /props endpoint suddenly stopped
-        # answering 200, treat the server as restarted/down.
-        if paths and any(p in ("/health", "/api/v1/health", "/props") for p in paths):
-            if not any(p in live["supported_paths"] for p in ("/health", "/api/v1/health", "/props")):
+        if paths or loaded_overridden:
+            live = self._probe_live_identity(paths=paths)
+            probe_gen = str(live.get("server_generation") or "")
+            if cached_gen and probe_gen and cached_gen != probe_gen:
                 return False
+            if probe_gen:
+                live_gen = probe_gen
 
-        state = live.get("state")
-        if isinstance(state, dict):
-            want = str(entry.get("resolved_model") or entry.get("requested_model") or "")
-            matched_keys = [k for k in state if self._model_ids_match(k, want)]
-            if matched_keys:
-                if any(str(state[k] or "").lower() != "loaded" for k in matched_keys):
+            # If a previously reachable /health or /props endpoint suddenly stopped
+            # answering 200, treat the server as restarted/down.
+            if paths and any(p in ("/health", "/api/v1/health", "/props") for p in paths):
+                if not any(p in live["supported_paths"] for p in ("/health", "/api/v1/health", "/props")):
                     return False
-            elif entry.get("was_resident"):
-                return False
 
-        resident = live.get("resident") or []
-        if resident:
-            want = str(entry.get("resolved_model") or entry.get("requested_model") or "")
-            if not any(self._model_ids_match(r, want) for r in resident):
-                return False
+            state = live.get("state")
+            if isinstance(state, dict):
+                want = str(entry.get("resolved_model") or entry.get("requested_model") or "")
+                matched_keys = [k for k in state if self._model_ids_match(k, want)]
+                if matched_keys:
+                    if any(str(state[k] or "").lower() != "loaded" for k in matched_keys):
+                        return False
+                elif entry.get("was_resident"):
+                    return False
+
+            resident = live.get("resident") or []
+            if resident:
+                want = str(entry.get("resolved_model") or entry.get("requested_model") or "")
+                if not any(self._model_ids_match(r, want) for r in resident):
+                    return False
+
+        live_info = dict(entry.get("absorbed_info") or {})
+        live_resolved = str(entry.get("resolved_model") or "")
+        checked_models = False
 
         if "/v1/models" in paths or entry.get("check_alias_on_reuse"):
+            checked_models = True
             mprobe = self._probe_models_endpoint()
             if mprobe.get("ok"):
                 mgen = str(mprobe.get("server_generation") or "")
                 if cached_gen and mgen and cached_gen != mgen:
                     return False
+                if mgen:
+                    live_gen = mgen
                 m_entry = self._pick_model(mprobe.get("entries") or [], entry.get("requested_model") or "")
                 if m_entry is None:
                     return False
@@ -1195,6 +1240,72 @@ class _LocalTransportMixin:
                 for k in ("size_bytes", "context_length", "quantization", "digest", "tokenizer", "template"):
                     if old_fp.get(k) and new_fp.get(k) and old_fp[k] != new_fp[k]:
                         return False
+                if new_fp:
+                    live_info = new_fp
+                if new_resolved:
+                    live_resolved = new_resolved
+
+        # A3: verify saved model card identity; legacy cards without a fingerprint
+        # or requires_reprobe must re-probe unless already verified for this exact
+        # card and live runtime/fingerprint/generation.
+        try:
+            from ... import modelcard as modelcard_mod
+            saved_card = modelcard_mod.load(self.cfg, allow_stale=True)
+            if saved_card is not None:
+                if not checked_models:
+                    mprobe = self._probe_models_endpoint()
+                    if mprobe.get("ok"):
+                        mgen = str(mprobe.get("server_generation") or "")
+                        if cached_gen and mgen and cached_gen != mgen:
+                            return False
+                        if mgen:
+                            live_gen = mgen
+                        m_entry = self._pick_model(
+                            mprobe.get("entries") or [],
+                            entry.get("requested_model") or "",
+                        )
+                        if m_entry is None:
+                            return False
+                        new_resolved = self._entry_canonical_id(m_entry)
+                        old_resolved = str(entry.get("resolved_model") or "")
+                        if old_resolved and new_resolved and new_resolved.lower() != old_resolved.lower():
+                            return False
+                        new_fp = self._absorb_model_list(
+                            [m_entry], "openai-models", entry.get("requested_model"))
+                        old_fp = entry.get("absorbed_info") or {}
+                        for k in ("size_bytes", "context_length", "quantization", "digest", "tokenizer", "template"):
+                            if old_fp.get(k) and new_fp.get(k) and old_fp[k] != new_fp[k]:
+                                return False
+                        if new_fp:
+                            live_info = new_fp
+                        if new_resolved:
+                            live_resolved = new_resolved
+                card_info = dict(live_info)
+                if live_resolved:
+                    card_info["resolved_model"] = live_resolved
+                id_check = modelcard_mod.verify_card_identity(
+                    saved_card,
+                    info=card_info,
+                    cfg=self.cfg,
+                    invalidate_on_mismatch=False,
+                )
+                if id_check.get("drift") or id_check.get("alias_repointed"):
+                    return False
+                if id_check.get("requires_reprobe") or id_check.get("legacy_no_fingerprint"):
+                    card_sig = self._card_identity_sig(saved_card)
+                    live_sig = self._live_identity_sig(
+                        live_resolved or str(entry.get("wire_model") or ""),
+                        live_info,
+                        live_gen,
+                        _cfg_identity_tuple(self.cfg),
+                    )
+                    if (
+                        entry.get("verified_card_sig") != card_sig
+                        or entry.get("verified_live_sig") != live_sig
+                    ):
+                        return False
+        except Exception:
+            pass
         return True
 
     def warmup(self, *, force: bool = False) -> None:
@@ -1476,6 +1587,7 @@ class _LocalTransportMixin:
 
         resolved_model = getattr(self, "_resolved_model_id", "") or ""
         matched_entry = None
+        mprobe = None
         if served_model and not self._model_ids_match(served_model, wire_model) and not (
             resolved_model and self._model_ids_match(served_model, resolved_model)
         ):
@@ -1491,6 +1603,26 @@ class _LocalTransportMixin:
                     f"wrong_served_model: requested '{self.cfg.model}', "
                     f"but server responded with '{served_model}'."
                 )
+
+        absorbed_info: dict = {}
+        mprobe_gen = ""
+        probe_paths_set = set(live.get("supported_paths") or ())
+        check_alias_on_reuse = False
+        if not skip_extra_probes:
+            if mprobe is None:
+                mprobe = self._probe_models_endpoint()
+            if isinstance(mprobe, dict) and mprobe.get("ok"):
+                mprobe_gen = str(mprobe.get("server_generation") or "")
+                entries = mprobe.get("entries") or []
+                if matched_entry is None:
+                    matched_entry = self._pick_model(entries, wire_model)
+                if matched_entry is not None:
+                    resolved_model = self._entry_canonical_id(matched_entry) or resolved_model
+                    if resolved_model:
+                        self._resolved_model_id = resolved_model
+                    absorbed_info = self._absorb_model_list(entries, "openai-models", wire_model)
+                    probe_paths_set.add("/v1/models")
+                    check_alias_on_reuse = True
 
         took = time.time() - t0
         if took > 5:
@@ -1520,17 +1652,32 @@ class _LocalTransportMixin:
         server_gen = (
             observed_meta.get("server_generation")
             or live.get("server_generation")
+            or mprobe_gen
             or ""
+        )
+        final_resolved = resolved_model or wire_model
+        verified_card_sig = None
+        try:
+            from ... import modelcard as modelcard_mod
+            saved_card = modelcard_mod.load(self.cfg, allow_stale=True)
+            if saved_card is not None:
+                verified_card_sig = self._card_identity_sig(saved_card)
+        except Exception:
+            pass
+        verified_live_sig = self._live_identity_sig(
+            final_resolved, absorbed_info, server_gen, cfg_fp,
         )
         return {
             "endpoint": endpoint,
             "requested_model": str(getattr(self.cfg, "model", "") or ""),
             "wire_model": wire_model,
-            "resolved_model": resolved_model or wire_model,
+            "resolved_model": final_resolved,
             "served_model": served_model,
             "system_fingerprint": observed_meta.get("system_fingerprint", ""),
             "server_generation": server_gen,
-            "probe_paths": live.get("supported_paths") or (),
+            "absorbed_info": dict(absorbed_info),
+            "check_alias_on_reuse": check_alias_on_reuse,
+            "probe_paths": tuple(sorted(probe_paths_set)),
             "was_resident": was_resident,
             "chars_per_token": float(getattr(self, "chars_per_token", 0.0) or 0.0),
             "no_system_role": bool(getattr(self, "_no_system_role", False)),
@@ -1539,6 +1686,8 @@ class _LocalTransportMixin:
             "epoch": start_epoch,
             "verified_at": time.monotonic(),
             "generation_verified": True,
+            "verified_card_sig": verified_card_sig,
+            "verified_live_sig": verified_live_sig,
         }
 
     def calibrate_tokenizer(self, *, force: bool = False) -> None:
@@ -1795,7 +1944,42 @@ class _LocalTransportMixin:
             for r in resident_models
         )
 
-        # A3: check saved card identity against live metadata; invalidate on drift/repoint.
+        endpoint_key, wire_key, transport_sig = self._readiness_cache_scope()
+        cache_key = (endpoint_key, wire_key.lower(), transport_sig)
+        cfg_fp = _cfg_identity_tuple(self.cfg)
+        with _READINESS_LOCK:
+            cur_epoch = _epoch_for_locked(endpoint_key, wire_key)
+            raw_cached = _READINESS_CACHE.get(cache_key)
+            cached_entry = dict(raw_cached) if raw_cached is not None else None
+
+        if cached_entry is not None:
+            cached_resolved = str(cached_entry.get("resolved_model") or "")
+            cached_gen = str(cached_entry.get("server_generation") or "")
+            cached_absorbed = cached_entry.get("absorbed_info") or {}
+            if resolved_model and cached_resolved and resolved_model.lower() != cached_resolved.lower():
+                invalidate_readiness(
+                    endpoint, requested_model,
+                    reason=f"alias_repointed:{cached_resolved}->{resolved_model}",
+                )
+                cached_entry = None
+            elif server_gen and cached_gen and server_gen != cached_gen:
+                invalidate_readiness(
+                    endpoint, requested_model,
+                    reason="server_generation_changed",
+                )
+                cached_entry = None
+            elif any(
+                absorbed.get(k) and cached_absorbed.get(k) and absorbed[k] != cached_absorbed[k]
+                for k in ("size_bytes", "context_length", "quantization", "digest", "tokenizer", "template")
+            ):
+                invalidate_readiness(
+                    endpoint, requested_model,
+                    reason="live_fingerprint_changed",
+                )
+                cached_entry = None
+
+        # A3: check saved card identity against live metadata; invalidate on drift/repoint/reprobe.
+        saved_card = None
         try:
             from ... import modelcard as modelcard_mod
             live_info = dict(absorbed)
@@ -1810,6 +1994,27 @@ class _LocalTransportMixin:
                         endpoint, requested_model,
                         reason="card_identity_drift:" + ",".join(id_check.get("drift") or ["alias"]),
                     )
+                elif id_check.get("requires_reprobe") or id_check.get("legacy_no_fingerprint"):
+                    card_sig = self._card_identity_sig(saved_card)
+                    live_sig = self._live_identity_sig(
+                        resolved_model or wire_model,
+                        absorbed,
+                        server_gen,
+                        cfg_fp,
+                    )
+                    already_verified = (
+                        cached_entry is not None
+                        and bool(cached_entry.get("generation_verified"))
+                        and cached_entry.get("epoch") == cur_epoch
+                        and cached_entry.get("cfg_fp") == cfg_fp
+                        and cached_entry.get("verified_card_sig") == card_sig
+                        and cached_entry.get("verified_live_sig") == live_sig
+                    )
+                    if not already_verified:
+                        invalidate_readiness(
+                            endpoint, requested_model,
+                            reason="legacy_card_requires_reprobe",
+                        )
         except Exception:
             pass
 
@@ -2041,9 +2246,8 @@ class _LocalTransportMixin:
 
         # Update cache entry with absorbed /models metadata & alias resolution so
         # warm follow-ups detect alias repointing and fingerprint drift.
-        endpoint_key, wire_key, transport_sig = self._readiness_cache_scope()
         with _READINESS_LOCK:
-            cached_entry = _READINESS_CACHE.get((endpoint_key, wire_key.lower(), transport_sig))
+            cached_entry = _READINESS_CACHE.get(cache_key)
             if cached_entry is not None:
                 if resolved_model:
                     cached_entry["resolved_model"] = resolved_model
@@ -2056,6 +2260,14 @@ class _LocalTransportMixin:
                     paths.add("/v1/models")
                     cached_entry["check_alias_on_reuse"] = True
                 cached_entry["probe_paths"] = tuple(sorted(paths))
+                if saved_card is not None:
+                    cached_entry["verified_card_sig"] = self._card_identity_sig(saved_card)
+                cached_entry["verified_live_sig"] = self._live_identity_sig(
+                    str(cached_entry.get("resolved_model") or wire_key),
+                    cached_entry.get("absorbed_info"),
+                    str(cached_entry.get("server_generation") or ""),
+                    cfg_fp,
+                )
 
         # List-disabled gateway where generation succeeded but response omitted model ID.
         if list_disabled and not served_model and not post_resident:

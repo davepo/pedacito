@@ -748,3 +748,149 @@ def test_a3_repointed_alias_invalidates_card_and_triggers_reprobe(tmp_path, monk
         assert len(state["tokenize_calls"]) == 2
     finally:
         srv.shutdown()
+
+
+def test_a3_legacy_card_without_fingerprint_and_repointed_alias_forces_reprobe(tmp_path, monkeypatch):
+    """Gate G regression: warm cache + legacy card without fingerprint + repointed alias
+    must invalidate readiness and perform a fresh probe, then reuse cache on follow-ups.
+    """
+    monkeypatch.setattr(modelcard, "_path", lambda: tmp_path / "model_cards.json")
+    state = {
+        "gets": [], "warmup_chats": [], "turn_chats": [], "tokenize_calls": [],
+        "models_data": [{
+            "id": "model-q4",
+            "aliases": ["prod-alias"],
+            "size_bytes": 4_500_000_000,
+            "context_length": 32768,
+            "quantization": "q4_k_m",
+        }],
+        "enable_v0_models": False,
+        "enable_health": False,
+        "served_model": "model-q4",
+        "generation": "gen-legacy-1",
+    }
+    srv, url = _start_mock_server(state)
+    try:
+        cfg = _local_cfg(base_url=url, model="prod-alias")
+
+        # 1. Warm cache populated for prod-alias -> model-q4.
+        c1 = LLMClient(cfg)
+        c1.warmup()
+        assert len(state["warmup_chats"]) == 1
+        assert c1._last_warmup_cached is False
+
+        # 2. Legacy card WITHOUT fingerprint dict is on disk (no drift fields).
+        legacy_card = {
+            "version": modelcard.CARD_VERSION,
+            "key": modelcard.card_key(cfg),
+            "ts": time.time(),
+            "model": "prod-alias",
+            "url": url,
+            "measured": {"overall": 0.88},
+            "choices": {"temperature": 0.3, "temperature_answer": 0.3},
+        }
+        modelcard.save_card(legacy_card)
+        id_check = modelcard.verify_card_identity(
+            modelcard.load(cfg, allow_stale=True),
+            info={
+                "size_bytes": 8_500_000_000,
+                "context_length": 32768,
+                "quantization": "q8_0",
+                "resolved_model": "model-q8",
+            },
+            cfg=cfg,
+        )
+        assert id_check["legacy_no_fingerprint"] is True
+        assert id_check["requires_reprobe"] is True
+        assert id_check["drift"] == []
+        assert id_check["alias_repointed"] is False
+
+        # 3. Repoint prod-alias -> model-q8 and verify check_readiness re-probes.
+        state["models_data"] = [{
+            "id": "model-q8",
+            "aliases": ["prod-alias"],
+            "size_bytes": 8_500_000_000,
+            "context_length": 32768,
+            "quantization": "q8_0",
+        }]
+        state["served_model"] = "model-q8"
+
+        rep = LLMClient(cfg).check_readiness(probe_generation=True, force=False)
+        assert rep["status"] == "generation_verified"
+        assert rep["resolved_model"] == "model-q8"
+        assert rep["cached"] is False
+        assert len(state["warmup_chats"]) == 2
+
+        # 4. Subsequent warm follow-ups within the same verified generation hit cache.
+        c_follow = LLMClient(cfg)
+        c_follow.warmup()
+        assert c_follow._last_warmup_cached is True
+        rep_follow = LLMClient(cfg).check_readiness(probe_generation=True, force=False)
+        assert rep_follow["cached"] is True
+        assert len(state["warmup_chats"]) == 2
+
+        # 5. Also verify direct warmup() path invalidates on legacy card + repointed alias.
+        state["models_data"] = [{
+            "id": "model-q6",
+            "aliases": ["prod-alias"],
+            "size_bytes": 6_500_000_000,
+            "context_length": 32768,
+            "quantization": "q6_k",
+        }]
+        state["served_model"] = "model-q6"
+
+        c_reprobe = LLMClient(cfg)
+        c_reprobe.warmup()
+        assert c_reprobe._last_warmup_cached is False
+        assert len(state["warmup_chats"]) == 3
+
+        c_reuse = LLMClient(cfg)
+        c_reuse.warmup()
+        assert c_reuse._last_warmup_cached is True
+        assert len(state["warmup_chats"]) == 3
+    finally:
+        srv.shutdown()
+
+
+def test_a3_legacy_card_requires_reprobe_once_without_alias_repoint(tmp_path, monkeypatch):
+    """When a legacy card without fingerprint is present and identity was not yet
+    verified for it, warmup()/check_readiness() re-probes once and then reuses cache.
+    """
+    monkeypatch.setattr(modelcard, "_path", lambda: tmp_path / "model_cards.json")
+    state = {
+        "gets": [], "warmup_chats": [], "turn_chats": [], "tokenize_calls": [],
+        "models_data": [{"id": "qwen3-8b"}],
+        "v0_models_data": [{"id": "qwen3-8b", "state": "loaded"}],
+        "generation": "gen-legacy-once",
+    }
+    srv, url = _start_mock_server(state)
+    try:
+        cfg = _local_cfg(base_url=url, model="qwen3-8b")
+        c1 = LLMClient(cfg)
+        c1.warmup()
+        assert len(state["warmup_chats"]) == 1
+
+        legacy_card = {
+            "version": modelcard.CARD_VERSION,
+            "key": modelcard.card_key(cfg),
+            "ts": time.time(),
+            "model": "qwen3-8b",
+            "url": url,
+            "measured": {"overall": 0.9},
+            "choices": {"temperature": 0.3, "temperature_answer": 0.3},
+        }
+        modelcard.save_card(legacy_card)
+
+        c2 = LLMClient(cfg)
+        c2.warmup()
+        assert c2._last_warmup_cached is False
+        assert len(state["warmup_chats"]) == 2
+
+        c3 = LLMClient(cfg)
+        c3.warmup()
+        assert c3._last_warmup_cached is True
+        rep = LLMClient(cfg).check_readiness(probe_generation=True, force=False)
+        assert rep["cached"] is True
+        assert len(state["warmup_chats"]) == 2
+    finally:
+        srv.shutdown()
