@@ -340,15 +340,33 @@ def default_thread_title(when=None) -> str:
     return (when or datetime.now()).strftime(THREAD_TITLE_FORMAT)
 
 
+_THREAD_VERBOSE_PREFIX_RE = re.compile(
+    r"(?i)^(?:you\s+are\b|original\s+user\s+goal\b|current\s+task\b)"
+)
+
+
 def thread_title_from(text) -> str:
     """The auto-title for a conversation: its first request, one line, short.
-    "" for nothing usable -- the caller then keeps the timestamp title."""
-    collapse = re.sub(r"\s+", " ", str(text or "")).strip()
+    Strips verbose prompt/goal wrappers (and conversational boilerplate on long
+    prompts) via ``session_store.clean_session_title`` while keeping short
+    literal user phrasing intact. "" for nothing usable -- the caller then
+    keeps the timestamp title."""
+    from .. import session_store
+    raw = str(text or "")
+    collapse = re.sub(r"\s+", " ", raw).strip()
     if not collapse:
         return ""
-    if len(collapse) <= THREAD_TITLE_CHARS:
+    if (len(collapse) <= THREAD_TITLE_CHARS
+            and not _THREAD_VERBOSE_PREFIX_RE.match(collapse)
+            and "CURRENT TASK" not in raw.upper()):
         return collapse
-    return collapse[:THREAD_TITLE_CHARS].rstrip() + "…"
+    cleaned = session_store.clean_session_title(raw, max_len=0)
+    if not cleaned:
+        return ""
+    if len(cleaned) <= THREAD_TITLE_CHARS:
+        return cleaned
+    return session_store.clean_session_title(
+        cleaned, max_len=THREAD_TITLE_CHARS + 1)
 
 
 _THREAD_MSG_EXTRA_KEYS = (
@@ -2402,6 +2420,7 @@ class State:
         }
         failure = rec.get("last_turn_failure")
         self.last_turn_failure = failure if isinstance(failure, dict) else None
+        self._sync_cfg_parent_store_id_locked()
         # A thread switch is a turn boundary: clear the thread-local
         # auto-classifier fallback taint so a poisoned step cannot quarantine
         # the next clean thread (WP-9022b).
@@ -2600,8 +2619,13 @@ class State:
                         new_turns.append((mid, role, text))
                 if not new_turns:
                     return
-                title = (str(rec.get("title") or "").strip()
-                         or thread_title_from(new_turns[0][2]) or default_thread_title())
+                raw_title = (str(rec.get("title") or "").strip()
+                             or thread_title_from(new_turns[0][2]) or default_thread_title())
+                if rec.get("title_custom"):
+                    title = raw_title
+                else:
+                    title = (session_store.clean_session_title(
+                        raw_title, max_len=THREAD_TITLE_CHARS) or raw_title)
                 old_sid = str(rec.get("session_store_id") or "")
                 branch_name = str(rec.get("session_store_branch") or "")
                 sid = old_sid
@@ -2623,7 +2647,14 @@ class State:
                         if not branch_name:
                             branch_name = str(sess.active_branch or "main")
                     else:
-                        sess = store.create_session(title=title, mode="gui")
+                        sess = store.create_session(
+                            title=title,
+                            mode="gui",
+                            metadata={
+                                "gui_tab_id": str(getattr(self, "session_id", "") or ""),
+                                "gui_thread_id": str(tid or ""),
+                            },
+                        )
                         sid = sess.session_id
                         branch_name = str(sess.active_branch or "main")
                     if _is_store_session_deleted(root, sid):
@@ -2664,6 +2695,7 @@ class State:
                     rec["session_store_id"] = sid
                     rec["session_store_branch"] = branch_name
                     rec["mirrored_max_id"] = new_max
+                    self._sync_cfg_parent_store_id_locked()
                     snap = self._snapshot_thread_locked(rec)
             if snap is not None:
                 payload = self._build_thread_payload_unlocked(snap, root)
@@ -2813,6 +2845,33 @@ class State:
 
     # --- jobs ---------------------------------------------------------------
 
+    @property
+    def active_thread_store_id(self) -> str:
+        """The SessionStore `ses_...` id linked to the active thread (or '')."""
+        with self.lock:
+            return str(
+                (self.threads.get(self.thread_id) or {}).get("session_store_id")
+                or ""
+            )
+
+    def _sync_cfg_parent_store_id_locked(self) -> None:
+        """Expose the active thread's SessionStore id and GUI tab id on
+        ``self.cfg`` so child subagents spawned during a run can link back to
+        the exact parent SessionStore record. Caller holds ``self.lock``."""
+        cfg = self.cfg
+        if cfg is None:
+            return
+        sid = str(
+            (self.threads.get(self.thread_id) or {}).get("session_store_id")
+            or ""
+        )
+        tab_id = str(getattr(self, "session_id", "") or "")
+        try:
+            cfg._parent_store_id = sid
+            cfg._parent_tab_id = tab_id
+        except (AttributeError, TypeError):
+            pass
+
     def begin_job(self, kind: str, title: str) -> Job | None:
         """Claim the single job slot; None while another job is running."""
         with self.lock:
@@ -2820,6 +2879,7 @@ class State:
                 return None
             self._job_counter += 1
             self.job = Job(self._job_counter, kind, title)
+            self._sync_cfg_parent_store_id_locked()
             self.error, self.note = "", ""
             self.last_job_error, self.last_job_done = "", False
             self.last_job_terminal_status = ""

@@ -590,6 +590,29 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
         bin_dirs=resolved.bin_dirs,
         sandbox_extra_rw=cmd_rw_paths,
         sandbox_loopback_ports=cmd_loopback_ports)
+    plugin_retry_note = ""
+    if (stopped == ""
+            and _is_pytest_argv(argv)
+            and not _argv_has_pytest_plugin_override(argv)
+            and _needs_pytest_plugin_retry(rc, (out or "").strip())):
+        initial_rc = rc
+        retry_flags, retry_env = _pytest_plugin_retry_params(out or "", env)
+        rc, out, stopped, _elapsed = proc.run(
+            run_argv + retry_flags, cwd=index.root, timeout=timeout,
+            idle_timeout=idle, max_output=cap, env=retry_env,
+            cancel_event=_session_cancel_event(),
+            windows_sandbox=sandbox.windows_sandbox_active(cfg, root=index.root),
+            sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=index.root),
+            bin_dirs=resolved.bin_dirs,
+            sandbox_extra_rw=cmd_rw_paths,
+            sandbox_loopback_ports=cmd_loopback_ports)
+        flags_str = " ".join(retry_flags)
+        cmd = f"{cmd} {flags_str}"
+        plugin_retry_note = (
+            "[note: initial pytest run failed due to missing pytest "
+            f"plugin/addopts (exit {initial_rc}); automatically retried "
+            f"with `{flags_str}`]"
+        )
     if stopped == "error":
         return f"ERROR: could not run command: {out}"
 
@@ -685,6 +708,8 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
             tail = (f"\n[ran in a sandbox ({box}); a failure caused by a "
                     "blocked write outside the project or by no network is "
                     "the sandbox, not the code. Do not retry it.]")
+    if plugin_retry_note:
+        head += f"\n{plugin_retry_note}"
     server_url = browser.find_server_url(out)
     if server_url:
         head += f"\nSERVER: {server_url}"
@@ -1375,6 +1400,46 @@ def _needs_pytest_plugin_retry(rc: int, raw: str) -> bool:
     return False
 
 
+def _is_pytest_argv(argv: list[str]) -> bool:
+    """True when `argv` invokes pytest directly or via `python -m pytest`."""
+    if not argv:
+        return False
+    head = Path(argv[0]).name.lower()
+    if head in ("pytest", "py.test", "pytest.exe"):
+        return True
+    if (head.startswith("python") or head in ("py", "py.exe")) and len(argv) >= 3:
+        if argv[1] == "-m" and argv[2] in ("pytest", "py.test"):
+            return True
+    return False
+
+
+def _argv_has_pytest_plugin_override(argv: list[str]) -> bool:
+    """True when `argv` already specifies `-o`, `--override-ini`, or `-p`."""
+    for tok in argv[1:]:
+        if tok in ("-o", "--override-ini", "-p"):
+            return True
+        if tok.startswith("--override-ini="):
+            return True
+        if not tok.startswith("--") and (
+            tok.startswith("-o") or tok.startswith("-p")
+        ):
+            return True
+    return False
+
+
+def _pytest_plugin_retry_params(raw: str, env: dict | None) -> tuple[list[str], dict]:
+    """Build retry flags and environment for a pytest run aborted by missing
+    plugins or incompatible `addopts` / `required_plugins`."""
+    low = (raw or "").lower()
+    retry_flags = ["-o", "addopts="]
+    if "required plugin" in low:
+        retry_flags += ["-o", "required_plugins="]
+    retry_env = dict(env or {})
+    if "error importing plugin" in low:
+        retry_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    return retry_flags, retry_env
+
+
 def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
     """Run ONE scoped test check in the project root during gather and return
     a compact pass/fail observation with the condensed failure output.
@@ -1543,12 +1608,7 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
             bin_dirs=resolved.bin_dirs)
         if stopped == "" and _needs_pytest_plugin_retry(rc, (out or "").strip()):
             initial_rc = rc
-            retry_flags = ["-o", "addopts="]
-            if "required plugin" in (out or "").lower():
-                retry_flags += ["-o", "required_plugins="]
-            retry_env = dict(env)
-            if "error importing plugin" in (out or "").lower():
-                retry_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+            retry_flags, retry_env = _pytest_plugin_retry_params(out or "", env)
             rc, out, stopped, _elapsed = proc.run(
                 run_argv + retry_flags, cwd=root, timeout=timeout,
                 idle_timeout=timeout, max_output=cap, env=retry_env,
@@ -2296,6 +2356,7 @@ def _persist_child_session_turns(
     parent_session_id: str,
     brief: str,
     reply: str,
+    evidence_scope: tuple[str, ...] | list[str] = (),
 ) -> None:
     if root is None or not session_id:
         return
@@ -2303,20 +2364,38 @@ def _persist_child_session_turns(
         return
     try:
         from .. import session_store
+        parent_store_id = str(getattr(cfg, "_parent_store_id", "") or "").strip()
+        parent_tab_id = str(getattr(cfg, "_parent_tab_id", "") or "").strip()
+        link_parent = parent_store_id or str(parent_session_id or "").strip()
         with session_store.SessionStore(root) as store:
             existing = store.get_session(session_id)
             if existing is None:
+                seq = session_store.next_subagent_seq(store, link_parent)
+                title = session_store.format_subagent_title(
+                    seq=seq,
+                    role=role,
+                    model_id=model_id,
+                    profile_name=profile_name,
+                    brief=brief,
+                    evidence_scope=evidence_scope,
+                )
+                meta = {
+                    "subagent": True,
+                    "subagent_seq": seq,
+                    "role": role,
+                    "profile": profile_name,
+                    "model": model_id,
+                    "parent_session_id": parent_session_id,
+                }
+                if parent_store_id:
+                    meta["parent_store_id"] = parent_store_id
+                if parent_tab_id:
+                    meta["parent_tab_id"] = parent_tab_id
                 store.create_session(
-                    title=str(brief or "")[:120],
+                    title=title,
                     mode="task",
                     session_id=session_id,
-                    metadata={
-                        "subagent": True,
-                        "role": role,
-                        "profile": profile_name,
-                        "model": model_id,
-                        "parent_session_id": parent_session_id,
-                    },
+                    metadata=meta,
                 )
             store.append_turn(
                 session_id, "user", str(brief or ""),
@@ -2959,6 +3038,7 @@ def _run_prepared_child(
         parent_session_id=parent_session_id,
         brief=brief,
         reply=digest or error,
+        evidence_scope=prepared.get("evidence_scope") or (),
     )
 
     _emit_subagent_event(

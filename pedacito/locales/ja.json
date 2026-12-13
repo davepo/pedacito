@@ -1885,5 +1885,7 @@
   "tui.persona.unknown": "不明なペルソナパック '{id}'。利用可能: {available}",
   "tui.persona.usage": "使い方: /persona [id|list|default]",
   "cli.opt.persona_pack": "スタイル用ペルソナパック (default, the_captain, the_maverick, the_fixer, the_atelier, the_alchemist またはユーザー定義ID)",
-  "cli.opt.agent_role": "機能 AgentPersona ロール (planner, builder, reviewer, tester, documenter, creator); --persona の別名"
+  "cli.opt.agent_role": "機能 AgentPersona ロール (planner, builder, reviewer, tester, documenter, creator); --persona の別名",
+  "gui.session.subagent_pill": "サブエージェント",
+  "gui.session.subagents_count": "{count} 件のサブエージェント"
 }

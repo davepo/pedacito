@@ -78,10 +78,16 @@ IGNORE_TEMPLATE = """\
 """
 
 
+class _AutoStamp(str):
+    """Marker `str` subclass returned by `stamp()` so `write_session()` knows
+    when a timestamp came from `stamp()` (eligible for readable `_<slug>.md`
+    filenames) vs an explicit literal `when=...` supplied by a caller/test."""
+
+
 def stamp() -> str:
     """Current time as a sortable filesystem-safe string (backup and session
     names)."""
-    return datetime.now().strftime("%Y%m%d-%H%M%S")
+    return _AutoStamp(datetime.now().strftime("%Y%m%d-%H%M%S"))
 
 
 RUN_LOG_NAME = "log.txt"
@@ -393,20 +399,24 @@ def restore(root: Path, snapshot: Path, dry_run: bool = False) -> list[str]:
 
 def write_session(root: Path | None, task: str, steps: list[str], reply: str,
                   results, backup: Path | None, when: str | None = None,
-                  raw_reply: str | None = None) -> Path:
+                  raw_reply: str | None = None, *,
+                  slug: bool | str | None = None) -> Path:
     """Write a Markdown record of one task (request, lookups, reply, edits)
-    to `.pedacito/sessions/<timestamp>.md`, or to the per-user
-    `sessions/global/` folder when `root` is None. `raw_reply`, when given, is
-    the reply as the model emitted it, before trimming or continuation rounds."""
+    to `.pedacito/sessions/<timestamp>_<slug>.md` (or `<timestamp>.md` when no
+    slug applies), or to the per-user `sessions/global/` folder when `root` is
+    None. `raw_reply`, when given, is the reply as the model emitted it, before
+    trimming or continuation rounds."""
     d = session_dir(root)
     d.mkdir(parents=True, exist_ok=True)
+    auto_when = (when is None) or isinstance(when, _AutoStamp)
     when = when or stamp()
     # Every persisted field passes the canonical union scrubber (WP-8101), so a
     # secret in the task text, a lookup line or the reply never lands in a
     # session file unredacted.
     _scrub = safety.scrub
+    scrubbed_task = _scrub(task)
     lines = [
-        f"# {when}", "", f"**Task:** {_scrub(task)}", "", "## Lookups", "",
+        f"# {when}", "", f"**Task:** {scrubbed_task}", "", "## Lookups", "",
         *(f"- {_scrub(s)}" for s in (steps or ["(none)"])),
         "", "## Response", "", _scrub(reply).strip() or "(empty)", "", "## Edits", "",
     ]
@@ -423,10 +433,18 @@ def write_session(root: Path | None, task: str, steps: list[str], reply: str,
             and any(backup.rglob("*")):
         lines += ["", f"Originals saved to `{backup.relative_to(root)}`.",
                   f"Restore with `pedacito restore {root} --snapshot {backup.name}`."]
-    p = d / f"{when}.md"
+    slug_part = ""
+    if isinstance(slug, str):
+        from . import session_store
+        slug_part = session_store.session_slug(_scrub(slug))
+    elif slug is True or (slug is None and auto_when):
+        from . import session_store
+        slug_part = session_store.session_slug(scrubbed_task)
+    stem = f"{when}_{slug_part}" if slug_part else str(when)
+    p = d / f"{stem}.md"
     n = 2
     while p.exists():             # two tasks in one second must not overwrite
-        p = d / f"{when}-{n}.md"
+        p = d / f"{stem}-{n}.md"
         n += 1
     p.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return p

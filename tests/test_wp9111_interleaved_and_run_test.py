@@ -122,6 +122,8 @@ def test_pytest_args_accepts_lossless_and_rejects_custom_flags():
         "tests/test_a.py", "foo")
     assert _ToolRunner._pytest_args("python3 -m pytest -v tests/test_a.py -k=bar") == (
         "tests/test_a.py", "bar")
+    assert _ToolRunner._pytest_args("pytest -x tests/test_a.py") == (
+        "tests/test_a.py", "")
 
     # Custom flags must NOT be silently stripped -> return None so `_t_run` runs them.
     for cmd in (
@@ -132,7 +134,6 @@ def test_pytest_args_accepts_lossless_and_rejects_custom_flags():
         "pytest -c custom.ini tests/test_a.py",
         "pytest --disable-plugin-autoload tests/test_a.py",
         "pytest --addopts='' tests/test_a.py",
-        "pytest -x tests/test_a.py",
         "pytest tests/test_a.py tests/test_b.py",
     ):
         assert _ToolRunner._pytest_args(cmd) is None, f"should reject: {cmd}"

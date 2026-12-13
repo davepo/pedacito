@@ -25,10 +25,13 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -81,6 +84,239 @@ def new_turn_id() -> str:
     return _new_id("trn")
 
 
+# -- session naming & subagent label helpers (WP-9112) ---------------------
+
+_BOILERPLATE_PREFIXES = (
+    "you are auditing ",
+    "you are reviewing ",
+    "you are analyzing ",
+    "you are analysing ",
+    "you are inspecting ",
+    "you are ",
+    "could you please ",
+    "can you please ",
+    "would you please ",
+    "please ",
+    "can you ",
+    "could you ",
+    "would you ",
+    "help me ",
+    "i need you to ",
+    "i want you to ",
+)
+
+_CURRENT_TASK_RE = re.compile(
+    r"(?im)^\s*(?:\*\*?)?CURRENT\s+TASK(?:\*\*?)?\s*[:\-]?\s*(.*)$"
+)
+_ORIG_GOAL_RE = re.compile(r"(?i)^\s*ORIGINAL\s+USER\s+GOAL\b[^\n]*(?:\n+|$)")
+_MODEL_EXT_RE = re.compile(r"(?i)\.(?:gguf|bin|safetensors|onnx|pt|pth)$")
+_MODEL_GGUF_RE = re.compile(r"(?i)[-_.]gguf(?:[-_.].*)?$")
+_MODEL_QUANT_RE = re.compile(
+    r"(?i)[-_](?:(?:ud|imat|imatrix|dynamic)[-_])*"
+    r"(?:i?q[0-9](?:[0-9a-z_]*)|fp(?:16|8|4)|bf16|f16|f32|int[48]|awq|gptq|exl2|mlx|[48]bit|nf4)$"
+)
+_MODEL_DATE_RE = re.compile(r"[-_](?:20\d{6}|0\d{3})$")
+_MODEL_ROLE_TAIL_RE = re.compile(
+    r"(?i)[-_](?:instruct|coder|chat|base|hf|it|preview|release|latest|v\d+(?:\.\d+)?)$"
+)
+_MODEL_PROVIDER_PREFIX_RE = re.compile(
+    r"(?i)^(?:ollama|openai|anthropic|lmstudio|local|vllm|llamacpp|lemonade|openrouter|groq|deepseek):"
+)
+_SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def clean_session_title(text: str, max_len: int = 48) -> str:
+    """Collapse whitespace, strip common prompt boilerplate / goal wrappers,
+    and cleanly truncate at a word boundary with ``…`` to ``<= max_len`` chars.
+
+    Passing ``max_len <= 0`` returns the cleaned single-line title without
+    truncation.
+    """
+    raw = str(text or "")
+    if not raw.strip():
+        return ""
+    # Unwrap auto/goal harness wrappers ("ORIGINAL USER GOAL ... CURRENT TASK").
+    upper_head = raw.lstrip()[:40].upper()
+    if upper_head.startswith("ORIGINAL USER GOAL") or "CURRENT TASK" in raw.upper():
+        m = _CURRENT_TASK_RE.search(raw)
+        if m is not None:
+            inline = m.group(1).strip()
+            if inline:
+                raw = inline
+            else:
+                tail_lines = [
+                    ln.strip() for ln in raw[m.end():].splitlines()
+                    if ln.strip() and not ln.strip().startswith("**")
+                ]
+                if tail_lines:
+                    raw = tail_lines[0]
+        elif upper_head.startswith("ORIGINAL USER GOAL"):
+            stripped = _ORIG_GOAL_RE.sub("", raw, count=1)
+            for ln in stripped.splitlines():
+                ln_s = ln.strip().lstrip("#").strip()
+                if ln_s and not ln_s.startswith("**"):
+                    raw = ln_s
+                    break
+    s = " ".join(raw.split())
+    if not s:
+        return ""
+    # Iteratively strip leading boilerplate phrases while keeping non-empty text.
+    changed = True
+    while changed:
+        changed = False
+        low = s.lower()
+        for prefix in _BOILERPLATE_PREFIXES:
+            if low.startswith(prefix):
+                rest = s[len(prefix):].lstrip(" :,-")
+                if rest:
+                    s = rest
+                    changed = True
+                    break
+    if max_len <= 0 or len(s) <= max_len:
+        return s
+    if max_len == 1:
+        return "…"
+    budget = max_len - 1
+    head = s[:budget]
+    if len(s) > budget and not s[budget].isspace():
+        cut = head.rfind(" ")
+        if cut >= max(1, budget // 2):
+            head = head[:cut]
+    head = head.rstrip(" ,;:-/\\|·")
+    if not head:
+        head = s[:budget].rstrip()
+    return head[:budget] + "…"
+
+
+def short_model_tag(model_id: str, profile_name: str = "") -> str:
+    """Produce a compact readable model tag (<= 16 chars) for subagent labels.
+
+    Strips directory/provider prefixes, ``-GGUF.*`` and quantization suffixes
+    (``-Q6_K``, ``-Q4_K_M``, ``-UD-IQ4_XS``, ``-IQ3_S``, etc.), falling back to
+    ``profile_name`` when ``model_id`` is empty.
+    """
+    raw = str(model_id or "").strip() or str(profile_name or "").strip()
+    if not raw:
+        return ""
+    name = raw.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].strip()
+    name = _MODEL_PROVIDER_PREFIX_RE.sub("", name).strip()
+    name = name.replace(":", "-")
+    name = _MODEL_EXT_RE.sub("", name)
+    name = _MODEL_GGUF_RE.sub("", name)
+    for _ in range(4):
+        nxt = _MODEL_QUANT_RE.sub("", name)
+        if nxt == name:
+            break
+        name = nxt
+    name = _MODEL_DATE_RE.sub("", name)
+    # Trim trailing packaging qualifiers (-Coder/-Instruct/-Chat/...) when the
+    # tag still exceeds 16 chars so size-bearing names like Qwopus3.5-9B fit.
+    for _ in range(3):
+        if len(name) <= 16:
+            break
+        nxt = _MODEL_ROLE_TAIL_RE.sub("", name)
+        if nxt == name or not nxt:
+            break
+        name = nxt
+    name = name.strip("-_. ")
+    if not name:
+        name = raw.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].strip()
+    if len(name) <= 16:
+        return name
+    head = name[:16]
+    for sep in ("-", "_"):
+        idx = head.rfind(sep)
+        if idx >= 8:
+            head = head[:idx]
+            break
+    return head.rstrip("-_. ") or name[:16]
+
+
+def next_subagent_seq(store: SessionStore, parent_session_id: str) -> int:
+    """Return the 1-based sequence number for the next subagent under
+    ``parent_session_id`` by counting existing subagent rows in ``store``."""
+    pid = str(parent_session_id or "").strip()
+    if not pid or store is None or getattr(store, "_missing", True):
+        return 1
+    conn = getattr(store, "_conn", None)
+    if conn is None:
+        return 1
+    count = 0
+    with store._lock:
+        rows = conn.execute(
+            "SELECT metadata_json FROM sessions"
+            " WHERE metadata_json LIKE '%\"subagent\"%'"
+        ).fetchall()
+    for row in rows:
+        meta = SessionStore._loads(row["metadata_json"])
+        if not meta.get("subagent"):
+            continue
+        p_store = str(meta.get("parent_store_id") or "").strip()
+        p_sid = str(meta.get("parent_session_id") or "").strip()
+        if pid in (p_store, p_sid):
+            count += 1
+    return count + 1
+
+
+def format_subagent_title(
+    *,
+    seq: int,
+    role: str,
+    model_id: str = "",
+    profile_name: str = "",
+    brief: str = "",
+    evidence_scope: tuple[str, ...] | list[str] = (),
+    ts: float | None = None,
+) -> str:
+    """Format a compact subagent session title, e.g.
+    ``[sub-01 · explore · Qwopus3.5-9B] pedacito/diagnostics.py · 1213-1345``."""
+    seq_num = max(1, int(seq or 1))
+    role_tag = str(role or "subagent").strip().lower() or "subagent"
+    model_tag = short_model_tag(model_id, profile_name)
+    parts = [f"sub-{seq_num:02d}", role_tag]
+    if model_tag:
+        parts.append(model_tag)
+    header = "[" + " · ".join(parts) + "]"
+    topic = ""
+    for item in (evidence_scope or ()):
+        cand = str(item or "").strip()
+        if cand:
+            topic = clean_session_title(cand, max_len=40) if len(cand) > 40 else cand
+            break
+    if not topic:
+        topic = clean_session_title(brief, max_len=36)
+    dt = datetime.fromtimestamp(float(ts)) if ts is not None else datetime.now()
+    stamp = dt.strftime("%m%d-%H%M")
+    if topic:
+        return f"{header} {topic} · {stamp}"
+    return f"{header} {stamp}"
+
+
+def session_slug(text: str, max_len: int = 32) -> str:
+    """Return a safe lowercase ASCII ``[a-z0-9-]`` filename slug, or ``''``."""
+    if max_len <= 0:
+        return ""
+    cleaned = clean_session_title(str(text or ""), max_len=max(max_len * 2, 64))
+    if not cleaned:
+        return ""
+    ascii_text = (
+        unicodedata.normalize("NFKD", cleaned)
+        .encode("ascii", "ignore")
+        .decode("ascii")
+        .lower()
+    )
+    slug = _SLUG_NON_ALNUM_RE.sub("-", ascii_text).strip("-")
+    if not slug:
+        return ""
+    if len(slug) <= max_len:
+        return slug
+    head = slug[:max_len]
+    cut = head.rfind("-")
+    if cut >= max(1, max_len // 2):
+        head = head[:cut]
+    return head.rstrip("-")
+
+
 @dataclass(frozen=True)
 class SessionRecord:
     session_id: str
@@ -114,6 +350,7 @@ class SearchHit:
     role: str             # "user" | "assistant" | "tool" | "summary" | "title"
     snippet: str          # bounded, redacted inline preview (<= 200 chars)
     rank: float           # BM25 rank (lower is better); 0.0 on LIKE fallback
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -614,7 +851,10 @@ class SessionStore(SQLiteStore):
         sid = str(session_id or "").strip() or new_session_id()
         root_posix = "" if self.root is None else self.root.as_posix()
         now = _now()
-        title = self._redact(str(title or "").strip())
+        raw_title = str(title or "").strip()
+        if "\n" in raw_title or "\r" in raw_title:
+            raw_title = " ".join(raw_title.split())
+        title = self._redact(raw_title)
         branch = str(git_branch or "").strip()
         # Best-effort current-branch detection (outside `self._lock`: git is a
         # subprocess and must never run while the store lock is held).
@@ -847,7 +1087,7 @@ class SessionStore(SQLiteStore):
         sql = (
             "SELECT t.turn_id, t.role, s.session_id, s.title,"
             " s.project_root, s.mode, s.git_branch, s.pr_url, s.pinned,"
-            " s.archived, s.updated_at, bm25(turns_fts) AS rank,"
+            " s.archived, s.updated_at, s.metadata_json, bm25(turns_fts) AS rank,"
             " snippet(turns_fts, 3, '', '', '…', 24) AS snip"
             " FROM turns_fts"
             " JOIN turns t ON t.turn_id = turns_fts.turn_id"
@@ -870,6 +1110,7 @@ class SessionStore(SQLiteStore):
                 role=str(r["role"]),
                 snippet=self._redact(self._bounded_snippet(r["snip"])),
                 rank=float(r["rank"] or 0.0),
+                metadata=self._loads(r["metadata_json"]),
             )
             for r in rows
         ]
@@ -908,6 +1149,7 @@ class SessionStore(SQLiteStore):
                 role="title",
                 snippet=self._redact(self._bounded_snippet(r["title"])),
                 rank=0.0,
+                metadata=self._loads(r["metadata_json"]),
             ))
         return hits
 
@@ -918,7 +1160,7 @@ class SessionStore(SQLiteStore):
                      .replace("_", "\\_") + "%"
         sql = ("SELECT t.turn_id, t.role, t.content, s.session_id, s.title,"
                " s.project_root, s.mode, s.git_branch, s.pr_url, s.pinned,"
-               " s.archived, s.updated_at"
+               " s.archived, s.updated_at, s.metadata_json"
                " FROM turns t JOIN sessions s ON s.session_id = t.session_id"
                f" WHERE t.content LIKE ? ESCAPE '\\'{clause}"
                " ORDER BY s.pinned DESC, s.updated_at DESC, t.rowid DESC"
@@ -940,6 +1182,7 @@ class SessionStore(SQLiteStore):
                 snippet=self._redact(self._bounded_snippet(
                     self._make_snippet(str(r["content"]), q))),
                 rank=0.0,
+                metadata=self._loads(r["metadata_json"]),
             )
             for r in rows
         ]

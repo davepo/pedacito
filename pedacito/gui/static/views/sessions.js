@@ -397,11 +397,90 @@ function SearchMessageList() {
     </div>`;
 }
 
+function isSubagentsExpanded(parentId) {
+  return !!(S.ui && S.ui.expandedSubagents && S.ui.expandedSubagents[parentId]);
+}
+
+function toggleSubagentsExpanded(parentId) {
+  if (!S.ui || !parentId) return;
+  if (!S.ui.expandedSubagents) S.ui.expandedSubagents = {};
+  S.ui.expandedSubagents[parentId] = !S.ui.expandedSubagents[parentId];
+  emit();
+}
+
+function formatSessionTime(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const d = new Date(n * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (v) => (v < 10 ? '0' + v : String(v));
+  return pad(d.getMonth() + 1) + '/' + pad(d.getDate())
+    + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+function groupSessionRows(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const parentIds = new Set();
+  list.forEach((r) => {
+    if (r && r.session_id && !r.is_subagent) parentIds.add(r.session_id);
+  });
+  const childrenByParent = new Map();
+  const topRows = [];
+  list.forEach((r) => {
+    if (!r) return;
+    if (r.is_subagent && r.parent_session_id && parentIds.has(r.parent_session_id)) {
+      let arr = childrenByParent.get(r.parent_session_id);
+      if (!arr) { arr = []; childrenByParent.set(r.parent_session_id, arr); }
+      arr.push(r);
+    } else {
+      topRows.push(r);
+    }
+  });
+  childrenByParent.forEach((arr) => {
+    arr.sort((a, b) => {
+      const sa = Number(a.subagent_seq || 0);
+      const sb = Number(b.subagent_seq || 0);
+      if (sa > 0 && sb > 0 && sa !== sb) return sa - sb;
+      return Number(a.created_at || a.updated_at || 0)
+        - Number(b.created_at || b.updated_at || 0);
+    });
+  });
+  return { topRows, childrenByParent };
+}
+
+function renderSubagentRow(row, isOrphan) {
+  const tsLabel = formatSessionTime(row.updated_at || row.created_at);
+  return html`
+    <div key=${row.session_id}
+         class=${'sess-row is-subagent' + (isOrphan ? ' is-orphan' : '') + (row.archived ? ' archived' : '')}>
+      <div class="sess-row-main" role="button" tabindex="0"
+           title=${PDC.t('gui.session.open_title', null, 'Open this session in the chat')}
+           onClick=${() => sessionOpen(row)}
+           onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sessionOpen(row); } }}>
+        <div class="sess-row-title">
+          <span class="sess-pill sess-pill-sub">${PDC.t('gui.session.subagent_pill', null, 'subagent')}</span>
+          ${row.subagent_role ? html`<span class="sess-pill sess-pill-role">${row.subagent_role}</span>` : null}
+          ${row.subagent_model ? html`<span class="sess-pill sess-pill-model">${row.subagent_model}</span>` : null}
+          ${row.archived ? html`<span class="sess-pill">${PDC.t('gui.session.archived_pill', null, 'archived')}</span>` : null}
+          <span class="sess-row-name">${row.title || row.session_id}</span>
+          ${tsLabel ? html`<span class="sess-time">${tsLabel}</span>` : null}
+        </div>
+        ${row.snippet ? html`<div class="sess-snippet">${row.snippet}</div>` : null}
+      </div>
+      <div class="sess-row-actions">
+        <button class="ghost small" onClick=${() => sessionOpen(row)}>${PDC.t('gui.session.open', null, 'Open')}</button>
+        <button class="ghost small" onClick=${() => sessionExport(row, 'md')}>${PDC.t('gui.session.export', null, 'Export')}</button>
+        <button class="ghost small danger" onClick=${() => sessionDelete(row)}>${PDC.t('gui.session.delete', null, 'Delete')}</button>
+      </div>
+    </div>`;
+}
+
 function SessionsSidebar() {
   const query = S.ui.sessionQuery || '';
   const searching = !!query.trim();
   const arch = archivedFilter();
   const rows = searching ? (S.ui.sessionHits || []) : (S.ui.sessionRecent || []);
+  const { topRows, childrenByParent } = groupSessionRows(rows);
   const loading = searching ? !!S.ui.sessionSearchLoading : !!S.ui.sessionLoading;
   const err = searching ? (S.ui.sessionSearchError || '') : (S.ui.sessionError || '');
   const hasMore = searching ? !!S.ui.sessionSearchHasMore : !!S.ui.sessionHasMore;
@@ -442,9 +521,13 @@ function SessionsSidebar() {
             }</button>
           </div>` : null}
         ${!loading && !err && !rows.length ? html`<div class="muted small-text" id="sessionEmpty">${emptyText}</div>` : null}
-        ${rows.map((row) => {
+        ${topRows.map((row) => {
+          if (row.is_subagent) return renderSubagentRow(row, true);
           const forkReason = forkSessionReason(row);
-          return html`
+          const children = childrenByParent.get(row.session_id) || [];
+          const expanded = children.length > 0 && isSubagentsExpanded(row.session_id);
+          const tsLabel = formatSessionTime(row.updated_at || row.created_at);
+          const parentRow = html`
             <div key=${row.session_id} class=${'sess-row' + (row.archived ? ' archived' : '')}>
               <div class="sess-row-main" role="button" tabindex="0"
                    title=${PDC.t('gui.session.open_title', null, 'Open this session in the chat')}
@@ -455,6 +538,7 @@ function SessionsSidebar() {
                   ${row.archived ? html`<span class="sess-pill">${PDC.t('gui.session.archived_pill', null, 'archived')}</span>` : null}
                   <span class="sess-row-name">${row.title || row.session_id}</span>
                   ${row.git_branch ? html`<span class="sess-pill">${row.git_branch}</span>` : null}
+                  ${tsLabel ? html`<span class="sess-time">${tsLabel}</span>` : null}
                 </div>
                 ${row.snippet ? html`<div class="sess-snippet">${row.snippet}</div>` : null}
               </div>
@@ -468,6 +552,25 @@ function SessionsSidebar() {
                 <button class="ghost small" onClick=${() => sessionAction('archive', row)}>${row.archived ? 'Unarchive' : 'Archive'}</button>
                 <button class="ghost small danger" onClick=${() => sessionDelete(row)}>${PDC.t('gui.session.delete', null, 'Delete')}</button>
               </div>
+            </div>`;
+          if (!children.length) return parentRow;
+          return html`
+            <div key=${row.session_id} class="sess-group">
+              ${parentRow}
+              <div class="sess-sub-bar">
+                <button type="button"
+                        class="ghost small sess-sub-toggle"
+                        aria-expanded=${expanded ? 'true' : 'false'}
+                        data-parent-id=${row.session_id}
+                        onClick=${() => toggleSubagentsExpanded(row.session_id)}>
+                  ${'\u21b3 ' + PDC.t('gui.session.subagents_count', { count: children.length },
+                    children.length === 1 ? '1 subagent' : (children.length + ' subagents'))}
+                </button>
+              </div>
+              ${expanded ? html`
+                <div class="sess-children" data-parent-id=${row.session_id}>
+                  ${children.map((c) => renderSubagentRow(c, false))}
+                </div>` : null}
             </div>`;
         })}
         ${hasMore ? html`

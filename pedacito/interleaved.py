@@ -956,6 +956,28 @@ _XML_FUNC_OPEN_RE = re.compile(
     r"<\s*function\s*=\s*([A-Za-z0-9_.\-]+)\s*>",
     re.IGNORECASE,
 )
+# Qwen4 token-glitch: `<tool_call>` (or `<|tool_call|>`) emitted in place of
+# the opening `{"` of a JSON tool-call object, e.g.:
+# `<tool_call>arguments": {"command": "..."}, "tool": "run"}`
+_GLITCHED_TOOL_CALL_JSON_RE = re.compile(
+    r"<\s*\|?\s*tool_call\s*\|?\s*>\s*"
+    r'(?=(?:arguments|tool|name|action|tool_calls)"\s*:)',
+    re.IGNORECASE,
+)
+_CLOSING_TOOL_CALL_TAG_RE = re.compile(
+    r"<\s*(?:/\s*\|?|\|\s*/)\s*tool_call\s*\|?\s*>",
+    re.IGNORECASE,
+)
+
+
+def _repair_glitched_tool_call_json(text: str) -> str:
+    """Repair Qwen4's `<tool_call>arguments": ...` token glitch into valid
+    JSON `{"arguments": ...`, stripping any trailing `</tool_call>` tag.
+    Valid XML `<tool_call><function=...>` and normal JSON are untouched."""
+    if not _GLITCHED_TOOL_CALL_JSON_RE.search(text):
+        return text
+    repaired = _GLITCHED_TOOL_CALL_JSON_RE.sub('{"', text)
+    return _CLOSING_TOOL_CALL_TAG_RE.sub("", repaired)
 
 
 def xml_tool_call_error(text: str, valid) -> str:
@@ -966,6 +988,9 @@ def xml_tool_call_error(text: str, valid) -> str:
     if not _XML_TOOL_CALL_TAG_RE.search(body):
         return ""
     if _parse_xml_tool_calls(body, valid):
+        return ""
+    if _repair_glitched_tool_call_json(body) != body \
+            and parse_text_tool_calls(body, valid):
         return ""
     unknown: list[str] = []
     for m in _XML_FUNC_OPEN_RE.finditer(body):
@@ -992,6 +1017,7 @@ def parse_text_tool_calls(text: str, valid) -> list[ToolCall]:
     xml_calls = _parse_xml_tool_calls(body, valid)
     if xml_calls:
         return xml_calls
+    body = _repair_glitched_tool_call_json(body)
     decoder = json.JSONDecoder()
     pos = 0
     while True:
@@ -2044,7 +2070,23 @@ class _ToolRunner:
                 filt = tok[3:]
                 i += 1
                 continue
-            if tok in ("-q", "--quiet", "-v", "--verbose", "--tb=short"):
+            if tok in ("-q", "--quiet", "-v", "--verbose",
+                       "-x", "--exitfirst", "--tb=short"):
+                i += 1
+                continue
+            if (len(tok) >= 2 and tok.startswith("-")
+                    and not tok.startswith("--")
+                    and set(tok[1:]) <= {"q", "v", "x"}):
+                i += 1
+                continue
+            if tok == "--maxfail":
+                if i + 1 >= len(parts) or not parts[i + 1].isdigit():
+                    return None
+                i += 2
+                continue
+            if tok.startswith("--maxfail="):
+                if not tok[len("--maxfail="):].isdigit():
+                    return None
                 i += 1
                 continue
             if tok.startswith("-"):
@@ -2331,9 +2373,10 @@ class _Loop:
         self.finish_refused = False
         self.pre_stop_intercepts = 0       # bounded (max 2) pre-stop gate
         self.text_nudges = 0
-        self.envelope_nudges = 0           # bounded (max 1) BUG-010 correction
-        self.wrapper_nudges = 0            # bounded (max 1) arguments_wrapper
-        self.xml_nudges = 0                # bounded (max 1) leaked XML call
+        self.envelope_nudges = 0           # consecutive BUG-010 nudges (max 1)
+        self.wrapper_nudges = 0            # consecutive arguments_wrapper nudges (max 1)
+        self.xml_nudges = 0                # consecutive leaked XML nudges (max 1)
+        self._total_schema_nudges = 0      # per-run cap across all schema nudges (max 4)
         self.truncation_retries = 0        # bounded LH4 regeneration retries
         self.folds = 0
         self.t0 = time.time()
@@ -2702,8 +2745,9 @@ class _Loop:
                 f"Valid tool names: {names}.")
             self.emit("schema_error", protocol="tool_calls_text",
                       message=msg)
-            if self.envelope_nudges < 1:
+            if self.envelope_nudges < 1 and self._total_schema_nudges < 4:
                 self.envelope_nudges += 1
+                self._total_schema_nudges += 1
                 self._append({"turn": turn, "calls": [], "results": [],
                               "content": text, "nudge": msg})
                 self.no_progress += 1
@@ -2720,8 +2764,9 @@ class _Loop:
                 '{"tool": "read", "arguments": {"file": "a.py"}}).\n'
                 f"Valid tool names: {names}.")
             self.emit("schema_error", protocol="xml_tool_call", message=msg)
-            if self.xml_nudges < 1:
+            if self.xml_nudges < 1 and self._total_schema_nudges < 4:
                 self.xml_nudges += 1
+                self._total_schema_nudges += 1
                 self._append({"turn": turn, "calls": [], "results": [],
                               "content": text, "nudge": msg})
                 self.no_progress += 1
@@ -2739,8 +2784,9 @@ class _Loop:
                 f"Valid tool names: {names}.")
             self.emit("schema_error", protocol="arguments_wrapper",
                       message=msg)
-            if self.wrapper_nudges < 1:
+            if self.wrapper_nudges < 1 and self._total_schema_nudges < 4:
                 self.wrapper_nudges += 1
+                self._total_schema_nudges += 1
                 self._append({"turn": turn, "calls": [], "results": [],
                               "content": text, "nudge": msg})
                 self.no_progress += 1
@@ -2748,7 +2794,8 @@ class _Loop:
             self.result.error = msg
             self.result.summary = "ERROR: " + msg
             return STOP_ERROR
-        if _code_shaped_prose(text):
+        if bool(self.valid & {"edit_file", "write_file"}) \
+                and _code_shaped_prose(text):
             msg = ("the reply contained code or an edit block but no tool "
                    "call. Call the tool directly (edit_file/write_file) with "
                    "its arguments as one JSON object -- do not paste the code "
@@ -2940,6 +2987,9 @@ class _Loop:
     def _run_calls(self, turn: ModelTurn, calls: list[ToolCall]) -> str:
         res = self.result
         self.text_nudges = 0
+        self.envelope_nudges = 0
+        self.wrapper_nudges = 0
+        self.xml_nudges = 0
         res.error = ""
         self.runner.turn = res.turns
         results: list[str | None] = [None] * len(calls)

@@ -1350,6 +1350,22 @@ def task_tool_schema(cfg=None, *, extended: bool | None = None) -> dict:
     }
 
 
+_TASK_CONTENT_KEYS = ("content", "brief", "goal", "prompt", "task", "description")
+
+
+def _extract_task_content(mapping: dict) -> str:
+    """Return the first non-empty task description across canonical and
+    fallback alias keys (`content`, `brief`, `goal`, `prompt`, `task`,
+    `description`)."""
+    for key in _TASK_CONTENT_KEYS:
+        val = mapping.get(key)
+        if val is not None:
+            text = str(val).strip()
+            if text:
+                return text
+    return ""
+
+
 def normalize_task_step_args(step: dict) -> dict:
     """Normalize a legacy or extended `task` step dict into a canonical shape.
 
@@ -1361,6 +1377,7 @@ def normalize_task_step_args(step: dict) -> dict:
     role = str(step.get("role") or "explore").strip().lower()
     if role not in TASK_ROLES:
         raise ValueError(f"invalid task role {role!r}; expected one of {TASK_ROLES}")
+    top_profile = str(step.get("profile") or "").strip()
     raw_scope = step.get("evidence_scope")
     if isinstance(raw_scope, str):
         scope = tuple(s.strip() for s in raw_scope.split(",") if s.strip())
@@ -1371,9 +1388,27 @@ def normalize_task_step_args(step: dict) -> dict:
     raw_tasks = step.get("tasks")
     norm_tasks: list[dict] = []
     if isinstance(raw_tasks, (list, tuple)):
+        single_item = len(raw_tasks) == 1
         for item in raw_tasks:
+            if isinstance(item, str):
+                text = item.strip()
+                if not text:
+                    raise ValueError(
+                        "each entry in `tasks` must be an object or non-empty string"
+                    )
+                item_scope = scope if single_item else ()
+                norm_tasks.append({
+                    "role": role,
+                    "content": text,
+                    "profile": top_profile,
+                    "evidence_scope": item_scope,
+                    "session_id": "",
+                })
+                continue
             if not isinstance(item, dict):
-                raise ValueError("each entry in `tasks` must be an object")
+                raise ValueError(
+                    "each entry in `tasks` must be an object or non-empty string"
+                )
             item_role = str(item.get("role") or role or "explore").strip().lower()
             if item_role not in TASK_ROLES:
                 raise ValueError(
@@ -1389,18 +1424,21 @@ def normalize_task_step_args(step: dict) -> dict:
                     str(s).strip() for s in item_scope_raw if str(s).strip()
                 )
             else:
-                item_scope = ()
+                item_scope = scope if single_item else ()
+            item_profile = str(item.get("profile") or "").strip()
+            if not item_profile and item_role == role:
+                item_profile = top_profile
             norm_tasks.append({
                 "role": item_role,
-                "content": str(item.get("content") or item.get("brief") or "").strip(),
-                "profile": str(item.get("profile") or "").strip(),
+                "content": _extract_task_content(item),
+                "profile": item_profile,
                 "evidence_scope": item_scope,
                 "session_id": str(item.get("session_id") or "").strip(),
             })
     return {
-        "content": str(step.get("content") or step.get("brief") or "").strip(),
+        "content": _extract_task_content(step),
         "role": role,
-        "profile": str(step.get("profile") or "").strip(),
+        "profile": top_profile,
         "evidence_scope": scope,
         "tasks": tuple(norm_tasks),
         "session_id": str(step.get("session_id") or "").strip(),

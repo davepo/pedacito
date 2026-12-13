@@ -185,13 +185,15 @@ def _sessions_tree(q, body=None):
                 latest = sessions[0]
                 target = latest.session_id
                 tree = store.render_tree(target, ascii_only=True)
+            session_rows = [_session_summary_dict(s) for s in sessions]
+            _resolve_legacy_subagent_parents(session_rows, sessions)
             return 200, {
                 "ok": True,
                 "root": "" if root is None else str(root),
                 "session_id": target,
                 "tree": tree,
-                "sessions": [_session_summary_dict(s) for s in sessions],
-                "count": len(sessions),
+                "sessions": session_rows,
+                "count": len(session_rows),
                 "total": total,
                 "offset": offset,
                 "limit": limit,
@@ -202,19 +204,120 @@ def _sessions_tree(q, body=None):
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
 
+def _subagent_meta_fields(meta: dict | None) -> dict:
+    """Structured subagent/parent metadata extracted from `metadata_json`."""
+    from .. import session_store
+    m = meta if isinstance(meta, dict) else {}
+    is_sub = bool(m.get("subagent"))
+    raw_parent_store = str(m.get("parent_store_id") or "").strip()
+    raw_parent_sid = str(m.get("parent_session_id") or "").strip()
+    parent_sid = raw_parent_store or raw_parent_sid
+    parent_tab = str(m.get("parent_tab_id") or "").strip()
+    if not parent_tab and raw_parent_sid.startswith("gui-"):
+        parent_tab = raw_parent_sid
+    try:
+        seq = int(m.get("subagent_seq") or 0)
+    except (TypeError, ValueError):
+        seq = 0
+    return {
+        "is_subagent": is_sub,
+        "parent_session_id": parent_sid if is_sub else "",
+        "parent_tab_id": parent_tab if is_sub else "",
+        "subagent_role": str(m.get("role") or "").strip() if is_sub else "",
+        "subagent_seq": seq if is_sub else 0,
+        "subagent_model": (
+            session_store.short_model_tag(
+                str(m.get("model") or ""), str(m.get("profile") or "")
+            )
+            if is_sub
+            else ""
+        ),
+    }
+
+
+def _resolve_legacy_subagent_parents(
+    rows: list[dict], records: list | None = None
+) -> None:
+    """Attach legacy subagent rows whose `parent_session_id` is a GUI tab id
+    (`gui-default` / `gui-...`) to the closest parent GUI session in `rows`."""
+    if not rows:
+        return
+    tab_by_sid: dict[str, str] = {}
+    for rec in (records or ()):
+        meta = getattr(rec, "metadata", None)
+        if isinstance(meta, dict):
+            tab = str(meta.get("gui_tab_id") or "").strip()
+            if tab:
+                tab_by_sid[str(rec.session_id)] = tab
+    known_parent_ids = {
+        str(r.get("session_id") or "")
+        for r in rows
+        if not r.get("is_subagent") and r.get("session_id")
+    }
+    gui_parents = [
+        r for r in rows
+        if not r.get("is_subagent") and str(r.get("mode") or "") == "gui"
+    ]
+    if not gui_parents:
+        return
+    for r in rows:
+        if not r.get("is_subagent"):
+            continue
+        psid = str(r.get("parent_session_id") or "").strip()
+        if psid in known_parent_ids:
+            continue
+        ptab = str(r.get("parent_tab_id") or "").strip()
+        if not ptab and psid.startswith("gui-"):
+            ptab = psid
+        if not ptab or (psid and not psid.startswith("gui-")):
+            continue
+        pool = [
+            p for p in gui_parents
+            if tab_by_sid.get(str(p.get("session_id") or "")) == ptab
+        ] or gui_parents
+        sub_ts = float(r.get("created_at") or r.get("updated_at") or 0.0)
+        spanning = [
+            p for p in pool
+            if (float(p.get("created_at") or p.get("updated_at") or 0.0) - 5.0)
+            <= sub_ts
+            <= (float(p.get("updated_at") or 0.0) + 60.0)
+        ]
+        if spanning:
+            best = min(
+                spanning,
+                key=lambda p: abs(float(p.get("updated_at") or 0.0) - sub_ts),
+            )
+        else:
+            earlier = [
+                p for p in pool
+                if float(p.get("created_at") or p.get("updated_at") or 0.0)
+                <= sub_ts + 60.0
+            ]
+            cand = earlier or pool
+            best = min(
+                cand,
+                key=lambda p: abs(float(p.get("updated_at") or 0.0) - sub_ts),
+            )
+        r["parent_session_id"] = str(best.get("session_id") or psid)
+        r["parent_tab_id"] = ptab
+
+
 def _session_summary_dict(s) -> dict:
     """One SessionStore session as the GUI picker renders it (additive)."""
+    meta = getattr(s, "metadata", None)
     return {
         "session_id": s.session_id,
         "title": s.title,
         "mode": s.mode,
         "active_branch": s.active_branch,
         "head_turn_id": s.head_turn_id,
+        "created_at": getattr(s, "created_at", s.updated_at),
         "updated_at": s.updated_at,
         "pinned": bool(s.pinned),
         "archived": bool(s.archived),
         "git_branch": s.git_branch,
         "pr_url": s.pr_url,
+        **_subagent_meta_fields(meta),
     }
 
 def _sessions_handoff(sid: str, body: dict):
@@ -288,9 +391,11 @@ def _sessions_search(query, body=None):
                         "role": h.role,
                         "snippet": h.snippet,
                         "rank": h.rank,
+                        **_subagent_meta_fields(getattr(h, "metadata", None)),
                     })
         total = len(hits)
         page_hits = hits[offset:offset + limit]
+        _resolve_legacy_subagent_parents(page_hits)
         has_more = (offset + limit) < total
         return 200, {
             "ok": True,

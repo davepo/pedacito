@@ -1885,5 +1885,7 @@
   "tui.persona.unknown": "Paquete de Persona desconocido '{id}'. Disponibles: {available}",
   "tui.persona.usage": "Uso: /persona [id|list|default]",
   "cli.opt.persona_pack": "paquete de persona estilístico (default, the_captain, the_maverick, the_fixer, the_atelier, the_alchemist o id de usuario)",
-  "cli.opt.agent_role": "rol funcional AgentPersona (planner, builder, reviewer, tester, documenter, creator); alias de --persona"
+  "cli.opt.agent_role": "rol funcional AgentPersona (planner, builder, reviewer, tester, documenter, creator); alias de --persona",
+  "gui.session.subagent_pill": "subagente",
+  "gui.session.subagents_count": "{count} subagente(s)"
 }
