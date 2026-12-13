@@ -105,11 +105,11 @@ _TAB_PREFIX = {
 }
 
 _SLASH_COMMANDS = [
-    "/help", "/keys", "/status", "/telemetry", "/new", "/auto", "/auto!", "/plan",
+    "/help", "/keys", "/status", "/telemetry", "/cost", "/new", "/auto", "/auto!", "/plan",
     "/plan clear", "/plan execute",
     "/goal", "/consolidate", "/compact", "/profile", "/profiles", "/model",
     "/auto-delegate", "/auto-route", "/think", "/effort", "/mode", "/exec-mode",
-    "/creative", "/servers", "/unload",
+    "/creative", "/servers", "/unload", "/voice",
     "/apply", "/verify", "/skills", "/skill", "/skill-doctor", "/memory",
     "/procs", "/campaign", "/security",
     "/theme", "/lang", "/persona", "/picard", "/image", "/attach",
@@ -119,7 +119,8 @@ _SLASH_COMMANDS = [
     "/context", "/queue", "/worktree",
     "/git",
     "/update", "/reload",
-    "/expand", "/collapse",
+    "/expand", "/collapse", "/steps",
+    "/map", "/files",
     "/reset", "/sidebar", "/scroll", "/mouse", "/a11y", "/clear",
     "/quit", "/exit",
 ]
@@ -180,11 +181,12 @@ def _isatty(stream) -> bool:
         return False
 
 def _char_width(ch: str) -> int:
-    """Cell width of one Unicode character: combining marks take 0, East
-    Asian Wide/Fullwidth glyphs (CJK, many emoji) take 2, everything else 1."""
+    """Cell width of one Unicode character: combining marks / variation
+    selectors / zero-width formatters take 0, East Asian Wide/Fullwidth
+    glyphs (CJK, many emoji) take 2, everything else 1."""
     if not ch:
         return 0
-    if unicodedata.combining(ch):
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
         return 0
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
@@ -195,6 +197,130 @@ def _display_width(text: str) -> int:
     on emoji/CJK content (TUI-06)."""
     plain = _ANSI_RE.sub("", text)
     return sum(_char_width(ch) for ch in plain)
+
+
+def _update_sgr_state(active_sgr: list[str], seq: str) -> None:
+    """Track active SGR ANSI sequences across line breaks."""
+    if not (seq.startswith("\x1b[") and seq.endswith("m")):
+        return
+    body = seq[2:-1]
+    if body == "" or body == "0":
+        active_sgr.clear()
+        return
+    parts = body.split(";")
+    if parts[0] == "0":
+        active_sgr.clear()
+        if len(parts) > 1:
+            active_sgr.append("\x1b[" + ";".join(parts[1:]) + "m")
+        return
+    active_sgr.append(seq)
+
+
+def _wrap_ansi_text(text: str, width: int) -> list[str]:
+    """Wrap one logical line to at most `width` printable cells, preserving
+    grapheme clusters, East Asian wide characters, and ANSI SGR styling.
+
+    Never splits an ANSI escape sequence or detaches a combining mark from its
+    base character. Any SGR style active across a line break is reset with
+    ``\\x1b[0m`` at the end of the line and re-applied at the start of the
+    continuation line so colors/bold never bleed into adjacent panes.
+    """
+    width = max(1, int(width))
+    s = str(text or "")
+    if not s:
+        return [""]
+
+    # Tokenize into ("ansi", seq) and ("char", cluster, cell_width)
+    tokens: list[tuple] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        match = _ANSI_RE.match(s, i)
+        if match:
+            tokens.append(("ansi", match.group(0), 0))
+            i = match.end()
+            continue
+        ch = s[i]
+        cw = _char_width(ch)
+        if cw == 0 and tokens and tokens[-1][0] == "char":
+            prev_kind, prev_str, prev_w = tokens[-1]
+            tokens[-1] = (prev_kind, prev_str + ch, prev_w)
+        else:
+            tokens.append(("char", ch, cw))
+        i += 1
+
+    if not any(tok[0] == "char" for tok in tokens):
+        return [s]
+
+    lines: list[str] = []
+    cur: list[tuple] = []
+    cur_sgr: list[str] = []
+    line_w = 0
+    has_nonspace = False
+    # (token_index_in_cur, sgr_snapshot_after_space, width_after_space)
+    last_space: tuple[int, list[str], int] | None = None
+
+    def _emit_tokens(toks: list[tuple], sgr_end: list[str]) -> str:
+        raw = "".join(t[1] for t in toks)
+        if sgr_end and not raw.endswith("\x1b[0m"):
+            raw += "\x1b[0m"
+        return raw
+
+    idx = 0
+    total_toks = len(tokens)
+    while idx < total_toks:
+        kind, val, cw = tokens[idx]
+        if kind == "ansi":
+            cur.append((kind, val, 0))
+            _update_sgr_state(cur_sgr, val)
+            idx += 1
+            continue
+
+        # Attach trailing reset-SGR right after a line reaches full width
+        # rather than wrapping just `\x1b[0m` onto a blank continuation line.
+        if line_w + cw <= width or line_w == 0:
+            cur.append((kind, val, cw))
+            line_w += cw
+            if val != " ":
+                has_nonspace = True
+            elif has_nonspace:
+                last_space = (len(cur), list(cur_sgr), line_w)
+            idx += 1
+            # Greedily consume any immediately following SGR reset if we are
+            # now at the exact width boundary.
+            if line_w >= width:
+                while idx < total_toks and tokens[idx][0] == "ansi":
+                    nval = tokens[idx][1]
+                    if nval in ("\x1b[0m", "\x1b[m"):
+                        cur.append(("ansi", nval, 0))
+                        _update_sgr_state(cur_sgr, nval)
+                        idx += 1
+                    else:
+                        break
+            continue
+
+        # Overflow: break at last_space if available, else hard-break.
+        if last_space is not None:
+            split_at, space_sgr, _ = last_space
+            head_toks = cur[:split_at]
+            tail_toks = cur[split_at:]
+            lines.append(_emit_tokens(head_toks, space_sgr))
+            cur = [("ansi", seq, 0) for seq in space_sgr] + tail_toks
+            line_w = sum(t[2] for t in cur)
+            has_nonspace = any(t[0] == "char" and t[1] != " " for t in cur)
+            last_space = None
+            # Re-add current token on next iteration
+            continue
+
+        lines.append(_emit_tokens(cur, cur_sgr))
+        cur = [("ansi", seq, 0) for seq in cur_sgr]
+        line_w = 0
+        has_nonspace = False
+        last_space = None
+
+    if cur or not lines:
+        lines.append(_emit_tokens(cur, cur_sgr))
+    return lines
 
 
 def _truncate_visible(text: str, width: int) -> str:

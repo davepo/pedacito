@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import textwrap
+import threading
 import time
 from pathlib import Path
 from .. import gitinfo
@@ -11,16 +12,38 @@ from .. import modelcard
 from .. import personas as personas_mod
 from .. import roles as roles_mod
 from .. import servers as servers_mod
-from .common import MAX_PROMPT_ROWS, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _compact_tokens, _fit, _headless_rows, _meter, _truncate_visible, _untrusted_text, sr_encode, sr_rows, sr_tag
+from .common import MAX_PROMPT_ROWS, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _compact_tokens, _fit, _headless_rows, _meter, _truncate_visible, _untrusted_text, _wrap_ansi_text, sr_encode, sr_rows, sr_tag
 from .diff import style_unified_diff_line
 
 # Scripted (--headless) rows wrap at --width when one is given, else at this
 # fixed width, so a piped run prints the same lines wherever it runs.
 _HEADLESS_WIDTH = 120
+_RENDER_LOCK_INIT = threading.Lock()
+_EMPTY_GIT_STATE = {"branch": "", "dirty": [], "untracked": [], "conflicts": []}
 
 
 class RenderMixin:
     """Header, sidebar, transcript, telemetry and scrollbar painting."""
+
+    def _get_telemetry_lock(self) -> threading.Lock:
+        lock = getattr(self, "_telemetry_lock", None)
+        if lock is None:
+            with _RENDER_LOCK_INIT:
+                lock = getattr(self, "_telemetry_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._telemetry_lock = lock
+        return lock
+
+    def _get_redraw_lock(self) -> threading.Lock:
+        lock = getattr(self, "_redraw_lock", None)
+        if lock is None:
+            with _RENDER_LOCK_INIT:
+                lock = getattr(self, "_redraw_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._redraw_lock = lock
+        return lock
 
     def _tt(self, key: str, default: str, **kw) -> str:
         """Translate `key` in `self.lang`, falling back to `default`."""
@@ -228,19 +251,49 @@ class RenderMixin:
         return lines
 
     def _hardware_snapshot(self) -> dict:
-        """Live VRAM/RAM from `servers.get_hardware_memory`, cached 3s so a
-        sysfs/nvidia-smi read never blocks every frame."""
+        """Return cached VRAM/RAM from `servers.get_hardware_memory`, refreshing
+        on a background poller so sysfs/nvidia-smi/rocm-smi reads never block
+        `render_frame()`."""
         now = time.monotonic()
-        cached = getattr(self, "_hw_mem", None)
-        if cached is not None and now - getattr(self, "_hw_mem_ts", 0.0) < 3.0:
-            return cached
-        try:
-            mem = servers_mod.get_hardware_memory()
-        except Exception:
-            mem = {}
-        self._hw_mem = mem
-        self._hw_mem_ts = now
-        return mem
+        lock = self._get_telemetry_lock()
+        with lock:
+            cached = getattr(self, "_hw_mem", None)
+            ts = float(getattr(self, "_hw_mem_ts", 0.0) or 0.0)
+            inflight = bool(getattr(self, "_hw_inflight", False))
+            closed = bool(getattr(self, "_closed", False))
+            need_refresh = (
+                (cached is None or (now - ts) >= 3.0)
+                and not inflight
+                and not closed
+            )
+            if need_refresh:
+                self._hw_inflight = True
+        if need_refresh:
+            self._start_hw_poll()
+        return cached if isinstance(cached, dict) else {}
+
+    def _start_hw_poll(self) -> None:
+        def _worker() -> None:
+            try:
+                mem = servers_mod.get_hardware_memory()
+                if not isinstance(mem, dict):
+                    mem = {}
+            except Exception:
+                mem = {}
+            lock = self._get_telemetry_lock()
+            with lock:
+                self._hw_inflight = False
+                if getattr(self, "_closed", False):
+                    return
+                prev = getattr(self, "_hw_mem", None)
+                self._hw_mem = mem
+                self._hw_mem_ts = time.monotonic()
+                if prev != mem:
+                    self._dirty = True
+
+        threading.Thread(
+            target=_worker, name="pdc-tui-hw-poll", daemon=True
+        ).start()
 
     def _hardware_perf_line(self, t: dict, width: int) -> str:
         label = lambda text: self._style(text, "muted")  # noqa: E731
@@ -260,17 +313,58 @@ class RenderMixin:
 
     # --- header ------------------------------------------------------------
     def _git_state(self) -> dict:
+        """Return cached git status, refreshing on a background poller so
+        `git status` never blocks `render_frame()`."""
         now = time.time()
-        fetched, cached = self._git_cache
-        if now - fetched < 2.0:
-            return cached
-        try:
-            state = gitinfo.status(self.root)
-        except Exception:
-            state = {"branch": "", "dirty": [], "untracked": [],
-                     "conflicts": []}
-        self._git_cache = (now, state)
-        return state
+        lock = self._get_telemetry_lock()
+        with lock:
+            raw_cache = getattr(self, "_git_cache", (0.0, {}))
+            if isinstance(raw_cache, tuple) and len(raw_cache) == 2:
+                fetched, cached = raw_cache
+            else:
+                fetched, cached = 0.0, {}
+            inflight = bool(getattr(self, "_git_inflight", False))
+            closed = bool(getattr(self, "_closed", False))
+            need_refresh = (
+                (not fetched or (now - float(fetched)) >= 2.0)
+                and not inflight
+                and not closed
+            )
+            if need_refresh:
+                self._git_inflight = True
+        if need_refresh:
+            self._start_git_poll()
+        return dict(cached) if isinstance(cached, dict) and cached else dict(_EMPTY_GIT_STATE)
+
+    def _start_git_poll(self) -> None:
+        root = getattr(self, "root", None)
+
+        def _worker() -> None:
+            if root is None:
+                state = dict(_EMPTY_GIT_STATE)
+            else:
+                try:
+                    state = gitinfo.status(root)
+                    if not isinstance(state, dict):
+                        state = dict(_EMPTY_GIT_STATE)
+                except Exception:
+                    state = dict(_EMPTY_GIT_STATE)
+            lock = self._get_telemetry_lock()
+            with lock:
+                self._git_inflight = False
+                if getattr(self, "_closed", False):
+                    return
+                prev_raw = getattr(self, "_git_cache", (0.0, {}))
+                prev = (prev_raw[1]
+                        if isinstance(prev_raw, tuple) and len(prev_raw) == 2
+                        else {})
+                self._git_cache = (time.time(), state)
+                if prev != state:
+                    self._dirty = True
+
+        threading.Thread(
+            target=_worker, name="pdc-tui-git-poll", daemon=True
+        ).start()
 
     def _calibration_badge(self) -> str:
         try:
@@ -473,8 +567,9 @@ class RenderMixin:
             if len(rows) > 1:
                 rows.append("")
             rows.append(i18n.t("tui.sidebar.activity", lang=self.lang))
-            if self.activity:
-                for row in self.activity:
+            activity = list(getattr(self, "activity", ()) or ())
+            if activity:
+                for row in activity:
                     rows.append(row if row.startswith("\u00b7 ") else f"\u00b7 {row}")
             else:
                 rows.append(i18n.t("tui.sidebar.waiting", lang=self.lang))
@@ -482,8 +577,9 @@ class RenderMixin:
             if len(rows) > 1:
                 rows.append("")
             rows.append(i18n.t("tui.sidebar.modified", lang=self.lang))
-            if self.modified:
-                for rel in self.modified:
+            modified = list(getattr(self, "modified", ()) or ())
+            if modified:
+                for rel in modified:
                     rows.append(f"~ {rel}")
             else:
                 rows.append(i18n.t("tui.sidebar.none_yet", lang=self.lang))
@@ -513,10 +609,16 @@ class RenderMixin:
         width = width if width is not None else self._size()[0]
         return bool(self.sidebar and width >= 100)
 
-    def _transcript_width(self, width: int | None = None) -> int:
+    def _transcript_width(self, width: int | None = None,
+                          *, sidebar: bool | None = None) -> int:
         width = width if width is not None else self._size()[0]
-        if self._show_sidebar(width):
-            side_width = min(46, max(32, width // 3))
+        show_diff = bool(getattr(self, "diff_pane_open", False)) and width >= 100
+        show_sidebar = (getattr(self, "sidebar", True)
+                        if sidebar is None else bool(sidebar))
+        show_sidebar = show_sidebar and width >= 100 and not show_diff
+        if show_sidebar or show_diff:
+            side_width = (max(48, width // 2) if show_diff
+                          else min(46, max(32, width // 3)))
             left_width = width - side_width - 1
             return max(1, left_width - 1)
         return max(1, width - 1)
@@ -582,7 +684,7 @@ class RenderMixin:
             return card
 
     def get_tool_card(self, card_id: int) -> dict | None:
-        for card in self.tool_cards:
+        for card in list(getattr(self, "tool_cards", ()) or ()):
             if int(card.get("id", 0)) == int(card_id):
                 return card
         return None
@@ -630,10 +732,7 @@ class RenderMixin:
                 lines = rendered.splitlines() or [rendered]
                 chunks: list[str] = []
                 for idx_l, raw_ln in enumerate(lines):
-                    wrapped = textwrap.wrap(
-                        "  " + raw_ln, width=max(1, width),
-                        replace_whitespace=False, drop_whitespace=False,
-                        break_long_words=True, break_on_hyphens=False) or ["  "]
+                    wrapped = _wrap_ansi_text("  " + raw_ln, max(1, width))
                     if idx_l == 0:
                         chunks.extend(self._style(w, tone) for w in wrapped)
                     else:
@@ -643,17 +742,14 @@ class RenderMixin:
             body = str(text)
             chunks = []
             in_fence = False
+            colors_on = self._colors_on()
+            w_lim = max(1, width)
             for raw in body.splitlines() or [""]:
                 if raw.strip().startswith("```"):
                     in_fence = not in_fence
                     continue
-                wrapped = textwrap.wrap(
-                    "  " + raw, width=max(1, width),
-                    replace_whitespace=False, drop_whitespace=False,
-                    break_long_words=True, break_on_hyphens=False) or ["  "]
-                for w in wrapped:
-                    chunks.append(
-                        style_unified_diff_line(w, color=self._colors_on()))
+                styled = style_unified_diff_line("  " + raw, color=colors_on)
+                chunks.extend(_wrap_ansi_text(styled, w_lim))
             return chunks
 
         prefixes = {
@@ -699,13 +795,9 @@ class RenderMixin:
                      or (raw.startswith("@@ ") and " @@" in raw))
             )
             if is_inline_diff:
-                wrapped = textwrap.wrap(
-                    "  " + raw, width=max(1, width),
-                    replace_whitespace=False, drop_whitespace=False,
-                    break_long_words=True, break_on_hyphens=False) or ["  "]
-                for w in wrapped:
-                    chunks.append(
-                        style_unified_diff_line(w, color=self._colors_on()))
+                styled = style_unified_diff_line(
+                    "  " + raw, color=self._colors_on())
+                chunks.extend(_wrap_ansi_text(styled, max(1, width)))
                 prefix = "  "
                 first = False
                 continue
@@ -715,10 +807,8 @@ class RenderMixin:
                 raw = raw[2:] if raw.startswith("\u00bb ") else (
                     raw[1:] if raw.startswith("\u00bb") else raw)
             start = len(chunks)
-            chunks.extend(textwrap.wrap(
-                prefix + self._markdown_inline(raw), width=max(1, width),
-                replace_whitespace=False, drop_whitespace=False,
-                break_long_words=True, break_on_hyphens=False) or [prefix])
+            chunks.extend(_wrap_ansi_text(
+                prefix + self._markdown_inline(raw), max(1, width)))
             if whole_line:
                 chunks[start:] = [self._style(chunk, tokens.get(kind))
                                   for chunk in chunks[start:]]
@@ -752,14 +842,15 @@ class RenderMixin:
 
     def _all_transcript_rows(self, width: int | None = None) -> list[str]:
         width = width if width is not None else self._transcript_width()
-        if not self.transcript:
+        transcript = list(getattr(self, "transcript", ()) or ())
+        if not transcript:
             source = [
                 ("banner", f"Pedacito TUI \u2014 {self.root}"),
                 ("system", i18n.t("tui.welcome", lang=self.lang)),
                 ("system", i18n.t("tui.scroll_hint", lang=self.lang)),
             ]
         else:
-            source = self.transcript
+            source = transcript
         rows: list[str] = []
         for kind, text in source:
             rows.extend(self._wrap_transcript_line(kind, text, width))
@@ -806,20 +897,29 @@ class RenderMixin:
         return total
 
     def _clamp_scroll(self, width: int | None = None,
-                      height: int | None = None) -> None:
+                      height: int | None = None,
+                      sidebar: bool | None = None) -> None:
         width = width if width is not None else self._size()[0]
         height = height if height is not None else self._size()[1]
-        total = len(self._all_transcript_rows(self._transcript_width(width)))
-        # Direct transcript appends (or event listeners from another thread)
-        # are not required to call _append. If the wrapped total grew while
-        # the user was scrolled back, preserve the text under their eyes.
-        if self._scroll_seen_width == width:
-            if self.scroll_offset > 0 and total > self._scroll_seen_total:
-                self.scroll_offset += total - self._scroll_seen_total
-        self._scroll_seen_width = width
-        self._scroll_seen_total = total
-        limit = max(0, total - self._transcript_viewport_height(height))
-        self.scroll_offset = max(0, min(int(self.scroll_offset), limit))
+        t_width = self._transcript_width(width, sidebar=sidebar)
+        write_lock = getattr(self, "_write_lock", None)
+        if write_lock is not None:
+            write_lock.acquire()
+        try:
+            total = len(self._all_transcript_rows(t_width))
+            # Direct transcript appends (or event listeners from another thread)
+            # are not required to call _append. If the wrapped total grew while
+            # the user was scrolled back, preserve the text under their eyes.
+            if self._scroll_seen_width == t_width:
+                if self.scroll_offset > 0 and total > self._scroll_seen_total:
+                    self.scroll_offset += total - self._scroll_seen_total
+            self._scroll_seen_width = t_width
+            self._scroll_seen_total = total
+            limit = max(0, total - self._transcript_viewport_height(height))
+            self.scroll_offset = max(0, min(int(self.scroll_offset), limit))
+        finally:
+            if write_lock is not None:
+                write_lock.release()
         if self._show_sidebar(width):
             side_width = min(46, max(32, width // 3))
             side_total = len(self._all_sidebar_rows(max(20, side_width - 1)))
@@ -1023,7 +1123,7 @@ class RenderMixin:
             default_w, default_h = self._size()
             width, height = width or default_w, height or default_h
         width, height = max(40, width), max(12, height)
-        self._clamp_scroll(width, height)
+        self._clamp_scroll(width, height, sidebar=sidebar)
         show_sidebar = self.sidebar if sidebar is None else bool(sidebar)
         show_sidebar = show_sidebar and width >= 100
         show_diff = bool(self.diff_pane_open) and width >= 100
@@ -1054,9 +1154,9 @@ class RenderMixin:
             right = (self._diff_pane_rows(side_width - 1, body_height)
                      if show_diff
                      else self._sidebar_lines(side_width - 1, body_height))
-            popup = self._overlay_popup_lines(left_width - 1)
+            avail_t = max(1, body_height - 1)
+            popup = self._overlay_popup_lines(left_width - 1, max_rows=avail_t)
             if popup:
-                avail_t = max(1, body_height - 1)
                 while len(left) < avail_t + 1:
                     left.append("")
                 for p_i, p_line in enumerate(popup):
@@ -1075,7 +1175,8 @@ class RenderMixin:
             body = [_fit(row, width) for row in body[:body_height]]
             while len(body) < body_height:
                 body.append(_fit("", width))
-            popup = self._overlay_popup_lines(width - 1)
+            avail_t = max(1, body_height - 1)
+            popup = self._overlay_popup_lines(width - 1, max_rows=avail_t)
             if popup:
                 for p_i, p_line in enumerate(popup):
                     row_slot = max(1, body_height - len(popup) + p_i)
@@ -1113,33 +1214,53 @@ class RenderMixin:
     def _redraw(self, force: bool = False) -> None:
         if not force and not self._dirty:
             return
-        width, height = self._size()
-        if self.screen_reader:
-            # Screen-reader mode: no frame and no cursor movement, only the
-            # rows appended since the last write, as linear [TAG] lines.
-            self._emit_new_rows(width)
-            self._dirty = False
+        lock = self._get_redraw_lock()
+        if force:
+            lock.acquire()
+        elif not lock.acquire(blocking=False):
             return
-        if self.headless and not self.interactive:
-            # Scripted runs print each new transcript and activity row once,
-            # plus the telemetry line when its numbers move. Repainting the
-            # whole frame after every command repeated the transcript many
-            # times over, so no frame is written here.
-            scripted_width = self._pinned_width or _HEADLESS_WIDTH
-            self._emit_new_rows(scripted_width)
-            self._emit_telemetry_delta(scripted_width)
+        try:
+            if not force and not self._dirty:
+                return
+            # Clear `_dirty` before rendering so any concurrent mutation that
+            # arrives mid-frame re-sets `_dirty = True` and is never dropped.
             self._dirty = False
-            return
-        frame = self.render_frame(width, height)
-        with self._write_lock:
-            if self.interactive:
-                row, col = self._cursor_screen_position(width, height)
-                self._write(_SYNC_ON + _HOME + frame + "\x1b[J"
-                            + _HIDE_CURSOR + f"\x1b[{row};{col}H"
-                            + _SHOW_CURSOR + _SYNC_OFF)
+            width, height = self._size()
+            if self.screen_reader:
+                # Screen-reader mode: no frame and no cursor movement, only the
+                # rows appended since the last write, as linear [TAG] lines.
+                self._emit_new_rows(width)
+                return
+            if self.headless and not self.interactive:
+                # Scripted runs print each new transcript and activity row once,
+                # plus the telemetry line when its numbers move. Repainting the
+                # whole frame after every command repeated the transcript many
+                # times over, so no frame is written here.
+                scripted_width = self._pinned_width or _HEADLESS_WIDTH
+                self._emit_new_rows(scripted_width)
+                self._emit_telemetry_delta(scripted_width)
+                return
+            frame = self.render_frame(width, height)
+            write_lock = getattr(self, "_write_lock", None)
+            if write_lock is not None:
+                with write_lock:
+                    if self.interactive:
+                        row, col = self._cursor_screen_position(width, height)
+                        self._write(_SYNC_ON + _HOME + frame + "\x1b[J"
+                                    + _HIDE_CURSOR + f"\x1b[{row};{col}H"
+                                    + _SHOW_CURSOR + _SYNC_OFF)
+                    else:
+                        self._write(frame + "\n")
             else:
-                self._write(frame + "\n")
-        self._dirty = False
+                if self.interactive:
+                    row, col = self._cursor_screen_position(width, height)
+                    self._write(_SYNC_ON + _HOME + frame + "\x1b[J"
+                                + _HIDE_CURSOR + f"\x1b[{row};{col}H"
+                                + _SHOW_CURSOR + _SYNC_OFF)
+                else:
+                    self._write(frame + "\n")
+        finally:
+            lock.release()
 
     def _emit_telemetry_delta(self, width: int) -> None:
         """One `telemetry:` line in scripted output, written only when the
@@ -1233,27 +1354,50 @@ class RenderMixin:
         self._prompt_banner = _untrusted_text(text)
 
     # --- session switcher and picker overlays -------------------------------
-    def _overlay_popup_lines(self, width: int) -> list[str]:
+    def _overlay_popup_lines(self, width: int,
+                             max_rows: int | None = None) -> list[str]:
         if self._switcher_open:
-            return self._switcher_popup_lines(width)
+            return self._switcher_popup_lines(width, max_rows=max_rows)
         if self.picker_open and self.picker_items:
             return self._picker_popup_lines(width)
         if getattr(self, "slash_popup_open", False):
-            return self._slash_popup_lines(width)
+            return self._slash_popup_lines(width, max_rows=max_rows)
         if self.btw_open:
             return self._btw_popup_lines(width)
         if self.how_open:
             return self._how_popup_lines(width)
         return []
 
-    def _slash_popup_lines(self, width: int) -> list[str]:
+    def _slash_popup_lines(self, width: int,
+                           max_rows: int | None = None) -> list[str]:
         """The inline `/` command popup: filtered slash commands (built-in and
-        custom `.pedacito/commands/*.md`), with the selected one highlighted."""
+        custom `.pedacito/commands/*.md`), with an 8-item scrolling window."""
         cap = max(10, width - 1)
-        head = f"  Commands  /{self.slash_popup_query}_   Enter/Tab insert \u00b7 Esc close"
+        items = list(getattr(self, "slash_popup_items", ()) or ())
+        total = len(items)
+        q = str(getattr(self, "slash_popup_query", "") or "")
+        if not q.startswith("/"):
+            q = "/" + q
+        win = 8 if max_rows is None else max(1, min(8, int(max_rows) - 1))
+        if not total:
+            head = f"  Commands  {q}_   Enter/Tab insert \u00b7 Esc close"
+            return [self._style(_truncate_visible(head, cap), "accent", bold=True)]
+        idx = max(0, min(int(getattr(self, "slash_popup_index", 0) or 0),
+                         total - 1))
+        scroll_top = int(getattr(self, "_slash_popup_scroll", 0) or 0)
+        if idx < scroll_top:
+            scroll_top = idx
+        elif idx >= scroll_top + win:
+            scroll_top = idx - win + 1
+        scroll_top = max(0, min(scroll_top, max(0, total - win)))
+        self._slash_popup_scroll = scroll_top
+        visible = items[scroll_top:scroll_top + win]
+        pos_tag = f" ({idx + 1}/{total})" if total > win else ""
+        head = f"  Commands  {q}_{pos_tag}   Enter/Tab insert \u00b7 Esc close"
         lines = [self._style(_truncate_visible(head, cap), "accent", bold=True)]
-        for idx, cmd in enumerate((self.slash_popup_items or [])[:6]):
-            selected = idx == self.slash_popup_index
+        for offset, cmd in enumerate(visible):
+            real_idx = scroll_top + offset
+            selected = real_idx == idx
             marker = "\u25b8 " if selected else "  "
             cut = _truncate_visible(f"  {marker}{cmd}", cap)
             lines.append(self._style(cut, "accent" if selected else "muted",
@@ -1299,7 +1443,7 @@ class RenderMixin:
 
     def _diff_pane_rows(self, width: int, height: int) -> list[str]:
         """The live /diff pane for the right split column."""
-        body = self.diff_pane_lines
+        body = list(getattr(self, "diff_pane_lines", ()) or ())
         room = max(0, int(height) - 1)
         top = max(0, min(int(self.diff_pane_scroll), len(body) - room))
         self.diff_pane_scroll = top
@@ -1315,20 +1459,36 @@ class RenderMixin:
         return {"running": "[running]", "waiting_permission": "[perm]",
                 "done": "[done]", "failed": "[failed]"}.get(str(state or ""), "")
 
-    def _switcher_popup_lines(self, width: int) -> list[str]:
-        """The Ctrl+K session switcher: a filter line and up to six sessions
-        with attention badges, pin marker, branch and FTS5 preview."""
-        head = (f"  Switch session  /{self._switcher_query}_   "
+    def _switcher_popup_lines(self, width: int,
+                              max_rows: int | None = None) -> list[str]:
+        """The Ctrl+K session switcher: a filter line and a scrolling window
+        (up to 60 items) with attention badges, pin marker, branch and FTS5
+        preview."""
+        all_items = list(getattr(self, "_switcher_items", ()) or ())[:60]
+        total = len(all_items)
+        win = 60 if max_rows is None else max(1, min(60, int(max_rows) - 1))
+        idx = max(0, min(int(getattr(self, "_switcher_index", 0) or 0),
+                         max(0, total - 1)))
+        pos_tag = f" ({idx + 1}/{total})" if total > win else ""
+        head = (f"  Switch session  /{self._switcher_query}_{pos_tag}   "
                 "Enter open \u00b7 Esc close")
         lines = [self._style(_truncate_visible(head, max(10, width - 1)),
                              "accent", bold=True)]
-        items = self._switcher_items[:6]
-        if not items:
+        if not all_items:
             lines.append(self._style(_truncate_visible(
                 "    no matching sessions", max(10, width - 1)), "muted"))
             return lines
-        for idx, row in enumerate(items):
-            selected = idx == self._switcher_index
+        scroll_top = int(getattr(self, "_switcher_scroll", 0) or 0)
+        if idx < scroll_top:
+            scroll_top = idx
+        elif idx >= scroll_top + win:
+            scroll_top = idx - win + 1
+        scroll_top = max(0, min(scroll_top, max(0, total - win)))
+        self._switcher_scroll = scroll_top
+        items = all_items[scroll_top:scroll_top + win]
+        for offset, row in enumerate(items):
+            real_idx = scroll_top + offset
+            selected = real_idx == idx
             marker = "\u25b8 " if selected else "  "
             pin = "*" if row.get("pinned") else " "
             branch = f" [{row['git_branch']}]" if row.get("git_branch") else ""
@@ -1347,7 +1507,7 @@ class RenderMixin:
     # --- picker overlay ----------------------------------------------------
     def _picker_popup_lines(self, width: int) -> list[str]:
         """Render the 6-row inline `@` fuzzy dropdown overlay."""
-        items = self.picker_items[:6]
+        items = list(getattr(self, "picker_items", ()) or ())[:6]
         lines: list[str] = []
         for idx, item in enumerate(items):
             selected = idx == self.picker_index

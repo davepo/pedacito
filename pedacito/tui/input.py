@@ -563,6 +563,8 @@ class InputMixin:
         self.slash_popup_open = False
         self.slash_popup_items = []
         self.slash_popup_index = 0
+        self._slash_popup_scroll = 0
+        self._slash_popup_navigated = False
         self.scroll_offset = 0
         self.sidebar_scroll_offset = 0
         self._history_pos = len(self.command_history)
@@ -617,6 +619,7 @@ class InputMixin:
             if completion and completion != stripped:
                 self.input_buf = completion + post
                 self.cursor_pos = len(completion)
+                self._sync_picker()
                 self._dirty = True
             return
         # Profile-name completion after /profile or /profiles.
@@ -635,6 +638,7 @@ class InputMixin:
         self.input_buf = f"{head} {completed}" + (
             post if post and not post.startswith(" ") else "")
         self.cursor_pos = len(self.input_buf)
+        self._sync_picker()
         self._dirty = True
 
     # --- @ mention picker --------------------------------------------------
@@ -794,6 +798,8 @@ class InputMixin:
             self.slash_popup_query = ""
             self.slash_popup_items = []
             self.slash_popup_index = 0
+            self._slash_popup_scroll = 0
+            self._slash_popup_navigated = False
             return
         query = buf[:pos]
         matches = [c for c in self._collect_slash_commands()
@@ -804,17 +810,25 @@ class InputMixin:
             self.slash_popup_query = query
             self.slash_popup_items = []
             self.slash_popup_index = 0
+            self._slash_popup_scroll = 0
+            self._slash_popup_navigated = False
             return
+        if not self.slash_popup_open or query != self.slash_popup_query:
+            self.slash_popup_index = 0
+            self._slash_popup_scroll = 0
+            self._slash_popup_navigated = False
         self.slash_popup_open = True
         self.slash_popup_query = query
-        self.slash_popup_items = matches[:8]
-        self.slash_popup_index = 0
+        self.slash_popup_items = matches
+        self.slash_popup_index = max(
+            0, min(self.slash_popup_index, len(matches) - 1))
 
     def _slash_popup_move(self, delta: int) -> None:
         if not self.slash_popup_items:
             return
         n = len(self.slash_popup_items)
         self.slash_popup_index = (self.slash_popup_index + int(delta)) % n
+        self._slash_popup_navigated = True
         self._dirty = True
 
     def _slash_popup_accept(self) -> None:
@@ -824,11 +838,18 @@ class InputMixin:
         idx = max(0, min(self.slash_popup_index,
                          len(self.slash_popup_items) - 1))
         chosen = self.slash_popup_items[idx]
-        self.input_buf = chosen + " " + self.input_buf[len(self.slash_popup_query):]
+        q_len = len(str(getattr(self, "slash_popup_query", "") or ""))
+        post = self.input_buf[q_len:]
+        if post.startswith(" "):
+            self.input_buf = chosen + post
+        else:
+            self.input_buf = chosen + " " + post
         self.cursor_pos = len(chosen) + 1
         self.slash_popup_open = False
         self.slash_popup_items = []
         self.slash_popup_index = 0
+        self._slash_popup_scroll = 0
+        self._slash_popup_navigated = False
         self._sync_picker()
         self._dirty = True
 
@@ -836,6 +857,8 @@ class InputMixin:
         self.slash_popup_open = False
         self.slash_popup_items = []
         self.slash_popup_index = 0
+        self._slash_popup_scroll = 0
+        self._slash_popup_navigated = False
         self._dirty = True
 
     def picker_state(self) -> dict:
@@ -1143,6 +1166,13 @@ class InputMixin:
         elif key == "TAB":
             if self.picker_open and self.picker_items:
                 self.picker_accept()
+            elif getattr(self, "slash_popup_open", False) and self.slash_popup_items:
+                if (getattr(self, "_slash_popup_navigated", False)
+                        or self.slash_popup_index != 0
+                        or len(self.slash_popup_items) == 1):
+                    self._slash_popup_accept()
+                else:
+                    self._complete()
             else:
                 self._complete()
         elif key == "ESC":
