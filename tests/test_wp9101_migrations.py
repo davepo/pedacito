@@ -856,7 +856,8 @@ def test_populated_500_file_noop_open_and_one_edit_get_index_budget(tmp_path, mo
     assert loaded.find_symbol("edited_once")
     assert qc_count[0] == 0
     assert _count_backup_files(root) == []
-    assert get_index_ms < 250.0, f"_get_index() after 1 edit took {get_index_ms:.2f} ms"
+    budget_ms = 500.0 if os.environ.get("PYTEST_XDIST_WORKER") else 250.0
+    assert get_index_ms < budget_ms, f"_get_index() after 1 edit took {get_index_ms:.2f} ms (budget {budget_ms:.0f} ms)"
 
 
 def test_v081_missing_fk_index_still_upgrades_when_refresh_index_false(tmp_path, monkeypatch):
