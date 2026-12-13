@@ -11,7 +11,6 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 
 from pedacito import deps, update
 from pedacito.cli import cmd_tools

@@ -25,7 +25,6 @@ Proves at the actual transport payload boundary:
 from __future__ import annotations
 
 import json
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -273,12 +272,12 @@ def test_lh1_constraint_survives_compaction_fork_reopen_in_both_loops(tmp_path):
             sid, "assistant", "CANCELLED_PARTIAL_666",
             metadata={"cancelled": True},
         )
-        t3 = store.append_turn(
+        store.append_turn(
             sid, "user",
             "Use the second one, keep CONSTRAINT_ZEBRA_42, and add tests.",
             metadata={"mode": "task"},
         )
-        t4 = store.append_turn(
+        store.append_turn(
             sid, "assistant",
             "Approved plan: implement Design 2 with unit tests.",
             metadata={"mode": "task"},

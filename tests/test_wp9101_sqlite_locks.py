@@ -23,11 +23,10 @@ import sys
 import threading
 from pathlib import Path
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pedacito import index_store, recovery_store  # noqa: E402
+from pedacito import recovery_store  # noqa: E402
 from pedacito.chunker import Chunk  # noqa: E402
 from pedacito.index_store import IndexStore  # noqa: E402
 from pedacito.session_store import SessionStore  # noqa: E402

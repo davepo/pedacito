@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -32,7 +31,7 @@ from pedacito import (  # noqa: E402
     workspace,
 )
 from pedacito.cli import common as cli_common, dispatch as cli_dispatch  # noqa: E402
-from pedacito.config import Config, ConfigError  # noqa: E402
+from pedacito.config import Config  # noqa: E402
 from pedacito.llm import LLMError  # noqa: E402
 from pedacito.llm.errors import RateLimitPausedError  # noqa: E402
 

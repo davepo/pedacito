@@ -2699,7 +2699,7 @@ def _resolve_and_verify_child_client(
     parent_client=None,
     existing_client=None,
     already_verified: bool = False,
-) -> tuple[Any, str]:
+) -> tuple[object, str]:
     """Create and/or probe a deferred child client inside the worker/scheduler slot."""
     item_client = prepared.get("client")
     if item_client is not None:

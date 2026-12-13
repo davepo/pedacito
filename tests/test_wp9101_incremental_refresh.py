@@ -22,13 +22,11 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import config as config_mod
 from pedacito import index as index_mod
-from pedacito import index_store
 from pedacito import index_watcher
 from pedacito.cli import common as cli_common
 from pedacito.config import Config

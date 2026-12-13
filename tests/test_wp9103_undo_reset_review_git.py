@@ -25,11 +25,9 @@ import http.client
 import json
 import subprocess
 import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 
 from pedacito import checkpoints, review
 
@@ -266,7 +264,7 @@ def test_handler_reports_already_resolved_on_second_apply():
 # W021: Reset Project preserves a tracked handwritten PLAN.md
 # ---------------------------------------------------------------------------
 
-def test_w021_reset_preserves_tracked_handwritten_plan(gui):
+def test_w021_reset_preserves_tracked_handwritten_plan(gui):  # noqa: F811
     from pedacito import workspace
     from pedacito.gui import core
     root = gui.tmp / "proj"
@@ -300,7 +298,7 @@ def test_w021_reset_preserves_tracked_handwritten_plan(gui):
     assert not (state / "memory.md").exists()
 
 
-def test_w021_reset_removes_untracked_generated_plan(gui):
+def test_w021_reset_removes_untracked_generated_plan(gui):  # noqa: F811
     from pedacito import workspace
     from pedacito.gui import core
     root = gui.tmp / "proj"
@@ -327,7 +325,7 @@ def _plan_token(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def test_w022_plan_save_rejects_stale_version(gui):
+def test_w022_plan_save_rejects_stale_version(gui):  # noqa: F811
     from pedacito.gui import core
     root = gui.tmp / "proj"
     root.mkdir()
@@ -357,7 +355,7 @@ def test_w022_plan_save_rejects_stale_version(gui):
     assert (root / "PLAN.md").read_text(encoding="utf-8") == "v2\n"
 
 
-def test_w022_plan_payload_returns_version(gui):
+def test_w022_plan_payload_returns_version(gui):  # noqa: F811
     """GET /api/plan (plan_payload) returns the exact SHA-256 content `version`
     token, so the plan editor can send it back on Save to detect staleness."""
     from pedacito.gui import core
@@ -379,7 +377,7 @@ def test_w022_plan_payload_returns_version(gui):
 # W030: git commit rejects a stale staged-tree after collaborator drift
 # ---------------------------------------------------------------------------
 
-def test_w030_git_commit_rejects_stale_staged_tree(gui):
+def test_w030_git_commit_rejects_stale_staged_tree(gui):  # noqa: F811
     from pedacito.gui import core
     root = gui.tmp / "proj"
     root.mkdir()
@@ -412,7 +410,7 @@ def test_w030_git_commit_rejects_stale_staged_tree(gui):
     assert proc.returncode != 0
 
 
-def test_w030_git_status_stage_unstage_return_staged_tree_and_conflict_fallback(gui):
+def test_w030_git_status_stage_unstage_return_staged_tree_and_conflict_fallback(gui):  # noqa: F811
     from pedacito.gui import core
     root = gui.tmp / "proj"
     root.mkdir()

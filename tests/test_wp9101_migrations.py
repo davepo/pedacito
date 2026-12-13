@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pedacito import config as config_mod
 from pedacito import index as index_mod
 from pedacito import index_store, migrations, modelcard, session_store
-from pedacito.config import Config, ConfigError
+from pedacito.config import Config
 from pedacito.llm.thinking_wire import resolve_requested_thinking_level
 
 

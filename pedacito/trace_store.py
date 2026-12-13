@@ -30,7 +30,6 @@ from pathlib import Path
 from typing import Any
 
 from . import events as events_mod
-from . import fileio
 from . import prompt_inspect
 from . import safety, security
 from . import autopsy as autopsy_mod

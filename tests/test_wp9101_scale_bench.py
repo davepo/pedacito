@@ -6,7 +6,6 @@ import json
 import sqlite3
 from pathlib import Path
 
-import pytest
 
 from pedacito import migrations
 from scripts.bench_index_scale import run_corpus

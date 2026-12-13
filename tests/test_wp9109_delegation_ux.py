@@ -14,9 +14,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from pedacito import domcheck, events as events_mod, session_store  # noqa: E402
+from pedacito import domcheck, session_store  # noqa: E402
 from pedacito.config import Config  # noqa: E402
-from pedacito.gui import core, jobs as gui_jobs, server as gui_server  # noqa: E402
+from pedacito.gui import core, jobs as gui_jobs  # noqa: E402
 from pedacito.gui.routes import jobs as jobs_routes  # noqa: E402
 from pedacito.tui import TuiSession  # noqa: E402
 
@@ -159,7 +159,7 @@ def _open_page(browser, url: str, errors: list[str]):
 
 def test_preflight_endpoint_roster_authority_and_blockers(gui, tmp_path):
     proj = tmp_path / "proj_pf"
-    cfg = _setup_multi_project(gui, proj)
+    _setup_multi_project(gui, proj)
 
     prompt = (
         "Refactor the project in stages. Have local Qwen 35B orchestrate and "

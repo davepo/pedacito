@@ -113,9 +113,9 @@ def test_save_abc_fork_at_b_append_d_reopen_and_export(tmp_path):
     core.STATE.root = tmp_path
     try:
         # Save A / B / C in GUI thread (mirrored to SessionStore with durable turn IDs).
-        m_a = st.add_message("user", "A prompt")
-        m_b = st.add_message("assistant", "B answer")
-        m_c = st.add_message("user", "C follow-up")
+        st.add_message("user", "A prompt")
+        st.add_message("assistant", "B answer")
+        st.add_message("user", "C follow-up")
         tid_orig = st.thread_id
         sid = st.threads[tid_orig]["session_store_id"]
         assert sid

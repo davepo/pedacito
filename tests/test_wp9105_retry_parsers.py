@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import sys
 import threading
-import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -20,7 +19,6 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import config as config_mod
-from pedacito import llm as llm_mod
 from pedacito.llm import LLMClient, LLMError, RetryPolicy
 from pedacito.llm.client import _ThreadLocalSession
 from pedacito.llm.errors import RateLimitPausedError, _Transient

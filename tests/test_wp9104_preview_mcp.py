@@ -1,7 +1,6 @@
 """WP-9104 Task 4F: Preview WebAssembly/streaming/CDN/storage notices & MCP OAuth/disambiguation."""
 from __future__ import annotations
 
-import hashlib
 import http.client
 import json
 import sys

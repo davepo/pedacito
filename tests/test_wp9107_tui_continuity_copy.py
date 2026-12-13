@@ -371,7 +371,7 @@ def test_resume_and_followup_turns_carry_lh1_context_without_duplicating_current
 ):
     with session_store.SessionStore(tmp_path) as store:
         sess = store.create_session(title="Architecture session", mode="gui")
-        t1 = store.append_turn(
+        store.append_turn(
             sess.session_id,
             "user",
             "Propose two cache designs. Constraint: MUST keep LFU-42 eviction.",

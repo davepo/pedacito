@@ -1163,7 +1163,6 @@ def restore_worker_client(cfg, worker):
     name = cfg.__dict__.pop("_specialist_on_worker_server", "")
     if not name or worker is None:
         return None
-    from . import llm as llm_mod
     from .llm.diagnostics import verified_unload_model
     t0 = time.time()
     specialist = cfg.__dict__.get("_specialist_clients", {}).get(name)
@@ -1225,7 +1224,6 @@ def rewind_after_image(cfg, image_cfg, *, chat_client=None, cancel_event=None,
     from . import llm as llm_mod
     from .llm.diagnostics import _cancel_if, verified_unload_model
 
-    image_url = str(getattr(image_cfg, "base_url", "") or "")
     image_model = str(getattr(image_cfg, "model", "") or "")
     out = {"ok": True, "unloaded": "", "rewarmed": False, "error": ""}
 
