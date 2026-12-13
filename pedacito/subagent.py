@@ -362,17 +362,6 @@ def model_family(model_name: str) -> str:
     return text.split("-", 1)[0].split("_", 1)[0] or ""
 
 
-def _is_git_repo(root: Path | None) -> bool:
-    if root is None:
-        return False
-    try:
-        from . import worktree
-        worktree._root(root)
-        return True
-    except Exception:
-        return False
-
-
 def _resolve_model(cfg: Any, ref: str) -> str:
     """Resolve a profile reference (or a raw model id) to a model name."""
     ref = str(ref or "").strip()

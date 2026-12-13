@@ -4669,14 +4669,7 @@ class CommandsMixin:
                         preserved_ids.append(cid)
                 try:
                     from .. import subagent as _subagent_mod
-                    fn_all = getattr(_subagent_mod, "cancel_all_active_children", None)
-                    if callable(fn_all):
-                        fn_all()
-                    else:
-                        fn_one = getattr(_subagent_mod, "cancel_active_child", None)
-                        if callable(fn_one):
-                            for cid in cancelled_ids:
-                                fn_one(cid)
+                    _subagent_mod.cancel_all_active_children()
                 except Exception:
                     pass
                 self._append(

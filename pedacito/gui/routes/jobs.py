@@ -2724,9 +2724,7 @@ def _cancel_live_scheduler_child(cid: str) -> bool:
     """Invoke live SubagentScheduler child cancellation hook when available."""
     try:
         from pedacito import subagent as _subagent_mod
-        fn = getattr(_subagent_mod, "cancel_active_child", None)
-        if callable(fn):
-            return bool(fn(cid))
+        return bool(_subagent_mod.cancel_active_child(cid))
     except Exception:
         pass
     return False
@@ -2736,19 +2734,10 @@ def _cancel_all_live_scheduler_children(fallback_ids=()) -> list[str]:
     """Invoke live SubagentScheduler cancel-all hook when available."""
     try:
         from pedacito import subagent as _subagent_mod
-        fn_all = getattr(_subagent_mod, "cancel_all_active_children", None)
-        if callable(fn_all):
-            res = fn_all()
-            if isinstance(res, (list, tuple, set)):
-                return [str(x) for x in res if str(x or "").strip()]
-            return []
-        fn_one = getattr(_subagent_mod, "cancel_active_child", None)
-        if callable(fn_one):
-            out: list[str] = []
-            for cid in fallback_ids:
-                if fn_one(cid):
-                    out.append(str(cid))
-            return out
+        res = _subagent_mod.cancel_all_active_children()
+        if isinstance(res, (list, tuple, set)):
+            return [str(x) for x in res if str(x or "").strip()]
+        return []
     except Exception:
         pass
     return []
