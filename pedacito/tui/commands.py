@@ -1278,7 +1278,7 @@ class CommandsMixin:
                     "non-interactive mode", "error")
                 return False
             allowed, message = security.request_permission(
-                security.CAT_SHELL,
+                security.CAT_MODE_ESCALATION,
                 "Unified chat: switch from read-only Q&A to edits",
                 detail=preview,
                 risk_level="medium", reason=verdict.reason,
@@ -1339,6 +1339,26 @@ class CommandsMixin:
             pass
         return True
 
+    # --- cancellable worker helper for heavy slash commands (WP-9107) ------
+    def _run_heavy(self, work) -> None:
+        """Run a heavy slash-command body on the cancellable worker thread so
+        the UI never freezes on a synchronous probe/upgrade/transcription, and
+        surface a clean cancellation/error line (never a raw traceback)."""
+        def on_done(holder):
+            error = holder.get("error")
+            if error is None:
+                self._redraw(force=True)
+                return
+            cancelled = (isinstance(error, llm_mod.LLMError)
+                         and getattr(error, "kind", "") == "cancelled")
+            if isinstance(error, KeyboardInterrupt) or cancelled:
+                self._append("stopped by user (the session stays open)",
+                             "system")
+            else:
+                self._append(f"ERROR: {error}", "error")
+            self._redraw(force=True)
+        self._dispatch_task(work, on_done)
+
     # --- read-only Q&A -----------------------------------------------------
     def run_ask(self, question: str, *, plan: bool = False) -> None:
         """Read-only Q&A turn (`ask`/`plan` routes): explain, never edit."""
@@ -1356,17 +1376,21 @@ class CommandsMixin:
         except Exception:
             pass
         from .. import explain as explain_mod
-        self._evict_servers()
-        client, agent, idx = self._ensure_backend()
-        self._sync_pins()
         self._append(f"\u00bb {'/plan' if plan else '/ask'} {question}", "user")
         self._mirror_turn("user", question)
         if not self._security_outbound_guard(question):
             self._redraw(force=True)
             return
-        self._refresh_warmup(client)
+        # WP-9107: paint an immediate status frame, then move the heavy
+        # backend setup (evict, ensure, warmup) onto the worker so the UI
+        # never freezes on the model/index handshake.
+        self._redraw(force=True)
 
         def work():
+            self._evict_servers()
+            client, agent, _idx = self._ensure_backend()
+            self._sync_pins()
+            self._refresh_warmup(client)
             return explain_mod.answer(agent, question, verbose=False,
                                       stream=not no_stream)
 
@@ -1422,30 +1446,34 @@ class CommandsMixin:
         if self.pending_images:
             self.pending_images.clear()
             self._dirty = True
-        self._evict_servers()
-        client, agent, idx = self._ensure_backend()
         cfg = self.cfg
-        if agent is not None:
-            # Interactive idle compaction: compact a conversation that sat
-            # untouched for idle_compact_seconds (time.monotonic(), so wall
-            # clock changes never matter), then stamp this task as activity.
-            compact = getattr(agent, "idle_compact_if_due", None)
-            mark = getattr(agent, "mark_activity", None)
-            if callable(compact):
-                compact()
-            if callable(mark):
-                mark()
-        self._sync_pins()
-        if self.resume_context:
-            task = self.resume_context + "\n\nNEW TASK\n" + task
-            self.resume_context = ""
         self._append(
             f"running {'apply' if self.apply else 'dry run'} "
             f"on {cfg.model} ...", "system")
-        self._refresh_warmup(client)
+        # WP-9107: immediate status frame, then heavy backend setup on the
+        # worker so the UI stays live.
+        self._redraw(force=True)
 
         def work():
-            return loop.run_task(self.root, cfg, client, agent, idx, task,
+            self._evict_servers()
+            client, agent, idx = self._ensure_backend()
+            if agent is not None:
+                # Interactive idle compaction: compact a conversation that sat
+                # untouched for idle_compact_seconds (time.monotonic(), so wall
+                # clock changes never matter), then stamp this task as activity.
+                compact = getattr(agent, "idle_compact_if_due", None)
+                mark = getattr(agent, "mark_activity", None)
+                if callable(compact):
+                    compact()
+                if callable(mark):
+                    mark()
+            self._sync_pins()
+            prompt = task
+            if self.resume_context:
+                prompt = self.resume_context + "\n\nNEW TASK\n" + task
+                self.resume_context = ""
+            self._refresh_warmup(client)
+            return loop.run_task(self.root, cfg, client, agent, idx, prompt,
                                  apply=self.apply,
                                  images=run_images or None)
 
@@ -1534,19 +1562,22 @@ class CommandsMixin:
             self.cfg._last_intent_route = "auto"
         except Exception:
             pass
-        self._evict_servers()
-        client, agent, idx = self._ensure_backend()
         cfg = self.cfg
-        self._sync_pins()
         plan_path = self._plan_path()
         self._append(f"\u00bb /auto {goal}", "user")
         self._mirror_turn("user", goal)
         if not self._security_outbound_guard(goal):
             self._redraw(force=True)
             return
-        self._refresh_warmup(client)
+        # WP-9107: immediate status frame, then heavy backend setup on the
+        # worker so the UI stays live.
+        self._redraw(force=True)
 
         def work():
+            self._evict_servers()
+            client, _agent, idx = self._ensure_backend()
+            self._sync_pins()
+            self._refresh_warmup(client)
             lines = loop.read_plan(plan_path)
             same_goal = not lines or loop.plan_matches_goal(plan_path, goal)
             reuse_plan = (bool(lines) and same_goal
@@ -1664,18 +1695,21 @@ class CommandsMixin:
             self.cfg._last_intent_route = "goal"
         except Exception:
             pass
-        self._evict_servers()
-        client, agent, idx = self._ensure_backend()
         cfg = self.cfg
         self._append(f"\u00bb /goal {condition}", "user")
         self._mirror_turn("user", condition)
         if not self._security_outbound_guard(condition):
             self._redraw(force=True)
             return
-        self._refresh_warmup(client)
+        # WP-9107: immediate status frame, then heavy backend setup on the
+        # worker so the UI stays live.
+        self._redraw(force=True)
 
         def work():
             from .. import goal_loop
+            self._evict_servers()
+            client, _agent, idx = self._ensure_backend()
+            self._refresh_warmup(client)
             spec = goal_loop.GoalSpec(
                 condition=condition,
                 max_iterations=int(cfg.goal_max_iterations or 10),
@@ -1687,7 +1721,13 @@ class CommandsMixin:
         def on_done(holder):
             error = holder.get("error")
             if error is not None:
-                self._append(f"ERROR: {error}", "error")
+                cancelled = (isinstance(error, llm_mod.LLMError)
+                             and getattr(error, "kind", "") == "cancelled")
+                if isinstance(error, KeyboardInterrupt) or cancelled:
+                    self._append("goal cancelled (the session stays open)",
+                                 "system")
+                else:
+                    self._append(f"ERROR: {error}", "error")
             else:
                 result = holder.get("result")
                 if result is not None:
@@ -1839,17 +1879,28 @@ class CommandsMixin:
 
     def show_plan(self, goal: str = "") -> None:
         goal = " ".join(str(goal or "").split())
-        if goal:
-            self._append(f"\u00bb /plan {goal}", "user")
-            self._mirror_turn("user", goal)
-            previous_mode = str(getattr(self.cfg, "permission_mode", "ask")
-                                or "ask")
-            self._set_plan_mode(True)
-            try:
-                if not self._write_goal_plan(goal):
-                    return
-            finally:
-                self._restore_mode_after_plan(previous_mode)
+        if not goal:
+            self._show_plan_items()
+            return
+        self._append(f"\u00bb /plan {goal}", "user")
+        self._mirror_turn("user", goal)
+        previous_mode = str(getattr(self.cfg, "permission_mode", "ask")
+                            or "ask")
+        self._set_plan_mode(True)
+        # WP-9107: /plan GOAL generates a plan through the planner LLM; run it
+        # on the cancellable worker thread and restore the permission mode once
+        # it finishes (success or failure).
+        def work():
+            self._write_goal_plan(goal)
+
+        def on_done(_holder):
+            self._restore_mode_after_plan(previous_mode)
+            self._show_plan_items()
+
+        self._dispatch_task(work, on_done)
+
+    def _show_plan_items(self) -> None:
+        """Append the active plan's checkbox items (or the empty hint)."""
         items = self.plan_items()
         if not items:
             self._append(i18n.t("tui.plan.none", lang=self.lang,
@@ -1862,6 +1913,7 @@ class CommandsMixin:
         """Generate a fresh plan file for `goal`. Items the previous plan
         already completed are dropped, so a new goal never replays finished
         scaffold work. False when the planner failed (already reported)."""
+        self._evict_servers()
         client, _agent, _idx = self._ensure_backend()
         self._refresh_warmup(client)
         try:
@@ -1971,13 +2023,17 @@ class CommandsMixin:
             return
         if str(getattr(self.cfg, "permission_mode", "ask") or "ask") == "plan":
             self._set_plan_mode(False)
-        client, _agent, idx = self._ensure_backend()
         self._append(i18n.t("tui.plan.execute_started", lang=self.lang,
                             path=path), "system")
-        self._refresh_warmup(client)
         cfg = self.cfg
+        # WP-9107: immediate status frame, then heavy backend setup on the
+        # worker so the UI stays live.
+        self._redraw(force=True)
 
         def work():
+            self._evict_servers()
+            client, _agent, idx = self._ensure_backend()
+            self._refresh_warmup(client)
             return loop.run_loop(
                 self.root, cfg, client, idx, path, apply=self.apply,
                 verify=str(getattr(cfg, "auto_verify", "") or ""),
@@ -1992,7 +2048,13 @@ class CommandsMixin:
         def on_done(holder):
             error = holder.get("error")
             if error is not None:
-                self._append(f"ERROR: {error}", "error")
+                cancelled = (isinstance(error, llm_mod.LLMError)
+                             and getattr(error, "kind", "") == "cancelled")
+                if isinstance(error, KeyboardInterrupt) or cancelled:
+                    self._append("plan execute cancelled (the session stays "
+                                 "open)", "system")
+                else:
+                    self._append(f"ERROR: {error}", "error")
             else:
                 self._append(i18n.t("tui.plan.execute_done", lang=self.lang,
                                     code=holder.get("result")), "system")
@@ -2330,7 +2392,7 @@ class CommandsMixin:
             self.refresh_diff_pane()
             return
         if cmd == "undo":
-            self._undo()
+            self._undo(force="--force" in arg.split())
             self.refresh_diff_pane()
             return
         if cmd == "tree":
@@ -3403,13 +3465,22 @@ class CommandsMixin:
             self._append(
                 f"Probing {self.cfg.model} on {self.cfg.base_url} "
                 "(one prefill, one tiny completion)...", "system")
-            probe = profiler.probe_model_speed(
-                self.cfg.base_url, self.cfg.model, self.cfg, force=True)
-            if not probe.get("ok"):
-                self._append("Probe failed: "
-                             + str(probe.get("detail") or
-                                   "the server did not answer"), "error")
-                return
+
+            def work():
+                probe = profiler.probe_model_speed(
+                    self.cfg.base_url, self.cfg.model, self.cfg, force=True)
+                if not probe.get("ok"):
+                    self._append("Probe failed: "
+                                 + str(probe.get("detail") or
+                                       "the server did not answer"), "error")
+                    return
+                report = profiler.build_report(self.cfg, probe=probe,
+                                               fetch_metadata=True)
+                self._append(profiler.format_profile_report(report), "system")
+            # WP-9107: a local speed probe is a blocking LLM round-trip; run it
+            # on the cancellable worker thread.
+            self._run_heavy(work)
+            return
         report = profiler.build_report(self.cfg, probe=probe,
                                        fetch_metadata=True)
         self._append(profiler.format_profile_report(report), "system")
@@ -3446,68 +3517,77 @@ class CommandsMixin:
                 + (f" \u2014 {detail}" if detail else ""),
                 "system" if result.get("ok") else "error")
             return
-        try:
-            payload = servers_mod.server_summary(self.cfg)
-        except Exception as exc:
-            self._append(f"could not read local servers: {exc}", "error")
-            return
-        # B14: the probe's `all_models_loaded` is the authoritative residency
-        # set (the same one the GUI uses). Rebuild the row around it so a
-        # cached/stale `loaded_models` list can never mask what the server
-        # actually has resident right now.
-        states: list[dict] = []
-        for raw_state in payload.get("servers") or []:
-            state = dict(raw_state)
-            authoritative = state.get("all_models_loaded")
-            if isinstance(authoritative, list):
-                loaded = [str(m) for m in authoritative if str(m or "").strip()]
-                state["all_models_loaded"] = loaded
-                state["loaded_models"] = loaded
-                state["loaded_model"] = loaded[0] if len(loaded) == 1 else ""
-                state["loaded"] = bool(loaded)
-            states.append(state)
-        lines = [servers_mod.format_server_states(
-            states, payload.get("memory"))]
-        active_model = str(getattr(self.cfg, "model", "") or "").strip()
-        if active_model:
-            lines.append(f"  active model: {active_model}")
-        self._append("\n".join(lines), "system")
+        def work():
+            try:
+                payload = servers_mod.server_summary(self.cfg)
+            except Exception as exc:
+                self._append(f"could not read local servers: {exc}", "error")
+                return
+            # B14: the probe's `all_models_loaded` is the authoritative
+            # residency set (the same one the GUI uses). Rebuild the row around
+            # it so a cached/stale `loaded_models` list can never mask what the
+            # server actually has resident right now.
+            states: list[dict] = []
+            for raw_state in payload.get("servers") or []:
+                state = dict(raw_state)
+                authoritative = state.get("all_models_loaded")
+                if isinstance(authoritative, list):
+                    loaded = [str(m) for m in authoritative
+                              if str(m or "").strip()]
+                    state["all_models_loaded"] = loaded
+                    state["loaded_models"] = loaded
+                    state["loaded_model"] = loaded[0] if len(loaded) == 1 else ""
+                    state["loaded"] = bool(loaded)
+                states.append(state)
+            lines = [servers_mod.format_server_states(
+                states, payload.get("memory"))]
+            active_model = str(getattr(self.cfg, "model", "") or "").strip()
+            if active_model:
+                lines.append(f"  active model: {active_model}")
+            self._append("\n".join(lines), "system")
+        # WP-9107: `/servers` probes every local server daemon; run it on the
+        # cancellable worker thread.
+        self._run_heavy(work)
 
     def _unload(self, arg: str) -> None:
         """`/unload [server]`: unload one server, or every idle local server."""
         target = arg.strip()
-        try:
-            if target:
-                result = servers_mod.unload_server_model(
-                    target, "", self.cfg)
-                results = [result]
-            else:
-                results = servers_mod.unload_all_local_servers(self.cfg)
-        except Exception as exc:
-            self._append(f"unload failed: {exc}", "error")
-            return
-        if not results:
-            self._append("No resident model on any configured local server.",
-                         "system")
-            return
-        lines = ["Unload results"]
-        for result in results:
-            ok = bool(result.get("ok"))
-            name = result.get("server") or result.get("base_url") or "?"
-            detail = str(result.get("detail") or "").strip()
-            model = str(result.get("model") or "").strip()
-            lines.append(
-                f"  {'OK' if ok else 'FAILED'} {name}"
-                + (f" \u00b7 {model}" if model else "")
-                + (f" \u2014 {detail}" if detail else ""))
-        try:
-            mem = servers_mod.get_hardware_memory()
-            lines.append(f"  {servers_mod.memory_badge(mem)}")
-        except Exception:
-            pass
-        self._append("\n".join(lines),
-                     "system" if all(r.get("ok") for r in results)
-                     else "error")
+
+        def work():
+            try:
+                if target:
+                    results = [servers_mod.unload_server_model(
+                        target, "", self.cfg)]
+                else:
+                    results = servers_mod.unload_all_local_servers(self.cfg)
+            except Exception as exc:
+                self._append(f"unload failed: {exc}", "error")
+                return
+            if not results:
+                self._append("No resident model on any configured local "
+                             "server.", "system")
+                return
+            lines = ["Unload results"]
+            for result in results:
+                ok = bool(result.get("ok"))
+                name = result.get("server") or result.get("base_url") or "?"
+                detail = str(result.get("detail") or "").strip()
+                model = str(result.get("model") or "").strip()
+                lines.append(
+                    f"  {'OK' if ok else 'FAILED'} {name}"
+                    + (f" \u00b7 {model}" if model else "")
+                    + (f" \u2014 {detail}" if detail else ""))
+            try:
+                mem = servers_mod.get_hardware_memory()
+                lines.append(f"  {servers_mod.memory_badge(mem)}")
+            except Exception:
+                pass
+            self._append("\n".join(lines),
+                         "system" if all(r.get("ok") for r in results)
+                         else "error")
+        # WP-9107: unload evicts VRAM through the local-server daemon; run it
+        # on the cancellable worker thread.
+        self._run_heavy(work)
 
     def _evict_servers(self) -> None:
         """Auto-evict handshake before a run starts on this profile's server."""
@@ -3683,15 +3763,21 @@ class CommandsMixin:
             if not rest:
                 self._append("Usage: /skills draft <description>", "error")
                 return
-            client = self._ensure_client()
-            try:
-                draft = skills_mod.draft_skill_with_llm(client, rest)
-                path = skills_mod.save_skill(self.root, scope="project",
-                                             **draft)
-            except (llm_mod.LLMError, ValueError, OSError) as exc:
-                self._append(f"skills draft: {exc}", "error")
-                return
-            self._append(f"Drafted skill '{draft['name']}' -> {path}", "system")
+
+            def work():
+                client = self._ensure_client()
+                try:
+                    draft = skills_mod.draft_skill_with_llm(client, rest)
+                    path = skills_mod.save_skill(self.root, scope="project",
+                                                 **draft)
+                except (llm_mod.LLMError, ValueError, OSError) as exc:
+                    self._append(f"skills draft: {exc}", "error")
+                    return
+                self._append(f"Drafted skill '{draft['name']}' -> {path}",
+                             "system")
+            # WP-9107: drafting a skill is an LLM round-trip; run it on the
+            # cancellable worker thread.
+            self._run_heavy(work)
             return
         self._append("Usage: /skills [list|show NAME|draft TEXT]", "error")
 
@@ -3714,14 +3800,19 @@ class CommandsMixin:
                 f"{status.install_hint or 'Use /voice PATH.wav to transcribe locally.'}",
                 "system")
             return
-        result = transcribe_wav(Path(target).expanduser(), self.cfg)
-        if not result.ok:
-            self._append(f"voice: {result.error}", "error")
-            return
-        self._append(result.text, "user")
-        self._append(
-            "Local dictation inserted into the transcript; it was not sent "
-            "to a model.", "system")
+
+        def work():
+            result = transcribe_wav(Path(target).expanduser(), self.cfg)
+            if not result.ok:
+                self._append(f"voice: {result.error}", "error")
+                return
+            self._append(result.text, "user")
+            self._append(
+                "Local dictation inserted into the transcript; it was not sent "
+                "to a model.", "system")
+        # WP-9107: transcription loads a local speech model; run it on the
+        # cancellable worker thread.
+        self._run_heavy(work)
 
     def _skill(self, arg: str) -> None:
         """`/skill NAME` -- load a skill body into the next task's pinned
@@ -4101,13 +4192,22 @@ class CommandsMixin:
                 if not cid:
                     self._append(tr("usage_id", action="run"), "error")
                     return
-                out = cockpit.run_campaign(self.root, cid, cfg=self.cfg)
-                applied = len(out.get("applied") or [])
-                failed = len(out.get("failed") or [])
-                self._append(
-                    f"Campaign {out.get('campaign_id') or cid}: "
-                    f"{out.get('status') or 'done'} "
-                    f"(applied {applied}, failed {failed})", "system")
+
+                def work():
+                    try:
+                        out = cockpit.run_campaign(self.root, cid, cfg=self.cfg)
+                    except cockpit.CockpitError as exc:
+                        self._append(tr("error", detail=exc.detail), "error")
+                        return
+                    applied = len(out.get("applied") or [])
+                    failed = len(out.get("failed") or [])
+                    self._append(
+                        f"Campaign {out.get('campaign_id') or cid}: "
+                        f"{out.get('status') or 'done'} "
+                        f"(applied {applied}, failed {failed})", "system")
+                # WP-9107: /campaign run executes the real agent on the
+                # cancellable worker thread (permission prompts answered inline).
+                self._run_heavy(work)
                 return
             if action in ("approve", "pause", "resume"):
                 fn = {"approve": cockpit.approve_campaign,
@@ -4583,8 +4683,8 @@ class CommandsMixin:
                          f"{row.permission}")
         self._append("\n".join(lines), "system")
 
-    def _undo(self) -> None:
-        result = checkpoints_mod.undo_last_run(self.root)
+    def _undo(self, force: bool = False) -> None:
+        result = checkpoints_mod.undo_last_run(self.root, force=force)
         if result.get("ok"):
             self._append(f"undo: back to {result['undone_to']} "
                          f"({result['files']} file(s) restored)", "system")
@@ -5325,16 +5425,24 @@ class CommandsMixin:
             self._append("upgrade cancelled", "system")
             return
         self._append("Running: " + " ".join(info["command"]), "system")
-        out: list[str] = []
-        code = update_mod.run_upgrade(info["command"], on_line=out.append)
-        tail = "\n".join(out[-40:])
-        prefix = tail + "\n" if tail else ""
-        if code == 0:
-            self._append(prefix + f"Upgrade finished (exit 0). Restart "
-                         f"Pedacito to run {info['latest']}.", "system")
-        else:
-            self._append(prefix + f"Upgrade failed (exit {code}).\n"
-                         f"Manual upgrade: {info['instructions']}", "error")
+
+        def work():
+            out: list[str] = []
+            # WP-9107: run the upgrade on the cancellable worker thread with a
+            # hard wall-clock timeout, so Esc/Ctrl+C stops it and a silent pip
+            # can never freeze the UI.
+            code = update_mod.run_upgrade(
+                info["command"], on_line=out.append, timeout=1800.0,
+                cancel=getattr(self, "_cancel_event", None))
+            tail = "\n".join(out[-40:])
+            prefix = tail + "\n" if tail else ""
+            if code == 0:
+                self._append(prefix + f"Upgrade finished (exit 0). Restart "
+                             f"Pedacito to run {info['latest']}.", "system")
+            else:
+                self._append(prefix + f"Upgrade failed (exit {code}).\n"
+                             f"Manual upgrade: {info['instructions']}", "error")
+        self._run_heavy(work)
 
     def _note_update(self, info: dict) -> None:
         """The startup check's daemon-thread result: remember it, and drop

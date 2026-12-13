@@ -281,6 +281,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._quitting = False
         self._closed = False
         self._running = False
+        # WP-9107: the thread that owns the TUI loop (and pumps `_handle_modal`).
+        # A modal prompt asked on this thread is answered inline instead of
+        # blocking on the `_modal_ready`/`_modal_done` handshake it must pump.
+        self._main_thread_id = threading.get_ident()
         # TUI-01: a task is actively running on the worker thread (distinct
         # from `_running`, which is the session lifetime flag). While true the
         # main loop pumps redraws, steering, and Esc/Ctrl+C cancellation.
@@ -1788,6 +1792,39 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._append(f"\u00bb steering note queued: {line}", "system")
         self._dirty = True
 
+    def _submit_input(self) -> bool:
+        """WP-9107: a slash command typed mid-run executes live, never as a
+        steering note. `/quit`, `/btw`, `/how`, `/queue`, `/diff`, `/status`
+        (and every other `/` command) go through `handle_line`; only plain
+        text is routed to `_steer_line` (the LLM steering queue)."""
+        line = self.input_buf.strip()
+        if (line.startswith("/")
+                and getattr(self, "_task_running", False)
+                and self.interactive):
+            # Mirror InputMixin._submit_input's editor reset + history, then
+            # dispatch the command live instead of steering it.
+            self.input_buf = ""
+            self.cursor_pos = 0
+            self.picker_open = False
+            self.picker_items = []
+            self.picker_index = 0
+            self._picker_dismissed_at = None
+            self.slash_popup_open = False
+            self.slash_popup_items = []
+            self.slash_popup_index = 0
+            self.scroll_offset = 0
+            self.sidebar_scroll_offset = 0
+            self._history_pos = len(self.command_history)
+            self._history_draft = ""
+            if not self.command_history or self.command_history[-1] != line:
+                self.command_history.append(line)
+            self._history_pos = len(self.command_history)
+            self._last_sent_input = line
+            result = self.handle_line(line)
+            self._dirty = True
+            return result
+        return super()._submit_input()
+
     def _ask_user_in_tui(self, text: str) -> str:
         """`cfg._ask_user`, called from the worker thread: signal the main loop
         to show an in-TUI prompt banner and block until it answers (bounded).
@@ -1801,14 +1838,28 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 return "" if line is None else str(line).strip()
             except Exception:
                 return ""
+        # WP-9107: when already on the main loop thread, answer inline instead
+        # of signalling the very thread that pumps `_handle_modal` (which would
+        # block for the full 600s modal deadline — the escalation deadlock).
+        if threading.get_ident() == getattr(self, "_main_thread_id", None):
+            self._append(f"? {text}", "activity")
+            self._set_banner(text)
+            self._dirty = True
+            self._redraw(force=True)
+            try:
+                return self._read_modal_answer(single=False, choices=())
+            finally:
+                self._set_banner("")
         self._ask_seq += 1
         seq = self._ask_seq
         self._modal_question = text
         self._modal_kind = "text"
         self._modal_choices = ()
         self._modal_answer = ""
-        self._modal_ready.set()
+        # Always clear `_modal_done` BEFORE signalling `_modal_ready` so a
+        # fast main loop can never clear the fresh answer's done-flag (race).
         self._modal_done.clear()
+        self._modal_ready.set()
         self._dirty = True
         deadline = time.monotonic() + 600.0
         while not self._modal_done.is_set():
@@ -1824,13 +1875,23 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
     def _await_tui_answer(self, question: str, *, single: bool = False,
                           choices: tuple = ()) -> str:
         """Worker-thread entry for permission prompts: ask the main loop to
-        collect the answer (never read stdin here — SEC-04)."""
+        collect the answer (never read stdin here — SEC-04).
+
+        WP-9107: when already running on the main loop thread (e.g. the
+        ask -> task/auto/goal escalation inside `handle_line`), read the answer
+        inline. The main thread can never block on the `_modal_ready` /
+        `_modal_done` handshake it is itself responsible for pumping via
+        `_handle_modal` (the 600s escalation deadlock)."""
+        if threading.get_ident() == getattr(self, "_main_thread_id", None):
+            return self._read_modal_answer(single=single, choices=choices)
         self._modal_question = question
         self._modal_kind = "single" if single else "text"
         self._modal_choices = tuple(choices or ())
         self._modal_answer = ""
-        self._modal_ready.set()
+        # Always clear `_modal_done` BEFORE signalling `_modal_ready` so a
+        # fast main loop can never clear the fresh answer's done-flag (race).
         self._modal_done.clear()
+        self._modal_ready.set()
         self._dirty = True
         deadline = time.monotonic() + 600.0
         while not self._modal_done.is_set():
@@ -2155,6 +2216,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # no alternate screen or raw keys — so a screen reader reads typed
         # input normally.
         if self.screen_reader:
+            # WP-9107 / W010: still install SIGINT/SIGTERM so Ctrl+C cancels
+            # the running task with one message and SIGTERM releases the
+            # project run.lock (close() restores these handlers).
+            self._install_signal_handlers()
             return
         enable_vt_mode(self.stdout)
         self._install_signal_handlers()
@@ -2428,6 +2493,31 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._dirty = True
         return True
 
+    def _close_any_overlay(self) -> bool:
+        """Close whichever overlay/popup is open (Esc priority, WP-9107).
+
+        Returns True when an overlay was open and has now been closed, so the
+        caller can keep Esc from falling through to task cancellation."""
+        if getattr(self, "_switcher_open", False):
+            self._close_session_switcher()
+            return True
+        if getattr(self, "slash_popup_open", False):
+            self._slash_popup_dismiss()
+            return True
+        if getattr(self, "picker_open", False):
+            self.picker_dismiss()
+            return True
+        if getattr(self, "btw_open", False):
+            self.btw_open = False
+            self.btw_unread = False
+            self._btw_seq += 1
+            return True
+        if getattr(self, "how_open", False):
+            self.how_open = False
+            self._how_seq += 1
+            return True
+        return False
+
     def _run_screen_reader(self) -> int:
         """TUI-05: accessible linear line mode. Cooked line input (no raw keys
         or alternate screen), but still interactive — permission prompts and
@@ -2490,10 +2580,15 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 if self._quit:
                     break
                 continue
-            # Esc cancels a running task; at idle it keeps its live-bottom role.
-            if key == "ESC" and self._task_running:
-                self._cancel_task()
-                continue
+            # Esc closes any open overlay first (never cancelling a running
+            # task while a popup is up); only with nothing open does it cancel.
+            if key == "ESC":
+                if self._close_any_overlay():
+                    self._dirty = True
+                    continue
+                if self._task_running:
+                    self._cancel_task()
+                    continue
             # Ctrl+D scrolls down when there is scrollback to consume; at the
             # live bottom with an empty prompt it keeps its old "leave" role.
             if key == "CTRL_D" and not self.input_buf \
@@ -2574,6 +2669,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
     def run(self, initial_task: str = "") -> int:
         """Paint the session and read commands until EOF or /quit."""
         self._running = True
+        # WP-9107: the thread that runs the loop pumps `_handle_modal`; modal
+        # prompts asked on this thread are answered inline (never via the
+        # `_modal_ready`/`_modal_done` handshake that this thread owns).
+        self._main_thread_id = threading.get_ident()
         try:
             self._prepare_terminal()
             if not self.interactive:
