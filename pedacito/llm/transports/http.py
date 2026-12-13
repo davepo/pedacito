@@ -224,11 +224,7 @@ class _HttpTransportMixin:
             if type(old).__name__ == "_ThreadLocalSession":
                 self._session = type(old)()
             else:
-                try:
-                    from ..client import _ThreadLocalSession
-                    self._session = _ThreadLocalSession()
-                except Exception:
-                    self._session = requests.Session()
+                self._session = requests.Session()
             self._session_used = False
         try:
             old.close()
