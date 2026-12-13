@@ -235,6 +235,10 @@ DESKTOP_ACTIVE = False
 def _desktop_capabilities(q, body=None):
     """The native-desktop capabilities for the page (all-false in a browser)."""
     if DESKTOP_ACTIVE:
+        from pedacito.gui import desktop as desktop_mod
+        caps = desktop_mod.active_capabilities()
+        if caps is not None:
+            return 200, caps
         return 200, {"desktop": True, "native_pickers": True,
                      "drag_drop_paths": True, "popouts": True}
     return 200, {"desktop": False, "native_pickers": False,

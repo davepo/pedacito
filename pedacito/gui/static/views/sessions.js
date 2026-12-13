@@ -144,19 +144,19 @@ function toggleSessionsSidebar() {
 }
 
 function sessionAction(kind, row) {
-  let body;
-  if (kind === 'pin') body = { pinned: !row.pinned };
-  else if (kind === 'archive') body = { archived: !row.archived };
-  else {
-    const title = window.prompt(PDC.t('gui.session.rename_prompt', null, 'Rename session'), row.title || '');
+  const send = (body) => {
+    PDC.api('/api/sessions/' + encodeURIComponent(row.session_id) + '/' + kind, body).then((j) => {
+      if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not update that session.', true); return; }
+      loadRecentSessions();
+      if ((S.ui.sessionQuery || '').trim()) runSessionSearch();
+    }, () => PDC.toast('Could not update that session.', true));
+  };
+  if (kind === 'pin') { send({ pinned: !row.pinned }); return; }
+  if (kind === 'archive') { send({ archived: !row.archived }); return; }
+  PDC.prompt(PDC.t('gui.session.rename_prompt', null, 'Rename session'), row.title || '').then((title) => {
     if (!title || !title.trim()) return;
-    body = { title: title.trim() };
-  }
-  PDC.api('/api/sessions/' + encodeURIComponent(row.session_id) + '/' + kind, body).then((j) => {
-    if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not update that session.', true); return; }
-    loadRecentSessions();
-    if ((S.ui.sessionQuery || '').trim()) runSessionSearch();
-  }, () => PDC.toast('Could not update that session.', true));
+    send({ title: title.trim() });
+  });
 }
 
 // F-02: full session lifecycle -- Open / Resume, Fork, Export, Delete.
@@ -184,15 +184,16 @@ function forkSessionReason(row) {
 function sessionFork(row) {
   const reason = forkSessionReason(row);
   if (reason) { PDC.toast(reason, true); return; }
-  const branch = window.prompt(PDC.t('gui.session.fork_prompt', null, 'Fork branch name'), 'fork-' + Date.now());
-  if (!branch || !branch.trim()) return;
-  const isActive = !!(S.status && S.status.active_thread_store_id === row.session_id);
-  PDC.api('/api/sessions/' + encodeURIComponent(row.session_id) + '/fork',
-    { branch: branch.trim(), open: isActive }).then((j) => {
-    if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not fork that session.', true); return; }
-    loadRecentSessions();
-    if (j.reopened || isActive) loadSnapshot();
-  }, () => PDC.toast('Could not fork that session.', true));
+  PDC.prompt(PDC.t('gui.session.fork_prompt', null, 'Fork branch name'), 'fork-' + Date.now()).then((branch) => {
+    if (!branch || !branch.trim()) return;
+    const isActive = !!(S.status && S.status.active_thread_store_id === row.session_id);
+    PDC.api('/api/sessions/' + encodeURIComponent(row.session_id) + '/fork',
+      { branch: branch.trim(), open: isActive }).then((j) => {
+      if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not fork that session.', true); return; }
+      loadRecentSessions();
+      if (j.reopened || isActive) loadSnapshot();
+    }, () => PDC.toast('Could not fork that session.', true));
+  });
 }
 
 function sessionDelete(row) {
@@ -200,14 +201,17 @@ function sessionDelete(row) {
     PDC.lang === 'es'
       ? '\u00bfEliminar esta sesi\u00f3n guardada y su historial vinculado? Esto no se puede deshacer (cerrar una pesta\u00f1a solo quita la vista).'
       : 'Delete this saved session and its linked conversation history? This cannot be undone (closing a tab only removes its view).');
-  if (!window.confirm(msg)) return;
-  const wasActive = !!(S.status && S.status.active_thread_store_id === row.session_id);
-  PDC.api('/api/sessions/' + encodeURIComponent(row.session_id) + '/delete', {}).then((j) => {
-    if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not delete that session.', true); return; }
-    loadRecentSessions();
-    if ((S.ui.sessionQuery || '').trim()) runSessionSearch();
-    if (wasActive || (j.removed_threads && j.removed_threads.length)) loadSnapshot();
-  }, () => PDC.toast('Could not delete that session.', true));
+  const okLabel = PDC.t('gui.session.delete', null, 'Delete');
+  PDC.confirm(msg, okLabel, true).then((ok) => {
+    if (!ok) return;
+    const wasActive = !!(S.status && S.status.active_thread_store_id === row.session_id);
+    PDC.api('/api/sessions/' + encodeURIComponent(row.session_id) + '/delete', {}).then((j) => {
+      if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not delete that session.', true); return; }
+      loadRecentSessions();
+      if ((S.ui.sessionQuery || '').trim()) runSessionSearch();
+      if (wasActive || (j.removed_threads && j.removed_threads.length)) loadSnapshot();
+    }, () => PDC.toast('Could not delete that session.', true));
+  });
 }
 
 function sessionExport(row, format) {

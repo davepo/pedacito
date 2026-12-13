@@ -24,13 +24,16 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import queue
 import shutil
 import subprocess
 import sys
 import threading
+import warnings
 import webbrowser
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 __all__ = [
     "preflight_desktop",
@@ -68,6 +71,16 @@ _WINDOWS: list[Any] = []
 # that created the QApplication and runs ``app.exec()``.
 _SHUTDOWN_BRIDGE: Any = None
 _QT_MAIN_THREAD: threading.Thread | None = None
+_QT_LOOP_RUNNING: bool = False
+_MAIN_THREAD_TASKS: queue.Queue = queue.Queue()
+_ACTIVE_BRIDGE: Any = None
+_ACTIVE_CAPABILITIES: dict[str, bool] | None = None
+_LAST_DOWNLOAD_DIR: str = ""
+
+
+def active_capabilities() -> dict[str, bool] | None:
+    """Live capability flags for the active native desktop shell, or ``None``."""
+    return dict(_ACTIVE_CAPABILITIES) if _ACTIVE_CAPABILITIES is not None else None
 
 
 _ORIG_FIND_SPEC = importlib.util.find_spec
@@ -250,6 +263,32 @@ def _qt_namespace() -> Any:
     return None
 
 
+def _resolve_custom_context_menu_policy(view: Any) -> Any:
+    """Resolve ``Qt.ContextMenuPolicy.CustomContextMenu`` from ``_qt_namespace()``.
+
+    Never falls back to bare ``int(3)`` when a real Qt binding is present
+    (PySide6 strict enums reject bare ints with ``TypeError``).
+    """
+    qt_ns = _qt_namespace()
+    if qt_ns is None and getattr(type(view), "__module__", "").startswith("PySide6"):
+        try:
+            from PySide6.QtCore import Qt
+            qt_ns = Qt
+        except Exception:
+            qt_ns = None
+    if qt_ns is not None:
+        policy_cls = getattr(qt_ns, "ContextMenuPolicy", None)
+        if policy_cls is not None:
+            val = getattr(policy_cls, "CustomContextMenu", None)
+            if val is not None:
+                return val
+        val = getattr(qt_ns, "CustomContextMenu", None)
+        if val is not None:
+            return val
+        return getattr(view, "CustomContextMenu", None)
+    return getattr(view, "CustomContextMenu", 3)
+
+
 def _show_edit_menu(view: Any, actions: list[Any], pos: Any = None) -> None:
     """Pop `actions` up as a native menu (QMenu when available, else the view's
     ``show_context_menu`` hook so the logic unit-tests without PySide6)."""
@@ -260,14 +299,19 @@ def _show_edit_menu(view: Any, actions: list[Any], pos: Any = None) -> None:
         qt_ns = _qt_namespace()
         if qt_ns is not None:
             set_flag = getattr(menu, "setWindowFlag", None)
-            popup_flag = getattr(qt_ns, "Popup", None)
+            popup_flag = getattr(getattr(qt_ns, "WindowType", None), "Popup", None)
+            if popup_flag is None:
+                popup_flag = getattr(qt_ns, "Popup", None)
             if callable(set_flag) and popup_flag is not None:
                 try:
                     set_flag(popup_flag, True)
                 except Exception:
                     pass
             set_attr = getattr(menu, "setAttribute", None)
-            del_attr = getattr(qt_ns, "WA_DeleteOnClose", None)
+            del_attr = getattr(
+                getattr(qt_ns, "WidgetAttribute", None), "WA_DeleteOnClose", None)
+            if del_attr is None:
+                del_attr = getattr(qt_ns, "WA_DeleteOnClose", None)
             if callable(set_attr) and del_attr is not None:
                 try:
                     set_attr(del_attr, True)
@@ -325,7 +369,9 @@ def _enable_native_context_menu(view: Any, *, debug: bool = False) -> bool:
     if debug:
         return True
     try:
-        custom_policy = getattr(view, "CustomContextMenu", 3)
+        custom_policy = _resolve_custom_context_menu_policy(view)
+        if custom_policy is None:
+            return False
         view.setContextMenuPolicy(custom_policy)
         if getattr(view, "_pedacito_ctx_connected", False):
             return True
@@ -534,15 +580,143 @@ def _clipboard_commands() -> list[list[str]]:
     return cmds
 
 
+def _qt_queued_connection(qt_ns: Any) -> Any:
+    """Resolve ``Qt.ConnectionType.QueuedConnection`` across real Qt6 and mocks."""
+    if qt_ns is None:
+        return None
+    conn_cls = getattr(qt_ns, "ConnectionType", None)
+    if conn_cls is not None:
+        val = getattr(conn_cls, "QueuedConnection", None)
+        if val is not None:
+            return val
+    return getattr(qt_ns, "QueuedConnection", None)
+
+
+def _is_qobject_valid(obj: Any) -> bool:
+    """True when `obj` is usable (not a destroyed C++ QObject)."""
+    if obj is None:
+        return False
+    try:
+        import shiboken6
+        is_valid = getattr(shiboken6, "isValid", None)
+        if callable(is_valid):
+            mod = getattr(type(obj), "__module__", "")
+            if mod.startswith("PySide6"):
+                return bool(is_valid(obj))
+    except Exception:
+        pass
+    return True
+
+
+def _unregister_window(target_id: int) -> None:
+    """Remove a destroyed/closed window handle from ``_WINDOWS``."""
+    _WINDOWS[:] = [w for w in _WINDOWS if id(w) != target_id and _is_qobject_valid(w)]
+
+
+def _register_window(win: Any) -> None:
+    """Track `win` in ``_WINDOWS`` and remove it automatically on ``destroyed``."""
+    if win is None:
+        return
+    win_id = id(win)
+    if not any(id(w) == win_id for w in _WINDOWS):
+        _WINDOWS.append(win)
+    sig = getattr(win, "destroyed", None)
+    if sig is not None and callable(getattr(sig, "connect", None)):
+        try:
+            sig.connect(lambda _obj=None, _wid=win_id: _unregister_window(_wid))
+        except Exception:
+            pass
+
+
+def _active_main_window() -> Any:
+    """The primary valid native ``QMainWindow`` for Wayland dialog parenting."""
+    for win in list(_WINDOWS):
+        if _is_qobject_valid(win):
+            return win
+    return None
+
+
+def _run_on_qt_main_thread(fn: Any, *, timeout: float = 30.0) -> Any:
+    """Execute `fn()` on the Qt main thread when the Qt event loop is running.
+
+    Safe to call from the Qt main thread or without a running QApplication
+    (runs `fn()` directly). From any other thread while ``app.exec()`` is
+    active, queues `fn()` onto ``_SHUTDOWN_BRIDGE`` via ``QMetaObject.invokeMethod``
+    and waits for completion without ever touching Qt widgets off-thread.
+    """
+    app = _running_qapplication()
+    bridge = _SHUTDOWN_BRIDGE
+    if app is None or bridge is None or not _QT_LOOP_RUNNING or _current_is_qt_main_thread():
+        return fn()
+    try:
+        from PySide6.QtCore import QMetaObject, QThread, Qt
+        if hasattr(app, "thread") and QThread.currentThread() is app.thread():
+            return fn()
+        queued = _qt_queued_connection(Qt)
+        if queued is None:
+            return fn()
+        done = threading.Event()
+        box: dict[str, Any] = {}
+        _MAIN_THREAD_TASKS.put((fn, box, done))
+        ok = QMetaObject.invokeMethod(bridge, "drain_tasks", queued)
+        if not ok:
+            return fn()
+        if not done.wait(timeout=timeout):
+            raise TimeoutError("Timed out waiting for Qt main-thread dispatch")
+        if "err" in box:
+            raise box["err"]
+        return box.get("val")
+    except (ImportError, AttributeError):
+        return fn()
+
+
+def _drain_main_thread_tasks() -> None:
+    """Execute all queued main-thread callables (called on the Qt main thread)."""
+    while True:
+        try:
+            fn, box, done = _MAIN_THREAD_TASKS.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            box["val"] = fn()
+        except BaseException as exc:
+            box["err"] = exc
+        finally:
+            done.set()
+
+
+def _cancel_pending_main_thread_tasks() -> None:
+    """Wake any worker threads waiting on main-thread dispatch during teardown."""
+    while True:
+        try:
+            _fn, box, done = _MAIN_THREAD_TASKS.get_nowait()
+        except queue.Empty:
+            break
+        box.setdefault("err", RuntimeError("Qt event loop stopped"))
+        done.set()
+
+
 def _read_clipboard_text() -> str | None:
     """Best-effort clipboard read without importing heavy GUI toolkits eagerly."""
-    for pkg in ("PySide6", "PyQt6", "PyQt5"):
-        cb = _clipboard_for(pkg)
-        if cb is not None:
-            try:
-                return str(cb.text() or "")
-            except Exception:
-                return None
+    def _read_qt() -> tuple[bool, str | None]:
+        for pkg in ("PySide6", "PyQt6", "PyQt5"):
+            cb = _clipboard_for(pkg)
+            if cb is not None:
+                try:
+                    return True, str(cb.text() or "")
+                except Exception:
+                    return True, None
+        return False, None
+
+    if _running_qapplication() is not None and not _current_is_qt_main_thread():
+        found, text = _run_on_qt_main_thread(_read_qt)
+        if found:
+            return text
+    else:
+        found, text = _read_qt()
+        if found:
+            return text
+
     for argv in _clipboard_commands():
         try:
             res = subprocess.run(argv, capture_output=True, text=True,
@@ -557,14 +731,26 @@ def _read_clipboard_text() -> str | None:
 
 def _write_clipboard_text(text: str) -> bool:
     """Best-effort clipboard write without importing heavy GUI toolkits eagerly."""
-    for pkg in ("PySide6", "PyQt6", "PyQt5"):
-        cb = _clipboard_for(pkg)
-        if cb is not None:
-            try:
-                cb.setText(text)
-                return True
-            except Exception:
-                return False
+    def _write_qt() -> tuple[bool, bool]:
+        for pkg in ("PySide6", "PyQt6", "PyQt5"):
+            cb = _clipboard_for(pkg)
+            if cb is not None:
+                try:
+                    cb.setText(text)
+                    return True, True
+                except Exception:
+                    return True, False
+        return False, False
+
+    if _running_qapplication() is not None and not _current_is_qt_main_thread():
+        found, ok = _run_on_qt_main_thread(_write_qt)
+        if found:
+            return ok
+    else:
+        found, ok = _write_qt()
+        if found:
+            return ok
+
     cmds: list[list[str]] = []
     if sys.platform.startswith("linux"):
         if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
@@ -590,14 +776,300 @@ def _write_clipboard_text(text: str) -> bool:
 
 # --- the bridge and window registry -------------------------------------------
 
-def _desktop_page_class(debug: bool):
-    """A ``QWebEnginePage`` subclass that suppresses DevTools when not debugging.
+def _is_loopback_http_url(url: Any, expected_port: int | None = None) -> bool:
+    """True when `url` targets the loopback HTTP GUI origin (``127.0.0.1``,
+    ``localhost``, or ``[::1]``), optionally matching ``expected_port``."""
+    try:
+        if hasattr(url, "scheme") and callable(getattr(url, "scheme", None)):
+            scheme = str(url.scheme() or "").lower()
+            host = str(url.host() or "").lower()
+            port_val = url.port()
+            port = int(port_val) if port_val not in (None, -1) else None
+        else:
+            parsed = urlparse(str(url or "").strip())
+            scheme = parsed.scheme.lower()
+            host = (parsed.hostname or "").lower()
+            port = parsed.port
+    except Exception:
+        return False
+    if scheme != "http" or host not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    if expected_port is not None and port is not None and port != int(expected_port):
+        return False
+    return True
+
+
+def _open_external_url(url: Any) -> bool:
+    """Open an external ``http(s):`` or ``mailto:`` URL in the OS handler."""
+    if hasattr(url, "toString") and callable(getattr(url, "toString", None)):
+        url_str = str(url.toString() or "").strip()
+    else:
+        url_str = str(url or "").strip()
+    if not url_str:
+        return False
+    scheme = urlparse(url_str).scheme.lower()
+    if scheme not in ("http", "https", "mailto"):
+        return False
+    try:
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        qurl = url if hasattr(url, "scheme") and callable(getattr(url, "scheme", None)) else QUrl(url_str)
+        if QDesktopServices.openUrl(qurl):
+            return True
+    except Exception:
+        pass
+    try:
+        return bool(webbrowser.open(url_str))
+    except Exception:
+        return False
+
+
+def _popout_title_for_url(url_str: str) -> str:
+    """Human-friendly window title for a loopback popout target."""
+    parsed = urlparse(url_str)
+    path = parsed.path or ""
+    if path.startswith("/api/runner/preview/"):
+        return "Pedacito · App Preview"
+    if path.startswith("/preview/"):
+        return "Pedacito · Preview"
+    for view in _POPOUT_VIEWS:
+        if f"view={view}" in (parsed.query or ""):
+            return f"Pedacito · {view}"
+    return "Pedacito"
+
+
+def _handle_download_request(download: Any) -> bool:
+    """Prompt via native ``QFileDialog.getSaveFileName`` and accept or cancel."""
+    global _LAST_DOWNLOAD_DIR
+    if download is None:
+        return False
+    try:
+        from PySide6.QtWidgets import QFileDialog
+    except Exception:
+        try:
+            download.cancel()
+        except Exception:
+            pass
+        return False
+
+    suggested_raw = ""
+    for getter_name in ("suggestedFileName", "downloadFileName"):
+        getter = getattr(download, getter_name, None)
+        if callable(getter):
+            try:
+                val = str(getter() or "").strip()
+                if val:
+                    suggested_raw = val
+                    break
+            except Exception:
+                pass
+    safe_name = Path(suggested_raw or "download").name or "download"
+
+    initial_dir = _LAST_DOWNLOAD_DIR
+    if not initial_dir or not Path(initial_dir).is_dir():
+        dl_dir_fn = getattr(download, "downloadDirectory", None)
+        if callable(dl_dir_fn):
+            try:
+                cand = str(dl_dir_fn() or "").strip()
+                if cand and Path(cand).is_dir():
+                    initial_dir = cand
+            except Exception:
+                pass
+    if not initial_dir or not Path(initial_dir).is_dir():
+        initial_dir = str(Path.home())
+
+    initial_path = str(Path(initial_dir) / safe_name)
+    suffix = Path(safe_name).suffix.lower()
+    if suffix == ".md":
+        file_filter = "Markdown (*.md);;All Files (*)"
+    elif suffix == ".json":
+        file_filter = "JSON (*.json);;All Files (*)"
+    else:
+        file_filter = "All Files (*)"
+
+    def _ask_save() -> str:
+        parent = _active_main_window()
+        res = QFileDialog.getSaveFileName(
+            parent, "Save file", initial_path, file_filter)
+        if isinstance(res, (tuple, list)):
+            return str(res[0] or "").strip() if res else ""
+        return str(res or "").strip()
+
+    try:
+        selected_path = _run_on_qt_main_thread(_ask_save)
+    except Exception:
+        selected_path = ""
+
+    if not selected_path:
+        try:
+            download.cancel()
+        except Exception:
+            pass
+        return False
+
+    target = Path(selected_path)
+    _LAST_DOWNLOAD_DIR = str(target.parent)
+    try:
+        download.setDownloadDirectory(str(target.parent))
+        download.setDownloadFileName(target.name)
+        download.accept()
+        return True
+    except Exception:
+        try:
+            download.cancel()
+        except Exception:
+            pass
+        return False
+
+
+def _connect_profile_downloads(profile: Any) -> bool:
+    """Connect ``QWebEngineProfile.downloadRequested`` once per profile."""
+    if profile is None:
+        return False
+    if getattr(profile, "_pedacito_download_connected", False):
+        return True
+    sig = getattr(profile, "downloadRequested", None)
+    if sig is None or not callable(getattr(sig, "connect", None)):
+        return False
+    try:
+        sig.connect(_handle_download_request)
+        try:
+            profile._pedacito_download_connected = True
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def _attach_web_channel(page: Any, bridge: DesktopBridge | None) -> bool:
+    """Register `bridge` as ``DesktopBridge`` on a ``QWebChannel`` for `page`."""
+    if page is None or bridge is None:
+        return False
+    setter = getattr(page, "setWebChannel", None)
+    if not callable(setter):
+        return False
+    try:
+        from PySide6.QtCore import QObject, Slot
+        from PySide6.QtWebChannel import QWebChannel
+
+        class _QtDesktopBridge(QObject):
+            @Slot(result="QVariantMap")
+            def get_capabilities(self) -> dict:
+                return bridge.get_capabilities()
+
+            @Slot(str, result="QVariant")
+            def pick_folder(self, initial_dir: str = "") -> str | None:
+                return bridge.pick_folder(initial_dir)
+
+            @Slot(str, bool, result="QVariantList")
+            def pick_files(self, initial_dir: str = "",
+                           multiple: bool = True) -> list[str]:
+                return bridge.pick_files(initial_dir, multiple=multiple)
+
+            @Slot(str, str, result="QVariantMap")
+            def popout_window(self, view: str, title: str = "") -> dict:
+                return bridge.popout_window(view, title=title)
+
+            @Slot(result="QVariantMap")
+            def close_app(self) -> dict:
+                return bridge.close_app()
+
+            @Slot(result="QVariantMap")
+            def clipboard_read(self) -> dict:
+                return bridge.clipboard_read()
+
+            @Slot(str, result="QVariantMap")
+            def clipboard_write(self, text: str = "") -> dict:
+                return bridge.clipboard_write(text)
+
+        channel = QWebChannel(page)
+        qbridge = _QtDesktopBridge(page)
+        channel.registerObject("DesktopBridge", qbridge)
+        setter(channel)
+        try:
+            page._pedacito_web_channel = channel
+            page._pedacito_qbridge = qbridge
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def _desktop_page_class(debug: bool, *, expected_port: int | None = None,
+                        bridge: DesktopBridge | None = None):
+    """A ``QWebEnginePage`` subclass enforcing desktop navigation, external
+    links, popouts, downloads, loopback permissions, and DevTools policy.
 
     Imported lazily so this helper is only reached from an actual Qt launch.
     """
     from PySide6.QtWebEngineCore import QWebEnginePage
 
+    class _PopupRouterPage(QWebEnginePage):
+        def __init__(self, profile, owner_page):
+            super().__init__(profile, owner_page)
+            self._owner_page = owner_page
+
+        def acceptNavigationRequest(self, url, nav_type, is_main_frame):  # noqa: N802
+            url_str = str(url.toString() or "").strip()
+            if url_str.lower() == "about:blank":
+                return True
+            owner = self._owner_page
+            if owner is not None and hasattr(owner, "_pending_popups"):
+                try:
+                    owner._pending_popups.remove(self)
+                except ValueError:
+                    pass
+            try:
+                self.deleteLater()
+            except Exception:
+                pass
+            if _is_loopback_http_url(url, expected_port=expected_port):
+                title = _popout_title_for_url(url_str)
+                opened = _open_popout(
+                    url_str, title, debug=debug,
+                    expected_port=expected_port, bridge=bridge)
+                if not opened:
+                    _open_external_url(url)
+                return False
+            scheme = str(url.scheme() or "").lower()
+            if scheme in ("http", "https", "mailto"):
+                _open_external_url(url)
+            return False
+
     class _DesktopPage(QWebEnginePage):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self._pending_popups: list[Any] = []
+            sig = getattr(self, "featurePermissionRequested", None)
+            if sig is not None and callable(getattr(sig, "connect", None)):
+                sig.connect(self._on_feature_permission_requested)
+            _connect_profile_downloads(self.profile())
+            if bridge is not None:
+                _attach_web_channel(self, bridge)
+
+        def _on_feature_permission_requested(self, origin, feature):
+            allowed_features: set[Any] = set()
+            feat_cls = getattr(QWebEnginePage, "Feature", None)
+            if feat_cls is not None:
+                for fname in ("MediaAudioCapture", "Notifications"):
+                    fval = getattr(feat_cls, fname, None)
+                    if fval is not None:
+                        allowed_features.add(fval)
+            policy_cls = getattr(QWebEnginePage, "PermissionPolicy", None)
+            grant = (getattr(policy_cls, "PermissionGrantedByUser", None)
+                     if policy_cls is not None else None)
+            deny = (getattr(policy_cls, "PermissionDeniedByUser", None)
+                    if policy_cls is not None else None)
+            is_loopback = _is_loopback_http_url(origin, expected_port=expected_port)
+            policy = grant if (is_loopback and feature in allowed_features) else deny
+            if policy is not None:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    self.setFeaturePermission(origin, feature, policy)
+
         def triggerAction(self, action, checked=False):  # noqa: N802
             if not debug and _is_devtools_action(action):
                 return
@@ -606,17 +1078,43 @@ def _desktop_page_class(debug: bool):
             except Exception:
                 pass
 
+        def acceptNavigationRequest(self, url, nav_type, is_main_frame):  # noqa: N802
+            scheme = str(url.scheme() or "").lower()
+            if scheme == "mailto":
+                _open_external_url(url)
+                return False
+            if scheme in ("http", "https"):
+                if _is_loopback_http_url(url, expected_port=expected_port):
+                    return super().acceptNavigationRequest(
+                        url, nav_type, is_main_frame)
+                if is_main_frame:
+                    _open_external_url(url)
+                return False
+            if scheme in ("about", "data", "blob", "devtools", "qrc"):
+                return super().acceptNavigationRequest(
+                    url, nav_type, is_main_frame)
+            return False
+
+        def createWindow(self, window_type):  # noqa: N802
+            router = _PopupRouterPage(self.profile(), self)
+            self._pending_popups.append(router)
+            return router
+
     return _DesktopPage
 
 
-def _install_desktop_page(view: Any, *, debug: bool = False) -> None:
-    """Give `view` the DevTools-suppressing page when not in debug mode."""
-    if debug:
-        return
+def _install_desktop_page(view: Any, *, debug: bool = False,
+                          expected_port: int | None = None,
+                          bridge: DesktopBridge | None = None) -> Any:
+    """Install ``_DesktopPage`` on `view` (links, popouts, downloads, permissions)."""
     try:
-        view.setPage(_desktop_page_class(debug)(view))
+        page_cls = _desktop_page_class(
+            debug, expected_port=expected_port, bridge=bridge)
+        page = page_cls(view)
+        view.setPage(page)
+        return page
     except Exception:
-        pass
+        return None
 
 
 def _ensure_loopback_url(url: str, server: Any = None) -> str:
@@ -663,28 +1161,48 @@ def _configure_web_settings(view: Any) -> None:
         pass
 
 
-def _open_popout(url: str, title: str, *, debug: bool = False) -> bool:
+def _open_popout(url: str, title: str, *, debug: bool = False,
+                 expected_port: int | None = None,
+                 bridge: DesktopBridge | None = None) -> bool:
     """Open `url` in a secondary native QWebEngineView window, or False."""
     if not _find_spec("PySide6.QtWebEngineWidgets"):
         return False
-    try:
-        from PySide6.QtCore import QUrl
+
+    def _create() -> bool:
+        from PySide6.QtCore import Qt, QUrl
+        from PySide6.QtGui import QIcon
         from PySide6.QtWidgets import QMainWindow
         from PySide6.QtWebEngineWidgets import QWebEngineView
 
         _ensure_qapplication()
         win = QMainWindow()
+        del_attr = getattr(
+            getattr(Qt, "WidgetAttribute", None), "WA_DeleteOnClose", None)
+        if del_attr is None:
+            del_attr = getattr(Qt, "WA_DeleteOnClose", None)
+        if del_attr is not None:
+            win.setAttribute(del_attr, True)
         win.setWindowTitle(title)
+        icon_path = _desktop_icon_path()
+        if icon_path:
+            win.setWindowIcon(QIcon(icon_path))
         view = QWebEngineView(win)
         win.setCentralWidget(view)
-        _install_desktop_page(view, debug=debug)
+        loopback = _ensure_loopback_url(url)
+        port = expected_port if expected_port is not None else urlparse(loopback).port
+        _install_desktop_page(
+            view, debug=debug, expected_port=port,
+            bridge=bridge if bridge is not None else _ACTIVE_BRIDGE)
         _configure_web_settings(view)
-        view.setUrl(QUrl(_ensure_loopback_url(url)))
+        view.setUrl(QUrl(loopback))
         _enable_native_context_menu(view, debug=debug)
-        _WINDOWS.append(win)
+        _register_window(win)
         win.resize(1180, 820)
         win.show()
         return True
+
+    try:
+        return bool(_run_on_qt_main_thread(_create))
     except Exception:
         return False
 
@@ -703,6 +1221,8 @@ class DesktopBridge:
 
     def get_capabilities(self) -> dict:
         """The desktop shell's capabilities, reported by the page."""
+        if _ACTIVE_CAPABILITIES is not None:
+            return dict(_ACTIVE_CAPABILITIES)
         return {"desktop": True, "native_pickers": True,
                 "drag_drop_paths": True, "popouts": True}
 
@@ -714,10 +1234,14 @@ class DesktopBridge:
         try:
             from PySide6.QtWidgets import QFileDialog
 
-            directory = str(initial_dir or "").strip() or None
-            selected = QFileDialog.getExistingDirectory(
-                None, "Choose folder", directory or "")
-            return str(selected) if selected else None
+            directory = str(initial_dir or "").strip() or ""
+
+            def _ask() -> str | None:
+                selected = QFileDialog.getExistingDirectory(
+                    _active_main_window(), "Choose folder", directory)
+                return str(selected) if selected else None
+
+            return _run_on_qt_main_thread(_ask)
         except Exception:
             return None
 
@@ -729,14 +1253,19 @@ class DesktopBridge:
         try:
             from PySide6.QtWidgets import QFileDialog
 
-            directory = str(initial_dir or "").strip() or None
-            if multiple:
-                selected, _ = QFileDialog.getOpenFileNames(
-                    None, "Choose files", directory or "")
-            else:
+            directory = str(initial_dir or "").strip() or ""
+
+            def _ask() -> list[str]:
+                parent = _active_main_window()
+                if multiple:
+                    selected, _ = QFileDialog.getOpenFileNames(
+                        parent, "Choose files", directory)
+                    return [str(p) for p in (selected or []) if p]
                 selected, _ = QFileDialog.getOpenFileName(
-                    None, "Choose file", directory or "")
-            return [str(p) for p in (selected or []) if p]
+                    parent, "Choose file", directory)
+                return [str(selected)] if selected else []
+
+            return list(_run_on_qt_main_thread(_ask) or [])
         except Exception:
             return []
 
@@ -755,7 +1284,7 @@ class DesktopBridge:
 
         url = f"{self.base_url}/?{urlencode({'view': view, 'popout': '1'})}"
         title = str(title or "").strip() or f"Pedacito · {view}"
-        opened_native = _open_popout(url, title, debug=self._debug)
+        opened_native = _open_popout(url, title, debug=self._debug, bridge=self)
         if not opened_native:
             try:
                 webbrowser.open(url)
@@ -806,11 +1335,23 @@ def _running_qapplication() -> Any:
 def _quit_running_app() -> None:
     """Ask the running Qt event loop to exit (safe to post from any thread)."""
     app = _running_qapplication()
-    if app is not None:
-        try:
-            app.quit()
-        except Exception:
-            pass
+    if app is None:
+        return
+    try:
+        if _QT_MAIN_THREAD is not None and not _current_is_qt_main_thread():
+            core = sys.modules.get("PySide6.QtCore")
+            meta_cls = getattr(core, "QMetaObject", None) if core is not None else None
+            qt_ns = getattr(core, "Qt", None) if core is not None else None
+            queued = _qt_queued_connection(qt_ns)
+            if meta_cls is not None and queued is not None and callable(getattr(meta_cls, "invokeMethod", None)):
+                meta_cls.invokeMethod(app, "quit", queued)
+                return
+    except Exception:
+        pass
+    try:
+        app.quit()
+    except Exception:
+        pass
 
 
 def _stop_window_views(win: Any) -> None:
@@ -839,14 +1380,16 @@ def _stop_window_views(win: Any) -> None:
                 pass
 
 
-def _close_all_windows_direct(windows: list[Any]) -> int:
-    """Close `windows` on the current (Qt main) thread and quit the app.
+def _close_all_windows_direct(windows: list[Any], *, quit_app: bool = True) -> int:
+    """Close `windows` on the current (Qt main) thread and optionally quit the app.
 
     This is the only place ``QWidget.close()`` may run. It clears ``_WINDOWS``
     and asks the running event loop to exit; it never raises.
     """
     closed = 0
     for win in windows:
+        if not _is_qobject_valid(win):
+            continue
         _stop_window_views(win)
         close_fn = getattr(win, "close", None)
         if callable(close_fn):
@@ -856,7 +1399,8 @@ def _close_all_windows_direct(windows: list[Any]) -> int:
             except Exception:
                 pass
     _WINDOWS.clear()
-    _quit_running_app()
+    if quit_app:
+        _quit_running_app()
     return closed
 
 
@@ -892,8 +1436,10 @@ def close_windows() -> int:
         # close-and-quit onto the Qt main thread and return immediately.
         try:
             from PySide6.QtCore import QMetaObject, Qt
-            QMetaObject.invokeMethod(bridge, "close_all", Qt.QueuedConnection)
-            return 0
+            queued = _qt_queued_connection(Qt)
+            if queued is not None:
+                QMetaObject.invokeMethod(bridge, "close_all", queued)
+                return 0
         except Exception:
             # A mock/missing Qt binding (no real QMetaObject) has no real Qt
             # main thread running, so a direct close is the clean fallback.
@@ -903,7 +1449,7 @@ def close_windows() -> int:
 
 
 def _make_shutdown_bridge() -> Any:
-    """A main-thread ``QObject`` whose ``close_all`` slot runs the teardown."""
+    """A main-thread ``QObject`` handling ``close_all`` and main-thread tasks."""
     from PySide6.QtCore import QObject, Slot
 
     class _ShutdownBridge(QObject):
@@ -911,7 +1457,62 @@ def _make_shutdown_bridge() -> Any:
         def close_all(self) -> None:
             _close_all_windows_direct(list(_WINDOWS))
 
+        @Slot()
+        def drain_tasks(self) -> None:
+            _drain_main_thread_tasks()
+
     return _ShutdownBridge()
+
+
+def _cleanup_desktop_runtime() -> None:
+    """Stop active GUI jobs, close MCP/LSP subprocesses, and close SSE buses
+    before shutting down the HTTP server on native window close."""
+    try:
+        from . import core as gui_core
+        from . import jobs as gui_jobs
+
+        states: list[Any] = []
+        reg = getattr(gui_core, "REGISTRY", None)
+        if reg is not None:
+            try:
+                with reg._lock:
+                    states = list(reg._states.values())
+            except Exception:
+                states = []
+        for st in states:
+            sid = getattr(st, "session_id", "")
+            if sid:
+                try:
+                    with gui_core.use_session_scope(sid):
+                        gui_jobs.stop_job()
+                except Exception:
+                    pass
+        try:
+            gui_jobs.stop_job()
+        except Exception:
+            pass
+        for st in states:
+            bus = getattr(st, "bus", None)
+            if bus is not None:
+                try:
+                    bus.close()
+                except Exception:
+                    pass
+        try:
+            gui_core.STATE.bus.close()
+        except Exception:
+            pass
+    except Exception:
+        pass
+    for mod_name in ("mcp", "lsp"):
+        try:
+            pkg = __package__.rsplit(".", 1)[0]
+            mod = importlib.import_module(f"{pkg}.{mod_name}")
+            close_fn = getattr(mod, "close_all", None)
+            if callable(close_fn):
+                close_fn()
+        except Exception:
+            pass
 
 
 # --- Tier 1: the native PySide6 shell ------------------------------------------
@@ -964,6 +1565,21 @@ def _ensure_qapplication() -> Any:
     return app
 
 
+def _stop_serve_thread(server: Any, serve_thread: threading.Thread | None) -> None:
+    """Cleanly stop and join `serve_thread` without closing `server`'s socket."""
+    if serve_thread is None:
+        return
+    try:
+        server.shutdown()
+    except Exception:
+        pass
+    try:
+        if serve_thread.is_alive():
+            serve_thread.join(timeout=5.0)
+    except Exception:
+        pass
+
+
 def _run_native_shell(server: Any, url: str, *, debug: bool = False,
                       icon_path: str | None = None) -> str:
     """Run the blocking native PySide6 QWebEngineView shell (Tier 1).
@@ -972,8 +1588,12 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
     the caller's thread. Returns ``"started"`` or ``"failed"``; never raises.
     """
     global _LAST_LAUNCH_ERROR, _SHUTDOWN_BRIDGE, _QT_MAIN_THREAD
+    global _QT_LOOP_RUNNING, _ACTIVE_BRIDGE, _ACTIVE_CAPABILITIES
     _SHUTDOWN_BRIDGE = None
     _QT_MAIN_THREAD = None
+    _QT_LOOP_RUNNING = False
+    _ACTIVE_BRIDGE = None
+    _ACTIVE_CAPABILITIES = None
     # Must run before PySide6/QtWebEngine is imported (it reads the env at
     # module load) and before QApplication exists.
     _configure_qtwebengine_env()
@@ -986,6 +1606,7 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
         _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
         return "failed"
 
+    serve_thread: threading.Thread | None = None
     try:
         app = _ensure_qapplication()
         app.setApplicationName("Pedacito")
@@ -998,48 +1619,77 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
             app.setWindowIcon(QIcon(icon_path))
 
         # The shutdown bridge lives on the Qt main thread (this thread), so a
-        # worker-thread `close_windows()` can queue its teardown here.
+        # worker-thread `close_windows()` or main-thread marshal can queue here.
         _SHUTDOWN_BRIDGE = _make_shutdown_bridge()
         _QT_MAIN_THREAD = threading.current_thread()
+
+        loopback_url = _ensure_loopback_url(url, server)
+        expected_port = urlparse(loopback_url).port
+        bridge = DesktopBridge(base_url=loopback_url, debug=debug)
+        _ACTIVE_BRIDGE = bridge
 
         window = QMainWindow()
         window.setWindowTitle("Pedacito")
 
         view = QWebEngineView(window)
-        _install_desktop_page(view, debug=debug)
+        page = _install_desktop_page(
+            view, debug=debug, expected_port=expected_port, bridge=bridge)
+        channel_ok = bool(
+            page is not None and callable(getattr(page, "webChannel", None))
+            and page.webChannel() is not None)
+        _ACTIVE_CAPABILITIES = {
+            "desktop": True,
+            "native_pickers": channel_ok,
+            "drag_drop_paths": True,
+            "popouts": True,
+        }
         _configure_web_settings(view)
         window.setCentralWidget(view)
-        # Start serving before the page navigates, so the first request cannot
-        # race a not-yet-running HTTP thread.
-        serve_thread = threading.Thread(target=server.serve_forever,
-                                        name="pedacito-desktop-server",
-                                        daemon=True)
-        serve_thread.start()
-        view.setUrl(QUrl(_ensure_loopback_url(url, server)))
         _enable_native_context_menu(view, debug=debug)
-        _WINDOWS.append(window)
+        _register_window(window)
         window.resize(1180, 820)
         window.setMinimumSize(720, 480)
         if icon_path:
             window.setWindowIcon(QIcon(icon_path))
         window.show()
+
+        # Start serving right before navigating, so the first request cannot
+        # race a not-yet-running HTTP thread, while earlier Qt setup failures
+        # never start a background serving thread at all.
+        serve_thread = threading.Thread(target=server.serve_forever,
+                                        name="pedacito-desktop-server",
+                                        daemon=True)
+        serve_thread.start()
+        view.setUrl(QUrl(loopback_url))
     except Exception as exc:
         _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
+        _close_all_windows_direct(list(_WINDOWS), quit_app=False)
+        _stop_serve_thread(server, serve_thread)
+        _cancel_pending_main_thread_tasks()
+        _SHUTDOWN_BRIDGE = None
+        _QT_MAIN_THREAD = None
+        _ACTIVE_BRIDGE = None
+        _ACTIVE_CAPABILITIES = None
         return "failed"
 
     try:
+        _QT_LOOP_RUNNING = True
         app.exec()
     except Exception as exc:
         _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
-        try:
-            server.shutdown()
-        except Exception:
-            pass
+        _close_all_windows_direct(list(_WINDOWS), quit_app=False)
+        _stop_serve_thread(server, serve_thread)
         return "failed"
-    try:
-        server.shutdown()
-    except Exception:
-        pass
+    finally:
+        _QT_LOOP_RUNNING = False
+        _cancel_pending_main_thread_tasks()
+        _SHUTDOWN_BRIDGE = None
+        _QT_MAIN_THREAD = None
+        _ACTIVE_BRIDGE = None
+        _ACTIVE_CAPABILITIES = None
+
+    _cleanup_desktop_runtime()
+    _stop_serve_thread(server, serve_thread)
     try:
         server.server_close()
     except Exception:
