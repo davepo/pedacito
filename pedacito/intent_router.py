@@ -47,32 +47,58 @@ _HYPOTHETICAL_RE = re.compile(
     r"explain|describe|tell\s+me\s+about|walk\s+me\s+through|"
     # Spanish hypothetical / interrogative guards (EN/ES routing parity).
     r"qu[eé]\s+pasar[ií]a\s+si|c[oó]mo\s+funciona|por\s+qu[eé]|"
-    r"expl[ií]ca(?:me)?|cu[eé]ntame\s+sobre|"
+    r"expl[ií]ca(?:me|r)?|cu[eé]ntame\s+sobre|"
     r"mu[eé]strame\s+c[oó]mo)(?![\w-])",
     re.IGNORECASE,
 )
 # "could we" is weaker: an explicit imperative edit after it ("could we add a
 # test for X") may proceed, while "could we refactor X?" stays read-only.
 _COULD_WE_RE = re.compile(r"(?<!\w)could\s+we(?![\w-])", re.IGNORECASE)
+_POLITE_REQUEST_PREFIX_RE = re.compile(
+    r"^\s*(?:please[,\s]+|por\s+favor[,\s]+)*"
+    r"(?:"
+    r"(?:can|could|would|will)\s+you(?:\s+please)?|"
+    r"[¿¡]?\s*(?:me\s+)?(?:puedes|podr[ií]as)(?:\s+por\s+favor)?"
+    r")\s+",
+    re.IGNORECASE,
+)
+_HOW_TO_LEAD_RE = re.compile(
+    r"^\s*(?:please[,\s]+)?(?:show\s+me\s+)?how\s+to\b",
+    re.IGNORECASE,
+)
 _IMPERATIVE_EDIT_RE = re.compile(
     r"^\s*(?:please\s+)?(?:add|create|implement|fix|update|edit|change|"
     r"write|remove|delete|rename|move|refactor|build|apply|patch|modify|"
     r"replace|wire|integrate|migrate|install|insert|append|prepend|"
     r"annotate|format|"
-    # Spanish imperative edit verbs.
-    r"arregla|corrige|agrega|a[ñn]ade|crea|implementa|actualiza|edita|"
-    r"cambia|escribe|elimina|borra|renombra|mueve|refactoriza|construye|"
-    r"aplica|modifica|reemplaza|integra|migra|instala|inserta|formatea|"
+    # Spanish imperative & infinitive edit verbs (polite "¿Puedes <infinitive>?").
+    r"arregla|arreglar|corrige|corregir|agrega|agregar|a[ñn]ade|a[ñn]adir|"
+    r"crea|crear|implementa|implementar|actualiza|actualizar|edita|editar|"
+    r"cambia|cambiar|escribe|escribir|elimina|eliminar|borra|borrar|"
+    r"renombra|renombrar|mueve|mover|refactoriza|refactorizar|construye|"
+    r"construir|aplica|aplicar|modifica|modificar|reemplaza|reemplazar|"
+    r"integra|integrar|migra|migrar|instala|instalar|genera|generar|"
+    r"inserta|insertar|formatea|formatear|"
     # BUG-001: UI/CSS polish verbs ("Mejora el estilo CSS...", "Ajusta el
     # diseño de la interfaz", "Rediseña el layout") are plain edit commands.
     r"mejora|mejorar|ajusta|ajustar|estiliza|estilizar|redise[ñn]a|"
-    r"redise[ñn]ar|optimiza|optimizar|a[ñn]adir|actualizar|pule|pulir)\b",
+    r"redise[ñn]ar|optimiza|optimizar|pule|pulir)\b",
     re.IGNORECASE,
 )
 _IMPERATIVE_RUN_RE = re.compile(
     r"^\s*(?:please\s+)?(?:run|execute|start|launch|"
     # Spanish imperative run verbs.
-    r"ejecuta|corre|inicia|lanza)\b",
+    r"ejecuta|ejecutar|corre|correr|inicia|iniciar|lanza|lanzar)\b",
+    re.IGNORECASE,
+)
+_POLITE_RUN_TARGET_RE = re.compile(
+    r"^\s*(?:run|execute|ejecuta|ejecutar|corre|correr)\s+"
+    r"(?:the\s+)?(?:tests?|test\s+suite|pytest|npm\s+test|make\s+test|"
+    r"checks?|los\s+tests?|las\s+pruebas?)\b",
+    re.IGNORECASE,
+)
+_BUILD_CAPABILITY_QUESTION_RE = re.compile(
+    r"^\s*build\s+(?:this|it|that)\s+(?:on|in|for|under|with|without)\b",
     re.IGNORECASE,
 )
 
@@ -88,36 +114,142 @@ _PLAN_RE = re.compile(
     r"plan\s+(?:the|a|an|out|for|how)\b|break\s+.{0,40}?\binto\s+"
     r"(?:small\s+)?(?:steps|tasks)\b|"
     # Spanish planning asks.
-    r"haz(?:me)?\s+un\s+plan|cr[eé]a\s+un\s+plan|planifica|"
-    r"dise[ñn]a\s+un\s+plan)(?![\w-])",
+    r"(?:haz|hacer)(?:me)?\s+un\s+plan|cr[eé]a(?:r)?\s+un\s+plan|"
+    r"planifica(?:r)?|dise[ñn]a(?:r)?\s+un\s+plan)(?![\w-])",
     re.IGNORECASE,
 )
 
-# Any of these reads as a request to change the workspace.
+# Unambiguous workspace-editing verbs (path-safe boundaries: never match inside
+# filenames/paths like `build.py` or `src/fix/a.py` or hyphenated nouns).
 _EDIT_CMD_RE = re.compile(
-    r"(?<!\w)(?:add|create|implement|fix|update|edit|change|write|remove|"
-    r"delete|rename|move|refactor|build|apply|patch|modify|replace|wire|"
+    r"(?<![\w./-])(?:add|create|implement|fix|update|edit|change|write|remove|"
+    r"delete|rename|move|refactor|apply|patch|modify|replace|wire|"
     r"integrate|migrate|install|scaffold|restyle|tweak|convert|organize|"
-    r"improve|enhance|optimize|adjust|enable|disable|support|handle|"
+    r"improve|enhance|optimize|adjust|enable|disable|"
     r"insert|append|prepend|annotate|format|"
-    r"set\s+up|clean\s+up|style|"
-    # Spanish edit verbs.
-    r"arregla|corrige|agrega|agregar|a[ñn]ade|a[ñn]adir|crea|crear|"
-    r"implementa|actualiza|actualizar|edita|cambia|escribe|escribir|elimina|"
-    r"borra|renombra|mueve|refactoriza|construye|aplica|modifica|reemplaza|"
-    r"integra|migra|instala|genera|generar|inserta|formatea|"
+    r"set\s+up|clean\s+up|"
+    # Spanish edit verbs (imperative + infinitive).
+    r"arregla|arreglar|corrige|corregir|agrega|agregar|a[ñn]ade|a[ñn]adir|"
+    r"crea|crear|implementa|implementar|actualiza|actualizar|edita|editar|"
+    r"cambia|cambiar|escribe|escribir|elimina|eliminar|borra|borrar|"
+    r"renombra|renombrar|mueve|mover|refactoriza|refactorizar|construye|"
+    r"construir|aplica|aplicar|modifica|modificar|reemplaza|reemplazar|"
+    r"integra|integrar|migra|migrar|instala|instalar|genera|generar|"
+    r"inserta|insertar|formatea|formatear|"
     # BUG-001: Spanish polish/optimise verbs were missing from the mutation
     # vocabulary, so "Mejora el estilo CSS..." fell through to read-only ask.
     r"mejora|mejorar|ajusta|ajustar|estiliza|estilizar|redise[ñn]a|"
-    r"redise[ñn]ar|optimiza|optimizar|pule|pulir)(?![\w-])",
+    r"redise[ñn]ar|optimiza|optimizar|pule|pulir)(?![\w/-])(?!\.\w)",
     re.IGNORECASE,
 )
+# Contextual edit tokens: only mutating when used as directives, never as nouns
+# or inquiries ("where we handle timeouts", "summarize build failures").
+_CONTEXTUAL_HANDLE_RE = re.compile(
+    r"(?:^|[.;:!?\n]\s*)(?:please\s+)?handle(?![\w/-])(?!\.\w)"
+    r"(?!\s+(?:leaks?|counts?|tables?|limits?|ids?|types?)\b)",
+    re.IGNORECASE,
+)
+_CONTEXTUAL_STYLE_RE = re.compile(
+    r"(?:(?:^|[.;:!?\n]\s*)(?:please\s+)?|"
+    r"(?:can|could|would|will)\s+you(?:\s+please)?\s+)"
+    r"style\s+(?:the|this|that|our|my|a|an|all|each|every)\b"
+    r"(?![\w/-])(?!\.\w)",
+    re.IGNORECASE,
+)
+_CONTEXTUAL_SUPPORT_RE = re.compile(
+    r"(?:^|[.;:!?\n]\s*)(?:please\s+)?support(?![\w/-])(?!\.\w)"
+    r"(?!\s+(?:for|tickets?|matrix|matrices|polic(?:y|ies)|status|bundles?|"
+    r"docs?|pages?|channels?|hours?|teams?|emails?|tiers?|levels?|"
+    r"is|was|are|were|has|have|exists?)\b)",
+    re.IGNORECASE,
+)
+_BUILD_TOKEN_RE = re.compile(r"(?<![\w./-])build(?![\w/-])(?!\.\w)", re.IGNORECASE)
+_BUILD_NOUN_BEFORE = frozenset({
+    "the", "a", "an", "this", "that", "my", "our", "your", "its", "each",
+    "every", "last", "latest", "previous", "prior", "current", "next",
+    "failed", "failing", "broken", "green", "red", "clean", "full",
+    "incremental", "local", "ci", "docker", "release", "debug", "nightly",
+    "slow", "fast", "summarize", "explain", "describe", "review", "inspect",
+    "read", "check", "list", "show", "diagnose", "investigate", "analyze",
+    "analyse", "on", "in", "during", "after", "before", "from", "for", "of",
+    "about",
+    # Spanish noun/inquiry modifiers before `build`.
+    "el", "la", "los", "las", "un", "una", "este", "esta", "ese", "esa",
+    "de", "del", "en", "sobre", "para", "por", "con", "resume", "resumir",
+    "explica", "explicar", "revisa", "revisar", "lee", "leer", "analiza",
+    "analizar", "muestra", "mostrar", "consulta", "consultar",
+})
+_BUILD_NOUN_AFTER_RE = re.compile(
+    r"^(?:failures?|errors?|logs?|outputs?|status(?:es)?|steps?|scripts?|"
+    r"systems?|tools?|pipelines?|configs?|configurations?|times?|durations?|"
+    r"artifacts?|caches?|dirs?|directories|folders?|targets?|matrix|matrices|"
+    r"jobs?|warnings?|issues?|reports?|files?|process(?:es)?|orders?|"
+    r"pass(?:es)?|numbers?|versions?|ids?|envs?|environments?|breakages?|"
+    r"breaks?|results?|checks?|commands?|flags?|options?|settings?|modes?|"
+    r"paths?|roots?|helpers?|rules?|specs?)\b",
+    re.IGNORECASE,
+)
+
 # Shell/execution asks mutate runtime state even without an edit verb.
 _RUN_CMD_RE = re.compile(
-    r"(?<!\w)(?:run|execute|start|launch|pytest|npm\s+test|make\s+test|"
-    r"run\s+the\s+tests?|"
+    r"(?<![\w./-])(?:execute|start|launch|"
     # Spanish run verbs.
-    r"ejecuta|corre|inicia|lanza)(?![\w-])",
+    r"ejecuta|ejecutar|corre|correr|inicia|iniciar|lanza|lanzar)"
+    r"(?![\w/-])(?!\.\w)",
+    re.IGNORECASE,
+)
+_RUN_TOKEN_RE = re.compile(r"(?<![\w./-])run(?![\w/-])(?!\.\w)", re.IGNORECASE)
+_RUN_TEST_CMD_RE = re.compile(
+    r"(?<![\w./-])(?:pytest|npm\s+test|make\s+test)(?![\w/-])(?!\.\w)",
+    re.IGNORECASE,
+)
+_RUN_NOUN_BEFORE = frozenset({
+    "the", "a", "an", "this", "that", "my", "our", "your", "its", "each",
+    "every", "one", "two", "last", "latest", "previous", "prior", "next",
+    "first", "second", "third", "final", "dry", "test", "smoke", "long",
+    "short", "failed", "failing", "cancelled", "canceled", "single", "full",
+    "initial", "warm", "cold", "concurrent", "parallel", "background",
+    "overnight", "scheduled", "summarize", "explain", "describe", "review",
+    "inspect", "read", "check", "list", "show", "diagnose", "investigate",
+    "analyze", "analyse", "about", "during", "after", "before", "from",
+    "for", "of",
+    # Spanish noun/inquiry modifiers before `run`.
+    "el", "la", "los", "las", "un", "una", "este", "esta", "ese", "esa",
+    "de", "del", "en", "sobre", "para", "por", "con", "resume", "resumir",
+    "explica", "explicar", "revisa", "revisar", "lee", "leer", "analiza",
+    "analizar", "muestra", "mostrar", "consulta", "consultar",
+})
+_RUN_INQUIRY_BEFORE_RE = re.compile(
+    r"(?:where|when|while|before|after|if|whether|how|why|that|which|"
+    r"what\s+happens\s+when)\s+(?:we|you|they|it|i|one|pedacito|"
+    r"the\s+\w+)\s*$",
+    re.IGNORECASE,
+)
+_RUN_NOUN_AFTER_RE = re.compile(
+    r"^(?:logs?|locks?|ids?|histor(?:y|ies)|status(?:es)?|summar(?:y|ies)|"
+    r"reports?|outputs?|times?|durations?|counts?|loops?|modes?|configs?|"
+    r"configurations?|budgets?|deadlines?|records?|metrics?|results?|files?|"
+    r"dirs?|directories|folders?|steps?|states?|events?|queues?|through|"
+    r"into|across|against|without|"
+    r"on\s+(?:windows|linux|macos|arm64|x86|cpu|gpu|offline|local|mobile))\b",
+    re.IGNORECASE,
+)
+_TEST_CMD_NOUN_BEFORE = frozenset({
+    "summarize", "explain", "describe", "review", "inspect", "read", "check",
+    "list", "show", "diagnose", "investigate", "analyze", "analyse", "about",
+    "for", "of", "from", "in", "why", "on",
+    "de", "del", "en", "sobre", "para", "por", "resume", "resumir",
+    "explica", "explicar", "revisa", "revisar", "lee", "leer", "analiza",
+    "analizar", "muestra", "mostrar",
+})
+_TEST_CMD_NOUN_AFTER_RE = re.compile(
+    r"^(?:failures?|errors?|output|logs?|results?|summar(?:y|ies)|reports?|"
+    r"warnings?|configs?|fixtures?|flags?|options?)\b",
+    re.IGNORECASE,
+)
+_START_NOUN_BEFORE = frozenset({"the", "a", "an", "at", "from"})
+_START_NOUN_AFTER_RE = re.compile(
+    r"^(?:time|line|date|page|menu|screen|position|index)\b",
     re.IGNORECASE,
 )
 _NEGATED_RE = re.compile(
@@ -201,9 +333,34 @@ _CONCRETE_FILE_RE = re.compile(
 )
 # Explicit multi-step / architecture phrasing.
 _MULTI_STEP_RE = re.compile(
-    r"(?<!\w)(?:multi[-\s]?step|multi[-\s]?file|across\s+(?:several|multiple|"
-    r"many)\s+(?:files|modules)|(?:several|multiple|many)\s+(?:files|"
-    r"modules)|step\s+by\s+step|from\s+scratch|end[-\s]to[-\s]end)(?![\w-])",
+    r"(?<!\w)(?:multi[-\s]?step|multi[-\s]?file|multi[-\s]?stage|"
+    r"multi[-\s]?phase|across\s+(?:several|multiple|many)\s+"
+    r"(?:files|modules)|(?:several|multiple|many)\s+(?:files|modules)|"
+    r"(?:in|by|across)\s+(?:stages|phases)|"
+    r"step\s+by\s+step|from\s+scratch|end[-\s]to[-\s]end|"
+    r"(?:whole|entire)\s+(?:project|codebase|repo|repository)|"
+    # Spanish multi-step / multi-stage / whole-project phrasing.
+    r"multietapa|multifase|(?:en|por)\s+(?:etapas|fases)|paso\s+a\s+paso|"
+    r"desde\s+cero|(?:varios|m[uú]ltiples)\s+(?:archivos|ficheros|m[oó]dulos)|"
+    r"todo\s+el\s+(?:proyecto|c[oó]digo|repositorio))(?![\w-])",
+    re.IGNORECASE,
+)
+_DELEGATION_DIRECTIVE_RE = re.compile(
+    r"(?<!\w)(?:(?:have|let|make)\s+.{1,80}?\b(?:orchestrate|delegate)\b|"
+    r"(?:^|[.;:!?\n]\s*)(?:please\s+)?(?:orchestrate|delegate)\b|"
+    r"haz\s+que\s+.{1,80}?\b(?:orqueste|delegue)\b|"
+    r"(?:^|[.;:!?\n]\s*)(?:por\s+favor[,\s]+)?(?:orquesta|orquestar|"
+    r"delega|delegar)\b)(?![\w/-])",
+    re.IGNORECASE,
+)
+_DELEGATION_SIGNAL_RE = re.compile(
+    r"(?<!\w)(?:orchestrate|orchestrating|delegate|delegating|"
+    r"sub[-\s]?agents?|orquesta(?:r|ndo)?|orqueste|delega(?:r|ndo)?|"
+    r"delegue|subagentes?)(?![\w-])",
+    re.IGNORECASE,
+)
+_ROADMAP_OUTLINE_RE = re.compile(
+    r"(?<!\w)(?:roadmap|outline|proposal|hoja\s+de\s+ruta)(?![\w-])",
     re.IGNORECASE,
 )
 _ARCHITECTURE_RE = re.compile(
@@ -271,6 +428,77 @@ def _leading_clause_end(low: str) -> int:
     return match.start() if match else len(low)
 
 
+def _polite_tail(low: str) -> str:
+    match = _POLITE_REQUEST_PREFIX_RE.match(low)
+    return low[match.end():].strip() if match else ""
+
+
+def _is_polite_edit_or_run(low: str) -> bool:
+    tail = _polite_tail(low)
+    if not tail or _BUILD_CAPABILITY_QUESTION_RE.match(tail):
+        return False
+    return bool(_IMPERATIVE_EDIT_RE.match(tail)
+                or _POLITE_RUN_TARGET_RE.match(tail))
+
+
+def _last_word(text: str) -> str:
+    m = re.search(r"([a-z0-9_'-]+)\s*$", text, re.IGNORECASE)
+    return m.group(1).lower() if m else ""
+
+
+def _has_edit_directive(low: str) -> bool:
+    if _EDIT_CMD_RE.search(low):
+        return True
+    if (_CONTEXTUAL_HANDLE_RE.search(low)
+            or _CONTEXTUAL_STYLE_RE.search(low)
+            or _CONTEXTUAL_SUPPORT_RE.search(low)
+            or _DELEGATION_DIRECTIVE_RE.search(low)):
+        return True
+    for m in _BUILD_TOKEN_RE.finditer(low):
+        before = low[:m.start()].rstrip()
+        after = low[m.end():].lstrip()
+        if _last_word(before) in _BUILD_NOUN_BEFORE:
+            continue
+        if _BUILD_NOUN_AFTER_RE.match(after):
+            continue
+        if re.match(r"^(?:this|it|that)\s+(?:on|in|for|under|with|without)\b",
+                    after, re.IGNORECASE):
+            continue
+        return True
+    return False
+
+
+def _has_run_directive(low: str) -> bool:
+    for m in _RUN_CMD_RE.finditer(low):
+        word = m.group(0).lower()
+        if word in ("start", "launch"):
+            before = low[:m.start()].rstrip()
+            after = low[m.end():].lstrip()
+            if (_last_word(before) in _START_NOUN_BEFORE
+                    or _START_NOUN_AFTER_RE.match(after)):
+                continue
+        return True
+    for m in _RUN_TOKEN_RE.finditer(low):
+        before = low[:m.start()].rstrip()
+        after = low[m.end():].lstrip()
+        if _last_word(before) in _RUN_NOUN_BEFORE:
+            continue
+        if _RUN_INQUIRY_BEFORE_RE.search(before):
+            continue
+        if _RUN_NOUN_AFTER_RE.match(after):
+            continue
+        return True
+    for m in _RUN_TEST_CMD_RE.finditer(low):
+        before = low[:m.start()].rstrip()
+        after = low[m.end():].lstrip()
+        if _last_word(before) in _TEST_CMD_NOUN_BEFORE:
+            continue
+        if _TEST_CMD_NOUN_AFTER_RE.match(after):
+            continue
+        return True
+    return False
+
+
 def _dominant_imperative(low: str) -> bool:
     """A concrete leading edit/run command is the prompt's primary directive.
 
@@ -280,9 +508,13 @@ def _dominant_imperative(low: str) -> bool:
     ``ask`` (U-01). A leading imperative whose own clause is negated ("Update
     nothing; just explain the config") is NOT dominant.
     """
+    head = low
     if not (_IMPERATIVE_EDIT_RE.match(low) or _IMPERATIVE_RUN_RE.match(low)):
-        return False
-    clause = low[:_leading_clause_end(low)]
+        tail = _polite_tail(low)
+        if not tail or not _is_polite_edit_or_run(low):
+            return False
+        head = tail
+    clause = head[:_leading_clause_end(head)]
     return not (_NEGATED_RE.search(clause)
                 or _LEADING_NEGATION_RE.search(clause))
 
@@ -494,8 +726,8 @@ def _question_only(low: str) -> bool:
     dominant = _dominant_imperative(low)
     clause_end = _leading_clause_end(low)
     hyp = _HYPOTHETICAL_RE.search(window)
-    if hyp and not (
-        dominant and (
+    if (hyp or _HOW_TO_LEAD_RE.match(window)) and not (
+        dominant and hyp and (
             hyp.start() >= clause_end
             or (hyp.start() > 0
                 and not low.rstrip().endswith("?")
@@ -504,13 +736,16 @@ def _question_only(low: str) -> bool:
     ):
         return True
     # A prompt that ends in "?" and does not START with an imperative
-    # edit/run command — or is a question-form planning request — is a
-    # question, never a silent mutation or plan write. On long prompts a
-    # trailing "?" alone is not evidence (the leading window decides).
+    # edit/run command or a polite edit/run request — or is a question-form
+    # planning request — is a question, never a silent mutation or plan write.
+    # On long prompts a trailing "?" alone is not evidence (the leading window
+    # decides).
     if not long_prompt and low.rstrip().endswith("?"):
         if _PLAN_RE.search(low):
             return True
-        if not (_IMPERATIVE_EDIT_RE.match(low) or _IMPERATIVE_RUN_RE.match(low)):
+        if not (_IMPERATIVE_EDIT_RE.match(low)
+                or _IMPERATIVE_RUN_RE.match(low)
+                or _is_polite_edit_or_run(low)):
             return True
     could = _COULD_WE_RE.search(window)
     if could and not _could_we_with_imperative(window):
@@ -563,7 +798,10 @@ def _complex_scaffold(prompt: str) -> bool:
 
 def _apply_semantic_route(semantic_route: str, *, has_mutation: bool,
                           strictness: str, text: str, low: str,
-                          concrete_edit: bool = False) -> tuple[str, bool]:
+                          concrete_edit: bool = False,
+                          has_edit: bool | None = None,
+                          strong_multi: bool | None = None,
+                          has_delegation: bool = False) -> tuple[str, bool]:
     """Map a confident semantic chat route onto a safe resolved route.
 
     Returns ``(resolved_route, adjusted)``. ``adjusted`` is True when a safety
@@ -576,6 +814,8 @@ def _apply_semantic_route(semantic_route: str, *, has_mutation: bool,
     * B-28: a clear non-interrogative imperative edit directive naming a
       concrete edit target is never downgraded to ``ask`` by an advisory
       semantic ``ask``/``how`` prediction.
+    * Explicit multi-stage refactor / orchestration-delegation prompts promote
+      to ``auto`` (never downgraded to ``ask``/``plan``/``task``).
     * The ``<=14b`` deterministic band never promotes an ambiguous prompt to
       ``auto`` without explicit multi-file/architecture intent.
     * A confident ``task``/``auto`` is NOT demoted to ``ask`` merely because the
@@ -590,16 +830,24 @@ def _apply_semantic_route(semantic_route: str, *, has_mutation: bool,
     """
     route = semantic_route
     adjusted = False
+    edit_flag = _has_edit_directive(low) if has_edit is None else has_edit
+    multi_flag = (
+        (_complex_scaffold(text) or bool(_MULTI_STEP_RE.search(low))
+         or has_delegation)
+        if strong_multi is None else strong_multi
+    )
     if route == "how":
         route, adjusted = "ask", True
-    if route == "ask" and concrete_edit:
+    if (route in ("ask", "task", "plan")
+            and multi_flag and has_delegation and has_mutation
+            and not _ROADMAP_OUTLINE_RE.search(low)):
+        route, adjusted = "auto", True
+    elif route == "ask" and concrete_edit:
         route, adjusted = "task", True
     if route == "auto" and strictness == "deterministic":
-        strong_multi = _complex_scaffold(text) or bool(_MULTI_STEP_RE.search(low))
-        architecture = strong_multi or (
-            bool(_EDIT_CMD_RE.search(low))
-            and len(set(_ARCHITECTURE_RE.findall(low))) >= 2)
-        if not (strong_multi or architecture):
+        architecture = multi_flag or (
+            edit_flag and len(set(_ARCHITECTURE_RE.findall(low))) >= 2)
+        if not (multi_flag or architecture):
             route, adjusted = ("task" if has_mutation else "ask"), True
     if route not in RESOLVED_ROUTES:
         route, adjusted = "ask", True
@@ -718,6 +966,7 @@ def _resolve_intent(
     strictness = str(getattr(profile, "routing_strictness", "deterministic")
                      or "deterministic")
 
+    text = " ".join(str(prompt or "").split())
     if pinned != "auto-route":
         return _decision(
             pinned_mode=pinned,
@@ -728,9 +977,9 @@ def _resolve_intent(
             reason=f"explicit {pinned} mode",
             previous_route=previous_route,
             router_backend="deterministic",
+            prompt=text,
         )
 
-    text = " ".join(str(prompt or "").split())
     if not text:
         return _decision(
             pinned_mode=pinned,
@@ -832,12 +1081,21 @@ def _resolve_intent(
 
     files = _mentions_files(text)
     has_concrete_file = bool(files) or bool(_CONCRETE_FILE_RE.search(low))
-    has_edit = bool(_EDIT_CMD_RE.search(low))
-    has_run = bool(_RUN_CMD_RE.search(low))
-    has_mutation = has_edit or has_run or has_concrete_file
+    has_edit = _has_edit_directive(guard_low)
+    has_run = _has_run_directive(guard_low)
+    has_delegation = bool(
+        _DELEGATION_DIRECTIVE_RE.search(guard_low)
+        or (has_edit and _DELEGATION_SIGNAL_RE.search(guard_low))
+    )
+    has_mutation = has_edit or has_run
     concrete_edit = bool(
         (has_edit and has_concrete_file)
         or (_dominant_imperative(guard_low) and (has_edit or has_concrete_file))
+    )
+    strong_multi = (
+        _complex_scaffold(text)
+        or bool(_MULTI_STEP_RE.search(guard_low))
+        or has_delegation
     )
 
     # Optional CPU semantic router (advisory, Tier 2). Consulted only after the
@@ -852,7 +1110,9 @@ def _resolve_intent(
     if semantic_route is not None:
         resolved, adjusted = _apply_semantic_route(
             semantic_route, has_mutation=has_mutation, strictness=strictness,
-            text=text, low=low, concrete_edit=concrete_edit)
+            text=text, low=guard_low, concrete_edit=concrete_edit,
+            has_edit=has_edit, strong_multi=strong_multi,
+            has_delegation=has_delegation)
         confidence = float(telemetry["router_confidence"] or 0.0)
         reason = f"semantic router route '{semantic_route}'"
         if adjusted:
@@ -904,9 +1164,8 @@ def _resolve_intent(
     # 4. Deterministic Task-vs-Auto suitability (zero LLM calls).
     verdict = _planner_verdict(text, root)
     single_pass = bool(verdict.get("mismatch"))
-    strong_multi = _complex_scaffold(text) or bool(_MULTI_STEP_RE.search(low))
     architecture = strong_multi or (
-        has_edit and len(set(_ARCHITECTURE_RE.findall(low))) >= 2)
+        has_edit and len(set(_ARCHITECTURE_RE.findall(guard_low))) >= 2)
 
     if strictness == "deterministic":
         if strong_multi:
@@ -923,7 +1182,7 @@ def _resolve_intent(
         )
 
     if strictness == "hybrid":
-        if architecture and not single_pass:
+        if strong_multi or (architecture and not single_pass):
             return _fallback_decision(
                 resolved_route="auto",
                 confidence=0.82,
