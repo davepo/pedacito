@@ -566,3 +566,148 @@ def test_retry_policy_bounded_backoff_unclamped_server_delay():
     assert policy.retry_delay(1, "3600") == 3600.0    # raw, unclamped
     assert policy.retry_delay(1, None, rng=_ZeroRng()) == 2.0
     assert policy.retry_delay(10, None, rng=_ZeroRng()) == 120.0  # capped
+
+
+# =============================================================================
+# 8. Gate G regression: 0-token drop retry, SSE StreamError after partial
+#    output, and the finite attempt cap on repeated long cooldowns
+# =============================================================================
+
+
+def _drop_error() -> LLMError:
+    """A 0-token mid-stream drop: retryable, nothing committed, not hard quota."""
+    err = LLMError("The connection dropped mid-reply (ChunkedEncodingError).")
+    err.retryable = True
+    err.tokens_committed = False
+    err.hard_quota = False
+    return err
+
+
+def test_zero_token_drop_retries_then_recovers(monkeypatch):
+    monkeypatch.setattr("pedacito.llm.time.sleep", lambda s: None)
+    monkeypatch.setattr("pedacito.llm.random.uniform", lambda a, b: 0.0)
+    cfg = _cfg(base_url="https://api.openai.com/v1", provider="openai",
+               api_key="sk-test")
+    client = LLMClient(cfg)
+    calls = []
+
+    def _once(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise _drop_error()
+        return "ok after drop"
+
+    out = client._execute_with_retry(_once)
+    assert out == "ok after drop"
+    assert len(calls) == 2               # retried cleanly, recovered on attempt 2
+
+
+def test_zero_token_drop_respects_finite_attempt_budget(monkeypatch):
+    monkeypatch.setattr("pedacito.llm.time.sleep", lambda s: None)
+    monkeypatch.setattr("pedacito.llm.random.uniform", lambda a, b: 0.0)
+    cfg = _cfg(base_url="https://api.openai.com/v1", provider="openai",
+               api_key="sk-test")
+    client = LLMClient(cfg)
+    calls = []
+
+    def _drop(*a, **k):
+        calls.append(1)
+        raise _drop_error()
+
+    with pytest.raises(LLMError):
+        client._execute_with_retry(_drop)
+    # 1 initial attempt + _MAX_RATE_LIMIT_RETRIES retries, never unbounded.
+    assert len(calls) == 6
+
+
+def test_zero_token_drop_after_output_fails_fast_zero_retries(monkeypatch):
+    monkeypatch.setattr("pedacito.llm.time.sleep", lambda s: None)
+    monkeypatch.setattr("pedacito.llm.random.uniform", lambda a, b: 0.0)
+    cfg = _cfg(base_url="https://api.openai.com/v1", provider="openai",
+               api_key="sk-test")
+    client = LLMClient(cfg)
+    calls = []
+
+    def _partial(*a, **k):
+        calls.append(1)
+        err = LLMError("connection dropped after partial output")
+        err.retryable = True
+        err.tokens_committed = True
+        err.hard_quota = False
+        raise err
+
+    with pytest.raises(LLMError):
+        client._execute_with_retry(_partial)
+    assert len(calls) == 1               # tokens_committed=True never retries
+
+
+def test_anthropic_stream_error_after_partial_output_never_retries(
+        fault_server, monkeypatch):
+    monkeypatch.setattr("pedacito.llm.time.sleep", lambda s: None)
+    monkeypatch.setattr("pedacito.llm.random.uniform", lambda a, b: 0.0)
+    fault_server.plan = [
+        {"kind": "sse_ok", "chunks": [
+            'event: content_block_delta\ndata: {"type":"content_block_delta",'
+            '"index":0,"delta":{"type":"text_delta","text":"Partial answer"}}\n\n',
+            'event: error\ndata: {"type":"error","error":'
+            '{"type":"overloaded_error","message":"overloaded"}}\n\n',
+        ]},
+        {"kind": "http", "status": 200, "body": _ok_body("SHOULD NOT BE SENT")},
+    ]
+    cfg = _cfg(base_url=f"http://127.0.0.1:{fault_server.server_address[1]}/v1",
+               provider="anthropic", api_key="sk-test")
+    client = LLMClient(cfg)
+    client.echo_stream = False
+    with pytest.raises(LLMError) as exc:
+        client.chat([{"role": "user", "content": "hi"}], 50, stream=True)
+    assert getattr(exc.value, "tokens_committed", None) is True
+    assert getattr(exc.value, "retryable", None) is False
+    assert client.stream_tokens_committed is True
+    assert client.partial_text == "Partial answer"
+    assert fault_server.calls == 1        # never retried / re-emitted
+
+
+def test_responses_stream_error_after_partial_output_never_retries(
+        fault_server, monkeypatch):
+    monkeypatch.setattr("pedacito.llm.time.sleep", lambda s: None)
+    monkeypatch.setattr("pedacito.llm.random.uniform", lambda a, b: 0.0)
+    fault_server.plan = [
+        {"kind": "sse_ok", "chunks": [
+            'data: {"type":"response.output_text.delta","delta":"Partial resp"}\n\n',
+            'data: {"type":"error","error":'
+            '{"code":"rate_limit_exceeded","message":"slow"}}\n\n',
+        ]},
+        {"kind": "http", "status": 200, "body": _ok_body("SHOULD NOT BE SENT")},
+    ]
+    cfg = _cfg(base_url=f"http://127.0.0.1:{fault_server.server_address[1]}/v1",
+               provider="openai-responses", api_key="sk-test",
+               openai_responses=True)
+    client = LLMClient(cfg)
+    client.echo_stream = False
+    with pytest.raises(LLMError) as exc:
+        client.chat([{"role": "user", "content": "hi"}], 50, stream=True)
+    assert getattr(exc.value, "tokens_committed", None) is True
+    assert getattr(exc.value, "retryable", None) is False
+    assert client.stream_tokens_committed is True
+    assert fault_server.calls == 1        # never retried / re-emitted
+
+
+def test_repeated_long_429_respects_finite_attempt_cap(fake_clock, monkeypatch):
+    calls = []
+
+    def post(url, **kw):
+        calls.append(1)
+        return _FakeResp(
+            429,
+            text='{"error": {"message": "slow", "code": "rate_limit_exceeded"}}',
+            headers={"Retry-After": "300"})
+
+    monkeypatch.setattr("pedacito.llm.requests.post", post)
+    monkeypatch.setattr("pedacito.llm.random.uniform", lambda a, b: 0.0)
+    cfg = _cfg(base_url="https://api.openai.com/v1", provider="openai",
+               api_key="sk-test", auto_resume_rate_limits=True)
+    cfg._run_budget = RunBudget(deadline_monotonic=100000.0)
+    with pytest.raises(RateLimitPausedError):
+        LLMClient(cfg).chat([{"role": "user", "content": "hi"}], 10)
+    # Finite cap: 1 initial attempt + _MAX_RATE_LIMIT_RETRIES, never unbounded.
+    assert len(calls) == 6

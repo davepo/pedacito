@@ -1282,6 +1282,7 @@ class LLMClient(
         announced = False
         attempt = 0
         rate_waits = 0
+        drop_waits = 0
         # Wait out a sibling's active cooldown ONCE, before the first send. A
         # retry after THIS worker's own 429 already slept through its inline
         # wait, so re-joining the shared slot here would double-wait.
@@ -1311,6 +1312,18 @@ class LLMClient(
                         credential_id=cred_id, hard_quota=hard_quota)
                     auto_resume = bool(getattr(
                         self.cfg, "auto_resume_rate_limits", False))
+                    # Finite attempt cap FIRST: repeated long cooldowns must
+                    # never loop unboundedly past _MAX_RATE_LIMIT_RETRIES, even
+                    # with auto_resume and a large wall-clock deadline.
+                    if rate_waits > _MAX_RATE_LIMIT_RETRIES:
+                        if auto_resume:
+                            raise self._rate_limit_paused(
+                                e, provider, cred_id, reset_at, retry_after_s,
+                                hard_quota)
+                        raise LLMError(
+                            f"The server kept rate-limiting requests "
+                            f"({_MAX_RATE_LIMIT_RETRIES} retries). Last "
+                            f"response: {e}") from e
                     if retry_after_s > _MAX_INLINE_RATE_WAIT:
                         if auto_resume and self._in_place_wait_authorized(
                                 retry_after_s):
@@ -1331,6 +1344,25 @@ class LLMClient(
                                     remaining_s=max(0.0, reset_at - time.time()))
                             self._wait_until(reset_at, cancel_event=cancel_event,
                                              emit=_countdown)
+                            self._emit_event("rate_limit_resume",
+                                             provider=provider,
+                                             credential_id=cred_id)
+                            continue
+                        # A surface-provided pause hook owns the in-place
+                        # resume (the daemon parks the session, journals the
+                        # pause and waits for its cooldown watcher). Keeping the
+                        # long wait INSIDE the pending call means the caller's
+                        # runner is never re-run from the top (no edit replay).
+                        pause_hook = getattr(
+                            self.cfg, "_rate_limit_pause_hook", None)
+                        if auto_resume and callable(pause_hook):
+                            if is_429:
+                                _cooldowns.register(provider, cred_id, reset_at)
+                            if not pause_hook(provider, cred_id, reset_at,
+                                              retry_after_s, hard_quota):
+                                raise RunCancelledError(
+                                    "Stopped by user during the rate-limit "
+                                    "wait.")
                             continue
                         # Pause: hand the cooldown back to the surface. It owns
                         # the cross-surface resume, so no in-process registry
@@ -1342,15 +1374,6 @@ class LLMClient(
                     # the inline retry.
                     if is_429:
                         _cooldowns.register(provider, cred_id, reset_at)
-                    if rate_waits > _MAX_RATE_LIMIT_RETRIES:
-                        if auto_resume:
-                            raise self._rate_limit_paused(
-                                e, provider, cred_id, reset_at, retry_after_s,
-                                hard_quota)
-                        raise LLMError(
-                            f"The server kept rate-limiting requests "
-                            f"({_MAX_RATE_LIMIT_RETRIES} retries). Last "
-                            f"response: {e}") from e
                     wait = retry_after_s
                     wait += random.uniform(0, 0.25 * max(wait, 1.0))
                     print(f"[rate limited by the server; waiting {wait:.0f}s "
@@ -1380,6 +1403,25 @@ class LLMClient(
                                        cancel_event=cancel_event)
                 delay = min(delay * 1.6, 10.0)
                 continue
+            except LLMError as e:
+                # A 0-token mid-stream connection drop is retryable: retry the
+                # SAME request within the finite attempt budget. Partial output
+                # (tokens_committed=True) and hard-quota/auth failures fail
+                # fast with zero retries.
+                if (getattr(e, "retryable", False)
+                        and not getattr(e, "tokens_committed", False)
+                        and not getattr(e, "hard_quota", False)):
+                    if drop_waits >= _MAX_RATE_LIMIT_RETRIES:
+                        raise
+                    drop_waits += 1
+                    print(f"[connection dropped before any output; retrying "
+                          f"({drop_waits}/{_MAX_RATE_LIMIT_RETRIES})]",
+                          file=sys.stderr)
+                    self._sleep_cancelable(delay + random.uniform(0, 0.5),
+                                           cancel_event=cancel_event)
+                    delay = min(delay * 1.6, 10.0)
+                    continue
+                raise
 
     def chat(self, messages: list[dict], max_tokens: int, schema: dict | None = None,
              stream: bool | None = None, disable_thinking: bool | None = None,

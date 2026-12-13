@@ -1579,6 +1579,10 @@ class DaemonServer:
                     pass
                 with self._lock:
                     if ws.state == "idle" and not self._cooldown_stop.is_set():
+                        if ws.ctx.cancel_event.is_set():
+                            # Cancelled while the resume was being journaled:
+                            # never wake or respawn a cancelled task.
+                            continue
                         if ws._rate_limit_worker_parked:
                             # In-place resume: wake the parked worker. Never
                             # re-dispatch the whole task.
@@ -1682,20 +1686,29 @@ class DaemonServer:
                     ws._rate_limit_worker_parked = False
                 return False
             if ws._rate_limit_resume.wait(timeout=0.25):
+                ws._rate_limit_resume.clear()
+                if ctx.cancel_event.is_set():
+                    # Cancelled in the same slice the resume was signalled:
+                    # never retry a cancelled task.
+                    with self._lock:
+                        ws._rate_limit_worker_parked = False
+                    return False
                 with self._lock:
                     ws._rate_limit_worker_parked = False
-                ws._rate_limit_resume.clear()
                 return True
 
     def _park_for_rate_limit(self, ws: WorkspaceSession, exc: RateLimitPausedError,
-                             task: str, apply_: bool) -> bool:
+                             task: str, apply_: bool,
+                             parked_worker: bool = False) -> bool:
         """Record a rate-limit pause and report whether to auto-resume in-place.
 
         W041: stores the pause metadata + journal WAL, clears run-scoped
-        permission grants (W074), and marks the session parked. Returns True
-        when auto_resume is on (the worker waits in-place and retries the
-        pending call), False otherwise (the session stays parked for a manual
-        re-run -- never a top-level replay via `_spawn_prompt`)."""
+        permission grants (W074), and marks the session parked. ``parked_worker``
+        is True when the caller (the in-place pause hook) will wait on
+        ``_rate_limit_resume`` inside the pending LLM call; False when the
+        worker is parking-and-stopping (``_prompt_worker``'s exception handler),
+        so the cooldown watcher never re-dispatches a live task that already
+        surfaced ``RateLimitPausedError``. Returns the auto_resume opt-in."""
         ws.error = str(exc)
         ws.rate_limit_provider = exc.provider
         ws.rate_limit_reset_at = exc.reset_at or (time.time() + exc.retry_after_s)
@@ -1727,9 +1740,42 @@ class DaemonServer:
             pass
         with self._lock:
             ws.state = "paused_rate_limit"
-            ws._rate_limit_worker_parked = bool(ws.auto_resume_rate_limits)
+            ws._rate_limit_worker_parked = bool(parked_worker)
             ws._rate_limit_resume.clear()
         return ws.auto_resume_rate_limits
+
+    def _make_rate_limit_pause_hook(self, ws: WorkspaceSession, ctx: Any,
+                                    task: str, apply_: bool) -> Callable[..., bool]:
+        """Return the in-place pause hook the LLM client calls when a long
+        cooldown cannot be waited out against a wall-clock budget (W041).
+
+        The hook parks the session (state, journal WAL, W074 grant clear) and
+        waits for ``_cooldown_watch`` to signal ``_rate_limit_resume``, all
+        INSIDE the pending LLM call, so ``_execute_with_retry`` retries only
+        that HTTP request and the top-level ``self._runner`` is never re-run.
+        Returns True when resumed, False when cancelled during the wakeup."""
+        def hook(provider: str, cred_id: str, reset_at: float,
+                 retry_after_s: float, hard_quota: bool) -> bool:
+            exc = RateLimitPausedError(
+                f"Rate limit cooldown is {retry_after_s:.0f}s; task paused for "
+                "automatic resume.",
+                provider=provider, retry_after_s=retry_after_s,
+                reset_at=reset_at)
+            exc.credential_id = str(cred_id or "")
+            exc.hard_quota = bool(hard_quota)
+            self._park_for_rate_limit(ws, exc, task, apply_,
+                                      parked_worker=True)
+            if not self._wait_rate_limit_resume(ws, ctx):
+                # Cancelled during the wakeup race: park cleanly and abort.
+                ws.error = "cancelled during the rate-limit wait"
+                with self._lock:
+                    ws.state = "idle"
+                ws.progress = {"phase": "cancelled", "step": 0, "max_steps": 0}
+                return False
+            with self._lock:
+                ws.state = "running"
+            return True
+        return hook
 
     def _prompt_worker(self, session_id: str, task: str,
                        apply_: bool, pinned: list[str] | None = None) -> None:
@@ -1755,50 +1801,27 @@ class DaemonServer:
             if bus is not None:
                 bus.emit("prompt_started", task=task[:4000], apply=bool(apply_),
                          pinned=list(pins))
-            # W041: run the runner inside a retry boundary so a rate-limit pause
-            # resumes IN-PLACE -- this same worker retries the pending call --
-            # instead of re-dispatching the whole top-level task via _spawn_prompt.
-            while True:
-                try:
-                    with use_session(ctx):
-                        if self._runner is not None:
-                            try:
-                                result = self._runner(ctx, task, apply_, pins)
-                            except TypeError:
-                                try:
-                                    result = self._runner(ctx, task, apply_)
-                                except TypeError:
-                                    result = self._runner(ctx, task)
-                        else:
-                            result = None
-                    break
-                except RateLimitPausedError as exc:
-                    auto_resume = self._park_for_rate_limit(ws, exc, task, apply_)
-                    if not auto_resume:
-                        # auto_resume off (or hard quota / budget): the session
-                        # stays parked for a manual re-run -- never replayed.
-                        ws.progress = {"phase": "paused", "step": 0, "max_steps": 0}
-                        if bus is not None:
-                            bus.emit("prompt_error", ok=False,
-                                     error=ws.error[:1000])
-                        return
-                    if self._wait_rate_limit_resume(ws, ctx):
-                        # W074: run-scoped grants were cleared when the pause was
-                        # recorded; this retry re-requests them against the
-                        # current policy (an admin revocation is never revived).
-                        with self._lock:
-                            ws.state = "running"
-                        continue
-                    # Cancelled during the wakeup race: zero further requests.
-                    # Clear the paused state so the cooldown watcher never
-                    # re-dispatches a session whose worker already gave up.
-                    ws.error = "cancelled during the rate-limit wait"
-                    with self._lock:
-                        ws.state = "idle"
-                    ws.progress = {"phase": "cancelled", "step": 0, "max_steps": 0}
-                    if bus is not None:
-                        bus.emit("prompt_error", ok=False, error=ws.error[:1000])
-                    return
+            # W041: install the in-place pause hook so a long cooldown during
+            # the task's LLM calls parks + resumes INSIDE the pending call
+            # (_execute_with_retry), never re-running self._runner from the top
+            # (which would duplicate already-completed edits).
+            try:
+                cfg._rate_limit_pause_hook = self._make_rate_limit_pause_hook(
+                    ws, ctx, task, apply_)
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.debug("Could not install rate-limit pause hook: %s", exc)
+                pass
+            with use_session(ctx):
+                if self._runner is not None:
+                    try:
+                        result = self._runner(ctx, task, apply_, pins)
+                    except TypeError:
+                        try:
+                            result = self._runner(ctx, task, apply_)
+                        except TypeError:
+                            result = self._runner(ctx, task)
+                else:
+                    result = None
             reply = ""
             changed: list[str] = []
             tokens: dict = {"prompt": 0, "completion": 0, "total": 0}
@@ -1830,6 +1853,17 @@ class DaemonServer:
                 why = _exhausted_budget(ctx)
                 self._notify(ws, "budget" if why else "done", why or task)
             drained_cleanly = not ctx.cancel_event.is_set()
+        except RateLimitPausedError as exc:
+            # W041: park and STOP -- the in-place resume lives inside
+            # _execute_with_retry (5A). A pause surfacing here means
+            # auto_resume is off / hard quota / no pause hook, so NEVER re-run
+            # self._runner on an already-mutated task (no edit replay).
+            self._park_for_rate_limit(ws, exc, task, apply_,
+                                      parked_worker=False)
+            ws.progress = {"phase": "paused", "step": 0, "max_steps": 0}
+            if bus is not None:
+                bus.emit("prompt_error", ok=False, error=ws.error[:1000])
+            return
         except Exception as exc:
             ws.error = f"{type(exc).__name__}: {exc}"
             ws.state = "failed" if ws.background else "idle"
@@ -1844,6 +1878,11 @@ class DaemonServer:
                 cfg.__dict__.pop("_steer", None)
             except (AttributeError, TypeError, KeyError) as exc:
                 logger.debug("Could not clear steering config: %s", exc)
+                pass
+            try:
+                cfg.__dict__.pop("_rate_limit_pause_hook", None)
+            except (AttributeError, TypeError, KeyError) as exc:
+                logger.debug("Could not clear rate-limit pause hook: %s", exc)
                 pass
             # WP-9009: drop the finished worker from the live thread list so
             # `ws.workers` only ever holds in-flight threads (drain/stop join

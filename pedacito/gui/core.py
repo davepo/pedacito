@@ -2924,6 +2924,7 @@ class State:
             job.active = False
             job.done_event.set()
             self.llm_call = {}
+            self.rate_limit = None
             self.last_job_error = reason or "Stopped by user (worker detached)."
             self.last_job_done = False
             job.terminal_status = "cancelled"

@@ -4,8 +4,10 @@ from __future__ import annotations
 import time
 
 from ..diagnostics import _close, _hosted_sampling, _omit_hosted_temp
+from ..errors import LLMError, _Transient
 from ..routing import _api_key, _is_local_server
 from ..tokens import estimate_messages
+from .http import _classify_error
 
 
 class _OpenAIResponsesTransportMixin:
@@ -119,17 +121,18 @@ class _OpenAIResponsesTransportMixin:
                 with self._active_response_lock:
                     self._active_response = r
                 if self._response_is_sse(r):
-                    return self._run_native_stream_resilient(
-                        r,
-                        parse_stream_fn=transport_openai.parse_sse_stream,
-                        stream_cancelled_cls=transport_openai.StreamCancelled,
-                        stream_error_cls=transport_openai.StreamError,
-                        on_json_fallback=lambda d: self._consume_openai_responses_data(
-                            d, native=native, prompt_est=prompt_est, t0=t0),
-                        native=native, prompt_est=prompt_est, t0=t0,
-                        external_cancel=external_cancel, on_stream=on_stream,
-                        provider_name="OpenAI Responses", stream=False,
-                        on_parsed_extra=self._record_responses_state)
+                    return self._guard_native_stream(
+                        lambda: self._run_native_stream_resilient(
+                            r,
+                            parse_stream_fn=transport_openai.parse_sse_stream,
+                            stream_cancelled_cls=transport_openai.StreamCancelled,
+                            stream_error_cls=transport_openai.StreamError,
+                            on_json_fallback=lambda d: self._consume_openai_responses_data(
+                                d, native=native, prompt_est=prompt_est, t0=t0),
+                            native=native, prompt_est=prompt_est, t0=t0,
+                            external_cancel=external_cancel, on_stream=on_stream,
+                            provider_name="OpenAI Responses", stream=False,
+                            on_parsed_extra=self._record_responses_state))
                 data = r.json()
             finally:
                 with self._active_response_lock:
@@ -142,17 +145,38 @@ class _OpenAIResponsesTransportMixin:
         r = self._native_http_post(url, payload, headers, stream=True,
                                    auth_hint=auth_hint,
                                    trip_circuit=trip_circuit)
-        return self._run_native_stream_resilient(
-            r,
-            parse_stream_fn=transport_openai.parse_sse_stream,
-            stream_cancelled_cls=transport_openai.StreamCancelled,
-            stream_error_cls=transport_openai.StreamError,
-            on_json_fallback=lambda d: self._consume_openai_responses_data(
-                d, native=native, prompt_est=prompt_est, t0=t0),
-            native=native, prompt_est=prompt_est, t0=t0,
-            external_cancel=external_cancel, on_stream=on_stream,
-            provider_name="OpenAI Responses", stream=True,
-            on_parsed_extra=self._record_responses_state)
+        return self._guard_native_stream(
+            lambda: self._run_native_stream_resilient(
+                r,
+                parse_stream_fn=transport_openai.parse_sse_stream,
+                stream_cancelled_cls=transport_openai.StreamCancelled,
+                stream_error_cls=transport_openai.StreamError,
+                on_json_fallback=lambda d: self._consume_openai_responses_data(
+                    d, native=native, prompt_est=prompt_est, t0=t0),
+                native=native, prompt_est=prompt_est, t0=t0,
+                external_cancel=external_cancel, on_stream=on_stream,
+                provider_name="OpenAI Responses", stream=True,
+                on_parsed_extra=self._record_responses_state))
+
+    def _guard_native_stream(self, call):
+        """Run a ``_run_native_stream_resilient`` invocation and turn an SSE
+        rate-limit ``StreamError`` that arrived AFTER partial output into a
+        non-retryable ``LLMError``, so committed text/reasoning is never
+        re-emitted by ``_execute_with_retry`` (WP-9105 5A)."""
+        try:
+            return call()
+        except _Transient as e:
+            if getattr(e, "rate_limited", False) \
+                    and self.first_token_at is not None:
+                self.stream_tokens_committed = True
+                self.stream_truncated = True
+                raise _classify_error(
+                    LLMError(
+                        f"OpenAI Responses stream error after partial "
+                        f"output: {e}"),
+                    retryable=False, hard_quota=False,
+                    tokens_committed=True) from e
+            raise
 
     def _consume_openai_responses_data(self, data: dict, *, native: bool,
                                        prompt_est: int, t0: float) -> str:

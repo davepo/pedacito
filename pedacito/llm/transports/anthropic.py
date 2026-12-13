@@ -311,6 +311,24 @@ class _AnthropicTransportMixin:
                       "tool_calls": [], "finish_reason": "", "usage": {}}
         except transport_anthropic.StreamError as e:
             low = (e.err_type or "").lower()
+            committed = bool(out_parts or reasoning_parts or seen_tool[0])
+            if committed:
+                # Partial output (text/reasoning/tool deltas) was already
+                # emitted: raise non-retryable so the partial reply is NEVER
+                # retried or re-emitted by _execute_with_retry.
+                text = "".join(out_parts)
+                reasoning_text = "".join(reasoning_parts)
+                self.partial_text = text
+                self.stream_tokens_committed = True
+                self.stream_truncated = True
+                self.last_reasoning_chars = len(reasoning_text)
+                self.last_stream_content = text[-_STREAM_LIVE_BUFFER:]
+                self.last_stream_reasoning = reasoning_text[-_STREAM_LIVE_BUFFER:]
+                raise _classify_error(
+                    LLMError(
+                        f"Anthropic stream error after partial output: {e}"),
+                    retryable=False, hard_quota=False,
+                    tokens_committed=True) from e
             if "overload" in low or "rate_limit" in low:
                 raise _classify_error(
                     _Transient(f"Anthropic stream error: {e}",

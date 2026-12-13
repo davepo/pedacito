@@ -1074,6 +1074,14 @@ def stop_job(force: bool = False) -> bool:
     with STATE.lock:
         job = STATE.job
         if job is None or not job.active:
+            # WP-9105 5C: a parked/blocked job is no longer active, but Stop
+            # must still clear the visible rate-limit countdown card.
+            clear = getattr(STATE, "clear_rate_limit", None)
+            if callable(clear):
+                try:
+                    clear()
+                except Exception:
+                    pass
             return False
         if job.cancelled:
             cancelled_at = float(getattr(job, "cancelled_at", 0.0) or 0.0)
@@ -1544,6 +1552,16 @@ class _Feed:
                           f"{f.get('loaded', '?')} ({f.get('elapsed_s', 0)}s)")
         elif kind == "call":
             STATE.bus.publish("usage", usage=STATE.usage_snapshot())
+        elif kind == "rate_limit_resume":
+            # WP-9105 5C: the in-place cooldown finished and the call resumed;
+            # clear the card immediately (not only when the whole job ends).
+            clear = getattr(STATE, "clear_rate_limit", None)
+            if callable(clear):
+                try:
+                    clear()
+                except Exception:
+                    pass
+            STATE.bus.publish("rate_limit_resume")
         elif kind == "rate_limit":
             # Live in-place cooldown (5A): mirror the countdown into STATE so
             # /api/state & /api/snapshot carry the same card a reload would

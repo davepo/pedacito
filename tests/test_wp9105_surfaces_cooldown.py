@@ -18,8 +18,10 @@ CLI and daemon surfaces -- all offline, never a live hosted API call:
 from __future__ import annotations
 
 import io
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from pedacito import daemon, journal
 from pedacito.config.schema import Config
@@ -166,11 +168,16 @@ def _daemon(tmp_path, runner, auto_resume=True):
 
 def test_daemon_w041_resumes_in_place_without_spawn_prompt_replay(tmp_path):
     calls = []
+    resumed = []
 
     def runner(ctx, task, apply_):
         calls.append(1)
-        if len(calls) == 1:
-            raise _rl_err(reset_at=time.time() + 30.0)
+        hook = getattr(ctx.cfg, "_rate_limit_pause_hook", None)
+        assert hook is not None, "daemon must install the in-place pause hook"
+        # Simulate _execute_with_retry's long-cooldown branch: the hook parks
+        # the session and waits for the cooldown watcher, then the call resumes.
+        assert hook("openai", "cred-A", time.time() + 300.0, 300.0, False) is True
+        resumed.append(1)
         return {"reply": "resumed"}
 
     srv, ws, _root = _daemon(tmp_path, runner, auto_resume=True)
@@ -190,15 +197,102 @@ def test_daemon_w041_resumes_in_place_without_spawn_prompt_replay(tmp_path):
         assert ws.state == "paused_rate_limit"
         assert calls == [1]
 
-        # Expire the cooldown: the watcher must wake the parked worker in-place,
-        # never re-dispatch the whole task via _spawn_prompt.
+        # Expire the cooldown: the watcher wakes the parked worker in-place,
+        # never re-dispatching the whole task via _spawn_prompt.
         ws.rate_limit_reset_at = time.time() - 0.1
         deadline = time.monotonic() + 8
-        while time.monotonic() < deadline and len(calls) < 2:
+        while time.monotonic() < deadline and not resumed:
             time.sleep(0.05)
-        assert calls == [1, 1]            # resumed in-place by the same worker
-        assert spawn_calls == ["resume task"]   # zero _spawn_prompt replay
+        assert resumed, "the hook should resume in-place after the cooldown"
+        assert calls == [1]                 # runner never re-run from the top
+        assert spawn_calls == ["resume task"]  # zero _spawn_prompt replay
         assert journal.find_paused_tasks(_root) == []
+    finally:
+        srv.stop()
+
+
+def test_daemon_w041_parked_worker_stops_without_top_level_replay(tmp_path):
+    edits = []
+
+    def runner(ctx, task, apply_):
+        edits.append(1)
+        with (tmp_path / "file.txt").open("a", encoding="utf-8") as f:
+            f.write("edit\n")
+        raise _rl_err(reset_at=time.time() + 300.0)
+
+    srv, ws, _root = _daemon(tmp_path, runner, auto_resume=True)
+    try:
+        srv._spawn_prompt(ws, "edit then pause", False)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and ws.state != "paused_rate_limit":
+            time.sleep(0.05)
+        assert ws.state == "paused_rate_limit"
+        assert edits == [1]
+
+        # W041: the worker must park and STOP -- never sit in a while-True loop
+        # re-running self._runner from the top (which would duplicate edits).
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and ws.workers:
+            time.sleep(0.05)
+        assert ws.workers == []             # worker terminated (no top-level loop)
+        assert edits == [1]
+        assert (tmp_path / "file.txt").read_text(encoding="utf-8") == "edit\n"
+    finally:
+        srv.stop()
+
+
+class _ResumeThatCancels(threading.Event):
+    """A resume Event whose ``wait`` also sets the cancel event, modelling the
+    wakeup race: the resume signal and a user cancel land in the same slice."""
+
+    def __init__(self, cancel_event):
+        super().__init__()
+        self._cancel_event = cancel_event
+
+    def wait(self, timeout=None):
+        self._cancel_event.set()
+        return True
+
+
+def test_daemon_w041_cancel_wakeup_race_returns_false(tmp_path):
+    srv, ws, _root = _daemon(tmp_path, lambda *a: {}, auto_resume=True)
+    try:
+        ws._rate_limit_worker_parked = True
+        ws._rate_limit_resume = _ResumeThatCancels(ws.ctx.cancel_event)
+        # The resume event is signalled, but the user cancelled in the same
+        # slice: _wait_rate_limit_resume must return False (zero further calls).
+        assert srv._wait_rate_limit_resume(ws, ws.ctx) is False
+        assert ws._rate_limit_worker_parked is False
+    finally:
+        srv.stop()
+
+
+def test_daemon_w041_cooldown_watch_does_not_respawn_cancelled(tmp_path):
+    def runner(ctx, task, apply_):
+        raise _rl_err(reset_at=time.time() + 30.0)
+
+    srv, ws, _root = _daemon(tmp_path, runner, auto_resume=True)
+    spawn_calls = []
+    original_spawn = srv._spawn_prompt
+
+    def spy_spawn(w, task, apply_, pinned=None):
+        spawn_calls.append(task)
+        return original_spawn(w, task, apply_, pinned=pinned)
+
+    srv._spawn_prompt = spy_spawn
+    try:
+        srv._spawn_prompt(ws, "cancel me", False)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and ws.state != "paused_rate_limit":
+            time.sleep(0.05)
+        assert ws.state == "paused_rate_limit"
+
+        # Cancel, then expire the cooldown: the watcher must NOT respawn the
+        # cancelled task via _spawn_prompt.
+        ws.ctx.cancel("cancelled")
+        ws.rate_limit_reset_at = time.time() - 0.1
+        time.sleep(2.0)
+        assert spawn_calls == ["cancel me"]     # only the initial dispatch
     finally:
         srv.stop()
 
@@ -251,3 +345,67 @@ def test_daemon_w074_clears_run_grants_after_pause(tmp_path):
         assert ws.rate_limit_hard_quota is False
     finally:
         srv.stop()
+
+
+# --------------------------------------------------------------------------- #
+# GUI: STATE.rate_limit clears on in-place resume and on Stop of a blocked job
+# --------------------------------------------------------------------------- #
+
+def _gui_state(session_id):
+    from pedacito.gui import core
+
+    state = core.State(session_id=session_id, load_global_threads=False)
+    state.cfg = Config()
+    return state
+
+
+def test_gui_rate_limit_cleared_on_in_place_resume(monkeypatch):
+    from pedacito.gui import jobs
+
+    state = _gui_state("gui-5c-resume")
+    state.set_rate_limit({"provider": "openai", "reset_at": 123.0,
+                          "retry_after_s": 42.0, "auto_resume": True,
+                          "job_id": "j1", "credential_id": "cred-A",
+                          "hard_quota": False})
+    assert state.rate_limit is not None
+
+    class _Proxy:
+        def _resolve(self):
+            return state
+
+        def __getattr__(self, name):
+            return getattr(state, name)
+
+    monkeypatch.setattr(jobs, "STATE", _Proxy())
+    feed = jobs._Feed(SimpleNamespace(), SimpleNamespace(id="j1"))
+    # The in-place cooldown finished and the call resumed: the card clears now,
+    # not only when the whole job settles.
+    feed.event("rate_limit_resume", {"provider": "openai"})
+    assert state.rate_limit is None
+
+
+def test_gui_stop_job_clears_rate_limit_when_blocked(monkeypatch):
+    from pedacito.gui import core, jobs
+
+    state = _gui_state("gui-5c-stop")
+    job = core.Job(1, "task", "blocked title")
+    job.active = False
+    job.terminal_status = "blocked"
+    state.job = job
+    state.set_rate_limit({"provider": "openai", "reset_at": 123.0,
+                          "retry_after_s": 42.0, "auto_resume": True,
+                          "job_id": job.id, "credential_id": "cred-A",
+                          "hard_quota": False})
+    assert state.rate_limit is not None
+
+    class _Proxy:
+        def _resolve(self):
+            return state
+
+        def __getattr__(self, name):
+            return getattr(state, name)
+
+    monkeypatch.setattr(jobs, "STATE", _Proxy())
+    # Stop on a parked/blocked job still clears the visible rate-limit card.
+    assert jobs.stop_job() is False
+    assert state.rate_limit is None
