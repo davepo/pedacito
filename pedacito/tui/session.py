@@ -239,6 +239,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._scroll_seen_width = 0
         self.folds = 0
         self.resume_context = ""
+        self._resume_ctx_from_store: bool = False
         # The last failed /run result, kept so /fix can turn the exact
         # command, exit code and traceback into a repair task. `last_traceback`
         # is the same text a scripted caller would display.
@@ -373,6 +374,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._session_store = None
         self._store_sid = ""
         self._store_title = ""
+        self._store_branch = ""
         # Ephemeral /btw side-question overlay: never written to the transcript,
         # SessionStore or the coding prompt. `_btw_seq` discards stale answers
         # after /btw clear or a newer question.
@@ -514,19 +516,20 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._mirror_turn(kind, text)
         super()._append(text, kind)
 
-    def _mirror_turn(self, role: str, text: str) -> None:
+    def _mirror_turn(self, role: str, text: str) -> str:
         """Append one user/assistant turn to this TUI session's SessionStore.
 
+        Returns the created ``turn_id`` (or ``""`` on skip/failure).
         Best-effort: a SessionStore failure must never disturb the transcript.
         """
         text = str(text or "").strip()
         if not text:
-            return
+            return ""
         try:
             from .. import session_store
             with self._write_lock:
                 if self._closed:
-                    return
+                    return ""
                 if self._session_store is None:
                     self._session_store = session_store.SessionStore(self.root)
                 store = self._session_store
@@ -539,9 +542,131 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     sess = store.create_session(title=title, mode="tui")
                     self._store_sid = sess.session_id
                     self._store_title = sess.title
-                store.append_turn(self._store_sid, role, text)
+                    self._store_branch = sess.active_branch or "main"
+                turn = store.append_turn(
+                    self._store_sid,
+                    role,
+                    text,
+                    branch_name=self._store_branch or None,
+                )
+                if getattr(turn, "branch_name", ""):
+                    self._store_branch = str(turn.branch_name)
+                return str(getattr(turn, "turn_id", "") or "")
         except Exception:
-            pass
+            return ""
+
+    def _with_read_store(self, fn):
+        """Run ``fn(store)`` against the open SessionStore or a read-only handle."""
+        from .. import session_store
+        with self._write_lock:
+            if self._session_store is not None and not self._closed:
+                return fn(self._session_store)
+        with session_store.SessionStore(self.root, read_only=True) as store:
+            return fn(store)
+
+    def _attach_conversation_context(
+        self,
+        *,
+        session_id: str = "",
+        branch_name: str = "",
+        current_turn_id: str = "",
+        purpose: str = "prompt",
+        store=None,
+    ):
+        """Build and attach bounded, branch-aware LH1 conversation context to
+        ``self.cfg`` from ``SessionStore`` (via ``conversation_ctx.build_context``).
+        """
+        from .. import conversation_ctx as conv_ctx_mod
+
+        sid = str(session_id or self._store_sid or "").strip()
+        branch = str(branch_name or self._store_branch or "").strip()
+
+        def _build(st):
+            b = branch
+            if not b and sid:
+                rec = st.get_session(sid)
+                if rec is not None:
+                    b = str(getattr(rec, "active_branch", "") or "")
+            return conv_ctx_mod.build_context(
+                store=st,
+                session_id=sid,
+                branch_name=b,
+                current_turn_id=current_turn_id or None,
+                cfg=self.cfg,
+                client=self.client,
+                purpose=purpose,
+            )
+
+        ctx = None
+        if sid:
+            try:
+                ctx = _build(store) if store is not None else self._with_read_store(_build)
+            except Exception:
+                ctx = None
+        if ctx is None:
+            ctx = conv_ctx_mod.build_context(
+                prior_messages=(),
+                session_id=sid,
+                branch_name=branch,
+                current_turn_id=current_turn_id or None,
+                cfg=self.cfg,
+                client=self.client,
+                purpose=purpose,
+            )
+
+        if self.cfg is not None:
+            try:
+                self.cfg._conversation_context = ctx.prompt_block
+                self.cfg._conversation_ctx_meta = {
+                    "included_turn_ids": list(ctx.included_turn_ids),
+                    "excluded_turn_ids": list(ctx.excluded_turn_ids),
+                    "token_estimate": ctx.token_estimate,
+                    "token_budget": ctx.token_budget,
+                    "compacted": ctx.compacted,
+                    "branch_name": ctx.branch_name,
+                    "session_id": ctx.session_id,
+                }
+            except (AttributeError, TypeError, ValueError):
+                pass
+        return ctx
+
+    def _prepare_turn_context(
+        self,
+        *,
+        current_turn_id: str = "",
+        purpose: str = "prompt",
+    ) -> str:
+        """Attach LH1 context for a turn and clear store-derived resume_context
+        so follow-ups never duplicate resumed history."""
+        ctx = self._attach_conversation_context(
+            current_turn_id=current_turn_id, purpose=purpose)
+        block = str(getattr(ctx, "prompt_block", "") or "").strip()
+        if self.resume_context and self._resume_ctx_from_store and block:
+            self.resume_context = ""
+            self._resume_ctx_from_store = False
+        return block
+
+    def _reset_store_binding(self) -> None:
+        """Reset SessionStore and LH1 context state when switching workspaces."""
+        with self._write_lock:
+            if self._session_store is not None:
+                try:
+                    self._session_store.close()
+                except Exception:
+                    pass
+                self._session_store = None
+            self._store_sid = ""
+            self._store_title = ""
+            self._store_branch = ""
+            self._active_session_id = TUI_DEFAULT_SESSION_ID
+            self.resume_context = ""
+            self._resume_ctx_from_store = False
+        if self.cfg is not None:
+            try:
+                self.cfg._conversation_context = ""
+                self.cfg._conversation_ctx_meta = {}
+            except (AttributeError, TypeError, ValueError):
+                pass
 
     def _active_store_session(self, store):
         """The SessionStore session `/tree` & friends should act on: the active
@@ -553,33 +678,69 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 return sess
         return store.latest_session()
 
-    def _load_session_into_transcript(self, sid: str) -> None:
-        """Replace the transcript with a stored session's turns and set
-        `resume_context` to its distilled summary (Ctrl+K / `/resume`)."""
+    def _load_session_into_transcript(
+        self, sid: str, branch_name: str = ""
+    ) -> bool:
+        """Replace the transcript with a stored session's active-branch turns
+        (as single transcript entries so ````diff```` fences and single chevrons
+        are preserved), sync ``_store_sid``, and seed bounded LH1 conversation
+        context from ``SessionStore`` (Ctrl+K / ``/resume``)."""
         try:
-            from .. import session_store
-            with session_store.SessionStore(self.root) as store:
+            def _fetch(store):
                 sess = store.get_session(sid)
                 if sess is None:
-                    return
-                turns = store.lineage(sess.session_id)
+                    return None
+                branch = str(branch_name or sess.active_branch or "")
+                turns = store.lineage(sess.session_id, branch_name=branch)
                 summary = store.distill_summary(sess.session_id)
+                ctx = self._attach_conversation_context(
+                    session_id=sess.session_id,
+                    branch_name=branch,
+                    store=store,
+                )
+                return sess, branch, turns, summary, ctx
+
+            loaded = self._with_read_store(_fetch)
         except Exception:
-            return
-        self.transcript = []
-        self.tool_cards = []
-        self._tool_call_starts.clear()
-        for t in turns:
-            if t.role not in ("user", "assistant"):
-                continue
-            for line in (t.content.splitlines() or [""]):
-                self.transcript.append((t.role, line))
-        if summary.get("ok"):
+            return False
+        if loaded is None:
+            return False
+        sess, branch, turns, summary, ctx = loaded
+
+        self._store_sid = sess.session_id
+        self._store_title = sess.title or ""
+        self._store_branch = branch
+        with self._write_lock:
+            self.transcript = []
+            self.tool_cards = []
+            self._tool_call_starts.clear()
+            self._headless_sent = 0
+            self.scroll_offset = 0
+            self._scroll_seen_total = 0
+            self._scroll_seen_width = 0
+            for t in turns:
+                if t.role not in ("user", "assistant"):
+                    continue
+                body = _untrusted_text(t.content)
+                if len(body) > 12000:
+                    body = body[:12000] + "\n[truncated in the transcript view]"
+                self.transcript.append((t.role, body))
+            width = self._transcript_width()
+            self._scroll_seen_width = width
+            self._scroll_seen_total = len(self._all_transcript_rows(width))
+
+        prompt_block = str(getattr(ctx, "prompt_block", "") or "").strip()
+        if summary.get("ok") and summary.get("summary"):
             self.resume_context = str(summary.get("summary") or "")
+            self._resume_ctx_from_store = True
+        elif prompt_block:
+            self.resume_context = prompt_block
+            self._resume_ctx_from_store = True
         else:
             self.resume_context = ""
-        self.scroll_offset = 0
+            self._resume_ctx_from_store = False
         self._dirty = True
+        return True
 
     # --- events ------------------------------------------------------------
     def _init_event_tail(self) -> None:
@@ -2339,7 +2500,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         entry = self._session_ui_state.setdefault(self._active_session_id, {})
         entry.update({"draft": self.input_buf, "cursor": self.cursor_pos,
                       "scroll": self.scroll_offset,
-                      "attention": self._session_attention()})
+                      "attention": self._session_attention(),
+                      "store_sid": self._store_sid,
+                      "store_title": self._store_title,
+                      "store_branch": self._store_branch})
 
     def _restore_session_ui(self, sid: str) -> None:
         entry = self._session_ui_state.get(sid, {})
@@ -2354,11 +2518,39 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             return
         self._save_session_ui()
         self._active_session_id = sid
-        self._session_ui_state.setdefault(sid, {})["title"] = title
+        entry = self._session_ui_state.setdefault(sid, {})
+        entry["title"] = title
+        self._store_sid = str(entry.get("store_sid") or "")
+        self._store_title = str(entry.get("store_title") or title or "")
+        self._store_branch = str(entry.get("store_branch") or "")
         if sid != TUI_DEFAULT_SESSION_ID:
-            # F-02: a stored session swap actually loads its turns into the
-            # live transcript and resumes from its distilled summary.
-            self._load_session_into_transcript(sid)
+            # F-02 / WP-9107: load turns as single transcript entries, sync
+            # `_store_sid`, and seed bounded LH1 conversation context.
+            if self._load_session_into_transcript(sid, branch_name=self._store_branch):
+                entry["store_sid"] = self._store_sid
+                entry["store_title"] = self._store_title
+                entry["store_branch"] = self._store_branch
+            else:
+                self.resume_context = ""
+                self._resume_ctx_from_store = False
+                if self.cfg is not None:
+                    try:
+                        self.cfg._conversation_context = ""
+                        self.cfg._conversation_ctx_meta = {}
+                    except Exception:
+                        pass
+        elif self._store_sid:
+            self._load_session_into_transcript(
+                self._store_sid, branch_name=self._store_branch)
+        else:
+            self.resume_context = ""
+            self._resume_ctx_from_store = False
+            if self.cfg is not None:
+                try:
+                    self.cfg._conversation_context = ""
+                    self.cfg._conversation_ctx_meta = {}
+                except Exception:
+                    pass
         self._append(f"switched to session: {title}", "system")
         self._restore_session_ui(sid)
         self._dirty = True

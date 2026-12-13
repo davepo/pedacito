@@ -1377,10 +1377,18 @@ class CommandsMixin:
             pass
         from .. import explain as explain_mod
         self._append(f"\u00bb {'/plan' if plan else '/ask'} {question}", "user")
-        self._mirror_turn("user", question)
+        user_turn_id = self._mirror_turn("user", question)
         if not self._security_outbound_guard(question):
             self._redraw(force=True)
             return
+        conv_block = self._prepare_turn_context(current_turn_id=user_turn_id)
+        if not conv_block and self.resume_context and not self._resume_ctx_from_store:
+            if self.cfg is not None:
+                try:
+                    self.cfg._conversation_context = str(self.resume_context).strip()
+                except Exception:
+                    pass
+            self.resume_context = ""
         # WP-9107: paint an immediate status frame, then move the heavy
         # backend setup (evict, ensure, warmup) onto the worker so the UI
         # never freezes on the model/index handshake.
@@ -1438,10 +1446,11 @@ class CommandsMixin:
                          "user")
         else:
             self._append(f"\u00bb {task}", "user")
-        self._mirror_turn("user", task)
+        user_turn_id = self._mirror_turn("user", task)
         if not self._security_outbound_guard(task):
             self._redraw(force=True)
             return
+        self._prepare_turn_context(current_turn_id=user_turn_id)
         # Clear staged images once the task is accepted for dispatch.
         if self.pending_images:
             self.pending_images.clear()
@@ -1470,8 +1479,13 @@ class CommandsMixin:
             self._sync_pins()
             prompt = task
             if self.resume_context:
-                prompt = self.resume_context + "\n\nNEW TASK\n" + task
-                self.resume_context = ""
+                if self._resume_ctx_from_store and getattr(cfg, "_conversation_context", ""):
+                    self.resume_context = ""
+                    self._resume_ctx_from_store = False
+                else:
+                    prompt = self.resume_context + "\n\nNEW TASK\n" + task
+                    self.resume_context = ""
+                    self._resume_ctx_from_store = False
             self._refresh_warmup(client)
             return loop.run_task(self.root, cfg, client, agent, idx, prompt,
                                  apply=self.apply,
@@ -1500,7 +1514,10 @@ class CommandsMixin:
             self._security_notice()
             self._report_run_telemetry(holder)
             self._redraw(force=True)
-            self._drain_prompt_queue()
+            if (not holder.get("cancelled")
+                    and not (self._cancel_event is not None
+                             and self._cancel_event.is_set())):
+                self._drain_prompt_queue()
 
         self._dispatch_task(work, on_done)
 
@@ -1565,10 +1582,18 @@ class CommandsMixin:
         cfg = self.cfg
         plan_path = self._plan_path()
         self._append(f"\u00bb /auto {goal}", "user")
-        self._mirror_turn("user", goal)
+        user_turn_id = self._mirror_turn("user", goal)
         if not self._security_outbound_guard(goal):
             self._redraw(force=True)
             return
+        conv_block = self._prepare_turn_context(current_turn_id=user_turn_id)
+        if not conv_block and self.resume_context and not self._resume_ctx_from_store:
+            if self.cfg is not None:
+                try:
+                    self.cfg._conversation_context = str(self.resume_context).strip()
+                except Exception:
+                    pass
+            self.resume_context = ""
         # WP-9107: immediate status frame, then heavy backend setup on the
         # worker so the UI stays live.
         self._redraw(force=True)
@@ -1638,7 +1663,10 @@ class CommandsMixin:
             self._report_run_telemetry(holder)
             self._sync_telemetry()
             self._redraw(force=True)
-            if error is None:
+            if (error is None
+                    and not holder.get("cancelled")
+                    and not (self._cancel_event is not None
+                             and self._cancel_event.is_set())):
                 self._drain_prompt_queue()
 
         self._dispatch_task(work, on_done)
@@ -1697,10 +1725,18 @@ class CommandsMixin:
             pass
         cfg = self.cfg
         self._append(f"\u00bb /goal {condition}", "user")
-        self._mirror_turn("user", condition)
+        user_turn_id = self._mirror_turn("user", condition)
         if not self._security_outbound_guard(condition):
             self._redraw(force=True)
             return
+        conv_block = self._prepare_turn_context(current_turn_id=user_turn_id)
+        if not conv_block and self.resume_context and not self._resume_ctx_from_store:
+            if self.cfg is not None:
+                try:
+                    self.cfg._conversation_context = str(self.resume_context).strip()
+                except Exception:
+                    pass
+            self.resume_context = ""
         # WP-9107: immediate status frame, then heavy backend setup on the
         # worker so the UI stays live.
         self._redraw(force=True)
@@ -1808,7 +1844,7 @@ class CommandsMixin:
         self.agent = None
         self.modified = []
         self._security_notified.clear()
-        self.resume_context = ""
+        self._reset_store_binding()
         try:
             workspace.ensure(target, self.cfg.manage_gitignore,
                              self.cfg.create_ignore_file)
@@ -2025,6 +2061,7 @@ class CommandsMixin:
             self._set_plan_mode(False)
         self._append(i18n.t("tui.plan.execute_started", lang=self.lang,
                             path=path), "system")
+        self._prepare_turn_context()
         cfg = self.cfg
         # WP-9107: immediate status frame, then heavy backend setup on the
         # worker so the UI stays live.
@@ -2695,6 +2732,7 @@ class CommandsMixin:
             return
         self.resume_context = memory_mod.handoff_prompt(result["summary"],
                                                         self.root)
+        self._resume_ctx_from_store = False
         try:
             if self.client is not None:
                 self.client.last_prompt_tokens = int(result["after_tokens"])
@@ -4817,15 +4855,41 @@ class CommandsMixin:
                 # DF-013: a fork without an explicit switch left the next turn
                 # on the old branch, so the forked lineage was unreachable.
                 store.switch_branch(latest.session_id, rec.branch_name)
-                self._append(f"forked and switched to branch {rec.branch_name} "
-                             f"(head {rec.head_turn_id or 'none'})", "system")
+                forked_sid = latest.session_id
+                forked_title = latest.title or ""
         except Exception as exc:
             self._append(f"fork: {exc}", "error")
+            return
+        self._active_session_id = forked_sid
+        self._store_sid = forked_sid
+        self._store_title = forked_title
+        self._store_branch = rec.branch_name
+        entry = self._session_ui_state.setdefault(forked_sid, {})
+        entry["title"] = forked_title or forked_sid
+        entry["store_sid"] = forked_sid
+        entry["store_title"] = forked_title
+        entry["store_branch"] = rec.branch_name
+        if turn_id:
+            self._load_session_into_transcript(forked_sid, branch_name=rec.branch_name)
+        else:
+            ctx = self._attach_conversation_context(
+                session_id=forked_sid,
+                branch_name=rec.branch_name,
+            )
+            prompt_block = str(getattr(ctx, "prompt_block", "") or "").strip()
+            if prompt_block:
+                self.resume_context = prompt_block
+                self._resume_ctx_from_store = True
+        self._append(f"forked and switched to branch {rec.branch_name} "
+                     f"(head {rec.head_turn_id or 'none'})", "system")
 
     def _branch(self, arg: str) -> None:
         """`/branch [NAME]` (alias `/switch NAME`): list or switch branches."""
         from .. import session_store
         name = str(arg or "").strip()
+        switched_sid = ""
+        switched_title = ""
+        rec = None
         try:
             with session_store.SessionStore(self.root) as store:
                 latest = self._active_store_session(store)
@@ -4850,10 +4914,24 @@ class CommandsMixin:
                     self._append("\n".join(lines), "system")
                     return
                 rec = store.switch_branch(latest.session_id, name)
-                self._append(f"switched to branch {rec.branch_name} "
-                             f"(head {rec.head_turn_id or 'none'})", "system")
+                switched_sid = latest.session_id
+                switched_title = latest.title or ""
         except Exception as exc:
             self._append(f"branch: {exc}", "error")
+            return
+        if switched_sid and rec is not None:
+            self._active_session_id = switched_sid
+            self._store_sid = switched_sid
+            self._store_title = switched_title
+            self._store_branch = rec.branch_name
+            entry = self._session_ui_state.setdefault(switched_sid, {})
+            entry["title"] = switched_title or switched_sid
+            entry["store_sid"] = switched_sid
+            entry["store_title"] = switched_title
+            entry["store_branch"] = rec.branch_name
+            self._load_session_into_transcript(switched_sid, branch_name=rec.branch_name)
+            self._append(f"switched to branch {rec.branch_name} "
+                         f"(head {rec.head_turn_id or 'none'})", "system")
 
     def _clone(self, arg: str) -> None:
         from .. import session_store
@@ -4872,11 +4950,11 @@ class CommandsMixin:
 
     def _resume(self, arg: str) -> None:
         """`/resume [ID]`: load a stored session's turns into the live
-        transcript and continue from its distilled summary (F-02)."""
+        transcript and continue with bounded LH1 context (F-02 / WP-9107)."""
         from .. import session_store
         sid = str(arg or "").strip()
         try:
-            with session_store.SessionStore(self.root) as store:
+            with session_store.SessionStore(self.root, read_only=True) as store:
                 if sid:
                     sess = store.get_session(sid)
                 else:
@@ -4890,8 +4968,15 @@ class CommandsMixin:
             return
         self._save_session_ui()
         self._active_session_id = sid
-        self._session_ui_state.setdefault(sid, {})["title"] = sess.title or sid
-        self._load_session_into_transcript(sid)
+        self._store_sid = sid
+        self._store_title = sess.title or ""
+        self._store_branch = sess.active_branch or ""
+        entry = self._session_ui_state.setdefault(sid, {})
+        entry["title"] = sess.title or sid
+        entry["store_sid"] = sid
+        entry["store_title"] = sess.title or ""
+        entry["store_branch"] = self._store_branch
+        self._load_session_into_transcript(sid, branch_name=self._store_branch)
         self._append(f"resumed session {sid} ({sess.title or 'untitled'})",
                      "system")
         self._dirty = True
@@ -4902,6 +4987,8 @@ class CommandsMixin:
         if not turn_id:
             self._append("Usage: /rewind <turn_id>", "error")
             return
+        rewound_sid = ""
+        rewound_title = ""
         try:
             with session_store.SessionStore(self.root) as store:
                 latest = self._active_store_session(store)
@@ -4912,15 +4999,24 @@ class CommandsMixin:
                 if not result.ok:
                     self._append(f"rewind: {result.detail}", "error")
                     return
-                self._append(
-                    f"rewound to {result.target_turn_id}: "
-                    f"{result.files_restored} file(s) restored, "
-                    f"{result.files_unchanged} unchanged", "system")
-                # F-02: refresh the transcript and index from the store.
-                self._load_session_into_transcript(latest.session_id)
-                self._refresh_index_after_rewind()
+                rewound_sid = latest.session_id
+                rewound_title = latest.title or ""
         except Exception as exc:
             self._append(f"rewind: {exc}", "error")
+            return
+        if rewound_sid:
+            self._active_session_id = rewound_sid
+            self._store_sid = rewound_sid
+            self._store_title = rewound_title
+            self._store_branch = str(getattr(result, "branch_name", "") or "")
+            # F-02: refresh the transcript and index from the store.
+            self._load_session_into_transcript(
+                rewound_sid, branch_name=self._store_branch)
+            self._refresh_index_after_rewind()
+        self._append(
+            f"rewound to {result.target_turn_id}: "
+            f"{result.files_restored} file(s) restored, "
+            f"{result.files_unchanged} unchanged", "system")
 
     def _worktree(self, arg: str) -> None:
         """`/worktree [list|diff NAME|merge NAME|cherry-pick NAME|delete NAME|
@@ -5139,8 +5235,9 @@ class CommandsMixin:
     # --- update and reset --------------------------------------------------
     def _copy_command(self, arg: str = "") -> None:
         """`/copy [code]`: copy the last assistant reply (or its last fenced
-        code block) to the clipboard via OSC 52 with an OS clipboard fallback
-        (wl-copy / xclip / pbcopy / clip) (F-07)."""
+        code block) to the clipboard via OS clipboard commands (wl-copy /
+        xclip / xsel / pbcopy / clip), falling back to OSC 52 on a real
+        interactive TTY (F-07 / WP-9107)."""
         text = ""
         for kind, body in reversed(self.transcript):
             if kind in ("assistant", "answer"):
@@ -5165,29 +5262,39 @@ class CommandsMixin:
                          "receipt")
         else:
             self._append("copy: no clipboard mechanism available on this "
-                         "terminal (tried OSC 52 and OS clipboard commands).",
+                         "terminal (tried OS clipboard commands and OSC 52).",
                          "error")
 
     def _copy_to_clipboard(self, text: str) -> tuple[bool, str]:
-        """OSC 52 first (works over SSH/TMUX), then an OS clipboard command.
-        Returns `(ok, mechanism)`. Never raises."""
-        import base64
-        payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
-        try:
-            if self.interactive:
-                self._write(f"\x1b]52;c;{payload}\x1b\\")
-            return True, "OSC 52"
-        except Exception:
-            pass
+        """Try native OS clipboard commands first, falling back to OSC 52 only
+        on a real interactive TTY. Returns ``(ok, mechanism)``. Never raises."""
         if os.name == "nt":
-            return self._run_clipboard(["clip"], text, "clip")
-        if sys.platform == "darwin":
-            return self._run_clipboard(["pbcopy"], text, "pbcopy")
-        for argv in (["wl-copy"], ["xclip", "-selection", "clipboard"],
-                     ["xclip"]):
-            ok, where = self._run_clipboard(argv, text, argv[0])
+            ok, where = self._run_clipboard(["clip"], text, "clip")
             if ok:
-                return ok, where
+                return True, where
+        elif sys.platform == "darwin":
+            ok, where = self._run_clipboard(["pbcopy"], text, "pbcopy")
+            if ok:
+                return True, where
+        else:
+            for argv in (
+                ["wl-copy"],
+                ["xclip", "-selection", "clipboard"],
+                ["xclip"],
+                ["xsel", "--clipboard", "--input"],
+            ):
+                ok, where = self._run_clipboard(argv, text, argv[0])
+                if ok:
+                    return True, where
+        if (self.interactive
+                and _tui_common._isatty(getattr(self, "stdout", None))):
+            import base64
+            payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            try:
+                self._write(f"\x1b]52;c;{payload}\x1b\\")
+                return True, "OSC 52"
+            except Exception:
+                pass
         return False, ""
 
     @staticmethod
