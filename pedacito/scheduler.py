@@ -33,7 +33,6 @@ call at import or startup.
 from __future__ import annotations
 
 import json
-import math
 import os
 import subprocess
 import sys
@@ -385,14 +384,13 @@ def default_runner(root, task: str, cfg, *, max_cost_usd: float = 0.50,
     ``output``.
     """
     minutes = max(0.0, float(max_minutes or 0.0))
-    # The child's ``--max-minutes`` is integer-only; ceil so a fractional cap
-    # (0.5m = 30s) is never truncated to 0 (which the child reads as "no
-    # limit"). The parent still enforces the exact deadline below.
-    child_minutes = int(math.ceil(minutes)) if minutes > 0 else 0
+    # Preserve exact fractional minutes (e.g. 0.5m = 30s) so both parent and
+    # child enforce the same deadline (0 = no limit).
+    child_minutes = f"{minutes:g}" if minutes > 0 else "0"
     argv = [sys.executable, "-m", "pedacito", "ask", str(root), "-t", str(task),
             "--apply", "--json",
             "--max-cost", f"{float(max_cost_usd or 0.0):.4f}",
-            "--max-minutes", str(child_minutes)]
+            "--max-minutes", child_minutes]
     if str(mode or "auto") in ("two_phase", "interleaved"):
         argv += ["--execution-mode", str(mode)]
     timeout = _deadline_seconds(minutes) if minutes > 0 else None

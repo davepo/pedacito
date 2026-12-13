@@ -617,7 +617,7 @@ COMMAND_SPECS = [
                  "(objective, files, interface contracts, edge "
                  "cases, verification) with the spec architect "
                  "before running it"),
-        arg(("--max-minutes",), type=int, default=None,
+        arg(("--max-minutes",), type=float, default=None,
             help="per-task wall-clock cap: stop the task once this "
                  "many minutes have elapsed (0 = no limit; default "
                  "comes from max_task_seconds)"),

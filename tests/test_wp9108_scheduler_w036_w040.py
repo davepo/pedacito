@@ -263,7 +263,7 @@ def test_w039_fractional_minutes_preserved():
     assert scheduler._deadline_seconds(2.5) == 150.0
 
 
-def test_w039_default_runner_forwards_ceil_minutes_and_exact_timeout(
+def test_w039_default_runner_forwards_exact_fractional_minutes_and_timeout(
         tmp_path, monkeypatch):
     captured: dict = {}
 
@@ -278,10 +278,94 @@ def test_w039_default_runner_forwards_ceil_minutes_and_exact_timeout(
                                    max_minutes=0.5)
     argv = captured["argv"]
     idx = argv.index("--max-minutes")
-    assert argv[idx + 1] == "1"            # ceil(0.5) -> 1, never truncated to 0
+    assert argv[idx + 1] == "0.5"          # exact fractional minutes preserved
     assert captured["timeout"] == 30.0     # exact 30-second wall-clock deadline
     assert out["ok"] is True
     assert out["cost_usd"] == 0.01
+
+
+def test_w039_ask_cli_accepts_fractional_max_minutes_and_rejects_invalid(
+        tmp_path, monkeypatch):
+    from pedacito import cli, index as index_mod
+    from pedacito.cli.parser import build_parser
+
+    parsed = build_parser().parse_args(["ask", ".", "-t", "t", "--max-minutes", "0.5"])
+    assert parsed.max_minutes == pytest.approx(0.5)
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "app.py").write_text("x = 1\n", encoding="utf-8")
+    user_cfg = tmp_path / "user.toml"
+    user_cfg.write_text(
+        "vram_gb = 8\nrefresh_summaries = 0\nlog_sessions = false\n"
+        "show_telemetry = false\nauto_micro_calibrate = false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PEDACITO_VRAM_GB", "8")
+    monkeypatch.setattr(config_mod, "USER_CONFIG", user_cfg)
+
+    cfg = Config()
+    cfg.model = "stub"
+    cfg.base_url = "http://127.0.0.1:9/v1"
+    cfg.auto_micro_calibrate = False
+    cfg.show_telemetry = False
+    idx = index_mod.build([str(proj)], cfg, client=None, summarise=False, root=proj)
+
+    class _StubClient:
+        def __init__(self, c):
+            self.cfg = c
+            self.stats = {
+                "calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+                "total_tokens": 0, "reasoning_tokens": 0, "cached_tokens": 0,
+                "cache_write_tokens": 0, "seconds": 0.0, "cost": 0.0,
+            }
+
+        def check(self, warn=True):
+            return ""
+
+        def warmup(self):
+            return None
+
+        def cancel(self):
+            return None
+
+    seen: list[int] = []
+
+    def fake_run_task(root, run_cfg, client, agent, run_idx, task, **kw):
+        seen.append(run_cfg.max_task_seconds)
+        return type("Res", (), {
+            "reply": "ok", "applied": False, "results": [], "steps": [],
+            "stats": {}, "tests_ok": None, "ok": True, "idx": run_idx,
+        })()
+
+    monkeypatch.setattr(cli, "LLMClient", _StubClient)
+    monkeypatch.setattr(cli, "_get_index", lambda *a, **k: idx)
+    monkeypatch.setattr(cli.loop, "run_task", fake_run_task)
+
+    rc = cli.main([
+        "ask", str(proj), "-t", "check cap", "--max-minutes", "0.5",
+        "--config", str(user_cfg), "--model", "stub",
+        "--url", "http://127.0.0.1:9/v1", "--no-plan",
+    ])
+    assert rc == 0
+    assert seen == [30]
+
+    rc_zero = cli.main([
+        "ask", str(proj), "-t", "no limit", "--max-minutes", "0",
+        "--config", str(user_cfg), "--model", "stub",
+        "--url", "http://127.0.0.1:9/v1", "--no-plan",
+    ])
+    assert rc_zero == 0
+    assert seen == [30, 0]
+
+    for bad in ("-0.5", "nan", "inf"):
+        rc_bad = cli.main([
+            "ask", str(proj), "-t", "bad cap", "--max-minutes", bad,
+            "--config", str(user_cfg), "--model", "stub",
+            "--url", "http://127.0.0.1:9/v1", "--no-plan",
+        ])
+        assert rc_bad == 2
+        assert len(seen) == 2
 
 
 def test_w039_run_command_kills_a_stalled_process(tmp_path):

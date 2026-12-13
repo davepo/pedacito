@@ -1933,7 +1933,15 @@ def _main(argv=None) -> int:
             if getattr(args, "max_minutes", None) is not None:
                 # BUG-218: a per-task wall-clock cap the caller can set
                 # without editing config (0 = no limit).
-                cfg.max_task_seconds = max(0, args.max_minutes) * 60
+                import math
+                val = float(args.max_minutes)
+                if not math.isfinite(val) or val < 0:
+                    raise ConfigError(
+                        "ERROR: --max-minutes must be a finite number >= 0, "
+                        f"got {args.max_minutes!r}")
+                cfg.max_task_seconds = (
+                    max(1, int(round(val * 60.0))) if val > 0 else 0
+                )
             if getattr(args, "verify_dom", False):
                 cfg.verify_dom = True
                 # BUG-1004: the flag is the user's per-run consent to load

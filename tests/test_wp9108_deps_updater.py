@@ -6,6 +6,8 @@ import importlib
 import io
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -196,3 +198,187 @@ def test_windows_restart_closes_socket_before_spawning(monkeypatch):
     finally:
         with gui_jobs.STATE.lock:
             gui_jobs.STATE.job = prev_job
+
+
+def _wait_deps_idle():
+    for _ in range(150):
+        _, st = gui_jobs._deps_status({})
+        if not st["running"]:
+            return st
+        time.sleep(0.02)
+    raise AssertionError("deps install worker did not finish in time")
+
+
+def _reset_deps_state():
+    with gui_jobs._DEPS_LOCK:
+        gui_jobs._DEPS_STATE.update({
+            "running": False,
+            "name": "",
+            "argv": [],
+            "lines": [],
+            "ok": None,
+            "returncode": None,
+            "detail": "",
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "cancel": None,
+            "post_install_argv": [],
+            "post_install_notice": "",
+        })
+
+
+def test_gui_deps_install_invalidates_caches_and_exposes_chromium_post_install(monkeypatch):
+    """N5: GUI _deps_install calls invalidate_caches(), exposes post_install_notice/argv
+    for browser/full, and gates Chromium install behind explicit consent."""
+    invalidated = []
+    seen_argvs = []
+
+    monkeypatch.setattr(deps.update_mod, "detect_install_method", lambda: "venv")
+    monkeypatch.setattr(importlib, "invalidate_caches", lambda: invalidated.append(True))
+
+    def _fake_run_upgrade(argv, on_line=None, timeout=300.0, cancel=None):
+        seen_argvs.append(list(argv))
+        if on_line:
+            on_line("Installed OK")
+        return 0
+
+    monkeypatch.setattr(gui_jobs.update_mod, "run_upgrade", _fake_run_upgrade)
+    _reset_deps_state()
+    try:
+        # 1. Install `browser` extra -> invalidates caches & exposes post_install_*
+        code, body = gui_jobs._deps_install({}, {"name": "browser", "confirm": True})
+        assert code == 200
+        assert body["ok"] is True
+        assert body["started"] is True
+        st = _wait_deps_idle()
+        assert st["done"] is True
+        assert st["success"] is True
+        assert invalidated == [True]
+        expected_chromium_argv = [
+            sys.executable, "-m", "playwright", "install", "chromium"
+        ]
+        assert st["post_install_argv"] == expected_chromium_argv
+        assert "playwright install chromium" in st["post_install_notice"]
+
+        # 2. Unconfirmed post_install request is refused (consent gate)
+        r_code, r_body = gui_jobs._deps_install({}, {"post_install": "browser"})
+        assert r_code == 200
+        assert r_body["ok"] is False
+        assert r_body["refused"] is True
+        assert r_body["argv"] == expected_chromium_argv
+
+        r_code2, r_body2 = gui_jobs._deps_install({}, {"extra": "playwright-chromium"})
+        assert r_code2 == 200
+        assert r_body2["ok"] is False
+        assert r_body2["refused"] is True
+
+        # Dry-run previews argv without spawning
+        d_code, d_body = gui_jobs._deps_install(
+            {}, {"post_install": "browser", "dry_run": True}
+        )
+        assert d_code == 200
+        assert d_body["ok"] is True
+        assert d_body["dry_run"] is True
+        assert d_body["argv"] == expected_chromium_argv
+        assert len(seen_argvs) == 1
+
+        # 3. Consent-gated Chromium post-install executes asynchronously
+        c_code, c_body = gui_jobs._deps_install(
+            {}, {"post_install": "browser", "confirm": True}
+        )
+        assert c_code == 200
+        assert c_body["ok"] is True
+        assert c_body["started"] is True
+        assert c_body["argv"] == expected_chromium_argv
+        st2 = _wait_deps_idle()
+        assert st2["done"] is True
+        assert st2["success"] is True
+        assert seen_argvs[-1] == expected_chromium_argv
+        assert invalidated == [True, True]
+        assert st2["post_install_argv"] == []
+        assert st2["post_install_notice"] == ""
+
+        # 4. Also support {"extra": "playwright-chromium", "confirm": True}
+        c2_code, c2_body = gui_jobs._deps_install(
+            {}, {"extra": "playwright-chromium", "confirm": True}
+        )
+        assert c2_code == 200
+        assert c2_body["ok"] is True
+        assert c2_body["started"] is True
+        st3 = _wait_deps_idle()
+        assert st3["success"] is True
+        assert seen_argvs[-1] == expected_chromium_argv
+        assert invalidated == [True, True, True]
+    finally:
+        _reset_deps_state()
+
+
+def test_gui_deps_chromium_install_supports_cancel_and_preserves_notice(monkeypatch):
+    """N5: Chromium post-install uses the same tracked status/cancel pipeline."""
+    started = threading.Event()
+    release = threading.Event()
+    invalidated = []
+
+    monkeypatch.setattr(deps.update_mod, "detect_install_method", lambda: "venv")
+    monkeypatch.setattr(importlib, "invalidate_caches", lambda: invalidated.append(True))
+
+    def _fake_run_upgrade(argv, on_line=None, timeout=300.0, cancel=None):
+        started.set()
+        if on_line:
+            on_line("Downloading Chromium...")
+        while not release.is_set():
+            if cancel is not None and cancel.is_set():
+                return 1
+            time.sleep(0.01)
+        return 0
+
+    monkeypatch.setattr(gui_jobs.update_mod, "run_upgrade", _fake_run_upgrade)
+    _reset_deps_state()
+    try:
+        # Seed post_install notice as after `browser` install
+        with gui_jobs._DEPS_LOCK:
+            gui_jobs._DEPS_STATE["post_install_argv"] = [
+                sys.executable, "-m", "playwright", "install", "chromium"
+            ]
+            gui_jobs._DEPS_STATE["post_install_notice"] = "Run playwright install chromium"
+
+        code, body = gui_jobs._deps_install(
+            {}, {"post_install": "browser", "confirm": True}
+        )
+        assert code == 200 and body["started"] is True
+        assert started.wait(timeout=2.0)
+
+        # Duplicate click returns 409
+        dup_code, _ = gui_jobs._deps_install(
+            {}, {"post_install": "browser", "confirm": True}
+        )
+        assert dup_code == 409
+
+        # Cancel stops the Chromium install and preserves retry notice
+        can_code, can_body = gui_jobs._deps_cancel({})
+        assert can_code == 200 and can_body["cancelled"] is True
+        st = _wait_deps_idle()
+        assert st["success"] is False
+        assert invalidated == []
+        assert st["post_install_argv"] == [
+            sys.executable, "-m", "playwright", "install", "chromium"
+        ]
+        assert "playwright install chromium" in st["post_install_notice"]
+    finally:
+        release.set()
+        _reset_deps_state()
+
+
+def test_settings_providers_js_has_chromium_post_install_button():
+    """N5: settings_providers.js renders the consent-gated EN/ES Chromium button."""
+    js_path = (
+        Path(__file__).resolve().parents[1]
+        / "pedacito" / "gui" / "static" / "views" / "settings_providers.js"
+    )
+    src = js_path.read_text(encoding="utf-8")
+    assert "post_install_notice" in src
+    assert "post_install_argv" in src
+    assert "post_install: 'browser'" in src
+    assert "Install Chromium" in src
+    assert "Instalar Chromium" in src
+    assert "PDC.confirm(" in src

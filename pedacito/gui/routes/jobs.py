@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import importlib
+
 from . import get, post
 from ._context import *  # noqa: F403
 
@@ -291,6 +293,8 @@ _DEPS_STATE: dict = {
     "started_at": 0.0,
     "finished_at": 0.0,
     "cancel": None,
+    "post_install_argv": [],
+    "post_install_notice": "",
 }
 
 
@@ -312,6 +316,8 @@ def _deps_status_snapshot() -> dict:
             "detail": _DEPS_STATE["detail"],
             "started_at": started,
             "finished_at": float(_DEPS_STATE["finished_at"] or 0.0),
+            "post_install_argv": list(_DEPS_STATE.get("post_install_argv") or []),
+            "post_install_notice": str(_DEPS_STATE.get("post_install_notice") or ""),
         }
 
 
@@ -331,33 +337,73 @@ def _deps_cancel(q, body=None):
     return 200, {"ok": True, "cancelled": False}
 
 
+def _chromium_post_install_info() -> tuple[list[str], str]:
+    argv = [sys.executable, "-m", "playwright", "install", "chromium"]
+    notice = (
+        f"Run `{sys.executable} -m playwright install chromium` "
+        "to download the Chromium browser binary."
+    )
+    return argv, notice
+
+
 @post("/api/deps/install")
 def _deps_install(q, body=None):
-    """Install one extra asynchronously. Confirmation-gated in Settings:
-    the page asks the user to confirm, then posts `{name, confirm: true}`.
+    """Install one extra (or consent-gated post-install step) asynchronously.
+    Confirmation-gated in Settings: the page asks the user to confirm, then
+    posts `{name, confirm: true}` or `{post_install: "browser", confirm: true}`.
     `dry_run` returns the argv list without running it. Never runs a shell."""
     from .. import deps as deps_mod
     body = body or {}
-    name = str(body.get("name") or "").strip().lower()
-    if name not in deps_mod.EXTRAS:
-        return 400, {"ok": False,
-                     "detail": f"unknown extra {name!r} "
-                               f"(extras: {', '.join(deps_mod.EXTRAS)})"}
+    post_install = str(body.get("post_install") or "").strip().lower()
+    raw_name = str(body.get("name") or body.get("extra") or "").strip().lower()
     confirm = bool(body.get("confirm"))
     dry_run = bool(body.get("dry_run"))
     timeout_s = int(body.get("timeout_s") or 300) or 300
-    if dry_run or not confirm:
-        result = deps_mod.install_extra(name, confirm=confirm, dry_run=dry_run,
-                                        timeout_s=timeout_s)
-        return 200, {"ok": result["ok"], **result}
 
-    status = deps_mod.extra_status(name)
-    argv = list(status.install_argv)
+    is_chromium_post = False
+    if post_install:
+        if post_install not in ("browser", "full", "chromium", "playwright-chromium"):
+            return 400, {"ok": False,
+                         "detail": f"unknown post_install {post_install!r}"}
+        is_chromium_post = True
+    elif raw_name == "playwright-chromium":
+        is_chromium_post = True
+        post_install = "browser"
+
+    if is_chromium_post:
+        name = "playwright-chromium"
+        argv, _ = _chromium_post_install_info()
+        if dry_run:
+            return 200, {"ok": True, "refused": False, "dry_run": True,
+                         "name": name, "post_install": post_install,
+                         "argv": argv}
+        if not confirm:
+            return 200, {"ok": False, "refused": True, "name": name,
+                         "post_install": post_install, "argv": argv,
+                         "detail": "Installation needs confirmation: pass "
+                                   "confirm=True to install, or dry_run=True "
+                                   "to preview."}
+    else:
+        name = raw_name
+        if name not in deps_mod.EXTRAS:
+            return 400, {"ok": False,
+                         "detail": f"unknown extra {name!r} "
+                                   f"(extras: {', '.join(deps_mod.EXTRAS)})"}
+        if dry_run or not confirm:
+            result = deps_mod.install_extra(name, confirm=confirm,
+                                            dry_run=dry_run,
+                                            timeout_s=timeout_s)
+            return 200, {"ok": result["ok"], **result}
+        status = deps_mod.extra_status(name)
+        argv = list(status.install_argv)
+
     cancel = threading.Event()
     with _DEPS_LOCK:
         if _DEPS_STATE["running"]:
             return 409, {"ok": False,
                          "detail": "An extra installation is already running."}
+        prev_post_argv = list(_DEPS_STATE.get("post_install_argv") or [])
+        prev_post_notice = str(_DEPS_STATE.get("post_install_notice") or "")
         _DEPS_STATE.update({
             "running": True,
             "name": name,
@@ -369,6 +415,8 @@ def _deps_install(q, body=None):
             "started_at": time.time(),
             "finished_at": 0.0,
             "cancel": cancel,
+            "post_install_argv": [],
+            "post_install_notice": "",
         })
 
     def _on_line(line: str) -> None:
@@ -380,15 +428,27 @@ def _deps_install(q, body=None):
     def _worker() -> None:
         code = 1
         detail = ""
+        post_argv: list[str] = []
+        post_notice = ""
         try:
             code = update_mod.run_upgrade(
                 argv, on_line=_on_line,
                 timeout=float(timeout_s), cancel=cancel)
-            if code != 0:
+            if code == 0 and not cancel.is_set():
+                importlib.invalidate_caches()
+                if not is_chromium_post and name in ("browser", "full"):
+                    post_argv, post_notice = _chromium_post_install_info()
+            else:
                 detail = ("Installation cancelled." if cancel.is_set()
                           else f"Install failed (exit {code}).")
+                if is_chromium_post:
+                    post_argv = prev_post_argv
+                    post_notice = prev_post_notice
         except Exception as exc:
             detail = str(exc)
+            if is_chromium_post:
+                post_argv = prev_post_argv
+                post_notice = prev_post_notice
         finally:
             with _DEPS_LOCK:
                 _DEPS_STATE["running"] = False
@@ -397,10 +457,15 @@ def _deps_install(q, body=None):
                 _DEPS_STATE["detail"] = detail
                 _DEPS_STATE["finished_at"] = time.time()
                 _DEPS_STATE["cancel"] = None
+                _DEPS_STATE["post_install_argv"] = post_argv
+                _DEPS_STATE["post_install_notice"] = post_notice
 
     threading.Thread(target=_worker, daemon=True,
                      name=f"deps-install-{name}").start()
-    return 200, {"ok": True, "started": True, "name": name, "argv": argv}
+    reply = {"ok": True, "started": True, "name": name, "argv": argv}
+    if is_chromium_post:
+        reply["post_install"] = post_install
+    return 200, reply
 
 UPDATE_RUN_TIMEOUT = 600.0
 

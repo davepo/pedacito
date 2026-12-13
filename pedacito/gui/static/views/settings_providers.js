@@ -1300,6 +1300,8 @@ function pollDepsStatus(DEPS, render) {
     PDC.api('/api/deps/status').then((st) => {
       if (!st || !st.ok) return;
       DEPS.lines = st.lines || [];
+      DEPS.postInstallNotice = st.post_install_notice || '';
+      DEPS.postInstallArgv = Array.isArray(st.post_install_argv) ? st.post_install_argv : [];
       if (st.running) {
         DEPS.installing = st.name || DEPS.installing || 'extra';
         DEPS._pollTimer = setTimeout(tick, 500);
@@ -1313,7 +1315,9 @@ function pollDepsStatus(DEPS, render) {
         if (st.success) {
           DEPS.data = null;
           loadDeps(DEPS, render);
-          PDC.toast('Installed \u201c' + (st.name || wasInstalling) + '\u201d.');
+          PDC.toast(PDC.lang === 'es'
+            ? 'Instalado \u201c' + (st.name || wasInstalling) + '\u201d.'
+            : 'Installed \u201c' + (st.name || wasInstalling) + '\u201d.');
         } else {
           DEPS.err = st.detail || ('Install of \u201c' + (st.name || wasInstalling) + '\u201d failed.');
         }
@@ -1324,6 +1328,46 @@ function pollDepsStatus(DEPS, render) {
     });
   };
   tick();
+}
+
+function installChromium(DEPS, render) {
+  const es = PDC.lang === 'es';
+  const argvList = (DEPS.postInstallArgv && DEPS.postInstallArgv.length)
+    ? DEPS.postInstallArgv
+    : ['python', '-m', 'playwright', 'install', 'chromium'];
+  const argvText = argvList.join(' ');
+  const btnLabel = t('settings.deps.install_chromium', null, es ? 'Instalar Chromium' : 'Install Chromium');
+  const msg = es
+    ? '\u00bfInstalar el binario de Chromium para Playwright?\n\nEjecuta:\n  ' + argvText + '\n\nEsto descarga e instala el navegador Chromium para la automatizaci\u00f3n web.'
+    : 'Install the Playwright Chromium browser binary?\n\nRuns:\n  ' + argvText + '\n\nThis downloads and installs Chromium for browser automation.';
+  PDC.confirm(msg, btnLabel, true).then((ok) => {
+    if (!ok) return;
+    DEPS.installing = 'playwright-chromium';
+    DEPS.err = '';
+    DEPS.lines = [];
+    render();
+    PDC.api('/api/deps/install', { post_install: 'browser', confirm: true }).then((j) => {
+      if (j && j.ok && j.started) {
+        pollDepsStatus(DEPS, render);
+        return;
+      }
+      DEPS.installing = '';
+      if (j && j.ok) {
+        DEPS.postInstallNotice = '';
+        DEPS.postInstallArgv = [];
+        DEPS.data = null;
+        loadDeps(DEPS, render);
+        PDC.toast(es ? 'Chromium instalado.' : 'Installed Chromium.');
+      } else {
+        DEPS.err = (j && (j.detail || j.error)) || (es ? 'Fall\u00f3 la instalaci\u00f3n de Chromium.' : 'Install of Chromium failed.');
+        render();
+      }
+    }, () => {
+      DEPS.installing = '';
+      DEPS.err = es ? 'El servidor GUI no respondi\u00f3.' : 'The GUI server did not answer.';
+      render();
+    });
+  });
 }
 
 function cancelExtra(DEPS, render) {
@@ -1404,6 +1448,20 @@ function depsSection(DEPS, render) {
       ? h('div', { style: 'margin-top:8px; display:flex; align-items:center; gap:8px' },
           h('span', { class: 'small-text muted', text: 'Installing \u201c' + DEPS.installing + '\u201d\u2026' }),
           h('button', { class: 'small', text: 'Cancel', onclick: () => cancelExtra(DEPS, render) }))
+      : null,
+    (DEPS.postInstallNotice || (DEPS.postInstallArgv && DEPS.postInstallArgv.length))
+      ? h('div', { class: 'note-box', style: 'margin-top:8px' },
+          h('div', { class: 'small-text', text: DEPS.postInstallNotice || (DEPS.postInstallArgv || []).join(' ') }),
+          (DEPS.postInstallArgv && DEPS.postInstallArgv.length)
+            ? h('div', { class: 'small-text mono muted', style: 'margin-top:4px', text: DEPS.postInstallArgv.join(' ') })
+            : null,
+          h('div', { class: 'row', style: 'margin-top:8px' },
+            h('button', {
+              class: 'small primary',
+              text: t('settings.deps.install_chromium', null, PDC.lang === 'es' ? 'Instalar Chromium' : 'Install Chromium'),
+              disabled: DEPS.installing !== '',
+              onclick: () => installChromium(DEPS, render),
+            })))
       : null,
     (DEPS.lines && DEPS.lines.length)
       ? h('pre', { class: 'note-box mono small-text', style: 'max-height:180px; overflow:auto; margin-top:8px', text: DEPS.lines.join('\n') })
