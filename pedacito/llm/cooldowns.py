@@ -72,26 +72,3 @@ def join(provider, credential_id, now=None) -> float | None:
         wake = float(entry["reset_at"]) + entry["wakes"] * _STAGGER_STEP
         entry["wakes"] += 1
         return wake
-
-
-def peek(provider, credential_id) -> float | None:
-    """The active ``reset_at`` for a slot (no side effects), or None."""
-    entry = _entries.get(_key(provider, credential_id))
-    if entry is None:
-        return None
-    return float(entry["reset_at"])
-
-
-def remaining(provider, credential_id, now=None) -> float:
-    """Seconds until the slot's cooldown expires (0 when free or expired)."""
-    reset_at = peek(provider, credential_id)
-    if reset_at is None:
-        return 0.0
-    now = now if now is not None else time.time()
-    return max(0.0, reset_at - now)
-
-
-def clear_all() -> None:
-    """Forget every cooldown (tests / teardown)."""
-    with _lock:
-        _entries.clear()

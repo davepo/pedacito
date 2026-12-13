@@ -191,17 +191,6 @@ def invalidate_readiness(endpoint_url: str, model_id: str | None = None, *,
     return removed
 
 
-def get_readiness_cache_stats() -> dict:
-    """Return a snapshot of readiness cache size and recent invalidations."""
-    with _READINESS_LOCK:
-        return {
-            "entries": len(_READINESS_CACHE),
-            "inflight": len(_INFLIGHT_PROBES),
-            "global_epoch": _GLOBAL_INVALIDATION_EPOCH,
-            "invalidations": list(_INVALIDATION_LOG),
-        }
-
-
 def _cfg_identity_tuple(cfg) -> tuple:
     """Stable configuration identity fields affecting readiness/tokenizer."""
     if cfg is None:
@@ -215,12 +204,6 @@ def _cfg_identity_tuple(cfg) -> tuple:
         str(getattr(cfg, "chat_template", "") or getattr(cfg, "template", "") or "").strip(),
         str(getattr(cfg, "tokenizer", "") or "").strip(),
     )
-
-
-def _fingerprint_tuple(fp: dict | None) -> tuple:
-    if not isinstance(fp, dict) or not fp:
-        return ()
-    return tuple(sorted((str(k), str(v)) for k, v in fp.items() if v not in (None, "", 0)))
 
 
 def _suggest_smaller_preset(cfg, error_text: str = "") -> dict | None:

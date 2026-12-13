@@ -84,9 +84,9 @@ def fake_clock(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _clear_cooldowns():
-    _cooldowns.clear_all()
+    _cooldowns._entries.clear()
     yield
-    _cooldowns.clear_all()
+    _cooldowns._entries.clear()
 
 
 # =============================================================================
@@ -397,7 +397,7 @@ def test_disconnect_after_output_never_retries(fault_server):
 
 
 def test_cooldown_registry_shared_staggered_and_unaffected(fake_clock):
-    _cooldowns.clear_all()
+    _cooldowns._entries.clear()
     now = fake_clock.time()
     wake0 = _cooldowns.register("openai", "cred-A", now + 30.0)
     wake1 = _cooldowns.join("openai", "cred-A")      # sibling, staggered later
@@ -406,7 +406,7 @@ def test_cooldown_registry_shared_staggered_and_unaffected(fake_clock):
     assert _cooldowns.join("openai", "cred-B") is None   # unaffected: no wait
     fake_clock.sleep(31.0)
     assert _cooldowns.join("openai", "cred-A") is None   # expired: free
-    _cooldowns.clear_all()
+    _cooldowns._entries.clear()
 
 
 class _CredentialHandler(BaseHTTPRequestHandler):
@@ -464,7 +464,7 @@ def credential_server():
 
 def test_two_workers_share_slot_third_unaffected(credential_server, monkeypatch):
     monkeypatch.setattr("pedacito.llm.random.uniform", lambda a, b: 0.0)
-    _cooldowns.clear_all()
+    _cooldowns._entries.clear()
     base = f"http://127.0.0.1:{credential_server.server_address[1]}/v1"
 
     def client_for(key):
@@ -485,7 +485,7 @@ def test_two_workers_share_slot_third_unaffected(credential_server, monkeypatch)
     assert credential_server.first_429.wait(timeout=10), "worker 1 must 429 first"
     # Wait until worker 1 has REGISTERED the shared cooldown, then start the rest.
     deadline = time.time() + 5.0
-    while _cooldowns.peek("openai", cA1._credential_identity()[1]) is None \
+    while _cooldowns._entries.get(_cooldowns._key("openai", cA1._credential_identity()[1])) is None \
             and time.time() < deadline:
         time.sleep(0.001)
 
