@@ -153,13 +153,13 @@ def test_daemon_resume_reuses_paused_wal_and_preserves_apply(tmp_path):
         pending = journal.find_paused_tasks(root)
         assert len(pending) == 1
         assert pending[0]["wal_id"] == ws.journal_wal_id
+        # WP-9105 / W041: when RateLimitPausedError escapes runner without an
+        # in-place call wait, the daemon must NOT blind-replay _spawn_prompt().
         ws.rate_limit_reset_at = time.time() - 0.1
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline and len(calls) < 2:
-            time.sleep(0.05)
-        assert calls == [False, False]
+        time.sleep(0.5)
+        assert calls == [False]
         assert ws.journal_wal_id
-        assert journal.find_paused_tasks(root) == []
+        assert len(journal.find_paused_tasks(root)) == 1
     finally:
         srv.stop()
 
