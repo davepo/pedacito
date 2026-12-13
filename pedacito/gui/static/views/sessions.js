@@ -654,4 +654,4 @@ function SessionsSidebar() {
     </div>`;
 }
 
-export { SearchMessageList, SessionsSidebar, loadRecentSessions, toggleSessionsSidebar };
+export { SearchMessageList, SessionsSidebar, loadRecentSessions, sessionStatusMeta, toggleSessionsSidebar };

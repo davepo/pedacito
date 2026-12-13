@@ -16,7 +16,7 @@ import { HelpDrawer, HowPane } from './views/help.js';
 import { openBenchmarks } from './views/benchmarks.js';
 import { SecurityBanner } from './views/security.js';
 import { decidePermission, syncPermissionModal } from './views/permission.js';
-import { SearchMessageList, SessionsSidebar, loadRecentSessions, toggleSessionsSidebar } from './views/sessions.js';
+import { SearchMessageList, SessionsSidebar, loadRecentSessions, sessionStatusMeta, toggleSessionsSidebar } from './views/sessions.js';
 import { openIndexScopeModal } from './views/index_scope.js';
 import { md } from './views/markdown.js';
 import { CommandPalette, closePalette, openPalette } from './views/palette.js';
@@ -1489,12 +1489,16 @@ function SessionTabBar() {
         <div class="session-tabs" id="sessionTabs">
           ${rows.map((row) => {
             const on = row.session_id === S.activeSessionId;
+            const st = sessionStatusMeta(row.status || row.attention_state);
+            const urgentBadge = (row.attention_state === 'waiting_permission' || row.attention_state === 'waiting_review')
+              ? attentionBadge(row.attention_state) : null;
             return html`
               <div key=${row.session_id} class=${'sess-tab' + (on ? ' on' : '')}>
                 <button class="sess-tab-main" role="tab" aria-selected=${on ? 'true' : 'false'}
-                        title=${row.root || row.title}
+                        title=${(row.root || row.title) + ' \u2014 ' + st.label}
                         onClick=${() => switchGuiSession(row.session_id)}>
-                  ${attentionBadge(row.attention_state)}
+                  <span class=${'sess-status ' + st.cls} title=${st.label} aria-label=${st.label}>${st.glyph}</span>
+                  ${urgentBadge}
                   <span class="sess-tab-title">${row.title || row.session_id}</span>
                 </button>
                 ${row.session_id !== GUI_DEFAULT_SESSION ? html`

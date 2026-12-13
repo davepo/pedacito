@@ -5581,13 +5581,17 @@ class SessionRegistry:
             pending = st.pending_permission is not None
             lease_info = st.lease_wait_state()
             lease_wait = lease_info.to_dict() if lease_info is not None else False
+            attn = st.attention_state()
+            live_st = st.live_session_status()
+            tab_status = live_st or normalize_session_status(attn)
             rows.append({
                 "session_id": st.session_id,
                 "title": st.title or str(thread.get("title") or "") or st.session_id,
                 "root": str(st.root) if st.root is not None else "",
                 "profile": str(getattr(cfg, "active_profile", "") or "") if cfg else "",
                 "model": str(getattr(cfg, "model", "") or "") if cfg else "",
-                "attention_state": st.attention_state(),
+                "attention_state": attn,
+                "status": tab_status,
                 "has_pending_permission": pending,
                 "queue_len": len(getattr(st, "prompt_queue", ()) or ()),
                 "lease_wait": lease_wait,

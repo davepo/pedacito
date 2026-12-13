@@ -82,11 +82,12 @@ def test_list_summaries_is_in_memory_and_carries_every_field(tabs):
     row = rows[sid]
     assert row["title"] == "Refactor"
     assert row["attention_state"] == "idle"
+    assert row["status"] == "idle"
     assert row["has_pending_permission"] is False
     assert row["queue_len"] == 0
     assert row["lease_wait"] is False
     assert set(row) == {"session_id", "title", "root", "profile", "model",
-                        "attention_state", "has_pending_permission",
+                        "attention_state", "status", "has_pending_permission",
                         "queue_len", "lease_wait", "updated_at"}
 
 
