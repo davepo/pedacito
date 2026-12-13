@@ -300,6 +300,46 @@ STEP_SCHEMA = {
                  "description": "For generate_image: optional size, e.g. "
                                 "\"1024x1024\". Empty otherwise.",
                  "maxLength": 40},
+        "role": {"type": "string",
+                 "enum": ["", "explore", "general", "verifier"],
+                 "description": "For task: optional subagent role "
+                                "(explore, general, verifier). Empty defaults "
+                                "to explore."},
+        "profile": {"type": "string",
+                    "description": "For task: optional exact profile name "
+                                   "from PROFILES. Empty uses default.",
+                    "maxLength": 120},
+        "evidence_scope": {
+            "type": "array",
+            "items": {"type": "string", "maxLength": 200},
+            "description": "For task: optional disjoint path/glob partition "
+                           "enforced on the child.",
+        },
+        "tasks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "role": {"type": "string",
+                             "enum": ["explore", "general", "verifier"]},
+                    "content": {"type": "string", "maxLength": 4000},
+                    "brief": {"type": "string", "maxLength": 4000},
+                    "profile": {"type": "string", "maxLength": 120},
+                    "evidence_scope": {
+                        "type": "array",
+                        "items": {"type": "string", "maxLength": 200},
+                    },
+                    "session_id": {"type": "string", "maxLength": 120},
+                },
+                "additionalProperties": False,
+            },
+            "description": "For task: optional batched fan-out list of "
+                           "subagent specs.",
+        },
+        "session_id": {"type": "string",
+                       "description": "For task: optional child session ID "
+                                      "to continue.",
+                       "maxLength": 120},
         "reasoning": {
             "type": "string",
             "description": "Under 15 words: what you still need. Not a plan.",
@@ -811,7 +851,8 @@ def _prune_descriptions(schema: dict, actions: list[str]) -> None:
 def build_gather_json_schema(allowed_actions: list[str],
                              step_reasoning_first: bool, *,
                              compact: bool = False,
-                             drop: set | None = None) -> dict:
+                             drop: set | None = None,
+                             extended_task: bool = False) -> dict:
     """A strict, compact JSON Schema for the gather tool loop (and plan
     calls): the `action` enum lists EXACTLY the active tools -- the pruned
     set schema_for computes per task -- so an engine-level grammar (llm.py's
@@ -909,6 +950,14 @@ def build_gather_json_schema(allowed_actions: list[str],
             + ordered[ordered.index("symbol") + 1:]
         if not compact:
             required += ["recipe", "operation", "options"]
+    if extended_task and "task" in actions:
+        # Extended multi-role `task` fields enter ONLY when multi-role
+        # delegation is active on non-compact tiers, and stay OPTIONAL so
+        # legacy single-string `content` calls remain 100% valid while
+        # tiny/small/default schemas stay byte-identical (Gate 4).
+        ordered = ordered[:ordered.index("reasoning")] \
+            + ["role", "profile", "evidence_scope", "tasks", "session_id"] \
+            + ordered[ordered.index("reasoning"):]
     if step_reasoning_first:
         ordered = ["reasoning"] + [k for k in ordered if k != "reasoning"]
         schema["properties"]["reasoning"]["description"] = (
@@ -1188,6 +1237,176 @@ def _resolve_actions(cfg, task: str | None, force: tuple[str, ...] = ()):
     return rows, active, pruned, forced
 
 
+def _extended_task_enabled(cfg) -> bool:
+    """True when the extended multi-role `task` fields should be exposed.
+
+    Kept strictly False on lean, tiny/small (4B-14B compact) tiers and on
+    default configs without `allow_subagents` or an active `_delegation_plan`
+    so Gate 4 prompt-token caps remain unchanged from v0.9.0.
+    """
+    if cfg is None:
+        return False
+    from ..prompts import is_lean_profile, pack_for
+    if is_lean_profile(cfg):
+        return False
+    pack = pack_for(cfg)
+    tiny, compact_tier = _tier_gate(cfg, pack)
+    if tiny or compact_tier:
+        return False
+    if getattr(cfg, "_delegation_plan", None) is not None:
+        return True
+    return bool(getattr(cfg, "allow_subagents", False))
+
+
+TASK_ROLES = ("explore", "general", "verifier")
+
+
+def task_tool_schema(cfg=None, *, extended: bool | None = None) -> dict:
+    """Return the OpenAI-style function tool schema for `task`.
+
+    When ``extended`` is False (default on 4B-14B / lean / non-delegating runs),
+    returns the compact single-``content`` schema (0 extra tokens). When True,
+    adds optional ``role``, ``profile``, ``evidence_scope``, ``tasks``, and
+    ``session_id`` while remaining 100% backwards-compatible with single-string
+    ``content`` calls.
+    """
+    use_ext = _extended_task_enabled(cfg) if extended is None else bool(extended)
+    if not use_ext:
+        return {
+            "type": "function",
+            "function": {
+                "name": "task",
+                "description": (
+                    "Delegate a self-contained sub-question to a read-only "
+                    "subagent and return its findings."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "content": {
+                            "type": "string",
+                            "description": "The question for the subagent.",
+                        },
+                    },
+                    "required": ["content"],
+                },
+            },
+        }
+    return {
+        "type": "function",
+        "function": {
+            "name": "task",
+            "description": (
+                "Delegate a bounded task (or batched tasks) to a subagent "
+                "with optional role, profile, evidence_scope, and session_id."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {
+                        "type": "string",
+                        "description": "Single-task brief or question.",
+                    },
+                    "role": {
+                        "type": "string",
+                        "enum": list(TASK_ROLES),
+                        "description": "Subagent role: explore (default), general, or verifier.",
+                    },
+                    "profile": {
+                        "type": "string",
+                        "description": "Optional exact target profile name.",
+                    },
+                    "evidence_scope": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional disjoint path/glob partition.",
+                    },
+                    "tasks": {
+                        "type": "array",
+                        "description": "Optional batched fan-out list of subagent specs.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "role": {"type": "string", "enum": list(TASK_ROLES)},
+                                "content": {"type": "string"},
+                                "brief": {"type": "string"},
+                                "profile": {"type": "string"},
+                                "evidence_scope": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                "session_id": {"type": "string"},
+                            },
+                        },
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Optional child session ID to continue.",
+                    },
+                },
+                "required": [],
+            },
+        },
+    }
+
+
+def normalize_task_step_args(step: dict) -> dict:
+    """Normalize a legacy or extended `task` step dict into a canonical shape.
+
+    Backwards-compatible with single-string ``{"content": "..."}`` calls from
+    4B-14B ``two_phase`` models (defaults ``role`` to ``"explore"``).
+    """
+    if not isinstance(step, dict):
+        raise ValueError("task step must be a dict")
+    role = str(step.get("role") or "explore").strip().lower()
+    if role not in TASK_ROLES:
+        raise ValueError(f"invalid task role {role!r}; expected one of {TASK_ROLES}")
+    raw_scope = step.get("evidence_scope")
+    if isinstance(raw_scope, str):
+        scope = tuple(s.strip() for s in raw_scope.split(",") if s.strip())
+    elif isinstance(raw_scope, (list, tuple)):
+        scope = tuple(str(s).strip() for s in raw_scope if str(s).strip())
+    else:
+        scope = ()
+    raw_tasks = step.get("tasks")
+    norm_tasks: list[dict] = []
+    if isinstance(raw_tasks, (list, tuple)):
+        for item in raw_tasks:
+            if not isinstance(item, dict):
+                raise ValueError("each entry in `tasks` must be an object")
+            item_role = str(item.get("role") or role or "explore").strip().lower()
+            if item_role not in TASK_ROLES:
+                raise ValueError(
+                    f"invalid task role {item_role!r}; expected one of {TASK_ROLES}"
+                )
+            item_scope_raw = item.get("evidence_scope")
+            if isinstance(item_scope_raw, str):
+                item_scope = tuple(
+                    s.strip() for s in item_scope_raw.split(",") if s.strip()
+                )
+            elif isinstance(item_scope_raw, (list, tuple)):
+                item_scope = tuple(
+                    str(s).strip() for s in item_scope_raw if str(s).strip()
+                )
+            else:
+                item_scope = ()
+            norm_tasks.append({
+                "role": item_role,
+                "content": str(item.get("content") or item.get("brief") or "").strip(),
+                "profile": str(item.get("profile") or "").strip(),
+                "evidence_scope": item_scope,
+                "session_id": str(item.get("session_id") or "").strip(),
+            })
+    return {
+        "content": str(step.get("content") or step.get("brief") or "").strip(),
+        "role": role,
+        "profile": str(step.get("profile") or "").strip(),
+        "evidence_scope": scope,
+        "tasks": tuple(norm_tasks),
+        "session_id": str(step.get("session_id") or "").strip(),
+    }
+
+
 def schema_for(cfg) -> dict:
     """Return STEP_SCHEMA narrowed to the actions this run allows, so the
     model cannot pick a disabled action. Fields only a disabled action uses
@@ -1226,7 +1445,9 @@ def schema_for(cfg) -> dict:
             drop.add("command")
     return build_gather_json_schema(
         actions, reasoning_first(cfg),
-        compact=bool(getattr(cfg, "compact_step_schema", False)), drop=drop)
+        compact=bool(getattr(cfg, "compact_step_schema", False)),
+        drop=drop,
+        extended_task=_extended_task_enabled(cfg))
 
 
 ACTION_PERMISSION = {
@@ -1348,6 +1569,10 @@ _PLAIN_FIELD_ALIASES = {
     "filter": "filter",
     "url": "url",
     "code": "code",
+    "role": "role",
+    "profile": "profile",
+    "evidence_scope": "evidence_scope",
+    "session_id": "session_id",
 }
 
 _PLAIN_INT_FIELDS = ("start", "end")
