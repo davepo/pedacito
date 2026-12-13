@@ -22,15 +22,22 @@ enforces, in order:
     6. ``notify.dispatch``  (done / failed / budget)
 
 Schedules live in ``USER_STATE_DIR / "schedules.json"`` and are written
-atomically with ``fileio.write_bytes``. No OS-level cron/systemd/Task Scheduler
-registration happens here, and there is no network call at import or startup.
+atomically with ``fileio.write_bytes``. Each due occurrence is claimed durably
+in ``USER_STATE_DIR / "scheduler" / "occurrences"`` so a restart never fires
+the same minute twice, and recoverable work-product patches are kept in
+``USER_STATE_DIR / "scheduler" / "artifacts"``. No OS-level
+cron/systemd/Task Scheduler registration happens here, and there is no network
+call at import or startup.
 """
 
 from __future__ import annotations
 
 import json
+import math
+import os
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -39,7 +46,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import config as config_mod
-from . import fileio, notify, safety, sandbox, worktree, workspace
+from . import fileio, notify, proc as proc_mod, safety, sandbox, worktree, workspace
 from .session_ctx import RunBudget, RunBudgetError
 
 __all__ = [
@@ -55,8 +62,13 @@ __all__ = [
     "spec_to_dict",
     "run_task_guarded",
     "default_runner",
+    "run_command",
     "run_due",
     "run_scheduler",
+    "claim_occurrence",
+    "record_occurrence",
+    "occurrence_store_dir",
+    "artifacts_dir",
 ]
 
 # 5-field cron bounds (minute, hour, day-of-month, month, day-of-week).
@@ -313,35 +325,240 @@ def _is_git_repo(root: Path) -> bool:
         return False
 
 
+def _decode(data: bytes | None) -> str:
+    """Decode subprocess bytes, never raising on a non-UTF-8 byte sequence."""
+    return (data or b"").decode("utf-8", "replace")
+
+
+def _deadline_seconds(max_minutes: float) -> float:
+    """The exact wall-clock deadline in seconds for a minute cap.
+
+    Fractional minutes are preserved: ``0.5`` -> ``30.0`` (never truncated to
+    ``0``).
+    """
+    return max(0.0, float(max_minutes)) * 60.0
+
+
+def run_command(argv, *, timeout: float | None = None,
+                cwd=None) -> dict[str, Any]:
+    """Run ``argv`` (shell=False) with a hard wall-clock deadline.
+
+    Returns ``{returncode, stdout, stderr, timed_out, spawn_error}``. On expiry
+    the entire owned process tree is killed (``proc.terminate``) so a stalled
+    task leaves no orphaned grandchildren; ``returncode`` is None when the run
+    timed out (``timed_out`` True) or could not be started (``spawn_error``
+    True, with the error in ``stderr``).
+    """
+    kwargs: dict[str, Any] = {}
+    if os.name != "nt":
+        # Its own session/process group lets us signal the whole tree on expiry.
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(
+            list(argv), shell=False, cwd=str(cwd) if cwd is not None else None,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, **kwargs)
+    except OSError as exc:
+        return {"returncode": None, "stdout": "", "stderr": str(exc),
+                "timed_out": False, "spawn_error": True}
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return {"returncode": proc.returncode,
+                "stdout": _decode(out), "stderr": _decode(err),
+                "timed_out": False, "spawn_error": False}
+    except subprocess.TimeoutExpired:
+        proc_mod.terminate(proc)
+        out, err = proc.communicate()
+        return {"returncode": None,
+                "stdout": _decode(out), "stderr": _decode(err),
+                "timed_out": True, "spawn_error": False}
+
+
 def default_runner(root, task: str, cfg, *, max_cost_usd: float = 0.50,
                    max_minutes: float = 10.0, mode: str = "auto") -> dict[str, Any]:
     """Run ``pedacito ask TASK --apply`` in ``root`` (argv-only, shell=False).
 
     The budget is forwarded as ``--max-cost`` / ``--max-minutes`` so the child
-    enforces the same cap. Returns a JSON-safe dict with a redacted ``output``.
+    enforces the same cap. The parent enforces the exact wall-clock deadline
+    (fractional minutes preserved, e.g. ``0.5`` -> ``30.0`` seconds) and kills
+    the whole process tree on expiry. Returns a JSON-safe dict with a redacted
+    ``output``.
     """
+    minutes = max(0.0, float(max_minutes or 0.0))
+    # The child's ``--max-minutes`` is integer-only; ceil so a fractional cap
+    # (0.5m = 30s) is never truncated to 0 (which the child reads as "no
+    # limit"). The parent still enforces the exact deadline below.
+    child_minutes = int(math.ceil(minutes)) if minutes > 0 else 0
     argv = [sys.executable, "-m", "pedacito", "ask", str(root), "-t", str(task),
             "--apply", "--json",
             "--max-cost", f"{float(max_cost_usd or 0.0):.4f}",
-            "--max-minutes", str(int(float(max_minutes or 0.0)))]
+            "--max-minutes", str(child_minutes)]
     if str(mode or "auto") in ("two_phase", "interleaved"):
         argv += ["--execution-mode", str(mode)]
-    try:
-        res = subprocess.run(argv, shell=False, capture_output=True, text=True,
-                             encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return {"ok": False, "output": safety.redact(f"subprocess failed: {exc}"),
+    timeout = _deadline_seconds(minutes) if minutes > 0 else None
+    res = run_command(argv, timeout=timeout)
+    if res.get("spawn_error"):
+        return {"ok": False, "output": safety.redact(
+                    f"subprocess failed: {res['stderr']}"),
                 "cost_usd": 0.0}
-    output = str((res.stdout or "") + (res.stderr or ""))
+    if res["timed_out"]:
+        return {"ok": False, "output": safety.redact(
+                    f"task exceeded its {minutes:g}-minute deadline and was "
+                    "terminated"),
+                "cost_usd": 0.0}
+    output = str((res["stdout"] or "") + (res["stderr"] or ""))
     cost = 0.0
     try:
-        payload = json.loads(res.stdout or "{}")
+        payload = json.loads(res["stdout"] or "{}")
         if isinstance(payload, dict):
             cost = float(payload.get("cost_usd", 0.0) or 0.0)
     except ValueError:
         pass
-    return {"ok": res.returncode == 0, "output": safety.redact(output),
+    return {"ok": res["returncode"] == 0, "output": safety.redact(output),
             "cost_usd": max(0.0, cost)}
+
+
+def _safe_id(spec_id: str) -> str:
+    """A filesystem-safe identifier for a schedule id (used in claim/patch
+    filenames)."""
+    cleaned = "".join(c if c.isalnum() or c in "-_." else "-"
+                      for c in str(spec_id or "sched"))
+    cleaned = cleaned.strip(".-_") or "sched"
+    return cleaned[:64]
+
+
+def occurrence_store_dir() -> Path:
+    """The durable per-user occurrence-claim store (``USER_STATE_DIR``)."""
+    return Path(config_mod.USER_STATE_DIR) / "scheduler" / "occurrences"
+
+
+def artifacts_dir() -> Path:
+    """The scheduler artifacts directory for recoverable work-product patches."""
+    return Path(config_mod.USER_STATE_DIR) / "scheduler" / "artifacts"
+
+
+def _occurrence_path(spec_id: str, due: datetime) -> Path:
+    return occurrence_store_dir() / (
+        f"{_safe_id(spec_id)}__{due.strftime('%Y%m%d%H%M')}.json")
+
+
+def claim_occurrence(spec_id: str, due: datetime) -> bool:
+    """Atomically claim one occurrence ``(spec_id, due minute)`` on disk.
+
+    Returns True when this call won the claim (and should dispatch); False when
+    the occurrence is already claimed -- by this process or a previous one -- so
+    a scheduler restart during the same due minute never launches a second
+    billable run. The claim survives a crash (O_EXCL create) and an uncertain
+    past run is never blindly replayed.
+    """
+    path = _occurrence_path(spec_id, due)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({
+        "spec_id": str(spec_id),
+        "due": due.isoformat(),
+        "state": "claimed",
+        "event": None,
+        "ok": None,
+        "cost_usd": 0.0,
+        "worktree": None,
+        "patch": None,
+        "error": "",
+        "claimed_at": time.time(),
+    }, indent=2, ensure_ascii=False).encode("utf-8")
+    try:
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except (FileExistsError, OSError):
+        return False
+    try:
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
+    return True
+
+
+def record_occurrence(spec_id: str, due: datetime,
+                      outcome: dict[str, Any] | None) -> None:
+    """Persist the outcome of a claimed occurrence (idempotent, best-effort)."""
+    path = _occurrence_path(spec_id, due)
+    base: dict[str, Any] = {}
+    try:
+        base = json.loads(path.read_text(encoding="utf-8") or "{}")
+    except (OSError, ValueError):
+        pass
+    outcome = outcome or {}
+    record = {
+        **base,
+        "state": str(outcome.get("event") or base.get("state") or "claimed"),
+        "event": outcome.get("event", base.get("event")),
+        "ok": outcome.get("ok", base.get("ok")),
+        "cost_usd": max(0.0, float(outcome.get("cost_usd", 0.0) or 0.0)),
+        "worktree": outcome.get("worktree", base.get("worktree")),
+        "patch": outcome.get("patch", base.get("patch")),
+        "error": str(outcome.get("error", "") or ""),
+        "finished_at": time.time(),
+    }
+    try:
+        fileio.write_bytes(
+            path, json.dumps(record, indent=2, ensure_ascii=False).encode("utf-8"),
+            mode=0o600)
+    except OSError:
+        pass
+
+
+def _git_worktree_diff(workdir: Path) -> bytes | None:
+    """The binary patch of a worktree's uncommitted changes against HEAD.
+
+    Untracked files are staged first (the worktree is about to be removed, so
+    mutating its index is harmless) and Pedacito's own ``.pedacito/``
+    bookkeeping is excluded. Returns None when there is nothing to recover or
+    git is unavailable.
+    """
+    try:
+        stage = subprocess.run(
+            ["git", "-C", str(workdir), "add", "-A", "--",
+             ":(exclude).pedacito", ":(exclude).pedacitoignore"],
+            check=False, capture_output=True, timeout=60)
+        if stage.returncode != 0:
+            return None
+        proc = subprocess.run(
+            ["git", "-C", str(workdir), "diff", "--binary", "--cached", "HEAD"],
+            check=False, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    data = proc.stdout or b""
+    return data if data.strip() else None
+
+
+def _save_worktree_patch(handle, session_id: str) -> Path | None:
+    """Retain a recoverable ``.diff`` of a worktree's useful uncommitted work.
+
+    Called in the guard's ``finally`` before the worktree is removed. Returns
+    the exact patch path (under the scheduler artifacts dir), or None when the
+    worktree held nothing useful to keep.
+    """
+    try:
+        workdir = Path(handle.path)
+        if not (workdir / ".git").exists():
+            return None
+        diff = _git_worktree_diff(workdir)
+        if not diff:
+            return None
+        dest = artifacts_dir() / (
+            f"{_safe_id(session_id)}-{uuid.uuid4().hex[:8]}.diff")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fileio.write_bytes(dest, diff, mode=0o600)
+        return dest
+    except Exception:
+        return None
+
+
+def _finalize(cfg, root: Path, outcome: dict[str, Any], session_id: str) -> dict[str, Any]:
+    """Dispatch the run's notification and return the outcome."""
+    note = notify.make_notification(outcome["event"], outcome["error"],
+                                    session_id=session_id, project=root.name,
+                                    cost_usd=outcome["cost_usd"])
+    outcome["notify"] = notify.dispatch(cfg, note)
+    return outcome
 
 
 def run_task_guarded(cfg, root, task: str, *, max_cost_usd: float = 0.50,
@@ -350,20 +567,31 @@ def run_task_guarded(cfg, root, task: str, *, max_cost_usd: float = 0.50,
                      runner: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     """Enforce the shared WP-4202C execution guard around one triggered run.
 
-    The six guarantees, in order: a cross-process project lock, the D14
+    The guarantees, in order: a cross-process project lock (a busy project
+    returns a structured ``busy`` outcome instead of raising), the D14
     unattended OS-sandbox gate (``SandboxRefused`` propagates fail-closed), a
     fresh session worktree for git repositories, a ``RunBudget`` cost/time cap,
     ``safety.redact`` on every logged/dispatched string, and ``notify.dispatch``.
 
-    ``runner(workdir, task, cfg, max_cost_usd=..., max_minutes=..., mode=...)``
-    does the actual work and returns a dict with at least ``ok``, ``output`` and
-    ``cost_usd``; the default shells out to ``pedacito ask`` (argv-only).
+    Before a session worktree is removed, any useful uncommitted work is saved
+    as a recoverable ``.diff`` artifact and linked in the result under
+    ``patch``. ``runner(workdir, task, cfg, max_cost_usd=..., max_minutes=...,
+    mode=...)`` does the actual work and returns a dict with at least ``ok``,
+    ``output`` and ``cost_usd``; the default shells out to ``pedacito ask``.
     """
     root = Path(root).resolve()
     session_id = str(session_id or "") or f"ses_{uuid.uuid4().hex[:12]}"
     runner = runner or default_runner
 
-    workspace.acquire_lock(root, session_id=session_id)
+    try:
+        workspace.acquire_lock(root, session_id=session_id)
+    except workspace.ProjectBusy as exc:
+        # W040: a busy/locked project is a structured outcome, never an
+        # exception that stalls or crashes the scheduler poller.
+        return {"ok": False, "event": "busy", "cost_usd": 0.0,
+                "worktree": None, "patch": None,
+                "error": safety.redact(str(exc)), "notify": {}}
+
     handle = None
     workdir = root
     budget = RunBudget(
@@ -372,7 +600,7 @@ def run_task_guarded(cfg, root, task: str, *, max_cost_usd: float = 0.50,
     )
     outcome: dict[str, Any] = {
         "ok": False, "event": "failed", "cost_usd": 0.0,
-        "worktree": None, "error": "",
+        "worktree": None, "patch": None, "error": "",
     }
     try:
         sandbox.enforce_unattended_gate(cfg, background=True)
@@ -403,17 +631,18 @@ def run_task_guarded(cfg, root, task: str, *, max_cost_usd: float = 0.50,
         outcome["error"] = safety.redact(str(exc))
     finally:
         if handle is not None:
+            # W038: retain recoverable uncommitted work BEFORE removing the
+            # worktree, and link its exact path in the run result record.
+            patch = _save_worktree_patch(handle, session_id)
+            if patch is not None:
+                outcome["patch"] = str(patch)
             try:
                 worktree.remove_session_worktree(handle, force=True)
             except Exception:
                 pass
         workspace.release_lock(root)
 
-    note = notify.make_notification(outcome["event"], outcome["error"],
-                                    session_id=session_id, project=root.name,
-                                    cost_usd=outcome["cost_usd"])
-    outcome["notify"] = notify.dispatch(cfg, note)
-    return outcome
+    return _finalize(cfg, root, outcome, session_id)
 
 
 def run_due(spec: ScheduleSpec, cfg, now: datetime, *, runner=None,
@@ -425,29 +654,58 @@ def run_due(spec: ScheduleSpec, cfg, now: datetime, *, runner=None,
                             session_id=session_id, runner=runner)
 
 
+def _dispatch_occurrence(spec: ScheduleSpec, cfg, now: datetime,
+                         runner, due: datetime) -> None:
+    """Run one claimed occurrence on its worker thread and persist the outcome.
+
+    The session id is unique per (schedule, due minute) so two overlapping
+    occurrences of the SAME project do not re-enter one lock: the later one
+    surfaces as a structured ``busy`` outcome.
+    """
+    session_id = f"{spec.id}__{due.strftime('%Y%m%d%H%M')}"
+    try:
+        outcome = run_due(spec, cfg, now, runner=runner, session_id=session_id)
+    except Exception as exc:  # noqa: BLE001 - never let a worker crash the poller
+        outcome = {"event": "failed", "ok": False, "cost_usd": 0.0,
+                   "error": safety.redact(str(exc))}
+    record_occurrence(spec.id, due, outcome or {})
+
+
 def run_scheduler(cfg, *, runner=None, poll_seconds: float = 15.0,
                   stop: Callable[[], bool] | None = None,
                   _now: Callable[[], datetime] = datetime.now,
                   _sleep: Callable[[float], None] = time.sleep) -> dict[str, int]:
     """Run due schedules until ``stop()`` is true (``pdc schedule start``).
 
-    Polls every ``poll_seconds``; a schedule fires at most once per minute.
-    ``_now`` / ``_sleep`` are injectable for deterministic tests.
+    Each due occurrence is claimed durably on disk (so a restart during the
+    same due minute never fires it twice) and dispatched on a worker thread so
+    a long job never blocks the poller or drops a later occurrence. A busy
+    project yields a structured ``busy`` occurrence record and the poller keeps
+    processing unrelated schedules. ``_now`` / ``_sleep`` are injectable for
+    deterministic tests.
     """
-    fired: dict[str, datetime] = {}
-    ran = 0
+    dispatched = 0
+    workers: list[threading.Thread] = []
     while not (stop is not None and stop()):
         now = _now()
+        due = now.replace(second=0, microsecond=0)
         for spec in load_schedules():
             if not spec.enabled:
                 continue
             if not cron_matches(spec.cron, now):
                 continue
-            last = fired.get(spec.id)
-            if last is not None and (now - last).total_seconds() < 60:
+            if not claim_occurrence(spec.id, due):
                 continue
-            fired[spec.id] = now
-            run_due(spec, cfg, now, runner=runner, session_id=spec.id)
-            ran += 1
+            worker = threading.Thread(
+                target=_dispatch_occurrence,
+                args=(spec, cfg, now, runner, due),
+                name=f"scheduler-{_safe_id(spec.id)}", daemon=True)
+            worker.start()
+            workers.append(worker)
+            dispatched += 1
+        workers = [w for w in workers if w.is_alive()]
         _sleep(float(poll_seconds))
-    return {"ran": ran}
+    # Let in-flight runs finish recording their outcomes before returning.
+    for worker in workers:
+        worker.join()
+    return {"ran": dispatched}
