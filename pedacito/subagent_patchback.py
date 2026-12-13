@@ -177,7 +177,7 @@ def isolated_staging_copy(
     dest.mkdir(parents=True, exist_ok=True)
     base_content: dict[str, bytes] = {}
     for rel, data in sorted(baseline.working_bytes.items()):
-        if not data:                       # b"" means "absent" -- nothing to copy
+        if data is None:                   # absent (deleted/renamed-away): nothing to copy
             continue
         dst = dest / rel
         dst.parent.mkdir(parents=True, exist_ok=True)

@@ -319,6 +319,15 @@ def _is_state_path(name: str) -> bool:
             or n == ".pedacitoignore")
 
 
+def _is_git_meta_path(name: str) -> bool:
+    """True for the repository's own ``.git/`` directory (never user work)."""
+    n = name.replace("\\", "/")
+    while n.startswith("./"):
+        n = n[2:]
+    n = n.lstrip("/")
+    return n == ".git" or n.startswith(".git/")
+
+
 def is_dirty(root: Path | str) -> bool:
     """True when the working tree has any tracked or untracked user changes."""
     return bool(dirty_files(root))
@@ -406,13 +415,17 @@ def _sha256_hex(data: bytes) -> str:
 
 
 def _git_status_entries(root: Path) -> list[tuple[str, str, str, str]]:
-    """Parse ``git status --porcelain`` into ``(x, y, old, new)`` tuples.
+    """Parse ``git status --porcelain -uall`` into ``(x, y, old, new)`` tuples.
 
-    ``x``/``y`` are the staged/unstaged short codes; ``old``/``new`` are the
-    (possibly renamed) project-relative paths, unquoted. A rename line
-    ``R  old -> new`` yields the two distinct paths; everything else repeats
-    the one path for both."""
-    out = _git_raw(root, ["status", "--porcelain"])
+    ``-uall`` expands every file inside an untracked directory (``src/app.py``,
+    ``notes/todo.txt``) into its own entry, so no individual file is ever
+    dropped from the dirty baseline -- on an unborn ``git init`` and on a
+    committed repository alike. ``x``/``y`` are the staged/unstaged short
+    codes; ``old``/``new`` are the (possibly renamed) project-relative paths,
+    unquoted. A rename line ``R  old -> new`` yields the two distinct paths;
+    everything else repeats the one path for both. ``.git/`` and Pedacito's
+    ``.pedacito/`` bookkeeping are filtered out."""
+    out = _git_raw(root, ["status", "--porcelain", "-uall"])
     entries: list[tuple[str, str, str, str]] = []
     for line in out.splitlines():
         if len(line) < 4 or not line.strip():
@@ -425,6 +438,10 @@ def _git_status_entries(root: Path) -> list[tuple[str, str, str, str]]:
             old, new = _unquote(left), _unquote(right)
         else:
             old = new = _unquote(body)
+        if _is_state_path(new) or _is_state_path(old):
+            continue
+        if _is_git_meta_path(new) or _is_git_meta_path(old):
+            continue
         entries.append((x, y, old, new))
     return entries
 
@@ -442,23 +459,23 @@ def _git_ls_files_stage(root: Path) -> dict[str, tuple[str, str]]:
 
 
 def _index_blob_bytes(root: Path, index: dict[str, tuple[str, str]],
-                      rel: str) -> bytes:
+                      rel: str) -> bytes | None:
     entry = index.get(rel)
     if entry is None:
-        return b""
+        return None
     return _git_bytes(root, ["cat-file", "blob", entry[1]])
 
 
-def _disk_bytes(root: Path, rel: str) -> bytes:
-    """The exact working-tree bytes of a project-relative path (``b""`` when
-    absent or not a regular file)."""
+def _disk_bytes(root: Path, rel: str) -> bytes | None:
+    """The exact working-tree bytes of a project-relative path, or ``None``
+    when absent (not a regular file). A real 0-byte file yields ``b""``."""
     p = root / rel
     try:
         if p.is_file() and not p.is_symlink():
             return p.read_bytes()
     except OSError:
         pass
-    return b""
+    return None
 
 
 @dataclass(frozen=True)
@@ -469,8 +486,9 @@ class DirtyBaseline:
     permitted untracked files, renames and deletions) and the *staged* (index)
     bytes, each keyed by project-relative path with exact SHA-256 hashes. The
     bytes are bounded to the dirty paths only, never the whole tree. A value of
-    ``b""`` means "absent" (deleted from the working tree or removed from the
-    index). For a non-Git directory (or an unborn ``git init``) ``is_git`` /
+    ``None`` means "absent" (deleted from the working tree or removed from the
+    index); a real 0-byte file is recorded as ``b""``. For a non-Git directory
+    (or an unborn ``git init``) ``is_git`` /
     ``has_head`` / ``head_sha`` describe the fallback case.
     """
 
@@ -482,8 +500,8 @@ class DirtyBaseline:
     working: dict[str, str]             # rel -> SHA-256 of the working bytes
     untracked: tuple[str, ...]          # permitted untracked rel paths
     dirty: tuple[str, ...]              # every dirty rel path, in stable order
-    staged_bytes: dict[str, bytes]      # rel -> exact staged (index) bytes
-    working_bytes: dict[str, bytes]     # rel -> exact working-tree bytes
+    staged_bytes: dict[str, bytes | None]      # rel -> exact staged bytes (None = absent)
+    working_bytes: dict[str, bytes | None]     # rel -> exact working bytes (None = absent)
 
 
 def _capture_non_git_baseline(root: Path) -> DirtyBaseline:
@@ -538,11 +556,11 @@ def capture_dirty_baseline(root: Path | str) -> DirtyBaseline:
     untracked: list[str] = []
     order: list[str] = []
 
-    def add_staged(rel: str, data: bytes) -> None:
+    def add_staged(rel: str, data: bytes | None) -> None:
         if rel and not _is_state_path(rel):
             staged_bytes[rel] = data
 
-    def add_working(rel: str, data: bytes) -> None:
+    def add_working(rel: str, data: bytes | None) -> None:
         if rel and not _is_state_path(rel):
             working_bytes[rel] = data
             if rel not in order:
@@ -552,23 +570,25 @@ def capture_dirty_baseline(root: Path | str) -> DirtyBaseline:
         if x == "?" and y == "?":
             if not _is_state_path(new):
                 untracked.append(new)
-            add_working(new, _disk_bytes(repo, new))
+            data = _disk_bytes(repo, new)
+            if data is not None:
+                add_working(new, data)
             continue
         # Staged side: a rename/move or copy also removes `old` from the index.
         if x == "D":
-            add_staged(old, b"")
+            add_staged(old, None)
         elif x in "MARC":
             add_staged(new, _index_blob_bytes(repo, index_map, new))
             if x in "RC":
-                add_staged(old, b"")
+                add_staged(old, None)
         # Working side: the working tree always reflects both paths of a rename
         # (the old path is gone) and any staged/unstaged edit to the new one.
         if old and old != new:
-            add_working(old, b"")
+            add_working(old, None)
         add_working(new, _disk_bytes(repo, new))
 
-    staged = {rel: _sha256_hex(data) for rel, data in staged_bytes.items()}
-    working = {rel: _sha256_hex(data) for rel, data in working_bytes.items()}
+    staged = {rel: _sha256_hex(data or b"") for rel, data in staged_bytes.items()}
+    working = {rel: _sha256_hex(data or b"") for rel, data in working_bytes.items()}
     return DirtyBaseline(repo, True, has_head, head_sha, staged, working,
                          tuple(untracked), tuple(order), staged_bytes,
                          working_bytes)

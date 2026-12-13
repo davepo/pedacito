@@ -701,6 +701,60 @@ def _model_key(target: dict[str, Any]) -> Any:
     return leases.ModelKey(url, target["model"])
 
 
+def _profile_resolution(parent_ctx: session_ctx.SessionContext,
+                        spec: SubagentSpec,
+                        target: dict[str, Any]) -> Any:
+    """Resolve a spec to a :class:`delegation_plan.ProfileResolution`.
+
+    Prefers ``resolve_profile_ref`` (which decides hosted-ness by the endpoint
+    and reads exact pricing from the profile table). When that is unavailable
+    it synthesizes a resolution from the already-derived ``child_cfg``,
+    PRESERVING ``None`` prices for hosted profiles that did not declare them --
+    so a strict dollar cap can refuse an unpriced hosted call (A1) instead of
+    silently coercing ``None`` to ``0.0``.
+    """
+    from . import delegation_plan as _dp_mod
+
+    cfg = getattr(parent_ctx, "cfg", None)
+    profile = str(getattr(spec, "profile", "") or "").strip()
+    if cfg is not None and profile:
+        try:
+            avail = getattr(cfg, "_available_profiles", None)
+            res, _issues = _dp_mod.resolve_profile_ref(
+                cfg, profile, available_profiles=avail)
+            if res is not None:
+                return res
+        except Exception:
+            pass
+    child_cfg = target.get("child_cfg")
+    model_id = str(getattr(child_cfg, "model", "") or "").strip() \
+        if child_cfg is not None else ""
+    base_url = str(getattr(child_cfg, "base_url", "") or "").strip() \
+        if child_cfg is not None else ""
+    provider = str(getattr(child_cfg, "provider", "") or "").strip() \
+        if child_cfg is not None else ""
+    profile_name = profile
+    if not profile_name and child_cfg is not None:
+        profile_name = str(getattr(child_cfg, "active_profile", "") or "").strip()
+    return _dp_mod.ProfileResolution(
+        requested_ref=profile,
+        profile_name=profile_name,
+        model_id=model_id,
+        base_url=base_url,
+        provider=provider,
+        is_hosted=bool(target.get("is_hosted")),
+        arch_family=model_family(model_id),
+        price_input_per_mtok=_dp_mod._valid_price(
+            getattr(child_cfg, "price_input_per_mtok", None)),
+        price_output_per_mtok=_dp_mod._valid_price(
+            getattr(child_cfg, "price_output_per_mtok", None)),
+        price_cached_per_mtok=_dp_mod._valid_price(
+            getattr(child_cfg, "price_cached_per_mtok", None)),
+        price_cache_write_per_mtok=_dp_mod._valid_price(
+            getattr(child_cfg, "price_cache_write_per_mtok", None)),
+    )
+
+
 def _assign_child_ids(specs: list[SubagentSpec]) -> list[SubagentSpec]:
     """Assign a stable, unique ``child_id`` (1-based index default)."""
     out: list[SubagentSpec] = []
@@ -948,26 +1002,42 @@ class SubagentScheduler:
 
     # ---------------------------------------------------------------- budget
     def _reserve(self, spec: SubagentSpec) -> Any:
+        """Reserve budget for one worker through the shared guard (A1).
+
+        A real :class:`DelegationBudgetGuard` is called with its EXACT
+        signature ``reserve(profile_res, input_tokens, max_output_tokens)``
+        after resolving the spec to a :class:`ProfileResolution` that preserves
+        ``None`` prices for unpriced hosted profiles. A :class:`RunBudgetError`
+        is never swallowed here: it propagates to ``_execute_child``, which
+        fails the child closed without running it. A ``TypeError`` (from a
+        mismatched guard signature) likewise propagates instead of being
+        silently ignored.
+        """
         bg = self.budget_guard
         if bg is None:
             return None
         target = self._targets[spec.child_id]
         child_cfg = target.get("child_cfg")
-        try:
-            if hasattr(bg, "reserve_call"):
-                max_out = int(getattr(child_cfg, "max_output_tokens", 0) or 0) \
-                    or int(getattr(child_cfg, "max_tokens_step", 700) or 700)
-                prices = {
-                    "input": float(getattr(child_cfg, "price_input_per_mtok", 0.0) or 0.0),
-                    "output": float(getattr(child_cfg, "price_output_per_mtok", 0.0) or 0.0),
-                    "cached": float(getattr(child_cfg, "price_cached_per_mtok", 0.0) or 0.0),
-                    "cache_write": float(getattr(child_cfg, "price_cache_write_per_mtok", 0.0) or 0.0),
-                }
-                return bg.reserve_call(0, max_out, prices)
-            if hasattr(bg, "reserve"):
-                return bg.reserve(spec, target)
-        except Exception:
-            return None
+        from . import delegation_plan as _dp_mod
+        if isinstance(bg, _dp_mod.DelegationBudgetGuard):
+            profile_res = _profile_resolution(self.parent_ctx, spec, target)
+            est_in = int(getattr(child_cfg, "max_prompt_tokens", 0) or 0)
+            max_out = int(getattr(child_cfg, "max_output_tokens", 0) or 0) \
+                or int(getattr(child_cfg, "max_tokens_step", 700) or 700)
+            return bg.reserve(profile_res, est_in, max_out)
+        # Backward-compatible guards / test doubles.
+        if hasattr(bg, "reserve_call"):
+            max_out = int(getattr(child_cfg, "max_output_tokens", 0) or 0) \
+                or int(getattr(child_cfg, "max_tokens_step", 700) or 700)
+            prices = {
+                "input": float(getattr(child_cfg, "price_input_per_mtok", 0.0) or 0.0),
+                "output": float(getattr(child_cfg, "price_output_per_mtok", 0.0) or 0.0),
+                "cached": float(getattr(child_cfg, "price_cached_per_mtok", 0.0) or 0.0),
+                "cache_write": float(getattr(child_cfg, "price_cache_write_per_mtok", 0.0) or 0.0),
+            }
+            return bg.reserve_call(0, max_out, prices)
+        if hasattr(bg, "reserve"):
+            return bg.reserve(spec, target)
         return None
 
     def _settle(self, reservation: Any, actual_usd: float) -> None:
@@ -1134,7 +1204,7 @@ class SubagentScheduler:
         if spec.role != "general":
             return None
         root = getattr(self.parent_ctx, "root", None)
-        if root is None or not _is_git_repo(root):
+        if root is None:
             return None
         from . import subagent_patchback as sp
         staging = sp.prepare_staging(
@@ -1188,9 +1258,12 @@ class SubagentScheduler:
             return replace(outcome, files_touched=files,
                            patch_result=patch_result, status="review")
         # conflict / declined: the child ran, but integration failed; the step
-        # must not unblock dependents (W081/W082).
-        return replace(outcome, files_touched=files,
-                       patch_result=patch_result, status="failed")
+        # must not unblock dependents (W081/W082) and must report ok=False so a
+        # downstream caller can never misread it as a successful "done".
+        return replace(outcome, ok=False, files_touched=files,
+                       patch_result=patch_result, status="failed",
+                       error=getattr(patch_result, "detail", "")
+                       or "patch-back refused integration")
 
     # ------------------------------------------------------------ one child
     def _execute_child(self, spec: SubagentSpec,
@@ -1208,7 +1281,19 @@ class SubagentScheduler:
         child.cancel_event = self._cancel_events[cid]
         child.dependency_evidence = self._evidence_for(spec)
         self._emit_start(spec, child, attempt)
-        reservation = self._reserve(spec)
+        try:
+            reservation = self._reserve(spec)
+        except session_ctx.RunBudgetError as exc:
+            # Fail closed (A1): an unpriced hosted call or an over-cap worker
+            # never runs. Surface the refusal on the child's outcome and record
+            # it so dependents stay blocked -- no runner, no model load.
+            outcome = SubagentOutcome(
+                spec.role, getattr(child, "session_id", ""), False, "", [],
+                child_id=cid, attempt_id=attempt, status="failed",
+                error=f"budget refused: {exc}"[:300])
+            self._record(cid, outcome)
+            self._emit_finished(spec, outcome)
+            return outcome
         staging = None
         patch_result = None
         files_touched: tuple[str, ...] = ()
@@ -1339,9 +1424,30 @@ class SubagentScheduler:
         cfg = getattr(self.parent_ctx, "cfg", None)
         return bool(getattr(cfg, "kv_cache_persist", False)) if cfg is not None else False
 
+    def _parent_messages(self) -> list[dict] | None:
+        """The parent's last active prefix messages (for the real LH3 slot
+        save/restore hooks), resolved through the parent agent's back-reference
+        on ``cfg._agent`` (set by ``Agent`` at construction). ``None`` when no
+        live agent/messages are reachable."""
+        cfg = getattr(self.parent_ctx, "cfg", None)
+        agent = getattr(cfg, "_agent", None) if cfg is not None else None
+        msgs = getattr(agent, "_messages", None)
+        return msgs if isinstance(msgs, list) else None
+
     def _kv_save(self, client: Any) -> bool:
         if not self._kv_persist_enabled():
             return False
+        # The REAL LLMClient hook is `_slot_cache_save(messages)`; the public
+        # `save_slot_cache()` name exists only on test doubles (E2E rig).
+        save = getattr(client, "_slot_cache_save", None)
+        if callable(save):
+            try:
+                ok = bool(save(self._parent_messages()))
+                if ok:
+                    self._kv_saved = True
+                return ok
+            except Exception:
+                return False
         save = getattr(client, "save_slot_cache", None)
         if not callable(save):
             return False
@@ -1356,6 +1462,15 @@ class SubagentScheduler:
     def _kv_restore(self, client: Any) -> bool:
         if not self._kv_persist_enabled():
             return False
+        restore = getattr(client, "_slot_cache_restore", None)
+        if callable(restore):
+            try:
+                ok = bool(restore(self._parent_messages()))
+                if ok:
+                    self._kv_restored = True
+                return ok
+            except Exception:
+                return False
         restore = getattr(client, "restore_slot_cache", None)
         if not callable(restore):
             return False
@@ -1667,63 +1782,67 @@ class SubagentScheduler:
     def run(self) -> SchedulerRunResult:
         if self.run_result is not None:
             return self.run_result
-        self._load_checkpoint()
-        if self._paused:
+        register_active_scheduler(self)
+        try:
+            self._load_checkpoint()
+            if self._paused:
+                self.run_result = self._finalize()
+                return self.run_result
+
+            # Resumed completed steps are already done: seed them into `completed`
+            # so they are never re-run and their dependents can proceed.
+            completed: set[str] = set(self._outcomes)
+            failed: set[str] = set()
+            pending = [s.child_id for s in self.specs
+                       if s.child_id not in completed]
+            try:
+                while pending:
+                    if not self.keep_going and failed:
+                        for cid in pending:
+                            self._record(cid, self._blocked_outcome(
+                                self._by_id[cid],
+                                "aborted: an earlier step failed (keep_going=false)"))
+                        break
+                    ready = [cid for cid in pending
+                             if all(d in completed for d in self._deps[cid])]
+                    newly_blocked = [
+                        cid for cid in pending if cid not in ready and any(
+                            d in failed or d in self._cancelled_children
+                            for d in self._deps[cid])]
+                    if newly_blocked:
+                        for cid in newly_blocked:
+                            self._record(cid, self._blocked_outcome(
+                                self._by_id[cid], "a dependency did not complete"))
+                            pending.remove(cid)
+                        continue
+                    if ready:
+                        wave_specs = [self._by_id[cid] for cid in ready]
+                        self._run_wave(wave_specs)
+                        for cid in ready:
+                            pending.remove(cid)
+                            out = self._outcomes.get(cid)
+                            if out is None:
+                                continue
+                            if _step_completed(out):
+                                completed.add(cid)
+                            else:
+                                failed.add(cid)
+                        continue
+                    # No ready, no newly blocked: global cancel or (unexpected) cycle.
+                    if self._cancelled():
+                        for cid in pending:
+                            self._record(cid, self._cancelled_outcome(self._by_id[cid]))
+                    break
+            finally:
+                # Reload the parent once after all local groups (reclaim the lease),
+                # even if a swap or child-load error unwound the loop mid-batch.
+                self._finish_local()
+
+            self._persist_checkpoint()
             self.run_result = self._finalize()
             return self.run_result
-
-        # Resumed completed steps are already done: seed them into `completed`
-        # so they are never re-run and their dependents can proceed.
-        completed: set[str] = set(self._outcomes)
-        failed: set[str] = set()
-        pending = [s.child_id for s in self.specs
-                   if s.child_id not in completed]
-        try:
-            while pending:
-                if not self.keep_going and failed:
-                    for cid in pending:
-                        self._record(cid, self._blocked_outcome(
-                            self._by_id[cid],
-                            "aborted: an earlier step failed (keep_going=false)"))
-                    break
-                ready = [cid for cid in pending
-                         if all(d in completed for d in self._deps[cid])]
-                newly_blocked = [
-                    cid for cid in pending if cid not in ready and any(
-                        d in failed or d in self._cancelled_children
-                        for d in self._deps[cid])]
-                if newly_blocked:
-                    for cid in newly_blocked:
-                        self._record(cid, self._blocked_outcome(
-                            self._by_id[cid], "a dependency did not complete"))
-                        pending.remove(cid)
-                    continue
-                if ready:
-                    wave_specs = [self._by_id[cid] for cid in ready]
-                    self._run_wave(wave_specs)
-                    for cid in ready:
-                        pending.remove(cid)
-                        out = self._outcomes.get(cid)
-                        if out is None:
-                            continue
-                        if _step_completed(out):
-                            completed.add(cid)
-                        else:
-                            failed.add(cid)
-                    continue
-                # No ready, no newly blocked: global cancel or (unexpected) cycle.
-                if self._cancelled():
-                    for cid in pending:
-                        self._record(cid, self._cancelled_outcome(self._by_id[cid]))
-                break
         finally:
-            # Reload the parent once after all local groups (reclaim the lease),
-            # even if a swap or child-load error unwound the loop mid-batch.
-            self._finish_local()
-
-        self._persist_checkpoint()
-        self.run_result = self._finalize()
-        return self.run_result
+            unregister_active_scheduler(self)
 
     def _finalize(self) -> SchedulerRunResult:
         outcomes = []
@@ -1742,6 +1861,82 @@ class SubagentScheduler:
                                   self._pause_reason,
                                   self.parent_reload_failed,
                                   self.parent_reload_error)
+
+
+# --------------------------------------------------------------------------- #
+# Active-scheduler registry (9H: GUI/TUI cancel of LIVE scheduler children)
+# --------------------------------------------------------------------------- #
+
+_active_schedulers: dict[int, "SubagentScheduler"] = {}
+_active_schedulers_lock = threading.Lock()
+
+
+def register_active_scheduler(scheduler: "SubagentScheduler") -> None:
+    """Register a LIVE scheduler so a GUI/TUI cancel endpoint can cancel its
+    actually-running children by id -- never publishing a cosmetic "cancelled"
+    while the worker keeps running on the GPU."""
+    if scheduler is None:
+        return
+    with _active_schedulers_lock:
+        _active_schedulers[id(scheduler)] = scheduler
+
+
+def unregister_active_scheduler(scheduler: "SubagentScheduler") -> None:
+    """Remove a scheduler from the live registry (idempotent)."""
+    with _active_schedulers_lock:
+        _active_schedulers.pop(id(scheduler), None)
+
+
+def cancel_active_child(child_id: str) -> bool:
+    """Cancel one LIVE child across every registered scheduler.
+
+    Returns True when at least one registered scheduler knew the child id.
+    """
+    child_id = str(child_id or "")
+    cancelled = False
+    with _active_schedulers_lock:
+        scheds = list(_active_schedulers.values())
+    for sched in scheds:
+        if child_id in getattr(sched, "_by_id", {}):
+            try:
+                sched.cancel_child(child_id)
+                cancelled = True
+            except Exception:
+                pass
+    return cancelled
+
+
+def cancel_all_active_children(root: Path | str | None = None) -> int:
+    """Cancel every LIVE child of every registered scheduler.
+
+    With ``root`` given, only schedulers whose parent project root matches are
+    signalled. Returns the number of schedulers signalled.
+    """
+    n = 0
+    with _active_schedulers_lock:
+        scheds = list(_active_schedulers.values())
+    resolved_root = None
+    if root is not None:
+        try:
+            resolved_root = Path(root).expanduser().resolve()
+        except Exception:
+            resolved_root = None
+    for sched in scheds:
+        if resolved_root is not None:
+            try:
+                sched_root = getattr(sched.parent_ctx, "root", None)
+                if sched_root is None:
+                    continue
+                if Path(sched_root).expanduser().resolve() != resolved_root:
+                    continue
+            except Exception:
+                continue
+        try:
+            sched.cancel_all()
+            n += 1
+        except Exception:
+            pass
+    return n
 
 
 def _re_root_index(idx: Any, root: Path) -> Any:

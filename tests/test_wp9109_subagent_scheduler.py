@@ -43,8 +43,10 @@ HOSTED = "https://generativelanguage.googleapis.com/v1beta/openai"
 @pytest.fixture(autouse=True)
 def _isolate_singletons():
     leases.reset_default_lease_manager()
+    subagent._active_schedulers.clear()
     yield
     leases.reset_default_lease_manager()
+    subagent._active_schedulers.clear()
 
 
 # --------------------------------------------------------------------------- #
@@ -605,3 +607,223 @@ def test_child_load_failure_reloads_parent_and_preserves_clean_state(tmp_path, m
     assert parent.client.warmups == ["Qwen3-27B"]
     parent.model_lease.release()
     assert mgr.snapshot()["handoffs"] == []
+
+
+# --------------------------------------------------------------------------- #
+# 6. Gate G 9G regression: strict budget, non-git staging, conflict ok=False,
+#    KV slot hooks, and the live active-scheduler registry
+# --------------------------------------------------------------------------- #
+
+def test_unpriced_hosted_worker_fails_closed_under_strict_budget(tmp_path, monkeypatch):
+    from pedacito import delegation_plan
+    _patch_derive(monkeypatch, {
+        "gemini_h": {"base_url": HOSTED, "model": "gemini", "provider": "gemini"},
+    })
+    # A profile table WITHOUT price fields -> hosted + unknown pricing (A1).
+    cfg = _cfg(LOCAL, "Qwen3-27B", auto_route_allow_hosted=True,
+               profiles={"gemini_h": {"base_url": HOSTED, "model": "gemini",
+                                      "provider": "gemini"}})
+    budget = session_ctx.RunBudget(max_cost_usd=0.001)
+    parent = _parent(tmp_path / "proj", cfg)
+    ran: list[str] = []
+
+    def runner(ctx, spec, evidence=None):
+        ran.append(spec.child_id)
+        return subagent.SubagentOutcome("verifier", ctx.session_id, True, "x", [])
+
+    guard = delegation_plan.DelegationBudgetGuard(budget)
+    sched = subagent.SubagentScheduler(
+        parent, [subagent.SubagentSpec("verifier", "review", profile="gemini_h",
+                                        child_id="u1")],
+        runner=runner, budget_guard=guard)
+    result = sched.run()
+    # The unpriced hosted worker never ran, and its outcome is a clean failure.
+    assert ran == []
+    out = result.outcomes[0]
+    assert out.ok is False
+    assert "budget" in out.error.lower()
+
+
+def test_exhausted_budget_refuses_over_cap_worker(tmp_path, monkeypatch):
+    from pedacito import delegation_plan
+    _patch_derive(monkeypatch, {
+        "qwen9": {"base_url": LOCAL, "model": "Qwen3-9B"},
+    })
+    cfg = _cfg(LOCAL, "Qwen3-27B")
+    parent = _parent(tmp_path / "proj", cfg)
+    budget = session_ctx.RunBudget(max_cost_usd=0.001)
+    budget.spent_usd = 0.002                    # already over the cap
+    ran: list[str] = []
+
+    def runner(ctx, spec, evidence=None):
+        ran.append(spec.child_id)
+        return subagent.SubagentOutcome("explore", ctx.session_id, True, "x", [])
+
+    guard = delegation_plan.DelegationBudgetGuard(budget)
+    sched = subagent.SubagentScheduler(
+        parent, [subagent.SubagentSpec("explore", "q", ("a/**",), profile="qwen9",
+                                        child_id="u2")],
+        runner=runner, budget_guard=guard)
+    result = sched.run()
+    assert ran == []
+    assert result.outcomes[0].ok is False
+    assert "budget" in result.outcomes[0].error.lower()
+
+
+def test_non_git_general_worker_uses_isolated_staging(tmp_path):
+    root = tmp_path / "proj"                   # NOT a git repo
+    root.mkdir()
+    (root / "a.txt").write_text("base\n", encoding="utf-8")
+    cfg = _local_cfg()
+    cfg.model = ""
+    cfg.base_url = ""
+    parent = _parent(root, cfg)
+
+    def runner(ctx, spec, evidence=None):
+        assert ctx.root != parent.root        # isolated staging copy, never parent
+        (ctx.root / "a.txt").write_text("child edit\n", encoding="utf-8")
+        return subagent.SubagentOutcome("general", ctx.session_id, True,
+                                        "edited", [])
+
+    outcomes = subagent.run_parallel_subagents(
+        parent, [subagent.SubagentSpec("general", "edit", ("a.txt",))],
+        runner=runner)
+    out = outcomes[0]
+    # Full isolated patch-back pipeline applied the in-scope edit to the parent.
+    assert out.ok
+    assert out.patch_result is not None and out.patch_result.action == "applied"
+    assert out.files_touched == ("a.txt",)
+    assert (root / "a.txt").read_text(encoding="utf-8") == "child edit\n"
+
+
+def test_patch_back_conflict_sets_outcome_not_ok(tmp_path):
+    root = _init_git(tmp_path / "proj")
+    cfg = _local_cfg()
+    cfg.model = ""
+    cfg.base_url = ""
+    parent = _parent(root, cfg)
+
+    def runner(ctx, spec, evidence=None):
+        (ctx.root / "out.txt").write_text("out of scope\n", encoding="utf-8")
+        return subagent.SubagentOutcome("general", ctx.session_id, True, "edit", [])
+
+    outcomes = subagent.run_parallel_subagents(
+        parent, [subagent.SubagentSpec("general", "edit", ("src/a.py",),
+                                        child_id="w1")],
+        runner=runner)
+    out = outcomes[0]
+    assert out.patch_result is not None
+    assert out.patch_result.action == "conflict"
+    # A conflict must never leave outcome.ok == True.
+    assert out.ok is False
+    assert out.status == "failed"
+    assert out.error
+    assert not (root / "out.txt").exists()
+
+
+def test_kv_save_restore_use_real_slot_cache_hooks(tmp_path):
+    cfg = _cfg()
+    cfg.kv_cache_persist = True
+    parent = _parent(tmp_path / "proj", cfg)
+    parent.cfg._agent = SimpleNamespace(
+        _messages=[{"role": "system", "content": "s"}])
+
+    sched = subagent.SubagentScheduler(parent, [])
+
+    class RealClient:
+        def __init__(self):
+            self.saved: list = []
+            self.restored: list = []
+
+        def _slot_cache_save(self, messages):
+            self.saved.append(messages)
+            return True
+
+        def _slot_cache_restore(self, messages):
+            self.restored.append(messages)
+            return True
+
+    client = RealClient()
+    msgs = [[{"role": "system", "content": "s"}]]
+    assert sched._kv_save(client) is True
+    assert client.saved == msgs
+    assert sched._kv_saved is True
+    assert sched._kv_restore(client) is True
+    assert client.restored == msgs
+    assert sched._kv_restored is True
+
+
+def test_kv_save_restore_fallback_to_test_double_hooks(tmp_path):
+    cfg = _cfg()
+    cfg.kv_cache_persist = True
+    parent = _parent(tmp_path / "proj", cfg)
+    sched = subagent.SubagentScheduler(parent, [])
+
+    class TestDoubleClient:
+        def __init__(self):
+            self.saved = 0
+            self.restored = 0
+
+        def save_slot_cache(self):
+            self.saved += 1
+            return True
+
+        def restore_slot_cache(self):
+            self.restored += 1
+            return True
+
+    client = TestDoubleClient()
+    assert sched._kv_save(client) is True
+    assert client.saved == 1
+    assert sched._kv_restore(client) is True
+    assert client.restored == 1
+
+
+def test_active_scheduler_registry_cancel_active_child(tmp_path):
+    parent = _parent(tmp_path / "proj", _cfg())
+    sched = subagent.SubagentScheduler(
+        parent, [subagent.SubagentSpec("explore", "q", ("a/**",), child_id="w1")])
+    subagent.register_active_scheduler(sched)
+    try:
+        assert subagent.cancel_active_child("w1") is True
+        assert "w1" in sched._cancelled_children
+        assert sched._cancel_events["w1"].is_set()
+        assert subagent.cancel_active_child("nope") is False
+    finally:
+        subagent.unregister_active_scheduler(sched)
+
+
+def test_active_scheduler_registry_cancel_all_children(tmp_path):
+    parent = _parent(tmp_path / "proj", _cfg())
+    sched = subagent.SubagentScheduler(
+        parent, [subagent.SubagentSpec("explore", "q", ("a/**",), child_id="w1"),
+                 subagent.SubagentSpec("explore", "r", ("b/**",), child_id="w2")])
+    subagent.register_active_scheduler(sched)
+    try:
+        assert subagent.cancel_all_active_children() == 1
+        assert sched._cancel_events["w1"].is_set()
+        assert sched._cancel_events["w2"].is_set()
+        # A non-matching root scope cancels nothing.
+        assert subagent.cancel_all_active_children(root=tmp_path / "other") == 0
+    finally:
+        subagent.unregister_active_scheduler(sched)
+
+
+def test_active_scheduler_auto_registered_during_run(tmp_path):
+    parent = _parent(tmp_path / "proj", _cfg())
+    specs = [subagent.SubagentSpec("explore", "q", ("a/**",), child_id="w1")]
+    seen: list[set] = []
+
+    def runner(ctx, spec, evidence=None):
+        # While the scheduler runs, it must be discoverable in the registry.
+        with subagent._active_schedulers_lock:
+            seen.append(set(subagent._active_schedulers))
+        return subagent.SubagentOutcome("explore", ctx.session_id, True, "x", [])
+
+    sched = subagent.SubagentScheduler(parent, specs, runner=runner)
+    result = sched.run()
+    assert result.outcomes[0].ok and result.outcomes[0].digest == "x"
+    assert seen and id(sched) in seen[0]
+    # After the run it is unregistered (nothing left to cancel).
+    assert id(sched) not in subagent._active_schedulers
+    assert subagent.cancel_active_child("w1") is False

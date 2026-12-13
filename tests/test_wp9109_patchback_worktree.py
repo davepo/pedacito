@@ -134,12 +134,12 @@ def test_capture_dirty_baseline_exact_hashes(tmp_path):
     # Untracked file captured with its exact hash.
     assert b.working_bytes["new.txt"] == before["new.txt"]
     assert "new.txt" in b.untracked
-    # Rename: the old path is gone (b"") and the new path carries the content.
-    assert b.working_bytes["b.txt"] == b""
+    # Rename: the old path is gone (None) and the new path carries the content.
+    assert b.working_bytes["b.txt"] is None
     assert b.working_bytes["c.txt"] == before["c.txt"]
-    assert b.staged_bytes["b.txt"] == b""          # removed from the index
+    assert b.staged_bytes["b.txt"] is None          # removed from the index
     # Deletion captured as absent.
-    assert b.working_bytes["gone.txt"] == b""
+    assert b.working_bytes["gone.txt"] is None
     # A clean file is NOT in the dirty baseline.
     assert "clean.txt" not in b.working_bytes
     # Capturing must never mutate the repo.
@@ -414,3 +414,80 @@ def test_proposal_artifact_survives_cleanup(tmp_path):
     # The worktree is gone, but the recoverable proposal is retained.
     assert not staging.path.exists()
     assert path.exists()
+
+
+# ---------------------------------------------------------------------------
+# 7. Gate G 9F regression: `-uall` untracked directories + 0-byte files
+# ---------------------------------------------------------------------------
+
+def test_unborn_git_uall_captures_untracked_directory_files(tmp_path):
+    root = _init_repo(tmp_path, commit=False)   # git init, no first commit
+    (root / "top.py").write_text("top\n", encoding="utf-8")
+    (root / "src").mkdir()
+    (root / "src" / "app.py").write_text("app\n", encoding="utf-8")
+    (root / "src" / "__init__.py").write_bytes(b"")   # a real 0-byte file
+
+    b = sp.capture_dirty_baseline(root)
+    assert b.is_git and not b.has_head
+    # `-uall`: every file inside the untracked src/ directory is captured
+    # individually -- never dropped as a bare "src/" entry.
+    assert b.working_bytes["src/app.py"] == b"app\n"
+    assert b.working_bytes["src/__init__.py"] == b""
+    assert b.working_bytes["top.py"] == b"top\n"
+    assert "src/" not in b.working_bytes
+    assert "src" not in b.working_bytes
+
+    staging = sp.prepare_staging(root, session_id="ses_u2", name="wt")
+    try:
+        assert staging.kind == "staging_copy"
+        assert set(staging.base_content) == {
+            "top.py", "src/app.py", "src/__init__.py"}
+        assert staging.base_content["src/__init__.py"] == b""
+        assert (staging.path / "src" / "app.py").exists()
+    finally:
+        sp.cleanup_staging(staging)
+
+
+def test_committed_repo_uall_captures_untracked_directory_files(tmp_path):
+    root = _init_repo(tmp_path, commit=True)
+    (root / "notes").mkdir()
+    (root / "notes" / "todo.txt").write_text("todo\n", encoding="utf-8")
+
+    b = sp.capture_dirty_baseline(root)
+    assert b.is_git and b.has_head
+    assert b.working_bytes["notes/todo.txt"] == b"todo\n"
+    assert "notes/todo.txt" in b.untracked
+    assert "notes/" not in b.working_bytes
+
+
+def test_isolated_staging_copy_preserves_zero_byte_files(tmp_path):
+    root = tmp_path / "project"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_bytes(b"")   # 0-byte file
+    (root / "main.py").write_text("main\n", encoding="utf-8")
+
+    b = sp.capture_dirty_baseline(root)
+    assert not b.is_git
+    assert b.working_bytes["pkg/__init__.py"] == b""
+
+    staging = sp.prepare_staging(root, session_id="ses_z", name="wt")
+    try:
+        assert staging.kind == "staging_copy"
+        # The 0-byte file is carried into base_content (never dropped), so a
+        # child edit diffs cleanly instead of a spurious hash_drift conflict.
+        assert "pkg/__init__.py" in staging.base_content
+        assert staging.base_content["pkg/__init__.py"] == b""
+        assert (staging.path / "pkg" / "__init__.py").exists()
+
+        (staging.path / "pkg" / "__init__.py").write_text(
+            "__version__ = '1.0'\n", encoding="utf-8")
+        diff = sp.extract_child_diff(staging.path, staging.base_content)
+        assert any(c.rel == "pkg/__init__.py" and c.kind == "modified"
+                   for c in diff.changes)
+
+        result = sp.patch_back(root, b, diff, child_id="z")
+        assert result.ok and result.action == "applied"
+        assert (root / "pkg" / "__init__.py").read_text(
+            encoding="utf-8") == "__version__ = '1.0'\n"
+    finally:
+        sp.cleanup_staging(staging)
