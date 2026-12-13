@@ -23,15 +23,15 @@ button, input, select, textarea {
 }
 button {
   cursor: pointer;
-  background: color-mix(in srgb, var(--accent) 14%, var(--surface-alt));
-  border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--bg) 60%, transparent),
-              inset 0 1px 0 color-mix(in srgb, var(--accent) 18%, transparent);
+  background: color-mix(in srgb, #ffffff 7%, var(--surface-alt));
+  border-color: color-mix(in srgb, #ffffff 16%, var(--border));
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .38),
+              inset 0 1px 0 rgba(255, 255, 255, .07);
   transition: background .12s ease, border-color .12s ease, box-shadow .12s ease;
 }
 button:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 24%, var(--surface-alt));
-  border-color: color-mix(in srgb, var(--accent) 68%, var(--border));
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-alt));
+  border-color: var(--accent);
 }
 button:active:not(:disabled) {
   box-shadow: inset 0 1px 2px color-mix(in srgb, var(--bg) 65%, transparent);
@@ -44,36 +44,58 @@ button.primary {
   background: var(--accent); color: var(--accent-fg);
   border-color: color-mix(in srgb, var(--accent-fg) 22%, var(--accent));
   font-weight: 700;
-  box-shadow: 0 1px 3px color-mix(in srgb, var(--bg) 65%, transparent),
-              inset 0 1px 0 color-mix(in srgb, var(--accent-fg) 20%, transparent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .24),
+              inset 0 1px 0 color-mix(in srgb, var(--accent-fg) 18%, transparent);
 }
 button.primary:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent-fg) 14%, var(--accent));
-  border-color: color-mix(in srgb, var(--accent-fg) 30%, var(--accent));
+  background: color-mix(in srgb, var(--accent-fg) 12%, var(--accent));
+  border-color: color-mix(in srgb, var(--accent-fg) 28%, var(--accent));
 }
 button.danger {
   background: var(--danger); color: var(--danger-fg);
   border-color: color-mix(in srgb, var(--danger-fg) 22%, var(--danger));
   font-weight: 600;
-  box-shadow: 0 1px 3px color-mix(in srgb, var(--bg) 65%, transparent),
-              inset 0 1px 0 color-mix(in srgb, var(--danger-fg) 18%, transparent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .24),
+              inset 0 1px 0 color-mix(in srgb, var(--danger-fg) 16%, transparent);
 }
 button.danger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--danger-fg) 14%, var(--danger));
-  border-color: color-mix(in srgb, var(--danger-fg) 30%, var(--danger));
+  background: color-mix(in srgb, var(--danger-fg) 12%, var(--danger));
+  border-color: color-mix(in srgb, var(--danger-fg) 28%, var(--danger));
 }
 button.ghost {
-  background: color-mix(in srgb, var(--accent) 7%, var(--surface-alt));
-  border-color: color-mix(in srgb, var(--accent) 26%, var(--border));
-  color: color-mix(in srgb, var(--text) 92%, var(--muted));
-  box-shadow: 0 1px 1px color-mix(in srgb, var(--bg) 45%, transparent);
+  background: color-mix(in srgb, #ffffff 4%, var(--surface-alt));
+  border-color: color-mix(in srgb, #ffffff 12%, var(--border));
+  color: color-mix(in srgb, var(--text) 90%, var(--muted));
+  box-shadow: none;
 }
 button.ghost:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 17%, var(--surface-alt));
-  border-color: color-mix(in srgb, var(--accent) 58%, var(--border));
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface-alt));
+  border-color: var(--accent);
   color: var(--text);
 }
 button.small { font-size: 12px; padding: 2px 8px; }
+
+/* Option A (Crisp Elevated Surface) for light built-in & engine themes */
+:where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) button:not(.primary):not(.danger) {
+  background: color-mix(in srgb, #ffffff 88%, var(--surface));
+  border-color: color-mix(in srgb, var(--text) 20%, var(--border));
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .08);
+}
+:where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) button:not(.primary):not(.danger):hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+:where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) button.ghost {
+  background: color-mix(in srgb, #ffffff 82%, var(--surface-alt));
+  border-color: color-mix(in srgb, var(--text) 14%, var(--border));
+  color: var(--text);
+  box-shadow: 0 1px 1px rgba(15, 23, 42, .05);
+}
+:where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) button.ghost:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text);
+}
 
 /* Keep borderless / tab / inline buttons free of default button chrome */
 .lang-switch .lang-btn,
@@ -177,10 +199,10 @@ textarea { resize: none; background: var(--surface); }
   text-transform: uppercase; color: var(--muted); }
 #profile { max-width: 180px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #theme { font-size: 12px; width: auto; min-width: 155px; padding-right: 24px; }
-#settingsBtn { border-color: color-mix(in srgb, var(--accent) 36%, var(--border)); }
+#settingsBtn { border-color: color-mix(in srgb, #ffffff 16%, var(--border)); }
 .lang-switch { display: inline-flex; align-items: center;
-  background: color-mix(in srgb, var(--accent) 9%, var(--surface-alt));
-  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  background: color-mix(in srgb, #ffffff 5%, var(--surface-alt));
+  border: 1px solid color-mix(in srgb, #ffffff 14%, var(--border));
   border-radius: 999px; padding: 1px; gap: 1px; }
 .lang-switch select { border: 0; background: transparent; color: var(--text);
   font-size: 11px; font-weight: 700; letter-spacing: .4px; padding: 3px 7px;
@@ -192,8 +214,8 @@ textarea { resize: none; background: var(--surface); }
 .lang-switch .lang-btn:hover { color: var(--text); }
 .lang-switch .lang-btn.on { background: var(--accent); color: var(--accent-fg); }
 #exitBtn {
-  border-color: color-mix(in srgb, var(--danger) 46%, var(--border));
-  background: color-mix(in srgb, var(--danger) 12%, var(--surface-alt));
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+  background: color-mix(in srgb, #ffffff 4%, var(--surface-alt));
   color: var(--danger);
 }
 #exitBtn:hover { background: var(--danger); color: var(--danger-fg); border-color: var(--danger); }
@@ -202,16 +224,35 @@ textarea { resize: none; background: var(--surface); }
   background: var(--surface-alt); border: 1px solid var(--border); border-radius: 999px;
   padding: 3px 10px; max-width: 420px; overflow: hidden; white-space: nowrap; }
 button.chip, label.chip, #modelChip, #indexChip, #autoRouteChip, #subagentsChip, #postEditVerifyChip {
-  background: color-mix(in srgb, var(--accent) 9%, var(--surface-alt));
-  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
-  box-shadow: 0 1px 1px color-mix(in srgb, var(--bg) 45%, transparent);
+  background: color-mix(in srgb, #ffffff 5%, var(--surface-alt));
+  border-color: color-mix(in srgb, #ffffff 14%, var(--border));
+  box-shadow: 0 1px 1px rgba(0, 0, 0, .22);
   transition: background .12s ease, border-color .12s ease;
 }
 button.chip:hover:not(:disabled), label.chip:hover,
 #modelChip:hover, #indexChip:hover:not(:disabled),
 #autoRouteChip:hover, #subagentsChip:hover, #postEditVerifyChip:hover {
-  background: color-mix(in srgb, var(--accent) 18%, var(--surface-alt));
-  border-color: color-mix(in srgb, var(--accent) 58%, var(--border));
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface-alt));
+  border-color: var(--accent);
+}
+:where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) :is(#settingsBtn, .lang-switch, button.chip, label.chip, #modelChip, #indexChip, #autoRouteChip, #subagentsChip, #postEditVerifyChip) {
+  background: color-mix(in srgb, #ffffff 90%, var(--surface));
+  border-color: color-mix(in srgb, var(--text) 16%, var(--border));
+  box-shadow: 0 1px 1px rgba(15, 23, 42, .05);
+}
+:where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) #exitBtn {
+  background: #ffffff;
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .06);
+}
+:where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) #exitBtn:hover {
+  background: var(--danger);
+  color: var(--danger-fg);
+  border-color: var(--danger);
+}
+:where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) :is(button.chip, label.chip, #modelChip, #indexChip, #autoRouteChip, #subagentsChip, #postEditVerifyChip):hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
 }
 .chip b { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .chip .small-text { margin-left: 2px; }
