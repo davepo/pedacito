@@ -18,8 +18,13 @@ Release delivering **v0.9.1** across three hardening, parity, and delegation wav
 
 ### Wave 3 — CLI, Scheduler, Delegation & Packaging
 - **CLI, Router, Deps, Scheduler (W036–W040) & Runner Heartbeat**: improved routing, dependency checks, scheduler stability, and live runner heartbeats.
-- **First-Class Multi-Role Delegation & Single-GPU Model Swapping**: `SubagentScheduler` multi-role delegation, `root`-scoped cancellation, and single-GPU model lease swapping.
+- **First-Class Multi-Role Delegation & Single-GPU Model Swapping**: `SubagentScheduler` multi-role delegation (`explore`, `general`, `verifier`), policy-checked `subagent_patchback` preserving pre-existing dirty edits, `root`-scoped cancellation, and cross-process single-GPU model lease swapping.
 - **Static JS Integrity & Release Hygiene**: automated ES-module import/export static verification across `pedacito/gui/static/**/*.js`.
+
+### Wave 4 — Dogfood Hardening, Endurance & Daily-Driver UX Polish
+- **Endurance & Interleaved Loop Resilience**: per-task `RunBudget` deadline refresh between Auto-loop tasks when uncapped (`max_minutes == 0`), automatic `pytest` missing-plugin fallback (`-o addopts=`) in `run_test`/`run`, Qwen4 `<tool_call>` glitch recovery with streak-reset schema nudges, write-tool gating for `_code_shaped_prose`, flexible `task.tasks` aliases, and XML tool-call prose scrubbing.
+- **Local Model Identity & Daemon Parity**: quantization-exact HuggingFace/GGUF model-ID matching (handling shard paths and filename infixes like `-Exp-`), plus mid-countdown opt-out race guard in `DaemonServer._cooldown_watch`.
+- **Sessions, Personas & GUI Polish**: auto-cleaned session titles, slugged `.pedacito/sessions/*.md` logs, serialized `[sub-01 · role · model]` subagent labels nested behind a collapsible parent toggle, live + persisted status glyphs (`●` / `⇄` / `⏸` / `✓` / `■` / `✕` / `○`) on sidebar rows and session tabs, dedicated **Subagents** composer toggle, zero-friction on-demand Ask indexing, fresh empty `+ New Tab`, lazy preview iframe boot guard (eliminating opaque-origin CORS spam), reactive `#sendBtn` preflight rendering, consistent persona Stop/Confirm/Approve labels across all 5 packs, crisp elevated light/dark button styling, `pedacito[full]` expanded to all 6 user-facing extras (`vision`, `browser`, `keyring`, `voice`, `router`, `desktop`), and cross-OS CI portability across Linux, macOS, and Windows (Python 3.11–3.14).
 
 ## v0.9.0 — 2026-12-11
 

@@ -2,7 +2,7 @@
 
 # <img src="pedacito/gui/static/icons/pedacito.png" alt="" width="32" height="32" align="absmiddle" /> Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.9.0-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.9.1-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -59,6 +59,20 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp) 
 
 Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
 
+## Novedades en 0.9.1
+
+**v0.9.1** es un lanzamiento de **endurecimiento profundo, orquestación multimodelo en una sola GPU y pulido de uso diario** en almacenamiento, fiabilidad, paridad de escritorio/TUI y pruebas reales desatendidas — manteniendo 100% Python 3.11+ puro sin Node.js:
+
+| Función | Resumen | Enlace a la documentación |
+|---|---|---|
+| **Delegación multirol de primera clase y cambio en GPU única** | Delegación multirol `task` con `SubagentScheduler` (`explore`, `general`, `verifier` con `profile` y `evidence_scope` disjunto), `subagent_patchback` verificado por políticas que conserva ediciones previas sin confirmar, leases de GPU por dispositivo entre procesos (`ModelLeaseManager`), coincidencia exacta de IDs HuggingFace/GGUF con cuantización (soportando fragmentos e infijos como `-Exp-`) y un interruptor **Subagentes** junto a **✦ Auto-delegar** en el compositor. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md) |
+| **Resistencia, reintentos alojados y resiliencia de herramientas** | Reinicio por tarea del límite `RunBudget` entre tareas del bucle Auto (evitando timeouts de subproceso a los 15 minutos en sesiones desatendidas largas), reintentos y cooldowns alojados unificados (con paridad de cancelación a mitad de cuenta atrás entre daemon y GUI), recuperación automática de plugins faltantes de `pytest` (`-o addopts=`) en `run_test`/`run`, recuperación de fallos `<tool_call>` de Qwen4 y limpieza de XML en la prosa del chat. | [USAGE.md](docs/es/USAGE.md) |
+| **Nombres de sesión, anidamiento, estado y pulido de GUI** | Títulos de sesión limpios automáticamente, registros `.pedacito/sessions/*.md` con slug legible, etiquetas serializadas `[sub-01 · rol · modelo]` para subagentes anidados bajo su sesión padre en un bloque plegable, indicadores de estado en vivo y persistidos (`●` / `⇄` / `⏸` / `✓` / `■` / `✕` / `○`) tanto en la barra lateral como en las pestañas de sesión, indexación bajo demanda sin fricción en Ask, pestañas `+ Nueva pestaña` limpias, botón `#sendBtn` reactivo, etiquetas de persona consistentes para Detener/Confirmar/Aprobar en los 5 paquetes y botones elevados claros/oscuros. | [USAGE.md](docs/es/USAGE.md) |
+| **Endurecimiento SQLite, escritorio PySide6, TUI y extras completos** | Migraciones SQLite en todas las etiquetas, seguridad FTS5/BM25, corrección de actualización incremental en rutas cortas 8.3 de Windows, paridad de escritorio PySide6, bucle TUI sin bloqueos con Ctrl+C/señales/portapapeles seguros, `pedacito[full]` ampliado a los 6 extras de usuario (`vision`, `browser`, `keyring`, `voice`, `router`, `desktop`) y verificación estática automatizada de módulos ES en CI para Linux, macOS y Windows. | [INSTALLATION.md](docs/es/INSTALLATION.md) |
+
+<details>
+<summary>Versiones anteriores (v0.3.0 – v0.9.0)</summary>
+
 ## Novedades en 0.9.0
 
 **v0.9.0** ofrece una **experiencia diaria donde todo "simplemente funciona"**, **paridad de doble bucle local + alojado**, **5 Paquetes de Persona EN/ES integrados**, la **Compuerta de Alucinaciones Materiales Fundamentada en Código**, **Eval Harness v3**, **Composición RLM Acotada** y evolución automatizada del arnés a nivel de código con **`pdc evolve`**, manteniendo la instalación núcleo en Python 3.11+ puro sin Node.js:
@@ -70,9 +84,6 @@ Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para
 | **5 Paquetes de Persona EN/ES integrados** | Capas estilísticas y de flujo de trabajo libres de marcas (**El Capitán / The Captain**, **El Audaz / The Maverick**, **La Estratega / The Fixer**, **El Taller / The Atelier**, **El Alquimista / The Alchemist**) con indicaciones de `<40` tokens y paquetes de usuario en `~/.config/pedacito/personas/`, separados de los roles restrictivos de capacidad `AgentPersona` (`pedacito/personas/{roles,packs}`). | [TECHNIQUES.es.md](TECHNIQUES.es.md) |
 | **Compuerta de Alucinaciones Materiales Fundamentada en Código** | Verificación en dos etapas (`pedacito/grounding_gate.py`) que combina comprobación determinista en milisegundos de rutas, símbolos, líneas, pruebas y métricas con un juez opcional en Etapa 2. Clasifica hallazgos en **Materiales** frente a **Menores**, bloquea la autoaceptación desatendida ante marcas materiales y se integra en `ask`, `audit`, `review`, informes de entrega de Campañas y `scorecard.json`. | [TECHNIQUES.es.md](TECHNIQUES.es.md) |
 | **Eval Harness v3, Composición RLM Acotada y `pdc evolve`** | **Eval Harness v3** agrega Pooled Criterion Pass Rate denso, Hallucination-Gated All-Pass Rate, Near-Pass (`0`/`<=1`/`<=2`), barras de fiabilidad a 3 intentos, contabilidad de costo en 5 cubetas, divisiones estratificadas y matrices de transferencia entre modelos y con razonamiento desactivado. La **Composición RLM Acotada** (`pedacito/rlm_exec.py`) habilita `sub_query`/`map_chunks`/`chunk_text` de solo lectura dentro del sandbox AST de `mcp_codemode` más trayectorias de currículo de descomposición en 3 etapas. **`pdc evolve`** automatiza la evolución a nivel de código del arnés con archivo en disco (`.pedacito/evolve/`), frontera de Pareto precisión-vs-contexto, compuerta `min_delta` y bloqueos de seguridad no anulables. | [TECHNIQUES.es.md](TECHNIQUES.es.md) |
-
-<details>
-<summary>Versiones anteriores (v0.3.0 – v0.8.6)</summary>
 
 ## Novedades en 0.8.6
 

@@ -2,7 +2,7 @@
 
 # <img src="pedacito/gui/static/icons/pedacito.png" alt="" width="32" height="32" align="absmiddle" /> Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.9.0-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.9.1-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -62,6 +62,20 @@ Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
 
+## What's new in 0.9.1
+
+**v0.9.1** is a deep **hardening, single-GPU multi-model orchestration, and daily-driver polish release** across storage, reliability, desktop/TUI parity, and real-world unattended dogfooding — still 100% pure Python 3.11+ with zero Node.js:
+
+| Feature | Summary | Docs link |
+|---|---|---|
+| **First-Class Multi-Role Delegation & Single-GPU Swapping** | `SubagentScheduler` multi-role `task` delegation (`explore`, `general`, `verifier` with `profile` and disjoint `evidence_scope`), policy-checked `subagent_patchback` preserving pre-existing dirty user edits, cross-process device-aware GPU leases (`ModelLeaseManager`), quant-exact HuggingFace/GGUF model-ID matching (handling shard paths and filename infixes like `-Exp-`), and a dedicated **Subagents** toggle beside **✦ Auto-delegate** in the GUI composer. | [ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| **Endurance, Hosted Retries & Tool Resilience** | Per-task `RunBudget` deadline refresh between Auto-loop tasks (preventing 15-minute subprocess timeouts on multi-hour unattended runs), unified hosted retries & provider cooldowns (with mid-countdown daemon/GUI opt-out parity), automatic `pytest` missing-plugin recovery (`-o addopts=`) in `run_test`/`run`, Qwen4 `<tool_call>` glitch recovery, and XML tool-call prose scrubbing. | [USAGE.md](docs/USAGE.md) |
+| **Session Naming, Nesting, Status & Daily-Driver GUI Polish** | Auto-cleaned session titles, slugged `.pedacito/sessions/*.md` logs, serialized `[sub-01 · role · model]` subagent labels nested behind a collapsible toggle under their parent session, live + persisted status glyphs (`●` / `⇄` / `⏸` / `✓` / `■` / `✕` / `○`) on both sidebar rows and session tabs, zero-friction on-demand Ask indexing, fresh empty `+ New Tab`, reactive `#sendBtn` preflight state, consistent persona Stop/Confirm/Approve labels across all 5 packs, and crisp elevated light/dark button styling. | [USAGE.md](docs/USAGE.md) |
+| **SQLite Hardening, PySide6 Desktop, TUI & Full Extras** | All-tag SQLite migrations, FTS5/BM25 query safety, Windows 8.3 incremental refresh fix, PySide6 desktop parity, zero-deadlock TUI event loop with safe Ctrl+C/signals/clipboard, `pedacito[full]` expanded to include all 6 user-facing extras (`vision`, `browser`, `keyring`, `voice`, `router`, `desktop`), and automated JS ES-module static integrity checks across Linux, macOS, and Windows CI. | [INSTALLATION.md](docs/INSTALLATION.md) |
+
+<details>
+<summary>Previous releases (v0.3.0 – v0.9.0)</summary>
+
 ## What's new in 0.9.0
 
 **v0.9.0** brings a **"Just Works" daily-driver experience**, **dual-loop local-first + hosted parity**, **5 built-in EN/ES Persona Packs**, the **Source-Grounded Material Hallucination Gate**, **Eval Harness v3**, **Bounded RLM Composition**, and **`pdc evolve`** automated code-level harness evolution — all while keeping core installs pure Python 3.11+ with zero Node.js:
@@ -73,9 +87,6 @@ Client Protocol for editors and agent hosts.
 | **5 Built-in EN/ES Persona Packs** | Trademark-free stylistic & workflow overlays (**The Captain / El Capitán**, **The Maverick / El Audaz**, **The Fixer / La Estratega**, **The Atelier / El Taller**, **The Alchemist / El Alquimista**) with `<40`-token prompt nudges and user-only packs in `~/.config/pedacito/personas/`, separated from capability-narrowing `AgentPersona` roles (`pedacito/personas/{roles,packs}`). | [TECHNIQUES.md](TECHNIQUES.md) |
 | **Source-Grounded Material Hallucination Gate** | Two-stage verification (`pedacito/grounding_gate.py`) combining millisecond-fast deterministic path/symbol/line/test-pass/metric grounding with an optional Stage-2 judge. Distinguishes **Material** vs **Minor** hallucinations, blocks unattended auto-acceptance on Material flags, and integrates into `ask`, `audit`, `review`, Campaign Handoff Reports, and `scorecard.json`. | [TECHNIQUES.md](TECHNIQUES.md) |
 | **Eval Harness v3, Bounded RLM Composition & `pdc evolve`** | **Eval Harness v3** adds dense Pooled Criterion Pass Rate, Hallucination-Gated All-Pass Rate, Near-Pass (`0`/`<=1`/`<=2`), 3-trial reliability bars, 5-bucket token cost accounting, stratified splits, and Cross-Model + Thinking-Off transfer matrices. **Bounded RLM Composition** (`pedacito/rlm_exec.py`) enables read-only `sub_query`/`map_chunks`/`chunk_text` inside `mcp_codemode`'s AST sandbox plus 3-stage decomposition-curriculum trajectories. **`pdc evolve`** automates code-level harness evolution with a filesystem archive (`.pedacito/evolve/`), Pareto accuracy-vs-context frontier, `min_delta` promotion gate, and non-overridable security lockouts. | [TECHNIQUES.md](TECHNIQUES.md) |
-
-<details>
-<summary>Previous releases (v0.3.0 – v0.8.6)</summary>
 
 ## What's new in 0.8.6
 
