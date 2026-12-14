@@ -466,7 +466,8 @@ def fault_server():
 
 
 def test_fault_server_retries_hosted_502_429_and_succeeds(fault_server, monkeypatch):
-    monkeypatch.setattr("pedacito.llm.time.sleep", lambda s: None)
+    monkeypatch.setattr(LLMClient, "_sleep_cancelable",
+                        lambda self, seconds, cancel_event=None: None)
     monkeypatch.setattr("pedacito.llm.random.uniform", lambda a, b: 0.0)
     fault_server.plan = [
         {"kind": "http", "status": 502, "body": {"error": "bad gateway"}},
@@ -497,7 +498,8 @@ def test_fault_server_retries_hosted_502_429_and_succeeds(fault_server, monkeypa
 
 def test_fault_server_gemini_429_retry_delay_end_to_end(fault_server, monkeypatch):
     sleeps = []
-    monkeypatch.setattr("pedacito.llm.time.sleep", sleeps.append)
+    monkeypatch.setattr(LLMClient, "_sleep_cancelable",
+                        lambda self, seconds, cancel_event=None: sleeps.append(seconds))
     monkeypatch.setattr("pedacito.llm.random.uniform", lambda a, b: 0.0)
     fault_server.plan = [
         {

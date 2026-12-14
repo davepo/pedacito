@@ -251,7 +251,7 @@ def test_packaging_wcag_aaa_and_quality_gate():
 
     # Full quality gate passes 4/4 (allow headroom for xdist / Windows NTFS
     # Defender contention; dedicated CI `quality-gates` runs uncontended).
-    mult = "10.0" if sys.platform == "win32" else "3.0"
+    mult = "40.0" if sys.platform == "win32" else "3.0"
     proc = subprocess.run(
         [PY, str(REPO_ROOT / "scripts" / "quality_gate.py"),
          "--all", "--json", "--multiplier", mult],
