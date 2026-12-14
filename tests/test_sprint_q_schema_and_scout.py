@@ -131,11 +131,13 @@ def test_schema_for_delegates_byte_identically(attrs):
     cfg.sources = {}
     for k, v in attrs.items():
         setattr(cfg, k, v)
+    from pedacito.tools import schema as schema_mod
     s = tools.schema_for(cfg)
     built = tools.build_gather_json_schema(
         s["properties"]["action"]["enum"], tools.reasoning_first(cfg),
         compact=bool(getattr(cfg, "compact_step_schema", False)),
-        drop=_drop_for(cfg))
+        drop=_drop_for(cfg),
+        extended_task=schema_mod._extended_task_enabled(cfg))
     assert json.dumps(built) == json.dumps(s)
 
 

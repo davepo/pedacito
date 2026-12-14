@@ -3184,7 +3184,7 @@ def test_calibrate_tokenizer_reads_the_count_shape(monkeypatch):
 
     monkeypatch.setattr("pedacito.llm.requests.post", fake_post)
     client = _client()
-    client.calibrate_tokenizer()
+    client.calibrate_tokenizer(force=True)
     assert urls == ["http://127.0.0.1:1/api/v0/tokenize"]   # first hit wins
     assert abs(client.chars_per_token - 2.0) < 0.05
     assert 48 <= client.estimate_tokens("x" * 100) <= 52
@@ -3212,7 +3212,7 @@ def test_calibrate_tokenizer_falls_back_to_the_llamacpp_endpoint(monkeypatch):
 
     monkeypatch.setattr("pedacito.llm.requests.post", fake_post)
     client = _client()
-    client.calibrate_tokenizer()
+    client.calibrate_tokenizer(force=True)
     assert urls == ["http://127.0.0.1:1/api/v0/tokenize",
                     "http://127.0.0.1:1/tokenize"]
     assert abs(client.chars_per_token - 4.0) < 0.1
@@ -3229,7 +3229,7 @@ def test_calibrate_tokenizer_keeps_the_heuristic_without_an_endpoint(
     monkeypatch.setattr("pedacito.llm.requests.post",
                         lambda *a, **k: Missing())
     client = _client()
-    client.calibrate_tokenizer()
+    client.calibrate_tokenizer(force=True)
     assert client.chars_per_token == 0.0
     from pedacito import llm as llm_mod
     assert client.estimate_tokens("hello world") == \
@@ -3245,7 +3245,7 @@ def test_calibrate_tokenizer_rejects_implausible_ratios(monkeypatch):
 
     monkeypatch.setattr("pedacito.llm.requests.post", lambda *a, **k: Resp())
     client = _client()
-    client.calibrate_tokenizer()
+    client.calibrate_tokenizer(force=True)
     assert client.chars_per_token == 0.0
 
 

@@ -6,7 +6,7 @@ import {
   autotuneTab as renderAutotuneTab, buildHcRender, calChips, calLine, calTitle,
   calibrateAllModal, calibrateModal, checkUpdateNow, checkedAtText,
   credentialsTab as renderCredentialsTab, depsSection as renderDepsSection,
-  doImport, doScan, fmtCtx, fmtPricePair, fmtSize, groupRows, hcPicked,
+  doImport, doScan, fmtCtx, fmtPricePair, fmtSize, groupRows, hcPicked, hcVisible,
   loadUpdateState, normUrl, openHostedDialog, pickedRows, profileCalibrating,
   routerCard, rowKey, sanitizeName, setPicks, wizard as renderWizard,
 } from './views/settings_providers.js';
@@ -65,6 +65,7 @@ import {
     X = { data: null, which: opts.which || 'user',
           tab: opts.tab || 'discovery', profile: opts.profile || '',
           target: opts.target || '', pending: {}, models: [],
+          rawDraft: {}, rawConflict: null,
           search: opts.search || '', focusSearch: !!opts.search };
     liveCalFingerprint = null;
     liveCalJob = '';
@@ -73,11 +74,31 @@ import {
     X.modal = PDC.modal(t('gui.settings', null, 'Settings'), h('div', { class: 'tip', text: t('common.loading', null, 'Loading\u2026') }), [{ label: t('common.close', null, 'Close') }], { wide: true });
     if (X.modal && X.modal.box) X.modal.box.classList.add('settings-modal');
     X.body = X.modal.body;
-    PDC.api('/api/settings').then(function (d) { X.data = d; pickDefaults(); render(); });
+    PDC.api('/api/settings').then(function (d) { X.data = d; pickDefaults(); render(); })
+      .catch(function () { if (X && X.body) { PDC.clear(X.body).appendChild(h('div', { class: 'note-box err', text: 'Could not load settings.' })); } });
   };
+
+  function hasDirtyEdits() {
+    if (!X) return false;
+    if (X.pending && Object.keys(X.pending).length > 0) return true;
+    if (X.rawConflict) return true;
+    if (X.rawDraft) {
+      var dk = Object.keys(X.rawDraft);
+      for (var i = 0; i < dk.length; i++) {
+        if (X.rawDraft[dk[i]] !== null && X.rawDraft[dk[i]] !== undefined) return true;
+      }
+    }
+    var rawEl = X.body && X.body.querySelector('#rawText');
+    if (rawEl) {
+      var f = file();
+      if (rawEl.value !== ((f && f.text) || '')) return true;
+    }
+    return false;
+  }
 
   PDC.rerenderSettings = function () {
     if (!X || !X.data || !X.body || !document.body.contains(X.body)) return;
+    if (hasDirtyEdits()) return;
     if (X.modal && X.modal.el) {
       var titleEl = X.modal.el.querySelector('.modal-head h3, .modal-head b, header h3');
       if (titleEl) titleEl.textContent = t('gui.settings', null, 'Settings');
@@ -87,11 +108,18 @@ import {
 
   PDC.syncSettingsFromState = function (status) {
     if (!X || !X.data || !X.body || !document.body.contains(X.body) || !status) return;
-    var cal = status.calibration || {};
-    var fingerprint = JSON.stringify(Object.keys(cal).sort().map(function (name) {
-      var item = cal[name] || {};
-      return [name, item.calibrated_at || '', Number(item.card_score || 0), !!item.calibrated_stale];
-    }));
+    // `/api/state?lite=1` omits `status.calibration` and sends `calibration_hash`
+    // instead. Never overwrite `X.data.calibration` with `{}` when the field is
+    // absent (doing so strips `is_hosted` from every hosted profile in Settings).
+    var hasCalObj = !!(status.calibration && typeof status.calibration === 'object'
+      && Object.keys(status.calibration).length);
+    var cal = hasCalObj ? status.calibration : (X.data.calibration || {});
+    var fingerprint = status.calibration_hash
+      ? 'h:' + String(status.calibration_hash)
+      : JSON.stringify(Object.keys(cal).sort().map(function (name) {
+          var item = cal[name] || {};
+          return [name, item.calibrated_at || '', Number(item.card_score || 0), !!item.calibrated_stale, !!item.is_hosted];
+        }));
     var job = status.job && status.job.kind === 'calibrate'
       ? String(status.job.id || '') + ':' + String(status.job.title || '') : '';
     var changed = liveCalFingerprint !== null && fingerprint !== liveCalFingerprint;
@@ -99,18 +127,19 @@ import {
     var jobChanged = job !== liveCalJob;
     liveCalFingerprint = fingerprint;
     liveCalJob = job;
-    X.data.calibration = cal;
+    if (hasCalObj) X.data.calibration = cal;
+    if (hasDirtyEdits()) return;
     if (changed || finished) refreshSettingsSnapshot();
     else if (jobChanged) PDC.rerenderSettings();
   };
 
   function refreshSettingsSnapshot() {
     if (liveSettingsBusy) { liveSettingsAgain = true; return; }
-    if (!X || !X.body || !document.body.contains(X.body)) return;
+    if (!X || !X.body || !document.body.contains(X.body) || hasDirtyEdits()) return;
     var instance = X;
     liveSettingsBusy = true;
     PDC.api('/api/settings').then(function (data) {
-      if (X !== instance || !X.body || !document.body.contains(X.body)) return;
+      if (X !== instance || !X.body || !document.body.contains(X.body) || hasDirtyEdits()) return;
       X.data = data;
       PDC.rerenderSettings();
     }).catch(function () {}).finally(function () {
@@ -132,7 +161,29 @@ import {
 
   function save(payload, url, okMsg) {
     return PDC.api(url, payload).then(function (j) {
-      if (!j.ok) { PDC.toast(j.detail || 'could not save', true); return j; }
+      if (!j || !j.ok) {
+        if (j && j._status === 409 && j.stale && url === '/api/settings/raw') {
+          var targetWhich = (payload && payload.file) || X.which;
+          if (!X.rawDraft) X.rawDraft = {};
+          X.rawDraft[targetWhich] = (payload && payload.text) || '';
+          X.rawConflict = {
+            which: targetWhich,
+            detail: j.detail || 'The config file changed since you loaded it.',
+            expectedRevision: j.expected_revision || '',
+            currentRevision: j.current_revision || '',
+            currentText: j.current_text || '',
+            submittedText: j.submitted_text || ((payload && payload.text) || ''),
+            showCompare: true,
+          };
+          render();
+          PDC.toast(X.rawConflict.detail, true);
+          return j;
+        }
+        PDC.toast((j && j.detail) || 'could not save', true);
+        return j || { ok: false };
+      }
+      X.rawConflict = null;
+      if (X.rawDraft) X.rawDraft[X.which] = null;
       X.data = j; X.pending = {};
       if (PDC.S && PDC.S.status) {
         if (typeof j.persona_pack === 'string') PDC.S.status.persona_pack = j.persona_pack;
@@ -149,6 +200,10 @@ import {
       try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {}
       PDC.refreshState();
       return j;
+    }).catch(function (e) {
+      var detail = (e && e.message) || 'Could not reach the GUI server.';
+      PDC.toast(detail, true);
+      return { ok: false, detail: detail };
     });
   }
 
@@ -513,8 +568,8 @@ import {
     }).then(function (j) {
       HC.importing = false;
       HC.key = '';
-      if (!j.ok) {
-        HC.err = 'Import failed: ' + (j.detail || 'bad response');
+      if (!j || !j.ok) {
+        HC.err = 'Import failed: ' + ((j && j.detail) || 'bad response');
         hcRender(); PDC.toast(HC.err, true); return;
       }
       var done = {};
@@ -530,6 +585,12 @@ import {
         + ((j.skipped || []).length ? ', ' + j.skipped.length + ' already there' : '')
         + (j.default_profile ? '; default is "' + j.default_profile + '"' : ''));
       PDC.refreshState();
+    }).catch(function () {
+      HC.err = 'Import failed: the GUI server did not answer.';
+      hcRender();
+      PDC.toast(HC.err, true);
+    }).finally(function () {
+      HC.importing = false;
       hcRenderRows();
     });
   }
@@ -975,7 +1036,9 @@ import {
 
   function profileControl(form, key, body) {
     var item = schemaItem(key); if (!item) return;
-    var cur = key === 'api_key' ? undefined : body[key];
+    var pend = pendingFor(key);
+    var cur = pend !== undefined ? (pend === null ? undefined : pend)
+      : (key === 'api_key' ? undefined : body[key]);
     var el = control(item, cur, function (v) {
       setPending(key, v);
       if (key === 'thinking_level') {
@@ -1053,13 +1116,15 @@ import {
           var key = X.pending.api_key || '';
           result.textContent = 'Testing ' + url + '\u2026';
           PDC.api('/api/settings/models', { base_url: url, api_key: key, file: X.which, profile: name }).then(function (j) {
-            if (!j.ok) { result.textContent = '\u2717 ' + j.error; return; }
+            if (!j || !j.ok) { result.textContent = '\u2717 ' + ((j && j.error) || 'probe failed'); return; }
             X.models = j.models;
             var dl = document.getElementById('modelOptions'); if (dl) { PDC.clear(dl); j.models.forEach(function (m) { dl.appendChild(h('option', { value: m })); }); }
             var want = X.pending.model || body.model;
             result.textContent = '\u2713 reachable \u2014 ' + j.models.length + ' model(s) (offered in the model box): ' + j.models.slice(0, 8).join(', ') +
               (want && j.models.indexOf(want) < 0 ? '\n\u26A0 "' + want + '" is not in that list.' : '');
             result.style.whiteSpace = 'pre-wrap';
+          }).catch(function () {
+            result.textContent = '\u2717 Could not reach the GUI server.';
           });
         } }),
         mkDefault));
@@ -1256,11 +1321,97 @@ import {
   // ----- raw ---------------------------------------------------------------------------
   function rawTab() {
     var f = file();
-    var ta = h('textarea', { id: 'rawText', spellcheck: false, value: f.text || '' });
+    var hasDraft = X.rawDraft && X.rawDraft[X.which] !== null && X.rawDraft[X.which] !== undefined;
+    var initialText = hasDraft ? X.rawDraft[X.which] : (f.text || '');
+    var ta = h('textarea', { id: 'rawText', spellcheck: false, value: initialText });
+    ta.addEventListener('input', function () {
+      if (!X.rawDraft) X.rawDraft = {};
+      X.rawDraft[X.which] = (ta.value === (f.text || '')) ? null : ta.value;
+    });
+    var conflict = (X.rawConflict && X.rawConflict.which === X.which) ? X.rawConflict : null;
+    var conflictBox = null;
+    if (conflict) {
+      var revNote = (conflict.expectedRevision || conflict.currentRevision)
+        ? ' (' + (conflict.expectedRevision ? conflict.expectedRevision.slice(0, 8) : '?')
+          + ' \u2192 ' + (conflict.currentRevision ? conflict.currentRevision.slice(0, 8) : '?') + ')'
+        : '';
+      var es = PDC.lang === 'es';
+      var compareEl = conflict.showCompare
+        ? h('div', { id: 'rawConflictCompare', style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin-top:8px' },
+            h('div', { class: 'note-box', style: 'margin:0' },
+              h('div', { class: 'small-text', style: 'font-weight:600;margin-bottom:4px',
+                text: es ? 'En disco ahora (redactado)' : 'Current on disk (redacted)' }),
+              h('pre', { id: 'rawConflictDisk', class: 'mono small-text',
+                style: 'margin:0;max-height:140px;overflow:auto;white-space:pre-wrap',
+                text: conflict.currentText || '' })),
+            h('div', { class: 'note-box', style: 'margin:0' },
+              h('div', { class: 'small-text', style: 'font-weight:600;margin-bottom:4px',
+                text: es ? 'Tu borrador sin guardar (redactado)' : 'Your unsaved buffer (redacted)' }),
+              h('pre', { id: 'rawConflictDraft', class: 'mono small-text',
+                style: 'margin:0;max-height:140px;overflow:auto;white-space:pre-wrap',
+                text: ta.value })))
+        : null;
+      conflictBox = h('div', { id: 'rawConflictBanner', class: 'note-box err', role: 'alert', style: 'margin-bottom:8px' },
+        h('div', { class: 'small-text', text: conflict.detail + revNote }),
+        h('div', { class: 'row', style: 'margin-top:6px;gap:6px;flex-wrap:wrap' },
+          h('button', {
+            id: 'rawCompareBtn', type: 'button', class: 'small',
+            text: conflict.showCompare
+              ? (es ? 'Ocultar comparaci\u00f3n' : 'Hide comparison')
+              : (es ? 'Comparar' : 'Compare'),
+            onclick: function () { conflict.showCompare = !conflict.showCompare; render(); },
+          }),
+          h('button', {
+            id: 'rawReloadBtn', type: 'button', class: 'small',
+            text: es ? 'Recargar desde disco' : 'Reload disk version',
+            onclick: function () {
+              if (X.rawDraft) X.rawDraft[X.which] = null;
+              X.rawConflict = null;
+              PDC.api('/api/settings').then(function (d) {
+                if (X && d) { X.data = d; pickDefaults(); render(); }
+              }).catch(function () {
+                f.text = conflict.currentText;
+                f.revision = conflict.currentRevision;
+                render();
+              });
+            },
+          }),
+          h('button', {
+            id: 'rawOverwriteBtn', type: 'button', class: 'small danger',
+            text: es ? 'Sobrescribir con mis cambios' : 'Overwrite with my edits',
+            onclick: function () {
+              save({
+                file: X.which,
+                text: ta.value,
+                revision: conflict.currentRevision || '',
+              }, '/api/settings/raw', 'Config file saved.');
+            },
+          })),
+        compareEl);
+    }
     var msg = h('div', { class: 'muted small-text', style: 'margin-top:6px', text: 'Saved edits are checked with the same rules the loader uses; the previous file is kept as ' + (f.path || '') + '.bak.' });
-    return h('div', {}, ta, msg, h('div', { class: 'row', style: 'margin-top:8px' },
-      h('button', { class: 'primary', text: picardText('Validate & save'), title: picardTitle('Validate & save') || null, onclick: function () { save({ file: X.which, text: ta.value }, '/api/settings/raw', 'Config file saved.'); } }),
-      h('button', { text: 'Revert', onclick: function () { ta.value = f.text || ''; } })),
+    return h('div', {}, conflictBox, ta, msg, h('div', { class: 'row', style: 'margin-top:8px' },
+      h('button', {
+        id: 'rawSaveBtn', class: 'primary',
+        text: picardText('Validate & save'),
+        title: picardTitle('Validate & save') || null,
+        onclick: function () {
+          save({
+            file: X.which,
+            text: ta.value,
+            revision: f.revision || '',
+          }, '/api/settings/raw', 'Config file saved.');
+        },
+      }),
+      h('button', {
+        id: 'rawRevertBtn', text: 'Revert',
+        onclick: function () {
+          if (X.rawDraft) X.rawDraft[X.which] = null;
+          X.rawConflict = null;
+          ta.value = f.text || '';
+          render();
+        },
+      })),
       resetBox());
   }
 
@@ -1273,12 +1424,12 @@ import {
           PDC.confirm('Reset the user config to the recommended baseline?\n\nAll profiles are removed and your current settings are replaced by the defaults pedacito recommends for a local GPU. The file as it stands is saved first as config.toml.reset.<date>.bak, so this can be undone.', 'Reset it', true).then(function (ok) {
             if (!ok) return;
             PDC.api('/api/settings/reset', {}).then(function (j) {
-              if (!j.ok) { PDC.toast(j.detail || 'could not reset', true); return; }
-              X.data = j; X.which = 'user'; X.profile = ''; X.pending = {}; pickDefaults(); render();
+              if (!j || !j.ok) { PDC.toast((j && j.detail) || 'could not reset', true); return; }
+              X.data = j; X.which = 'user'; X.profile = ''; X.pending = {}; X.rawDraft = {}; X.rawConflict = null; pickDefaults(); render();
               PDC.toast('Reset done. Backup: ' + (j.backup || ''));
               try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {}
               PDC.refreshState();
-            });
+            }).catch(function () { PDC.toast('Could not reach the GUI server.', true); });
           });
         } }, 'Reset to baseline defaults'),
         X.which !== 'user' ? h('span', { class: 'muted small-text', text: 'switch to the user config to reset it' }) : null));

@@ -271,7 +271,8 @@ def test_status_cache_lru_cap_and_ttl_prune():
 
         # TTL prune drops expired entries
         security._STATUS_CACHE.clear()
-        security._STATUS_CACHE["old"] = (time.monotonic() - 999, {})
+        security._STATUS_CACHE["old"] = (
+            time.monotonic() - security._STATUS_PRUNE_TTL - 10, {})
         security._STATUS_CACHE["new"] = (time.monotonic(), {})
         security._status_prune()
         assert "old" not in security._STATUS_CACHE

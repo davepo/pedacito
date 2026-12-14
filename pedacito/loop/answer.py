@@ -526,36 +526,79 @@ def recover_empty_answer(agent, task: str, gathered: str, stream: bool,
     """Retry ONE empty visible answer that stopped at the output budget.
 
     An always-thinking model can spend the whole reply on hidden reasoning
-    and return no visible text with `finish_reason=length`. Give it a larger
-    budget and an explicit "emit the edit block only" instruction, and record
+    and return no visible text with `finish_reason=length` (or `max_tokens`).
+    Give it a larger budget clamped to real available context headroom and an
+    explicit "emit the edit block only" instruction, and record
     `reasoning_only` telemetry so the run report names the cause.
     """
     if str(reply or "").strip():
         return reply
-    if str(getattr(agent.client, "last_finish_reason", "") or "") != "length":
-        return reply
+    from ..interleaved import (
+        FINISH_OUTPUT_CAP,
+        FINISH_REASONING_ONLY,
+        normalize_finish_reason,
+    )
+    raw_finish = str(getattr(agent.client, "last_finish_reason", "") or "")
     reasoning_chars = int(getattr(agent.client, "last_reasoning_chars", 0) or 0)
+    terminal = normalize_finish_reason(
+        raw_finish, content=reply, reasoning_chars=reasoning_chars)
+    if terminal not in (FINISH_OUTPUT_CAP, FINISH_REASONING_ONLY):
+        return reply
     try:
         agent._emit("reasoning_only", phase="answer",
                     reasoning_chars=reasoning_chars,
-                    finish="length")
+                    finish=raw_finish or terminal)
     except Exception:
         pass
     base = int(max_tokens or getattr(agent.cfg, "max_tokens_answer", 0) or 0)
     retry_tokens = max(base * 2, 2048)
     ctx = int(getattr(agent.cfg, "context_tokens", 0) or 0)
     if ctx > 0:
-        retry_tokens = min(retry_tokens,
-                           max(2048, ctx - int(getattr(
-                               agent.cfg, "reserve_tokens", 0) or 0)))
+        reserve = int(getattr(agent.cfg, "reserve_tokens", 0) or 0)
+        headroom = (max(256, ctx - reserve) if ctx > reserve
+                    else max(256, ctx // 2))
+        est = getattr(agent.client, "estimate_tokens", None) or estimate_tokens
+        img_tokens = len(images or ()) * IMAGE_TOKENS_ESTIMATE
+        non_trimmable = (est(brief or "") + est(task or "")
+                         + img_tokens + 256)
+        if ctx - non_trimmable < 128:
+            # No safe context headroom left on a tight window: do not fire a
+            # doomed overflowing retry.
+            return reply
+        avail = max(256, ctx - non_trimmable)
+        headroom = min(headroom, avail)
+        req_cap = int(getattr(agent.cfg, "request_max_tokens_cap", 0) or 0)
+        if req_cap > 0:
+            headroom = min(headroom, req_cap)
+        retry_tokens = min(retry_tokens, headroom)
     retry_brief = (brief.rstrip()
                    + "\n\nCRITICAL: emit the edit block now, nothing else. "
                      "Do not plan or explain; the block is the entire reply.")
-    print(f"[empty answer (finish 'length', {reasoning_chars:,} chars of "
-          f"hidden reasoning); retrying with max_tokens={retry_tokens} and "
-          "an edit-block-only instruction]", file=sys.stderr)
+    print(f"[empty answer (finish '{raw_finish or terminal}', "
+          f"{reasoning_chars:,} chars of hidden reasoning); retrying with "
+          f"max_tokens={retry_tokens} and an edit-block-only instruction]",
+          file=sys.stderr)
     return agent._answer_rebuild(task, gathered, stream, retry_brief,
                                  retry_tokens, images=images)
+
+
+def _mark_truncated_prose_if_needed(agent, reply: str,
+                                    include_edit_format: bool) -> str:
+    """LH4: keep visible partial prose marked incomplete when generation cut off."""
+    if include_edit_format or not str(reply or "").strip():
+        return reply
+    if not reply_was_cut(agent.client):
+        return reply
+    from ..interleaved import _mark_incomplete_prose, normalize_finish_reason
+    raw_finish = str(getattr(agent.client, "last_finish_reason", "") or "")
+    if not raw_finish and bool(getattr(agent.client, "stream_truncated", False)):
+        raw_finish = "incomplete_stream"
+    terminal = normalize_finish_reason(raw_finish, content=reply)
+    try:
+        agent._emit("answer_truncated", finish=raw_finish, terminal=terminal)
+    except Exception:
+        pass
+    return _mark_incomplete_prose(reply, terminal)
 
 
 def answer_inner(agent, task: str, gathered: str, stream: bool,
@@ -583,6 +626,8 @@ def answer_inner(agent, task: str, gathered: str, stream: bool,
                 agent, task, gathered, stream, brief, max_tokens,
                 active_images, reply)
             if str(reply or "").strip():
+                reply = _mark_truncated_prose_if_needed(
+                    agent, reply, include_edit_format)
                 agent.answer_mode_used = "continue"
                 agent._emit("answer", mode="continue",
                            reply_chars=len(reply or ""))
@@ -595,6 +640,7 @@ def answer_inner(agent, task: str, gathered: str, stream: bool,
                                  images=active_images)
     reply = recover_empty_answer(agent, task, gathered, stream, brief,
                                  max_tokens, active_images, reply)
+    reply = _mark_truncated_prose_if_needed(agent, reply, include_edit_format)
     agent._emit("answer", mode="rebuild", reply_chars=len(reply or ""))
     return reply
 
@@ -2274,25 +2320,32 @@ def answer_rebuild(agent, task: str, gathered: str, stream: bool,
                 f"TASK\n{task}" + need_hint)
 
     est = getattr(agent.client, "estimate_tokens", None) or estimate_tokens
+    sys_tokens = est(brief or "")
+    img_tokens = len(images or ()) * IMAGE_TOKENS_ESTIMATE
     reply_room = min(agent._answer_max_tokens(max_tokens),
                      agent.cfg.request_max_tokens_cap or
                      agent.cfg.max_tokens_answer)
     hosted = is_hosted(agent.cfg)
     if hosted:
         # Hosted APIs have a request-size limit and bill per token.
-        limit = int(getattr(agent.cfg, "max_prompt_tokens", 0) or 60000)
+        raw_cap = int(getattr(agent.cfg, "max_prompt_tokens", 0) or 60000)
+        limit = raw_cap - sys_tokens - img_tokens
+        enforce_limit = raw_cap > 0
     else:
-        limit = agent.cfg.context_tokens - reply_room \
-            - agent.cfg.reserve_tokens // 2
+        ctx_tokens = int(getattr(agent.cfg, "context_tokens", 0) or 0)
+        limit = (ctx_tokens - reply_room
+                 - agent.cfg.reserve_tokens // 2
+                 - sys_tokens - img_tokens)
+        enforce_limit = ctx_tokens > 0
     user = assemble(notes_prefix, repo_map, src)
     notices: list[str] = []
-    if est(user) > limit > 0:
+    if enforce_limit and limit > 0 and est(user) > limit:
         # 1. project notes / memory / checklist are the first to go
         if notes_prefix and not hosted:
             notes_prefix = ""
             notices.append("project notes omitted")
             user = assemble(notes_prefix, repo_map, src)
-    if est(user) > limit > 0 and not hosted:
+    if enforce_limit and limit > 0 and est(user) > limit and not hosted:
         # 2. a smaller map (the model can `outline`/`find` for the rest)
         import copy as _copy
         small = _copy.copy(agent.cfg)
@@ -2308,7 +2361,7 @@ def answer_rebuild(agent, task: str, gathered: str, stream: bool,
             user = assemble(notes_prefix, repo_map, src)
             notices.append(f"map shrunk to ~{small.flat_map_token_budget}"
                            " tokens")
-    if est(user) > limit > 0:
+    if enforce_limit and limit > 0 and est(user) > limit:
         # 3. pack source by evidence utility (pinned requirement anchors,
         # diagnostics, then keyword/graph/information-per-token score)
         head = assemble(notes_prefix, repo_map, "")
@@ -2321,7 +2374,7 @@ def answer_rebuild(agent, task: str, gathered: str, stream: bool,
             notices.append(f"{dropped} older source item(s) trimmed")
         user = assemble(notes_prefix, repo_map, src)
     effective_reply = agent._answer_max_tokens(max_tokens)
-    if est(user) > limit > 0 and not hosted \
+    if enforce_limit and limit > 0 and est(user) > limit and not hosted \
             and getattr(agent, "_creative_task", False):
         # 4. creative mode boosts reply_room to >= 8192; on moderate-window
         # local models (e.g. 13k context), reclaim headroom from that boost
@@ -2336,29 +2389,44 @@ def answer_rebuild(agent, task: str, gathered: str, stream: bool,
             reply_room = new_room
             effective_reply = min(effective_reply, new_room)
             limit = (agent.cfg.context_tokens - reply_room
-                     - agent.cfg.reserve_tokens // 2)
-    if est(user) > limit > 0 and not hosted:
+                     - agent.cfg.reserve_tokens // 2
+                     - sys_tokens - img_tokens)
+    if enforce_limit and est(user) > limit and not hosted \
+            and (limit > 0 or not getattr(agent, "_creative_task", False)):
+        usable_user = max(0, limit)
         over = est(user) - limit
+        total_in = est(user) + sys_tokens + img_tokens
+        img_line = (f"\n  * attached images     (~{img_tokens:,} tokens -- "
+                    "remove or shrink attachments)" if img_tokens > 0 else "")
+        pin_line = (f"\n  * pinned context      (~{est(pin_section):,} tokens -- "
+                    "unpin files that are not essential)" if pin_section else "")
         raise LLMError(
-            f"The answer prompt would be ~{est(user)} tokens "
-            f"but this model's window only allows ~{limit} here "
-            f"(context {agent.cfg.context_tokens:,} minus a "
-            f"{reply_room:,}-token reply budget).\n"
+            f"The answer prompt would be ~{total_in:,} input tokens "
+            f"(user ~{est(user):,} + system ~{sys_tokens:,}"
+            + (f" + images ~{img_tokens:,}" if img_tokens > 0 else "")
+            + f") but this model's {agent.cfg.context_tokens:,}-token window "
+            f"only leaves ~{usable_user:,} tokens for the user prompt after "
+            f"the {reply_room:,}-token reply budget and "
+            f"{agent.cfg.reserve_tokens // 2:,}-token safety reserve.\n"
             "Even after dropping notes, shrinking the map and trimming "
-            "source, the TASK plus the minimum context does not fit.\n"
-            "Fix by lowering ONE of these in your active profile:\n"
-            "  * max_gathered_chars   (less source quoted into the answer)"
-            "\n  * flat_map_token_budget (smaller project map)"
-            f"\n  * context_tokens       (currently {agent.cfg.context_tokens:,};"
-            " LM Studio's stock\n    default is 8192 -- raising its runtime "
-            "'Context length' is the\n    better fix if your GPU can take it)"
-            f"\n(over-budget by ~{over} tokens)")
+            "source, the prompt does not fit.\n"
+            "Reduce ONE OR MORE of these before retrying:\n"
+            f"  * task / prompt text  (~{est(task):,} tokens -- shorten or "
+            "split the request)"
+            f"{pin_line}{img_line}\n"
+            "  * max_tokens_answer / reserve_tokens (free reply headroom on "
+            "tight 4k-8k windows)\n"
+            "  * max_gathered_chars   (less source quoted into the answer)\n"
+            "  * flat_map_token_budget (smaller project map)\n"
+            f"  * context_tokens       (currently {agent.cfg.context_tokens:,};"
+            " raise the server's runtime context length if your GPU allows)"
+            f"\n(over-budget by ~{over:,} tokens)")
     if notices:
         print("[answer prompt over budget; degraded: "
               + "; ".join(notices) + "]", file=sys.stderr)
         agent._emit("degrade", notices=notices)
-    img_tokens = len(images or ()) * IMAGE_TOKENS_ESTIMATE
-    print(f"[answer context ~{est(user) + img_tokens} tokens]", file=sys.stderr)
+    print(f"[answer context ~{est(user) + sys_tokens + img_tokens} tokens]",
+          file=sys.stderr)
     # Record the final assembly (not an earlier draft): the section
     # counts/hashes describe exactly the text built above, after any
     # degradation. No section text is retained.
@@ -2518,10 +2586,26 @@ def failure_already_applied(agent, reply: str, failure) -> bool:
 
 
 def reply_was_cut(client) -> bool:
-    """True when the last reply stopped at the output budget (stream or
-    non-stream finish_reason=length)."""
-    return bool(getattr(client, "stream_truncated", False)) or \
-        str(getattr(client, "last_finish_reason", "") or "") == "length"
+    """True when the last reply stopped abnormally before completion (stream
+    truncation, output cap, incomplete stream, repeated-token abort, or
+    reasoning-only exhaustion)."""
+    if bool(getattr(client, "stream_truncated", False)):
+        return True
+    from ..interleaved import (
+        FINISH_INCOMPLETE_STREAM,
+        FINISH_OUTPUT_CAP,
+        FINISH_REASONING_ONLY,
+        FINISH_REPEATED_TOKEN,
+        normalize_finish_reason,
+    )
+    raw = str(getattr(client, "last_finish_reason", "") or "")
+    terminal = normalize_finish_reason(raw)
+    return terminal in (
+        FINISH_OUTPUT_CAP,
+        FINISH_INCOMPLETE_STREAM,
+        FINISH_REPEATED_TOKEN,
+        FINISH_REASONING_ONLY,
+    )
 
 
 def task_names_file(task: str, rel: str) -> bool:

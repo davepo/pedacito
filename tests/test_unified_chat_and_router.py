@@ -398,7 +398,7 @@ def test_gui_plan_only_auto_skips_mutating_guard_and_records_plan(
     monkeypatch.setattr(core.STATE, "cfg", cfg, raising=False)
 
     fake_project = SimpleNamespace(cfg=cfg, client=SimpleNamespace(),
-                                   root=tmp_path, agent=None)
+                                   root=tmp_path, agent=None, idx=None)
     monkeypatch.setattr(jobs, "_ensure_index", lambda job: None)
     monkeypatch.setattr(jobs, "_project", lambda: fake_project)
     monkeypatch.setattr(jobs, "_echo_user", lambda *a, **k: None)
@@ -419,7 +419,7 @@ def test_gui_plan_only_auto_skips_mutating_guard_and_records_plan(
 
     try:
         jobs.run_auto(
-            SimpleNamespace(id=1),
+            SimpleNamespace(id=1, cancel_event=None),
             {"text": "Outline the migration", "plan_only": True})
     except _StopAfterGuard:
         pass

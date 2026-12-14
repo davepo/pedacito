@@ -4,8 +4,46 @@ from __future__ import annotations
 import time
 
 from ..diagnostics import _close, _hosted_sampling, _omit_hosted_temp
+from ..errors import LLMError, _Transient
 from ..routing import _api_key, _is_local_server
 from ..tokens import estimate_messages
+from .http import _classify_error
+
+
+class _ToolDeltaTrackingProxy:
+    """Notes OpenAI Responses tool-call SSE deltas while forwarding ``iter_lines``.
+
+    Tool-call deltas (``response.output_item.added`` / ``function_call`` and
+    ``response.function_call_arguments.delta``) are parsed inside
+    ``transport_openai.parse_sse_stream`` and never reach ``on_text`` /
+    ``on_reasoning``, so a committed tool-call partial that is followed by an
+    SSE ``error`` would otherwise look like a clean (retryable) 0-token drop.
+    This proxy flags any emitted tool-call delta on ``self`` so
+    ``_guard_native_stream`` can treat the subsequent ``StreamError`` as
+    non-retryable (WP-9105 5A)."""
+
+    def __init__(self, resp, on_tool_delta):
+        self._resp = resp
+        self._on_tool_delta = on_tool_delta
+
+    def iter_lines(self, *args, **kwargs):
+        for raw in self._resp.iter_lines(*args, **kwargs):
+            text = (raw.decode("utf-8", "replace")
+                    if isinstance(raw, bytes) else str(raw or ""))
+            if text.startswith("data:") and (
+                '"functionCall"' in text
+                or '"response.function_call_arguments.delta"' in text
+                or ('"response.output_item.added"' in text
+                    and '"function_call"' in text)
+            ):
+                self._on_tool_delta()
+            yield raw
+
+    def close(self):
+        return self._resp.close()
+
+    def __getattr__(self, name):
+        return getattr(self._resp, name)
 
 
 class _OpenAIResponsesTransportMixin:
@@ -105,6 +143,7 @@ class _OpenAIResponsesTransportMixin:
                 self.stats["calls"] += 1
         prompt_est = estimate_messages(msgs, self.estimate_tokens)
         t0 = self._begin_native_call(stream, prompt_est)
+        self.stream_tokens_committed = False
         auth_hint = (
             "OpenAI rejected the credentials\n"
             "  - Set your key via OPENAI_API_KEY (or api_key_env), or api_key / "
@@ -118,17 +157,18 @@ class _OpenAIResponsesTransportMixin:
                 with self._active_response_lock:
                     self._active_response = r
                 if self._response_is_sse(r):
-                    return self._run_native_stream(
-                        r,
-                        parse_stream_fn=transport_openai.parse_sse_stream,
-                        stream_cancelled_cls=transport_openai.StreamCancelled,
-                        stream_error_cls=transport_openai.StreamError,
-                        on_json_fallback=lambda d: self._consume_openai_responses_data(
-                            d, native=native, prompt_est=prompt_est, t0=t0),
-                        native=native, prompt_est=prompt_est, t0=t0,
-                        external_cancel=external_cancel, on_stream=on_stream,
-                        provider_name="OpenAI Responses",
-                        on_parsed_extra=self._record_responses_state)
+                    return self._guard_native_stream(
+                        lambda: self._run_native_stream_resilient(
+                            r,
+                            parse_stream_fn=transport_openai.parse_sse_stream,
+                            stream_cancelled_cls=transport_openai.StreamCancelled,
+                            stream_error_cls=transport_openai.StreamError,
+                            on_json_fallback=lambda d: self._consume_openai_responses_data(
+                                d, native=native, prompt_est=prompt_est, t0=t0),
+                            native=native, prompt_est=prompt_est, t0=t0,
+                            external_cancel=external_cancel, on_stream=on_stream,
+                            provider_name="OpenAI Responses", stream=False,
+                            on_parsed_extra=self._record_responses_state))
                 data = r.json()
             finally:
                 with self._active_response_lock:
@@ -141,17 +181,49 @@ class _OpenAIResponsesTransportMixin:
         r = self._native_http_post(url, payload, headers, stream=True,
                                    auth_hint=auth_hint,
                                    trip_circuit=trip_circuit)
-        return self._run_native_stream(
-            r,
-            parse_stream_fn=transport_openai.parse_sse_stream,
-            stream_cancelled_cls=transport_openai.StreamCancelled,
-            stream_error_cls=transport_openai.StreamError,
-            on_json_fallback=lambda d: self._consume_openai_responses_data(
-                d, native=native, prompt_est=prompt_est, t0=t0),
-            native=native, prompt_est=prompt_est, t0=t0,
-            external_cancel=external_cancel, on_stream=on_stream,
-            provider_name="OpenAI Responses",
-            on_parsed_extra=self._record_responses_state)
+        r = self._track_tool_deltas(r)
+        return self._guard_native_stream(
+            lambda: self._run_native_stream_resilient(
+                r,
+                parse_stream_fn=transport_openai.parse_sse_stream,
+                stream_cancelled_cls=transport_openai.StreamCancelled,
+                stream_error_cls=transport_openai.StreamError,
+                on_json_fallback=lambda d: self._consume_openai_responses_data(
+                    d, native=native, prompt_est=prompt_est, t0=t0),
+                native=native, prompt_est=prompt_est, t0=t0,
+                external_cancel=external_cancel, on_stream=on_stream,
+                provider_name="OpenAI Responses", stream=True,
+                on_parsed_extra=self._record_responses_state))
+
+    def _guard_native_stream(self, call):
+        """Run a ``_run_native_stream_resilient`` invocation and turn an SSE
+        rate-limit ``StreamError`` that arrived AFTER partial output (text,
+        reasoning, or a committed tool-call delta) into a non-retryable
+        ``LLMError``, so committed output is never re-emitted by
+        ``_execute_with_retry`` (WP-9105 5A)."""
+        try:
+            return call()
+        except _Transient as e:
+            if getattr(e, "rate_limited", False) and (
+                    self.first_token_at is not None
+                    or getattr(self, "stream_tokens_committed", False)):
+                self.stream_tokens_committed = True
+                self.stream_truncated = True
+                raise _classify_error(
+                    LLMError(
+                        f"OpenAI Responses stream error after partial "
+                        f"output: {e}"),
+                    retryable=False, hard_quota=False,
+                    tokens_committed=True) from e
+            raise
+
+    def _track_tool_deltas(self, resp):
+        """Wrap a streamed Responses response so any committed tool-call SSE
+        delta marks ``stream_tokens_committed`` (see ``_ToolDeltaTrackingProxy``)."""
+        def _on_tool_delta() -> None:
+            self.stream_tokens_committed = True
+
+        return _ToolDeltaTrackingProxy(resp, _on_tool_delta)
 
     def _consume_openai_responses_data(self, data: dict, *, native: bool,
                                        prompt_est: int, t0: float) -> str:

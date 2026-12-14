@@ -909,10 +909,14 @@ def _cmd_deps(args) -> int:
             print(f"ERROR: unknown extra {extra!r}; extras: "
                   f"{', '.join(deps_mod.EXTRAS)}", file=sys.stderr)
             return 2
+        stream_cb = None if want_json else (
+            lambda line: print(line.rstrip("\r\n"), flush=True)
+        )
         result = deps_mod.install_extra(
             extra, confirm=bool(getattr(args, "yes", False)),
             dry_run=bool(getattr(args, "dry_run", False)),
-            timeout_s=int(getattr(args, "timeout", 300) or 300))
+            timeout_s=int(getattr(args, "timeout", 300) or 300),
+            on_line=stream_cb)
         if want_json:
             print(_json.dumps(result))
             return 0 if result.get("ok") else int(result.get("returncode", 1) or 1)
@@ -926,9 +930,15 @@ def _cmd_deps(args) -> int:
             return 0
         elif result.get("ok"):
             print(f"Installed '{extra}' (exit 0).")
+            if result.get("post_install_notice"):
+                print(result["post_install_notice"])
             return 0
         print(f"Install of '{extra}' failed (exit "
               f"{result.get('returncode', 1)}).", file=sys.stderr)
+        output = (result.get("output") or "").strip()
+        if output:
+            tail = "\n".join(output.splitlines()[-30:])
+            print(tail, file=sys.stderr)
         return int(result.get("returncode", 1) or 1)
 
     statuses = deps_mod.all_extras_status()
@@ -2478,9 +2488,8 @@ def _cmd_rename(args) -> int:
                 cfg = Config()
                 cfg.log_events = False
                 cfg.log_sessions = False
-                for rel in res["files_modified"]:
-                    index_mod.reindex_file(idx, rel, cfg, save=False)
-                idx.save()
+                # WP-9101: batched reindex + single incremental save_files().
+                index_mod.reindex_files(idx, res["files_modified"], cfg)
                 print(f"index refreshed in place: {len(res['files_modified'])} "
                       "file(s)")
         except Exception as e:                 # a stale index is not fatal
@@ -2619,14 +2628,18 @@ def _cmd_codemod(args) -> int:
             refresh = Config()
             refresh.log_events = False
             refresh.log_sessions = False
+            # WP-9101: batched reindex + single incremental save_files().
+            touched = []
             for rel in result.changed:
                 if (root / rel).is_file():
                     index_mod.reindex_file(live, rel, refresh, save=False)
+                    touched.append(rel)
                 else:
                     # move_file deletes its source; drop that entry instead
                     # of trying to re-index a path that no longer exists.
                     live.forget(rel)
-            live.save()
+                    touched.append(rel)
+            live.save_files(touched)
             print(i18n.t("cli.codemod.index_refreshed",
                          count=len(result.changed)))
     except Exception as exc:                 # a stale index is not fatal

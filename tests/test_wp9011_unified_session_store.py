@@ -157,8 +157,13 @@ def test_create_session_loads_saved_project_threads(tmp_path):
     try:
         tab = core.REGISTRY.create_session(title="New tab")
         assert tab.root == tmp_path
-        assert tab.thread_id == saved_tid
-        assert any(m["text"] == "saved project message" for m in tab.messages)
+        assert saved_tid in tab.threads
+        assert any(
+            m["text"] == "saved project message"
+            for m in tab.threads[saved_tid]["messages"]
+        )
+        assert tab.thread_id != saved_tid
+        assert tab.messages == []
     finally:
         core.REGISTRY.remove(tab.session_id)
         core.STATE.root = None

@@ -87,27 +87,55 @@ How to answer:
 
 def answer(agent, question: str, verbose: bool = True, on_step=None,
            stream: bool = False,
-           images: list[dict] | None = None) -> str:
+           images: list[dict] | None = None,
+           conversation_context: str | None = None) -> str:
     """Answer one question about the indexed project and return the text.
 
     Runs the gather loop with the explanation framing, then answers in prose.
     `on_step` is forwarded to `Agent.gather` for live progress. `stream`
     streams the prose through the client's stream callback (the GUI uses it);
     the CLI keeps it off and prints the returned text.
+
+    `conversation_context` (LH1), when provided, binds a bounded active-branch
+    conversation context for both gather and answer (otherwise any context
+    already attached to `agent.cfg._conversation_context` is used).
     """
-    gathered = agent.gather(question, verbose=verbose,
-                            base=EXPLAIN_GATHER_BASE, on_step=on_step,
-                            images=images)
-    # `explain` assembles its answer brief here, so the reply-language
-    # directive is appended at the same point the `answer` flow appends it in
-    # `prompts.answer_system`. Empty (and therefore byte-identical) for English.
-    system = EXPLAIN_SYSTEM
-    directive = prompts.reply_language_directive(getattr(agent, "cfg", None))
-    if directive:
-        system = system.rstrip() + "\n\n" + directive
-    reply = agent.answer(question, gathered, system=system,
-                         include_edit_format=False, stream=stream,
-                         images=images)
+    cfg = getattr(agent, "cfg", None)
+    had_conv = False
+    saved_conv = ""
+    if conversation_context is not None and cfg is not None:
+        had_conv = hasattr(cfg, "_conversation_context")
+        saved_conv = getattr(cfg, "_conversation_context", "")
+        cfg._conversation_context = str(conversation_context or "").strip()
+    try:
+        gathered = agent.gather(question, verbose=verbose,
+                                base=EXPLAIN_GATHER_BASE, on_step=on_step,
+                                images=images)
+        active_conv = str(
+            getattr(cfg, "_conversation_context", "") or "").strip()
+        if active_conv and active_conv not in (gathered or ""):
+            gathered = (
+                active_conv + "\n\n" + gathered if gathered else active_conv
+            )
+        # `explain` assembles its answer brief here, so the reply-language
+        # directive is appended at the same point the `answer` flow appends it in
+        # `prompts.answer_system`. Empty (and therefore byte-identical) for English.
+        system = EXPLAIN_SYSTEM
+        directive = prompts.reply_language_directive(cfg)
+        if directive:
+            system = system.rstrip() + "\n\n" + directive
+        reply = agent.answer(question, gathered, system=system,
+                             include_edit_format=False, stream=stream,
+                             images=images)
+    finally:
+        if conversation_context is not None and cfg is not None:
+            if had_conv:
+                cfg._conversation_context = saved_conv
+            else:
+                try:
+                    delattr(cfg, "_conversation_context")
+                except AttributeError:
+                    pass
     # P1a shadow mode: log prose-grounding findings (citations, ungrounded
     # identifiers, unaddressed requirements), never act on them.
     try:

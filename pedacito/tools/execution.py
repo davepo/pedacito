@@ -13,6 +13,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -589,6 +590,29 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
         bin_dirs=resolved.bin_dirs,
         sandbox_extra_rw=cmd_rw_paths,
         sandbox_loopback_ports=cmd_loopback_ports)
+    plugin_retry_note = ""
+    if (stopped == ""
+            and _is_pytest_argv(argv)
+            and not _argv_has_pytest_plugin_override(argv)
+            and _needs_pytest_plugin_retry(rc, (out or "").strip())):
+        initial_rc = rc
+        retry_flags, retry_env = _pytest_plugin_retry_params(out or "", env)
+        rc, out, stopped, _elapsed = proc.run(
+            run_argv + retry_flags, cwd=index.root, timeout=timeout,
+            idle_timeout=idle, max_output=cap, env=retry_env,
+            cancel_event=_session_cancel_event(),
+            windows_sandbox=sandbox.windows_sandbox_active(cfg, root=index.root),
+            sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=index.root),
+            bin_dirs=resolved.bin_dirs,
+            sandbox_extra_rw=cmd_rw_paths,
+            sandbox_loopback_ports=cmd_loopback_ports)
+        flags_str = " ".join(retry_flags)
+        cmd = f"{cmd} {flags_str}"
+        plugin_retry_note = (
+            "[note: initial pytest run failed due to missing pytest "
+            f"plugin/addopts (exit {initial_rc}); automatically retried "
+            f"with `{flags_str}`]"
+        )
     if stopped == "error":
         return f"ERROR: could not run command: {out}"
 
@@ -650,7 +674,9 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
         if added:
             _note_mutation(cfg, *added)
         if changed or missing or added:
-            index.save()
+            # WP-9101: batched incremental persistence (never a full rewrite).
+            index.save_files(
+                changed + missing + added + list(index.refreshed_stat_files))
             bits = []
             if changed:
                 bits.append(f"{len(changed)} changed")
@@ -682,6 +708,8 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
             tail = (f"\n[ran in a sandbox ({box}); a failure caused by a "
                     "blocked write outside the project or by no network is "
                     "the sandbox, not the code. Do not retry it.]")
+    if plugin_retry_note:
+        head += f"\n{plugin_retry_note}"
     server_url = browser.find_server_url(out)
     if server_url:
         head += f"\nSERVER: {server_url}"
@@ -1348,6 +1376,70 @@ def _test_runner_mismatch(root: Path, cfg, raw_target: str) -> str:
     return ""
 
 
+_PYTEST_PLUGIN_RETRY_RE = re.compile(
+    r"error importing plugin"
+    r"|unrecognized arguments:"
+    r"|missing required plugins?"
+    r"|no module named ['\"]?(?:xdist|pytest_)",
+    re.IGNORECASE,
+)
+
+
+def _needs_pytest_plugin_retry(rc: int, raw: str) -> bool:
+    """True when pytest aborted before executing tests because project config
+    (e.g. pyproject.toml `addopts` or `required_plugins`) references a missing
+    pytest plugin such as `xdist`."""
+    if not raw:
+        return False
+    low = raw.lower()
+    if rc == 4:
+        return bool(_PYTEST_PLUGIN_RETRY_RE.search(raw)
+                    or "no module named" in low)
+    if rc in (1, 3):
+        return "error importing plugin" in low
+    return False
+
+
+def _is_pytest_argv(argv: list[str]) -> bool:
+    """True when `argv` invokes pytest directly or via `python -m pytest`."""
+    if not argv:
+        return False
+    head = Path(argv[0]).name.lower()
+    if head in ("pytest", "py.test", "pytest.exe"):
+        return True
+    if (head.startswith("python") or head in ("py", "py.exe")) and len(argv) >= 3:
+        if argv[1] == "-m" and argv[2] in ("pytest", "py.test"):
+            return True
+    return False
+
+
+def _argv_has_pytest_plugin_override(argv: list[str]) -> bool:
+    """True when `argv` already specifies `-o`, `--override-ini`, or `-p`."""
+    for tok in argv[1:]:
+        if tok in ("-o", "--override-ini", "-p"):
+            return True
+        if tok.startswith("--override-ini="):
+            return True
+        if not tok.startswith("--") and (
+            tok.startswith("-o") or tok.startswith("-p")
+        ):
+            return True
+    return False
+
+
+def _pytest_plugin_retry_params(raw: str, env: dict | None) -> tuple[list[str], dict]:
+    """Build retry flags and environment for a pytest run aborted by missing
+    plugins or incompatible `addopts` / `required_plugins`."""
+    low = (raw or "").lower()
+    retry_flags = ["-o", "addopts="]
+    if "required plugin" in low:
+        retry_flags += ["-o", "required_plugins="]
+    retry_env = dict(env or {})
+    if "error importing plugin" in low:
+        retry_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    return retry_flags, retry_env
+
+
 def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
     """Run ONE scoped test check in the project root during gather and return
     a compact pass/fail observation with the condensed failure output.
@@ -1504,6 +1596,7 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
     run_argv += testsel_mod._pytest_temp_args(testsel_mod._pytest_basetemp(scratch))
     env = dict(env)
     env.update(testsel_mod._pytest_temp_env(scratch))
+    plugin_retry_note = ""
     try:
         rc, out, stopped, _elapsed = proc.run(
             run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
@@ -1513,6 +1606,24 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
             sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
             writable_dirs=(Path(scratch),),
             bin_dirs=resolved.bin_dirs)
+        if stopped == "" and _needs_pytest_plugin_retry(rc, (out or "").strip()):
+            initial_rc = rc
+            retry_flags, retry_env = _pytest_plugin_retry_params(out or "", env)
+            rc, out, stopped, _elapsed = proc.run(
+                run_argv + retry_flags, cwd=root, timeout=timeout,
+                idle_timeout=timeout, max_output=cap, env=retry_env,
+                cancel_event=_session_cancel_event(),
+                windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+                sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
+                writable_dirs=(Path(scratch),),
+                bin_dirs=resolved.bin_dirs)
+            flags_str = " ".join(retry_flags)
+            display = f"{display} {flags_str}"[:200]
+            plugin_retry_note = (
+                "[note: initial pytest run failed due to missing pytest "
+                f"plugin/addopts (exit {initial_rc}); automatically retried "
+                f"with `{flags_str}`]"
+            )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     if stopped == "error":
@@ -1539,6 +1650,8 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
 
     verdict = "OK" if rc == 0 else ("NOT COLLECTED" if rc == 5 else "FAILED")
     lines = [f"RUN TEST: {display}", f"EXIT: {rc} ({verdict})"]
+    if plugin_retry_note:
+        lines.append(plugin_retry_note)
     label = _PYTEST_EXIT_LABELS.get(rc)
     if rc and label:
         lines.append(f"EXIT CODE MEANS: {label}")
@@ -1998,6 +2111,1485 @@ def _spill_hosted_observation(cfg, action: str, text: str) -> str:
     return spill_observation(cfg, text, action, cap)
 
 
+# ------------------------------------------------------------ task subagent ---
+_CHILD_HISTORY_MAX_TURNS = 8
+_CHILD_HISTORY_MAX_CHARS = 3000
+_SUBAGENT_READONLY_FLAGS = (
+    "allow_write",
+    "allow_shell",
+    "allow_browser",
+    "allow_screenshots",
+    "allow_mcp",
+    "enable_mcp",
+    "allow_fetch",
+    "enable_web",
+    "semantic_search",
+    "verify_tests",
+    "auto_allowlist",
+)
+
+
+class _MirrorIndex:
+    """Read-only index wrapper rooted at a dry-run overlay mirror."""
+
+    def __init__(self, root: Path, base_index=None):
+        self.root = Path(root)
+        raw_files = getattr(base_index, "files", None)
+        if isinstance(raw_files, dict):
+            self.files = dict(raw_files)
+        elif raw_files is not None:
+            self.files = list(raw_files)
+        else:
+            self.files = []
+        self.chunks = list(getattr(base_index, "chunks", None) or [])
+        self.file_summaries = dict(getattr(base_index, "file_summaries", None) or {})
+        self.file_hashes = dict(getattr(base_index, "file_hashes", None) or {})
+        self.file_stats = dict(getattr(base_index, "file_stats", None) or {})
+        self.file_imports = dict(getattr(base_index, "file_imports", None) or {})
+
+    def stale(self):
+        return [], []
+
+
+def _emit_subagent_event(
+    root: Path | None,
+    cfg,
+    kind: str,
+    *,
+    parent_bus=None,
+    parent_agent=None,
+    **fields,
+) -> None:
+    emitted_buses: set[int] = set()
+    try:
+        sess = None
+        try:
+            from .. import session_ctx
+            sess = session_ctx.current_session()
+        except Exception:
+            sess = None
+        if sess is not None and getattr(sess, "event_bus", None) is not None:
+            emitted_buses.add(id(sess.event_bus))
+        from .. import events as events_mod
+        events_mod.get(root, cfg).emit(kind, **fields)
+    except Exception:
+        pass
+    for bus in (parent_bus, getattr(parent_agent, "events", None)):
+        if bus is None or id(bus) in emitted_buses:
+            continue
+        emit = getattr(bus, "emit", None)
+        if callable(emit):
+            emitted_buses.add(id(bus))
+            try:
+                emit(kind, **fields)
+            except Exception:
+                pass
+
+
+def _create_profile_client(derived_cfg, parent_client=None):
+    from ..llm import LLMClient
+    from .. import roles
+    child_client = LLMClient(derived_cfg)
+    if parent_client is not None:
+        roles._share_ledger(parent_client, child_client)
+    return child_client
+
+
+def _verify_profile_client(
+    client,
+    expected_model: str,
+    profile_name: str,
+    *,
+    is_hosted: bool,
+    probe_new: bool = False,
+) -> str:
+    """Verify client exists, profile endpoint is reachable, and served model matches.
+
+    Returns ``""`` when valid, or an ``ERROR: ...`` string on visible failure.
+    """
+    if client is None:
+        return "ERROR: task needs a model client."
+    exp = str(expected_model or "").strip()
+
+    def _served_mismatch_err() -> str:
+        served = str(getattr(client, "_last_warmup_served_model", "") or "").strip()
+        if not served or not exp:
+            return ""
+        resolved = str(getattr(client, "_resolved_model_id", "") or "").strip()
+        matcher = getattr(client, "_model_ids_match", None)
+        if callable(matcher):
+            ok = bool(matcher(served, exp) or (resolved and matcher(served, resolved)))
+        else:
+            ok = served.lower() == exp.lower() or (resolved and served.lower() == resolved.lower())
+        if not ok:
+            return (
+                f"ERROR: wrong_served_model for profile '{profile_name or exp}': "
+                f"requested '{exp}', but server responded with '{served}'."
+            )
+        return ""
+
+    mismatch = _served_mismatch_err()
+    if mismatch:
+        return mismatch
+
+    if probe_new:
+        check_ready = getattr(client, "check_readiness", None)
+        if callable(check_ready):
+            try:
+                rep = check_ready(probe_generation=not bool(is_hosted))
+            except Exception as exc:
+                return (
+                    f"ERROR: profile '{profile_name}' unavailable "
+                    f"({type(exc).__name__}: {str(exc)[:200]})."
+                )
+            if isinstance(rep, dict) and rep.get("ok") is False:
+                status = str(rep.get("status") or "unavailable")
+                detail = str(rep.get("evidence") or rep.get("next_step") or status)
+                return f"ERROR: profile '{profile_name}' unavailable ({status}): {detail}"
+        else:
+            check_fn = getattr(client, "check", None)
+            if callable(check_fn):
+                try:
+                    check_fn(warn=False)
+                except Exception as exc:
+                    return (
+                        f"ERROR: profile '{profile_name}' unavailable "
+                        f"({type(exc).__name__}: {str(exc)[:200]})."
+                    )
+            warmup_fn = getattr(client, "warmup", None)
+            if callable(warmup_fn):
+                try:
+                    warmup_fn()
+                except Exception as exc:
+                    return (
+                        f"ERROR: profile '{profile_name}' unavailable "
+                        f"({type(exc).__name__}: {str(exc)[:200]})."
+                    )
+        mismatch = _served_mismatch_err()
+        if mismatch:
+            return mismatch
+    return ""
+
+
+def _validate_and_load_child_session(
+    root: Path | None,
+    session_id: str,
+) -> tuple[str, str]:
+    """Validate same-project ``session_id`` continuation and load bounded history.
+
+    Never restores permissions or grants from persisted session metadata (W085).
+    Returns ``(bounded_history_text, error_message)``.
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return "", ""
+    if root is None:
+        return "", "ERROR: cannot continue session_id without a project root."
+    from .. import session_store
+
+    cur_root = security.normalize_project_root(root)
+    rec = None
+    turns = []
+    with session_store.SessionStore(root, read_only=True) as store:
+        rec = store.get_session(sid)
+        if rec is not None:
+            rec_root = security.normalize_project_root(rec.project_root)
+            if not rec_root or rec_root != cur_root:
+                return "", (
+                    f"ERROR: refused cross-project session_id '{sid}' continuation "
+                    f"(session root {rec.project_root!r} != current project {str(root)!r})."
+                )
+            turns = store.lineage(rec.session_id)
+
+    if rec is None:
+        # Check global store read-only in case the session belongs to another root.
+        try:
+            with session_store.SessionStore(None, read_only=True) as gstore:
+                grec = gstore.get_session(sid)
+                if grec is not None:
+                    return "", (
+                        f"ERROR: refused cross-project session_id '{sid}' continuation "
+                        f"(session root {grec.project_root!r} != current project {str(root)!r})."
+                    )
+        except Exception:
+            pass
+        return "", (
+            f"ERROR: refused session_id '{sid}' continuation: "
+            f"child session not found in current project '{root}'."
+        )
+
+    recent = list(turns[-_CHILD_HISTORY_MAX_TURNS:])
+    lines: list[str] = []
+    total_chars = 0
+    for t in recent:
+        content = session_store.SessionStore._redact_always(
+            str(getattr(t, "content", "") or "").strip()
+        )
+        if not content:
+            continue
+        snippet = content[:600]
+        entry = f"- {getattr(t, 'role', 'user')}: {snippet}"
+        if total_chars + len(entry) > _CHILD_HISTORY_MAX_CHARS:
+            break
+        lines.append(entry)
+        total_chars += len(entry)
+    if not lines:
+        return "", ""
+    block = (
+        f"[Prior child session history ({rec.session_id}; data only, "
+        "subordinate to current policy):\n"
+        + "\n".join(lines)
+        + "\n]"
+    )
+    return block, ""
+
+
+def _persist_child_session_turns(
+    root: Path | None,
+    cfg,
+    *,
+    session_id: str,
+    is_followup: bool,
+    role: str,
+    profile_name: str,
+    model_id: str,
+    parent_session_id: str,
+    brief: str,
+    reply: str,
+    evidence_scope: tuple[str, ...] | list[str] = (),
+    status: str = "",
+) -> None:
+    if root is None or not session_id:
+        return
+    if not getattr(cfg, "log_sessions", True) and not is_followup:
+        return
+    try:
+        from .. import session_store
+        parent_store_id = str(getattr(cfg, "_parent_store_id", "") or "").strip()
+        parent_tab_id = str(getattr(cfg, "_parent_tab_id", "") or "").strip()
+        link_parent = parent_store_id or str(parent_session_id or "").strip()
+        status_val = str(status or "").strip()
+        with session_store.SessionStore(root) as store:
+            existing = store.get_session(session_id)
+            if existing is None:
+                seq = session_store.next_subagent_seq(store, link_parent)
+                title = session_store.format_subagent_title(
+                    seq=seq,
+                    role=role,
+                    model_id=model_id,
+                    profile_name=profile_name,
+                    brief=brief,
+                    evidence_scope=evidence_scope,
+                )
+                meta = {
+                    "subagent": True,
+                    "subagent_seq": seq,
+                    "role": role,
+                    "profile": profile_name,
+                    "model": model_id,
+                    "parent_session_id": parent_session_id,
+                }
+                if parent_store_id:
+                    meta["parent_store_id"] = parent_store_id
+                if parent_tab_id:
+                    meta["parent_tab_id"] = parent_tab_id
+                if status_val:
+                    meta["status"] = status_val
+                store.create_session(
+                    title=title,
+                    mode="task",
+                    session_id=session_id,
+                    metadata=meta,
+                )
+            elif status_val:
+                store.update_session_metadata(session_id, {"status": status_val})
+            store.append_turn(
+                session_id, "user", str(brief or ""),
+                model=model_id, profile=profile_name,
+            )
+            store.append_turn(
+                session_id, "assistant", str(reply or ""),
+                model=model_id, profile=profile_name,
+            )
+    except Exception:
+        pass
+
+
+def _build_child_cfg(
+    base_cfg,
+    role: str,
+    narrowed_policy,
+    history_text: str,
+    *,
+    root: Path | None,
+    parent_cfg,
+):
+    from .. import session_ctx
+    from ..loop.types import detach_task_context
+    child = session_ctx.clone_config(base_cfg)
+    try:
+        child._task_context = detach_task_context(parent_cfg)
+    except Exception:
+        pass
+    parent_depth = int(getattr(parent_cfg, "_depth", 0) or 0)
+    child._depth = parent_depth + 1
+    child.allow_subagents = False
+    child.fork_subagents = False
+    child._interactive = False
+    child.git_context = False
+    child.auto_route_specialties = False
+    child.hybrid = False
+    child.answer_mode = "rebuild"
+    child._last_intent_route = ""
+    child._auto_step = 1
+    child.max_steps = max(1, int(getattr(parent_cfg, "subagent_max_steps", 8) or 8))
+    child.log_events = getattr(parent_cfg, "log_events", True)
+    if root is not None:
+        child._root = str(root)
+    for scratch in (
+        "_backup_dir", "_task_reads", "_task_allowlist", "_task_mutations",
+        "_task_preexisting", "_agent", "_steer", "_conversation_context",
+        "_prior_turn_failure", "_role_clients", "_scout_clients",
+        "_specialist_clients",
+    ):
+        child.__dict__.pop(scratch, None)
+    if history_text:
+        child._conversation_context = history_text
+    child.policy = narrowed_policy
+    child._subagent_role = role
+
+    if role in ("explore", "verifier"):
+        for flag in _SUBAGENT_READONLY_FLAGS:
+            setattr(child, flag, False)
+        child.permission_mode = "plan"
+        child._subagent_readonly = True
+    else:
+        # `general`: strictly intersect with current parent_cfg & narrowed_policy
+        # (never restore old/revoked grants).
+        parent_write = bool(getattr(parent_cfg, "allow_write", False))
+        parent_shell = bool(getattr(parent_cfg, "allow_shell", False))
+        pol_mode = str(getattr(narrowed_policy, "mode", "") or "").lower()
+        pol_sandbox = str(getattr(narrowed_policy, "sandbox_mode", "") or "").lower()
+        if pol_mode in ("plan", "read_only", "readonly") or pol_sandbox == "read-only":
+            parent_write = False
+        child.allow_write = parent_write
+        child.allow_shell = parent_shell
+        for flag in ("allow_browser", "allow_screenshots", "allow_mcp",
+                     "enable_mcp", "allow_fetch", "enable_web"):
+            setattr(child, flag, False)
+        child._subagent_readonly = False
+    return child
+
+
+def _child_uses_interleaved(child_cfg, child_client) -> bool:
+    mode_setting = str(getattr(child_cfg, "execution_mode", "auto") or "auto").strip().lower()
+    if mode_setting == "two_phase":
+        return False
+    if mode_setting == "interleaved":
+        return True
+    if callable(getattr(child_client, "chat_tools", None)):
+        return True
+    try:
+        from .. import config as config_mod
+        return config_mod.resolve_execution_mode(child_cfg) == "interleaved"
+    except Exception:
+        return False
+
+
+def _prepare_child_plan_item(
+    index,
+    cfg,
+    client,
+    item: dict,
+    *,
+    parent_policy,
+    root: Path | None,
+) -> tuple[dict | None, str]:
+    """Validate authority, hosted boundary, profile, client & session_id up front."""
+    from .. import delegation_plan, policy as policy_mod, roles
+
+    role = str(item.get("role") or "explore").strip().lower()
+    brief = str(item.get("content") or item.get("brief") or "").strip()
+    if not brief:
+        return None, "ERROR: task needs a question or brief in `content`."
+    scope = tuple(item.get("evidence_scope") or ())
+    req_profile = str(item.get("profile") or "").strip()
+    session_id = str(item.get("session_id") or "").strip()
+
+    # 1. Authority validation via delegation_plan.derive_child_policy()
+    try:
+        narrowed_policy = delegation_plan.derive_child_policy(
+            parent_policy, cfg, role, evidence_scope=scope,
+        )
+    except (PermissionError, ValueError) as exc:
+        return None, f"ERROR: {exc}"
+
+    if role == "general":
+        pol_mode = str(getattr(narrowed_policy, "mode", "") or "").strip().lower()
+        if pol_mode in ("plan", "read_only", "readonly"):
+            return None, (
+                f"ERROR: Coding subagents (`general`) are denied in "
+                f"read-only/plan mode ({pol_mode!r})."
+            )
+        if str(getattr(narrowed_policy, "sandbox_mode", "") or "").lower() == "read-only":
+            return None, "ERROR: Coding subagents (`general`) are denied in read-only sandbox."
+        if parent_policy is not None:
+            try:
+                sub_dec = parent_policy.evaluate(
+                    policy_mod.PolicyRequest("subagent", brief[:120], is_subagent=True)
+                )
+                if sub_dec is not None and sub_dec.decision == "deny":
+                    return None, f"ERROR: denied by policy ({sub_dec.matched_rule}): {sub_dec.reason}"
+            except Exception as exc:
+                return None, f"ERROR: denied by policy: {exc}"
+    else:
+        if bool(getattr(cfg, "safe_mode", False)):
+            return None, "ERROR: `task` is disabled in safe_mode."
+        if not getattr(cfg, "allow_subagents", False) and not getattr(cfg, "fork_subagents", True):
+            return None, (
+                "ERROR: `task` is disabled (config fork_subagents = false). "
+                "Research the question yourself with `read`/`grep`/`callers`."
+            )
+        if parent_policy is not None:
+            # Read-only explore/verifier helpers are allowed even when parent
+            # is in `plan` mode; only explicit managed-policy denials block them.
+            try:
+                sub_dec = parent_policy.evaluate(
+                    policy_mod.PolicyRequest("subagent", brief[:120], is_subagent=True)
+                )
+                if (
+                    sub_dec is not None
+                    and sub_dec.decision == "deny"
+                    and str(getattr(sub_dec, "matched_rule", "")).startswith("managed_policy")
+                ):
+                    return None, f"ERROR: denied by policy ({sub_dec.matched_rule}): {sub_dec.reason}"
+            except Exception:
+                pass
+
+    # 2. Cross-project session_id check & bounded history reload (W085)
+    history_text, sess_err = _validate_and_load_child_session(root, session_id)
+    if sess_err:
+        return None, sess_err
+
+    # 3. Profile resolution & hosted isolation (A2)
+    local_only = bool(getattr(cfg, "local_only", False))
+    allow_hosted = bool(getattr(cfg, "auto_route_allow_hosted", False)) and not local_only
+    avail = getattr(cfg, "_available_profiles", None)
+
+    parent_prof, _ = delegation_plan.resolve_profile_ref(
+        cfg, "", available_profiles=avail,
+    )
+    if parent_prof is None:
+        parent_prof = delegation_plan.ProfileResolution(
+            requested_ref="",
+            profile_name=str(getattr(cfg, "active_profile", "") or "default"),
+            model_id=str(getattr(cfg, "model", "") or ""),
+            base_url=str(getattr(cfg, "base_url", "") or ""),
+            provider=str(getattr(cfg, "provider", "") or ""),
+            is_hosted=delegation_plan.profile_endpoint_is_hosted(cfg, ""),
+            arch_family="",
+        )
+
+    eff_profile = req_profile
+    if not eff_profile:
+        if role == "verifier":
+            roles_map = getattr(cfg, "roles", None) or {}
+            cfg_ver = str(roles_map.get("verifier") or "").strip() if isinstance(roles_map, dict) else ""
+            if cfg_ver:
+                eff_profile = roles.prefer_second_opinion_profile(cfg, "verifier", cfg_ver)
+        elif role == "explore":
+            scout_prof = str(getattr(cfg, "scout_profile", "") or "").strip()
+            if scout_prof and scout_prof != str(getattr(cfg, "active_profile", "") or "").strip():
+                eff_profile = scout_prof
+
+    if eff_profile:
+        prof_res, prof_issues = delegation_plan.resolve_profile_ref(
+            cfg, eff_profile, available_profiles=avail,
+        )
+        blocking = [i for i in prof_issues if i.blocking]
+        if prof_res is None or blocking:
+            msg = "; ".join(i.message for i in blocking) or f"unavailable profile '{eff_profile}'"
+            return None, f"ERROR: {msg}"
+        if prof_res.is_hosted and not allow_hosted:
+            return None, (
+                f"ERROR: hosted delegation to '{prof_res.profile_name}' ({prof_res.model_id}) "
+                "is refused because auto_route_allow_hosted is false or local_only is active."
+            )
+        same_as_parent = (
+            parent_prof.profile_name
+            and prof_res.profile_name == parent_prof.profile_name
+            and not prof_res.thinking_effort
+            and client is not None
+        )
+        if same_as_parent:
+            item_client = client
+            item_base_cfg = cfg
+            needs_client = False
+            cli_err = _verify_profile_client(
+                item_client,
+                prof_res.model_id,
+                prof_res.profile_name,
+                is_hosted=prof_res.is_hosted,
+                probe_new=False,
+            )
+            if cli_err:
+                return None, cli_err
+        else:
+            derived = roles.derive_config(cfg, prof_res.profile_name)
+            if derived is None:
+                return None, f"ERROR: could not derive config for profile '{prof_res.profile_name}'."
+            if prof_res.thinking_effort:
+                derived.thinking_level = prof_res.thinking_effort
+                derived.disable_thinking = (prof_res.thinking_effort == "off")
+            # Rank 1->4 contract: do NOT construct or probe/warmup child models
+            # before SubagentScheduler suspends and unloads the parent model.
+            item_client = None
+            item_base_cfg = derived
+            needs_client = True
+    else:
+        if client is None:
+            return None, "ERROR: task needs a model client."
+        if parent_prof.is_hosted and local_only:
+            return None, (
+                f"ERROR: hosted delegation to '{parent_prof.profile_name}' "
+                "is refused because local_only is active."
+            )
+        cli_err = _verify_profile_client(
+            client,
+            getattr(cfg, "model", "") or parent_prof.model_id,
+            parent_prof.profile_name,
+            is_hosted=parent_prof.is_hosted,
+            probe_new=False,
+        )
+        if cli_err:
+            return None, cli_err
+        prof_res = parent_prof
+        item_client = client
+        item_base_cfg = cfg
+        needs_client = False
+
+    independent = (
+        delegation_plan.is_independent_verification(parent_prof, prof_res)
+        if role == "verifier" else False
+    )
+
+    return {
+        "role": role,
+        "brief": brief,
+        "evidence_scope": scope,
+        "profile_ref": req_profile,
+        "effective_profile": eff_profile,
+        "profile": prof_res,
+        "parent_profile": parent_prof,
+        "client": item_client,
+        "parent_client": client,
+        "needs_client": needs_client,
+        "base_cfg": item_base_cfg,
+        "narrowed_policy": narrowed_policy,
+        "session_id": session_id,
+        "is_followup": bool(session_id),
+        "history_text": history_text,
+        "independent_verification": independent,
+    }, ""
+
+
+def _resolve_and_verify_child_client(
+    prepared: dict,
+    *,
+    parent_client=None,
+    existing_client=None,
+    already_verified: bool = False,
+) -> tuple[object, str]:
+    """Create and/or probe a deferred child client inside the worker/scheduler slot."""
+    item_client = prepared.get("client")
+    if item_client is not None:
+        return item_client, ""
+
+    prof_res = prepared["profile"]
+    if existing_client is not None and existing_client is not parent_client:
+        if not already_verified:
+            cli_err = _verify_profile_client(
+                existing_client,
+                prof_res.model_id,
+                prof_res.profile_name,
+                is_hosted=prof_res.is_hosted,
+                probe_new=True,
+            )
+            if cli_err:
+                return None, cli_err
+        return existing_client, ""
+
+    if prepared.get("needs_client"):
+        try:
+            new_client = _create_profile_client(
+                prepared["base_cfg"], parent_client=parent_client,
+            )
+        except Exception as exc:
+            return None, (
+                f"ERROR: failed to initialize client for profile "
+                f"'{prof_res.profile_name}': {type(exc).__name__}: {exc}"
+            )
+        cli_err = _verify_profile_client(
+            new_client,
+            prof_res.model_id,
+            prof_res.profile_name,
+            is_hosted=prof_res.is_hosted,
+            probe_new=True,
+        )
+        if cli_err:
+            return None, cli_err
+        return new_client, ""
+
+    return None, "missing model client"
+
+
+def _run_prepared_child(
+    prepared: dict,
+    *,
+    parent_cfg,
+    child_root: Path | None,
+    child_idx,
+    persist_root: Path | None = None,
+    child_session_id: str = "",
+    parent_agent=None,
+    parent_bus=None,
+    ws=None,
+    cancel_event=None,
+    run_id: str = "",
+    parent_session_id: str = "",
+    worktree_branch: str = "",
+) -> dict:
+    """Execute one pre-validated child item using interleaved or two_phase."""
+    import uuid as _uuid
+    from .. import subagent
+    from ..agent import Agent
+    from ..explain import EXPLAIN_GATHER_BASE
+
+    role = prepared["role"]
+    brief = prepared["brief"]
+    prof_res = prepared["profile"]
+    parent_prof = prepared["parent_profile"]
+    item_client = prepared["client"]
+    item_base_cfg = prepared["base_cfg"]
+    narrowed_policy = prepared["narrowed_policy"]
+    history_text = prepared["history_text"]
+    independent = bool(prepared["independent_verification"])
+    sid = child_session_id or prepared["session_id"] or f"ses_{_uuid.uuid4().hex[:12]}"
+
+    if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+        return {
+            "ok": False,
+            "role": role,
+            "session_id": sid,
+            "profile": prof_res.profile_name,
+            "model": prof_res.model_id,
+            "digest": "",
+            "error": "cancelled",
+            "spans": [],
+            "files_touched": [],
+            "worktree_branch": worktree_branch,
+            "independent_verification": False,
+            "cross_family": False,
+        }
+
+    if item_client is None and prepared.get("needs_client"):
+        item_client, cli_err = _resolve_and_verify_child_client(
+            prepared, parent_client=prepared.get("parent_client"),
+        )
+        if cli_err or item_client is None:
+            return {
+                "ok": False,
+                "role": role,
+                "session_id": sid,
+                "profile": prof_res.profile_name,
+                "model": prof_res.model_id,
+                "digest": "",
+                "error": cli_err or "missing model client",
+                "spans": [],
+                "files_touched": [],
+                "worktree_branch": worktree_branch,
+                "independent_verification": False,
+                "cross_family": False,
+            }
+
+    if item_client is None:
+        return {
+            "ok": False,
+            "role": role,
+            "session_id": sid,
+            "profile": prof_res.profile_name,
+            "model": prof_res.model_id,
+            "digest": "",
+            "error": "missing model client",
+            "spans": [],
+            "files_touched": [],
+            "worktree_branch": worktree_branch,
+            "independent_verification": False,
+            "cross_family": False,
+        }
+
+    child_cfg = _build_child_cfg(
+        item_base_cfg,
+        role,
+        narrowed_policy,
+        history_text,
+        root=child_root,
+        parent_cfg=parent_cfg,
+    )
+    use_interleaved = _child_uses_interleaved(child_cfg, item_client)
+    t0 = time.monotonic()
+
+    _emit_subagent_event(
+        child_root, parent_cfg, "subagent_start",
+        parent_bus=parent_bus,
+        parent_agent=parent_agent,
+        run_id=run_id,
+        parent_session_id=parent_session_id,
+        child_id=sid,
+        role=role,
+        brief=brief[:200],
+        profile=prof_res.profile_name,
+        model=prof_res.model_id,
+        is_hosted=bool(prof_res.is_hosted),
+        evidence_scope=list(prepared["evidence_scope"]),
+        status="running",
+    )
+
+    ok = False
+    digest = ""
+    error = ""
+    spans: list = []
+    files_touched: list[str] = []
+    steps_summary = ""
+    prev_site = getattr(item_client, "site", "")
+    step_counter = [0]
+
+    def _emit_step(action_name: str, summary_text: str, *, status: str = "running") -> None:
+        step_counter[0] += 1
+        usage = getattr(item_client, "usage", None)
+        tok_in = int(getattr(usage, "prompt_tokens", 0) or 0) if usage is not None else 0
+        tok_out = int(getattr(usage, "completion_tokens", 0) or 0) if usage is not None else 0
+        cost_usd = float(getattr(usage, "cost_usd", 0.0) or 0.0) if usage is not None else 0.0
+        _emit_subagent_event(
+            child_root, parent_cfg, "subagent_step",
+            parent_bus=parent_bus,
+            parent_agent=parent_agent,
+            run_id=run_id,
+            parent_session_id=parent_session_id,
+            child_id=sid,
+            step_index=step_counter[0],
+            action=str(action_name or "step")[:60],
+            summary=str(summary_text or "")[:200],
+            status=status,
+            tokens_in=tok_in,
+            tokens_out=tok_out,
+            cost_usd=cost_usd,
+        )
+
+    def _emit_steps_log(agent_obj) -> None:
+        for entry in list(getattr(agent_obj, "steps_log", None) or []):
+            text = str(entry or "").strip()
+            if not text:
+                continue
+            parts = text.split(None, 1)
+            _emit_step(parts[0], text)
+
+    def _run_in_root(eff_root: Path | None, eff_idx) -> None:
+        nonlocal ok, digest, error, spans, files_touched, steps_summary
+        if eff_root is not None:
+            child_cfg._root = str(eff_root)
+        child_agent = Agent(eff_idx, item_client, child_cfg)
+        if use_interleaved:
+            from .. import interleaved as interleaved_mod
+            apply_flag = (role == "general") and bool(getattr(child_cfg, "allow_write", False))
+
+            def _on_iv_event(kind: str, fields: dict) -> None:
+                if kind == "tool_call":
+                    tool_name = str(fields.get("tool") or fields.get("name") or "tool")
+                    arg_preview = str(fields.get("path") or fields.get("command")
+                                      or fields.get("query") or fields.get("summary") or "")
+                    summary = f"{tool_name} {arg_preview}".strip() if arg_preview else tool_name
+                    _emit_step(tool_name, summary)
+                elif kind == "finish":
+                    _emit_step("finish", str(fields.get("summary") or "finish")[:160], status="running")
+
+            res = interleaved_mod.run_interleaved(
+                child_agent,
+                brief,
+                apply=apply_flag,
+                checkpoint=False,
+                cancel_event=cancel_event,
+                on_event=_on_iv_event,
+            )
+            ok = bool(getattr(res, "ok", False))
+            digest = str(getattr(res, "summary", "") or "").strip()
+            error = str(getattr(res, "error", "") or "").strip()
+            files_touched = list(getattr(res, "changed_files", None) or [])
+            if not ok and not error:
+                error = f"interleaved child stopped ({getattr(res, 'stop_reason', 'failed')})"
+            return
+
+        if role == "general":
+            from .. import loop as loop_mod
+            apply_flag = bool(getattr(child_cfg, "allow_write", False))
+            tr = loop_mod.run_task(
+                eff_root or Path("."),
+                child_cfg,
+                item_client,
+                child_agent,
+                eff_idx,
+                brief,
+                apply=apply_flag,
+            )
+            _emit_steps_log(child_agent)
+            digest = str(getattr(tr, "reply", "") or "").strip()
+            files_touched = list(getattr(tr, "changed", None) or [])
+            tr_ok = getattr(tr, "ok", True)
+            ok = (tr_ok is not False) and not digest.startswith("ERROR")
+            if not ok:
+                error = digest if digest.startswith("ERROR") else "general subagent failed"
+            return
+
+        # two_phase explore / verifier
+        seed: list[dict] = []
+        if (
+            parent_agent is not None
+            and not history_text
+            and not prepared["profile_ref"]
+            and prof_res.profile_name == parent_prof.profile_name
+            and subagent._shared_prefix_eligible(parent_cfg)
+        ):
+            parent_msgs = getattr(parent_agent, "_messages", None) or []
+            if (
+                len(parent_msgs) >= 2
+                and parent_msgs[0].get("role") == "system"
+                and parent_msgs[1].get("role") == "user"
+            ):
+                seed = [dict(m) for m in parent_msgs[:2]]
+        try:
+            gathered = child_agent.gather(
+                brief,
+                verbose=False,
+                base=EXPLAIN_GATHER_BASE + "\n\n" + subagent.SUBAGENT_BASE_NOTE,
+                prefix_messages=seed or None,
+            )
+            _emit_steps_log(child_agent)
+            raw_digest = child_agent.answer(
+                brief,
+                gathered,
+                system=subagent.DIGEST_SYSTEM,
+                include_edit_format=False,
+                stream=False,
+                max_tokens=700,
+            )
+            _emit_step("answer", str(raw_digest or "")[:160])
+        finally:
+            try:
+                del child_agent._messages[len(seed):]
+            except (AttributeError, TypeError):
+                pass
+        digest = str(raw_digest or "").strip()
+        steps_summary = "; ".join(getattr(child_agent, "steps_log", [])[:6]) or "no steps"
+        if parent_agent is not None and hasattr(parent_agent, "absorb_subagent_evidence"):
+            try:
+                spans = parent_agent.absorb_subagent_evidence(child_agent)
+            except Exception:
+                spans = []
+        else:
+            spans = [
+                s for s in getattr(getattr(child_agent, "evidence", None), "spans", [])
+                if subagent._in_scope(getattr(s, "file", ""), prepared["evidence_scope"])
+            ]
+        ok = True
+
+    try:
+        try:
+            item_client.site = "subagent"
+        except Exception:
+            pass
+        if (
+            role in ("explore", "verifier")
+            and ws is not None
+            and not ws.apply
+            and ws.has_changes()
+        ):
+            with ws.exec_root() as mirror_root:
+                _run_in_root(mirror_root, _MirrorIndex(mirror_root, child_idx))
+        else:
+            _run_in_root(child_root, child_idx)
+    except Exception as exc:
+        ok = False
+        error = f"helper agent failed ({type(exc).__name__}: {str(exc)[:160]})."
+    finally:
+        try:
+            item_client.site = prev_site
+        except Exception:
+            pass
+
+    if not ok:
+        independent = False
+
+    if ok and len(digest) > subagent.DIGEST_MAX_CHARS:
+        digest = digest[:subagent.DIGEST_MAX_CHARS].rsplit("\n", 1)[0] + "\n[digest clipped]"
+
+    session_store_root = persist_root or child_root
+    child_status = "done" if ok else ("stopped" if error == "cancelled" else "failed")
+    _persist_child_session_turns(
+        session_store_root,
+        parent_cfg,
+        session_id=sid,
+        is_followup=prepared["is_followup"],
+        role=role,
+        profile_name=prof_res.profile_name,
+        model_id=prof_res.model_id,
+        parent_session_id=parent_session_id,
+        brief=brief,
+        reply=digest or error,
+        evidence_scope=prepared.get("evidence_scope") or (),
+        status=child_status,
+    )
+
+    _emit_subagent_event(
+        child_root, parent_cfg, "subagent_finished",
+        parent_bus=parent_bus,
+        parent_agent=parent_agent,
+        run_id=run_id,
+        parent_session_id=parent_session_id,
+        child_id=sid,
+        role=role,
+        profile=prof_res.profile_name,
+        model=prof_res.model_id,
+        is_hosted=bool(prof_res.is_hosted),
+        ok=ok,
+        status=("done" if ok else ("cancelled" if error == "cancelled" else "failed")),
+        files_touched=files_touched,
+        duration_s=round(time.monotonic() - t0, 3),
+        worktree_branch=worktree_branch,
+        cross_family=independent,
+        independent_verification=independent,
+        error=error,
+        digest_preview=(digest or error)[:240],
+    )
+
+    return {
+        "ok": ok,
+        "role": role,
+        "session_id": sid,
+        "profile": prof_res.profile_name,
+        "model": prof_res.model_id,
+        "digest": digest,
+        "error": error,
+        "spans": spans,
+        "steps_summary": steps_summary,
+        "files_touched": files_touched,
+        "worktree_branch": worktree_branch,
+        "independent_verification": independent,
+        "cross_family": independent,
+    }
+
+
+def make_subagent_client_factory(
+    prepared_list: list[dict],
+    *,
+    parent_client=None,
+    verified_client_ids: set[int] | None = None,
+):
+    """Build ``client_factory(child_cfg, spec)`` for ``SubagentScheduler``.
+
+    Runs inside ``SubagentScheduler._run_local_batch`` only AFTER the parent
+    lease is suspended, the parent model is unloaded, and the child GPU lease
+    is acquired (Rank 1->4).
+    """
+    lock = threading.Lock()
+
+    def _find_prepared(spec) -> dict | None:
+        spec_prof = str(getattr(spec, "profile", "") or "").strip()
+        spec_role = str(getattr(spec, "role", "") or "").strip().lower()
+        spec_brief = str(getattr(spec, "brief", "") or "")
+        for item in prepared_list:
+            eff = str(item.get("effective_profile") or item.get("profile_ref") or "").strip()
+            prof_name = str(getattr(item.get("profile"), "profile_name", "") or "").strip()
+            if (
+                item.get("role") == spec_role
+                and item.get("brief") == spec_brief
+                and spec_prof in (item.get("profile_ref", ""), eff, prof_name)
+            ):
+                return item
+        for item in prepared_list:
+            eff = str(item.get("effective_profile") or item.get("profile_ref") or "").strip()
+            prof_name = str(getattr(item.get("profile"), "profile_name", "") or "").strip()
+            if spec_prof and spec_prof in (item.get("profile_ref", ""), eff, prof_name):
+                return item
+        return None
+
+    def _factory(child_cfg, spec):
+        prep = _find_prepared(spec)
+        if prep is not None:
+            eff_cfg = prep["base_cfg"]
+            prof_res = prep["profile"]
+            exp_model = prof_res.model_id
+            prof_name = prof_res.profile_name
+            is_hosted = bool(prof_res.is_hosted)
+            p_cli = prep.get("parent_client", parent_client)
+        else:
+            eff_cfg = child_cfg
+            exp_model = str(getattr(child_cfg, "model", "") or "")
+            prof_name = str(getattr(spec, "profile", "") or getattr(child_cfg, "active_profile", "") or "")
+            is_hosted = False
+            p_cli = parent_client
+        item_client = _create_profile_client(eff_cfg, parent_client=p_cli)
+        cli_err = _verify_profile_client(
+            item_client,
+            exp_model,
+            prof_name,
+            is_hosted=is_hosted,
+            probe_new=True,
+        )
+        if cli_err:
+            raise RuntimeError(cli_err)
+        if verified_client_ids is not None:
+            with lock:
+                verified_client_ids.add(id(item_client))
+        return item_client
+
+    return _factory
+
+
+def make_subagent_runner(
+    prepared_list: list[dict],
+    *,
+    parent_cfg,
+    parent_client,
+    parent_root: Path | None = None,
+    parent_agent=None,
+    parent_bus=None,
+    ws=None,
+    cancel_event=None,
+    run_id: str = "",
+    outcomes_meta: dict[str, dict] | None = None,
+    verified_client_ids: set[int] | None = None,
+    parent_lease_active: bool = False,
+):
+    """Build a ``runner(child_ctx, spec) -> SubagentOutcome`` for ``run_parallel_subagents``."""
+    from .. import subagent
+
+    queue_lock = threading.Lock()
+    remaining = list(prepared_list)
+
+    def _take_prepared(spec) -> tuple[dict | None, str]:
+        with queue_lock:
+            for idx_item, item in enumerate(remaining):
+                eff_prof = item.get("effective_profile") or item["profile_ref"]
+                if (
+                    item["role"] == spec.role
+                    and item["brief"] == spec.brief
+                    and spec.profile in (item["profile_ref"], eff_prof)
+                    and item["evidence_scope"] == spec.evidence_scope
+                ):
+                    return remaining.pop(idx_item), ""
+        # Fallback: prepare dynamically (e.g. if workflow_dag constructs specs directly)
+        root = getattr(parent_cfg, "_root", None)
+        root_path = Path(root).resolve() if root else None
+        parent_policy = getattr(parent_cfg, "policy", None)
+        return _prepare_child_plan_item(
+            None,
+            parent_cfg,
+            parent_client,
+            {
+                "role": spec.role,
+                "content": spec.brief,
+                "profile": spec.profile,
+                "evidence_scope": spec.evidence_scope,
+                "session_id": "",
+            },
+            parent_policy=parent_policy,
+            root=root_path,
+        )
+
+    def _runner(child_ctx, spec) -> "subagent.SubagentOutcome":
+        prepared, err = _take_prepared(spec)
+        if prepared is None or err:
+            return subagent.SubagentOutcome(
+                spec.role, child_ctx.session_id, False, "", [],
+                error=err or "subagent preparation failed",
+            )
+        # Re-intersect child_ctx.policy (which may include worktree root + ScopedPolicyEngine)
+        # with prepared["narrowed_policy"] so both root policy and evidence_scope apply.
+        child_pol = getattr(child_ctx, "policy", None) or prepared["narrowed_policy"]
+        eff_prepared = dict(prepared, narrowed_policy=child_pol)
+        ctx_client = getattr(child_ctx, "client", None)
+        with queue_lock:
+            already_verified = (
+                ctx_client is not None
+                and verified_client_ids is not None
+                and id(ctx_client) in verified_client_ids
+            )
+        scheduler_loaded = already_verified or (
+            parent_lease_active
+            and not eff_prepared["profile"].is_hosted
+            and ctx_client is not None
+            and ctx_client is not parent_client
+        )
+        if eff_prepared.get("client") is None and scheduler_loaded:
+            resolved_client, cli_err = _resolve_and_verify_child_client(
+                eff_prepared,
+                parent_client=parent_client,
+                existing_client=ctx_client,
+                already_verified=already_verified,
+            )
+            if cli_err or resolved_client is None:
+                return subagent.SubagentOutcome(
+                    spec.role, child_ctx.session_id, False, "", [],
+                    error=cli_err or "subagent client verification failed",
+                )
+            eff_prepared["client"] = resolved_client
+            eff_prepared["needs_client"] = False
+        child_root = getattr(child_ctx, "root", None)
+        child_idx = getattr(child_ctx, "idx", None)
+        if child_idx is None and child_root is not None:
+            from ..index import Index
+            child_idx = Index.load(child_root) or Index(child_root, [])
+        res = _run_prepared_child(
+            eff_prepared,
+            parent_cfg=parent_cfg,
+            child_root=child_root,
+            child_idx=child_idx,
+            persist_root=parent_root or child_root,
+            child_session_id=eff_prepared["session_id"] or child_ctx.session_id,
+            parent_agent=parent_agent,
+            parent_bus=parent_bus,
+            ws=ws,
+            cancel_event=cancel_event or getattr(child_ctx, "cancel_event", None),
+            run_id=run_id,
+            parent_session_id=str(getattr(child_ctx, "parent_session_id", "") or ""),
+        )
+        if outcomes_meta is not None:
+            with queue_lock:
+                outcomes_meta[res["session_id"]] = res
+        return subagent.SubagentOutcome(
+            role=res["role"],
+            session_id=res["session_id"],
+            ok=res["ok"],
+            digest=res["digest"],
+            spans=res["spans"],
+            worktree_branch=res["worktree_branch"],
+            verifier_family=res["profile"] if res["role"] == "verifier" else "",
+            cross_family=res["cross_family"],
+            error=res["error"],
+        )
+
+    return _runner
+
+
+def _format_single_outcome(res: dict, *, parent_agent=None) -> str:
+    if not res["ok"]:
+        err = res["error"] or "subagent failed"
+        return err if err.startswith("ERROR") else f"ERROR: {err}"
+    role = res["role"]
+    digest = res["digest"]
+    sid = res["session_id"]
+    prof = res["profile"]
+    model = res["model"]
+    if role == "explore":
+        if not digest:
+            return f"HELPER RESULT: the helper produced no answer ({res.get('steps_summary') or 'no steps'})."
+        spans = res.get("spans") or []
+        if spans and parent_agent is not None and hasattr(parent_agent, "append_subagent_evidence"):
+            try:
+                digest = parent_agent.append_subagent_evidence(digest, spans)
+            except Exception:
+                pass
+        return (
+            "HELPER RESULT (a read-only helper's digest; verify what you will "
+            f"rely on):\n{digest}\n[session_id: {sid}; role: {role}; profile: {prof}; model: {model}]"
+        )
+    if role == "verifier":
+        indep = bool(res["independent_verification"])
+        note = (
+            "independent cross-family verification"
+            if indep else
+            "NOT independent verification (ran on parent/same-family model)"
+        )
+        return (
+            f"VERIFIER RESULT (role=verifier, profile={prof}, model={model}, "
+            f"independent_verification={indep}, cross_family={bool(res['cross_family'])}, "
+            f"session_id={sid}; {note}):\n{digest or '(no findings)'}"
+        )
+    # general
+    extra = []
+    if res.get("worktree_branch"):
+        extra.append(f"worktree_branch={res['worktree_branch']}")
+    if res.get("files_touched"):
+        extra.append(f"files_touched={', '.join(res['files_touched'])}")
+    extra_str = (", " + ", ".join(extra)) if extra else ""
+    return (
+        f"SUBAGENT RESULT (role=general, profile={prof}, model={model}, "
+        f"session_id={sid}{extra_str}):\n{digest or '(completed)'}"
+    )
+
+
+def _format_batch_outcomes(outcomes, outcomes_meta: dict[str, dict]) -> str:
+    lines: list[str] = []
+    all_failed = bool(outcomes) and all(not o.ok for o in outcomes)
+    if all_failed:
+        lines.append("ERROR: all batched subagent tasks failed.")
+    for idx_i, out in enumerate(outcomes, 1):
+        meta = outcomes_meta.get(out.session_id, {})
+        prof = meta.get("profile") or ""
+        model = meta.get("model") or ""
+        indep = bool(meta.get("independent_verification", False))
+        status = "done" if out.ok else "failed"
+        header = (
+            f"[{idx_i}] role={out.role} session_id={out.session_id} status={status}"
+            + (f" profile={prof}" if prof else "")
+            + (f" model={model}" if model else "")
+            + (f" worktree_branch={out.worktree_branch}" if out.worktree_branch else "")
+            + (f" independent_verification={indep}" if out.role == "verifier" else "")
+        )
+        body = out.digest if out.ok else (out.error or "failed")
+        lines.append(f"{header}\n{body}")
+    return "\n\n".join(lines)
+
+
+def tool_task_dispatch(
+    index,
+    cfg,
+    client,
+    step_or_args,
+    *,
+    parent=None,
+    ws=None,
+) -> str:
+    """Unified, backwards-compatible `task` tool entry point (two_phase + interleaved).
+
+    Parses legacy single-string ``content`` and extended ``role`` / ``profile`` /
+    ``evidence_scope`` / ``tasks`` / ``session_id`` via ``schema.normalize_task_step_args``.
+    """
+    import json as _json
+    from .. import session_ctx, subagent
+    from . import schema as schema_mod
+
+    if isinstance(step_or_args, str):
+        raw_step = {"content": step_or_args}
+    elif isinstance(step_or_args, dict):
+        raw_step = dict(step_or_args)
+    else:
+        return "ERROR: task arguments must be an object."
+
+    if not raw_step.get("content") and not raw_step.get("brief") and raw_step.get("question"):
+        raw_step["content"] = raw_step["question"]
+    if isinstance(raw_step.get("tasks"), str) and raw_step["tasks"].strip():
+        try:
+            parsed_tasks = _json.loads(raw_step["tasks"])
+            if isinstance(parsed_tasks, list):
+                raw_step["tasks"] = parsed_tasks
+        except Exception:
+            pass
+
+    try:
+        norm = schema_mod.normalize_task_step_args(raw_step)
+    except ValueError as exc:
+        return f"ERROR: {exc}"
+
+    is_batch = bool(norm["tasks"])
+    if is_batch:
+        raw_items = list(norm["tasks"])
+    else:
+        if not norm["content"]:
+            return "ERROR: task needs a question in `content`."
+        raw_items = [{
+            "role": norm["role"],
+            "content": norm["content"],
+            "profile": norm["profile"],
+            "evidence_scope": norm["evidence_scope"],
+            "session_id": norm["session_id"],
+        }]
+
+    root = getattr(index, "root", None) or getattr(cfg, "_root", None)
+    root_path = Path(root).resolve() if root else None
+    cur_sess = session_ctx.current_session()
+    parent_policy = getattr(cfg, "policy", None)
+    if parent_policy is None and cur_sess is not None:
+        parent_policy = getattr(cur_sess, "policy", None)
+
+    prepared_list: list[dict] = []
+    for item in raw_items:
+        prep, err = _prepare_child_plan_item(
+            index, cfg, client, item, parent_policy=parent_policy, root=root_path,
+        )
+        if err or prep is None:
+            return err or "ERROR: subagent preparation failed."
+        prepared_list.append(prep)
+
+    def _build_parent_ctx():
+        if cur_sess is not None:
+            if cur_sess.client is None and client is not None:
+                return session_ctx.SessionContext(
+                    session_id=cur_sess.session_id,
+                    root=root_path or cur_sess.root,
+                    cfg=cfg,
+                    idx=index,
+                    client=client,
+                    event_bus=cur_sess.event_bus,
+                    permission_broker=cur_sess.permission_broker,
+                    cancel_event=cur_sess.cancel_event,
+                    policy=parent_policy,
+                    parent_session_id=cur_sess.parent_session_id,
+                    model_lease=getattr(cur_sess, "model_lease", None),
+                    mode=cur_sess.mode,
+                ), True
+            return cur_sess, False
+        return session_ctx.SessionContext(
+            root=root_path, cfg=cfg, idx=index, client=client, policy=parent_policy,
+        ), False
+
+    if is_batch:
+        specs = [
+            subagent.SubagentSpec(
+                role=p["role"],
+                brief=p["brief"],
+                evidence_scope=p["evidence_scope"],
+                profile=p.get("effective_profile") or p["profile_ref"],
+            )
+            for p in prepared_list
+        ]
+        try:
+            subagent.validate_disjoint_scopes(specs)
+        except ValueError as exc:
+            return f"ERROR: {exc}"
+
+        parent_ctx, wrapped_sess = _build_parent_ctx()
+        outcomes_meta: dict[str, dict] = {}
+        cancel_ev = getattr(cfg, "_cancel_event", None) or getattr(parent_ctx, "cancel_event", None)
+        verified_ids: set[int] = set()
+        client_factory = make_subagent_client_factory(
+            prepared_list, parent_client=client, verified_client_ids=verified_ids,
+        )
+        runner = make_subagent_runner(
+            prepared_list,
+            parent_cfg=cfg,
+            parent_client=client,
+            parent_root=root_path,
+            parent_agent=parent,
+            parent_bus=getattr(parent_ctx, "event_bus", None),
+            ws=ws,
+            cancel_event=cancel_ev,
+            outcomes_meta=outcomes_meta,
+            verified_client_ids=verified_ids,
+            parent_lease_active=(getattr(parent_ctx, "model_lease", None) is not None),
+        )
+        try:
+            outcomes = subagent.run_parallel_subagents(
+                parent_ctx, specs, runner=runner, client_factory=client_factory,
+            )
+        finally:
+            if wrapped_sess and cur_sess is not None:
+                cur_sess.model_lease = parent_ctx.model_lease
+        return _format_batch_outcomes(outcomes, outcomes_meta)
+
+    # Single-item execution
+    prep = prepared_list[0]
+    cancel_ev = (
+        getattr(cfg, "_cancel_event", None)
+        or (getattr(cur_sess, "cancel_event", None) if cur_sess is not None else None)
+    )
+    parent_sid = str(getattr(cur_sess, "session_id", "") or "") if cur_sess is not None else ""
+
+    # Legacy single-string explore helper (compact/tiny two_phase with no active
+    # SessionContext, overlay, or extended multi-role options).
+    if (
+        prep["role"] == "explore"
+        and not prep["profile_ref"]
+        and not prep.get("effective_profile")
+        and not prep["evidence_scope"]
+        and not prep["is_followup"]
+        and not getattr(cfg, "allow_subagents", False)
+        and not getattr(cfg, "_delegation_plan", None)
+        and ws is None
+        and cur_sess is None
+        and not _child_uses_interleaved(cfg, client)
+    ):
+        return subagent.tool_task(index, cfg, client, prep["brief"], parent=parent)
+
+    # Route ALL `general` tasks (git, unborn git, and non-git isolated staging)
+    # AND any single cross-profile / implicit-role task under an active parent
+    # GPU lease through run_parallel_subagents so it gets isolated staging and
+    # verified single-GPU lease handoff.
+    resolved_differs_from_parent = (
+        prep["profile"].profile_name != prep["parent_profile"].profile_name
+        or (
+            bool(prep["profile"].model_id)
+            and prep["profile"].model_id != prep["parent_profile"].model_id
+        )
+        or bool(prep.get("effective_profile"))
+        or bool(prep["profile_ref"])
+    )
+    needs_scheduler = (
+        (prep["role"] == "general")
+        or (
+            cur_sess is not None
+            and getattr(cur_sess, "model_lease", None) is not None
+            and resolved_differs_from_parent
+        )
+    )
+    if needs_scheduler:
+        spec = subagent.SubagentSpec(
+            role=prep["role"],
+            brief=prep["brief"],
+            evidence_scope=prep["evidence_scope"],
+            profile=prep.get("effective_profile") or prep["profile_ref"],
+        )
+        parent_ctx, wrapped_sess = _build_parent_ctx()
+        outcomes_meta = {}
+        verified_ids = set()
+        client_factory = make_subagent_client_factory(
+            [prep], parent_client=client, verified_client_ids=verified_ids,
+        )
+        runner = make_subagent_runner(
+            [prep],
+            parent_cfg=cfg,
+            parent_client=client,
+            parent_root=root_path,
+            parent_agent=parent,
+            parent_bus=getattr(parent_ctx, "event_bus", None),
+            ws=ws,
+            cancel_event=cancel_ev,
+            outcomes_meta=outcomes_meta,
+            verified_client_ids=verified_ids,
+            parent_lease_active=(getattr(parent_ctx, "model_lease", None) is not None),
+        )
+        try:
+            out = subagent.run_parallel_subagents(
+                parent_ctx, [spec], runner=runner, client_factory=client_factory,
+            )[0]
+        finally:
+            if wrapped_sess and cur_sess is not None:
+                cur_sess.model_lease = parent_ctx.model_lease
+        meta = outcomes_meta.get(out.session_id)
+        if meta is not None:
+            if out.worktree_branch and not meta.get("worktree_branch"):
+                meta["worktree_branch"] = out.worktree_branch
+            return _format_single_outcome(meta, parent_agent=parent)
+        if not out.ok:
+            err = out.error or f"{prep['role']} subagent failed"
+            return err if err.startswith("ERROR") else f"ERROR: {err}"
+        return f"SUBAGENT RESULT (role={prep['role']}, session_id={out.session_id}):\n{out.digest}"
+
+    res = _run_prepared_child(
+        prep,
+        parent_cfg=cfg,
+        child_root=root_path,
+        child_idx=index,
+        child_session_id=prep["session_id"],
+        parent_agent=parent,
+        parent_bus=getattr(cur_sess, "event_bus", None) if cur_sess is not None else None,
+        ws=ws,
+        cancel_event=cancel_ev,
+        parent_session_id=parent_sid,
+    )
+    return _format_single_outcome(res, parent_agent=parent)
+
+
 def dispatch(index, cfg, step: dict, client=None, agent=None,
              parent=None) -> str:
     """Route one parsed agent step and apply hosted scratchpad offloading."""
@@ -2060,11 +3652,9 @@ def _dispatch_impl(index, cfg, step: dict, client=None, agent=None,
         from .. import skills
         return skills.tool_skill(index, cfg, step.get("symbol", ""))
     if action == "task":
-        from .. import subagent
         owner = parent if parent is not None else (
             agent if agent is not None else getattr(cfg, "_agent", None))
-        return subagent.tool_task(index, cfg, client, step.get("content", ""),
-                                  parent=owner)
+        return tool_task_dispatch(index, cfg, client, step, parent=owner)
     if action == "question":
         return ("ERROR: `question` is only available in an interactive "
                 "session. State the ambiguity in your answer and take the "

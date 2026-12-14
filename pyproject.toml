@@ -1,6 +1,6 @@
 [project]
 name = "pedacito"
-version = "0.9.0"
+version = "0.9.1"
 description = "Local-first AI coding harness and multi-model specialist orchestrator"
 readme = "README.md"
 requires-python = ">=3.11"   # tomllib
@@ -86,8 +86,16 @@ router = ["model2vec>=0.3", "numpy>=1.24"]
 # and pop-outs. Lazy-imported; `pedacito gui` falls back to the browser GUI
 # when unavailable.
 desktop = ["PySide6>=6.7"]
-# Every optional feature in one step: vision + browser + keyring.
-full = ["Pillow>=10", "playwright>=1.40", "keyring>=25"]
+# Every optional feature in one step: vision + browser + keyring + voice + router + desktop.
+full = [
+    "Pillow>=10",
+    "playwright>=1.40",
+    "keyring>=25",
+    "faster-whisper>=1.0",
+    "model2vec>=0.3",
+    "numpy>=1.24",
+    "PySide6>=6.7",
+]
 # Optional fine-tuning backends; none are imported by the offline core.
 train-unsloth = ["unsloth"]
 train-mlx = ["mlx-lm; sys_platform == 'darwin'"]

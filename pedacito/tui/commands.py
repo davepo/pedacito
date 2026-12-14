@@ -48,11 +48,12 @@ from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _FILES_LIMIT
 if "/create-skill" not in _tui_common._SLASH_COMMANDS:
     _tui_common._SLASH_COMMANDS.append("/create-skill")
 for _chat_cmd in ("/ask", "/how", "/chat-mode", "/resume", "/copy", "/auth",
-                  "/ignore", "/bell", "/think-view"):
+                  "/ignore", "/bell", "/think-view", "/agents"):
     if _chat_cmd not in _tui_common._SLASH_COMMANDS:
         _tui_common._SLASH_COMMANDS.append(_chat_cmd)
 for _prefix, _completion in (("/as", "/ask "),
-                             ("/ho", "/how ")):
+                             ("/ho", "/how "),
+                             ("/ag", "/agents ")):
     _tui_common._TAB_PREFIX.setdefault(_prefix, _completion)
 
 HELP_TEXT = """\
@@ -131,6 +132,8 @@ Pedacito TUI commands
                             remove skill:NAME or /pin clear unpins it
   /memory [list|add FACT|forget TEXT]
   /procs [list|logs NAME|stop NAME]
+  /agents [list|inspect ID|cancel ID|all|retry ID|followup ID MSG]
+                            inspect, cancel, retry or continue child subagents
   /campaign [ID|list]       live campaign DAG: status, leases, spend and time burn
   /campaign plan GOAL       plan a campaign (unapproved); approve it before running
   /campaign approve|pause|resume ID
@@ -337,6 +340,8 @@ Comandos de Pedacito TUI
   /skill NOMBRE             cargar la lista de verificación de una habilidad
   /memory [list|add|forget] consultar o actualizar la memoria del proyecto
   /procs [list|logs|stop]   administrar procesos en segundo plano
+  /agents [list|inspect ID|cancel ID|all|retry ID|followup ID MSG]
+                            inspeccionar, cancelar, reintentar o continuar subagentes
   /campaign [ID|list]       DAG de la campaña: estado, leases, gasto y tiempo
   /campaign plan OBJETIVO   planificar una campaña (sin aprobar); apruébala antes
   /campaign approve|pause|resume ID
@@ -1278,7 +1283,7 @@ class CommandsMixin:
                     "non-interactive mode", "error")
                 return False
             allowed, message = security.request_permission(
-                security.CAT_SHELL,
+                security.CAT_MODE_ESCALATION,
                 "Unified chat: switch from read-only Q&A to edits",
                 detail=preview,
                 risk_level="medium", reason=verdict.reason,
@@ -1339,6 +1344,25 @@ class CommandsMixin:
             pass
         return True
 
+    # --- cancellable worker helper for heavy slash commands (WP-9107) ------
+    def _run_heavy(self, work) -> None:
+        """Run a heavy slash-command body on the cancellable worker thread so
+        the UI never freezes on a synchronous probe/upgrade/transcription, and
+        surface a clean cancellation/error line (never a raw traceback)."""
+        def on_done(holder):
+            error = holder.get("error")
+            if error is None:
+                self._redraw(force=True)
+                return
+            cancelled = (isinstance(error, llm_mod.LLMError)
+                         and getattr(error, "kind", "") == "cancelled")
+            if isinstance(error, KeyboardInterrupt) or cancelled:
+                self._emit_cancelled("stopped by user (the session stays open)")
+            else:
+                self._append(f"ERROR: {error}", "error")
+            self._redraw(force=True)
+        self._dispatch_task(work, on_done)
+
     # --- read-only Q&A -----------------------------------------------------
     def run_ask(self, question: str, *, plan: bool = False) -> None:
         """Read-only Q&A turn (`ask`/`plan` routes): explain, never edit."""
@@ -1356,17 +1380,29 @@ class CommandsMixin:
         except Exception:
             pass
         from .. import explain as explain_mod
-        self._evict_servers()
-        client, agent, idx = self._ensure_backend()
-        self._sync_pins()
         self._append(f"\u00bb {'/plan' if plan else '/ask'} {question}", "user")
-        self._mirror_turn("user", question)
+        user_turn_id = self._mirror_turn("user", question)
         if not self._security_outbound_guard(question):
             self._redraw(force=True)
             return
-        self._refresh_warmup(client)
+        conv_block = self._prepare_turn_context(current_turn_id=user_turn_id)
+        if not conv_block and self.resume_context and not self._resume_ctx_from_store:
+            if self.cfg is not None:
+                try:
+                    self.cfg._conversation_context = str(self.resume_context).strip()
+                except Exception:
+                    pass
+            self.resume_context = ""
+        # WP-9107: paint an immediate status frame, then move the heavy
+        # backend setup (evict, ensure, warmup) onto the worker so the UI
+        # never freezes on the model/index handshake.
+        self._redraw(force=True)
 
         def work():
+            self._evict_servers()
+            client, agent, _idx = self._ensure_backend()
+            self._sync_pins()
+            self._refresh_warmup(client)
             return explain_mod.answer(agent, question, verbose=False,
                                       stream=not no_stream)
 
@@ -1378,8 +1414,7 @@ class CommandsMixin:
                 if not isinstance(error, KeyboardInterrupt) and not cancelled:
                     self._append(f"ERROR: {error}", "error")
                 elif cancelled:
-                    self._append("stopped by user (the session stays open)",
-                                 "system")
+                    self._emit_cancelled("stopped by user (the session stays open)")
             else:
                 answer = str(holder.get("result") or "").strip()
                 if not answer:
@@ -1414,38 +1449,48 @@ class CommandsMixin:
                          "user")
         else:
             self._append(f"\u00bb {task}", "user")
-        self._mirror_turn("user", task)
+        user_turn_id = self._mirror_turn("user", task)
         if not self._security_outbound_guard(task):
             self._redraw(force=True)
             return
+        self._prepare_turn_context(current_turn_id=user_turn_id)
         # Clear staged images once the task is accepted for dispatch.
         if self.pending_images:
             self.pending_images.clear()
             self._dirty = True
-        self._evict_servers()
-        client, agent, idx = self._ensure_backend()
         cfg = self.cfg
-        if agent is not None:
-            # Interactive idle compaction: compact a conversation that sat
-            # untouched for idle_compact_seconds (time.monotonic(), so wall
-            # clock changes never matter), then stamp this task as activity.
-            compact = getattr(agent, "idle_compact_if_due", None)
-            mark = getattr(agent, "mark_activity", None)
-            if callable(compact):
-                compact()
-            if callable(mark):
-                mark()
-        self._sync_pins()
-        if self.resume_context:
-            task = self.resume_context + "\n\nNEW TASK\n" + task
-            self.resume_context = ""
         self._append(
             f"running {'apply' if self.apply else 'dry run'} "
             f"on {cfg.model} ...", "system")
-        self._refresh_warmup(client)
+        # WP-9107: immediate status frame, then heavy backend setup on the
+        # worker so the UI stays live.
+        self._redraw(force=True)
 
         def work():
-            return loop.run_task(self.root, cfg, client, agent, idx, task,
+            self._evict_servers()
+            client, agent, idx = self._ensure_backend()
+            if agent is not None:
+                # Interactive idle compaction: compact a conversation that sat
+                # untouched for idle_compact_seconds (time.monotonic(), so wall
+                # clock changes never matter), then stamp this task as activity.
+                compact = getattr(agent, "idle_compact_if_due", None)
+                mark = getattr(agent, "mark_activity", None)
+                if callable(compact):
+                    compact()
+                if callable(mark):
+                    mark()
+            self._sync_pins()
+            prompt = task
+            if self.resume_context:
+                if self._resume_ctx_from_store and getattr(cfg, "_conversation_context", ""):
+                    self.resume_context = ""
+                    self._resume_ctx_from_store = False
+                else:
+                    prompt = self.resume_context + "\n\nNEW TASK\n" + task
+                    self.resume_context = ""
+                    self._resume_ctx_from_store = False
+            self._refresh_warmup(client)
+            return loop.run_task(self.root, cfg, client, agent, idx, prompt,
                                  apply=self.apply,
                                  images=run_images or None)
 
@@ -1456,8 +1501,7 @@ class CommandsMixin:
                     pass
                 elif isinstance(error, llm_mod.LLMError) \
                         and getattr(error, "kind", "") == "cancelled":
-                    self._append("stopped by user (the session stays open)",
-                                 "system")
+                    self._emit_cancelled("stopped by user (the session stays open)")
                 elif isinstance(error, llm_mod.LLMError):
                     self._append(f"ERROR: {error}", "error")
                 else:
@@ -1472,7 +1516,10 @@ class CommandsMixin:
             self._security_notice()
             self._report_run_telemetry(holder)
             self._redraw(force=True)
-            self._drain_prompt_queue()
+            if (not holder.get("cancelled")
+                    and not (self._cancel_event is not None
+                             and self._cancel_event.is_set())):
+                self._drain_prompt_queue()
 
         self._dispatch_task(work, on_done)
 
@@ -1534,19 +1581,30 @@ class CommandsMixin:
             self.cfg._last_intent_route = "auto"
         except Exception:
             pass
-        self._evict_servers()
-        client, agent, idx = self._ensure_backend()
         cfg = self.cfg
-        self._sync_pins()
         plan_path = self._plan_path()
         self._append(f"\u00bb /auto {goal}", "user")
-        self._mirror_turn("user", goal)
+        user_turn_id = self._mirror_turn("user", goal)
         if not self._security_outbound_guard(goal):
             self._redraw(force=True)
             return
-        self._refresh_warmup(client)
+        conv_block = self._prepare_turn_context(current_turn_id=user_turn_id)
+        if not conv_block and self.resume_context and not self._resume_ctx_from_store:
+            if self.cfg is not None:
+                try:
+                    self.cfg._conversation_context = str(self.resume_context).strip()
+                except Exception:
+                    pass
+            self.resume_context = ""
+        # WP-9107: immediate status frame, then heavy backend setup on the
+        # worker so the UI stays live.
+        self._redraw(force=True)
 
         def work():
+            self._evict_servers()
+            client, _agent, idx = self._ensure_backend()
+            self._sync_pins()
+            self._refresh_warmup(client)
             lines = loop.read_plan(plan_path)
             same_goal = not lines or loop.plan_matches_goal(plan_path, goal)
             reuse_plan = (bool(lines) and same_goal
@@ -1595,8 +1653,7 @@ class CommandsMixin:
                 if not isinstance(error, KeyboardInterrupt) and not cancelled:
                     self._append(f"ERROR: {error}", "error")
                 elif cancelled:
-                    self._append("stopped by user (the session stays open)",
-                                 "system")
+                    self._emit_cancelled("stopped by user (the session stays open)")
             else:
                 result = holder.get("result")
                 if isinstance(result, int):
@@ -1607,7 +1664,10 @@ class CommandsMixin:
             self._report_run_telemetry(holder)
             self._sync_telemetry()
             self._redraw(force=True)
-            if error is None:
+            if (error is None
+                    and not holder.get("cancelled")
+                    and not (self._cancel_event is not None
+                             and self._cancel_event.is_set())):
                 self._drain_prompt_queue()
 
         self._dispatch_task(work, on_done)
@@ -1664,18 +1724,29 @@ class CommandsMixin:
             self.cfg._last_intent_route = "goal"
         except Exception:
             pass
-        self._evict_servers()
-        client, agent, idx = self._ensure_backend()
         cfg = self.cfg
         self._append(f"\u00bb /goal {condition}", "user")
-        self._mirror_turn("user", condition)
+        user_turn_id = self._mirror_turn("user", condition)
         if not self._security_outbound_guard(condition):
             self._redraw(force=True)
             return
-        self._refresh_warmup(client)
+        conv_block = self._prepare_turn_context(current_turn_id=user_turn_id)
+        if not conv_block and self.resume_context and not self._resume_ctx_from_store:
+            if self.cfg is not None:
+                try:
+                    self.cfg._conversation_context = str(self.resume_context).strip()
+                except Exception:
+                    pass
+            self.resume_context = ""
+        # WP-9107: immediate status frame, then heavy backend setup on the
+        # worker so the UI stays live.
+        self._redraw(force=True)
 
         def work():
             from .. import goal_loop
+            self._evict_servers()
+            client, _agent, idx = self._ensure_backend()
+            self._refresh_warmup(client)
             spec = goal_loop.GoalSpec(
                 condition=condition,
                 max_iterations=int(cfg.goal_max_iterations or 10),
@@ -1687,7 +1758,12 @@ class CommandsMixin:
         def on_done(holder):
             error = holder.get("error")
             if error is not None:
-                self._append(f"ERROR: {error}", "error")
+                cancelled = (isinstance(error, llm_mod.LLMError)
+                             and getattr(error, "kind", "") == "cancelled")
+                if isinstance(error, KeyboardInterrupt) or cancelled:
+                    self._emit_cancelled("goal cancelled (the session stays open)")
+                else:
+                    self._append(f"ERROR: {error}", "error")
             else:
                 result = holder.get("result")
                 if result is not None:
@@ -1768,7 +1844,7 @@ class CommandsMixin:
         self.agent = None
         self.modified = []
         self._security_notified.clear()
-        self.resume_context = ""
+        self._reset_store_binding()
         try:
             workspace.ensure(target, self.cfg.manage_gitignore,
                              self.cfg.create_ignore_file)
@@ -1806,8 +1882,7 @@ class CommandsMixin:
                 if not isinstance(error, KeyboardInterrupt) and not cancelled:
                     self._append(f"ERROR: {error}", "error")
                 elif cancelled:
-                    self._append("stopped by user (the session stays open)",
-                                 "system")
+                    self._emit_cancelled("stopped by user (the session stays open)")
             else:
                 code = holder.get("result")
                 if code == 0:
@@ -1839,17 +1914,28 @@ class CommandsMixin:
 
     def show_plan(self, goal: str = "") -> None:
         goal = " ".join(str(goal or "").split())
-        if goal:
-            self._append(f"\u00bb /plan {goal}", "user")
-            self._mirror_turn("user", goal)
-            previous_mode = str(getattr(self.cfg, "permission_mode", "ask")
-                                or "ask")
-            self._set_plan_mode(True)
-            try:
-                if not self._write_goal_plan(goal):
-                    return
-            finally:
-                self._restore_mode_after_plan(previous_mode)
+        if not goal:
+            self._show_plan_items()
+            return
+        self._append(f"\u00bb /plan {goal}", "user")
+        self._mirror_turn("user", goal)
+        previous_mode = str(getattr(self.cfg, "permission_mode", "ask")
+                            or "ask")
+        self._set_plan_mode(True)
+        # WP-9107: /plan GOAL generates a plan through the planner LLM; run it
+        # on the cancellable worker thread and restore the permission mode once
+        # it finishes (success or failure).
+        def work():
+            self._write_goal_plan(goal)
+
+        def on_done(_holder):
+            self._restore_mode_after_plan(previous_mode)
+            self._show_plan_items()
+
+        self._dispatch_task(work, on_done)
+
+    def _show_plan_items(self) -> None:
+        """Append the active plan's checkbox items (or the empty hint)."""
         items = self.plan_items()
         if not items:
             self._append(i18n.t("tui.plan.none", lang=self.lang,
@@ -1862,6 +1948,7 @@ class CommandsMixin:
         """Generate a fresh plan file for `goal`. Items the previous plan
         already completed are dropped, so a new goal never replays finished
         scaffold work. False when the planner failed (already reported)."""
+        self._evict_servers()
         client, _agent, _idx = self._ensure_backend()
         self._refresh_warmup(client)
         try:
@@ -1971,13 +2058,18 @@ class CommandsMixin:
             return
         if str(getattr(self.cfg, "permission_mode", "ask") or "ask") == "plan":
             self._set_plan_mode(False)
-        client, _agent, idx = self._ensure_backend()
         self._append(i18n.t("tui.plan.execute_started", lang=self.lang,
                             path=path), "system")
-        self._refresh_warmup(client)
+        self._prepare_turn_context()
         cfg = self.cfg
+        # WP-9107: immediate status frame, then heavy backend setup on the
+        # worker so the UI stays live.
+        self._redraw(force=True)
 
         def work():
+            self._evict_servers()
+            client, _agent, idx = self._ensure_backend()
+            self._refresh_warmup(client)
             return loop.run_loop(
                 self.root, cfg, client, idx, path, apply=self.apply,
                 verify=str(getattr(cfg, "auto_verify", "") or ""),
@@ -1992,7 +2084,13 @@ class CommandsMixin:
         def on_done(holder):
             error = holder.get("error")
             if error is not None:
-                self._append(f"ERROR: {error}", "error")
+                cancelled = (isinstance(error, llm_mod.LLMError)
+                             and getattr(error, "kind", "") == "cancelled")
+                if isinstance(error, KeyboardInterrupt) or cancelled:
+                    self._emit_cancelled(
+                        "plan execute cancelled (the session stays open)")
+                else:
+                    self._append(f"ERROR: {error}", "error")
             else:
                 self._append(i18n.t("tui.plan.execute_done", lang=self.lang,
                                     code=holder.get("result")), "system")
@@ -2310,6 +2408,9 @@ class CommandsMixin:
         if cmd == "procs":
             self._procs(arg)
             return
+        if cmd == "agents":
+            self._agents_command(arg)
+            return
         if cmd == "campaign":
             self._campaign(arg)
             return
@@ -2330,7 +2431,7 @@ class CommandsMixin:
             self.refresh_diff_pane()
             return
         if cmd == "undo":
-            self._undo()
+            self._undo(force="--force" in arg.split())
             self.refresh_diff_pane()
             return
         if cmd == "tree":
@@ -2633,6 +2734,7 @@ class CommandsMixin:
             return
         self.resume_context = memory_mod.handoff_prompt(result["summary"],
                                                         self.root)
+        self._resume_ctx_from_store = False
         try:
             if self.client is not None:
                 self.client.last_prompt_tokens = int(result["after_tokens"])
@@ -3403,13 +3505,22 @@ class CommandsMixin:
             self._append(
                 f"Probing {self.cfg.model} on {self.cfg.base_url} "
                 "(one prefill, one tiny completion)...", "system")
-            probe = profiler.probe_model_speed(
-                self.cfg.base_url, self.cfg.model, self.cfg, force=True)
-            if not probe.get("ok"):
-                self._append("Probe failed: "
-                             + str(probe.get("detail") or
-                                   "the server did not answer"), "error")
-                return
+
+            def work():
+                probe = profiler.probe_model_speed(
+                    self.cfg.base_url, self.cfg.model, self.cfg, force=True)
+                if not probe.get("ok"):
+                    self._append("Probe failed: "
+                                 + str(probe.get("detail") or
+                                       "the server did not answer"), "error")
+                    return
+                report = profiler.build_report(self.cfg, probe=probe,
+                                               fetch_metadata=True)
+                self._append(profiler.format_profile_report(report), "system")
+            # WP-9107: a local speed probe is a blocking LLM round-trip; run it
+            # on the cancellable worker thread.
+            self._run_heavy(work)
+            return
         report = profiler.build_report(self.cfg, probe=probe,
                                        fetch_metadata=True)
         self._append(profiler.format_profile_report(report), "system")
@@ -3446,68 +3557,77 @@ class CommandsMixin:
                 + (f" \u2014 {detail}" if detail else ""),
                 "system" if result.get("ok") else "error")
             return
-        try:
-            payload = servers_mod.server_summary(self.cfg)
-        except Exception as exc:
-            self._append(f"could not read local servers: {exc}", "error")
-            return
-        # B14: the probe's `all_models_loaded` is the authoritative residency
-        # set (the same one the GUI uses). Rebuild the row around it so a
-        # cached/stale `loaded_models` list can never mask what the server
-        # actually has resident right now.
-        states: list[dict] = []
-        for raw_state in payload.get("servers") or []:
-            state = dict(raw_state)
-            authoritative = state.get("all_models_loaded")
-            if isinstance(authoritative, list):
-                loaded = [str(m) for m in authoritative if str(m or "").strip()]
-                state["all_models_loaded"] = loaded
-                state["loaded_models"] = loaded
-                state["loaded_model"] = loaded[0] if len(loaded) == 1 else ""
-                state["loaded"] = bool(loaded)
-            states.append(state)
-        lines = [servers_mod.format_server_states(
-            states, payload.get("memory"))]
-        active_model = str(getattr(self.cfg, "model", "") or "").strip()
-        if active_model:
-            lines.append(f"  active model: {active_model}")
-        self._append("\n".join(lines), "system")
+        def work():
+            try:
+                payload = servers_mod.server_summary(self.cfg)
+            except Exception as exc:
+                self._append(f"could not read local servers: {exc}", "error")
+                return
+            # B14: the probe's `all_models_loaded` is the authoritative
+            # residency set (the same one the GUI uses). Rebuild the row around
+            # it so a cached/stale `loaded_models` list can never mask what the
+            # server actually has resident right now.
+            states: list[dict] = []
+            for raw_state in payload.get("servers") or []:
+                state = dict(raw_state)
+                authoritative = state.get("all_models_loaded")
+                if isinstance(authoritative, list):
+                    loaded = [str(m) for m in authoritative
+                              if str(m or "").strip()]
+                    state["all_models_loaded"] = loaded
+                    state["loaded_models"] = loaded
+                    state["loaded_model"] = loaded[0] if len(loaded) == 1 else ""
+                    state["loaded"] = bool(loaded)
+                states.append(state)
+            lines = [servers_mod.format_server_states(
+                states, payload.get("memory"))]
+            active_model = str(getattr(self.cfg, "model", "") or "").strip()
+            if active_model:
+                lines.append(f"  active model: {active_model}")
+            self._append("\n".join(lines), "system")
+        # WP-9107: `/servers` probes every local server daemon; run it on the
+        # cancellable worker thread.
+        self._run_heavy(work)
 
     def _unload(self, arg: str) -> None:
         """`/unload [server]`: unload one server, or every idle local server."""
         target = arg.strip()
-        try:
-            if target:
-                result = servers_mod.unload_server_model(
-                    target, "", self.cfg)
-                results = [result]
-            else:
-                results = servers_mod.unload_all_local_servers(self.cfg)
-        except Exception as exc:
-            self._append(f"unload failed: {exc}", "error")
-            return
-        if not results:
-            self._append("No resident model on any configured local server.",
-                         "system")
-            return
-        lines = ["Unload results"]
-        for result in results:
-            ok = bool(result.get("ok"))
-            name = result.get("server") or result.get("base_url") or "?"
-            detail = str(result.get("detail") or "").strip()
-            model = str(result.get("model") or "").strip()
-            lines.append(
-                f"  {'OK' if ok else 'FAILED'} {name}"
-                + (f" \u00b7 {model}" if model else "")
-                + (f" \u2014 {detail}" if detail else ""))
-        try:
-            mem = servers_mod.get_hardware_memory()
-            lines.append(f"  {servers_mod.memory_badge(mem)}")
-        except Exception:
-            pass
-        self._append("\n".join(lines),
-                     "system" if all(r.get("ok") for r in results)
-                     else "error")
+
+        def work():
+            try:
+                if target:
+                    results = [servers_mod.unload_server_model(
+                        target, "", self.cfg)]
+                else:
+                    results = servers_mod.unload_all_local_servers(self.cfg)
+            except Exception as exc:
+                self._append(f"unload failed: {exc}", "error")
+                return
+            if not results:
+                self._append("No resident model on any configured local "
+                             "server.", "system")
+                return
+            lines = ["Unload results"]
+            for result in results:
+                ok = bool(result.get("ok"))
+                name = result.get("server") or result.get("base_url") or "?"
+                detail = str(result.get("detail") or "").strip()
+                model = str(result.get("model") or "").strip()
+                lines.append(
+                    f"  {'OK' if ok else 'FAILED'} {name}"
+                    + (f" \u00b7 {model}" if model else "")
+                    + (f" \u2014 {detail}" if detail else ""))
+            try:
+                mem = servers_mod.get_hardware_memory()
+                lines.append(f"  {servers_mod.memory_badge(mem)}")
+            except Exception:
+                pass
+            self._append("\n".join(lines),
+                         "system" if all(r.get("ok") for r in results)
+                         else "error")
+        # WP-9107: unload evicts VRAM through the local-server daemon; run it
+        # on the cancellable worker thread.
+        self._run_heavy(work)
 
     def _evict_servers(self) -> None:
         """Auto-evict handshake before a run starts on this profile's server."""
@@ -3683,15 +3803,21 @@ class CommandsMixin:
             if not rest:
                 self._append("Usage: /skills draft <description>", "error")
                 return
-            client = self._ensure_client()
-            try:
-                draft = skills_mod.draft_skill_with_llm(client, rest)
-                path = skills_mod.save_skill(self.root, scope="project",
-                                             **draft)
-            except (llm_mod.LLMError, ValueError, OSError) as exc:
-                self._append(f"skills draft: {exc}", "error")
-                return
-            self._append(f"Drafted skill '{draft['name']}' -> {path}", "system")
+
+            def work():
+                client = self._ensure_client()
+                try:
+                    draft = skills_mod.draft_skill_with_llm(client, rest)
+                    path = skills_mod.save_skill(self.root, scope="project",
+                                                 **draft)
+                except (llm_mod.LLMError, ValueError, OSError) as exc:
+                    self._append(f"skills draft: {exc}", "error")
+                    return
+                self._append(f"Drafted skill '{draft['name']}' -> {path}",
+                             "system")
+            # WP-9107: drafting a skill is an LLM round-trip; run it on the
+            # cancellable worker thread.
+            self._run_heavy(work)
             return
         self._append("Usage: /skills [list|show NAME|draft TEXT]", "error")
 
@@ -3714,14 +3840,19 @@ class CommandsMixin:
                 f"{status.install_hint or 'Use /voice PATH.wav to transcribe locally.'}",
                 "system")
             return
-        result = transcribe_wav(Path(target).expanduser(), self.cfg)
-        if not result.ok:
-            self._append(f"voice: {result.error}", "error")
-            return
-        self._append(result.text, "user")
-        self._append(
-            "Local dictation inserted into the transcript; it was not sent "
-            "to a model.", "system")
+
+        def work():
+            result = transcribe_wav(Path(target).expanduser(), self.cfg)
+            if not result.ok:
+                self._append(f"voice: {result.error}", "error")
+                return
+            self._append(result.text, "user")
+            self._append(
+                "Local dictation inserted into the transcript; it was not sent "
+                "to a model.", "system")
+        # WP-9107: transcription loads a local speech model; run it on the
+        # cancellable worker thread.
+        self._run_heavy(work)
 
     def _skill(self, arg: str) -> None:
         """`/skill NAME` -- load a skill body into the next task's pinned
@@ -4101,13 +4232,22 @@ class CommandsMixin:
                 if not cid:
                     self._append(tr("usage_id", action="run"), "error")
                     return
-                out = cockpit.run_campaign(self.root, cid, cfg=self.cfg)
-                applied = len(out.get("applied") or [])
-                failed = len(out.get("failed") or [])
-                self._append(
-                    f"Campaign {out.get('campaign_id') or cid}: "
-                    f"{out.get('status') or 'done'} "
-                    f"(applied {applied}, failed {failed})", "system")
+
+                def work():
+                    try:
+                        out = cockpit.run_campaign(self.root, cid, cfg=self.cfg)
+                    except cockpit.CockpitError as exc:
+                        self._append(tr("error", detail=exc.detail), "error")
+                        return
+                    applied = len(out.get("applied") or [])
+                    failed = len(out.get("failed") or [])
+                    self._append(
+                        f"Campaign {out.get('campaign_id') or cid}: "
+                        f"{out.get('status') or 'done'} "
+                        f"(applied {applied}, failed {failed})", "system")
+                # WP-9107: /campaign run executes the real agent on the
+                # cancellable worker thread (permission prompts answered inline).
+                self._run_heavy(work)
                 return
             if action in ("approve", "pause", "resume"):
                 fn = {"approve": cockpit.approve_campaign,
@@ -4168,6 +4308,594 @@ class CommandsMixin:
             self._append(tr("error", detail=exc.detail), "error")
             return
         self._append(tr("usage"), "error")
+
+    # --- child subagents control & observability (WP-9109 / Task 9H) -------
+    def _tui_child_store(self) -> dict[str, dict]:
+        store = getattr(self, "_tui_children", None)
+        if not isinstance(store, dict):
+            store = {}
+            self._tui_children = store
+        return store
+
+    def _tui_child_cancel_events(self) -> dict[str, threading.Event]:
+        evs = getattr(self, "_tui_child_cancels", None)
+        if not isinstance(evs, dict):
+            evs = {}
+            self._tui_child_cancels = evs
+        return evs
+
+    def _tui_check_child_project(self, child_id: str) -> str:
+        """Return an error string if `child_id` belongs to a different project."""
+        cid = str(child_id or "").strip()
+        if not cid or self.root is None:
+            return ""
+        cur_key = security.normalize_project_root(self.root)
+        in_mem = self._tui_child_store().get(cid)
+        if in_mem is not None:
+            m_root = str(in_mem.get("project_root") or "")
+            if m_root and cur_key and m_root != cur_key:
+                return (
+                    f"Rechazado: el hijo '{cid}' pertenece a otro proyecto ({m_root})."
+                    if self.lang == "es" else
+                    f"Refused cross-project child '{cid}' control (root {m_root!r} != {cur_key!r})."
+                )
+        try:
+            from .. import session_store
+            with session_store.SessionStore(self.root, read_only=True) as st:
+                rec = st.get_session(cid)
+                if rec is not None:
+                    r_key = security.normalize_project_root(rec.project_root)
+                    if r_key and cur_key and r_key != cur_key:
+                        return (
+                            f"Rechazado: el hijo '{cid}' pertenece a otro proyecto ({rec.project_root})."
+                            if self.lang == "es" else
+                            f"Refused cross-project child '{cid}' continuation (root {rec.project_root!r} != {str(self.root)!r})."
+                        )
+                    return ""
+            with session_store.SessionStore(None, read_only=True) as gst:
+                grec = gst.get_session(cid)
+                if grec is not None:
+                    g_key = security.normalize_project_root(grec.project_root)
+                    if g_key and cur_key and g_key != cur_key:
+                        return (
+                            f"Rechazado: el hijo '{cid}' pertenece a otro proyecto ({grec.project_root})."
+                            if self.lang == "es" else
+                            f"Refused cross-project child '{cid}' continuation (root {grec.project_root!r} != {str(self.root)!r})."
+                        )
+        except Exception:
+            pass
+        return ""
+
+    def _collect_tui_children(self) -> dict[str, dict]:
+        """Aggregate child subagents from SessionStore, events.jsonl, and live TUI state."""
+        import json as _json
+        children: dict[str, dict] = {}
+        cur_key = security.normalize_project_root(self.root) if self.root is not None else ""
+
+        def _ensure(cid: str) -> dict:
+            rec = children.get(cid)
+            if rec is None:
+                rec = {
+                    "child_id": cid,
+                    "role": "explore",
+                    "brief": "",
+                    "profile": "",
+                    "model": "",
+                    "is_hosted": False,
+                    "status": "done",
+                    "files_touched": [],
+                    "checks": [],
+                    "cost_usd": 0.0,
+                    "duration_s": 0.0,
+                    "worktree_branch": "",
+                    "independent_verification": False,
+                    "digest_preview": "",
+                    "error": "",
+                    "steps": [],
+                    "swap": None,
+                    "conflict": None,
+                    "evidence_scope": [],
+                    "project_root": cur_key,
+                    "turns": [],
+                }
+                children[cid] = rec
+            return rec
+
+        # 1. Persisted child sessions in SessionStore
+        if self.root is not None:
+            try:
+                from .. import session_store
+                with session_store.SessionStore(self.root, read_only=True) as st:
+                    for srec in st.list_sessions(limit=100, include_archived=True):
+                        meta = dict(getattr(srec, "metadata", None) or {})
+                        if not meta.get("subagent"):
+                            continue
+                        s_key = security.normalize_project_root(getattr(srec, "project_root", ""))
+                        if s_key and cur_key and s_key != cur_key:
+                            continue
+                        cid = str(srec.session_id)
+                        rec = _ensure(cid)
+                        rec["role"] = str(meta.get("role") or rec["role"])
+                        rec["brief"] = str(getattr(srec, "title", "") or rec["brief"])
+                        rec["profile"] = str(meta.get("profile") or rec["profile"])
+                        rec["model"] = str(meta.get("model") or getattr(srec, "model", "") or rec["model"])
+                        rec["status"] = str(getattr(srec, "status", "done") or "done")
+                        rec["turns"] = [
+                            {
+                                "role": str(getattr(t, "role", "user") or "user"),
+                                "content": safety.redact(str(getattr(t, "content", "") or ""))[:400],
+                            }
+                            for t in st.lineage(cid)[-10:]
+                        ]
+            except Exception:
+                pass
+
+        # 2. Structured M9 subagent events in .pedacito/events.jsonl
+        if self.root is not None:
+            ev_path = Path(self.root) / ".pedacito" / "events.jsonl"
+            if ev_path.is_file():
+                try:
+                    raw_lines = ev_path.read_text(encoding="utf-8", errors="replace").splitlines()[-500:]
+                except OSError:
+                    raw_lines = []
+                last_swap = None
+                for ln in raw_lines:
+                    if not ln.strip():
+                        continue
+                    try:
+                        ev = _json.loads(ln)
+                    except ValueError:
+                        continue
+                    kind = str(ev.get("event") or ev.get("kind") or "")
+                    if kind == "subagent_swap":
+                        last_swap = ev
+                        continue
+                    cid = str(ev.get("child_id") or ev.get("session_id") or "").strip()
+                    if not cid or kind not in (
+                        "subagent_start", "subagent_step", "subagent_finished", "subagent_conflict"
+                    ):
+                        continue
+                    rec = _ensure(cid)
+                    if ev.get("role"):
+                        rec["role"] = str(ev["role"])
+                    if ev.get("brief"):
+                        rec["brief"] = str(ev["brief"])
+                    if ev.get("profile"):
+                        rec["profile"] = str(ev["profile"])
+                    if ev.get("model"):
+                        rec["model"] = str(ev["model"])
+                    if "is_hosted" in ev:
+                        rec["is_hosted"] = bool(ev["is_hosted"])
+                    if ev.get("evidence_scope") is not None:
+                        rec["evidence_scope"] = list(ev.get("evidence_scope") or [])
+                    if kind == "subagent_start":
+                        rec["status"] = str(ev.get("status") or "running")
+                        if last_swap is not None and (not ev.get("run_id") or last_swap.get("run_id") == ev.get("run_id")):
+                            rec["swap"] = dict(last_swap)
+                    elif kind == "subagent_step":
+                        rec["status"] = str(ev.get("status") or "running")
+                        rec["steps"].append({
+                            "step_index": ev.get("step_index") or (len(rec["steps"]) + 1),
+                            "action": ev.get("action") or "step",
+                            "summary": safety.redact(str(ev.get("summary") or ""))[:200],
+                        })
+                        if ev.get("cost_usd") is not None:
+                            rec["cost_usd"] = max(float(rec["cost_usd"] or 0.0), float(ev.get("cost_usd") or 0.0))
+                    elif kind == "subagent_conflict":
+                        rec["conflict"] = dict(ev)
+                        rec["status"] = "review"
+                        for p in (ev.get("paths") or []):
+                            if p not in rec["files_touched"]:
+                                rec["files_touched"].append(p)
+                    elif kind == "subagent_finished":
+                        ok_val = bool(ev.get("ok", True))
+                        rec["status"] = str(ev.get("status") or ("done" if ok_val else "failed"))
+                        if "files_touched" in ev:
+                            rec["files_touched"] = list(ev.get("files_touched") or [])
+                        if "checks" in ev:
+                            rec["checks"] = list(ev.get("checks") or [])
+                        if "cost_usd" in ev:
+                            rec["cost_usd"] = float(ev.get("cost_usd") or 0.0)
+                        if "duration_s" in ev:
+                            rec["duration_s"] = float(ev.get("duration_s") or 0.0)
+                        if ev.get("worktree_branch"):
+                            rec["worktree_branch"] = str(ev["worktree_branch"])
+                        rec["independent_verification"] = bool(ev.get("independent_verification", False))
+                        rec["error"] = safety.redact(str(ev.get("error") or ""))
+                        rec["digest_preview"] = safety.redact(str(ev.get("digest_preview") or ""))
+
+        # 3. Overlay live in-memory TUI child state (cancels / retries / followups)
+        for cid, mem in self._tui_child_store().items():
+            rec = _ensure(cid)
+            for k, v in mem.items():
+                if v not in (None, "", []):
+                    rec[k] = v
+                elif k in ("status", "error", "digest_preview") and k in mem:
+                    rec[k] = v
+
+        return children
+
+    @staticmethod
+    def _tui_child_status_label(status: str, lang: str) -> str:
+        s = str(status or "running").strip().lower()
+        if i18n.normalize_lang(lang) == "es":
+            return {
+                "queued": "en cola",
+                "loading": "cargando",
+                "running": "en curso",
+                "waiting": "en espera",
+                "review": "revision",
+                "done": "terminada",
+                "failed": "fallida",
+                "cancelled": "cancelada",
+            }.get(s, s)
+        return s
+
+    def _agents_command(self, arg: str) -> None:
+        """`/agents [list|inspect ID|cancel ID|all|retry ID|followup ID MSG]`."""
+        es = i18n.normalize_lang(self.lang) == "es"
+        raw = str(arg or "").strip()
+        parts = raw.split(None, 2) if raw else []
+        sub = parts[0].lower() if parts else "list"
+
+        children = self._collect_tui_children()
+
+        if sub in ("", "list", "ls"):
+            if not children:
+                self._append(
+                    "No hay subagentes registrados en este proyecto."
+                    if es else
+                    "No child subagents recorded in this project.",
+                    "system",
+                )
+                return
+            lines = [
+                f"Subagentes ({len(children)}):" if es else f"Child subagents ({len(children)}):"
+            ]
+            for cid, rec in children.items():
+                st_lbl = self._tui_child_status_label(rec.get("status", "done"), self.lang)
+                files_n = len(rec.get("files_touched") or [])
+                cost = float(rec.get("cost_usd") or 0.0)
+                model = rec.get("model") or rec.get("profile") or "-"
+                brief = safety.redact(str(rec.get("brief") or ""))[:80]
+                lines.append(
+                    f"  {cid:<14} [{st_lbl}] {rec.get('role', 'explore'):<8} "
+                    f"model={model} files={files_n} ${cost:.4f} — {brief}"
+                )
+            self._append("\n".join(lines), "system")
+            return
+
+        if sub == "inspect":
+            cid = parts[1].strip() if len(parts) > 1 else ""
+            if not cid:
+                self._append("Uso: /agents inspect <id>" if es else "Usage: /agents inspect <id>", "error")
+                return
+            err = self._tui_check_child_project(cid)
+            if err:
+                self._append(err, "error")
+                return
+            rec = children.get(cid)
+            if rec is None:
+                self._append(
+                    f"No se encontro el subagente '{cid}' en este proyecto."
+                    if es else
+                    f"Unknown child subagent '{cid}' in this project.",
+                    "error",
+                )
+                return
+            st_lbl = self._tui_child_status_label(rec.get("status", "done"), self.lang)
+            files = rec.get("files_touched") or []
+            checks = rec.get("checks") or []
+            lines = [
+                f"{'Subagente' if es else 'Child'} {cid} [{st_lbl}]",
+                f"  {'Rol' if es else 'Role'}: {rec.get('role', 'explore')} | "
+                f"{'Perfil' if es else 'Profile'}: {rec.get('profile') or '-'} | "
+                f"{'Modelo' if es else 'Model'}: {rec.get('model') or '-'}",
+                f"  {'Encargo' if es else 'Brief'}: {safety.redact(str(rec.get('brief') or '-'))}",
+                f"  {'Coste' if es else 'Cost'}: ${float(rec.get('cost_usd') or 0.0):.4f} | "
+                f"{'Duracion' if es else 'Duration'}: {float(rec.get('duration_s') or 0.0):.2f}s",
+            ]
+            if rec.get("worktree_branch"):
+                lines.append(f"  worktree: {rec['worktree_branch']}")
+            if rec.get("role") == "verifier":
+                indep = bool(rec.get("independent_verification"))
+                lines.append(
+                    f"  {'Verificacion independiente' if es else 'Independent verification'}: {indep}"
+                )
+            if files:
+                lines.append(f"  {'Archivos' if es else 'Files touched'}: {', '.join(files)}")
+            if checks:
+                chk_txt = "; ".join(
+                    f"{'OK' if c.get('ok') else 'FAIL'}: {c.get('command', '')}"
+                    for c in checks if isinstance(c, dict)
+                )
+                lines.append(f"  {'Pruebas' if es else 'Checks'}: {chk_txt}")
+            if rec.get("swap"):
+                sw = rec["swap"]
+                lines.append(
+                    f"  swap: {sw.get('from_state', '?')} -> {sw.get('to_state', '?')} "
+                    f"({sw.get('unloaded_model', '')} -> {sw.get('loaded_model', '')})"
+                )
+            if rec.get("conflict"):
+                cf = rec["conflict"]
+                lines.append(
+                    f"  {'Conflicto' if es else 'Conflict'}: {cf.get('conflict_kind', '')} "
+                    f"{cf.get('recoverable_patch_path', '')} {cf.get('resolution_hint', '')}".rstrip()
+                )
+            if rec.get("error"):
+                lines.append(f"  {'Error' if es else 'Error'}: {rec['error']}")
+            if rec.get("digest_preview"):
+                lines.append(f"  {'Resultado' if es else 'Result'}: {rec['digest_preview']}")
+            for st in (rec.get("steps") or [])[-5:]:
+                lines.append(f"    #{st.get('step_index', '?')} {st.get('action', '')}: {st.get('summary', '')}")
+            for t in (rec.get("turns") or [])[-4:]:
+                lines.append(f"    [{t.get('role', 'user')}] {t.get('content', '')[:160]}")
+            self._append("\n".join(lines), "system")
+            return
+
+        if sub == "cancel":
+            target = parts[1].strip() if len(parts) > 1 else ""
+            if not target:
+                self._append(
+                    "Uso: /agents cancel <id|all>" if es else "Usage: /agents cancel <id|all>",
+                    "error",
+                )
+                return
+            active_states = {"queued", "loading", "running", "waiting"}
+            if target.lower() == "all":
+                cancelled_ids: list[str] = []
+                preserved_ids: list[str] = []
+                for cid, rec in children.items():
+                    if str(rec.get("status") or "").lower() in active_states:
+                        ev = self._tui_child_cancel_events().get(cid)
+                        if ev is not None:
+                            ev.set()
+                        mem = dict(rec, status="cancelled", error="cancelled by user")
+                        self._tui_child_store()[cid] = mem
+                        cancelled_ids.append(cid)
+                        if self.elog is not None:
+                            try:
+                                self.elog.emit(
+                                    "subagent_finished",
+                                    child_id=cid,
+                                    role=rec.get("role") or "explore",
+                                    ok=False,
+                                    status="cancelled",
+                                    error="cancelled by user",
+                                )
+                            except Exception:
+                                pass
+                    else:
+                        preserved_ids.append(cid)
+                try:
+                    from .. import subagent as _subagent_mod
+                    _subagent_mod.cancel_all_active_children(root=self.root)
+                except Exception:
+                    pass
+                self._append(
+                    (
+                        f"Cancelados {len(cancelled_ids)} hijo(s) activos; "
+                        f"preservados {len(preserved_ids)} hermano(s)."
+                    ) if es else (
+                        f"Cancelled {len(cancelled_ids)} active child(ren); "
+                        f"preserved {len(preserved_ids)} sibling(s)."
+                    ),
+                    "system",
+                )
+                return
+
+            err = self._tui_check_child_project(target)
+            if err:
+                self._append(err, "error")
+                return
+            rec = children.get(target)
+            if rec is None:
+                self._append(
+                    f"No se encontro el subagente '{target}'." if es else f"Unknown child '{target}'.",
+                    "error",
+                )
+                return
+            cur_st = str(rec.get("status") or "").lower()
+            if cur_st not in active_states:
+                self._append(
+                    (
+                        f"El hijo '{target}' ya esta en estado terminal ({cur_st})."
+                    ) if es else (
+                        f"Child '{target}' is already terminal ({cur_st})."
+                    ),
+                    "system",
+                )
+                return
+            ev = self._tui_child_cancel_events().get(target)
+            if ev is not None:
+                ev.set()
+            try:
+                from .. import subagent as _subagent_mod
+                fn_one = getattr(_subagent_mod, "cancel_active_child", None)
+                if callable(fn_one):
+                    fn_one(target)
+            except Exception:
+                pass
+            self._tui_child_store()[target] = dict(rec, status="cancelled", error="cancelled by user")
+            if self.elog is not None:
+                try:
+                    self.elog.emit(
+                        "subagent_finished",
+                        child_id=target,
+                        role=rec.get("role") or "explore",
+                        ok=False,
+                        status="cancelled",
+                        error="cancelled by user",
+                    )
+                except Exception:
+                    pass
+            self._append(
+                f"Hijo '{target}' cancelado (hermanos preservados)."
+                if es else
+                f"Cancelled child '{target}' (siblings preserved).",
+                "system",
+            )
+            return
+
+        if sub == "retry":
+            cid = parts[1].strip() if len(parts) > 1 else ""
+            if not cid:
+                self._append("Uso: /agents retry <id>" if es else "Usage: /agents retry <id>", "error")
+                return
+            err = self._tui_check_child_project(cid)
+            if err:
+                self._append(err, "error")
+                return
+            rec = children.get(cid)
+            if rec is None:
+                self._append(
+                    f"No se encontro el subagente '{cid}'." if es else f"Unknown child '{cid}'.",
+                    "error",
+                )
+                return
+            cur_st = str(rec.get("status") or "").lower()
+            if cur_st not in ("failed", "cancelled"):
+                self._append(
+                    (
+                        f"Solo se pueden reintentar hijos fallidos o cancelados (estado actual: {cur_st})."
+                    ) if es else (
+                        f"Only failed or cancelled children can be retried (current status: {cur_st})."
+                    ),
+                    "error",
+                )
+                return
+            brief = str(rec.get("brief") or "").strip()
+            if not brief:
+                self._append(
+                    "El hijo no tiene encargo para reintentar." if es else "Child has no brief to retry.",
+                    "error",
+                )
+                return
+            self._run_tui_child_async(
+                cid=cid,
+                rec=rec,
+                brief=brief,
+                is_followup=False,
+            )
+            return
+
+        if sub == "followup":
+            if len(parts) < 3 or not parts[1].strip() or not parts[2].strip():
+                self._append(
+                    "Uso: /agents followup <id> <mensaje>" if es else "Usage: /agents followup <id> <msg>",
+                    "error",
+                )
+                return
+            cid = parts[1].strip()
+            msg = parts[2].strip()
+            err = self._tui_check_child_project(cid)
+            if err:
+                self._append(err, "error")
+                return
+            rec = children.get(cid)
+            if rec is None:
+                self._append(
+                    f"No se encontro el subagente '{cid}'." if es else f"Unknown child '{cid}'.",
+                    "error",
+                )
+                return
+            cur_st = str(rec.get("status") or "").lower()
+            if cur_st in {"queued", "loading", "running", "waiting"}:
+                self._append(
+                    (
+                        f"El hijo '{cid}' sigue activo ({cur_st}); espera o cancelalo antes."
+                    ) if es else (
+                        f"Child '{cid}' is currently {cur_st}; wait or cancel before follow-up."
+                    ),
+                    "error",
+                )
+                return
+            self._run_tui_child_async(
+                cid=cid,
+                rec=rec,
+                brief=msg,
+                is_followup=True,
+            )
+            return
+
+        self._append(
+            "Uso: /agents [list|inspect ID|cancel ID|all|retry ID|followup ID MSG]"
+            if es else
+            "Usage: /agents [list|inspect ID|cancel ID|all|retry ID|followup ID MSG]",
+            "error",
+        )
+
+    def _run_tui_child_async(self, *, cid: str, rec: dict, brief: str, is_followup: bool) -> None:
+        from .. import session_ctx
+        from ..tools import execution as exec_mod
+
+        es = i18n.normalize_lang(self.lang) == "es"
+        role = str(rec.get("role") or "explore")
+        profile = str(rec.get("profile") or "")
+        scope = list(rec.get("evidence_scope") or [])
+        run_cfg = session_ctx.clone_config(self.cfg)
+        cancel_ev = threading.Event()
+        self._tui_child_cancel_events()[cid] = cancel_ev
+        try:
+            run_cfg._cancel_event = cancel_ev
+        except Exception:
+            pass
+        self._tui_child_store()[cid] = dict(rec, status="running", brief=brief, error="")
+        if self.elog is not None:
+            try:
+                self.elog.emit(
+                    "subagent_start",
+                    child_id=cid,
+                    role=role,
+                    brief=brief[:200],
+                    profile=profile,
+                    model=str(getattr(run_cfg, "model", "") or rec.get("model") or ""),
+                    evidence_scope=scope,
+                    status="running",
+                )
+            except Exception:
+                pass
+        self._append(
+            (
+                f"{'Continuando' if is_followup else 'Reintentando'} hijo {cid} ({role})..."
+                if es else
+                f"{'Follow-up on' if is_followup else 'Retrying'} child {cid} ({role})..."
+            ),
+            "system",
+        )
+
+        def work():
+            client, _agent, idx = self._ensure_backend()
+            args = {
+                "role": role,
+                "content": brief,
+                "evidence_scope": scope,
+            }
+            if profile:
+                args["profile"] = profile
+            if is_followup:
+                args["session_id"] = cid
+            return exec_mod.tool_task_dispatch(idx, run_cfg, client, args)
+
+        def on_done(holder):
+            self._tui_child_cancel_events().pop(cid, None)
+            err = holder.get("error")
+            res_text = str(holder.get("result") or "")
+            if cancel_ev.is_set() or isinstance(err, KeyboardInterrupt):
+                self._tui_child_store()[cid] = dict(rec, status="cancelled", error="cancelled")
+                self._append(f"[{cid}] {'cancelado' if es else 'cancelled'}", "system")
+            elif err is not None or res_text.startswith("ERROR:"):
+                msg = str(err) if err is not None else res_text
+                self._tui_child_store()[cid] = dict(rec, status="failed", error=msg)
+                self._append(f"[{cid}] {msg}", "error")
+            else:
+                self._tui_child_store()[cid] = dict(
+                    rec, status="done", digest_preview=res_text[:240], error=""
+                )
+                self._append(f"[{cid}] {res_text}", "assistant")
+            self._redraw(force=True)
+
+        self._dispatch_task(work, on_done)
 
     # --- git, checkpoints and runs -----------------------------------------
     def _diff(self) -> None:
@@ -4583,8 +5311,8 @@ class CommandsMixin:
                          f"{row.permission}")
         self._append("\n".join(lines), "system")
 
-    def _undo(self) -> None:
-        result = checkpoints_mod.undo_last_run(self.root)
+    def _undo(self, force: bool = False) -> None:
+        result = checkpoints_mod.undo_last_run(self.root, force=force)
         if result.get("ok"):
             self._append(f"undo: back to {result['undone_to']} "
                          f"({result['files']} file(s) restored)", "system")
@@ -4717,15 +5445,41 @@ class CommandsMixin:
                 # DF-013: a fork without an explicit switch left the next turn
                 # on the old branch, so the forked lineage was unreachable.
                 store.switch_branch(latest.session_id, rec.branch_name)
-                self._append(f"forked and switched to branch {rec.branch_name} "
-                             f"(head {rec.head_turn_id or 'none'})", "system")
+                forked_sid = latest.session_id
+                forked_title = latest.title or ""
         except Exception as exc:
             self._append(f"fork: {exc}", "error")
+            return
+        self._active_session_id = forked_sid
+        self._store_sid = forked_sid
+        self._store_title = forked_title
+        self._store_branch = rec.branch_name
+        entry = self._session_ui_state.setdefault(forked_sid, {})
+        entry["title"] = forked_title or forked_sid
+        entry["store_sid"] = forked_sid
+        entry["store_title"] = forked_title
+        entry["store_branch"] = rec.branch_name
+        if turn_id:
+            self._load_session_into_transcript(forked_sid, branch_name=rec.branch_name)
+        else:
+            ctx = self._attach_conversation_context(
+                session_id=forked_sid,
+                branch_name=rec.branch_name,
+            )
+            prompt_block = str(getattr(ctx, "prompt_block", "") or "").strip()
+            if prompt_block:
+                self.resume_context = prompt_block
+                self._resume_ctx_from_store = True
+        self._append(f"forked and switched to branch {rec.branch_name} "
+                     f"(head {rec.head_turn_id or 'none'})", "system")
 
     def _branch(self, arg: str) -> None:
         """`/branch [NAME]` (alias `/switch NAME`): list or switch branches."""
         from .. import session_store
         name = str(arg or "").strip()
+        switched_sid = ""
+        switched_title = ""
+        rec = None
         try:
             with session_store.SessionStore(self.root) as store:
                 latest = self._active_store_session(store)
@@ -4750,10 +5504,24 @@ class CommandsMixin:
                     self._append("\n".join(lines), "system")
                     return
                 rec = store.switch_branch(latest.session_id, name)
-                self._append(f"switched to branch {rec.branch_name} "
-                             f"(head {rec.head_turn_id or 'none'})", "system")
+                switched_sid = latest.session_id
+                switched_title = latest.title or ""
         except Exception as exc:
             self._append(f"branch: {exc}", "error")
+            return
+        if switched_sid and rec is not None:
+            self._active_session_id = switched_sid
+            self._store_sid = switched_sid
+            self._store_title = switched_title
+            self._store_branch = rec.branch_name
+            entry = self._session_ui_state.setdefault(switched_sid, {})
+            entry["title"] = switched_title or switched_sid
+            entry["store_sid"] = switched_sid
+            entry["store_title"] = switched_title
+            entry["store_branch"] = rec.branch_name
+            self._load_session_into_transcript(switched_sid, branch_name=rec.branch_name)
+            self._append(f"switched to branch {rec.branch_name} "
+                         f"(head {rec.head_turn_id or 'none'})", "system")
 
     def _clone(self, arg: str) -> None:
         from .. import session_store
@@ -4772,11 +5540,11 @@ class CommandsMixin:
 
     def _resume(self, arg: str) -> None:
         """`/resume [ID]`: load a stored session's turns into the live
-        transcript and continue from its distilled summary (F-02)."""
+        transcript and continue with bounded LH1 context (F-02 / WP-9107)."""
         from .. import session_store
         sid = str(arg or "").strip()
         try:
-            with session_store.SessionStore(self.root) as store:
+            with session_store.SessionStore(self.root, read_only=True) as store:
                 if sid:
                     sess = store.get_session(sid)
                 else:
@@ -4790,8 +5558,15 @@ class CommandsMixin:
             return
         self._save_session_ui()
         self._active_session_id = sid
-        self._session_ui_state.setdefault(sid, {})["title"] = sess.title or sid
-        self._load_session_into_transcript(sid)
+        self._store_sid = sid
+        self._store_title = sess.title or ""
+        self._store_branch = sess.active_branch or ""
+        entry = self._session_ui_state.setdefault(sid, {})
+        entry["title"] = sess.title or sid
+        entry["store_sid"] = sid
+        entry["store_title"] = sess.title or ""
+        entry["store_branch"] = self._store_branch
+        self._load_session_into_transcript(sid, branch_name=self._store_branch)
         self._append(f"resumed session {sid} ({sess.title or 'untitled'})",
                      "system")
         self._dirty = True
@@ -4802,6 +5577,8 @@ class CommandsMixin:
         if not turn_id:
             self._append("Usage: /rewind <turn_id>", "error")
             return
+        rewound_sid = ""
+        rewound_title = ""
         try:
             with session_store.SessionStore(self.root) as store:
                 latest = self._active_store_session(store)
@@ -4812,15 +5589,24 @@ class CommandsMixin:
                 if not result.ok:
                     self._append(f"rewind: {result.detail}", "error")
                     return
-                self._append(
-                    f"rewound to {result.target_turn_id}: "
-                    f"{result.files_restored} file(s) restored, "
-                    f"{result.files_unchanged} unchanged", "system")
-                # F-02: refresh the transcript and index from the store.
-                self._load_session_into_transcript(latest.session_id)
-                self._refresh_index_after_rewind()
+                rewound_sid = latest.session_id
+                rewound_title = latest.title or ""
         except Exception as exc:
             self._append(f"rewind: {exc}", "error")
+            return
+        if rewound_sid:
+            self._active_session_id = rewound_sid
+            self._store_sid = rewound_sid
+            self._store_title = rewound_title
+            self._store_branch = str(getattr(result, "branch_name", "") or "")
+            # F-02: refresh the transcript and index from the store.
+            self._load_session_into_transcript(
+                rewound_sid, branch_name=self._store_branch)
+            self._refresh_index_after_rewind()
+        self._append(
+            f"rewound to {result.target_turn_id}: "
+            f"{result.files_restored} file(s) restored, "
+            f"{result.files_unchanged} unchanged", "system")
 
     def _worktree(self, arg: str) -> None:
         """`/worktree [list|diff NAME|merge NAME|cherry-pick NAME|delete NAME|
@@ -5039,8 +5825,9 @@ class CommandsMixin:
     # --- update and reset --------------------------------------------------
     def _copy_command(self, arg: str = "") -> None:
         """`/copy [code]`: copy the last assistant reply (or its last fenced
-        code block) to the clipboard via OSC 52 with an OS clipboard fallback
-        (wl-copy / xclip / pbcopy / clip) (F-07)."""
+        code block) to the clipboard via OS clipboard commands (wl-copy /
+        xclip / xsel / pbcopy / clip), falling back to OSC 52 on a real
+        interactive TTY (F-07 / WP-9107)."""
         text = ""
         for kind, body in reversed(self.transcript):
             if kind in ("assistant", "answer"):
@@ -5065,29 +5852,39 @@ class CommandsMixin:
                          "receipt")
         else:
             self._append("copy: no clipboard mechanism available on this "
-                         "terminal (tried OSC 52 and OS clipboard commands).",
+                         "terminal (tried OS clipboard commands and OSC 52).",
                          "error")
 
     def _copy_to_clipboard(self, text: str) -> tuple[bool, str]:
-        """OSC 52 first (works over SSH/TMUX), then an OS clipboard command.
-        Returns `(ok, mechanism)`. Never raises."""
-        import base64
-        payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
-        try:
-            if self.interactive:
-                self._write(f"\x1b]52;c;{payload}\x1b\\")
-            return True, "OSC 52"
-        except Exception:
-            pass
+        """Try native OS clipboard commands first, falling back to OSC 52 only
+        on a real interactive TTY. Returns ``(ok, mechanism)``. Never raises."""
         if os.name == "nt":
-            return self._run_clipboard(["clip"], text, "clip")
-        if sys.platform == "darwin":
-            return self._run_clipboard(["pbcopy"], text, "pbcopy")
-        for argv in (["wl-copy"], ["xclip", "-selection", "clipboard"],
-                     ["xclip"]):
-            ok, where = self._run_clipboard(argv, text, argv[0])
+            ok, where = self._run_clipboard(["clip"], text, "clip")
             if ok:
-                return ok, where
+                return True, where
+        elif sys.platform == "darwin":
+            ok, where = self._run_clipboard(["pbcopy"], text, "pbcopy")
+            if ok:
+                return True, where
+        else:
+            for argv in (
+                ["wl-copy"],
+                ["xclip", "-selection", "clipboard"],
+                ["xclip"],
+                ["xsel", "--clipboard", "--input"],
+            ):
+                ok, where = self._run_clipboard(argv, text, argv[0])
+                if ok:
+                    return True, where
+        if (self.interactive
+                and _tui_common._isatty(getattr(self, "stdout", None))):
+            import base64
+            payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            try:
+                self._write(f"\x1b]52;c;{payload}\x1b\\")
+                return True, "OSC 52"
+            except Exception:
+                pass
         return False, ""
 
     @staticmethod
@@ -5325,16 +6122,24 @@ class CommandsMixin:
             self._append("upgrade cancelled", "system")
             return
         self._append("Running: " + " ".join(info["command"]), "system")
-        out: list[str] = []
-        code = update_mod.run_upgrade(info["command"], on_line=out.append)
-        tail = "\n".join(out[-40:])
-        prefix = tail + "\n" if tail else ""
-        if code == 0:
-            self._append(prefix + f"Upgrade finished (exit 0). Restart "
-                         f"Pedacito to run {info['latest']}.", "system")
-        else:
-            self._append(prefix + f"Upgrade failed (exit {code}).\n"
-                         f"Manual upgrade: {info['instructions']}", "error")
+
+        def work():
+            out: list[str] = []
+            # WP-9107: run the upgrade on the cancellable worker thread with a
+            # hard wall-clock timeout, so Esc/Ctrl+C stops it and a silent pip
+            # can never freeze the UI.
+            code = update_mod.run_upgrade(
+                info["command"], on_line=out.append, timeout=1800.0,
+                cancel=getattr(self, "_cancel_event", None))
+            tail = "\n".join(out[-40:])
+            prefix = tail + "\n" if tail else ""
+            if code == 0:
+                self._append(prefix + f"Upgrade finished (exit 0). Restart "
+                             f"Pedacito to run {info['latest']}.", "system")
+            else:
+                self._append(prefix + f"Upgrade failed (exit {code}).\n"
+                             f"Manual upgrade: {info['instructions']}", "error")
+        self._run_heavy(work)
 
     def _note_update(self, info: dict) -> None:
         """The startup check's daemon-thread result: remember it, and drop

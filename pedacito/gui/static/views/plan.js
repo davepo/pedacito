@@ -3,17 +3,37 @@
 // Activity & plan panel, checklist and engine V2 telemetry.
 
 import { html, useEffect, useMemo, useState } from '../vendor.js';
-import { LiveStreamDrawer, PDC, S, callSettings, consolidateSession, emit, job, stop } from '../app.js';
+import { LiveStreamDrawer, PDC, RT, S, callSettings, consolidateSession, emit, job, resolveTerminalStatus, stop, stopButtonLabel, stopButtonTitle, useForceStopReady } from '../app.js';
 
 const planEdit = { current: null };
 let planDiff = '';
+let planBaseVersion = '';
+let planBaseText = '';
+let planConflict = null;
+let planSaving = false;
+
+
+function computeSha256Hex(text) {
+  if (typeof crypto === 'undefined' || !crypto.subtle || typeof TextEncoder === 'undefined') {
+    return Promise.resolve('');
+  }
+  try {
+    const bytes = new TextEncoder().encode(String(text == null ? '' : text));
+    return crypto.subtle.digest('SHA-256', bytes).then((buf) => (
+      Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('')
+    ), () => '');
+  } catch (e) {
+    return Promise.resolve('');
+  }
+}
 
 
 function applyPlanPayload(j) {
   if (!j || typeof j !== 'object') return false;
   const prev = S.plan || {};
   const changed = j.path !== prev.path || j.text !== prev.text
-    || !!j.exists !== !!prev.exists || j.mtime !== prev.mtime;
+    || !!j.exists !== !!prev.exists || j.mtime !== prev.mtime
+    || (j.version || '') !== (prev.version || '');
   if (S.ui.planGenerating && j.exists) {
     const from = S.ui.planGenFrom;
     // The planner replaced the old checklist: stop the placeholder and show
@@ -27,6 +47,14 @@ function applyPlanPayload(j) {
   }
   if (changed) {
     S.plan = j;
+    if (!j.version && j.exists && typeof j.text === 'string') {
+      const targetText = j.text;
+      computeSha256Hex(targetText).then((hex) => {
+        if (hex && S.plan === j && !S.plan.version && S.plan.text === targetText) {
+          S.plan.version = hex;
+        }
+      });
+    }
     emit();
   }
   return changed;
@@ -77,19 +105,109 @@ function loadPromptReport(force) {
 }
 
 
-function savePlan() {
+function enterPlanEdit() {
+  const p = S.plan || {};
+  planConflict = null;
+  planBaseText = p.text || '';
+  planBaseVersion = p.version || '';
+  if (!planBaseVersion && p.exists && planBaseText) {
+    const snapText = planBaseText;
+    computeSha256Hex(snapText).then((hex) => {
+      if (hex && S.ui.planEditing && !planBaseVersion && planBaseText === snapText) {
+        planBaseVersion = hex;
+      }
+    });
+  }
+  S.ui.planEditing = true;
+  emit();
+}
+
+
+function cancelPlanEdit() {
+  planConflict = null;
+  S.ui.planEditing = false;
+  emit();
+}
+
+
+function reloadPlanFromConflict() {
+  if (!planConflict || planSaving) return;
+  const diskText = planConflict.currentText || '';
+  const diskVersion = planConflict.currentVersion || '';
+  planBaseText = diskText;
+  planBaseVersion = diskVersion;
+  if (S.plan) {
+    S.plan.text = diskText;
+    if (diskVersion) S.plan.version = diskVersion;
+  }
+  if (planEdit.current) planEdit.current.value = diskText;
+  planConflict = null;
+  emit();
+  loadPlan();
+}
+
+
+async function savePlan(opts) {
+  if (planSaving) return;
   const text = planEdit.current ? planEdit.current.value : '';
-  PDC.api('/api/plan/revise', { text: text }).then((j) => {
-    if (j.ok) {
+  const forceOverwrite = !!(opts && opts.forceOverwrite);
+  let expectedVersion = (forceOverwrite && planConflict && planConflict.currentVersion)
+    ? planConflict.currentVersion
+    : (planBaseVersion || (S.plan && S.plan.version) || '');
+  if (!expectedVersion && !forceOverwrite && planBaseText) {
+    expectedVersion = await computeSha256Hex(planBaseText);
+  }
+  const payload = { text: text };
+  if (expectedVersion) {
+    payload.version = expectedVersion;
+    payload.expected_version = expectedVersion;
+  }
+  planSaving = true;
+  emit();
+  try {
+    const j = await PDC.api('/api/plan', payload);
+    if (j && j.ok) {
       planDiff = j.diff || '';
+      planConflict = null;
+      planBaseVersion = j.version || '';
+      planBaseText = text;
       if (j.plan) applyPlanPayload(j.plan);
-      PDC.toast(PDC.t('gui.plan.saved', null, 'Plan saved; review the diff below.'));
+      else if (S.plan) {
+        S.plan.text = text;
+        if (j.version) S.plan.version = j.version;
+      }
+      PDC.toast(PDC.t('gui.plan.saved', null,
+        PDC.lang === 'es' ? 'Plan guardado.' : 'Plan saved.'));
       S.ui.planEditing = false;
       emit();
       loadPlan();
+      return;
     }
-    else PDC.toast(j.detail || 'could not save', true);
-  });
+    if (j && (j._status === 409 || j.stale) && j.stale) {
+      const es = PDC.lang === 'es';
+      const detail = j.detail || PDC.t('gui.plan.stale_conflict', null,
+        es
+          ? 'El plan cambi\u00f3 en disco desde que lo cargaste. Compara ambas versiones antes de guardar.'
+          : 'The plan changed on disk since you loaded it. Compare both versions before saving.');
+      planConflict = {
+        detail: detail,
+        currentVersion: j.current_version || '',
+        expectedVersion: j.expected_version || expectedVersion || '',
+        currentText: typeof j.current_text === 'string' ? j.current_text : ((S.plan && S.plan.text) || ''),
+        submittedText: typeof j.submitted_text === 'string' ? j.submitted_text : text,
+        showCompare: true,
+      };
+      S.ui.planEditing = true;
+      PDC.toast(detail, true);
+      return;
+    }
+    PDC.toast((j && j.detail) || PDC.t('gui.plan.save_error', null, 'could not save'), true);
+  } catch (e) {
+    PDC.toast(PDC.t('gui.plan.save_error', null, 'could not save'), true);
+  } finally {
+    planSaving = false;
+    emit();
+  }
 }
 
 
@@ -112,6 +230,9 @@ function clearPlan() {
   PDC.api('/api/plan/clear', {}).then((j) => {
     if (j.ok) {
       planDiff = '';
+      planConflict = null;
+      planBaseVersion = '';
+      planBaseText = '';
       S.plan = { path: '', exists: false, text: '', tasks: [], mtime: 0 };
       if (S.status) S.status.plan_issues = [];
       S.ui.planEditing = false;
@@ -226,6 +347,10 @@ function TelemetryBar() {
   const role = t.active_model_role || {};
   const activeName = role.profile || role.model || s.model || '\u2014';
   const activeTag = role.specialty || role.role || 'worker';
+  const residents = Array.isArray(S.server_loaded_models)
+    ? S.server_loaded_models.filter((m) => m != null && String(m).trim())
+    : [];
+  const multiResident = residents.length > 1;
   const u = s.usage || {};
   const mem = s.hardware_memory || s.memory || S.memory || null;
   const vram = (mem && mem.vram) || {};
@@ -255,6 +380,7 @@ function TelemetryBar() {
         <div><span class="muted">${PDC.t('gui.tele.active_model', null, 'Active model')}</span><b>${activeName} (${activeTag})</b></div>
         <div><span class="muted">${PDC.t('gui.tele.orchestrator', null, 'Orchestrator')}</span><b>${s.planner_profile || '\u2014'}</b></div>
         ${s.scout_profile ? html`<div><span class="muted">${PDC.t('gui.tele.scout', null, 'Scout')}</span><b>${s.scout_profile}</b></div>` : null}
+        ${multiResident ? html`<div><span class="muted">${PDC.t('gui.tele.resident', null, 'Resident models')}</span><b>${residents.join(', ')}</b></div>` : null}
       </div>
     </div>` : null;
   return html`
@@ -273,6 +399,7 @@ function TelemetryBar() {
         ${mem ? html`<span class="tele-item">${PDC.t('gui.tele.hw_short', null, 'VRAM/RAM')}: <b>${fmt1(vram.used_gb)}/${fmt1(vram.total_gb)}G</b> \u00B7 ${fmt1(ram.used_gb)}/${fmt1(ram.total_gb)}G</span>` : null}
         <span class="tele-item">${PDC.t('gui.tele.active', null, 'Active')}: <b>${activeName}</b> (${activeTag})</span>
         ${s.planner_profile ? html`<span class="tele-item">${PDC.t('gui.tele.orchestrator', null, 'Orchestrator')}: <b>${s.planner_profile}</b></span>` : null}
+        ${multiResident ? html`<span class="tele-item">${PDC.t('gui.tele.resident_short', null, 'Resident')}: <b>${residents.length} loaded</b></span>` : null}
         <button id="consolidateBtn" class="small ghost"
                 title=${PDC.t('gui.tele.consolidate_title', null, 'Compact this session into a handoff checkpoint; the next turn starts from it alone')}
                 onClick=${(e) => { e.stopPropagation(); consolidateSession(); }}>${PDC.t('gui.tele.consolidate', null, 'Consolidate Session')}</button>
@@ -367,15 +494,28 @@ function InterleavedFeed({ items }) {
               </summary>
               <div class="ilv-msg">${c.gate ? c.gate + ': ' : ''}${c.message}${c.rolled_back ? ' (' + PDC.t('gui.activity.rolled_back', null, 'rolled back') + ')' : ''}</div>
             </details>`;
-          if (c.kind === 'finish') return html`
-            <div key=${i} class=${'ilv-card finish ' + (c.ok ? 'ok' : 'bad')}>
-              <b>${c.ok ? PDC.t('gui.activity.finish_ok', null, 'Finished') : PDC.t('gui.activity.finish_bad', null, 'Stopped')} \u00B7 ${c.stop_reason}</b>
+          if (c.kind === 'finish') {
+            const cTerm = String(c.terminal_status || '').toLowerCase();
+            const cBad = !c.ok || ['failed', 'error', 'cancelled', 'canceled', 'stopped', 'partial', 'blocked'].indexOf(cTerm) >= 0;
+            const cLabel = !cBad
+              ? PDC.t('gui.activity.finish_ok', null, 'Finished')
+              : (cTerm === 'failed' || cTerm === 'error'
+                  ? PDC.t('gui.activity.finish_failed', null, PDC.lang === 'es' ? 'Fallido' : 'Failed')
+                  : cTerm === 'partial'
+                    ? PDC.t('gui.activity.finish_partial', null, PDC.lang === 'es' ? 'Parcial' : 'Partial')
+                    : cTerm === 'blocked'
+                      ? PDC.t('gui.activity.finish_blocked', null, PDC.lang === 'es' ? 'Bloqueado' : 'Blocked')
+                      : PDC.t('gui.activity.finish_bad', null, 'Stopped'));
+            return html`
+            <div key=${i} class=${'ilv-card finish ' + (cBad ? 'bad' : 'ok')}>
+              <b>${cLabel} \u00B7 ${c.stop_reason}</b>
               ${c.summary ? html`<div class="ilv-msg">${c.summary}</div>` : null}
               <div class="ilv-meta">${c.turns || 0} ${PDC.t('gui.activity.turns', null, 'turns')} \u00B7 ${c.tool_calls || 0} ${PDC.t('gui.activity.tool_calls', null, 'tool calls')}${c.changed_files && c.changed_files.length ? ' \u00B7 ' + c.changed_files.join(', ') : ''}</div>
               ${c.error ? html`<div class="ilv-msg bad">${c.error}</div>` : null}
               <div class="ilv-meta"><button class="small ghost" onClick=${() => PDC.openDebugReport && PDC.openDebugReport()}
                 title=${PDC.t('gui.debug_report.button_title', null, 'build a redacted report to copy or save yourself; nothing is sent')}>${PDC.t('gui.debug_report.button', null, 'Debug Report')}</button></div>
             </div>`;
+          }
           return null;
         })}
       </div>
@@ -385,6 +525,7 @@ function InterleavedFeed({ items }) {
 
 function ActivityPane() {
   const s = S.status, j = s.job, eng = s.engine || {};
+  const forceStopReady = useForceStopReady(j);
   const lastActivity = useMemo(() => {
     for (let i = S.msgs.length - 1; i >= 0; i--) {
       const m = S.msgs[i];
@@ -406,7 +547,13 @@ function ActivityPane() {
   const tail = lines.slice(-120);
   const acts = (eng.actions || []).slice(-12).reverse();
   const reqs = eng.requirements || [];
-  const phase = eng.phase || (j ? 'gather' : 'idle');
+  const rawPhase = eng.phase || (j ? 'gather' : 'idle');
+  const termStatus = (!j && (rawPhase === 'done' || s.terminal_status || RT.lastEndedJob))
+    ? resolveTerminalStatus(s, null)
+    : '';
+  const phase = (termStatus && termStatus !== 'done') ? termStatus : rawPhase;
+  const stopLabel = stopButtonLabel(j, forceStopReady);
+  const stopTitle = stopButtonTitle(j, forceStopReady);
   return html`
     <section class="panel" id="activityPanel">
       <div class="panel-head">
@@ -415,7 +562,7 @@ function ActivityPane() {
           <i class=${'dot ' + (j ? 'busy' : 'idle')}></i><b>${phase}</b></span>
         <span class="muted small-text grow" id="engCount">
           ${PDC.fmtInt(eng.calls || 0)} ${PDC.t('gui.calls', null, 'calls')} \u00B7 ${PDC.fmtInt(eng.steps || 0)} ${PDC.t('gui.steps', null, 'steps')}</span>
-        ${j ? html`<button class="ghost small" disabled=${!!j.cancelled} onClick=${() => stop()}>${j.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : PDC.t('gui.stop', null, 'Stop')}</button>` : null}
+        ${j ? html`<button id="activityStopBtn" class=${forceStopReady ? 'small danger' : 'ghost small'} title=${stopTitle || null} disabled=${!!(j.cancelled && !forceStopReady)} onClick=${() => stop(forceStopReady)}>${stopLabel}</button>` : null}
       </div>
       <div id="activityBody">
         <${LiveStreamDrawer} />
@@ -486,31 +633,57 @@ function PlanPane() {
   const done = tasks.filter((t) => t.status === 'done').length;
   const openN = tasks.filter((t) => t.status === 'todo').length;
   const pct = tasks.length ? Math.round(100 * done / tasks.length) : 0;
-  const running = !!job();
+  const s = S.status || {};
+  const eng = s.engine || {};
+  const j = job();
+  const running = !!j;
+  const rawPhase = eng.phase || (j ? 'gather' : 'idle');
+  const termStatus = (!running && (rawPhase === 'done' || s.terminal_status || RT.lastEndedJob))
+    ? resolveTerminalStatus(s, null) : '';
+  const nonSuccessTerm = (termStatus && termStatus !== 'done') ? termStatus : '';
+  const termLabel = nonSuccessTerm === 'failed'
+    ? PDC.t('gui.phase.failed', null, PDC.lang === 'es' ? 'Fallido' : 'Failed')
+    : nonSuccessTerm === 'cancelled'
+      ? PDC.t('gui.phase.cancelled', null, PDC.lang === 'es' ? 'Detenido' : 'Stopped')
+      : nonSuccessTerm === 'partial'
+        ? PDC.t('gui.phase.partial', null, PDC.lang === 'es' ? 'Parcial' : 'Partial')
+        : nonSuccessTerm === 'blocked'
+          ? PDC.t('gui.phase.blocked', null, PDC.lang === 'es' ? 'Bloqueado' : 'Blocked')
+          : '';
+  const forceStopReady = useForceStopReady(j);
+  const stopLabel = stopButtonLabel(j, forceStopReady);
+  const stopTitle = stopButtonTitle(j, forceStopReady);
   const icons = { todo: '\u25CB', done: '\u2713', failed: '\u2717', skipped: '\u2013', unverified: '?' };
   useEffect(() => {
-    if (S.ui.planEditing && planEdit.current) planEdit.current.value = p.text || '';
+    if (S.ui.planEditing && planEdit.current) {
+      planEdit.current.value = p.text || '';
+    }
   }, [S.ui.planEditing]);
   let firstTodo = true;
+  const es = PDC.lang === 'es';
+  const draftNow = planEdit.current ? planEdit.current.value : ((planConflict && planConflict.submittedText) || '');
   return html`
     <section class="panel" id="planPanel">
       <div class="panel-head">
         <h2>${PDC.t('gui.panel.plan', null, 'Plan')}</h2>
         <button class="small" disabled=${running}
                 onClick=${() => togglePlanMode()}>
-          ${PDC.t((S.status || {}).permission_mode === 'plan' ? 'gui.plan.mode_code' : 'gui.plan.mode_plan',
-            null, (S.status || {}).permission_mode === 'plan' ? 'Code Mode' : 'Plan Mode')}</button>
+          ${PDC.t(s.permission_mode === 'plan' ? 'gui.plan.mode_code' : 'gui.plan.mode_plan',
+            null, s.permission_mode === 'plan' ? 'Code Mode' : 'Plan Mode')}</button>
         ${S.ui.planGenerating ? html`<span class="badge">${PDC.t('gui.plan.new_plan', null, 'new plan\u2026')}</span>`
           : tasks.length ? html`<span class="badge">${done}/${tasks.length}</span>` : null}
+        ${nonSuccessTerm ? html`<span id="planTermBadge" class=${'phase ' + nonSuccessTerm}>${termLabel}</span>` : null}
         <span class="muted small-text grow mono" id="planPath">${p.exists ? p.path : ''}</span>
         ${p.exists && !S.ui.planGenerating ? html`
-          <button class="small" onClick=${() => { S.ui.planEditing = !S.ui.planEditing; emit(); }}>
+          <button class="small" id="planEditBtn" disabled=${planSaving}
+                  onClick=${() => { if (S.ui.planEditing) cancelPlanEdit(); else enterPlanEdit(); }}>
             ${S.ui.planEditing ? PDC.t('common.cancel', null, 'Cancel') : PDC.t('gui.edit', null, 'Edit')}</button>
-          ${S.ui.planEditing ? html`<button class="small primary" onClick=${() => savePlan()}>${PDC.t('common.save', null, 'Save')}</button>` : null}
+          ${S.ui.planEditing ? html`<button class="small primary" id="planSaveBtn" disabled=${planSaving} onClick=${() => savePlan()}>${planSaving ? PDC.t('gui.diff.saving', null, es ? 'Guardando\u2026' : 'Saving\u2026') : PDC.t('common.save', null, 'Save')}</button>` : null}
           <button class="small primary" disabled=${running || !openN} title=${PDC.t('gui.plan.run_title', null, 'run this plan now')}
                   onClick=${() => PDC.runPlan()}>${PDC.t('gui.run', null, 'Run')}</button>
           <button class="small" disabled=${running} title=${PDC.t('gui.plan.clear_title', null, 'Archive and remove the active plan')}
                   onClick=${() => clearPlan()}>${PDC.t('gui.plan.clear', null, 'Clear Plan')}</button>` : null}
+        ${j ? html`<button id="planStopBtn" class=${forceStopReady ? 'small danger' : 'ghost small'} title=${stopTitle || null} disabled=${!!(j.cancelled && !forceStopReady)} onClick=${() => stop(forceStopReady)}>${stopLabel}</button>` : null}
       </div>
       <div id="planBody" hidden=${S.ui.planEditing}>
         ${planDiff ? html`<details class="plan-diff"><summary>${PDC.t('gui.plan.diff', null, 'Plan revision diff')}</summary><pre>${planDiff}</pre></details>` : null}
@@ -529,6 +702,51 @@ function PlanPane() {
               <span>${t.title}</span></div>`;
           })}`}
       </div>
+      ${S.ui.planEditing && planConflict ? html`
+        <div class="review-conflict" id="planConflictBanner" role="alert"
+             style="flex-direction:column;align-items:stretch;gap:6px;margin-bottom:6px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <div>
+              <b>${PDC.t('gui.plan.conflict_title', null, es ? 'Conflicto al guardar el plan' : 'Plan save conflict')}</b>
+              <span> \u2014 ${planConflict.detail}</span>
+              ${planConflict.expectedVersion || planConflict.currentVersion ? html`
+                <span class="muted small-text mono" style="margin-left:6px">
+                  (${planConflict.expectedVersion ? planConflict.expectedVersion.slice(0, 8) : '?'} \u2192 ${planConflict.currentVersion ? planConflict.currentVersion.slice(0, 8) : '?'})
+                </span>` : null}
+            </div>
+            <div class="row" style="gap:6px;flex:none">
+              <button type="button" class="small" id="planCompareBtn"
+                      onClick=${() => { planConflict.showCompare = !planConflict.showCompare; emit(); }}>
+                ${planConflict.showCompare
+                  ? PDC.t('gui.plan.hide_compare', null, es ? 'Ocultar comparaci\u00f3n' : 'Hide comparison')
+                  : PDC.t('gui.plan.compare', null, es ? 'Comparar' : 'Compare')}
+              </button>
+              <button type="button" class="small" id="planReloadDiskBtn" disabled=${planSaving}
+                      onClick=${reloadPlanFromConflict}>
+                \u21BB ${PDC.t('gui.plan.reload_disk', null, es ? 'Recargar disco' : 'Reload disk version')}
+              </button>
+              <button type="button" class="small danger" id="planOverwriteBtn" disabled=${planSaving}
+                      onClick=${() => savePlan({ forceOverwrite: true })}>
+                ${PDC.t('gui.plan.overwrite_draft', null, es ? 'Sobrescribir con mi borrador' : 'Overwrite with my draft')}
+              </button>
+            </div>
+          </div>
+          ${planConflict.showCompare ? html`
+            <div id="planConflictCompare" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px">
+              <div style="border:1px solid var(--border);border-radius:5px;padding:6px;background:var(--surface)">
+                <div class="muted small-text" style="margin-bottom:4px">
+                  <b>${PDC.t('gui.plan.disk_version', null, es ? 'Versi\u00f3n en disco' : 'Disk version')}</b>
+                </div>
+                <pre id="planConflictDisk" class="mono small-text" style="margin:0;max-height:140px;overflow:auto;white-space:pre-wrap">${planConflict.currentText}</pre>
+              </div>
+              <div style="border:1px solid var(--border);border-radius:5px;padding:6px;background:var(--surface)">
+                <div class="muted small-text" style="margin-bottom:4px">
+                  <b>${PDC.t('gui.plan.your_draft', null, es ? 'Tu borrador' : 'Your draft')}</b>
+                </div>
+                <pre id="planConflictDraft" class="mono small-text" style="margin:0;max-height:140px;overflow:auto;white-space:pre-wrap">${draftNow}</pre>
+              </div>
+            </div>` : null}
+        </div>` : null}
       <textarea id="planEdit" spellcheck="false" hidden=${!S.ui.planEditing}
                 ref=${(el) => { planEdit.current = el; }}></textarea>
     </section>`;

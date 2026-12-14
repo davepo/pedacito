@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import html
 import inspect
+import ipaddress
 import json
 import logging
 import re
@@ -33,6 +34,7 @@ from difflib import SequenceMatcher
 from http.server import BaseHTTPRequestHandler
 from itertools import accumulate
 from pathlib import Path
+from urllib.parse import urlparse
 
 from . import fileio, safety, security, session_ctx
 from .index import state_dir
@@ -349,7 +351,13 @@ def apply_hunk_selection(diffs: list[FileDiff],
     plans = []
     any_writable = False
     for fd in diffs:
-        if fd.removed_source or fd.deleted:
+        if fd.removed_source:
+            continue
+        if fd.deleted:
+            # An accepted whole-file deletion is a real write (W029): it must
+            # count as writable so a deletion-only sign-off is never refused
+            # as "select at least one file".
+            any_writable = True
             continue
         sel = accepted_hunks.get(fd.rel)
         if sel is None:
@@ -566,29 +574,42 @@ class ReviewQueue:
                 return False, f"unknown review action {action!r}"
 
             hmap = accepted_hunks if isinstance(accepted_hunks, dict) else {}
+            # Snapshot the staged diffs and hunk bookkeeping BEFORE any
+            # mutation, so a failed writer can always restore them (a partial
+            # accept or a hand edit must never leave the review un-retryable).
+            snapshot = list(review.diffs)
+            fd_snap = [(d, d.after_text, getattr(d, "added", None),
+                        getattr(d, "removed", None),
+                        getattr(d, "hunk_selection", None))
+                       for d in review.diffs]
+            accepted_snap = dict(getattr(review, "accepted_hunks", None) or {})
+
+            def _restore_diffs():
+                review.diffs[:] = snapshot
+                for d, after, added, removed, sel in fd_snap:
+                    d.after_text = after
+                    if added is not None:
+                        d.added = added
+                    if removed is not None:
+                        d.removed = removed
+                    if hasattr(d, "hunk_selection"):
+                        d.hunk_selection = sel
+                review.accepted_hunks = dict(accepted_snap)
+
             if review.partial_ok and (files is not None or hmap):
                 keep = (set(files) if files is not None
                         else {d.rel for d in review.diffs
                               if not d.removed_source}) | set(hmap)
-                snapshot = list(review.diffs)
-                fd_snap = [(d, d.after_text, d.added, d.removed,
-                            getattr(d, "hunk_selection", None))
-                           for d in review.diffs]
                 review.diffs[:] = [d for d in review.diffs
                                    if d.removed_source or d.rel in keep]
                 if not any(not d.removed_source for d in review.diffs):
-                    review.diffs[:] = snapshot
+                    _restore_diffs()
                     return False, ("Select at least one file or hunk to accept."
                                    if hmap else
                                    "Select at least one file to accept.")
                 ok, detail = apply_hunk_selection(review.diffs, hmap)
                 if not ok:
-                    review.diffs[:] = snapshot
-                    for d, after, added, removed, sel in fd_snap:
-                        d.after_text = after
-                        d.added = added
-                        d.removed = removed
-                        d.hunk_selection = sel
+                    _restore_diffs()
                     return False, detail
                 for d in review.diffs:
                     if d.rel in review.edits:
@@ -611,9 +632,11 @@ class ReviewQueue:
                 ok, detail = _call_staged_writer(
                     review.writer, review.diffs, files, hmap)
             except Exception as exc:
+                _restore_diffs()
                 return False, f"write failed: {exc}"
             detail = str(detail or "")
             if not ok:
+                _restore_diffs()
                 review.detail = detail
                 return False, detail
             review.outcome = "applied"
@@ -1376,19 +1399,89 @@ def build_page(diffs: list[FileDiff], task: str, model: str, profile: str,
 </html>"""
 
 
+def _loopback_hostname(value: str) -> bool:
+    """True only when `value` is a loopback hostname/IP (no port): `localhost`,
+    `127.0.0.1`, `::1`, or any ``127.0.0.0/8`` address. A ``%zone`` suffix is
+    allowed only on an IPv6 literal (``::1%eth0``), never on an IPv4 literal or
+    a bare hostname."""
+    h = str(value or "").strip().strip("[]").strip().lower().rstrip(".")
+    if not h:
+        return False
+    if h in ("localhost", "ip6-localhost", "ip6-loopback"):
+        return True
+    if "%" in h:
+        # A zone id is only valid on an IPv6 literal; strip it only there so a
+        # `%` on an IPv4 literal (e.g. `127.0.0.1%evil`) never sneaks through.
+        host, _sep, _zone = h.partition("%")
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return addr.version == 6 and addr.is_loopback
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _host_header_hostname(value: str) -> str:
+    """The hostname part of a ``Host`` header, strictly parsed.
+
+    ``127.0.0.1:8080`` -> ``127.0.0.1``, ``[::1]:8080`` -> ``::1``,
+    ``localhost:8080`` -> ``localhost``. Returns ``""`` for anything malformed:
+    trailing text after ``]`` (``[::1]evil.com``), a non-numeric or
+    out-of-range port (``localhost:notaport``, ``127.0.0.1:99999``,
+    ``127.0.0.1:8080@evil.com``), an unbracketed IPv6 (multiple colons), or an
+    empty host."""
+    v = str(value or "").strip()
+    if not v:
+        return ""
+    if v.startswith("["):
+        end = v.find("]")
+        if end == -1:
+            return ""
+        host = v[1:end]
+        rest = v[end + 1:]
+        if rest == "":
+            return host
+        if rest.startswith(":"):
+            port = rest[1:]
+            if not port.isdigit() or not (1 <= int(port) <= 65535):
+                return ""
+            return host
+        return ""                       # trailing text after "]"
+    if "[" in v or "]" in v:
+        return ""
+    if v.count(":") > 1:
+        return ""                       # unbracketed IPv6: ambiguous
+    if ":" in v:
+        host, port = v.rsplit(":", 1)
+        if not port.isdigit() or not (1 <= int(port) <= 65535):
+            return ""
+        return host
+    return v
+
+
 def request_allowed(handler, post: bool) -> bool:
     """Guard for the loopback servers against DNS rebinding and cross-site
-    requests: Host must be this server, Origin (if sent) must match, and POSTs
-    must be JSON (a cross-site page cannot send that without a CORS preflight)."""
-    port = handler.server.server_address[1]
-    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
-    if (handler.headers.get("Host") or "").lower() not in hosts:
+    requests: the ``Host`` header must name a loopback host with *any* port
+    (so ``ssh -L`` / Docker ``-p`` port translation is accepted), ``Origin``
+    (if sent) must be loopback, and POSTs must be JSON (a cross-site page
+    cannot send that without a CORS preflight)."""
+    hostname = _host_header_hostname(handler.headers.get("Host") or "")
+    if not _loopback_hostname(hostname):
         return False
     if not post:
         return True
     origin = handler.headers.get("Origin")
-    if origin and origin.lower() not in {f"http://{h}" for h in hosts}:
-        return False
+    if origin:
+        try:
+            parsed = urlparse(str(origin).strip())
+        except ValueError:
+            return False
+        if parsed.scheme not in ("http", "https") \
+                or not _loopback_hostname(parsed.hostname or ""):
+            return False
     ctype = (handler.headers.get("Content-Type") or "").split(";")[0]
     return ctype.strip().lower() == "application/json"
 
@@ -1675,6 +1768,7 @@ class _Handler(BaseHTTPRequestHandler):
             if self.server.done.is_set():
                 self._send(409, json.dumps({
                     "ok": False,
+                    "already_resolved": True,
                     "detail": "This review has already been decided."
                 }).encode(), "application/json")
                 return
@@ -1691,6 +1785,16 @@ class _Handler(BaseHTTPRequestHandler):
                 return
 
             diffs = getattr(self.server, "diffs", None)
+            # Snapshot the staged diffs before the writer runs so a failed
+            # write (or a write that returns ok=False) can restore them: the
+            # page selection has already mutated them in place, and a retry
+            # must see the same untouched review, not a half-filtered one.
+            snapshot = list(diffs) if isinstance(diffs, list) else None
+            fd_snap = ([(d, d.after_text, getattr(d, "added", None),
+                         getattr(d, "removed", None),
+                         getattr(d, "hunk_selection", None))
+                        for d in diffs]
+                       if isinstance(diffs, list) else None)
             if diffs is not None and ("accepted" in body
                                       or "accepted_hunks" in body):
                 ok, detail = _apply_page_selection(
@@ -1702,7 +1806,19 @@ class _Handler(BaseHTTPRequestHandler):
                     return
 
             ok, detail = _call_writer(self.server.writer, diffs)
-            if ok:
+            if not ok:
+                # Restore the pre-write diffs so the review stays retryable.
+                if snapshot is not None:
+                    diffs[:] = snapshot
+                    for d, after, added, removed, sel in fd_snap:
+                        d.after_text = after
+                        if added is not None:
+                            d.added = added
+                        if removed is not None:
+                            d.removed = removed
+                        if hasattr(d, "hunk_selection"):
+                            d.hunk_selection = sel
+            else:
                 self.server.outcome = ("applied", detail)
                 self.server.done.set()
             self._send(200, json.dumps({"ok": ok, "detail": detail}).encode(),
@@ -1739,18 +1855,25 @@ def dedupe_review_diffs(diffs: list[FileDiff]) -> tuple[list[FileDiff], list[str
         if key in by_key:
             target = out[by_key[key]]
             # Canonical collision (not a literal duplicate): merge hunks in
-            # order, renumbering so the merged diff stays sign-off-able.
+            # order, renumbering contiguously so the merged diff stays
+            # sign-off-able and no two hunks share an index.
             extra = list(getattr(fd, "hunks", None) or [])
             base = list(getattr(target, "hunks", None) or [])
-            if base and extra:
-                for h in extra:
-                    h.index = base[-1].index + 1
+            if extra:
+                start = (base[-1].index + 1) if base else 0
+                for i, h in enumerate(extra):
+                    h.index = start + i
                 target.hunks = base + extra
             target.clauses = tuple(dict.fromkeys(
                 (*getattr(target, "clauses", ()),
                  *getattr(fd, "clauses", ()))))
             target.added += int(getattr(fd, "added", 0) or 0)
             target.removed += int(getattr(fd, "removed", 0) or 0)
+            # Preserve a meaningful `after_text`: the first diff with real
+            # content wins, so a canonical duplicate can never blank the
+            # merged diff's write target.
+            if not target.after_text and fd.after_text:
+                target.after_text = fd.after_text
             continue
         by_key[key] = len(out)
         out.append(fd)
@@ -2122,8 +2245,23 @@ def run(page: str, nonce: str, writer, port: int = 0, open_browser: bool = True,
         srv.outcome = ("timeout", "Review window timed out; nothing was written.")
         url = f"http://127.0.0.1:{srv.server_address[1]}/"
 
+        def _discard() -> None:
+            """Invoke the discard callback once, best-effort.
+
+            Post-write flows (`pedacito new --review`) stage files on disk
+            before the review; `on_discard` reverts them so a cancelled or
+            timed-out review never leaves unapproved files behind while
+            claiming nothing was written (WP-9103.6)."""
+            cb = getattr(srv, "on_discard", None)
+            if callable(cb):
+                try:
+                    cb()
+                except Exception:
+                    pass
+
         def _shutdown_review_server() -> None:
             """Release the loopback server; unblock a waiting review first."""
+            discard = False
             try:
                 with srv.lock:
                     if not srv.done.is_set():
@@ -2131,8 +2269,11 @@ def run(page: str, nonce: str, writer, port: int = 0, open_browser: bool = True,
                             "cancelled",
                             "Session cancelled; nothing was written.")
                         srv.done.set()
+                        discard = True
             except Exception:
                 pass
+            if discard:
+                _discard()
             try:
                 srv.shutdown()
             except Exception:
@@ -2160,7 +2301,23 @@ def run(page: str, nonce: str, writer, port: int = 0, open_browser: bool = True,
         try:
             srv.done.wait(timeout)
         except KeyboardInterrupt:
-            srv.outcome = ("cancelled", "Interrupted; nothing was written.")
+            discard = False
+            with srv.lock:
+                if not srv.done.is_set():
+                    srv.outcome = ("cancelled", "Interrupted; nothing was written.")
+                    srv.done.set()
+                    discard = True
+            if discard:
+                _discard()
+        else:
+            discard = False
+            with srv.lock:
+                if not srv.done.is_set():
+                    # Timed out: nothing was approved, so discard any files the
+                    # post-write flow staged before the review (WP-9103.6).
+                    discard = True
+            if discard:
+                _discard()
         return srv.outcome
     finally:
         if resource_id is not None and registry is not None:

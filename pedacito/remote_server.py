@@ -35,8 +35,10 @@ from __future__ import annotations
 import hmac
 import hashlib
 import ipaddress
+import json
 import secrets
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -54,6 +56,7 @@ __all__ = [
     "PAIRING_CODE_TTL_S",
     "DEFAULT_TOKEN_TTL_S",
     "MAX_TOKEN_TTL_S",
+    "PAIRING_COOKIE_NAME",
     "RateLimiter",
     "RemoteTokenStore",
     "PairingManager",
@@ -62,6 +65,7 @@ __all__ = [
     "RemoteServerError",
     "is_loopback_host",
     "validate_bind",
+    "reachable_bind_host",
     "build_tls_context",
     "install_routes",
     "run_remote",
@@ -71,6 +75,11 @@ PAIRING_CODE_LENGTH = 8
 PAIRING_CODE_TTL_S = 300.0
 DEFAULT_TOKEN_TTL_S = 3600
 MAX_TOKEN_TTL_S = 86400
+
+# The HttpOnly cookie a browser carries on EventSource (`/events`) and iframe
+# (`/preview/...`) requests after pairing -- those clients cannot set the
+# `Authorization` header, so the pairing session rides a cookie instead (W046).
+PAIRING_COOKIE_NAME = "pedacito_pair"
 
 PAIRING_RATE_CAPACITY = 5
 PAIRING_RATE_WINDOW_S = 300.0
@@ -82,6 +91,16 @@ _PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 _ALLOWED_DECISIONS = ("allow", "allow_once", "allow_run", "allow_session",
                       "allow_always", "allow_project", "deny")
+
+# Clear re-pair instructions for a rejected one-time pairing code (W048). The
+# code itself is never echoed back, so it cannot leak into logs or shell caches.
+_PAIR_REJECT_DETAIL = {
+    "expired": ("that pairing code has expired — request a fresh pairing code "
+                "and try again"),
+    "consumed": ("that pairing code was already used (codes are single-use) — "
+                 "request a fresh pairing code and try again"),
+    "invalid": "invalid pairing code — check the code and try again",
+}
 
 
 class RemoteServerError(RuntimeError):
@@ -128,6 +147,32 @@ def validate_bind(host: str, *, allow_remote: bool = False,
     if not tls_ready and insecure_lan_http:
         return True, ("insecure LAN HTTP: traffic is unencrypted")
     return True, ""
+
+
+def reachable_bind_host(bound_host: str) -> str:
+    """The host to advertise for a wildcard bind (``0.0.0.0`` / ``::``).
+
+    Advertising ``127.0.0.1`` for a ``--host 0.0.0.0`` bind is misleading: the
+    loopback address is reachable from no other device. Resolve a non-loopback
+    interface address instead (offline-safe: hostname + ``getaddrinfo``), and
+    fall back to the literal wildcard when none is found. A concrete bind
+    address is returned unchanged.
+    """
+    bound = str(bound_host or "").strip()
+    if bound not in ("0.0.0.0", "::", ""):
+        return bound
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            addr = info[4][0]
+            try:
+                if not ipaddress.ip_address(addr).is_loopback:
+                    return addr
+            except ValueError:
+                continue
+    except OSError:
+        pass
+    return bound or "0.0.0.0"
 
 
 # -----------------------------------------------------------------------------
@@ -311,6 +356,8 @@ class PairingManager:
         self._token_ttl_s = int(token_ttl_s)
         self._code: str | None = None
         self._code_expires = 0.0
+        self._consumed_code: str | None = None
+        self._consumed_expires = 0.0
         self._lock = threading.Lock()
 
     def issue_code(self) -> str:
@@ -336,8 +383,26 @@ class PairingManager:
                 and hmac.compare_digest(self._code, supplied)
             )
             if ok:
+                self._consumed_code = self._code
+                self._consumed_expires = self._code_expires
                 self._code = None          # single-use: consumed
         return ok
+
+    def code_status(self, code: str) -> str:
+        """Why a supplied code is not usable: ``"valid"``, ``"expired"``,
+        ``"consumed"`` (already used once) or ``"invalid"``."""
+        supplied = str(code or "").upper()
+        with self._lock:
+            if self._code is not None:
+                if time.time() > self._code_expires:
+                    return "expired"
+                if hmac.compare_digest(self._code, supplied):
+                    return "valid"
+                return "invalid"
+            if (self._consumed_code is not None
+                    and hmac.compare_digest(self._consumed_code, supplied)):
+                return "consumed"
+            return "invalid"
 
     def pair(self, code: str) -> dict | None:
         if not self.verify_code(code):
@@ -362,7 +427,8 @@ class RemoteManager:
     def __init__(self, *, token_ttl_s: int = DEFAULT_TOKEN_TTL_S,
                  read_only: bool = True,
                  token_store: RemoteTokenStore | None = None,
-                 pairing: PairingManager | None = None) -> None:
+                 pairing: PairingManager | None = None,
+                 secure: bool = False) -> None:
         self.token_store = token_store or RemoteTokenStore(
             default_ttl_s=token_ttl_s)
         self.pairing = pairing or PairingManager(
@@ -372,6 +438,7 @@ class RemoteManager:
         self.api_limiter = RateLimiter(
             API_RATE_CAPACITY, API_RATE_CAPACITY / API_RATE_WINDOW_S)
         self.read_only = bool(read_only)
+        self.secure = bool(secure)
         self.relay: Any = None            # channels.PermissionRelay, if configured
         self._local = threading.local()   # per-request validated token
 
@@ -387,11 +454,37 @@ class RemoteManager:
             return auth[7:].strip()
         return ""
 
+    def _cookie_token(self, handler) -> str:
+        """The pairing-session token from the ``pedacito_pair`` cookie, if any."""
+        cookie = handler.headers.get("Cookie") or ""
+        for item in cookie.split(";"):
+            name, sep, value = item.strip().partition("=")
+            if sep and name == PAIRING_COOKIE_NAME:
+                return value
+        return ""
+
+    def _pair_cookie(self, token: str) -> str:
+        """The ``Set-Cookie`` value minted alongside a successful pairing: the
+        signed bearer token over an HttpOnly, SameSite=Strict cookie (Secure on
+        TLS) so EventSource and the preview iframe can authenticate (W046)."""
+        parts = [f"{PAIRING_COOKIE_NAME}={token}", "HttpOnly", "Path=/",
+                 "SameSite=Strict"]
+        if self.secure:
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def take_cookie(self) -> str:
+        """Return and clear the pairing cookie pending on this request thread."""
+        cookie = getattr(self._local, "set_cookie", "")
+        self._local.set_cookie = ""
+        return cookie
+
     def guard(self, handler, method: str) -> tuple[int, dict] | None:
         """The remote request gate. ``None`` = allowed (continue dispatch)."""
         path = urlparse(handler.path).path
         ip = _client_ip(handler)
         self._local.token = ""
+        self._local.set_cookie = ""
         if path == "/api/remote/pair":
             if not self.pair_limiter.allow(ip):
                 return 429, {"ok": False, "detail": "too many pairing attempts"}
@@ -405,6 +498,10 @@ class RemoteManager:
         if not self.api_limiter.allow(ip):
             return 429, {"ok": False, "detail": "rate limit exceeded"}
         token = self._bearer(handler)
+        if not token:
+            # EventSource and the preview iframe cannot set headers; they carry
+            # the pairing-session cookie instead (W046).
+            token = self._cookie_token(handler)
         if not token or not self.token_store.validate(token):
             return 401, {"ok": False, "detail": "authorization required"}
         self._local.token = token
@@ -426,7 +523,13 @@ class RemoteManager:
             return 400, {"ok": False, "detail": "a pairing code is required"}
         issued = self.pairing.pair(code)
         if issued is None:
-            return 403, {"ok": False, "detail": "invalid or expired pairing code"}
+            # W048: reject expired / reused one-time codes with clear re-pair
+            # instructions (never echo the code back into shell or logs).
+            status = self.pairing.code_status(code)
+            detail = _PAIR_REJECT_DETAIL.get(status, _PAIR_REJECT_DETAIL["invalid"])
+            return 403, {"ok": False, "detail": detail, "re_pair": True,
+                         "reason": status}
+        self._local.set_cookie = self._pair_cookie(issued["token"])
         return 200, {"ok": True,
                      "token": issued["token"],
                      "csrf": issued["csrf"],
@@ -505,6 +608,117 @@ class RemoteHandler:
 
             def _pre_dispatch_guard(self, method: str):
                 return manager.guard(self, method)
+
+            def _json(self, code, obj):
+                # Attach the HttpOnly pairing cookie (W046) when a pairing just
+                # succeeded; the base _json path cannot add response headers.
+                cookie = manager.take_cookie()
+                if cookie:
+                    body = json.dumps(obj, default=str).encode()
+                    try:
+                        self.send_response(code)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("X-Frame-Options", "DENY")
+                        self.send_header("Content-Security-Policy",
+                                         server_mod.CSP)
+                        self.send_header("Set-Cookie", cookie)
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except (BrokenPipeError, ConnectionAbortedError,
+                            ConnectionResetError):
+                        return
+                    return
+                super()._json(code, obj)
+
+            def _events(self, query):
+                """Server-Sent Events with the remote gate re-checked on every
+                wake: a revoked/expired token terminates the open stream before
+                any further private event is delivered (W047)."""
+                token = (getattr(manager._local, "token", "")
+                         or manager._bearer(self)
+                         or manager._cookie_token(self))
+                session_id = str((query.get("session_id") or [""])[0] or "").strip()
+                if session_id:
+                    target = server_mod.REGISTRY.get(session_id, create=False)
+                    if target is None:
+                        self._json(404, {"ok": False,
+                                         "detail": f"unknown session {session_id!r}"})
+                        return
+                    bus = target.bus
+                else:
+                    bus = server_mod.STATE.bus
+                try:
+                    last = int(self.headers.get("Last-Event-ID")
+                               or query.get("since", ["0"])[0])
+                except ValueError:
+                    last = 0
+                self.close_connection = True
+
+                def _revoked() -> bool:
+                    return bool(token) and not manager.token_store.validate(token)
+
+                auth_event = (b"event: auth\ndata: "
+                              b"{\"detail\":\"device revoked or expired: "
+                              b"re-pair required\"}\n\n")
+                try:
+                    self._headers(200, "text/event-stream", None)
+                    self.wfile.write(b"retry: 1500\n\n")
+                    self.wfile.flush()
+                    while not bus.closed:
+                        if _revoked():
+                            self.wfile.write(auth_event)
+                            self.wfile.flush()
+                            return
+                        # Wait up to the keepalive interval for events, but
+                        # wake promptly when a token is revoked so an idle open
+                        # stream terminates within a fraction of a second
+                        # instead of blocking out the full 15s (W047). Each
+                        # 0.05s slice re-checks revocation before emitting
+                        # anything, and a closed bus returns immediately instead
+                        # of spinning on `bus.wait()` returning `([], False)`.
+                        events: list = []
+                        resync = False
+                        idle_deadline = time.monotonic() + 15.0
+                        while True:
+                            if getattr(bus, "closed", False):
+                                return
+                            events, resync = bus.wait(last, 0.05)
+                            if getattr(bus, "closed", False):
+                                return
+                            if events or resync:
+                                break
+                            if _revoked():
+                                break
+                            if time.monotonic() >= idle_deadline:
+                                break
+                        if resync:
+                            self.wfile.write(b"event: resync\ndata: {}\n\n")
+                            self.wfile.flush()
+                            return
+                        # Check revocation BEFORE emitting keepalive or any
+                        # event: a revocation during the wait must terminate the
+                        # stream and must not leak the events just produced.
+                        if _revoked():
+                            self.wfile.write(auth_event)
+                            self.wfile.flush()
+                            return
+                        if not events:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                            continue
+                        chunk = []
+                        for e in events:
+                            last = e["seq"]
+                            chunk.append(f"id: {e['seq']}\nevent: {e['type']}\n"
+                                         f"data: {json.dumps(e, default=str)}\n\n")
+                        self.wfile.write("".join(chunk).encode())
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionAbortedError,
+                        ConnectionResetError, OSError, ValueError):
+                    return
 
         return _RemoteHandler
 
@@ -595,7 +809,8 @@ def run_remote(*, host: str = "127.0.0.1", port: int = 0,
         if tls else None
 
     manager = RemoteManager(token_ttl_s=token_ttl_s,
-                            read_only=read_only and not remote_write)
+                            read_only=read_only and not remote_write,
+                            secure=bool(ctx))
     # Wire the permission relay when channels are configured (trust-gated).
     try:
         cfg = server_mod._how_config()
@@ -614,7 +829,7 @@ def run_remote(*, host: str = "127.0.0.1", port: int = 0,
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     bound_host, bound_port = srv.server_address[:2]
     scheme = "https" if ctx is not None else "http"
-    display_host = "127.0.0.1" if bound_host == "0.0.0.0" else bound_host
+    display_host = reachable_bind_host(bound_host)
 
     code = manager.pairing.issue_code()
     pairing_url = f"{scheme}://{display_host}:{bound_port}/?pair={code}"

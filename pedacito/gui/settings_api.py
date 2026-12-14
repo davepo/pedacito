@@ -7,6 +7,7 @@ server probe used by "test connection".
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import threading
@@ -33,6 +34,31 @@ SECRET_MASK_KEYS = settings.SECRET_KEYS
 _CONFIG_WRITE_LOCK = threading.Lock()
 
 
+class RawConfigConflictError(Exception):
+    """Raised when a raw TOML save targets a stale file revision (W091)."""
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        expected_revision: str,
+        current_revision: str,
+        current_text: str,
+        submitted_text: str,
+    ) -> None:
+        super().__init__(detail)
+        self.expected_revision = expected_revision
+        self.current_revision = current_revision
+        self.current_text = current_text
+        self.submitted_text = submitted_text
+
+
+def _config_revision(text: str, exists: bool) -> str:
+    """Stable revision token over the exact on-disk TOML contents."""
+    prefix = "1:" if exists else "0:"
+    return hashlib.sha256((prefix + (text or "")).encode("utf-8")).hexdigest()
+
+
 def config_path(which: str) -> Path:
     """The file an edit targets: the user config or the open project's."""
     if which == "user":
@@ -54,6 +80,25 @@ def _read_text(path: Path) -> str:
         return ""
 
 
+def _harden_user_paths() -> None:
+    """Enforce the shared-machine permission floor (W071): ``0o700`` on the
+    user config dir and state dir, ``0o600`` on ``config.toml`` and its
+    ``.bak``. Never downgrades a more restrictive mode, and is a harmless
+    no-op where ``os.chmod`` has no POSIX modes (Windows)."""
+    for directory in (USER_CONFIG.parent, config_mod.USER_STATE_DIR):
+        try:
+            if directory.exists():
+                os.chmod(directory, 0o700)
+        except OSError:
+            pass
+    for path in (USER_CONFIG, Path(str(USER_CONFIG) + ".bak")):
+        try:
+            if path.exists():
+                os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
 def write_config(path: Path, text: str) -> None:
     """Validate, back up the old file as `<name>.bak`, and write atomically."""
     if text.startswith(fileio.BOM):
@@ -67,6 +112,8 @@ def write_config(path: Path, text: str) -> None:
             except OSError:
                 pass
         fileio.write_bytes(path, text.encode("utf-8"))
+        if path.resolve() == USER_CONFIG.resolve():
+            _harden_user_paths()
 
 
 def _mask(body: dict) -> dict:
@@ -86,8 +133,10 @@ def file_info(which: str) -> dict:
     except ConfigError as e:
         return {"which": which, "available": False, "error": str(e)}
     text = _read_text(path)
+    exists = path.exists()
     info = {"which": which, "available": True, "path": str(path),
-            "exists": path.exists(), "text": settings.redact_secrets(text),
+            "exists": exists, "text": settings.redact_secrets(text),
+            "revision": _config_revision(text, exists),
             "profiles": {}, "settings": {}, "error": ""}
     if text.strip():
         try:
@@ -440,18 +489,54 @@ def rename_profile(which: str, old_name: str, new_name: str) -> dict:
     return out
 
 
-def save_raw(which: str, text: str) -> dict:
+def save_raw(
+    which: str,
+    text: str,
+    expected_revision: str | None = None,
+    force: bool = False,
+) -> dict:
     """Save the raw editor's text. The view ships secrets masked as
     `***REDACTED***`; a save that still carries the sentinel restores the
     stored key (like the profile form's empty secret field), so editing any
-    other line never wipes -- or leaks -- the API key."""
+    other line never wipes -- or leaks -- the API key.
+
+    When ``expected_revision`` is provided (and ``force`` is False), the
+    revision is verified under ``_CONFIG_WRITE_LOCK`` BEFORE restoring
+    secrets; a stale write raises :class:`RawConfigConflictError` with a
+    redacted comparison and leaves the file untouched (W091)."""
     path = config_path(which)
-    text = settings.restore_secrets(text, _read_text(path))
-    write_config(path, text)
+    if text.startswith(fileio.BOM):
+        text = text[1:]
+    with _CONFIG_WRITE_LOCK:
+        current_raw = _read_text(path)
+        current_rev = _config_revision(current_raw, path.exists())
+        if expected_revision is not None and not force:
+            if str(expected_revision) != current_rev:
+                raise RawConfigConflictError(
+                    "The config file changed since you loaded it. Review the "
+                    "current file vs. your unsaved edits before overwriting.",
+                    expected_revision=str(expected_revision),
+                    current_revision=current_rev,
+                    current_text=settings.redact_secrets(current_raw),
+                    submitted_text=settings.redact_secrets(text),
+                )
+        restored = settings.restore_secrets(text, current_raw)
+        settings.validate_text(restored, str(path))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            try:
+                Path(str(path) + ".bak").write_bytes(path.read_bytes())
+            except OSError:
+                pass
+        fileio.write_bytes(path, restored.encode("utf-8"))
+        if path.resolve() == USER_CONFIG.resolve():
+            _harden_user_paths()
     with STATE.lock:
         STATE._user_cfg_stamp = None
         STATE._user_raw_prefs = None
         STATE._global_cfg_stamp = None
+        STATE._global_cfg = None
+        STATE._user_cfg = None
     return payload()
 
 
@@ -465,18 +550,74 @@ def create_user_config(base_url: str, model: str, vram_gb) -> dict:
     except (TypeError, ValueError):
         raise ConfigError("vram_gb must be a whole number of gigabytes.")
     write_config(USER_CONFIG, settings.new_user_config(base_url, model, vram))
+    with STATE.lock:
+        STATE._user_cfg_stamp = None
+        STATE._user_raw_prefs = None
+        STATE._global_cfg_stamp = None
+        STATE._global_cfg = None
+        STATE._user_cfg = None
     return payload()
 
 
-def create_hosted_config(base_url: str, model: str, provider: str,
-                         api_key_env: str = "", api_key_ref: str = "") -> dict:
-    """GUI first-run Hosted Provider onboarding (GUI-01): write a hosted
-    ``[profiles.default]`` WITHOUT ``vram_gb``, pointing at ``api_key_env`` or
-    a named credential slot. A plaintext key is never written."""
+def create_hosted_config(
+    base_url: str,
+    model: str,
+    provider: str,
+    api_key_env: str = "",
+    api_key_ref: str = "",
+    *,
+    api_key: str = "",
+    preset_id: str = "",
+    credential_id: str = "",
+    verify: bool = False,
+) -> dict:
+    """GUI first-run Hosted Provider onboarding (GUI-01 / N2): atomically
+    verify (when requested), stage a named credential slot in the OS keyring
+    if ``api_key`` is supplied, and write ``USER_CONFIG`` with a hosted
+    ``[profiles.default]`` WITHOUT ``vram_gb``. A plaintext key is never written
+    to ``config.toml``, and any failure rolls back this attempt's staged
+    credential and leaves no blocking ``config.toml``."""
+    from .. import secrets_store
+
     if USER_CONFIG.exists():
         raise ConfigError(f"{USER_CONFIG} already exists.")
+    base_url = str(base_url or "").strip()
+    model = str(model or "").strip()
+    provider = str(provider or "").strip()
+    api_key_env = str(api_key_env or "").strip()
+    api_key_ref = str(api_key_ref or "").strip()
+    api_key = str(api_key or "").strip()
+    preset_id = str(preset_id or "").strip().lower()
     if not base_url or not model:
         raise ConfigError("Give the provider base URL and the model name.")
+    if _url_origin(base_url) is None:
+        raise ConfigError("Provider base URL must use http or https.")
+
+    cred_id = ""
+    if api_key:
+        cred_id = str(credential_id or "").strip() or (
+            f"{preset_id or provider or 'custom'}:first_run"
+        )
+        if not _CREDENTIAL_ID_RE.fullmatch(cred_id) \
+                or ".." in cred_id or "/" in cred_id or "\\" in cred_id:
+            raise ConfigError(
+                "credential id must use letters, digits, '.', '_', ':', '+', "
+                "'-' (max 128 characters)")
+        api_key_ref = cred_id
+        api_key_env = ""
+
+    if verify:
+        probe = probe_provider({
+            "preset_id": preset_id or "custom",
+            "base_url": base_url,
+            "api_key": api_key,
+            "api_key_env": api_key_env,
+            "file": "user",
+        })
+        if not probe.get("ok"):
+            raise ConfigError(
+                str(probe.get("error") or "the provider rejected the key"))
+
     sample = (
         '[profiles.default]\n'
         '# The fallback profile. Replace these with your server and model.\n'
@@ -501,7 +642,49 @@ def create_hosted_config(base_url: str, model: str, provider: str,
         text = text.replace('# default_profile = ""', 'default_profile = "default"', 1)
     else:
         text = "\n".join(lines) + "\n"
-    write_config(USER_CONFIG, text)
+
+    if api_key:
+        spec = {
+            "provider": provider or preset_id or "custom",
+            "label": "First-run hosted key",
+            "billing_mode": "payg",
+            "api_key_keyring": secrets_store.credential_keyring_account(cred_id),
+        }
+        text = config_editor._set_table_values(text, ("credentials", cred_id), spec)
+        settings.validate_text(text, str(USER_CONFIG))
+        try:
+            account = secrets_store.store_named_credential(cred_id, api_key)
+        except secrets_store.SecretStoreError as exc:
+            raise ConfigError(
+                f"Could not store the key in the OS keyring: {exc}. Install "
+                "`pedacito[keyring]` or use an environment variable instead."
+            ) from exc
+        if account != spec["api_key_keyring"]:
+            spec["api_key_keyring"] = account
+            text = config_editor._set_table_values(
+                text, ("credentials", cred_id), spec)
+        try:
+            write_config(USER_CONFIG, text)
+        except Exception:
+            try:
+                secrets_store.delete_named_credential(cred_id)
+            except Exception:
+                pass
+            try:
+                if USER_CONFIG.exists():
+                    USER_CONFIG.unlink()
+            except OSError:
+                pass
+            raise
+    else:
+        write_config(USER_CONFIG, text)
+
+    with STATE.lock:
+        STATE._user_cfg_stamp = None
+        STATE._user_raw_prefs = None
+        STATE._global_cfg_stamp = None
+        STATE._global_cfg = None
+        STATE._user_cfg = None
     return payload()
 
 
@@ -1205,11 +1388,12 @@ def test_mcp_server(body: dict) -> dict:
     from .. import mcp
     body = body or {}
     name = str(body.get("name") or "").strip() or "test"
+    stored = _stored_mcp_spec(name)
     if body.get("command") or body.get("url") or body.get("transport"):
         env = body.get("env") or {}
         if isinstance(env, dict) and any(
                 v == config_editor.REDACTED_SECRET for v in env.values()):
-            stored_env = _stored_mcp_spec(name).get("env") or {}
+            stored_env = stored.get("env") or {}
             env = _restore_mcp_env(env, stored_env) or {}
         raw = {"command": body.get("command"),
                "args": body.get("args") or [],
@@ -1217,11 +1401,21 @@ def test_mcp_server(body: dict) -> dict:
                "env": env,
                "enabled": bool(body.get("enabled", True)),
                "trusted": bool(body.get("trusted", False))}
+        # W076: an OAuth server's "Test" must authenticate exactly like the
+        # real connection. Prefer an explicit `oauth` from the dialog, then
+        # inherit the saved server's `oauth` (the GUI payload omits it).
+        oauth = body.get("oauth")
+        if not isinstance(oauth, dict) or not oauth:
+            oauth = stored.get("oauth") if isinstance(stored, dict) else None
+        if isinstance(oauth, dict) and oauth:
+            raw["oauth"] = oauth
     else:
-        raw = _stored_mcp_spec(name)
+        raw = stored
         if not raw:
             raise ConfigError(f"no MCP server named '{name}'")
-    return mcp.probe_named_server(name, raw, budget=5.0)
+    with STATE.lock:
+        cfg = STATE.cfg
+    return mcp.probe_named_server(name, raw, budget=5.0, cfg=cfg)
 
 
 def _curated_mcp_recipes() -> dict[str, dict]:
@@ -1512,30 +1706,12 @@ def autotune(answers: dict, apply: bool = False) -> dict:
 # --- immediate STATE config reload --------------------------------------------
 
 def reload_state_config(profile: str | None = None) -> dict:
-    """Re-read the config files into STATE so /api/state and /api/settings
-    show the change at once (the profile dropdown included), without waiting
-    for a project re-open job. Returns the fresh settings payload.
-
-    `profile` forces the profile selection after the reload (the rename
-    endpoint passes it when the renamed profile was the explicitly chosen
-    one); None keeps the files' own selection and clears any stale request."""
-    from ..agent import Agent
-    from ..llm import LLMClient
-    with STATE.lock:
-        root = STATE.root
-    try:
-        cfg = config_mod.load(root=root, profile=profile,
-                              require_hardware=False, warn_budgets=False,
-                              upgrade_user_config=False)
-    except ConfigError:
-        cfg = None
-    with STATE.lock:
-        STATE.cfg = cfg
-        STATE.client = LLMClient(cfg) if cfg is not None else None
-        STATE.agent = (Agent(STATE.idx, STATE.client, cfg)
-                       if cfg is not None and STATE.idx is not None else None)
-        STATE.profile_request = profile or ""
-        STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
+    """Re-read the config files into STATE in place so /api/state and
+    /api/settings show the change at once (the profile dropdown included),
+    without spawning a project job, refreshing the index, or wiping
+    STATE.review / STATE.plan_path."""
+    from . import jobs
+    jobs.reload_config_in_place(profile=profile, preserve_profile_request=False)
     return payload()
 
 

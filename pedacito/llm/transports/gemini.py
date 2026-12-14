@@ -86,6 +86,7 @@ class _GeminiTransportMixin:
                 self.stats["calls"] += 1
         prompt_est = estimate_messages(msgs, self.estimate_tokens)
         t0 = self._begin_native_call(stream, prompt_est)
+        self.stream_tokens_committed = False
         auth_hint = (
             "Google Gemini rejected the credentials\n"
             "  - Set your key via GEMINI_API_KEY (or api_key_env), or api_key / "
@@ -99,7 +100,7 @@ class _GeminiTransportMixin:
                 with self._active_response_lock:
                     self._active_response = r
                 if self._response_is_sse(r):
-                    return self._run_native_stream(
+                    return self._run_native_stream_resilient(
                         r,
                         parse_stream_fn=transport_gemini.parse_sse_stream,
                         stream_cancelled_cls=transport_gemini.StreamCancelled,
@@ -108,7 +109,8 @@ class _GeminiTransportMixin:
                             d, native=native, prompt_est=prompt_est, t0=t0),
                         native=native, prompt_est=prompt_est, t0=t0,
                         external_cancel=external_cancel, on_stream=on_stream,
-                        provider_name="Gemini", reasoning_transport="gemini")
+                        provider_name="Gemini", stream=False,
+                        reasoning_transport="gemini")
                 data = r.json()
             finally:
                 with self._active_response_lock:
@@ -121,7 +123,7 @@ class _GeminiTransportMixin:
         r = self._native_http_post(url, payload, headers, stream=True,
                                    auth_hint=auth_hint,
                                    trip_circuit=trip_circuit)
-        return self._run_native_stream(
+        return self._run_native_stream_resilient(
             r,
             parse_stream_fn=transport_gemini.parse_sse_stream,
             stream_cancelled_cls=transport_gemini.StreamCancelled,
@@ -130,7 +132,8 @@ class _GeminiTransportMixin:
                 d, native=native, prompt_est=prompt_est, t0=t0),
             native=native, prompt_est=prompt_est, t0=t0,
             external_cancel=external_cancel, on_stream=on_stream,
-            provider_name="Gemini", reasoning_transport="gemini")
+            provider_name="Gemini", stream=True,
+            reasoning_transport="gemini")
 
     def _consume_gemini_data(self, data: dict, *, native: bool,
                              prompt_est: int, t0: float) -> str:

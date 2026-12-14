@@ -5,7 +5,9 @@
  * or the /events stream: those are sensitive and volatile, and must always
  * come from the network.
  */
-const CACHE = 'pedacito-shell-v3';
+const PED_VERSION = '0.9.1';
+const CACHE_PREFIX = 'pedacito-shell-';
+const CACHE = `${CACHE_PREFIX}${PED_VERSION}`;
 const SHELL = [
   '/',
   '/index.html',
@@ -84,7 +86,11 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
+      Promise.all(
+        keys
+          .filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE)
+          .map((k) => caches.delete(k))
+      )
     ).then(() => self.clients.claim())
   );
 });
@@ -107,9 +113,10 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin || url.search) {
     return;
   }
-  // Network-first for HTML navigation so upgrades take effect immediately
-  // without stranding users on stale cached shell markup.
-  if (url.pathname === '/' || url.pathname === '/index.html') {
+  // Network-first for HTML navigation and static JS/CSS so upgrades take
+  // effect immediately without stranding users on stale cached shell assets.
+  const isScriptOrStyle = url.pathname.endsWith('.js') || url.pathname.endsWith('.css');
+  if (url.pathname === '/' || url.pathname === '/index.html' || isScriptOrStyle) {
     event.respondWith(
       fetch(req).then((response) => {
         if (response && response.ok && SHELL.includes(url.pathname)) {
@@ -117,20 +124,22 @@ self.addEventListener('fetch', (event) => {
           caches.open(CACHE).then((cache) => cache.put(req, copy)).catch(() => {});
         }
         return response;
-      }).catch(() => caches.match(req))
+      }).catch(() => caches.open(CACHE).then((cache) => cache.match(req)))
     );
     return;
   }
   event.respondWith(
-    caches.match(req).then((cached) => {
-      if (cached) return cached;
-      return fetch(req).then((response) => {
-        if (response && response.ok && SHELL.includes(url.pathname)) {
-          const copy = response.clone();
-          caches.open(CACHE).then((cache) => cache.put(req, copy)).catch(() => {});
-        }
-        return response;
-      });
-    })
+    caches.open(CACHE).then((cache) =>
+      cache.match(req).then((cached) => {
+        if (cached) return cached;
+        return fetch(req).then((response) => {
+          if (response && response.ok && SHELL.includes(url.pathname)) {
+            const copy = response.clone();
+            cache.put(req, copy).catch(() => {});
+          }
+          return response;
+        });
+      })
+    )
   );
 });

@@ -43,8 +43,11 @@ def test_b29_permission_modal_shortcuts_and_no_double_fire():
     assert "choose('deny')" in src
     # Focus moves off background textarea into the modal
     assert "primaryBtn.focus()" in src
-    # Background composer textarea must NOT block Y/S/P/N/Esc when modal is open
-    assert "target.closest('.modal')" in src
+    # Shortcuts are scoped strictly to the active connected modal, ignore repeat/IME,
+    # and yield when an editable element has focus
+    assert "!permModal.box || !permModal.box.isConnected" in src
+    assert "e.repeat || e.isComposing || e.keyCode === 229" in src
+    assert "t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT'" in src
 
 
 def test_b44_h530_persona_flair_never_overrides_security_or_domain_buttons():

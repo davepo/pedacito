@@ -10,6 +10,67 @@ import { loadRunnerTargets } from './runner_drawer.js';
 import { loadCheckpoints } from './review.js';
 
 const MAX_LIVE_DISPLAY = 32768;
+const FORCE_STOP_DELAY_S = 2;
+
+function isForceStopReady(j, nowSec) {
+  if (!j || !j.cancelled) return false;
+  const cancelledAt = Number(j.cancelled_at || 0);
+  if (!cancelledAt) return true;
+  const now = typeof nowSec === 'number' ? nowSec : (Date.now() / 1000);
+  return (now - cancelledAt) >= FORCE_STOP_DELAY_S;
+}
+
+function useForceStopReady(j) {
+  const [, setStopTick] = useState(0);
+  const ready = isForceStopReady(j);
+  const cancelledAt = j && j.cancelled ? Number(j.cancelled_at || 0) : 0;
+  useEffect(() => {
+    if (!j || !j.cancelled || ready) return undefined;
+    const elapsedMs = cancelledAt > 0 ? Math.max(0, (Date.now() / 1000 - cancelledAt) * 1000) : 0;
+    const waitMs = Math.max(50, Math.ceil(FORCE_STOP_DELAY_S * 1000 - elapsedMs) + 40);
+    const id = setTimeout(() => setStopTick((x) => x + 1), waitMs);
+    return () => clearTimeout(id);
+  }, [j && j.id, j && j.cancelled, cancelledAt, ready]);
+  return ready;
+}
+
+function stopButtonLabel(j, forceReady) {
+  if (!j || !j.cancelled) return PDC.personaLabel('cancel', PDC.t('gui.stop', null, 'Stop'));
+  return forceReady
+    ? PDC.t('gui.force_stop', null, 'Force stop')
+    : PDC.t('gui.stopping', null, 'Stopping\u2026');
+}
+
+function stopButtonTitle(j, forceReady) {
+  if (!j || !j.cancelled) return PDC.picardTitle(PDC.t('gui.stop', null, 'Stop')) || '';
+  return '';
+}
+
+function nonLlmPhaseLabel(kind) {
+  const k = String(kind || '').toLowerCase();
+  const es = PDC.lang === 'es';
+  if (k === 'project') {
+    return PDC.t('gui.live.phase_project', null,
+      es ? 'Abriendo proyecto y actualizando \u00edndice\u2026' : 'Opening project & refreshing index...');
+  }
+  if (k === 'index') {
+    return PDC.t('gui.live.phase_index', null,
+      es ? 'Construyendo \u00edndice estructural\u2026' : 'Building structural index...');
+  }
+  if (k === 'check') {
+    return PDC.t('gui.live.phase_check', null,
+      es ? 'Comprobando servidor del modelo\u2026' : 'Checking model server...');
+  }
+  if (k === 'calibrate') {
+    return PDC.t('gui.live.phase_calibrate', null,
+      es ? 'Calibrando modelo\u2026' : 'Calibrating model...');
+  }
+  if (k === 'benchmark') {
+    return PDC.t('gui.live.phase_benchmark', null,
+      es ? 'Ejecutando benchmark\u2026' : 'Running benchmark...');
+  }
+  return '';
+}
 
 // ---- live stream drawer -----------------------------------------------------
 function LiveStreamDrawer() {
@@ -18,15 +79,20 @@ function LiveStreamDrawer() {
   const [tab, setTab] = useState('reasoning');
   const paneRef = useRef(null);
   const scrollRafRef = useRef(0);
+  const stickRef = useRef(true);
+  const forceStopReady = useForceStopReady(j);
   const reasoning = (j && j.live_reasoning) || '';
   const content = (j && j.live_content) || '';
   const text = tab === 'reasoning' ? reasoning : content;
   useEffect(() => {
-    if (!open || scrollRafRef.current) return;
+    stickRef.current = true;
+  }, [j && j.id, tab]);
+  useEffect(() => {
+    if (!open || scrollRafRef.current || !stickRef.current) return;
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = 0;
       const el = paneRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
+      if (el && stickRef.current) el.scrollTop = el.scrollHeight;
     });
   }, [text, tab, open, j && j.id]);
   useEffect(() => () => {
@@ -36,25 +102,33 @@ function LiveStreamDrawer() {
   if (!j) return null;
   const phase = j.stream_phase || '';
   const stopped = !!j.cancelled;
-  const label = stopped ? 'Stopped by user'
-    : phase === 'reasoning' ? 'Thinking...'
-    : phase === 'content' ? 'Writing code...'
-    : 'Waiting for the model...';
+  const nonLlmLabel = nonLlmPhaseLabel(j.kind);
+  const isNonLlm = !!nonLlmLabel;
+  const label = stopped
+    ? PDC.t('gui.live.stopped', null, PDC.lang === 'es' ? 'Detenido por el usuario' : 'Stopped by user')
+    : phase === 'reasoning' ? PDC.t('gui.live.thinking', null, PDC.lang === 'es' ? 'Pensando\u2026' : 'Thinking...')
+    : phase === 'content' ? PDC.t('gui.live.writing', null, PDC.lang === 'es' ? 'Escribiendo c\u00f3digo\u2026' : 'Writing code...')
+    : (nonLlmLabel || PDC.t('gui.live.waiting', null, PDC.lang === 'es' ? 'Esperando al modelo\u2026' : 'Waiting for the model...'));
   const tokens = Number(j.live_tokens || 0);
   const speed = Number(j.live_tok_per_sec || 0);
+  const showStats = !isNonLlm || tokens > 0 || speed > 0;
+  const stopLabel = stopButtonLabel(j, forceStopReady);
+  const stopTitle = stopButtonTitle(j, forceStopReady);
   return html`
     <div class=${'live-drawer' + (open ? ' open' : '') + (stopped ? ' stopped' : '')}
          id="liveStreamDrawer">
       <div class="live-head">
         <button class="live-toggle" title=${open ? 'collapse live stream' : 'expand live stream'}
                 onClick=${() => setOpen(!open)}>${open ? '\u25BE' : '\u25B8'}</button>
-        <span class=${'live-phase ' + (stopped ? 'stopped' : phase || 'waiting')}>
+        <span class=${'live-phase ' + (stopped ? 'stopped' : (phase || (isNonLlm ? 'non-llm' : 'waiting')))}>
           <i class="live-dot"></i>${label}</span>
-        <span class="live-stat"><b>${PDC.fmtInt(tokens)}</b> tok</span>
-        <span class="live-stat"><b>${speed.toFixed(1)}</b> tok/s</span>
+        ${showStats ? html`<span class="live-stat"><b>${PDC.fmtInt(tokens)}</b> tok</span>` : null}
+        ${showStats ? html`<span class="live-stat"><b>${speed.toFixed(1)}</b> tok/s</span>` : null}
         <span class="grow"></span>
-        ${stopped ? null : html`<button class="ghost small live-stop"
-          onClick=${() => stop()}>Stop</button>`}
+        <button id="liveStopBtn" class=${'ghost small live-stop' + (forceStopReady ? ' danger' : '')}
+                title=${stopTitle || null}
+                disabled=${!!(stopped && !forceStopReady)}
+                onClick=${() => stop(forceStopReady)}>${stopLabel}</button>
       </div>
       ${open ? html`
         <div class="live-tabs">
@@ -62,12 +136,18 @@ function LiveStreamDrawer() {
                   onClick=${() => setTab('reasoning')}>Reasoning ${'<think>'}</button>
           <button class=${'live-tab' + (tab === 'content' ? ' on' : '')}
                   onClick=${() => setTab('content')}>Live Output</button>
-          <span class="muted small-text grow">${stopped ? 'Stopped by user' : 'auto-scrolling'}</span>
+          <span class="muted small-text grow">${stopped ? label : (stickRef.current ? 'auto-scrolling' : 'paused')}</span>
         </div>
         <pre class=${'live-pane ' + (tab === 'reasoning' ? 'reason-text' : 'output-text')}
-             ref=${paneRef}>${text || (tab === 'reasoning'
-               ? 'No reasoning yet. Models that expose hidden thinking stream it here.'
-               : 'Output starts as the model writes.')}</pre>` : null}
+             ref=${paneRef}
+             onScroll=${(e) => {
+               const el = e.currentTarget;
+               stickRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) < 40;
+             }}>${text || (isNonLlm
+               ? (j.title || nonLlmLabel)
+               : (tab === 'reasoning'
+                 ? 'No reasoning yet. Models that expose hidden thinking stream it here.'
+                 : 'Output starts as the model writes.'))}</pre>` : null}
     </div>`;
 }
 
@@ -105,10 +185,25 @@ function startRun(payload, path) {
     throw e;
   });
 }
-function stop() {
-  const j = S.status.job;
-  if (j && !j.cancelled) { j.cancelled = true; emit(); }
-  PDC.api('/api/stop', {}).then(refreshState);
+function stop(force) {
+  const j = S.status && S.status.job;
+  const nowSec = Date.now() / 1000;
+  const forceReady = isForceStopReady(j, nowSec);
+  const shouldForce = force === true || (force !== false && forceReady);
+  if (j && !j.cancelled) {
+    j.cancelled = true;
+    j.cancelled_at = nowSec;
+    j._localCancelledAt = Date.now();
+    emit();
+  }
+  const payload = shouldForce ? { force: true } : {};
+  return PDC.api('/api/stop', payload).then((res) => {
+    refreshState();
+    return res;
+  }, () => {
+    refreshState();
+    return { ok: false };
+  });
 }
 
 // ---- snapshot + SSE stream --------------------------------------------------
@@ -168,8 +263,103 @@ function reconcileMessages(incoming) {
   S.msgTick++;
 }
 
+const TAB_SCOPED_GET_PREFIXES = [
+  '/api/review', '/api/plan', '/api/prompt/report',
+  '/api/runner/targets', '/api/checkpoints',
+  '/api/files', '/api/backups', '/api/preview',
+];
+function isTabScopedGet(path, body, method) {
+  const m = String(method || (body === undefined ? 'GET' : 'POST')).toUpperCase();
+  if (m !== 'GET') return false;
+  const p = String(path || '');
+  return TAB_SCOPED_GET_PREFIXES.some((prefix) => (
+    p === prefix || p.startsWith(prefix + '?') || p.startsWith(prefix + '/')
+  ));
+}
+function installTabEpochApiGuard() {
+  if (typeof PDC === 'undefined' || typeof PDC.api !== 'function' || PDC.api._epochStamped) return;
+  const rawApi = PDC.api;
+  const wrapped = function epochStampedApi(path, body, method) {
+    if (!isTabScopedGet(path, body, method)) return rawApi(path, body, method);
+    const epoch = RT.sessionEpoch;
+    const sid = S.activeSessionId || RT.GUI_DEFAULT_SESSION;
+    const stale = () => (epoch !== RT.sessionEpoch || sid !== (S.activeSessionId || RT.GUI_DEFAULT_SESSION));
+    return rawApi(path, body, method).then(
+      (res) => (stale() ? new Promise(() => {}) : res),
+      (err) => (stale() ? new Promise(() => {}) : Promise.reject(err))
+    );
+  };
+  wrapped._epochStamped = true;
+  PDC.api = wrapped;
+}
+
+const MAX_BACKOFF_MS = 30000;
+let snapshotRetryAttempt = 0;
+let snapshotRetryTimer = 0;
+let sseReconnectAttempt = 0;
+let sseReconnectTimer = 0;
+let sseHealthInstalled = false;
+
+function backoffDelayMs(attempt) {
+  return Math.min(MAX_BACKOFF_MS, 500 * Math.pow(2, Math.min(6, attempt)));
+}
+
+function scheduleSnapshotRetry(epoch, sid) {
+  if (snapshotRetryTimer) clearTimeout(snapshotRetryTimer);
+  const delay = backoffDelayMs(snapshotRetryAttempt++);
+  snapshotRetryTimer = setTimeout(() => {
+    snapshotRetryTimer = 0;
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    loadSnapshot();
+  }, delay);
+}
+
+function scheduleSseReconnect(epoch, sid) {
+  if (sseReconnectTimer) return;
+  const delay = backoffDelayMs(sseReconnectAttempt++);
+  sseReconnectTimer = setTimeout(() => {
+    sseReconnectTimer = 0;
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    loadSnapshot();
+  }, delay);
+}
+
+function ensureSseHealthCheck(forceOnLost) {
+  if (typeof document !== 'undefined' && document.hidden) return;
+  const es = RT.es;
+  if (!es || es.readyState === 2 || ((S.connLost || forceOnLost) && es.readyState !== 1)) {
+    if (es) { try { es.close(); } catch (e) {} RT.es = null; }
+    sseReconnectAttempt = 0;
+    snapshotRetryAttempt = 0;
+    if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = 0; }
+    if (snapshotRetryTimer) { clearTimeout(snapshotRetryTimer); snapshotRetryTimer = 0; }
+    loadSnapshot();
+  } else if (es.readyState === 1) {
+    refreshState();
+  }
+}
+
+function installSseHealthListeners() {
+  if (sseHealthInstalled || typeof document === 'undefined' || typeof window === 'undefined') return;
+  sseHealthInstalled = true;
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) ensureSseHealthCheck(false);
+  });
+  window.addEventListener('online', () => {
+    sseReconnectAttempt = 0;
+    snapshotRetryAttempt = 0;
+    ensureSseHealthCheck(true);
+  });
+  window.addEventListener('pageshow', () => {
+    ensureSseHealthCheck(false);
+  });
+}
+
 function refreshLiveAgents() {
+  const epoch = RT.sessionEpoch;
+  const sid = S.activeSessionId;
   return PDC.api('/api/agents').then((j) => {
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     if (j && j.ok && Array.isArray(j.agents)) {
       S.liveAgents = j.agents.filter((a) => ['running', 'waiting_permission'].indexOf(a.state) >= 0);
       emit();
@@ -177,15 +367,42 @@ function refreshLiveAgents() {
   }, () => {});
 }
 
+function hydrateRateLimit(rl) {
+  if (!rl) { S.rateLimit = null; return; }
+  const resetAt = Number(rl.reset_at)
+    || (Date.now() / 1000 + Number(rl.retry_after_s || 0));
+  S.rateLimit = {
+    provider: String(rl.provider || ''),
+    reset_at: resetAt,
+    retry_after_s: Number(rl.retry_after_s) || 0,
+    auto_resume: !!rl.auto_resume,
+    jobId: Number(rl.job_id) || (S.status && S.status.job ? S.status.job.id : 0),
+    credential_id: String(rl.credential_id || ''),
+    hard_quota: !!rl.hard_quota,
+  };
+}
+
 function loadSnapshot() {
+  installTabEpochApiGuard();
+  installSseHealthListeners();
+  if (snapshotRetryTimer) { clearTimeout(snapshotRetryTimer); snapshotRetryTimer = 0; }
+  if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = 0; }
   const epoch = RT.sessionEpoch;
+  const sid = S.activeSessionId;
   return PDC.api('/api/snapshot').then((snap) => {
-    if (snap._status === 404 && S.activeSessionId !== RT.GUI_DEFAULT_SESSION) {
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    if (snap && snap._status === 404 && S.activeSessionId !== RT.GUI_DEFAULT_SESSION) {
       PDC.toast('That tab was closed.', true);
       switchGuiSession(RT.GUI_DEFAULT_SESSION, { keep: false });
       return;
     }
-    if (snap._status !== 200 || epoch !== RT.sessionEpoch) return;
+    if (!snap || snap._status !== 200) {
+      if (!S.connLost) { S.connLost = true; emit(); }
+      scheduleSnapshotRetry(epoch, sid);
+      return;
+    }
+    snapshotRetryAttempt = 0;
+    if (S.connLost) S.connLost = false;
     S.msgs = (snap.messages || []).map((m) => ({ ...m, rev: 0 }));
     S.msgTick++;
     const status = snap.status || {};
@@ -193,6 +410,7 @@ function loadSnapshot() {
     RT.lastReviewKey = status.review ? status.review.id + ':' + status.review.outcome : '';
     RT.lastFilesSig = status.files_sig || '';
     applyStatus(status);
+    hydrateRateLimit(status.rate_limit || null);
     if (RT.term) RT.term.reset(snap.term || '');
     else RT.pendingTermText = snap.term || '';
     connect(snap.seq || 0);
@@ -202,24 +420,36 @@ function loadSnapshot() {
     loadPreview();
     refreshLiveAgents();
     emit();
+  }, () => {
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    if (!S.connLost) { S.connLost = true; emit(); }
+    scheduleSnapshotRetry(epoch, sid);
   });
 }
 
 function connect(seq) {
+  installTabEpochApiGuard();
+  installSseHealthListeners();
   if (RT.es) { RT.es.close(); RT.es = null; }
+  if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = 0; }
+  const epoch = RT.sessionEpoch;
+  const sid = S.activeSessionId;
   const stream = new EventSource(eventsUrl(seq));
   RT.es = stream;
-  const on = (type, fn) => stream.addEventListener(type, (e) => fn(JSON.parse(e.data)));
+  const on = (type, fn) => stream.addEventListener(type, (e) => {
+    if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    fn(JSON.parse(e.data));
+  });
   on('msg_new', (e) => { addMsg(e.msg); emit(); });
   on('msg_append', (e) => {
     const m = S.msgs.find((x) => x.id === e.id);
-    if (!m) { refreshState(); return; }
+    if (!m) { refreshState({ full: true }); return; }
     m.text += e.text; m.rev = (m.rev || 0) + 1; S.msgTick++;
     emit();
   });
   on('msg_set', (e) => {
     const i = S.msgs.findIndex((x) => x.id === e.id);
-    if (i < 0) { refreshState(); return; }
+    if (i < 0) { refreshState({ full: true }); return; }
     const prev = S.msgs[i];
     const fields = { ...e.fields };
     if (prev.role === 'assistant' && fields.role === 'stream') delete fields.role;
@@ -269,11 +499,20 @@ function connect(seq) {
   });
   on('notify', (e) => {
     if (!e || !e.title) return;
-    const isErr = e.event === 'failed' || e.event === 'budget';
-    PDC.toast(e.body ? e.title + ' \u2014 ' + e.body : e.title, isErr);
+    const term = String(e.terminal_status || e.event || '').toLowerCase();
+    const isErr = term === 'failed' || term === 'error' || term === 'budget';
+    const isNonSuccess = isErr || term === 'cancelled' || term === 'canceled'
+      || term === 'stopped' || term === 'partial' || term === 'blocked';
+    const title = (e.terminal_status && isNonSuccess)
+      ? (isErr ? PDC.t('gui.alerts.job_failed', null, 'Pedacito: Run failed')
+        : term === 'partial' ? PDC.t('gui.alerts.job_partial', null, PDC.lang === 'es' ? 'Pedacito: Ejecuci\u00f3n parcial' : 'Pedacito: Run partial')
+        : term === 'blocked' ? PDC.t('gui.alerts.job_blocked', null, PDC.lang === 'es' ? 'Pedacito: Ejecuci\u00f3n bloqueada' : 'Pedacito: Run blocked')
+        : PDC.t('gui.alerts.job_cancelled', null, PDC.lang === 'es' ? 'Pedacito: Ejecuci\u00f3n detenida' : 'Pedacito: Run stopped'))
+      : e.title;
+    PDC.toast(e.body ? title + ' \u2014 ' + e.body : title, isNonSuccess);
     if (document.hidden) {
-      setTitleAttention(isErr || e.event === 'permission' ? '\u26A0' : '\u25CF');
-      fireWebNotification(e.title, e.body || '');
+      setTitleAttention(isNonSuccess || e.event === 'permission' ? '\u26A0' : '\u25CF');
+      fireWebNotification(title, '');
     }
   });
   on('interleaved', (e) => {
@@ -299,22 +538,44 @@ function connect(seq) {
   on('permission_decided', () => refreshState());
   on('queue_updated', () => refreshState());
   on('plan', () => loadPlan());
-  ['step', 'call', 'fold', 'verify', 'gate_error', 'rate_limit_pause', 'finish'].forEach((t) => on(t, (e) => {
+  ['step', 'call', 'fold', 'verify', 'gate_error', 'rate_limit', 'rate_limit_pause', 'finish'].forEach((t) => on(t, (e) => {
     if (PDC.traceEvent) PDC.traceEvent(t, e);
   }));
+  on('rate_limit', (e) => { hydrateRateLimit(e); emit(); });
   on('rate_limit_pause', (e) => {
-    const resetAt = Number(e.reset_at) || (Date.now() / 1000 + Number(e.retry_after_s || 0));
-    S.rateLimit = {
-      provider: String(e.provider || ''), reset_at: resetAt,
-      auto_resume: !!e.auto_resume, jobId: S.status && S.status.job ? S.status.job.id : 0,
-    };
+    hydrateRateLimit(e);
     emit();
   });
   on('rate_limit_resume', () => { S.rateLimit = null; emit(); });
-  ['status', 'review', 'review_done'].forEach((t) => on(t, () => refreshState()));
-  stream.addEventListener('resync', () => { stream.close(); RT.es = null; loadSnapshot(); });
-  stream.onopen = () => { if (S.connLost) { S.connLost = false; emit(); } };
-  stream.onerror = () => { if (!S.connLost) { S.connLost = true; emit(); } };
+  on('status', () => {
+    const p = refreshState();
+    if (p && p.then) p.then(() => { if (S.status) hydrateRateLimit(S.status.rate_limit || null); });
+  });
+  ['review', 'review_done'].forEach((t) => on(t, () => refreshState()));
+  stream.addEventListener('resync', () => {
+    if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    stream.close();
+    if (RT.es === stream) RT.es = null;
+    snapshotRetryAttempt = 0;
+    loadSnapshot();
+  });
+  stream.onopen = () => {
+    if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    sseReconnectAttempt = 0;
+    if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = 0; }
+    const wasLost = !!S.connLost;
+    if (wasLost) { S.connLost = false; emit(); }
+    refreshState(wasLost ? { full: true } : undefined);
+  };
+  stream.onerror = () => {
+    if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    if (!S.connLost) { S.connLost = true; emit(); }
+    if (stream.readyState === 2) {
+      try { stream.close(); } catch (e) {}
+      if (RT.es === stream) RT.es = null;
+      scheduleSseReconnect(epoch, sid);
+    }
+  };
 }
 
 // ---- project, threads, how & mode-check actions -----------------------------
@@ -382,6 +643,18 @@ function setAutoRoute(on) {
     });
 }
 
+function setAllowSubagents(on) {
+  PDC.api('/api/settings/set', { file: 'user', changes: { allow_subagents: !!on } })
+    .then((j) => {
+      if (!j.ok) { PDC.toast(j.detail || 'could not change Subagents (allow_subagents)', true); return; }
+      if (S.status) S.status.allow_subagents = !!on;
+      emit();
+      PDC.toast(on ? 'Subagents on: isolated worker subagents are enabled (allow_subagents = true).'
+                   : 'Subagents off: isolated worker subagents are disabled (allow_subagents = false).');
+      refreshState();
+    });
+}
+
 function setPostEditVerify(on) {
   const s = S.status || {};
   let cmd = String(s.auto_verify || '').trim();
@@ -413,18 +686,21 @@ function setReasoningEffort(level) {
   });
 }
 
-function swapTranscript() { S.msgs = []; S.msgTick++; emit(); refreshState(); }
+function swapTranscript(clearMsgs) {
+  if (clearMsgs) { S.msgs = []; S.msgTick++; emit(); }
+  refreshState();
+}
 function newThread() {
   PDC.api('/api/threads/new', { profile: S.status.profile || '' }).then((j) => {
     if (!j.ok) { PDC.toast(j.detail || 'could not start a new chat', true); return; }
-    swapTranscript();
+    swapTranscript(true);
   });
 }
 function selectThread(id) {
   if (!id || id === S.status.active_thread_id) return;
   PDC.api('/api/threads/select', { id }).then((j) => {
     if (!j.ok) { PDC.toast(j.detail || 'could not open that chat', true); return; }
-    swapTranscript();
+    swapTranscript(true);
   });
 }
 
@@ -499,10 +775,13 @@ function runAutoAnyway() {
 
 // ---- workspace panel loaders & tabs -----------------------------------------
 function loadFiles(force) {
+  const epoch = RT.sessionEpoch;
+  const sid = S.activeSessionId;
   if (!S.status.root) { S.ws.files = []; S.ws.indexed = []; return Promise.resolve(); }
   if (!force && S.ws.sig === (S.status.files_sig || '')) { emit(); return Promise.resolve(); }
   S.ws.loading = true; emit();
   return PDC.api('/api/files').then((j) => {
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     S.ws.loading = false;
     if (j._status !== 200 || !Array.isArray(j.files)) { emit(); return; }
     S.ws.files = j.files;
@@ -511,13 +790,19 @@ function loadFiles(force) {
     S.ws.sig = j.sig || '';
     S.ws.truncated = !!j.truncated;
     emit();
-  }, () => { S.ws.loading = false; emit(); });
+  }, () => {
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    S.ws.loading = false; emit();
+  });
 }
 
 function loadBackups(force) {
+  const epoch = RT.sessionEpoch;
+  const sid = S.activeSessionId;
   if (!S.status.root) { S.ws.backups = []; emit(); return Promise.resolve(); }
   if (!force && S.ws.backups.length && Date.now() - S.ws.backupsAt < 4000) return Promise.resolve();
   return PDC.api('/api/backups').then((j) => {
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     if (j._status === 200) { S.ws.backups = j.backups || []; S.ws.backupsAt = Date.now(); }
     emit();
   }, () => {});
@@ -528,11 +813,14 @@ function previewSrc(page, rev) {
 }
 
 function loadPreview(force) {
+  const epoch = RT.sessionEpoch;
+  const sid = S.activeSessionId;
   if (!S.status.root) {
     if (S.ws.pages.length || S.ws.page) { S.ws.pages = []; S.ws.page = ''; emit(); }
     return Promise.resolve();
   }
   return PDC.api('/api/preview').then((j) => {
+    if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     if (j._status !== 200 || !Array.isArray(j.files)) return;
     S.ws.pages = j.files;
     if (!j.files.length) { S.ws.page = ''; emit(); return; }
@@ -881,11 +1169,13 @@ export {
   LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab,
   WorkspacePromptTab, addMsg, askHow, buildIndex, collapseDone, composerHeightNow,
   connect, dragChat, dragComposer, dragRight, dragTerm, fmtTime, helpClose,
-  helpOpen, helpToggle, jobActive, loadBackups, loadFiles, loadPreview,
-  loadSnapshot, markPlanGenerating, newThread, openProject, peek, placeDropdown,
-  planIsComplete, previewSrc, reconcileMessages, refreshLiveAgents, restoreBackup,
-  runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread,
-  sessionPickItems, setAutoRoute, setComposerH, setPostEditVerify, setPreviewPage,
-  setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun,
-  stop, swapTranscript, switchSessionProfile, switchToTaskMode, toggleComposer,
+  helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles,
+  loadPreview, loadSnapshot, markPlanGenerating, newThread, openProject, peek,
+  placeDropdown, planIsComplete, previewSrc, reconcileMessages,
+  refreshLiveAgents, restoreBackup, runAsTaskFromConfirm, runAutoAnyway,
+  scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute,
+  setComposerH, setPostEditVerify, setPreviewPage, setPromptDraft,
+  setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop,
+  stopButtonLabel, stopButtonTitle, swapTranscript, switchSessionProfile, switchToTaskMode,
+  toggleComposer, useForceStopReady,
 };

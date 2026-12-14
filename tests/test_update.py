@@ -591,7 +591,9 @@ def test_run_upgrade_merges_stderr_and_propagates_failure():
         [sys.executable, "-c",
          "import sys; sys.stderr.write('boom\\n'); sys.exit(3)"],
         on_line=lines.append)
-    assert code == 3 and lines == ["boom"]
+    assert code == 3 and lines[0] == "boom"
+    # W094: a non-zero exit also emits the active-version recovery summary.
+    assert any("Upgrade failed (exit 3)" in ln for ln in lines[1:])
 
 
 def test_run_upgrade_spawn_failure_is_exit_1():
@@ -663,8 +665,8 @@ def test_gui_update_dismissal_is_persisted_across_reloads():
     js = (Path(__file__).resolve().parents[1] / "pedacito" / "gui"
           / "static" / "app.js").read_text(encoding="utf-8")
     assert "pedacito_update_dismissed" in js
-    assert "localStorage.getItem(UPDATE_DISMISSED_KEY)" in js
-    assert "localStorage.setItem(UPDATE_DISMISSED_KEY, version)" in js
+    assert "lsGet(UPDATE_DISMISSED_KEY, null)" in js
+    assert "lsSet(UPDATE_DISMISSED_KEY, version)" in js
     assert "updateDismissed: savedUpdateDismissed" in js
     assert "writeUpdateDismissed(info.latest)" in js
     assert "isNewerVersion(info.latest, dismissed)" in js
@@ -884,15 +886,18 @@ def test_restart_on_windows_spawns_replacement_and_exits(monkeypatch):
     monkeypatch.setattr(gui_server.os, "execv", no_exec)
     gui_server._restart_process(gui_server._restart_argv())
     assert calls["popen"] == [[sys.executable, "-m", "pedacito", "gui",
-                               "--port", "8765", "--no-open", "/tmp/proj",
-                               "--profile", "small"]]
+                               "--port", "8765", "--no-open", "--profile",
+                               "small", "/tmp/proj"]]
     assert calls["exit"] == 0 and calls["execv"] is False
 
 
 def test_gui_restart_reports_a_windows_spawn_failure_and_stays_alive(
         gui, monkeypatch):  # noqa: F811
-    """A missing/blocked interpreter must not shut the old GUI down or exit;
-    the restart endpoint returns the failure detail so the page can show it."""
+    """A missing/blocked interpreter must not hard-exit the old GUI; the
+    restart endpoint returns the failure detail so the page can show it.
+    W095 closes the socket before spawning (so the replacement can bind the
+    same port), so the server is already shut down by the time the spawn
+    fails; only the process stays alive to report."""
     calls = {"shutdown": False, "exit": None}
     monkeypatch.setattr(gui_server.os, "name", "nt")
     monkeypatch.setattr(gui_server.time, "sleep", lambda _s: None)
@@ -916,7 +921,7 @@ def test_gui_restart_reports_a_windows_spawn_failure_and_stays_alive(
     assert status == 500 and j["ok"] is False
     assert "Could not start the restarted Pedacito" in j["detail"]
     assert "blocked by policy" in j["detail"]
-    assert calls == {"shutdown": False, "exit": None}
+    assert calls == {"shutdown": True, "exit": None}
 
 
 def test_gui_restart_refuses_while_job_active_and_closes_subsystems(

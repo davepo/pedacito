@@ -57,18 +57,31 @@ const WHZ = {
 function wizardLocal(ctx) {
   const url = h('input', { type: 'text', value: 'http://localhost:1234/v1', class: 'grow' });
   const model = h('input', { type: 'text', value: '', class: 'grow', list: 'modelOptions', placeholder: 'model id as the server reports it' });
-  const vram = h('input', { type: 'number', value: '', placeholder: 'GB of GPU VRAM' });
+  const detectedVram = _localGpuVramGb();
+  const vram = h('input', {
+    type: 'number',
+    min: '1',
+    step: '1',
+    required: true,
+    value: detectedVram ? String(detectedVram) : '',
+    placeholder: detectedVram ? (detectedVram + ' GB (auto-detected)') : 'GB of GPU VRAM (required, e.g. 8)',
+  });
   const list = h('datalist', { id: 'modelOptions' });
   const found = h('div', { class: 'row', style: 'margin-top:6px' });
   const status = h('div', { class: 'muted small-text', style: 'margin-top:6px' });
+  let saving = false;
   function probe() {
+    status.className = 'muted small-text';
     status.textContent = 'Testing\u2026';
     PDC.api('/api/settings/models', { base_url: url.value, api_key: '' }).then((j) => {
       PDC.clear(list);
-      if (!j.ok) { status.textContent = '\u2717 ' + j.error; return; }
-      j.models.forEach((m) => { list.appendChild(h('option', { value: m })); });
-      if (j.models.length && !model.value) model.value = j.models[0];
-      status.textContent = '\u2713 reachable \u2014 ' + j.models.length + ' model(s): ' + j.models.slice(0, 6).join(', ');
+      if (!j || !j.ok) { status.textContent = '\u2717 ' + ((j && j.error) || 'probe failed'); return; }
+      (j.models || []).forEach((m) => { list.appendChild(h('option', { value: m })); });
+      if (j.models && j.models.length && !model.value) model.value = j.models[0];
+      status.textContent = '\u2713 reachable \u2014 ' + (j.models || []).length + ' model(s): ' + (j.models || []).slice(0, 6).join(', ');
+    }).catch(() => {
+      status.className = 'note-box err';
+      status.textContent = '\u2717 Could not reach the GUI server.';
     });
   }
   function discover() {
@@ -76,7 +89,7 @@ function wizardLocal(ctx) {
     found.appendChild(h('span', { class: 'muted small-text', text: 'Looking for LM Studio and Ollama\u2026' }));
     PDC.api('/api/settings/discover', {}).then((j) => {
       PDC.clear(found);
-      if (!j.servers.length) {
+      if (!j || !j.servers || !j.servers.length) {
         found.appendChild(h('span', { class: 'muted small-text', text: 'No local server found; enter its URL.' }));
         return;
       }
@@ -93,22 +106,52 @@ function wizardLocal(ctx) {
           },
         }));
       });
+    }).catch(() => {
+      PDC.clear(found);
+      found.appendChild(h('span', { class: 'muted small-text', text: 'Could not search local servers.' }));
     });
   }
+  const createBtn = h('button', {
+    class: 'primary',
+    text: ctx.createConfigLabel(),
+    title: ctx.createConfigTitle(),
+    onclick: () => {
+      if (saving) return;
+      const u = String(url.value || '').trim();
+      const m = String(model.value || '').trim();
+      const rawVram = String(vram.value || '').trim();
+      const vramNum = Number(rawVram);
+      if (!u || !m) {
+        status.className = 'note-box err';
+        status.textContent = PDC.lang === 'es'
+          ? 'Indica la URL del servidor y el nombre del modelo.'
+          : 'Enter the server URL and the model name.';
+        return;
+      }
+      if (!rawVram || !Number.isInteger(vramNum) || vramNum < 1) {
+        status.className = 'note-box err';
+        status.textContent = PDC.lang === 'es'
+          ? 'Indica vram_gb en GB enteros (p. ej. 8, 12, 24) para ajustar el contexto local.'
+          : 'Enter vram_gb as whole gigabytes (e.g. 8, 12, 24) so local context sizing works.';
+        vram.focus();
+        return;
+      }
+      status.className = 'muted small-text';
+      status.textContent = '';
+      saving = true;
+      createBtn.disabled = true;
+      Promise.resolve(ctx.save({ base_url: u, model: m, vram_gb: vramNum }, '/api/settings/setup', 'Config created.'))
+        .catch(() => {})
+        .finally(() => { saving = false; createBtn.disabled = false; });
+    },
+  });
   return h('div', { class: 'form' },
     h('label', { text: 'Server URL' }), h('div', { class: 'row' }, url, h('button', { text: 'Test', onclick: probe }), h('button', { text: 'Find servers', onclick: discover })),
     h('label', { text: '' }), found,
     h('label', { text: 'Model' }), h('div', { class: 'row' }, model, list),
     h('label', { text: 'vram_gb' }), vram,
     status,
-    h('div', { class: 'row', style: 'margin-top:12px' }, h('button', {
-      class: 'primary',
-      text: ctx.createConfigLabel(),
-      title: ctx.createConfigTitle(),
-      onclick: () => {
-        ctx.save({ base_url: url.value, model: model.value, vram_gb: vram.value }, '/api/settings/setup', 'Config created.');
-      },
-    })));
+    h('div', { class: 'row', style: 'margin-top:12px' }, createBtn));
 }
 
 function whzPreset() {
@@ -140,58 +183,60 @@ function whzTest(ctx) {
     preset_id: WHZ.preset, base_url: WHZ.base, api_key: WHZ.key,
     api_key_env: WHZ.env, file: 'user',
   }).then((j) => {
-    WHZ.busy = false; WHZ.tested = true;
+    WHZ.tested = true;
     WHZ.ok = !!(j && j.ok);
     WHZ.err = WHZ.ok ? '' : (j && (j.error || j.detail)) || 'the provider rejected the key';
+  }).catch(() => {
+    WHZ.tested = true;
+    WHZ.ok = false;
+    WHZ.err = 'The GUI server did not answer.';
+  }).finally(() => {
+    WHZ.busy = false;
     ctx.render();
   });
 }
 
 function whzCreate(ctx) {
   if (WHZ.busy) return;
-  WHZ.busy = true; WHZ.err = ''; ctx.render();
+  const baseUrl = String(WHZ.base || '').trim();
+  const model = String(WHZ.model || '').trim();
+  if (!baseUrl || !model) {
+    WHZ.err = PDC.lang === 'es'
+      ? 'Indica la URL base del proveedor y el id del modelo.'
+      : 'Give the provider base URL and the model name.';
+    ctx.render();
+    return;
+  }
+  const key = String(WHZ.key || '').trim();
+  const env = key ? '' : String(WHZ.env || '').trim();
   const credId = (WHZ.preset === 'custom' ? 'custom' : WHZ.preset) + ':first_run';
-  const base = {
-    base_url: WHZ.base, model: WHZ.model,
+  const payload = {
+    preset_id: WHZ.preset,
+    base_url: baseUrl,
+    model,
     provider: (whzPreset() || {}).provider || '',
-    api_key_env: WHZ.key ? '' : WHZ.env,
+    api_key_env: env,
+    api_key: key,
+    credential_id: key ? credId : '',
+    verify: !!key,
   };
-  function finish(j) {
-    WHZ.busy = false;
-    if (!j || !j.ok) { WHZ.err = (j && j.detail) || 'could not create the config'; ctx.render(); return; }
+  WHZ.busy = true; WHZ.err = ''; ctx.render();
+  PDC.api('/api/settings/setup-hosted', payload).then((j) => {
+    if (!j || !j.ok) {
+      WHZ.tested = !!key;
+      WHZ.ok = false;
+      WHZ.err = (j && (j.detail || j.error)) || 'could not create the config';
+      return;
+    }
+    WHZ.key = '';
+    WHZ.err = '';
     ctx.applySavedData(j);
     PDC.toast('Hosted provider configured.');
     PDC.refreshState();
-  }
-  function create() { return PDC.api('/api/settings/setup-hosted', base); }
-  if (!WHZ.key) {
-    create().then(finish, (e) => {
-      WHZ.busy = false;
-      WHZ.err = (e && e.message) || 'could not create the config';
-      ctx.render();
-    });
-    return;
-  }
-  PDC.api('/api/settings/credentials', {
-    id: credId, provider: (whzPreset() || {}).provider || WHZ.preset,
-    label: 'First-run hosted key', billing_mode: 'payg',
-    store: 'keyring', secret: WHZ.key,
-  }).then((j) => {
-    if (!j || !j.ok) {
-      WHZ.busy = false;
-      WHZ.err = (j && j.detail) || 'could not store the key';
-      ctx.render();
-      return;
-    }
-    base.api_key_ref = credId;
-    create().then(finish, (e) => {
-      WHZ.busy = false;
-      WHZ.err = (e && e.message) || 'could not create the config';
-      ctx.render();
-    });
-  }, (e) => {
+  }).catch((e) => {
+    WHZ.err = (e && e.message) || 'could not create the config';
+  }).finally(() => {
     WHZ.busy = false;
-    WHZ.err = (e && e.message) || 'could not store the key';
     ctx.render();
   });
 }
@@ -223,9 +268,15 @@ function wizardHosted(ctx) {
     placeholder: 'env var holding the key, e.g. DEEPSEEK_API_KEY',
   });
   eIn.addEventListener('input', () => { WHZ.env = eIn.value.trim(); });
-  const status = h('div', { class: 'muted small-text', style: 'margin-top:6px' });
-  if (WHZ.tested) {
-    status.textContent = WHZ.ok ? '\u2713 Connected \u2014 the key works.' : '\u2717 ' + WHZ.err;
+  const hasErr = !!(WHZ.err || (WHZ.tested && !WHZ.ok));
+  const status = h('div', {
+    class: hasErr ? 'note-box err' : 'muted small-text',
+    style: 'margin-top:6px',
+  });
+  if (WHZ.err) {
+    status.textContent = '\u2717 ' + WHZ.err;
+  } else if (WHZ.tested) {
+    status.textContent = WHZ.ok ? '\u2713 Connected \u2014 the key works.' : '\u2717 the provider rejected the key';
   }
   return h('div', { class: 'form' },
     h('label', { text: 'Provider' }), psel,
@@ -343,9 +394,11 @@ function hcProbe(hcRender) {
     preset_id: HC.preset, base_url: String(HC.base).trim(),
     api_key: HC.key, api_key_env: HC.env, file: 'user',
   }).then((j) => {
-    HC.busy = false;
-    if (j._status === 400) {
-      HC.err = j.detail || 'the GUI server refused the probe'; hcRender(); return;
+    if (!j) {
+      HC.err = 'The GUI server did not answer.'; return;
+    }
+    if (j._status === 400 || (!j.ok && !Array.isArray(j.models))) {
+      HC.err = j.detail || j.error || 'the GUI server refused the probe'; return;
     }
     HC.probed = true;
     HC.verified = !!j.ok;
@@ -363,6 +416,10 @@ function hcProbe(hcRender) {
     });
     const first = hcPicked()[0];
     if (first) HC.def = first.id;
+  }).catch(() => {
+    HC.err = 'The GUI server did not answer.';
+  }).finally(() => {
+    HC.busy = false;
     hcRender();
   });
 }
@@ -562,6 +619,7 @@ function calChips(cal) {
 }
 
 function doScan(render) {
+  if (SCAN.busy) return;
   SCAN.busy = true; SCAN.err = ''; SCAN.rows = []; SCAN.collapsed = false;
   SCAN.collapsedGroups = {}; SCAN.apiKey = {}; render();
   const body = {};
@@ -569,8 +627,7 @@ function doScan(render) {
   if (extra) body.urls = [extra];
   if (SCAN.vram) body.vram_gb = parseFloat(SCAN.vram) || 0;
   PDC.api('/api/models/scan', body).then((j) => {
-    SCAN.busy = false;
-    if (!j.ok) { SCAN.err = 'Scan failed: ' + (j.detail || 'bad response'); render(); return; }
+    if (!j || !j.ok) { SCAN.err = 'Scan failed: ' + ((j && j.detail) || 'bad response'); return; }
     const seenRow = {};
     SCAN.rows = (j.models || []).filter((r) => {
       const rk = rowKey(r);
@@ -590,6 +647,10 @@ function doScan(render) {
       const first = SCAN.rows.filter((r) => SCAN.pick[rowKey(r)])[0];
       if (first) SCAN.def = rowKey(first);
     }
+  }).catch(() => {
+    SCAN.err = 'Scan failed: the GUI server did not answer.';
+  }).finally(() => {
+    SCAN.busy = false;
     render();
   });
 }
@@ -638,10 +699,11 @@ function doImport(ctx) {
     PDC.toast('Profile names may use letters, digits, - and _: ' + bad.map((m) => '"' + m.profile_name + '"').join(', '), true);
     return;
   }
+  if (SCAN.importing) return;
   SCAN.importing = true; ctx.render();
   PDC.api('/api/models/import', { models: list }).then((j) => {
     SCAN.importing = false;
-    if (!j.ok) { SCAN.err = 'Import failed: ' + (j.detail || 'bad response'); ctx.render(); return; }
+    if (!j || !j.ok) { SCAN.err = 'Import failed: ' + ((j && j.detail) || 'bad response'); ctx.render(); return; }
     const done = {};
     (j.imported || []).concat(j.skipped || []).forEach((nm) => { done[nm] = 1; });
     SCAN.rows.forEach((r) => {
@@ -658,6 +720,10 @@ function doImport(ctx) {
       + ((j.skipped || []).length ? ', ' + j.skipped.length + ' already there' : '')
       + (j.default_profile ? '; default is "' + j.default_profile + '"' : ''));
     PDC.refreshState();
+  }).catch(() => {
+    SCAN.importing = false;
+    SCAN.err = 'Import failed: the GUI server did not answer.';
+    ctx.render();
   });
 }
 
@@ -913,19 +979,59 @@ function credDelete(id, render) {
       if (!j || !j.ok) { PDC.toast((j && j.detail) || 'could not delete', true); return; }
       CRED.data = j; PDC.toast('Credential deleted.');
       render();
+    }).catch(() => PDC.toast('Could not reach the GUI server.', true));
+  });
+}
+
+function promptSecret(title, okLabel, placeholder) {
+  return new Promise((resolve) => {
+    let done = false;
+    const inp = h('input', {
+      type: 'password',
+      value: '',
+      class: 'grow mono',
+      autocomplete: 'off',
+      spellcheck: false,
+      placeholder: placeholder || '',
     });
+    const m = PDC.modal(title || 'Enter secret', h('div', { class: 'row' }, inp), [
+      {
+        label: PDC.personaLabel ? PDC.personaLabel('cancel', 'Cancel') : 'Cancel',
+        title: PDC.picardTitle ? (PDC.picardTitle('Cancel') || null) : null,
+        onclick: () => { if (!done) { done = true; resolve(null); } },
+      },
+      {
+        label: (PDC.personaLabel && PDC.personaLabel('confirm', '')) || (PDC.picardText ? PDC.picardText(okLabel || 'OK') : (okLabel || 'OK')),
+        title: PDC.picardTitle ? (PDC.picardTitle(okLabel || 'OK') || null) : null,
+        primary: true,
+        noPersona: true,
+        onclick: () => { if (!done) { done = true; resolve(inp.value.trim()); } },
+      },
+    ], { narrow: true, onClose: () => { if (!done) resolve(null); } });
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (!done) {
+          done = true;
+          const v = inp.value.trim();
+          m.close();
+          resolve(v);
+        }
+      }
+    });
+    setTimeout(() => { inp.focus(); }, 30);
   });
 }
 
 function credRotate(id, render) {
-  if (!PDC.prompt) { PDC.toast('Rotation needs the prompt helper.', true); return; }
-  PDC.prompt('New API key for "' + id + '" (stored in the OS keyring):', true).then((v) => {
+  if (!PDC.modal) { PDC.toast('Rotation needs the modal helper.', true); return; }
+  promptSecret('New API key for "' + id + '" (stored in the OS keyring):', 'Rotate', 'Paste new API key').then((v) => {
     if (v === null) return;
     PDC.api('/api/settings/credentials', { id, store: 'keyring', secret: v, file: 'user' }).then((j) => {
       if (!j || !j.ok) { PDC.toast((j && j.detail) || 'could not rotate', true); return; }
       CRED.data = j; PDC.toast('Key rotated.');
       render();
-    });
+    }).catch(() => PDC.toast('Could not reach the GUI server.', true));
   });
 }
 
@@ -1066,11 +1172,16 @@ function autotuneTab(ctx) {
     text: TUNE.busy ? 'Computing\u2026' : (TUNE.result ? 'Update preview' : 'Preview recommendation'),
     disabled: TUNE.busy,
     onclick: () => {
+      if (TUNE.busy) return;
       TUNE.busy = true; TUNE.err = ''; ctx.render();
       PDC.api('/api/settings/autotune', tunePayload()).then((j) => {
-        TUNE.busy = false;
-        if (!j.ok) { TUNE.err = j.detail || 'the server refused the request'; TUNE.result = null; }
+        if (!j || !j.ok) { TUNE.err = (j && j.detail) || 'the server refused the request'; TUNE.result = null; }
         else TUNE.result = j;
+      }).catch(() => {
+        TUNE.err = 'The GUI server did not answer.';
+        TUNE.result = null;
+      }).finally(() => {
+        TUNE.busy = false;
         ctx.render();
       });
     },
@@ -1103,19 +1214,23 @@ function autotuneTab(ctx) {
     h('button', {
       class: 'primary',
       text: 'Apply Recommended Universal Settings',
-      disabled: !changed.length,
+      disabled: !changed.length || TUNE.busy,
       onclick: () => {
+        if (TUNE.busy) return;
         PDC.confirm('Write these ' + changed.length + ' universal settings into the user config?\n\nThe file as it stands is kept as config.toml.bak first. Profile-level overrides keep winning over these values.', 'Apply it').then((ok) => {
           if (!ok) return;
-          TUNE.busy = true; ctx.render();
+          TUNE.busy = true; TUNE.err = ''; ctx.render();
           PDC.api('/api/settings/autotune', tunePayload({ apply: true })).then((j) => {
-            TUNE.busy = false;
-            if (!j.ok) { TUNE.err = j.detail || 'the server refused the request'; ctx.render(); return; }
+            if (!j || !j.ok) { TUNE.err = (j && j.detail) || 'the server refused the request'; return; }
             if (j.payload) ctx.applyPayload(j.payload);
             TUNE.result = null;
-            ctx.render();
             PDC.toast('Universal settings applied (' + (j.changes || []).length + ' written).');
             PDC.refreshState();
+          }).catch(() => {
+            TUNE.err = 'The GUI server did not answer.';
+          }).finally(() => {
+            TUNE.busy = false;
+            ctx.render();
           });
         });
       },
@@ -1180,6 +1295,89 @@ function loadDeps(DEPS, render) {
   });
 }
 
+function pollDepsStatus(DEPS, render) {
+  if (DEPS._pollTimer) return;
+  const tick = () => {
+    PDC.api('/api/deps/status').then((st) => {
+      if (!st || !st.ok) return;
+      DEPS.lines = st.lines || [];
+      DEPS.postInstallNotice = st.post_install_notice || '';
+      DEPS.postInstallArgv = Array.isArray(st.post_install_argv) ? st.post_install_argv : [];
+      if (st.running) {
+        DEPS.installing = st.name || DEPS.installing || 'extra';
+        DEPS._pollTimer = setTimeout(tick, 500);
+        render();
+        return;
+      }
+      DEPS._pollTimer = null;
+      const wasInstalling = DEPS.installing;
+      DEPS.installing = '';
+      if (st.done && wasInstalling) {
+        if (st.success) {
+          DEPS.data = null;
+          loadDeps(DEPS, render);
+          PDC.toast(PDC.lang === 'es'
+            ? 'Instalado \u201c' + (st.name || wasInstalling) + '\u201d.'
+            : 'Installed \u201c' + (st.name || wasInstalling) + '\u201d.');
+        } else {
+          DEPS.err = st.detail || ('Install of \u201c' + (st.name || wasInstalling) + '\u201d failed.');
+        }
+      }
+      render();
+    }, () => {
+      DEPS._pollTimer = null;
+    });
+  };
+  tick();
+}
+
+function installChromium(DEPS, render) {
+  const es = PDC.lang === 'es';
+  const argvList = (DEPS.postInstallArgv && DEPS.postInstallArgv.length)
+    ? DEPS.postInstallArgv
+    : ['python', '-m', 'playwright', 'install', 'chromium'];
+  const argvText = argvList.join(' ');
+  const btnLabel = t('settings.deps.install_chromium', null, es ? 'Instalar Chromium' : 'Install Chromium');
+  const msg = es
+    ? '\u00bfInstalar el binario de Chromium para Playwright?\n\nEjecuta:\n  ' + argvText + '\n\nEsto descarga e instala el navegador Chromium para la automatizaci\u00f3n web.'
+    : 'Install the Playwright Chromium browser binary?\n\nRuns:\n  ' + argvText + '\n\nThis downloads and installs Chromium for browser automation.';
+  PDC.confirm(msg, btnLabel, true).then((ok) => {
+    if (!ok) return;
+    DEPS.installing = 'playwright-chromium';
+    DEPS.err = '';
+    DEPS.lines = [];
+    render();
+    PDC.api('/api/deps/install', { post_install: 'browser', confirm: true }).then((j) => {
+      if (j && j.ok && j.started) {
+        pollDepsStatus(DEPS, render);
+        return;
+      }
+      DEPS.installing = '';
+      if (j && j.ok) {
+        DEPS.postInstallNotice = '';
+        DEPS.postInstallArgv = [];
+        DEPS.data = null;
+        loadDeps(DEPS, render);
+        PDC.toast(es ? 'Chromium instalado.' : 'Installed Chromium.');
+      } else {
+        DEPS.err = (j && (j.detail || j.error)) || (es ? 'Fall\u00f3 la instalaci\u00f3n de Chromium.' : 'Install of Chromium failed.');
+        render();
+      }
+    }, () => {
+      DEPS.installing = '';
+      DEPS.err = es ? 'El servidor GUI no respondi\u00f3.' : 'The GUI server did not answer.';
+      render();
+    });
+  });
+}
+
+function cancelExtra(DEPS, render) {
+  PDC.api('/api/deps/cancel', {}).then(() => {
+    DEPS.err = 'Cancelling\u2026';
+    render();
+  });
+}
+
 function installExtra(DEPS, name, render) {
   const status = DEPS.data.filter((s) => s.name === name)[0] || {};
   const argv = (status.install_argv || []).join(' ');
@@ -1189,8 +1387,12 @@ function installExtra(DEPS, name, render) {
     ' into the ' + (status.install_method || 'pip') + ' environment.',
     'Install', true).then((ok) => {
       if (!ok) return;
-      DEPS.installing = name; DEPS.err = ''; render();
+      DEPS.installing = name; DEPS.err = ''; DEPS.lines = []; render();
       PDC.api('/api/deps/install', { name, confirm: true }).then((j) => {
+        if (j && j.ok && j.started) {
+          pollDepsStatus(DEPS, render);
+          return;
+        }
         DEPS.installing = '';
         if (j && j.ok) { DEPS.data = null; loadDeps(DEPS, render); PDC.toast('Installed \u201c' + name + '\u201d.'); }
         else { DEPS.err = (j && (j.detail || j.error)) || ('Install of \u201c' + name + '\u201d failed.'); render(); }
@@ -1208,6 +1410,10 @@ function previewExtra(name) {
 
 function depsSection(DEPS, render) {
   if (!DEPS.loaded && !DEPS.busy) loadDeps(DEPS, render);
+  if (!DEPS.statusChecked) {
+    DEPS.statusChecked = true;
+    pollDepsStatus(DEPS, render);
+  }
   const extras = DEPS.data || [];
   const rows = extras.map((s) => {
     const installed = s.installed;
@@ -1239,6 +1445,28 @@ function depsSection(DEPS, render) {
           (extras[0] ? extras[0].install_method : 'pip') + ' with the command shown; nothing runs until you confirm.',
       })),
     h('div', { style: 'margin-top:8px' }, rows),
+    DEPS.installing
+      ? h('div', { style: 'margin-top:8px; display:flex; align-items:center; gap:8px' },
+          h('span', { class: 'small-text muted', text: 'Installing \u201c' + DEPS.installing + '\u201d\u2026' }),
+          h('button', { class: 'small', text: 'Cancel', onclick: () => cancelExtra(DEPS, render) }))
+      : null,
+    (DEPS.postInstallNotice || (DEPS.postInstallArgv && DEPS.postInstallArgv.length))
+      ? h('div', { class: 'note-box', style: 'margin-top:8px' },
+          h('div', { class: 'small-text', text: DEPS.postInstallNotice || (DEPS.postInstallArgv || []).join(' ') }),
+          (DEPS.postInstallArgv && DEPS.postInstallArgv.length)
+            ? h('div', { class: 'small-text mono muted', style: 'margin-top:4px', text: DEPS.postInstallArgv.join(' ') })
+            : null,
+          h('div', { class: 'row', style: 'margin-top:8px' },
+            h('button', {
+              class: 'small primary',
+              text: t('settings.deps.install_chromium', null, PDC.lang === 'es' ? 'Instalar Chromium' : 'Install Chromium'),
+              disabled: DEPS.installing !== '',
+              onclick: () => installChromium(DEPS, render),
+            })))
+      : null,
+    (DEPS.lines && DEPS.lines.length)
+      ? h('pre', { class: 'note-box mono small-text', style: 'max-height:180px; overflow:auto; margin-top:8px', text: DEPS.lines.join('\n') })
+      : null,
     DEPS.err ? h('div', { class: 'note-box err', text: DEPS.err }) : null);
 }
 

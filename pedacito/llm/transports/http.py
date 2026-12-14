@@ -1,6 +1,8 @@
 """Low-level HTTP POST + shared error taxonomy for every transport."""
 from __future__ import annotations
 
+import json
+import sys
 import time
 
 from ..diagnostics import (
@@ -19,11 +21,148 @@ from ..errors import (
     ContextOverflowError,
     LLMError,
     ModelLoadError,
+    RunCancelledError,
     TemplateError,
     _Transient,
 )
-from ..routing import requests
-from ..streaming import _retry_after
+from ..routing import _is_local_server, requests
+from ..streaming import _STREAM_LIVE_BUFFER, raw_retry_after
+
+_HOSTED_TRANSIENT_STATUSES = (408, 429, 500, 502, 503, 504, 529)
+_NON_RETRYABLE_STATUSES = (400, 401, 403, 404, 422)
+
+_HARD_QUOTA_CODES = frozenset({
+    "insufficient_quota",
+    "insufficient_credits",
+    "credit_balance_too_low",
+    "billing_hard_limit_reached",
+    "billing_not_active",
+    "account_deactivated",
+    "account_suspended",
+})
+
+_HARD_QUOTA_PHRASES = (
+    "insufficient_quota",
+    "insufficient quota",
+    "insufficient_credits",
+    "insufficient credits",
+    "insufficient credit",
+    "insufficient balance",
+    "insufficient_balance",
+    "credit balance is too low",
+    "your credit balance is too low",
+    "out of credits",
+    "no credits remaining",
+    "billing_hard_limit",
+    "billing hard limit",
+    "hard limit reached",
+    "monthly spend limit",
+    "spending limit reached",
+    "payment required",
+    "account deactivated",
+    "account suspended",
+)
+
+_SOFT_RATE_CODES = frozenset({
+    "rate_limit_exceeded",
+    "rate_limit_error",
+    "tokens_exceeded",
+    "requests_exceeded",
+    "overloaded_error",
+})
+
+
+def _classify_error(err: LLMError, *, status_code: int | None = None,
+                    retryable: bool = False, hard_quota: bool = False,
+                    retry_after_s: float | None = None,
+                    tokens_committed: bool | None = None) -> LLMError:
+    """Attach uniform retry/quota/status metadata onto an LLMError instance."""
+    err.status_code = status_code
+    err.retryable = bool(retryable)
+    err.hard_quota = bool(hard_quota)
+    err.retry_after_s = retry_after_s
+    if tokens_committed is not None:
+        err.tokens_committed = bool(tokens_committed)
+    return err
+
+
+def _is_hosted_endpoint(cfg) -> bool:
+    """True when `cfg` targets a hosted provider (remote URL or explicit
+    non-local provider label such as in loopback test fixtures)."""
+    if not _is_local_server(cfg):
+        return True
+    provider = str(getattr(cfg, "provider", "") or "").strip().lower()
+    if not provider:
+        return False
+    try:
+        from ... import providers as providers_mod
+        return not providers_mod.is_local_runtime_label(provider)
+    except Exception:
+        return False
+
+
+def _is_hard_quota_error(status_code: int, body: str,
+                         *, retry_after: float | None = None) -> bool:
+    """True when an HTTP error reflects exhausted credit or hard quota rather
+    than a temporary rate-limit cooldown."""
+    if status_code == 402:
+        return True
+    if status_code not in (400, 403, 429):
+        return False
+    low = (body or "").lower()
+    err_code = ""
+    err_type = ""
+    if low.lstrip().startswith("{"):
+        try:
+            parsed = json.loads(body)
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            err_obj = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+            err_code = str(err_obj.get("code") or "").strip().lower()
+            err_type = str(err_obj.get("type") or "").strip().lower()
+    if err_code in _HARD_QUOTA_CODES or err_type in _HARD_QUOTA_CODES:
+        return True
+    if any(phrase in low for phrase in _HARD_QUOTA_PHRASES):
+        return True
+    if err_code in _SOFT_RATE_CODES or err_type in _SOFT_RATE_CODES:
+        return False
+    if retry_after is None and status_code == 429 and any(
+            phrase in low for phrase in (
+                "exceeded your current quota",
+                "quota exceeded",
+                "quota exhausted",
+                "limit: 0",
+                "daily limit",
+            )):
+        return True
+    return False
+
+
+class _NativeStreamProxy:
+    """Lightweight response wrapper that notes tool-call SSE lines while
+    forwarding `iter_lines()`, `close()`, and attributes unchanged."""
+
+    def __init__(self, resp, on_tool_line):
+        self._resp = resp
+        self._on_tool_line = on_tool_line
+
+    def iter_lines(self, *args, **kwargs):
+        for raw in self._resp.iter_lines(*args, **kwargs):
+            text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or "")
+            if text.startswith("data:") and (
+                '"functionCall"' in text
+                or '"response.function_call_arguments.delta"' in text
+                or ('"response.output_item.added"' in text and '"function_call"' in text)
+            ):
+                self._on_tool_line()
+            yield raw
+
+    def close(self):
+        return self._resp.close()
+
+    def __getattr__(self, name):
+        return getattr(self._resp, name)
 
 
 def _timeout_with_hint(err: LLMError) -> LLMError:
@@ -82,7 +221,10 @@ class _HttpTransportMixin:
     def _reset_session(self) -> None:
         with self._session_lock:
             old = self._session
-            self._session = requests.Session()
+            if type(old).__name__ == "_ThreadLocalSession":
+                self._session = type(old)()
+            else:
+                self._session = requests.Session()
             self._session_used = False
         try:
             old.close()
@@ -175,39 +317,85 @@ class _HttpTransportMixin:
         r.encoding = "utf-8"
         if r.status_code >= 400:
             try:
-                body = r.text[:800]
+                raw_body = (getattr(r, "text", None) or "")[:16384]
+                body = raw_body[:800]
+                retry_after = raw_retry_after(r, body=raw_body)
             finally:
                 _close(r)
             low = body.lower()
+            hosted = _is_hosted_endpoint(self.cfg)
             if any(k in low for k in _LOAD_FAILED):
-                raise ModelLoadError(
-                    f"The server could not load '{self.cfg.model}'.\n{LOAD_HELP}")
+                raise _classify_error(
+                    ModelLoadError(
+                        f"The server could not load '{self.cfg.model}'.\n{LOAD_HELP}"),
+                    status_code=r.status_code, retryable=False, hard_quota=False)
             if any(k in low for k in _TEMPLATE_HINTS):
-                raise TemplateError(body[:400])
+                raise _classify_error(
+                    TemplateError(body[:400]),
+                    status_code=r.status_code, retryable=False, hard_quota=False)
             loading = any(k in low for k in _LOADING)
             if r.status_code in (401, 403):
-                raise LLMError(
-                    f"The provider rejected the credentials "
-                    f"({r.status_code}): {body[:300]}\n{_auth_hint(self.cfg)}")
-            if r.status_code in (429, 503) or loading:
-                raise _Transient(
-                    f"{r.status_code}: {body[:200]}\n  - If rate limits keep "
-                    "pausing long runs, set auto_resume_rate_limits = true so "
-                    "Pedacito waits and resumes the task.",
-                    retry_after=None if loading else _retry_after(r),
-                    rate_limited=not loading)
+                hard_quota = _is_hard_quota_error(
+                    r.status_code, raw_body, retry_after=retry_after)
+                raise _classify_error(
+                    LLMError(
+                        f"The provider rejected the credentials "
+                        f"({r.status_code}): {body[:300]}\n{_auth_hint(self.cfg)}"),
+                    status_code=r.status_code, retryable=False,
+                    hard_quota=hard_quota, retry_after_s=None)
+            if r.status_code == 402:
+                raise _classify_error(
+                    LLMError(f"402 (payment/quota required): {body[:300]}"),
+                    status_code=402, retryable=False, hard_quota=True,
+                    retry_after_s=retry_after)
             if self._context_too_long(body):
                 # chat() catches this, trims the conversation, and retries.
                 self._emit_error_code("context_overflow")
-                raise ContextOverflowError(
-                    f"Server says the request exceeds its context window: "
-                    f"{body[:300]}")
+                raise _classify_error(
+                    ContextOverflowError(
+                        f"Server says the request exceeds its context window: "
+                        f"{body[:300]}"),
+                    status_code=r.status_code, retryable=False, hard_quota=False)
             if r.status_code == 400 and any(h in low for h in _VISION_UNSUPPORTED_HINTS):
-                raise LLMError(
-                    f"The active model '{self.cfg.model}' does not support image "
-                    "inputs. Switch to a vision-capable model (e.g. Gemma 4, "
-                    "Qwen-VL, Claude, or GPT-4o) and try again.\n"
-                    f"Server detail: {body[:300]}")
+                raise _classify_error(
+                    LLMError(
+                        f"The active model '{self.cfg.model}' does not support image "
+                        "inputs. Switch to a vision-capable model (e.g. Gemma 4, "
+                        "Qwen-VL, Claude, or GPT-4o) and try again.\n"
+                        f"Server detail: {body[:300]}"),
+                    status_code=400, retryable=False, hard_quota=False)
+            if r.status_code == 429:
+                if _is_hard_quota_error(429, raw_body, retry_after=retry_after):
+                    raise _classify_error(
+                        LLMError(f"429 (quota/credit exhausted): {body[:300]}"),
+                        status_code=429, retryable=False, hard_quota=True,
+                        retry_after_s=retry_after)
+                raise _classify_error(
+                    _Transient(
+                        f"{r.status_code}: {body[:200]}\n  - If rate limits keep "
+                        "pausing long runs, set auto_resume_rate_limits = true so "
+                        "Pedacito waits and resumes the task.",
+                        retry_after=retry_after, rate_limited=True),
+                    status_code=429, retryable=True, hard_quota=False,
+                    retry_after_s=retry_after)
+            if loading:
+                raise _classify_error(
+                    _Transient(
+                        f"{r.status_code}: {body[:200]}\n  - If rate limits keep "
+                        "pausing long runs, set auto_resume_rate_limits = true so "
+                        "Pedacito waits and resumes the task.",
+                        retry_after=None, rate_limited=False),
+                    status_code=r.status_code, retryable=True, hard_quota=False,
+                    retry_after_s=None)
+            if r.status_code == 503 or (hosted and r.status_code in _HOSTED_TRANSIENT_STATUSES):
+                raise _classify_error(
+                    _Transient(
+                        f"{r.status_code}: {body[:200]}\n  - If rate limits keep "
+                        "pausing long runs, set auto_resume_rate_limits = true so "
+                        "Pedacito waits and resumes the task.",
+                        retry_after=retry_after, rate_limited=True),
+                    status_code=r.status_code, retryable=True, hard_quota=False,
+                    retry_after_s=retry_after)
             if r.status_code >= 500 and not loading:
                 _fail()
             hint = _oom_hint(body) if r.status_code >= 500 else ""
@@ -221,7 +409,9 @@ class _HttpTransportMixin:
                          f"base_url ({self.cfg.base_url}); it usually ends in "
                          "/v1. `pdc models show` and `pdc doctor` list what "
                          "this server actually exposes.")
-            raise LLMError(f"Server returned {r.status_code}: {body[:500]}{hint}")
+            raise _classify_error(
+                LLMError(f"Server returned {r.status_code}: {body[:500]}{hint}"),
+                status_code=r.status_code, retryable=False, hard_quota=False)
         _ok()
         return r
 
@@ -272,44 +462,75 @@ class _HttpTransportMixin:
         r.encoding = "utf-8"
         if r.status_code >= 400:
             try:
-                body = r.text[:800]
-                retry_after = _retry_after(r)
+                raw_body = (getattr(r, "text", None) or "")[:16384]
+                body = raw_body[:800]
+                retry_after = raw_retry_after(r, body=raw_body)
             finally:
                 _close(r)
             if r.status_code in (401, 403):
-                raise LLMError(
-                    f"Anthropic rejected the credentials ({r.status_code}): "
-                    f"{body[:300]}\n"
-                    "  - Set your key via ANTHROPIC_API_KEY (or api_key_env), "
-                    "or api_key in the\n"
-                    "    profile; it is sent as the x-api-key header.")
-            if r.status_code in (429, 529):
-                # 529 is Anthropic's "overloaded" status, retried like a 429.
-                raise _Transient(
-                    f"{r.status_code}: {body[:200]}",
-                    retry_after=retry_after, rate_limited=True)
+                hard_quota = _is_hard_quota_error(
+                    r.status_code, raw_body, retry_after=retry_after)
+                raise _classify_error(
+                    LLMError(
+                        f"Anthropic rejected the credentials ({r.status_code}): "
+                        f"{body[:300]}\n"
+                        "  - Set your key via ANTHROPIC_API_KEY (or api_key_env), "
+                        "or api_key in the\n"
+                        "    profile; it is sent as the x-api-key header."),
+                    status_code=r.status_code, retryable=False,
+                    hard_quota=hard_quota, retry_after_s=None)
+            if r.status_code == 402:
+                raise _classify_error(
+                    LLMError(f"402 (payment/quota required): {body[:300]}"),
+                    status_code=402, retryable=False, hard_quota=True,
+                    retry_after_s=retry_after)
             if self._context_too_long(body):
                 self._emit_error_code("context_overflow")
-                raise ContextOverflowError(
-                    f"Server says the request exceeds its context window: "
-                    f"{body[:300]}")
+                raise _classify_error(
+                    ContextOverflowError(
+                        f"Server says the request exceeds its context window: "
+                        f"{body[:300]}"),
+                    status_code=r.status_code, retryable=False, hard_quota=False)
             low = body.lower()
             if r.status_code == 400 and any(h in low for h in _VISION_UNSUPPORTED_HINTS):
-                raise LLMError(
-                    f"The active model '{self.cfg.model}' does not support image "
-                    "inputs. Switch to a vision-capable model (e.g. Claude, "
-                    "Gemma 4, Qwen-VL, or GPT-4o) and try again.\n"
-                    f"Server detail: {body[:300]}")
+                raise _classify_error(
+                    LLMError(
+                        f"The active model '{self.cfg.model}' does not support image "
+                        "inputs. Switch to a vision-capable model (e.g. Claude, "
+                        "Gemma 4, Qwen-VL, or GPT-4o) and try again.\n"
+                        f"Server detail: {body[:300]}"),
+                    status_code=400, retryable=False, hard_quota=False)
+            if r.status_code == 429:
+                if _is_hard_quota_error(429, raw_body, retry_after=retry_after):
+                    raise _classify_error(
+                        LLMError(f"429 (quota/credit exhausted): {body[:300]}"),
+                        status_code=429, retryable=False, hard_quota=True,
+                        retry_after_s=retry_after)
+                raise _classify_error(
+                    _Transient(
+                        f"{r.status_code}: {body[:200]}",
+                        retry_after=retry_after, rate_limited=True),
+                    status_code=429, retryable=True, hard_quota=False,
+                    retry_after_s=retry_after)
+            if r.status_code in _HOSTED_TRANSIENT_STATUSES:
+                raise _classify_error(
+                    _Transient(
+                        f"{r.status_code}: {body[:200]}",
+                        retry_after=retry_after, rate_limited=True),
+                    status_code=r.status_code, retryable=True, hard_quota=False,
+                    retry_after_s=retry_after)
             if r.status_code >= 500:
                 _fail()
-            raise LLMError(f"Server returned {r.status_code}: {body[:500]}")
+            raise _classify_error(
+                LLMError(f"Server returned {r.status_code}: {body[:500]}"),
+                status_code=r.status_code, retryable=False, hard_quota=False)
         _ok()
         return r
 
     def _native_http_post(self, url: str, payload: dict, headers: dict,
                           *, stream: bool = False,
                           auth_hint: str = "",
-                          transient_statuses: tuple[int, ...] = (429, 503),
+                          transient_statuses: tuple[int, ...] = _HOSTED_TRANSIENT_STATUSES,
                           trip_circuit: bool = True):
         """Shared HTTP POST + error taxonomy for native provider transports."""
         self._check_circuit()
@@ -351,31 +572,187 @@ class _HttpTransportMixin:
         r.encoding = "utf-8"
         if r.status_code >= 400:
             try:
-                body = r.text[:800]
-                retry_after = _retry_after(r)
+                raw_body = (getattr(r, "text", None) or "")[:16384]
+                body = raw_body[:800]
+                retry_after = raw_retry_after(r, body=raw_body)
             finally:
                 _close(r)
-            if r.status_code in (401, 403) and auth_hint:
-                raise LLMError(
-                    f"{auth_hint} ({r.status_code}): {body[:300]}")
-            if r.status_code in transient_statuses:
-                raise _Transient(
-                    f"{r.status_code}: {body[:200]}",
-                    retry_after=retry_after, rate_limited=True)
+            if r.status_code in (401, 403):
+                hard_quota = _is_hard_quota_error(
+                    r.status_code, raw_body, retry_after=retry_after)
+                msg = (f"{auth_hint} ({r.status_code}): {body[:300]}"
+                       if auth_hint else
+                       f"The provider rejected the credentials ({r.status_code}): "
+                       f"{body[:300]}\n{_auth_hint(self.cfg)}")
+                raise _classify_error(
+                    LLMError(msg),
+                    status_code=r.status_code, retryable=False,
+                    hard_quota=hard_quota, retry_after_s=None)
+            if r.status_code == 402:
+                raise _classify_error(
+                    LLMError(f"402 (payment/quota required): {body[:300]}"),
+                    status_code=402, retryable=False, hard_quota=True,
+                    retry_after_s=retry_after)
             if self._context_too_long(body):
                 self._emit_error_code("context_overflow")
-                raise ContextOverflowError(
-                    f"Server says the request exceeds its context window: "
-                    f"{body[:300]}")
+                raise _classify_error(
+                    ContextOverflowError(
+                        f"Server says the request exceeds its context window: "
+                        f"{body[:300]}"),
+                    status_code=r.status_code, retryable=False, hard_quota=False)
             low = body.lower()
             if r.status_code == 400 and any(h in low for h in _VISION_UNSUPPORTED_HINTS):
-                raise LLMError(
-                    f"The active model '{self.cfg.model}' does not support image "
-                    "inputs. Switch to a vision-capable model (e.g. Claude, "
-                    "Gemini, Gemma 4, Qwen-VL, or GPT-4o) and try again.\n"
-                    f"Server detail: {body[:300]}")
+                raise _classify_error(
+                    LLMError(
+                        f"The active model '{self.cfg.model}' does not support image "
+                        "inputs. Switch to a vision-capable model (e.g. Claude, "
+                        "Gemini, Gemma 4, Qwen-VL, or GPT-4o) and try again.\n"
+                        f"Server detail: {body[:300]}"),
+                    status_code=400, retryable=False, hard_quota=False)
+            if r.status_code == 429:
+                if _is_hard_quota_error(429, raw_body, retry_after=retry_after):
+                    raise _classify_error(
+                        LLMError(f"429 (quota/credit exhausted): {body[:300]}"),
+                        status_code=429, retryable=False, hard_quota=True,
+                        retry_after_s=retry_after)
+                raise _classify_error(
+                    _Transient(
+                        f"{r.status_code}: {body[:200]}",
+                        retry_after=retry_after, rate_limited=True),
+                    status_code=429, retryable=True, hard_quota=False,
+                    retry_after_s=retry_after)
+            if r.status_code in transient_statuses and r.status_code not in _NON_RETRYABLE_STATUSES:
+                raise _classify_error(
+                    _Transient(
+                        f"{r.status_code}: {body[:200]}",
+                        retry_after=retry_after, rate_limited=True),
+                    status_code=r.status_code, retryable=True, hard_quota=False,
+                    retry_after_s=retry_after)
             if r.status_code >= 500:
                 _fail()
-            raise LLMError(f"Server returned {r.status_code}: {body[:500]}")
+            raise _classify_error(
+                LLMError(f"Server returned {r.status_code}: {body[:500]}"),
+                status_code=r.status_code, retryable=False, hard_quota=False)
         _ok()
         return r
+
+    def _run_native_stream_resilient(
+        self,
+        r,
+        *,
+        parse_stream_fn,
+        stream_cancelled_cls,
+        stream_error_cls,
+        on_json_fallback,
+        native: bool,
+        prompt_est: int,
+        t0: float,
+        external_cancel,
+        on_stream,
+        provider_name: str,
+        stream: bool = True,
+        on_parsed_extra=None,
+        reasoning_transport: str = "",
+    ) -> str:
+        """Run ``_run_native_stream`` while catching ``RequestException`` inside
+        ``iter_lines()``, preserving partial output, recording whether tokens
+        were committed, and updating circuit-breaker telemetry."""
+        self.stream_tokens_committed = False
+        seen_text: list[str] = []
+        seen_reasoning: list[str] = []
+        seen_tool = [False]
+
+        def _mark_tool() -> None:
+            seen_tool[0] = True
+
+        proxy = _NativeStreamProxy(r, _mark_tool)
+
+        def _wrapped_parse(resp, *, on_text=None, on_reasoning=None, cancel_check=None):
+            def _on_text(delta: str) -> None:
+                if delta:
+                    seen_text.append(delta)
+                if on_text is not None:
+                    on_text(delta)
+
+            def _on_reasoning(delta: str) -> None:
+                if delta:
+                    seen_reasoning.append(delta)
+                if on_reasoning is not None:
+                    on_reasoning(delta)
+
+            return parse_stream_fn(
+                resp, on_text=_on_text, on_reasoning=_on_reasoning,
+                cancel_check=cancel_check)
+
+        try:
+            result = self._run_native_stream(
+                proxy,
+                parse_stream_fn=_wrapped_parse,
+                stream_cancelled_cls=stream_cancelled_cls,
+                stream_error_cls=stream_error_cls,
+                on_json_fallback=on_json_fallback,
+                native=native,
+                prompt_est=prompt_est,
+                t0=t0,
+                external_cancel=external_cancel,
+                on_stream=on_stream,
+                provider_name=provider_name,
+                on_parsed_extra=on_parsed_extra,
+                reasoning_transport=reasoning_transport,
+            )
+            self.stream_tokens_committed = bool(
+                (result or "").strip() or seen_reasoning or seen_tool[0]
+                or getattr(self, "last_tool_calls", None)
+            )
+            return result
+        except requests.exceptions.RequestException as e:
+            if self._cancel_requested(external_cancel):
+                partial = "".join(seen_text)
+                reasoning_text = "".join(seen_reasoning)
+                self.partial_text = partial
+                self.last_reasoning_chars = len(reasoning_text)
+                self.last_stream_content = partial[-_STREAM_LIVE_BUFFER:]
+                self.last_stream_reasoning = reasoning_text[-_STREAM_LIVE_BUFFER:]
+                raise RunCancelledError(
+                    "Stopped by user; the partial reply is kept in "
+                    "client.partial_text.") from e
+            self._record_failure()
+            text = "".join(seen_text)
+            reasoning_text = "".join(seen_reasoning)
+            committed = bool(text.strip() or reasoning_text or seen_tool[0])
+            self.partial_text = text
+            self.last_reasoning_chars = len(reasoning_text)
+            self.stream_tokens_committed = committed
+            self.last_stream_content = text[-_STREAM_LIVE_BUFFER:]
+            self.last_stream_reasoning = reasoning_text[-_STREAM_LIVE_BUFFER:]
+            if stream and text.strip() and not seen_tool[0]:
+                self.stream_truncated = True
+                self._account({}, None, time.time() - t0, prompt_est, text)
+                self.last_stream_tokens = int(self.last_completion_tokens or 0)
+                self.last_stream_tok_per_s = self.last_tok_per_s
+                self._emit_stream_event({
+                    "kind": "llm_stream",
+                    "phase": self.stream_phase or "content",
+                    "delta_reasoning": "",
+                    "delta_content": "",
+                    "tokens_so_far": int(self.last_completion_tokens or 0),
+                    "tok_per_sec": round(self.last_stream_tok_per_s, 1),
+                    "elapsed_s": round(max(time.time() - t0, 0.001), 3),
+                    "site": self.site or "call",
+                    "model": str(getattr(self.cfg, "model", "") or ""),
+                }, callback=on_stream)
+                print(
+                    f"\n[connection dropped mid-reply ({type(e).__name__}); "
+                    "treating the reply as cut off]",
+                    file=sys.stderr,
+                )
+                return text
+            oom = _oom_hint(str(e))
+            raise _classify_error(
+                LLMError(
+                    f"The connection to {self.cfg.base_url} dropped mid-reply "
+                    f"({type(e).__name__}: {str(e)[:160]}).{oom}"),
+                retryable=(not committed) and not bool(oom),
+                hard_quota=False,
+                tokens_committed=committed,
+            ) from e

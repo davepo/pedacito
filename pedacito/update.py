@@ -294,8 +294,10 @@ def detect_install_method(*, query_pipx: bool = True) -> str:
         if "pipx" in parts or ("venvs" in parts and "pedacito" in parts):
             return "pipx"
     if sys.prefix != sys.base_prefix:
-        if _pyvenv_cfg_mentions_pipx() or (query_pipx
-                                           and _pipx_list_has_pedacito()):
+        prefix_parts = [p.lower() for p in Path(sys.prefix).parts]
+        if _pyvenv_cfg_mentions_pipx() or "pipx" in prefix_parts or (
+            "venvs" in prefix_parts and "pedacito" in prefix_parts
+        ):
             return "pipx"
         return "venv"
     if query_pipx and _pipx_list_has_pedacito():
@@ -371,6 +373,18 @@ def _stop_process(proc: subprocess.Popen, *, group: bool = True) -> None:
         pass
 
 
+def failed_upgrade_summary(code: int, command: str = "", *,
+                           version: str = __version__) -> str:
+    """Human-readable summary when an upgrade fails: reports active version
+    and clear recovery steps without implying a restart."""
+    cmd_hint = f" Re-run `{command}` or check the output above." if command else ""
+    return (
+        f"Upgrade failed (exit {code}). Active installed version remains "
+        f"{version}.{cmd_hint} Resolve any dependency or network issues before "
+        "retrying; do not restart into a failed upgrade."
+    )
+
+
 def run_upgrade(argv: list[str], on_line=None, timeout: float | None = None,
                 cancel: threading.Event | None = None) -> int:
     """Run an upgrade argv list (shell=False) and stream its combined
@@ -379,8 +393,8 @@ def run_upgrade(argv: list[str], on_line=None, timeout: float | None = None,
     drained by a small reader thread so `timeout` is a real wall-clock
     deadline even when the child produces no output at all, and `cancel` is
     polled while waiting so Stop takes effect during a silent `pip` run."""
-    kwargs = {"shell": False, "stdout": subprocess.PIPE,
-              "stderr": subprocess.STDOUT,
+    kwargs = {"shell": False, "stdin": subprocess.DEVNULL,
+              "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT,
               "encoding": "utf-8", "errors": "replace"}
     isolated = cancel is not None or timeout is not None
     if isolated:
@@ -464,9 +478,13 @@ def run_upgrade(argv: list[str], on_line=None, timeout: float | None = None,
             emit(item.rstrip("\n"))
         try:
             # stdout is at EOF, so the child is exiting; a short grace wait only.
-            return proc.wait(timeout=5.0)
+            rc = proc.wait(timeout=5.0)
+            if rc != 0:
+                emit(failed_upgrade_summary(rc, " ".join(str(a) for a in argv)))
+            return rc
         except subprocess.TimeoutExpired:
             _stop_and_wait(group=isolated)
+            emit(failed_upgrade_summary(1, " ".join(str(a) for a in argv)))
             return 1
     finally:
         if proc.stdout is not None:

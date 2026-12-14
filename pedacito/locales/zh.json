@@ -673,6 +673,8 @@
   "gui.scout": "侦察",
   "gui.auto_route": "自动委派",
   "gui.auto_route_title": "专家模型委派（auto_route_specialties）：每个任务都会委派给专长最匹配的模型配置档。聊天模式路由（Ask/Task/Auto/Plan）与此无关。",
+  "gui.subagents": "子代理",
+  "gui.subagents_title": "子代理（allow_subagents）：允许代理派生隔离的工作子代理，以并行执行调研、编码或验证任务。",
   "gui.post_edit_verify": "编辑后验证",
   "gui.indexed": "已索引",
   "gui.no_index": "无索引",
@@ -1883,5 +1885,16 @@
   "tui.persona.unknown": "未知人格包 ‘{id}’。可用项：{available}",
   "tui.persona.usage": "用法：/persona [id|list|default]",
   "cli.opt.persona_pack": "风格化人格包（default、the_captain、the_maverick、the_fixer、the_atelier、the_alchemist 或用户自定义 ID）",
-  "cli.opt.agent_role": "功能性 AgentPersona 角色（planner、builder、reviewer、tester、documenter、creator）；--persona 的别名"
+  "cli.opt.agent_role": "功能性 AgentPersona 角色（planner、builder、reviewer、tester、documenter、creator）；--persona 的别名",
+  "gui.session.subagent_pill": "子代理",
+  "gui.session.subagents_count": "{count} 个子代理",
+  "gui.session.status_running": "运行中",
+  "gui.session.status_waiting_subagent": "等待子代理",
+  "gui.session.status_waiting_permission": "等待权限",
+  "gui.session.status_waiting_review": "等待审核",
+  "gui.session.status_paused_rate_limit": "已暂停（速率限制冷却）",
+  "gui.session.status_done": "已完成",
+  "gui.session.status_stopped": "已停止",
+  "gui.session.status_failed": "已失败",
+  "gui.session.status_idle": "空闲"
 }

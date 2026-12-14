@@ -35,9 +35,18 @@ from pathlib import Path
 from . import fileio, index_store, testlinks
 from .chunker import Chunk, chunk_source
 from .imports import raw_imports
-from .llm import LLMError, ModelLoadError, estimate_tokens
+from .llm import CancelledError, LLMError, ModelLoadError, estimate_tokens
 from .references import chunk_reference
-from .select import CODE_EXTS, PY_EXTS, REFERENCE_EXTS, Matcher, select
+from .select import (
+    CODE_EXTS,
+    EXTENSIONLESS_NAMES,
+    PY_EXTS,
+    REFERENCE_EXTS,
+    UNITY_TEXT_EXTS,
+    Matcher,
+    is_text_unity_asset,
+    select,
+)
 
 logger = logging.getLogger(__name__)
 _BEST_EFFORT_ERRORS = (
@@ -111,14 +120,15 @@ def _cwd_has_files(d: Path) -> bool:
 def infer_root(paths: list[str]) -> Path:
     """Project root when --root wasn't given.
 
-    A path that lives inside the current working directory walks upward to the
-    nearest enclosing project root (a folder carrying `.git`, `.pedacito`,
-    `.pedacito.toml`, `pyproject.toml`, `package.json`, `Cargo.toml` or
-    `go.mod`) -- so `pedacito ask tests/test_bookmarks.py` anchors at the repo
-    root instead of re-rooting the project at `tests/` (BUG-007). With no
-    marker anywhere (a standalone file in a temp dir), the old common-ancestor
-    rule still applies, and a path OUTSIDE the CWD keeps that rule too, so
-    `pedacito ask ~/code/anki` still uses that project, not the caller's CWD.
+    Every path (whether inside the current working directory or an external
+    repository subpath) walks upward past ``cwd`` to the nearest enclosing
+    project root (a folder carrying ``.git``, ``.pedacito``,
+    ``.pedacito.toml``, ``.pedacitoignore``, ``pyproject.toml``,
+    ``package.json``, ``Cargo.toml`` or ``go.mod``) -- preventing duplicate
+    ``.pedacito/`` state folders inside subdirectories. With no marker
+    anywhere up the tree, a markerless ``cwd`` with regular files anchors at
+    ``cwd`` for in-cwd paths, while standalone paths keep the
+    common-ancestor / single-path-parent rule.
     """
     if isinstance(paths, str):
         # A command whose positional is optional (`rpc`) hands one string;
@@ -126,7 +136,7 @@ def infer_root(paths: list[str]) -> Path:
         paths = [paths]
     resolved = []
     for p in paths:
-        q = Path(p).resolve()
+        q = Path(p).expanduser().resolve()
         resolved.append(q if q.is_dir() else q.parent)
     if not resolved:
         return Path.cwd().resolve()
@@ -140,34 +150,42 @@ def infer_root(paths: list[str]) -> Path:
         except ValueError:
             return False
 
-    # Every given path inside the CWD shares the CWD's enclosing project root:
-    # walk up from each one to the nearest marker, then use the deepest such
-    # root (the one closest to the paths, never shallower than the CWD itself).
-    if all(_inside_cwd(r) for r in resolved):
-        candidates: list[Path] = []
-        for r in resolved:
-            cur = r
-            while True:
-                if _has_project_marker(cur):
-                    candidates.append(cur)
-                    break
-                if cur == cwd:
-                    break
-                nxt = cur.parent
-                if nxt == cur:
-                    break
-                cur = nxt
-        if candidates:
-            # The deepest marker is the tightest enclosing project.
-            return max(candidates, key=lambda c: len(c.parts))
-        # No marker anywhere up to the CWD. If the CWD itself looks like a
-        # project (it has source files at the top level, even without a
-        # recognised marker), anchor there -- `pdc ask tests/foo.py` from a
-        # markerless project root must not re-root at `tests/`. Otherwise (a
-        # standalone file in an empty temp dir) fall through to the original
-        # common-ancestor / single-path-parent rule below.
-        if _cwd_has_files(cwd):
-            return cwd
+    # Walk upward from each path (past cwd, including external repo subpaths)
+    # to the nearest enclosing project root marker, never climbing into
+    # filesystem/home/shared-temp roots (e.g. `/`, `~`, `/tmp`) which can
+    # carry stray `.pedacito` folders from unrelated runs.
+    import tempfile
+    stop_ancestors = {Path("/")}
+    for base in (Path.home(), Path(tempfile.gettempdir()), Path("/tmp"), Path("/var/tmp")):
+        try:
+            stop_ancestors.add(base.resolve())
+        except OSError:
+            pass
+
+    candidates: list[Path] = []
+    for r in resolved:
+        cur = r
+        while True:
+            if cur in stop_ancestors:
+                break
+            if _has_project_marker(cur):
+                candidates.append(cur)
+                break
+            nxt = cur.parent
+            if nxt == cur:
+                break
+            cur = nxt
+    if candidates:
+        # The deepest marker is the tightest enclosing project.
+        return max(candidates, key=lambda c: len(c.parts))
+
+    # No marker anywhere up the tree. If every path is inside CWD and CWD
+    # itself looks like a markerless project (has source files at top level),
+    # anchor there -- `pdc ask tests/foo.py` from a markerless project root
+    # must not re-root at `tests/`. Otherwise (a standalone file in an empty
+    # temp dir) fall through to the common-ancestor / single-path-parent rule.
+    if all(_inside_cwd(r) for r in resolved) and _cwd_has_files(cwd):
+        return cwd
 
     if len(resolved) == 1:
         return resolved[0]
@@ -279,6 +297,11 @@ class Index:
         # set by stale() when stat entries were refreshed without content
         # changes; callers persist the index so the next run skips the hashes
         self.stats_refreshed = False
+        # the exact rel paths whose [mtime_ns, size] was refreshed by stale()
+        # without a content change (stat-only updates). Callers persist ONLY
+        # these (plus changed/missing/added) via save_files() instead of a
+        # full save().
+        self.refreshed_stat_files: list[str] = []
         # bumped by every mutation; derived caches key off it
         self.generation = 0
         # (file::qualname) of units whose summary predates their last edit
@@ -297,6 +320,9 @@ class Index:
         # `close()` releases; load/save use short-lived stores instead, so this
         # is usually None.
         self._store = None
+        # Optional cancellation token checked between files during save/save_files
+        # (the GUI sets it to the active job's cancel_event before a long refresh).
+        self.cancel_event = None
         self._build_symbol_caches()
 
     # ------------------------------------------------------------- lookups
@@ -406,8 +432,9 @@ class Index:
 
         A file whose recorded [mtime_ns, size] still matches is skipped
         without hashing. When only the stat differs (a touch) the file is
-        hashed and, if unchanged, its stat entry is refreshed and
-        `stats_refreshed` is set.
+        hashed and, if unchanged, its stat entry is refreshed: the exact path
+        is recorded in `refreshed_stat_files` (and the `stats_refreshed`
+        flag is set) so the caller persists just those entries.
 
         WP-9004: the exists/stat/hash I/O runs OUTSIDE `self._lock` (a
         full-repo SHA pass must not block every reader and mutation); the
@@ -434,12 +461,14 @@ class Index:
                 refreshed[rel] = stat_now
         with self._lock:
             self.stats_refreshed = False
+            self.refreshed_stat_files = []
             for rel, stat_now in refreshed.items():
                 # Skip entries re-indexed since the snapshot: their fresh
                 # stat must not be overwritten with the older reading.
                 if self.file_stats.get(rel) == stats.get(rel):
                     self.file_stats[rel] = stat_now
                     self.stats_refreshed = True
+                    self.refreshed_stat_files.append(rel)
         return changed, missing
 
     def is_reference(self, rel: str) -> bool:
@@ -969,16 +998,22 @@ class Index:
         with self._lock:
             records = self._store_records()
             current_files = {r["rel"] for r in records}
-            with index_store.IndexStore(self.root) as store:
-                for old_rel in store.list_files():
-                    if old_rel not in current_files:
-                        store.remove_file(old_rel)
-                store.upsert_files_batch(records)
-            try:
-                (self.root / INDEX_DIR / INDEX_FILE).unlink(missing_ok=True)
-            except OSError:
-                pass
-            return self.root / INDEX_DIR / index_store.INDEX_DB_FILE
+        # WP-9101: release Index._lock before SQLite I/O (matching save_files)
+        # so concurrent readers (/api/state, find_symbol) never block on disk
+        # writes. The snapshot (`records` / `current_files`) is taken under the
+        # lock; the store write below runs unlocked.
+        with index_store.IndexStore(self.root) as store:
+            for old_rel in store.list_files():
+                if old_rel not in current_files:
+                    store.remove_file(old_rel)
+            store.upsert_files_batch(records,
+                                     cancel_event=getattr(self, "cancel_event",
+                                                          None))
+        try:
+            (self.root / INDEX_DIR / INDEX_FILE).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return self.root / INDEX_DIR / index_store.INDEX_DB_FILE
 
     def save_files(self, rels) -> Path:
         """Incremental persistence (WP-9004 / ARCH-20): write ONLY the given
@@ -1001,7 +1036,8 @@ class Index:
             return self.save()
         with index_store.IndexStore(self.root) as store:
             if records:
-                store.upsert_files_batch(records)
+                store.upsert_files_batch(
+                    records, cancel_event=getattr(self, "cancel_event", None))
             for rel in removed:
                 store.delete_file(rel)
         try:
@@ -1355,11 +1391,66 @@ def _decode_bytes(raw: bytes) -> str:
     return text
 
 
+DEFAULT_MAX_CODE_BYTES = 1_000_000
+
+
+def _max_code_bytes(cfg) -> int:
+    try:
+        val = int(getattr(cfg, "max_code_bytes", 0) or 0)
+    except (TypeError, ValueError):
+        val = 0
+    return val if val > 0 else DEFAULT_MAX_CODE_BYTES
+
+
+def _oversized_code_chunks(rel: str, path: Path, size: int, suffix: str) -> list[Chunk]:
+    """Bounded header chunk for multi-megabyte generated code files so AST /
+    tree-sitter parsing never stalls or OOMs."""
+    preview = ""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(1024).decode("utf-8", "replace")
+        lines = head.splitlines()
+        if lines:
+            preview = lines[0][:160]
+    except OSError:
+        pass
+    ext_label = suffix.lstrip(".") or "file"
+    sig = f"{ext_label}, {size // 1024}KB (too large to index; use grep or read)"
+    digest = hashlib.sha256(f"{rel}:{size}:{sig}".encode("utf-8", "replace")).hexdigest()[:16]
+    return [Chunk(
+        file=rel,
+        qualname="content",
+        kind="reference",
+        start=1,
+        end=0,
+        signature=sig,
+        docline=preview,
+        source="",
+        sha=digest,
+    )]
+
+
 def _chunk_with_imports(rel: str, path: Path, cfg, raw: bytes | None = None
                         ) -> tuple[list[Chunk], list[str]]:
     """(chunks, full import specifiers) for one file; one read and one AST
     parse of the file."""
     suffix = path.suffix.lower()
+    if suffix in UNITY_TEXT_EXTS:
+        max_ref = int(getattr(cfg, "max_reference_bytes", 2_000_000) or 2_000_000)
+        if not is_text_unity_asset(path, max_ref):
+            return [], []
+    is_code_ast = suffix in PY_EXTS or _ts_available_for(suffix)
+    if is_code_ast:
+        max_code = _max_code_bytes(cfg)
+        if raw is not None:
+            size = len(raw)
+        else:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+        if size > max_code:
+            return _oversized_code_chunks(rel, path, size, suffix), []
     if suffix in PY_EXTS:
         src = _decode_bytes(raw) if raw is not None else fileio.read_text(path)
         tree = ast.parse(src)
@@ -1470,6 +1561,8 @@ def _summarise_units(idx: "Index", todo: list[Chunk], client, cfg, cache: dict,
     lock = threading.Lock()
 
     def work(group: list[Chunk]) -> list[str]:
+        if _cancel_set(cfg):
+            raise CancelledError("index build cancelled (Stop pressed)")
         if len(group) == 1:
             c = group[0]
             return [_ask(client, cfg, SUMMARY_SYSTEM, _unit_prompt(c, cfg),
@@ -1505,6 +1598,9 @@ def _summarise_units(idx: "Index", todo: list[Chunk], client, cfg, cache: dict,
     try:
         if workers == 1:
             for i, group in enumerate(groups, 1):
+                if _cancel_set(cfg):
+                    raise CancelledError(
+                        "index build cancelled (Stop pressed)")
                 if verbose:
                     print(f"  [{i}/{len(groups)}] {group[0].key}"
                           + (f" (+{len(group) - 1})" if len(group) > 1 else ""),
@@ -1533,12 +1629,38 @@ def _summarise_units(idx: "Index", todo: list[Chunk], client, cfg, cache: dict,
 
 def indexable_exts(cfg) -> set[str]:
     """The file extensions `build` selects: code, plus reference material and
-    any extra extensions the config enables."""
+    any extra extensions (or extensionless filenames) the config enables."""
     exts = set(CODE_EXTS)
     if cfg.include_references:
         exts |= set(REFERENCE_EXTS)
-    exts |= {e if e.startswith(".") else "." + e for e in cfg.extra_extensions}
+    for raw_ext in cfg.extra_extensions:
+        item = str(raw_ext or "").strip()
+        if not item:
+            continue
+        low = item.lower()
+        if item.startswith("."):
+            exts.add(low)
+        elif low in EXTENSIONLESS_NAMES or "." in item or item[:1].isupper():
+            exts.add(low)
+        else:
+            exts.add("." + low)
     return exts
+
+
+def _cancel_set(cfg) -> bool:
+    """True when the run's cancellation token is set (read off the config)."""
+    source = getattr(cfg, "_cancel_event", None)
+    if source is None:
+        return False
+    checker = getattr(source, "is_set", None)
+    try:
+        if callable(checker):
+            return bool(checker())
+        if callable(source):
+            return bool(source())
+        return bool(source)
+    except Exception:
+        return False
 
 
 def build(paths: list[str], cfg, client=None, root: Path | None = None,
@@ -1559,6 +1681,11 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
     """
     root = (root or Path.cwd()).resolve()
     matcher = matcher if matcher is not None else Matcher.from_files(root)
+
+    def _cancel():
+        # Checked between files so a Stop aborts a long build promptly.
+        if _cancel_set(cfg):
+            raise CancelledError("index build cancelled (Stop pressed)")
 
     files = select(paths, root, matcher, indexable_exts(cfg))
     # BUG-03: `select()` already drops sensitive files, but `build` re-checks
@@ -1595,14 +1722,19 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
     imports_by_file: dict[str, list[str]] = {}
     hashes_by_rel: dict[str, str] = {}
     stats_by_rel: dict[str, list] = {}
+    max_code = _max_code_bytes(cfg)
     for f, rel in kept:
+        _cancel()
         raw: bytes | None = None
+        st = file_stat(f)
         try:
             # One read per code file: Python and tree-sitter files are fully
             # read anyway, so read them once here and reuse the bytes for both
             # chunking and the content hash (the reference path hashes on
             # demand). Matches `reindex_file`'s single-read pattern.
-            if f.suffix.lower() in PY_EXTS or _ts_available_for(f.suffix.lower()):
+            suffix = f.suffix.lower()
+            if (suffix in PY_EXTS or _ts_available_for(suffix)) and (
+                    st is None or st[1] <= max_code):
                 raw = f.read_bytes()
             got, imps = _chunk_with_imports(rel, f, cfg, raw=raw)
             chunks.extend(got)
@@ -1617,7 +1749,6 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
             hashlib.sha256(raw).hexdigest()[:16] if raw is not None
             else file_hash(f)
         )
-        st = file_stat(f)
         if st is not None:
             stats_by_rel[rel] = st
 
@@ -1670,6 +1801,7 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
 
     # file summaries first: they carry the tier-0 map
     for rel in idx.files:
+        _cancel()
         if rel not in skeletons or rel in idx.file_summaries:
             continue   # skipped reference file, or already loaded from the cache
         skel, key = skeletons[rel]
@@ -1719,8 +1851,10 @@ def _reindex_file_into(index: Index, rel: str, cfg) -> bool:
     path = root / rel
     suffix = path.suffix.lower()
     raw: bytes | None = None
+    st = file_stat(path)
     try:
-        if suffix in PY_EXTS or _ts_available_for(suffix):
+        if (suffix in PY_EXTS or _ts_available_for(suffix)) and (
+                st is None or st[1] <= _max_code_bytes(cfg)):
             raw = path.read_bytes()
         new, imports = _chunk_with_imports(rel, path, cfg, raw=raw)
     except (SyntaxError, OSError, UnicodeError) as e:
@@ -1732,7 +1866,6 @@ def _reindex_file_into(index: Index, rel: str, cfg) -> bool:
                    if c.summary}
     digest = (hashlib.sha256(raw).hexdigest()[:16] if raw is not None
               else file_hash(path))
-    st = file_stat(path)
     # WP-8102: the whole in-memory mutation is one critical section so a
     # concurrent reader/watcher never observes a half-updated file.
     with index._lock:

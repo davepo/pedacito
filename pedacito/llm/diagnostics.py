@@ -579,6 +579,95 @@ def unload_model(client) -> str:
     return ""
 
 
+def _cancel_if(cancel_event) -> None:
+    """Raise ``CancelledError`` when ``cancel_event`` is set (or callable and
+    returns True). No-op when ``cancel_event`` is None. Checked before every
+    unload/load in a swap so a Stop leaks zero leases (M9 / LH2)."""
+    if cancel_event is None:
+        return
+    try:
+        if hasattr(cancel_event, "is_set"):
+            cancelled = bool(cancel_event.is_set())
+        elif callable(cancel_event):
+            cancelled = bool(cancel_event())
+        else:
+            cancelled = False
+    except Exception:
+        cancelled = False
+    if cancelled:
+        from .errors import CancelledError
+        raise CancelledError("swap cancelled (Stop pressed)")
+
+
+def verify_residency_freed(base_url: str, model_id: str) -> bool:
+    """Adapter verification that a LOCAL model is no longer resident.
+
+    Re-probes the server's ``loaded_models`` (the same listing the unload
+    handshake uses) and returns True only when ``model_id`` is absent. Never
+    assumes an HTTP 200 from the unload endpoint actually freed VRAM
+    (LH2 / W096). A probe failure returns False: unverifiable is not freed,
+    so a caller that needs certainty treats the swap as unconfirmed rather
+    than safe.
+    """
+    try:
+        from .. import servers as servers_mod
+        state = servers_mod._probe_server(
+            {"base_url": str(base_url or ""), "provider": ""})
+    except Exception:
+        return False
+    loaded = [str(m) for m in (state.get("loaded_models") or []) if m]
+    return str(model_id or "") not in loaded
+
+
+def verified_unload_model(client, *, cancel_event=None, verify_eviction=None,
+                          reason: str = "model_swap") -> dict:
+    """Unload `client`'s LOCAL model and VERIFY residency actually freed.
+
+    Returns a structured dict (never raises):
+        ``{"ok", "model", "unloaded", "verified", "skipped", "error"}``
+
+    ``ok`` is True only when the model was evicted AND residency was confirmed
+    freed by an adapter re-check, per LH2: an HTTP 200 from the unload endpoint
+    is NOT taken as proof VRAM was freed. ``invalidate_readiness`` (from
+    ``pedacito.llm.transports.local``) is called on every confirmed unload per
+    ``readiness_invalidation_contract.md``. ``verify_eviction`` overrides the
+    adapter check (injectable seam for tests): it receives
+    ``(base_url, model_id)`` and returns True when residency is gone.
+    """
+    cfg = getattr(client, "cfg", None)
+    model = str(getattr(cfg, "model", "") or "") if cfg is not None else ""
+    base_url = str(getattr(cfg, "base_url", "") or "") if cfg is not None else ""
+    if cfg is None or not _is_local_server(cfg) or not model:
+        return {"ok": True, "model": model, "unloaded": False,
+                "verified": True, "skipped": True, "error": ""}
+    _cancel_if(cancel_event)
+    # Resolve the unload through the package facade (`pedacito.llm.unload_model`)
+    # so a monkeypatched unload seam (tests, callers) is honoured.
+    from . import unload_model as _unload_impl
+    unloaded = _unload_impl(client)
+    if not unloaded:
+        # Refused (lease veto / pin / guard) or the endpoint failed.
+        return {"ok": False, "model": model, "unloaded": False,
+                "verified": False, "skipped": True,
+                "error": "unload refused or failed"}
+    if verify_eviction is not None:
+        try:
+            verified = bool(verify_eviction(base_url, model))
+        except Exception:
+            verified = False
+    else:
+        verified = verify_residency_freed(base_url, model)
+    if verified:
+        try:
+            from .transports.local import invalidate_readiness
+            invalidate_readiness(base_url, model, reason=reason)
+        except Exception:
+            pass
+    return {"ok": verified, "model": model, "unloaded": True,
+            "verified": verified, "skipped": False,
+            "error": "" if verified else "residency not confirmed freed"}
+
+
 
 
 

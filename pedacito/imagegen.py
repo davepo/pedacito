@@ -696,13 +696,23 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
     auto_evict = bool(getattr(pcfg, "auto_evict_servers", True))
 
     # A local image server shares the GPU with the chat server(s): evict any
-    # other resident local model first (best-effort, never fatal).
+    # other resident local model first (best-effort, never fatal). Every
+    # confirmed eviction invalidates the readiness/tokenizer cache per
+    # readiness_invalidation_contract.md.
+    other_eviction = None
     if auto_evict and local_server:
         try:
             from . import servers
-            servers.evict_other_local_servers(
+            other_eviction = servers.evict_other_local_servers(
                 str(getattr(pcfg, "active_profile", "") or "") or base_url,
                 pcfg)
+        except Exception:
+            other_eviction = None
+    if other_eviction:
+        try:
+            from . import roles
+            roles._invalidate_evictions(other_eviction.get("evicted"),
+                                        reason="unload")
         except Exception:
             pass
 
@@ -721,6 +731,13 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
                     same_server_eviction.get("message") or "")
         except Exception:
             same_server_eviction = None
+    if same_server_eviction:
+        try:
+            from . import roles
+            roles._invalidate_evictions(same_server_eviction.get("evicted"),
+                                        reason="unload")
+        except Exception:
+            pass
 
     # D14 / H7: the model-called image tool is gated by the unified policy
     # engine (network to the image endpoint, write to the output path). The
@@ -908,6 +925,29 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
 
     fileio.write_bytes(dest, image_bytes)
 
+    # W096: after LOCAL image generation, unload the diffusion weights and
+    # re-warm the chat LLM so the conversation continues with context intact.
+    # Only when the calling config is a chat model (not itself an image
+    # profile) — a pure image-profile caller has no chat LLM to restore.
+    # Best-effort: a failure never discards the generated image.
+    rewind = None
+    chat_client = None
+    try:
+        from . import session_ctx
+        sess = session_ctx.current_session()
+        if sess is not None:
+            chat_client = getattr(sess, "client", None)
+    except Exception:
+        chat_client = None
+    if local_server and not profile_is_image_model(cfg):
+        try:
+            from . import roles
+            rewind = roles.rewind_after_image(
+                cfg, pcfg, chat_client=chat_client,
+                cancel_event=cancel_event)
+        except Exception:
+            rewind = None
+
     return {
         "ok": True,
         "path": str(dest),
@@ -924,4 +964,5 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
         "vram_handoff": vram_handoff,
         "retried": bool(vram_retried),
         "same_server_eviction": same_server_eviction,
+        "rewind": rewind,
     }

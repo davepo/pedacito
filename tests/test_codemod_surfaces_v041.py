@@ -500,3 +500,29 @@ def test_default_action_insertion_only_touches_the_codemod_command():
     assert cli._default_codemod_action(
         ["--config", "codemod", "ask", "."]) == [
             "--config", "codemod", "ask", "."]
+
+
+def test_parser_reorders_codemod_positionals_before_intermixed_options():
+    """Python 3.11 argparse rejects a trailing optional `project` positional
+    after intermixed options; parser.py normalizes `preview`/`apply` argv."""
+    from pedacito.cli.parser import _reorder_codemod_argv
+
+    assert _reorder_codemod_argv([
+        "--lang", "en", "codemod", "preview", "add_import",
+        "--file", "app.py", "--option", "module=os", "/tmp/proj",
+    ]) == [
+        "--lang", "en", "codemod", "preview", "add_import", "/tmp/proj",
+        "--file", "app.py", "--option", "module=os",
+    ]
+    assert _reorder_codemod_argv([
+        "codemod", "apply", "print_to_logger",
+        "--file", "app.py", "--allow-write", "/tmp/proj",
+    ]) == [
+        "codemod", "apply", "print_to_logger", "/tmp/proj",
+        "--file", "app.py", "--allow-write",
+    ]
+    # Non-codemod commands and `codemod list` stay untouched.
+    assert _reorder_codemod_argv(["index", "codemod", "--no-refs"]) == [
+        "index", "codemod", "--no-refs"]
+    assert _reorder_codemod_argv(["codemod", "list", "--root", "/x", "."]) == [
+        "codemod", "list", "--root", "/x", "."]

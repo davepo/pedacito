@@ -512,11 +512,48 @@ def _guarded_reap_notice(root, missing_before, git_command, out: str) -> str:
     return notice
 
 
+DEFAULT_SILENT_WALL_SECONDS = 120.0
+
+
+def _resolve_limits(timeout: float | None,
+                    max_wall_seconds: float | None,
+                    idle_timeout: float,
+                    expected_silent: bool) -> tuple[float | None, float]:
+    """Combine `timeout` / `max_wall_seconds` and `idle_timeout` / `expected_silent`.
+
+    When `expected_silent` is True, output-heartbeat idle killing is disabled
+    while a finite wall-clock ceiling is guaranteed (`timeout` /
+    `max_wall_seconds`, falling back to `DEFAULT_SILENT_WALL_SECONDS`).
+    """
+    if max_wall_seconds is not None:
+        wall_val = float(max_wall_seconds)
+        if wall_val <= 0:
+            raise ValueError("max_wall_seconds must be positive")
+    else:
+        wall_val = None
+
+    t_val = float(timeout) if timeout is not None and float(timeout) > 0 else None
+    if t_val is not None and wall_val is not None:
+        eff_timeout = min(t_val, wall_val)
+    elif wall_val is not None:
+        eff_timeout = wall_val
+    else:
+        eff_timeout = t_val
+
+    if expected_silent and eff_timeout is None:
+        eff_timeout = DEFAULT_SILENT_WALL_SECONDS
+
+    eff_idle = 0.0 if expected_silent else max(0.0, float(idle_timeout or 0.0))
+    return eff_timeout, eff_idle
+
+
 def run(command, *, cwd, timeout: float | None = None,
         idle_timeout: float = 0, shell: bool = False,
         max_output: int = 8000, env: dict | None = None,
         stdin_text: str | None = None,
         cancel_event: threading.Event | None = None,
+        max_wall_seconds: float | None = None,
+        expected_silent: bool = False,
         windows_sandbox: bool = False,
         writable_dirs: tuple = (),
         bin_dirs: tuple | list | None = None,
@@ -526,8 +563,11 @@ def run(command, *, cwd, timeout: float | None = None,
         ) -> tuple[int | None, str, str, float]:
     """Run `command` and return (returncode, output, stopped, seconds).
 
-    `timeout` is the hard wall-clock limit; `idle_timeout` stops the process
-    after that many seconds with no output (0 disables it). `stopped` is one
+    `timeout` / `max_wall_seconds` enforce the hard finite wall-clock ceiling
+    (when both are given, the stricter limit applies); `idle_timeout` stops
+    the process after that many seconds with no output (0 disables it, and
+    `expected_silent=True` suppresses idle killing while always keeping a
+    finite wall-clock deadline). `stopped` is one
     of "", "idle", "timeout", "cancelled", "unreaped" (the child could not be
     reaped within the cleanup grace period -- reported as a failure), or
     "error" (could not start). The timeout is clamped to the active run's
@@ -555,9 +595,13 @@ def run(command, *, cwd, timeout: float | None = None,
     `bin_dirs` overrides the legacy venv PATH probe with a resolved
     environment's bin directories (see `env_resolve.command_env`).
     """
-    timeout, refusal = clamp_timeout(timeout, _run_deadline())
+    eff_timeout, eff_idle = _resolve_limits(
+        timeout, max_wall_seconds, idle_timeout, bool(expected_silent))
+    timeout, refusal = clamp_timeout(eff_timeout, _run_deadline())
     if refusal:
         return None, refusal, "cancelled", 0.0
+    if _cancel_requested_proc(cancel_event):
+        return None, "", "cancelled", 0.0
     # WP-9002 guarded-path creation guard: a workspace-write command must not
     # plant guard rails (`.git`, `.pedacito`, project config) that did not
     # already exist. Record what is absent, then reap anything the command
@@ -570,7 +614,7 @@ def run(command, *, cwd, timeout: float | None = None,
         git_command = _is_git_command(command)
     if windows_sandbox and os.name == "nt":
         rc, out, stopped, elapsed = _run_windows_sandboxed(
-            command, cwd=cwd, timeout=timeout, idle_timeout=idle_timeout,
+            command, cwd=cwd, timeout=timeout, idle_timeout=eff_idle,
             max_output=max_output, env=env, stdin_text=stdin_text,
             cancel_event=cancel_event, writable_dirs=writable_dirs,
             bin_dirs=bin_dirs, sandbox_mode=sandbox_mode,
@@ -580,7 +624,7 @@ def run(command, *, cwd, timeout: float | None = None,
         out = _guarded_reap_notice(cwd, missing_before, git_command, out)
         return rc, out, stopped, elapsed
     timeout = float(timeout or 0)
-    idle_timeout = float(idle_timeout or 0)
+    idle_timeout = float(eff_idle or 0)
     cap = max(200, int(max_output or 8000))
     head_cap = max(120, int(cap * 0.6))
     tail_cap = max(80, cap - head_cap)
@@ -604,6 +648,7 @@ def run(command, *, cwd, timeout: float | None = None,
     except (OSError, ValueError) as e:
         return None, str(e), "error", time.monotonic() - started
     resource_id = _register_subprocess(p, command)
+    feed_thread = None
     if stdin_text is not None and p.stdin is not None:
         def feed() -> None:
             try:
@@ -615,7 +660,8 @@ def run(command, *, cwd, timeout: float | None = None,
                     p.stdin.close()
                 except (OSError, ValueError):
                     pass
-        threading.Thread(target=feed, daemon=True).start()
+        feed_thread = threading.Thread(target=feed, daemon=True)
+        feed_thread.start()
 
     buf = bytearray()      # the first head_cap bytes
     tail = bytearray()     # rolling window: the last tail_cap bytes
@@ -674,10 +720,14 @@ def run(command, *, cwd, timeout: float | None = None,
                 stopped = "idle"
                 terminate(p)
                 break
-            time.sleep(0.05)
+            if cancel_event is not None:
+                cancel_event.wait(0.02)
+            else:
+                time.sleep(0.02)
 
         if not stopped and _cancel_requested_proc(cancel_event):
             stopped = "cancelled"
+            terminate(p)
 
         try:
             rc = p.wait(timeout=10)
@@ -690,15 +740,25 @@ def run(command, *, cwd, timeout: float | None = None,
                 stopped = "unreaped"   # an unreaped child is a failure, not a
                 # silent budget extension
         reader.join(timeout=3)
+        if reader.is_alive() and stopped in ("cancelled", "timeout", "idle"):
+            terminate(p)
+            reader.join(timeout=1)
     finally:
         _unregister_subprocess(resource_id)
-        if p.stdout is not None:
+        if feed_thread is not None and feed_thread.is_alive():
+            feed_thread.join(timeout=1)
+        if p.stdin is not None and (feed_thread is None or not feed_thread.is_alive()):
             try:
-                p.stdout.close()
-            except OSError:
+                p.stdin.close()
+            except (OSError, ValueError, RuntimeError):
                 pass
         if reader.is_alive():
             reader.join(timeout=1)
+        if p.stdout is not None and not reader.is_alive():
+            try:
+                p.stdout.close()
+            except (OSError, ValueError, RuntimeError):
+                pass
 
     with lock:
         raw_buf = bytes(buf)

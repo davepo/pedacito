@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import base64
 import dataclasses
+import hashlib
 import json
 import mimetypes
 import os
@@ -58,8 +59,17 @@ STATIC = Path(__file__).parent / "static"
 MAX_BODY = 60 * 1024 * 1024
 MAX_VIEW_BYTES = 600_000
 MAX_PREVIEW_ASSET_BYTES = 25 * 1024 * 1024
+MAX_LARGE_PREVIEW_ASSET_BYTES = 256 * 1024 * 1024
+PREVIEW_STREAM_CHUNK_BYTES = 256 * 1024
 MAX_SCAN_FILES = 4000          # workspace scan cap for the Files tab
 MAX_BACKUPS = 20
+
+# Approved preview build asset extensions (e.g. WebAssembly modules & game/web
+# engine asset packs) allowed to stream past MAX_PREVIEW_ASSET_BYTES up to
+# MAX_LARGE_PREVIEW_ASSET_BYTES in bounded chunks without buffering whole files.
+LARGE_PREVIEW_ASSET_EXTS = frozenset({
+    ".wasm", ".pck", ".data", ".unityweb", ".pak", ".mem", ".bundle", ".assets",
+})
 
 # Explicit allowlist of served types (everything under STATIC/ is still
 # directory-contained below). vendor.js is the vendored preact+htm bundle and
@@ -68,7 +78,7 @@ STATIC_TYPES = {".html": "text/html", ".css": "text/css",
                 ".js": "application/javascript", ".mjs": "application/javascript",
                 ".json": "application/json", ".svg": "image/svg+xml",
                 ".woff2": "font/woff2", ".png": "image/png",
-                ".ico": "image/x-icon",
+                ".ico": "image/x-icon", ".wasm": "application/wasm",
                 ".webmanifest": "application/manifest+json"}
 
 # Read-only project assets served under /preview/* that receive safe CORS/CORP
@@ -77,6 +87,7 @@ STATIC_TYPES = {".html": "text/html", ".css": "text/css",
 PREVIEW_ASSET_CORS_EXTS = frozenset({
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg",
     ".js", ".mjs", ".css", ".json", ".wav", ".mp3", ".ogg",
+    ".wasm", ".pck", ".data",
 })
 
 CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -88,12 +99,13 @@ CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; "
 # allow-scripts allow-forms allow-modals;` (no `allow-same-origin`), so a
 # previewed page runs in an opaque origin even when opened in a new tab. Its
 # CSP is separate from the app's own: inline scripts still work (static pages
-# keep them inline) but eval is refused. A POST from the sandbox arrives with
+# keep them inline) and `'wasm-unsafe-eval'` enables WebAssembly execution
+# without allowing JS `eval()`. A POST from the sandbox arrives with
 # `Origin: null`, which `security.post_origin_allowed` rejects.
 PREVIEW_CSP = ("sandbox allow-scripts allow-forms allow-modals; "
                "default-src 'self' data: blob:; "
                "style-src 'self' 'unsafe-inline'; "
-               "script-src 'self' 'unsafe-inline'; "
+               "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
                "img-src 'self' data: blob:; "
                "media-src 'self' data: blob:; "
                "connect-src 'self' data: blob:; "
@@ -284,6 +296,9 @@ def read_project_file(rel: str) -> dict:
             "truncated": truncated}
 
 
+_PROJECT_FILES_CACHE: dict[str, tuple[str, dict]] = {}
+
+
 def project_files() -> dict:
     """The FILES tab list: the index's files when one is loaded, unioned with
     a bounded workspace scan (honouring `.pedacitoignore`/`.gitignore`) so
@@ -297,6 +312,10 @@ def project_files() -> dict:
     out = {"sig": sig, "indexed": indexed, "files": indexed, "truncated": False}
     if root is None or not root.is_dir():
         return out
+    cache_key = str(root)
+    cached = _PROJECT_FILES_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig and len(cached[1].get("indexed", [])) == len(indexed):
+        return dict(cached[1])
     matcher = Matcher.from_files(root)
     if args is not None:
         matcher.extend(args.exclude or [])
@@ -322,7 +341,8 @@ def project_files() -> dict:
                 stop = True
                 break
     out["files"] = sorted(found)
-    return out
+    _PROJECT_FILES_CACHE[cache_key] = (sig, out)
+    return dict(out)
 
 
 def backup_snapshots() -> list:
@@ -363,7 +383,7 @@ def plan_payload() -> dict:
         path = cand if cand.exists() else None
     if path is None:
         return {"path": "", "exists": False, "text": "", "tasks": [],
-                "mtime": 0}
+                "mtime": 0, "version": ""}
     resolved = Path(path).resolve()
     try:
         st = resolved.stat()
@@ -374,9 +394,13 @@ def plan_payload() -> dict:
             return dict(hit)          # shallow copy; callers never mutate it
         text = resolved.read_text(encoding="utf-8", errors="replace")
         mtime = st.st_mtime_ns
+        # W022: the exact SHA-256 content-hash version token the plan editor
+        # sends back on Save, so a stale edit is detected against the bytes the
+        # editor actually loaded (matches `routes/jobs._plan_content_token`).
+        version = hashlib.sha256(resolved.read_bytes()).hexdigest()
     except OSError:
         return {"path": str(path), "exists": False, "text": "", "tasks": [],
-                "mtime": 0}
+                "mtime": 0, "version": ""}
     shown = str(path)
     if root is not None:
         try:
@@ -384,7 +408,8 @@ def plan_payload() -> dict:
         except ValueError:
             pass
     payload = {"path": shown, "exists": True, "text": text,
-               "tasks": jobs.parse_plan(text), "mtime": mtime}
+               "tasks": jobs.parse_plan(text), "mtime": mtime,
+               "version": version}
     with _plan_cache_lock:
         _plan_cache[key] = payload
         if len(_plan_cache) > 8:
@@ -430,6 +455,12 @@ for (_method, _path), _handler in _route_handlers.items():
         get(_path)(_handler)
     elif _method == "POST" and _path not in POST_ROUTES:
         post(_path)(_handler)
+
+from .routes import jobs as _jobs_routes  # noqa: E402
+if "/api/deps/status" not in GET_ROUTES:
+    get("/api/deps/status")(_jobs_routes._deps_status)
+if "/api/deps/cancel" not in POST_ROUTES:
+    post("/api/deps/cancel")(_jobs_routes._deps_cancel)
 
 
 # --- the handler ------------------------------------------------------------------
@@ -566,6 +597,24 @@ class _Handler(BaseHTTPRequestHandler):
         same `Origin: null` CORS answer as /preview/ to load cleanly."""
         self._serve_project_asset(rel, opaque_cors=True)
 
+    def _send_preview_headers(self, ctype: str, length: int, ext: str, *,
+                              opaque_cors: bool = False,
+                              preview_asset_cors: bool = False) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Content-Security-Policy", PREVIEW_CSP)
+        if opaque_cors:
+            self.send_header("Vary", "Origin")
+            if (self.headers.get("Origin") or "") == "null":
+                self.send_header("Access-Control-Allow-Origin", "null")
+                if preview_asset_cors and ext in PREVIEW_ASSET_CORS_EXTS:
+                    self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
+        self.end_headers()
+
     def _serve_project_asset(self, rel: str, opaque_cors: bool = False,
                              preview_asset_cors: bool = False) -> None:
         root = STATE.root
@@ -586,43 +635,82 @@ class _Handler(BaseHTTPRequestHandler):
         if security.is_sensitive_path(p):
             self._send(403, b"sensitive file", "text/plain")
             return
-        ctype = (STATIC_TYPES.get(p.suffix.lower())
+        if opaque_cors and p.resolve() == (STATIC / "index.html").resolve():
+            notice = (
+                b"<!doctype html><html><head><meta charset='utf-8'>"
+                b"<title>Preview unavailable</title></head>"
+                b"<body style='font-family:sans-serif;padding:1.5rem;color:#ccc;background:#111'>"
+                b"<p>Pedacito GUI cannot be previewed inside itself.</p></body></html>"
+            )
+            self._send_preview_headers(
+                "text/html; charset=utf-8", len(notice), ".html",
+                opaque_cors=opaque_cors,
+                preview_asset_cors=preview_asset_cors)
+            try:
+                self.wfile.write(notice)
+            except _CLIENT_DISCONNECT:
+                return
+            return
+        ext = p.suffix.lower()
+        ctype = (STATIC_TYPES.get(ext)
                  or mimetypes.guess_type(p.name)[0]
                  or "application/octet-stream")
-        if ctype.startswith("text/") or ctype.endswith("javascript") \
-                or ctype in ("image/svg+xml", "application/json",
-                             "application/wasm"):
+        if ext == ".wasm" or ctype == "application/wasm":
+            # Exact application/wasm MIME without a charset parameter.
+            ctype = "application/wasm"
+        elif ctype.startswith("text/") or ctype.endswith("javascript") \
+                or ctype in ("image/svg+xml", "application/json"):
             ctype += "; charset=utf-8"
+        limit = (MAX_LARGE_PREVIEW_ASSET_BYTES
+                 if (opaque_cors and ext in LARGE_PREVIEW_ASSET_EXTS)
+                 else MAX_PREVIEW_ASSET_BYTES)
         try:
-            if p.stat().st_size > MAX_PREVIEW_ASSET_BYTES:
-                self._send(413, b"file too large", "text/plain")
-                return
-            with p.open("rb") as fh:
-                data = fh.read(MAX_PREVIEW_ASSET_BYTES + 1)
+            fh = p.open("rb")
         except OSError:
             self._send(404, b"not found", "text/plain")
             return
-        if len(data) > MAX_PREVIEW_ASSET_BYTES:
-            self._send(413, b"file too large", "text/plain")
-            return
-        if opaque_cors and ctype.startswith("text/html"):
-            data = _with_storage_shim(data)
         try:
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-Frame-Options", "SAMEORIGIN")
-            self.send_header("Content-Security-Policy", PREVIEW_CSP)
-            if opaque_cors:
-                self.send_header("Vary", "Origin")
-                if (self.headers.get("Origin") or "") == "null":
-                    self.send_header("Access-Control-Allow-Origin", "null")
-                    if preview_asset_cors and p.suffix.lower() in PREVIEW_ASSET_CORS_EXTS:
-                        self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
-            self.end_headers()
-            self.wfile.write(data)
+            with fh:
+                try:
+                    st_size = os.fstat(fh.fileno()).st_size
+                except OSError:
+                    self._send(404, b"not found", "text/plain")
+                    return
+                if st_size > limit:
+                    self._send(413, b"file too large", "text/plain")
+                    return
+                if opaque_cors and ctype.startswith("text/html"):
+                    try:
+                        data = fh.read(MAX_PREVIEW_ASSET_BYTES + 1)
+                    except OSError:
+                        self._send(404, b"not found", "text/plain")
+                        return
+                    if len(data) > MAX_PREVIEW_ASSET_BYTES:
+                        self._send(413, b"file too large", "text/plain")
+                        return
+                    from .routes.preview import with_preview_notices as _with_preview_notices
+                    data = _with_preview_notices(data, lang=STATE.user_language())
+                    data = _with_storage_shim(data)
+                    self._send_preview_headers(
+                        ctype, len(data), ext,
+                        opaque_cors=opaque_cors,
+                        preview_asset_cors=preview_asset_cors)
+                    self.wfile.write(data)
+                    return
+                self._send_preview_headers(
+                    ctype, st_size, ext,
+                    opaque_cors=opaque_cors,
+                    preview_asset_cors=preview_asset_cors)
+                remaining = st_size
+                while remaining > 0:
+                    try:
+                        chunk = fh.read(min(PREVIEW_STREAM_CHUNK_BYTES, remaining))
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
         except _CLIENT_DISCONNECT:
             return
 
@@ -815,20 +903,6 @@ class _Handler(BaseHTTPRequestHandler):
                     body = {}
                 code, obj = self._scoped_route(
                     query, _sessions_route, "POST", url.path, query, body)  # noqa: F821
-                if (code == 200 and url.path.endswith("/queue")
-                        and isinstance(obj, dict) and isinstance(obj.get("item"), dict)
-                        and ("attachments" in body or "creative" in body)):
-                    sid_q = self._resolve_request_session(query)
-                    with gui_core.use_session_scope(sid_q):
-                        target = REGISTRY.resolve()
-                        updated = target.attach_queued_extras(
-                            str(obj["item"].get("id") or ""),
-                            attachments=body.get("attachments"),
-                            creative=body.get("creative"),
-                        )
-                        if updated is not None:
-                            obj["item"] = updated
-                            obj["queue"] = target.list_prompt_queue()
                 self._json(code, obj)
                 return
             route = POST_ROUTES.get(url.path)

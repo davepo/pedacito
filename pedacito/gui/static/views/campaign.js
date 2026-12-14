@@ -60,11 +60,15 @@ export function CampaignCockpit(container) {
   };
   let timer = null;
   let stopped = false;
+  let inFlight = false;
+  let loadSeq = 0;
+  let lastPickerSig = '';
+  let lastRenderSig = '';
 
   const body = PDC.h('div', { class: 'campaign-body' });
   const planBox = PDC.h('div', { class: 'campaign-plan' });
   const picker = PDC.h('select', { class: 'grow', 'aria-label': tt('select', null, 'Campaign'),
-    onchange: (e) => { st.campaignId = e.target.value; st.selected = ''; st.showBlackboard = false; st.showSessions = false; load(); } });
+    onchange: (e) => { st.campaignId = e.target.value; st.selected = ''; st.showBlackboard = false; st.showSessions = false; load(true); } });
   const root = PDC.h('div', { class: 'campaign-cockpit' },
     PDC.h('div', { class: 'ws-tools' },
       picker,
@@ -84,7 +88,7 @@ export function CampaignCockpit(container) {
       } else {
         PDC.toast((j && j.detail) || tt('error', null, 'Campaign action failed.'), true);
       }
-      load();
+      load(true);
       return j;
     });
   }
@@ -92,7 +96,11 @@ export function CampaignCockpit(container) {
   function load(force) {
     if (stopped) return;
     if (!root.isConnected) { stop(); return; }
+    if (!force && (inFlight || (typeof document !== 'undefined' && document.hidden))) return;
+    const seq = ++loadSeq;
+    inFlight = true;
     PDC.api('/api/campaign/list').then((list) => {
+      if (stopped || seq !== loadSeq) return null;
       if (!list || list._status === 400) {
         st.error = (list && list.detail) || '';
         st.list = []; st.detail = null; draw();
@@ -105,6 +113,7 @@ export function CampaignCockpit(container) {
       }
       if (!st.campaignId) { st.detail = null; draw(); return null; }
       return PDC.api('/api/campaign/detail?id=' + encodeURIComponent(st.campaignId)).then((d) => {
+        if (stopped || seq !== loadSeq) return;
         st.detail = d && d.ok ? d : null;
         if (!st.detail && d && d.detail) st.error = d.detail;
         st.loadedAt = Date.now();
@@ -114,17 +123,29 @@ export function CampaignCockpit(container) {
         }
         draw();
       });
-    }).catch(() => { st.error = tt('error', null, 'Campaign action failed.'); draw(); });
+    }).catch(() => {
+      if (stopped || seq !== loadSeq) return;
+      st.error = tt('error', null, 'Campaign action failed.');
+      draw();
+    }).finally(() => {
+      if (seq === loadSeq) inFlight = false;
+    });
     if (force) PDC.toast(tt('refreshed', null, 'Refreshed.'));
   }
 
+  const onVisibility = () => {
+    if (typeof document !== 'undefined' && !document.hidden && !stopped) load();
+  };
+
   function start() {
     if (!timer) timer = setInterval(() => load(), POLL_MS);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
   }
   function stop() {
     stopped = true;
     if (timer) clearInterval(timer);
     timer = null;
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
   }
 
   function buildPlanForm() {
@@ -158,23 +179,94 @@ export function CampaignCockpit(container) {
           } })));
   }
 
+  function captureScrollState() {
+    const saved = [];
+    let cur = body;
+    while (cur && cur.nodeType === 1) {
+      if (cur.scrollTop || cur.scrollLeft || cur.scrollHeight > cur.clientHeight) {
+        saved.push([cur, cur.scrollTop, cur.scrollLeft]);
+      }
+      cur = cur.parentElement;
+    }
+    return saved;
+  }
+
+  function restoreScrollState(saved) {
+    for (let i = 0; i < saved.length; i++) {
+      const [el, top, left] = saved[i];
+      if (el.scrollTop !== top) el.scrollTop = top;
+      if (el.scrollLeft !== left) el.scrollLeft = left;
+    }
+  }
+
+  function reconcileBody(nextNodes) {
+    const existingByKey = new Map();
+    Array.from(body.children).forEach((child) => {
+      const k = child.dataset && child.dataset.key;
+      if (k) existingByKey.set(k, child);
+    });
+    const desired = nextNodes.map((next) => {
+      const k = next.dataset && next.dataset.key;
+      const prev = k ? existingByKey.get(k) : null;
+      if (prev && prev._renderSig === next._renderSig && prev.isEqualNode(next)) {
+        return prev;
+      }
+      return next;
+    });
+    const keepSet = new Set(desired);
+    Array.from(body.children).forEach((child) => {
+      if (!keepSet.has(child)) child.remove();
+    });
+    for (let i = 0; i < desired.length; i++) {
+      const target = desired[i];
+      const cur = body.children[i] || null;
+      if (cur !== target) {
+        body.insertBefore(target, cur);
+      }
+    }
+  }
+
+  function tagNode(key, sig, node) {
+    if (!node) return node;
+    node.dataset.key = key;
+    node._renderSig = sig;
+    return node;
+  }
+
   function draw() {
-    picker.textContent = '';
-    st.list.forEach((c) => picker.append(PDC.h('option', { value: c.campaign_id,
-      selected: c.campaign_id === st.campaignId,
-      text: c.campaign_id + ' \u00B7 ' + (c.status ? tt('st_' + c.status, null, c.status) : '') + (c.goal ? ' \u00B7 ' + c.goal.slice(0, 48) : '') })));
+    const pickerSig = JSON.stringify(st.list.map((c) => [c.campaign_id, c.status, c.goal]));
+    if (pickerSig !== lastPickerSig) {
+      lastPickerSig = pickerSig;
+      picker.textContent = '';
+      st.list.forEach((c) => picker.append(PDC.h('option', { value: c.campaign_id,
+        selected: c.campaign_id === st.campaignId,
+        text: c.campaign_id + ' \u00B7 ' + (c.status ? tt('st_' + c.status, null, c.status) : '') + (c.goal ? ' \u00B7 ' + c.goal.slice(0, 48) : '') })));
+    }
+    if (st.campaignId && picker.value !== st.campaignId) picker.value = st.campaignId;
     picker.disabled = !st.list.length;
+    const renderSig = JSON.stringify({
+      id: st.campaignId,
+      sel: st.selected,
+      bb: st.showBlackboard,
+      sess: st.showSessions,
+      err: st.error,
+      takeover: st.takeover,
+      detail: st.detail,
+    });
+    if (renderSig === lastRenderSig) return;
+    lastRenderSig = renderSig;
+    const scrollSaved = captureScrollState();
     const nodes = [];
     if (st.error && !st.detail) {
-      nodes.push(PDC.h('div', { class: 'note-box err', text: st.error }));
+      nodes.push(tagNode('err', st.error, PDC.h('div', { class: 'note-box err', text: st.error })));
     }
     if (!st.detail) {
-      if (!st.error) nodes.push(PDC.h('div', { class: 'tip', text: tt('none', null, 'No campaigns in this project yet. Plan one below.') }));
+      if (!st.error) nodes.push(tagNode('empty', 'none', PDC.h('div', { class: 'tip', text: tt('none', null, 'No campaigns in this project yet. Plan one below.') })));
     } else {
       nodes.push(...detailNodes(st.detail));
     }
-    PDC.clear(body);
-    body.append(...nodes);
+    reconcileBody(nodes);
+    restoreScrollState(scrollSaved);
   }
 
   function detailNodes(d) {
@@ -183,77 +275,85 @@ export function CampaignCockpit(container) {
     const wps = d.work_packages || [];
     if (st.takeover && st.takeover.campaign_id !== c.campaign_id) st.takeover = null;
     const out = [];
-    out.push(PDC.h('div', { class: 'campaign-head' },
-      PDC.h('strong', { text: c.campaign_id }), ' ', statusBadge(c.status),
-      PDC.h('span', { class: 'muted small-text', text: ' \u00B7 ' + (c.is_git ? tt('git', null, 'git') : tt('nogit', null, 'non-git'))
-        + (c.is_git && c.current_branch ? ' (' + c.current_branch + ')' : '')
-        + ' \u00B7 ' + (c.use_worktrees ? tt('worktrees', null, 'worktrees') : tt('overlay', null, 'serial overlay'))
-        + (c.planner_profile ? ' \u00B7 ' + tt('planner', null, 'Planner') + ': ' + c.planner_profile : '') }),
-      PDC.h('div', { class: 'muted small-text', text: c.goal || '' }),
-      PDC.h('div', { class: 'muted small-text', text: tt('live', null, 'live \u00B7 refreshes every few seconds') })));
+    out.push(tagNode('head', JSON.stringify([c.campaign_id, c.status, c.is_git, c.current_branch, c.use_worktrees, c.planner_profile, c.goal]),
+      PDC.h('div', { class: 'campaign-head' },
+        PDC.h('strong', { text: c.campaign_id }), ' ', statusBadge(c.status),
+        PDC.h('span', { class: 'muted small-text', text: ' \u00B7 ' + (c.is_git ? tt('git', null, 'git') : tt('nogit', null, 'non-git'))
+          + (c.is_git && c.current_branch ? ' (' + c.current_branch + ')' : '')
+          + ' \u00B7 ' + (c.use_worktrees ? tt('worktrees', null, 'worktrees') : tt('overlay', null, 'serial overlay'))
+          + (c.planner_profile ? ' \u00B7 ' + tt('planner', null, 'Planner') + ': ' + c.planner_profile : '') }),
+        PDC.h('div', { class: 'muted small-text', text: c.goal || '' }),
+        PDC.h('div', { class: 'muted small-text', text: tt('live', null, 'live \u00B7 refreshes every few seconds') }))));
 
     const isProtectedBranch = !!(c.is_git && c.use_worktrees && (c.protected_branch || ['main', 'master'].includes(c.current_branch)));
     if (isProtectedBranch) {
       const targetBranch = c.suggested_branch || ('campaign/' + c.campaign_id);
-      out.push(PDC.h('div', { class: 'note-box campaign-branch-guide', role: 'status' },
-        PDC.h('div', { text: tt('protected_branch_title', { branch: c.current_branch || 'main' },
-          'Protected branch "' + (c.current_branch || 'main') + '" active') }),
-        PDC.h('div', { class: 'small-text', text: tt('protected_branch_body', { branch: c.current_branch || 'main', target: targetBranch },
-          'Worktree campaigns refuse to merge into protected branch "' + (c.current_branch || 'main') + '". Create and switch to "' + targetBranch + '" before running.') }),
-        PDC.h('div', { class: 'ws-tools' },
-          PDC.h('button', { class: 'small primary', text: tt('create_branch_btn', { branch: targetBranch }, 'Create & checkout ' + targetBranch),
-            onclick: () => call('/api/git/branch', { name: targetBranch, checkout: true },
-              tt('done_branch', { branch: targetBranch }, 'Switched to branch ' + targetBranch + '.')) }))));
+      out.push(tagNode('branch', targetBranch + ':' + (c.current_branch || ''),
+        PDC.h('div', { class: 'note-box campaign-branch-guide', role: 'status' },
+          PDC.h('div', { text: tt('protected_branch_title', { branch: c.current_branch || 'main' },
+            'Protected branch "' + (c.current_branch || 'main') + '" active') }),
+          PDC.h('div', { class: 'small-text', text: tt('protected_branch_body', { branch: c.current_branch || 'main', target: targetBranch },
+            'Worktree campaigns refuse to merge into protected branch "' + (c.current_branch || 'main') + '". Create and switch to "' + targetBranch + '" before running.') }),
+          PDC.h('div', { class: 'ws-tools' },
+            PDC.h('button', { class: 'small primary', text: tt('create_branch_btn', { branch: targetBranch }, 'Create & checkout ' + targetBranch),
+              onclick: () => call('/api/git/branch', { name: targetBranch, checkout: true },
+                tt('done_branch', { branch: targetBranch }, 'Switched to branch ' + targetBranch + '.')) })))));
     }
 
     if (st.takeover || c.takeover_wp_id) {
       const wp = st.takeover && st.takeover.wp_id ? st.takeover.wp_id : c.takeover_wp_id;
-      out.push(PDC.h('div', { class: 'note-box campaign-banner', role: 'status' },
-        PDC.h('div', { text: tt('banner_title', { wp: wp }, 'Manual takeover: ' + wp) }),
-        PDC.h('div', { class: 'small-text', text: tt('banner_body', { wp: wp }, 'The campaign is paused while you work on ' + wp + '. When it is fixed, resume the campaign.') }),
-        PDC.h('div', { class: 'ws-tools' },
-          PDC.h('button', { class: 'small primary', text: tt('banner_resume', null, 'Resume Campaign'),
-            onclick: () => call('/api/campaign/resume', { campaign_id: c.campaign_id }, tt('done_resume', null, 'Campaign resumed.')).then((j) => {
-              if (j && j.ok) { st.takeover = null; saveTakeover(null); draw(); }
-            }) }))));
+      out.push(tagNode('takeover', c.campaign_id + ':' + wp,
+        PDC.h('div', { class: 'note-box campaign-banner', role: 'status' },
+          PDC.h('div', { text: tt('banner_title', { wp: wp }, 'Manual takeover: ' + wp) }),
+          PDC.h('div', { class: 'small-text', text: tt('banner_body', { wp: wp }, 'The campaign is paused while you work on ' + wp + '. When it is fixed, resume the campaign.') }),
+          PDC.h('div', { class: 'ws-tools' },
+            PDC.h('button', { class: 'small primary', text: tt('banner_resume', null, 'Resume Campaign'),
+              onclick: () => call('/api/campaign/resume', { campaign_id: c.campaign_id }, tt('done_resume', null, 'Campaign resumed.')).then((j) => {
+                if (j && j.ok) { st.takeover = null; saveTakeover(null); draw(); }
+              }) })))));
     }
 
-    out.push(PDC.h('div', { class: 'campaign-actions ws-tools' },
-      c.approved ? null : PDC.h('button', { class: 'small primary', text: tt('act_approve_plan', null, 'Approve Plan'),
-        onclick: () => call('/api/campaign/approve', { campaign_id: c.campaign_id }, tt('done_approve', null, 'Plan approved.')) }),
-      c.approved && !st.takeover && !c.takeover_wp_id && !['running', 'paused', 'completed'].includes(c.status)
-        ? PDC.h('button', { class: 'small primary', text: tt('act_run', null, 'Run'),
-          onclick: () => call('/api/campaign/run', { id: c.campaign_id }, tt('done_run', null, 'Campaign run started. Follow the work packages below.')) })
-        : null,
-      c.status === 'paused'
-        ? PDC.h('button', { class: 'small', text: tt('act_resume', null, 'Resume'),
-          onclick: () => call('/api/campaign/resume', { campaign_id: c.campaign_id }, tt('done_resume', null, 'Campaign resumed.')) })
-        : (c.status === 'completed' ? null : PDC.h('button', { class: 'small', text: tt('act_pause', null, 'Pause'),
-          onclick: () => call('/api/campaign/pause', { campaign_id: c.campaign_id }, tt('done_pause', null, 'Campaign paused.')) }))));
+    const approveSem = tt('act_approve_plan', null, 'Approve Plan');
+    const approveLabel = (PDC.personaLabel && PDC.personaLabel('approve_plan', '')) || approveSem;
+    const approveTitle = (PDC.picardTitle && PDC.picardTitle(approveSem)) || null;
+    out.push(tagNode('actions', JSON.stringify([c.campaign_id, c.approved, c.status, !!(st.takeover || c.takeover_wp_id), approveLabel]),
+      PDC.h('div', { class: 'campaign-actions ws-tools' },
+        c.approved ? null : PDC.h('button', { class: 'small primary', text: approveLabel, title: approveTitle,
+          onclick: () => call('/api/campaign/approve', { campaign_id: c.campaign_id }, tt('done_approve', null, 'Plan approved.')) }),
+        c.approved && !st.takeover && !c.takeover_wp_id && !['running', 'paused', 'completed'].includes(c.status)
+          ? PDC.h('button', { class: 'small primary', text: tt('act_run', null, 'Run'),
+            onclick: () => call('/api/campaign/run', { id: c.campaign_id }, tt('done_run', null, 'Campaign run started. Follow the work packages below.')) })
+          : null,
+        c.status === 'paused'
+          ? PDC.h('button', { class: 'small', text: tt('act_resume', null, 'Resume'),
+            onclick: () => call('/api/campaign/resume', { campaign_id: c.campaign_id }, tt('done_resume', null, 'Campaign resumed.')) })
+          : (c.status === 'completed' ? null : PDC.h('button', { class: 'small', text: tt('act_pause', null, 'Pause'),
+            onclick: () => call('/api/campaign/pause', { campaign_id: c.campaign_id }, tt('done_pause', null, 'Campaign paused.')) })))));
 
-    out.push(PDC.h('div', { class: 'campaign-burn' },
-      meter(tt('elapsed', null, 'Elapsed'), b.elapsed_seconds, (b.max_minutes || 0) * 60,
-        secs(b.elapsed_seconds), b.max_minutes ? (num(b.max_minutes).toFixed(1) + 'm') : tt('unbounded', null, 'unbounded')),
-      meter(tt('cost', null, 'Cost'), b.cost_usd, b.max_cost || 0,
-        money(b.cost_usd), b.max_cost != null ? money(b.max_cost) : tt('unbounded', null, 'unbounded')),
-      PDC.h('div', { class: 'muted small-text', text: tt('tokens', null, 'Tokens in / out') + ': ' +
-        PDC.fmtInt(b.tokens_in) + ' / ' + PDC.fmtInt(b.tokens_out) + (b.cached_tokens ? ' \u00B7 ' + tt('cached', null, 'cached') + ' ' + PDC.fmtInt(b.cached_tokens) : '') }),
-      b.exceeded ? PDC.h('div', { class: 'note-box err', text: tt('over_budget', null, 'Budget reached: the campaign pauses at the cap.') }) : null));
+    out.push(tagNode('burn', JSON.stringify(b),
+      PDC.h('div', { class: 'campaign-burn' },
+        meter(tt('elapsed', null, 'Elapsed'), b.elapsed_seconds, (b.max_minutes || 0) * 60,
+          secs(b.elapsed_seconds), b.max_minutes ? (num(b.max_minutes).toFixed(1) + 'm') : tt('unbounded', null, 'unbounded')),
+        meter(tt('cost', null, 'Cost'), b.cost_usd, b.max_cost || 0,
+          money(b.cost_usd), b.max_cost != null ? money(b.max_cost) : tt('unbounded', null, 'unbounded')),
+        PDC.h('div', { class: 'muted small-text', text: tt('tokens', null, 'Tokens in / out') + ': ' +
+          PDC.fmtInt(b.tokens_in) + ' / ' + PDC.fmtInt(b.tokens_out) + (b.cached_tokens ? ' \u00B7 ' + tt('cached', null, 'cached') + ' ' + PDC.fmtInt(b.cached_tokens) : '') }),
+        b.exceeded ? PDC.h('div', { class: 'note-box err', text: tt('over_budget', null, 'Budget reached: the campaign pauses at the cap.') }) : null)));
 
-    out.push(PDC.h('div', { class: 'campaign-section-title', text: tt('wp_title', null, 'Work packages') }));
-    if (!wps.length) out.push(PDC.h('div', { class: 'tip', text: tt('no_wp', null, 'This campaign has no work packages.') }));
-    wps.forEach((wp) => out.push(wpCard(c, wp)));
+    out.push(tagNode('wp-title', '1', PDC.h('div', { class: 'campaign-section-title', text: tt('wp_title', null, 'Work packages') })));
+    if (!wps.length) out.push(tagNode('no-wp', '1', PDC.h('div', { class: 'tip', text: tt('no_wp', null, 'This campaign has no work packages.') })));
+    wps.forEach((wp) => out.push(tagNode('wp:' + wp.wp_id, JSON.stringify([wp, wp.wp_id === st.selected]), wpCard(c, wp))));
 
     const sel = wps.find((w) => w.wp_id === st.selected);
-    if (sel) out.push(selectedPanel(c, sel, d));
+    if (sel) out.push(tagNode('selected:' + sel.wp_id, JSON.stringify([sel, st.showBlackboard, st.showSessions, d.panels]), selectedPanel(c, sel, d)));
 
-    out.push(PDC.h('div', { class: 'campaign-section-title', text: tt('leases_title', null, 'Model leases') }));
+    out.push(tagNode('leases-title', '1', PDC.h('div', { class: 'campaign-section-title', text: tt('leases_title', null, 'Model leases') })));
     const active = (d.leases && d.leases.active) || [];
     const waiters = (d.leases && d.leases.waiters) || [];
-    if (!active.length && !waiters.length) out.push(PDC.h('div', { class: 'muted small-text', text: tt('no_lease', null, 'no lease') }));
-    active.forEach((l) => out.push(PDC.h('div', { class: 'small-text' },
-      chip(l.model_id || '?', 'info'), ' ', PDC.h('span', { class: 'muted', text: (l.hosted ? tt('hosted', null, 'hosted API') : tt('local', null, 'local')) + ' \u00B7 ' + (l.server_url || '') + ' \u00B7 ' + (l.session_id || '') }))));
-    waiters.forEach((w) => out.push(PDC.h('div', { class: 'small-text muted', text: (w.model_id || '?') + ' \u00B7 ' + tt('waiting', null, 'waiting') + ' #' + (w.queue_position || '') })));
+    if (!active.length && !waiters.length) out.push(tagNode('no-lease', '1', PDC.h('div', { class: 'muted small-text', text: tt('no_lease', null, 'no lease') })));
+    active.forEach((l, i) => out.push(tagNode('lease:' + i, JSON.stringify(l), PDC.h('div', { class: 'small-text' },
+      chip(l.model_id || '?', 'info'), ' ', PDC.h('span', { class: 'muted', text: (l.hosted ? tt('hosted', null, 'hosted API') : tt('local', null, 'local')) + ' \u00B7 ' + (l.server_url || '') + ' \u00B7 ' + (l.session_id || '') })))));
+    waiters.forEach((w, i) => out.push(tagNode('waiter:' + i, JSON.stringify(w), PDC.h('div', { class: 'small-text muted', text: (w.model_id || '?') + ' \u00B7 ' + tt('waiting', null, 'waiting') + ' #' + (w.queue_position || '') }))));
     return out;
   }
 

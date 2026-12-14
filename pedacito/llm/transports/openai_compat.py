@@ -31,6 +31,7 @@ from ..diagnostics import (
     thinking_suffix_for,
 )
 from ..errors import LLMError, RunCancelledError
+from .http import _classify_error
 from ..routing import _is_local_server, _native_transport, cost_route, requests
 from ..streaming import (
     _STREAM_LIVE_BUFFER,
@@ -480,6 +481,7 @@ class _OpenAICompatMixin:
         # Cleared per attempt so a stale "length" from an abandoned attempt
         # cannot trigger apply()'s continuation loop.
         self.stream_truncated = False
+        self.stream_tokens_committed = False
         self.partial_text = ""
         # Cleared per attempt with stream_truncated: True when the repetition
         # guard stopped a degenerate answer loop.
@@ -938,18 +940,28 @@ class _OpenAICompatMixin:
                 "client.partial_text.")
         if dropped is not None:
             self._record_failure()
+            committed = bool(
+                text.strip() or reasoning_text or tool_call_parts)
+            self.stream_tokens_committed = committed
             if not text.strip():
-                raise LLMError(
-                    f"The connection to {self.cfg.base_url} dropped mid-reply "
-                    f"({type(dropped).__name__}: {str(dropped)[:160]})."
-                    f"{_oom_hint(str(dropped))}") \
-                    from dropped
+                oom = _oom_hint(str(dropped))
+                raise _classify_error(
+                    LLMError(
+                        f"The connection to {self.cfg.base_url} dropped mid-reply "
+                        f"({type(dropped).__name__}: {str(dropped)[:160]}).{oom}"),
+                    retryable=(not committed) and not bool(oom),
+                    hard_quota=False,
+                    tokens_committed=committed,
+                ) from dropped
             # Partial answer survives: flag it truncated so the existing
             # continuation machinery asks for the rest instead of losing it.
             self.stream_truncated = True
             print(f"\n[connection dropped mid-reply "
                   f"({type(dropped).__name__}); treating the reply as cut "
                   f"off]", file=sys.stderr)
+        else:
+            self.stream_tokens_committed = bool(
+                text.strip() or reasoning_text or tool_call_parts)
         return text
 
     # ------------------------------------------------------------------ Anthropic
@@ -1185,10 +1197,20 @@ class _OpenAICompatMixin:
                     "Stopped by user; the partial reply is kept in "
                     "client.partial_text.") from e
             self._record_failure()
-            raise LLMError(
-                f"The connection to {self.cfg.base_url} dropped mid-reply "
-                f"({type(e).__name__}: {str(e)[:160]})."
-                f"{_oom_hint(str(e))}") from e
+            partial = strip_reasoning("".join(out))
+            self.partial_text = partial
+            committed = bool(
+                partial.strip() or reasoning_parts or tool_call_parts)
+            self.stream_tokens_committed = committed
+            oom = _oom_hint(str(e))
+            raise _classify_error(
+                LLMError(
+                    f"The connection to {self.cfg.base_url} dropped mid-reply "
+                    f"({type(e).__name__}: {str(e)[:160]}).{oom}"),
+                retryable=(not committed) and not bool(oom),
+                hard_quota=False,
+                tokens_committed=committed,
+            ) from e
         finally:
             with self._active_response_lock:
                 if self._active_response is r:

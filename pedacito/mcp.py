@@ -736,6 +736,9 @@ def _resolve_extra(entries, target: str) -> str:
     names = [e[0] for e in entries]
     if target in names:
         return target
+    head = target.split("://", 1)[0]
+    if "/" in head:
+        return ""
     tail = target.rsplit("/", 1)[-1]
     hits = [n for n in names if n.rsplit("/", 1)[-1] == tail]
     return hits[0] if len(hits) == 1 else ""
@@ -948,11 +951,12 @@ def named_servers(cfg) -> dict[str, dict]:
         return {}
     out: dict[str, dict] = {}
     for name, body in raw.items():
-        if not isinstance(body, dict) or not str(name).strip():
+        sname = str(name).strip()
+        if not isinstance(body, dict) or not sname:
             continue
         spec = normalise_named_spec(body)
         if spec is not None:
-            out[str(name)] = spec
+            out[sname] = spec
     return out
 
 
@@ -1525,8 +1529,12 @@ def list_mcp_tools(cfg) -> list[dict]:
 def tool_risk(server: str, tool: str, cfg) -> str:
     """The risk level ("low"/"medium"/"high") of one listed tool, or "" when
     the server/tool is unknown."""
+    sname = str(server or "").strip()
+    tname = str(tool or "").strip()
+    if not sname or not tname:
+        return ""
     for d in list_mcp_tools(cfg):
-        if d.get("server") == server and d.get("name") == tool:
+        if d.get("server") == sname and d.get("name") == tname:
             return str(d.get("risk_level") or "medium")
     return ""
 
@@ -1580,7 +1588,8 @@ def forget_server(name: str) -> None:
 
 
 def probe_named_server(name: str, body: dict,
-                       budget: float = _NAMED_LIST_TIMEOUT) -> dict:
+                       budget: float = _NAMED_LIST_TIMEOUT,
+                       cfg: Any = None) -> dict:
     """Start one isolated ephemeral server just long enough to list its tools,
     then reap it, without disturbing any active cached session for `name`.
 
@@ -1602,11 +1611,14 @@ def probe_named_server(name: str, body: dict,
     try:
         timeout = max(1, int(budget))
         if spec.get("url"):
-            s = _HttpSession(spec["url"], timeout, spec.get("env"))
+            s = _HttpSession(spec["url"], timeout, spec.get("env"),
+                             name=name, oauth=spec.get("oauth"))
+            if cfg is not None:
+                s._cfg = cfg
         else:
             argv = [spec["command"], *spec.get("args", [])]
             s = _Session(f"mcp:probe:{name}", timeout,
-                         argv=argv, env=spec.get("env"))
+                         argv=argv, env=spec.get("env"), name=name)
         s.initialize()
         tools = _parse_named_tools(s.request("tools/list"))
         out["tools"] = [{"name": t["name"],
@@ -1639,16 +1651,34 @@ def relevant_tools(descriptors: list[dict], task: str,
     """The few injected descriptors whose server/tool/description words
     appear in the task text, most matches first; ties keep listing order. An
     empty task or no matches returns nothing: the point of the prune is that
-    the model never sees a tool the task cannot need."""
-    words = {w for w in _relevance_tokens(task) if len(w) >= 4}
-    if not words:
-        return []
+    the model never sees a tool the task cannot need.
+
+    When multiple servers expose identically named tools, explicit
+    `server.tool` / `server/tool` references and server-name mentions
+    disambiguate ranking in favor of the intended server."""
+    task_lower = (task or "").lower()
+    raw_tokens = set(re.findall(r"[a-z0-9_-]+", task_lower))
+    rel_tokens = _relevance_tokens(task)
+    words = {w for w in rel_tokens if len(w) >= 4}
     scored: list[tuple[int, int, dict]] = []
     for i, d in enumerate(descriptors):
-        hay = " ".join((str(d.get("server", "")), str(d.get("name", "")),
-                        str(d.get("description", "")))).lower()
+        srv = str(d.get("server", "")).strip().lower()
+        tname = str(d.get("name", "")).strip().lower()
+        qualified = bool(
+            srv and tname and re.search(
+                rf"(?<![a-z0-9_.-]){re.escape(srv)}[./]{re.escape(tname)}"
+                rf"(?![a-z0-9_-])",
+                task_lower,
+            )
+        )
+        hay = " ".join((srv, tname, str(d.get("description", "")))).lower()
         toks = _relevance_tokens(hay)
-        score = len(words & toks)
+        score = len(words & toks) if words else 0
+        if qualified:
+            score += 1000
+        if srv and (srv in raw_tokens or srv in rel_tokens):
+            if score > 0 or len(srv) >= 4:
+                score += 100
         if score:
             scored.append((-score, i, d))
     scored.sort()

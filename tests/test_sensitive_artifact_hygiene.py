@@ -93,7 +93,8 @@ def test_checkpoints_exclude_sensitive_files_but_keep_examples(tmp_path):
     for rel in ALLOWED_FILES:
         assert rel in listing
 
-    cp = checkpoints.create_checkpoint(root, "hygiene", mode="manual")
+    cp = checkpoints.create_checkpoint(root, "hygiene", mode="manual",
+                                       content_addressed=False)
     snap = checkpoints.snapshot_dir(root, cp["id"])
     for rel in SENSITIVE_FILES:
         assert not (snap / rel).exists(), rel

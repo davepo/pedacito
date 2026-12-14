@@ -23,6 +23,7 @@ from .. import workspace
 from .. import agent as agent_mod
 from .. import config as config_mod
 from .. import llm as llm_mod
+from ..llm.errors import RateLimitPausedError
 from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _SWAP_ARROW, _as_float, _as_int, _isatty, _safe_glyph, _screen_size, _untrusted_text, enable_vt_mode, screen_reader_requested
 from .commands import CommandsMixin
 from .input import InputMixin, _fuzzy_subsequence_score
@@ -238,6 +239,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._scroll_seen_width = 0
         self.folds = 0
         self.resume_context = ""
+        self._resume_ctx_from_store: bool = False
         # The last failed /run result, kept so /fix can turn the exact
         # command, exit code and traceback into a repair task. `last_traceback`
         # is the same text a scripted caller would display.
@@ -280,6 +282,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._quitting = False
         self._closed = False
         self._running = False
+        # WP-9107: the thread that owns the TUI loop (and pumps `_handle_modal`).
+        # A modal prompt asked on this thread is answered inline instead of
+        # blocking on the `_modal_ready`/`_modal_done` handshake it must pump.
+        self._main_thread_id = threading.get_ident()
         # TUI-01: a task is actively running on the worker thread (distinct
         # from `_running`, which is the session lifetime flag). While true the
         # main loop pumps redraws, steering, and Esc/Ctrl+C cancellation.
@@ -295,6 +301,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # the client) and the active run context for subprocess termination.
         self._cancel_event: threading.Event | None = None
         self._run_ctx = None
+        # WP-9107 / W010: True when `_cancel_task()` already printed the
+        # user-visible cancellation notice for the current run, so the runner's
+        # `on_done` does not add a second "stopped by user" line.
+        self._cancel_notice_emitted = False
         # Worker stream capture (TUI-03): active only while a task runs.
         self._stream_capture_active = False
         self._prev_stdout = None
@@ -368,6 +378,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._session_store = None
         self._store_sid = ""
         self._store_title = ""
+        self._store_branch = ""
         # Ephemeral /btw side-question overlay: never written to the transcript,
         # SessionStore or the coding prompt. `_btw_seq` discards stale answers
         # after /btw clear or a newer question.
@@ -509,19 +520,20 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._mirror_turn(kind, text)
         super()._append(text, kind)
 
-    def _mirror_turn(self, role: str, text: str) -> None:
+    def _mirror_turn(self, role: str, text: str) -> str:
         """Append one user/assistant turn to this TUI session's SessionStore.
 
+        Returns the created ``turn_id`` (or ``""`` on skip/failure).
         Best-effort: a SessionStore failure must never disturb the transcript.
         """
         text = str(text or "").strip()
         if not text:
-            return
+            return ""
         try:
             from .. import session_store
             with self._write_lock:
                 if self._closed:
-                    return
+                    return ""
                 if self._session_store is None:
                     self._session_store = session_store.SessionStore(self.root)
                 store = self._session_store
@@ -534,9 +546,133 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     sess = store.create_session(title=title, mode="tui")
                     self._store_sid = sess.session_id
                     self._store_title = sess.title
-                store.append_turn(self._store_sid, role, text)
+                    self._store_branch = sess.active_branch or "main"
+                turn = store.append_turn(
+                    self._store_sid,
+                    role,
+                    text,
+                    branch_name=self._store_branch or None,
+                )
+                if getattr(turn, "branch_name", ""):
+                    self._store_branch = str(turn.branch_name)
+                return str(getattr(turn, "turn_id", "") or "")
         except Exception:
-            pass
+            return ""
+
+    def _with_read_store(self, fn):
+        """Run ``fn(store)`` against the open SessionStore or a read-only handle."""
+        from .. import session_store
+        with self._write_lock:
+            if self._session_store is not None and not self._closed:
+                return fn(self._session_store)
+        with session_store.SessionStore(self.root, read_only=True) as store:
+            return fn(store)
+
+    def _attach_conversation_context(
+        self,
+        *,
+        session_id: str = "",
+        branch_name: str = "",
+        current_turn_id: str = "",
+        purpose: str = "prompt",
+        store=None,
+    ):
+        """Build and attach bounded, branch-aware LH1 conversation context to
+        ``self.cfg`` from ``SessionStore`` (via ``conversation_ctx.build_context``).
+        """
+        from .. import conversation_ctx as conv_ctx_mod
+
+        sid = str(session_id or getattr(self, "_store_sid", "") or "").strip()
+        branch = str(branch_name or getattr(self, "_store_branch", "") or "").strip()
+        client = getattr(self, "client", None)
+
+        def _build(st):
+            b = branch
+            if not b and sid:
+                rec = st.get_session(sid)
+                if rec is not None:
+                    b = str(getattr(rec, "active_branch", "") or "")
+            return conv_ctx_mod.build_context(
+                store=st,
+                session_id=sid,
+                branch_name=b,
+                current_turn_id=current_turn_id or None,
+                cfg=self.cfg,
+                client=client,
+                purpose=purpose,
+            )
+
+        ctx = None
+        if sid:
+            try:
+                ctx = _build(store) if store is not None else self._with_read_store(_build)
+            except Exception:
+                ctx = None
+        if ctx is None:
+            ctx = conv_ctx_mod.build_context(
+                prior_messages=(),
+                session_id=sid,
+                branch_name=branch,
+                current_turn_id=current_turn_id or None,
+                cfg=self.cfg,
+                client=client,
+                purpose=purpose,
+            )
+
+        if self.cfg is not None:
+            try:
+                self.cfg._conversation_context = ctx.prompt_block
+                self.cfg._conversation_ctx_meta = {
+                    "included_turn_ids": list(ctx.included_turn_ids),
+                    "excluded_turn_ids": list(ctx.excluded_turn_ids),
+                    "token_estimate": ctx.token_estimate,
+                    "token_budget": ctx.token_budget,
+                    "compacted": ctx.compacted,
+                    "branch_name": ctx.branch_name,
+                    "session_id": ctx.session_id,
+                }
+            except (AttributeError, TypeError, ValueError):
+                pass
+        return ctx
+
+    def _prepare_turn_context(
+        self,
+        *,
+        current_turn_id: str = "",
+        purpose: str = "prompt",
+    ) -> str:
+        """Attach LH1 context for a turn and clear store-derived resume_context
+        so follow-ups never duplicate resumed history."""
+        ctx = self._attach_conversation_context(
+            current_turn_id=current_turn_id, purpose=purpose)
+        block = str(getattr(ctx, "prompt_block", "") or "").strip()
+        if (getattr(self, "resume_context", "") and
+                getattr(self, "_resume_ctx_from_store", False) and block):
+            self.resume_context = ""
+            self._resume_ctx_from_store = False
+        return block
+
+    def _reset_store_binding(self) -> None:
+        """Reset SessionStore and LH1 context state when switching workspaces."""
+        with self._write_lock:
+            if self._session_store is not None:
+                try:
+                    self._session_store.close()
+                except Exception:
+                    pass
+                self._session_store = None
+            self._store_sid = ""
+            self._store_title = ""
+            self._store_branch = ""
+            self._active_session_id = TUI_DEFAULT_SESSION_ID
+            self.resume_context = ""
+            self._resume_ctx_from_store = False
+        if self.cfg is not None:
+            try:
+                self.cfg._conversation_context = ""
+                self.cfg._conversation_ctx_meta = {}
+            except (AttributeError, TypeError, ValueError):
+                pass
 
     def _active_store_session(self, store):
         """The SessionStore session `/tree` & friends should act on: the active
@@ -548,33 +684,69 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 return sess
         return store.latest_session()
 
-    def _load_session_into_transcript(self, sid: str) -> None:
-        """Replace the transcript with a stored session's turns and set
-        `resume_context` to its distilled summary (Ctrl+K / `/resume`)."""
+    def _load_session_into_transcript(
+        self, sid: str, branch_name: str = ""
+    ) -> bool:
+        """Replace the transcript with a stored session's active-branch turns
+        (as single transcript entries so ````diff```` fences and single chevrons
+        are preserved), sync ``_store_sid``, and seed bounded LH1 conversation
+        context from ``SessionStore`` (Ctrl+K / ``/resume``)."""
         try:
-            from .. import session_store
-            with session_store.SessionStore(self.root) as store:
+            def _fetch(store):
                 sess = store.get_session(sid)
                 if sess is None:
-                    return
-                turns = store.lineage(sess.session_id)
+                    return None
+                branch = str(branch_name or sess.active_branch or "")
+                turns = store.lineage(sess.session_id, branch_name=branch)
                 summary = store.distill_summary(sess.session_id)
+                ctx = self._attach_conversation_context(
+                    session_id=sess.session_id,
+                    branch_name=branch,
+                    store=store,
+                )
+                return sess, branch, turns, summary, ctx
+
+            loaded = self._with_read_store(_fetch)
         except Exception:
-            return
-        self.transcript = []
-        self.tool_cards = []
-        self._tool_call_starts.clear()
-        for t in turns:
-            if t.role not in ("user", "assistant"):
-                continue
-            for line in (t.content.splitlines() or [""]):
-                self.transcript.append((t.role, line))
-        if summary.get("ok"):
+            return False
+        if loaded is None:
+            return False
+        sess, branch, turns, summary, ctx = loaded
+
+        self._store_sid = sess.session_id
+        self._store_title = sess.title or ""
+        self._store_branch = branch
+        with self._write_lock:
+            self.transcript = []
+            self.tool_cards = []
+            self._tool_call_starts.clear()
+            self._headless_sent = 0
+            self.scroll_offset = 0
+            self._scroll_seen_total = 0
+            self._scroll_seen_width = 0
+            for t in turns:
+                if t.role not in ("user", "assistant"):
+                    continue
+                body = _untrusted_text(t.content)
+                if len(body) > 12000:
+                    body = body[:12000] + "\n[truncated in the transcript view]"
+                self.transcript.append((t.role, body))
+            width = self._transcript_width()
+            self._scroll_seen_width = width
+            self._scroll_seen_total = len(self._all_transcript_rows(width))
+
+        prompt_block = str(getattr(ctx, "prompt_block", "") or "").strip()
+        if summary.get("ok") and summary.get("summary"):
             self.resume_context = str(summary.get("summary") or "")
+            self._resume_ctx_from_store = True
+        elif prompt_block:
+            self.resume_context = prompt_block
+            self._resume_ctx_from_store = True
         else:
             self.resume_context = ""
-        self.scroll_offset = 0
+            self._resume_ctx_from_store = False
         self._dirty = True
+        return True
 
     # --- events ------------------------------------------------------------
     def _init_event_tail(self) -> None:
@@ -746,12 +918,29 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self.activity.append(f"[llm] Waiting for {label}...{tail}")
         elif kind == "rate_limit":
             provider = str(fields.get("provider") or "provider")
+            phase = str(fields.get("phase") or "")
             try:
-                wait = max(0.0, float(fields.get("retry_after_s") or 0.0))
+                reset_at = float(fields.get("reset_at") or 0.0)
             except (TypeError, ValueError):
-                wait = 0.0
-            self._stream_status = f"[rate limited by {provider}; retry in {wait:.0f}s]"
-            self.activity.append(self._stream_status)
+                reset_at = 0.0
+            try:
+                remaining = float(fields.get("remaining_s"))
+            except (TypeError, ValueError):
+                remaining = max(0.0, reset_at - time.time()) if reset_at else 0.0
+            if remaining <= 0:
+                try:
+                    remaining = max(0.0, float(fields.get("retry_after_s") or 0.0))
+                except (TypeError, ValueError):
+                    remaining = 0.0
+            reset_txt = ""
+            if reset_at:
+                reset_txt = (", resets " +
+                             time.strftime("%H:%M:%S", time.localtime(reset_at)))
+            self._stream_status = (
+                f"[rate limited by {provider} \u2014 resuming in "
+                f"{remaining:.0f}s; press Esc/Ctrl+C to cancel{reset_txt}]")
+            if phase != "waiting":
+                self.activity.append(self._stream_status)
             self._dirty = True
             return
         elif kind == "rate_limit_resume":
@@ -1077,7 +1266,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         )
 
     def _permission_hook(self, info: dict) -> tuple[bool, str]:
-        if self._perm_cancel.is_set():
+        # WP-9107: a stale `_perm_cancel` left by a previously cancelled turn
+        # must not silently auto-deny a fresh main-thread escalation. Only
+        # honour it while a task is actually running (an in-flight cancel).
+        if self._perm_cancel.is_set() and getattr(self, "_task_running", False):
             return False, "Cancelled."
         category = str(info.get("category") or security.CAT_SHELL)
         label = security.CATEGORY_LABELS.get(category, category)
@@ -1526,10 +1718,21 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
 
         Headless/scripted: a deterministic blocking join, unchanged.
         """
+        # WP-9107: a mid-run worker-spawning slash command must not clobber the
+        # active task's thread/holder/cancel event. Refuse cleanly and keep the
+        # in-flight task running (its thread and cancel token stay untouched).
+        if self.interactive and getattr(self, "_task_running", False):
+            self._append(
+                "a task is already running; press Esc/Ctrl+C to cancel it, "
+                "or use /queue add ...", "system")
+            self._dirty = True
+            return {"result": None, "error": None, "telemetry": {},
+                    "done": True, "cancelled": False}
         holder: dict = {"result": None, "error": None, "telemetry": {},
                         "done": False, "cancelled": False}
         self._reset_tool_dedupe()
         self._perm_cancel.clear()
+        self._cancel_notice_emitted = False
         self._install_run_runtime()
         self._start_watcher()
         self._install_stream_capture()
@@ -1542,6 +1745,12 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             except KeyboardInterrupt:
                 holder["cancelled"] = True
                 holder["error"] = KeyboardInterrupt()
+            except RateLimitPausedError as exc:
+                # WP-9105 5C: a hosted call handed its pause back to the
+                # surface (auto_resume off / hard quota / budget). Show the
+                # true reset time + an actionable hint; never re-run work().
+                holder["error"] = exc
+                self._show_rate_limit_pause(exc)
             except BaseException as exc:          # shown, never silently lost
                 holder["error"] = exc
             finally:
@@ -1595,6 +1804,36 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             pass
         self._run_ctx = ctx
         return session_ctx.use_session(ctx)
+
+    def _show_rate_limit_pause(self, exc) -> None:
+        """Surface a clear, actionable rate-limit pause (WP-9105 5C).
+
+        Called from the worker thread when ``RateLimitPausedError`` escapes the
+        run (auto_resume off / hard quota / budget). Appends the true reset
+        time + a hint to the activity pane (the same list the ``rate_limit``
+        event handler already writes from the worker), never raises."""
+        try:
+            provider = str(getattr(exc, "provider", "") or "provider")
+            try:
+                reset_at = float(getattr(exc, "reset_at", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                reset_at = 0.0
+            label = (time.strftime("%H:%M:%S", time.localtime(reset_at))
+                     if reset_at else "unknown")
+            auto_resume = bool(getattr(self.cfg, "auto_resume_rate_limits", False))
+            hint = (
+                "auto-resume is on; the task will continue once the provider "
+                "cooldown expires"
+                if auto_resume
+                else "enable auto-resume (auto_resume_rate_limits = true) or "
+                     "re-run the task to continue")
+            msg = (f"Rate limited by {provider}: limits reset at {label}; the "
+                   f"task is paused. {hint}.")
+            self.activity.append(msg)
+            self._stream_status = f"[rate limited by {provider}; paused]"
+            self._dirty = True
+        except Exception:
+            pass
 
     # --- stream capture (TUI-03) ------------------------------------------
     def _install_stream_capture(self) -> None:
@@ -1675,11 +1914,27 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._stream_phase = ""
         self._append("cancelling the running task (the session stays open)",
                      "system")
+        self._cancel_notice_emitted = True
         self._dirty = True
+
+    def _cancel_was_announced(self) -> bool:
+        """WP-9107 / W010: True when `_cancel_task()` already printed the
+        user-visible cancellation notice for the current run."""
+        return bool(getattr(self, "_cancel_notice_emitted", False))
+
+    def _emit_cancelled(self, text: str) -> None:
+        """Append one cancellation line per run: suppressed when `_cancel_task()`
+        already announced cancellation, so the user sees exactly one message."""
+        if self._cancel_was_announced():
+            return
+        self._append(text, "system")
 
     def _finish_task(self, holder: dict) -> None:
         """Main-thread finalizer: fold the worker's telemetry, stop the
         watcher, restore streams, then run the command's on_done hook."""
+        # WP-9107: a cancelled run must not leave `_perm_cancel` set, or the
+        # next Ask -> Task/Auto/Goal escalation silently auto-denies.
+        self._perm_cancel.clear()
         self._stream_status = ""
         self._stream_phase = ""
         self._poll_events(force=True)
@@ -1734,6 +1989,39 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._append(f"\u00bb steering note queued: {line}", "system")
         self._dirty = True
 
+    def _submit_input(self) -> bool:
+        """WP-9107: a slash command typed mid-run executes live, never as a
+        steering note. `/quit`, `/btw`, `/how`, `/queue`, `/diff`, `/status`
+        (and every other `/` command) go through `handle_line`; only plain
+        text is routed to `_steer_line` (the LLM steering queue)."""
+        line = self.input_buf.strip()
+        if (line.startswith("/")
+                and getattr(self, "_task_running", False)
+                and self.interactive):
+            # Mirror InputMixin._submit_input's editor reset + history, then
+            # dispatch the command live instead of steering it.
+            self.input_buf = ""
+            self.cursor_pos = 0
+            self.picker_open = False
+            self.picker_items = []
+            self.picker_index = 0
+            self._picker_dismissed_at = None
+            self.slash_popup_open = False
+            self.slash_popup_items = []
+            self.slash_popup_index = 0
+            self.scroll_offset = 0
+            self.sidebar_scroll_offset = 0
+            self._history_pos = len(self.command_history)
+            self._history_draft = ""
+            if not self.command_history or self.command_history[-1] != line:
+                self.command_history.append(line)
+            self._history_pos = len(self.command_history)
+            self._last_sent_input = line
+            result = self.handle_line(line)
+            self._dirty = True
+            return result
+        return super()._submit_input()
+
     def _ask_user_in_tui(self, text: str) -> str:
         """`cfg._ask_user`, called from the worker thread: signal the main loop
         to show an in-TUI prompt banner and block until it answers (bounded).
@@ -1747,14 +2035,28 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 return "" if line is None else str(line).strip()
             except Exception:
                 return ""
+        # WP-9107: when already on the main loop thread, answer inline instead
+        # of signalling the very thread that pumps `_handle_modal` (which would
+        # block for the full 600s modal deadline — the escalation deadlock).
+        if threading.get_ident() == getattr(self, "_main_thread_id", None):
+            self._append(f"? {text}", "activity")
+            self._set_banner(text)
+            self._dirty = True
+            self._redraw(force=True)
+            try:
+                return self._read_modal_answer(single=False, choices=())
+            finally:
+                self._set_banner("")
         self._ask_seq += 1
         seq = self._ask_seq
         self._modal_question = text
         self._modal_kind = "text"
         self._modal_choices = ()
         self._modal_answer = ""
-        self._modal_ready.set()
+        # Always clear `_modal_done` BEFORE signalling `_modal_ready` so a
+        # fast main loop can never clear the fresh answer's done-flag (race).
         self._modal_done.clear()
+        self._modal_ready.set()
         self._dirty = True
         deadline = time.monotonic() + 600.0
         while not self._modal_done.is_set():
@@ -1770,13 +2072,23 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
     def _await_tui_answer(self, question: str, *, single: bool = False,
                           choices: tuple = ()) -> str:
         """Worker-thread entry for permission prompts: ask the main loop to
-        collect the answer (never read stdin here — SEC-04)."""
+        collect the answer (never read stdin here — SEC-04).
+
+        WP-9107: when already running on the main loop thread (e.g. the
+        ask -> task/auto/goal escalation inside `handle_line`), read the answer
+        inline. The main thread can never block on the `_modal_ready` /
+        `_modal_done` handshake it is itself responsible for pumping via
+        `_handle_modal` (the 600s escalation deadlock)."""
+        if threading.get_ident() == getattr(self, "_main_thread_id", None):
+            return self._read_modal_answer(single=single, choices=choices)
         self._modal_question = question
         self._modal_kind = "single" if single else "text"
         self._modal_choices = tuple(choices or ())
         self._modal_answer = ""
-        self._modal_ready.set()
+        # Always clear `_modal_done` BEFORE signalling `_modal_ready` so a
+        # fast main loop can never clear the fresh answer's done-flag (race).
         self._modal_done.clear()
+        self._modal_ready.set()
         self._dirty = True
         deadline = time.monotonic() + 600.0
         while not self._modal_done.is_set():
@@ -2101,6 +2413,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # no alternate screen or raw keys — so a screen reader reads typed
         # input normally.
         if self.screen_reader:
+            # WP-9107 / W010: still install SIGINT/SIGTERM so Ctrl+C cancels
+            # the running task with one message and SIGTERM releases the
+            # project run.lock (close() restores these handlers).
+            self._install_signal_handlers()
             return
         enable_vt_mode(self.stdout)
         self._install_signal_handlers()
@@ -2164,6 +2480,15 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # Restore the process-global broker first: it must never leak even if
         # a later terminal/listener teardown step raises.
         self._restore_permission_handler()
+        # WP-9107 / W010: a SIGTERM (KeyboardInterrupt) that lands while a task
+        # runs must still cancel the active worker and terminate its child
+        # subprocesses before the process goes away, so no worker keeps the tty.
+        if getattr(self, "_task_running", False):
+            try:
+                self._cancel_task()
+            except Exception:
+                pass
+        self._terminate_active_procs()
         # TUI-06: every exit path -- SIGTERM'd headless run included -- hands
         # the project's run.lock back before the process goes away.
         self._release_project_lock()
@@ -2220,7 +2545,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         entry = self._session_ui_state.setdefault(self._active_session_id, {})
         entry.update({"draft": self.input_buf, "cursor": self.cursor_pos,
                       "scroll": self.scroll_offset,
-                      "attention": self._session_attention()})
+                      "attention": self._session_attention(),
+                      "store_sid": self._store_sid,
+                      "store_title": self._store_title,
+                      "store_branch": self._store_branch})
 
     def _restore_session_ui(self, sid: str) -> None:
         entry = self._session_ui_state.get(sid, {})
@@ -2235,11 +2563,39 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             return
         self._save_session_ui()
         self._active_session_id = sid
-        self._session_ui_state.setdefault(sid, {})["title"] = title
+        entry = self._session_ui_state.setdefault(sid, {})
+        entry["title"] = title
+        self._store_sid = str(entry.get("store_sid") or "")
+        self._store_title = str(entry.get("store_title") or title or "")
+        self._store_branch = str(entry.get("store_branch") or "")
         if sid != TUI_DEFAULT_SESSION_ID:
-            # F-02: a stored session swap actually loads its turns into the
-            # live transcript and resumes from its distilled summary.
-            self._load_session_into_transcript(sid)
+            # F-02 / WP-9107: load turns as single transcript entries, sync
+            # `_store_sid`, and seed bounded LH1 conversation context.
+            if self._load_session_into_transcript(sid, branch_name=self._store_branch):
+                entry["store_sid"] = self._store_sid
+                entry["store_title"] = self._store_title
+                entry["store_branch"] = self._store_branch
+            else:
+                self.resume_context = ""
+                self._resume_ctx_from_store = False
+                if self.cfg is not None:
+                    try:
+                        self.cfg._conversation_context = ""
+                        self.cfg._conversation_ctx_meta = {}
+                    except Exception:
+                        pass
+        elif self._store_sid:
+            self._load_session_into_transcript(
+                self._store_sid, branch_name=self._store_branch)
+        else:
+            self.resume_context = ""
+            self._resume_ctx_from_store = False
+            if self.cfg is not None:
+                try:
+                    self.cfg._conversation_context = ""
+                    self.cfg._conversation_ctx_meta = {}
+                except Exception:
+                    pass
         self._append(f"switched to session: {title}", "system")
         self._restore_session_ui(sid)
         self._dirty = True
@@ -2374,6 +2730,31 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._dirty = True
         return True
 
+    def _close_any_overlay(self) -> bool:
+        """Close whichever overlay/popup is open (Esc priority, WP-9107).
+
+        Returns True when an overlay was open and has now been closed, so the
+        caller can keep Esc from falling through to task cancellation."""
+        if getattr(self, "_switcher_open", False):
+            self._close_session_switcher()
+            return True
+        if getattr(self, "slash_popup_open", False):
+            self._slash_popup_dismiss()
+            return True
+        if getattr(self, "picker_open", False):
+            self.picker_dismiss()
+            return True
+        if getattr(self, "btw_open", False):
+            self.btw_open = False
+            self.btw_unread = False
+            self._btw_seq += 1
+            return True
+        if getattr(self, "how_open", False):
+            self.how_open = False
+            self._how_seq += 1
+            return True
+        return False
+
     def _run_screen_reader(self) -> int:
         """TUI-05: accessible linear line mode. Cooked line input (no raw keys
         or alternate screen), but still interactive — permission prompts and
@@ -2398,6 +2779,21 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 continue
             self.handle_line(line)
             self._redraw(force=True)
+        # A session exited mid-task must not leave the worker holding the tty
+        # (same teardown as `_run_interactive`, WP-9107 / W010).
+        if self._task_running:
+            self._cancel_task()
+            thread = self._task_thread
+            if thread is not None:
+                try:
+                    # H5-41: /quit must not wait on a slow worker or probe.
+                    thread.join(timeout=0.2 if self._quitting else 1.0)
+                except Exception:
+                    pass
+            holder = self._task_holder or {}
+            holder.setdefault("done", True)
+            holder.setdefault("error", None)
+            self._finish_task(holder)
         return 0
 
     def _run_interactive(self) -> int:
@@ -2436,10 +2832,15 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 if self._quit:
                     break
                 continue
-            # Esc cancels a running task; at idle it keeps its live-bottom role.
-            if key == "ESC" and self._task_running:
-                self._cancel_task()
-                continue
+            # Esc closes any open overlay first (never cancelling a running
+            # task while a popup is up); only with nothing open does it cancel.
+            if key == "ESC":
+                if self._close_any_overlay():
+                    self._dirty = True
+                    continue
+                if self._task_running:
+                    self._cancel_task()
+                    continue
             # Ctrl+D scrolls down when there is scrollback to consume; at the
             # live bottom with an empty prompt it keeps its old "leave" role.
             if key == "CTRL_D" and not self.input_buf \
@@ -2520,6 +2921,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
     def run(self, initial_task: str = "") -> int:
         """Paint the session and read commands until EOF or /quit."""
         self._running = True
+        # WP-9107: the thread that runs the loop pumps `_handle_modal`; modal
+        # prompts asked on this thread are answered inline (never via the
+        # `_modal_ready`/`_modal_done` handshake that this thread owns).
+        self._main_thread_id = threading.get_ident()
         try:
             self._prepare_terminal()
             if not self.interactive:

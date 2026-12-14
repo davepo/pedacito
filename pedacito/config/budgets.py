@@ -895,16 +895,19 @@ def auto_fit(cfg: Config, verbose: bool = True, *,
     # values override both, subject to the window's physical cap.
     if not hosted and model_bytes > 0:
         # The VRAM estimate only caps the window when neither the server nor
-        # the user supplied one.
-        if server_ctx or user_ctx:
+        # the user supplied one. When hw_ctx <= 0 (e.g. 9B model on 6 GB VRAM
+        # with partial offload), use the resolved window `ctx` rather than 0
+        # so derived budgets never collapse to zero (WP-9105).
+        if server_ctx or user_ctx or hw_ctx <= 0:
             calc_ctx = ctx
         else:
-            calc_ctx = min(hw_ctx, ctx) if hw_ctx > 0 else 0
+            calc_ctx = min(hw_ctx, ctx)
         calc_reserve = min(cfg.reserve_tokens, max(512, calc_ctx // 4))
         calc_usable = max(calc_ctx - calc_reserve, calc_ctx // 2)
         calc_step = max(512, min(4096, calc_usable // 8))
         calc_summary = max(160, min(400, calc_step // 4))
-        calc_answer = max(1500, min(24000, calc_usable * 7 // 20))
+        calc_answer = max(min(1500, max(256, calc_usable // 2)),
+                          min(24000, calc_usable * 7 // 20))
         calc_build = max(4000, min(32000, calc_usable * 6 // 10))
         calc_plan = max(1200, min(8000, calc_usable // 6))
         if mot > 0:
@@ -920,9 +923,11 @@ def auto_fit(cfg: Config, verbose: bool = True, *,
                 return cur
             return max(cur, calculated)
 
-        # Calculated map/source budgets for the VRAM window.
+        # Calculated map/source budgets for the VRAM window. On tight 4k-8k
+        # windows, do not let a 1500-token map floor starve gathered source.
         calc_prompt_room = max(calc_usable - calc_answer, 256)
-        calc_map = max(1500, min(12000, calc_prompt_room // 3))
+        map_floor = 1500 if calc_prompt_room >= 4500 else 256
+        calc_map = max(map_floor, min(12000, calc_prompt_room // 3))
         calc_map = min(calc_map, max(256, calc_prompt_room - 256))
         calc_gathered = max(calc_prompt_room - calc_map, 256) * 4
 

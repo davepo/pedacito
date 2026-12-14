@@ -74,7 +74,8 @@ def _git(root: Path, args: list[str], timeout: int = 60) -> str:
     if not shutil.which("git"):
         raise WorktreeError("git is not installed or not on PATH")
     try:
-        p = subprocess.run(["git", *args], cwd=str(root), check=False,
+        p = subprocess.run(["git", "-c", "core.quotepath=false", *args],
+                           cwd=str(root), check=False,
                            capture_output=True, text=True,
                            encoding="utf-8", errors="replace",
                            timeout=timeout)
@@ -91,7 +92,8 @@ def _git_raw(root: Path, args: list[str], timeout: int = 60) -> str:
     if not shutil.which("git"):
         raise WorktreeError("git is not installed or not on PATH")
     try:
-        p = subprocess.run(["git", *args], cwd=str(root), check=False,
+        p = subprocess.run(["git", "-c", "core.quotepath=false", *args],
+                           cwd=str(root), check=False,
                            capture_output=True, text=True,
                            encoding="utf-8", errors="replace",
                            timeout=timeout)
@@ -102,6 +104,23 @@ def _git_raw(root: Path, args: list[str], timeout: int = 60) -> str:
             ((p.stdout or "") + (p.stderr or "")).strip()
             or f"git exited {p.returncode}")
     return p.stdout or ""
+
+
+def _git_bytes(root: Path, args: list[str], timeout: int = 60) -> bytes:
+    """Binary `_git_raw` preserving exact CRLF and non-ASCII patch bytes."""
+    if not shutil.which("git"):
+        raise WorktreeError("git is not installed or not on PATH")
+    try:
+        p = subprocess.run(["git", "-c", "core.quotepath=false", *args],
+                           cwd=str(root), check=False,
+                           capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise WorktreeError(f"git failed: {e}") from e
+    if p.returncode != 0:
+        out = ((p.stdout or b"").decode("utf-8", "replace")
+               + (p.stderr or b"").decode("utf-8", "replace")).strip()
+        raise WorktreeError(out or f"git exited {p.returncode}")
+    return p.stdout or b""
 
 
 def _root(root) -> Path:
@@ -151,7 +170,7 @@ def create(root, name: str, base: str = "HEAD",
     if (dest / ".git").exists():
         return dest
 
-    carried_diff = ""
+    carried_diff = b""
     carried_untracked: list[str] = []
     if policy != "ignore" and is_dirty(root):
         files = dirty_files(root)
@@ -162,7 +181,7 @@ def create(root, name: str, base: str = "HEAD",
                 + ", ".join(files[:20])
                 + (f" (+{len(files) - 20} more)" if len(files) > 20 else ""))
         if policy == "carry_over":
-            carried_diff = _git_raw(root, ["diff", "HEAD"])
+            carried_diff = _git_bytes(root, ["diff", "--binary", "HEAD"])
             carried_untracked = _untracked_files(root)
         else:                          # stash
             _git(root, ["stash", "push", "-u", "-m",
@@ -174,6 +193,12 @@ def create(root, name: str, base: str = "HEAD",
     branches = _git(root, ["branch", "--list", branch])
     created_branch = not branches.strip()
     try:
+        if created_branch and not _has_commit(root):
+            raise WorktreeError(
+                "this repository has no commits yet (unborn HEAD); an isolated "
+                "git worktree cannot be cut from HEAD. Use the isolated staging "
+                "copy fallback or commit an initial snapshot first (never "
+                "auto-commit).")
         if branches.strip():
             _git(root, ["worktree", "add", str(dest), branch])
         else:
@@ -294,6 +319,15 @@ def _is_state_path(name: str) -> bool:
             or n == ".pedacitoignore")
 
 
+def _is_git_meta_path(name: str) -> bool:
+    """True for the repository's own ``.git/`` directory (never user work)."""
+    n = name.replace("\\", "/")
+    while n.startswith("./"):
+        n = n[2:]
+    n = n.lstrip("/")
+    return n == ".git" or n.startswith(".git/")
+
+
 def is_dirty(root: Path | str) -> bool:
     """True when the working tree has any tracked or untracked user changes."""
     return bool(dirty_files(root))
@@ -348,18 +382,236 @@ def _untracked_files(root: Path) -> list[str]:
     return [ln for ln in out.splitlines() if ln.strip()]
 
 
-def _apply_patch(dest: Path, diff: str) -> None:
-    """Apply a tracked diff (via stdin, preserving line endings) in `dest`."""
-    if not diff.strip():
+# ---------------------------------------------------------------------------
+# WP-9109 (Task 9F): exact dirty-baseline capture for coding delegation
+# ---------------------------------------------------------------------------
+
+def _git_try(root: Path, args: list[str], timeout: int = 30) -> tuple[bool, str]:
+    """Run git, returning ``(ok, stdout)`` without raising on a non-zero exit."""
+    if not shutil.which("git"):
+        return False, ""
+    try:
+        p = subprocess.run(["git", "-c", "core.quotepath=false", *args],
+                           cwd=str(root), check=False, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return False, ""
+    if p.returncode != 0:
+        return False, ""
+    return True, p.stdout or ""
+
+
+def _unquote(body: str) -> str:
+    body = body.strip()
+    if len(body) >= 2 and body[0] == body[-1] == '"':
+        body = body[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return body
+
+
+def _sha256_hex(data: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def _git_status_entries(root: Path) -> list[tuple[str, str, str, str]]:
+    """Parse ``git status --porcelain -uall`` into ``(x, y, old, new)`` tuples.
+
+    ``-uall`` expands every file inside an untracked directory (``src/app.py``,
+    ``notes/todo.txt``) into its own entry, so no individual file is ever
+    dropped from the dirty baseline -- on an unborn ``git init`` and on a
+    committed repository alike. ``x``/``y`` are the staged/unstaged short
+    codes; ``old``/``new`` are the (possibly renamed) project-relative paths,
+    unquoted. A rename line ``R  old -> new`` yields the two distinct paths;
+    everything else repeats the one path for both. ``.git/`` and Pedacito's
+    ``.pedacito/`` bookkeeping are filtered out."""
+    out = _git_raw(root, ["status", "--porcelain", "-uall"])
+    entries: list[tuple[str, str, str, str]] = []
+    for line in out.splitlines():
+        if len(line) < 4 or not line.strip():
+            continue
+        x, y = line[0], line[1]
+        body = line[3:]
+        old = new = ""
+        if " -> " in body:
+            left, right = body.rsplit(" -> ", 1)
+            old, new = _unquote(left), _unquote(right)
+        else:
+            old = new = _unquote(body)
+        if _is_state_path(new) or _is_state_path(old):
+            continue
+        if _is_git_meta_path(new) or _is_git_meta_path(old):
+            continue
+        entries.append((x, y, old, new))
+    return entries
+
+
+def _git_ls_files_stage(root: Path) -> dict[str, tuple[str, str]]:
+    """The current index (staged) listing: ``{rel: (mode, blob_sha)}``."""
+    out = _git_raw(root, ["ls-files", "--stage"])
+    index: dict[str, tuple[str, str]] = {}
+    for line in out.splitlines():
+        meta, _, path = line.partition("\t")
+        parts = meta.split()
+        if len(parts) >= 2:
+            index[_unquote(path)] = (parts[0], parts[1])
+    return index
+
+
+def _index_blob_bytes(root: Path, index: dict[str, tuple[str, str]],
+                      rel: str) -> bytes | None:
+    entry = index.get(rel)
+    if entry is None:
+        return None
+    return _git_bytes(root, ["cat-file", "blob", entry[1]])
+
+
+def _disk_bytes(root: Path, rel: str) -> bytes | None:
+    """The exact working-tree bytes of a project-relative path, or ``None``
+    when absent (not a regular file). A real 0-byte file yields ``b""``."""
+    p = root / rel
+    try:
+        if p.is_file() and not p.is_symlink():
+            return p.read_bytes()
+    except OSError:
+        pass
+    return None
+
+
+@dataclass(frozen=True)
+class DirtyBaseline:
+    """The exact pre-delegation state of a repository, for patch-back.
+
+    Captures the *working-tree* bytes (staged and unstaged edits alike, plus
+    permitted untracked files, renames and deletions) and the *staged* (index)
+    bytes, each keyed by project-relative path with exact SHA-256 hashes. The
+    bytes are bounded to the dirty paths only, never the whole tree. A value of
+    ``None`` means "absent" (deleted from the working tree or removed from the
+    index); a real 0-byte file is recorded as ``b""``. For a non-Git directory
+    (or an unborn ``git init``) ``is_git`` /
+    ``has_head`` / ``head_sha`` describe the fallback case.
+    """
+
+    root: Path
+    is_git: bool
+    has_head: bool
+    head_sha: str                       # "" when unborn or non-git
+    staged: dict[str, str]              # rel -> SHA-256 of the index content
+    working: dict[str, str]             # rel -> SHA-256 of the working bytes
+    untracked: tuple[str, ...]          # permitted untracked rel paths
+    dirty: tuple[str, ...]              # every dirty rel path, in stable order
+    staged_bytes: dict[str, bytes | None]      # rel -> exact staged bytes (None = absent)
+    working_bytes: dict[str, bytes | None]     # rel -> exact working bytes (None = absent)
+
+
+def _capture_non_git_baseline(root: Path) -> DirtyBaseline:
+    _IGNORED_PARTS = frozenset({
+        "__pycache__", "node_modules", ".venv", "venv", ".git",
+    })
+    working_bytes: dict[str, bytes] = {}
+    order: list[str] = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        rel = p.relative_to(root).as_posix()
+        if _is_state_path(rel) or rel.startswith(".git/"):
+            continue
+        if any(part in _IGNORED_PARTS for part in rel.split("/")):
+            continue
+        try:
+            working_bytes[rel] = p.read_bytes()
+        except OSError:
+            continue
+        order.append(rel)
+    working = {rel: _sha256_hex(data) for rel, data in working_bytes.items()}
+    return DirtyBaseline(root, False, False, "", {}, working, (), tuple(order),
+                         {}, working_bytes)
+
+
+def capture_dirty_baseline(root: Path | str) -> DirtyBaseline:
+    """Capture the exact pre-delegation baseline of ``root``.
+
+    In a Git repo with a commit this records, for every dirty path, the exact
+    working-tree bytes (staged + unstaged edits to the same file, renames,
+    deletions) and the staged (index) bytes, each with an exact SHA-256. In a
+    non-Git directory or an unborn ``git init`` (no first commit) it falls back
+    to a full working-tree manifest (``is_git=False`` / ``has_head=False``), so
+    patch-back can still hash-verify and roll back byte-for-byte. Never stages,
+    commits, stashes or otherwise mutates ``root``.
+    """
+    root = Path(root).expanduser().resolve()
+    ok, top = _git_try(root, ["rev-parse", "--show-toplevel"])
+    if not ok or not top.strip():
+        return _capture_non_git_baseline(root)
+    repo = Path(top.strip())
+
+    _, head_sha = _git_try(repo, ["rev-parse", "--verify", "HEAD"])
+    head_sha = head_sha.strip()
+    has_head = bool(head_sha)
+
+    entries = _git_status_entries(repo)
+    index_map = _git_ls_files_stage(repo)
+    staged_bytes: dict[str, bytes] = {}
+    working_bytes: dict[str, bytes] = {}
+    untracked: list[str] = []
+    order: list[str] = []
+
+    def add_staged(rel: str, data: bytes | None) -> None:
+        if rel and not _is_state_path(rel):
+            staged_bytes[rel] = data
+
+    def add_working(rel: str, data: bytes | None) -> None:
+        if rel and not _is_state_path(rel):
+            working_bytes[rel] = data
+            if rel not in order:
+                order.append(rel)
+
+    for x, y, old, new in entries:
+        if x == "?" and y == "?":
+            if not _is_state_path(new):
+                untracked.append(new)
+            data = _disk_bytes(repo, new)
+            if data is not None:
+                add_working(new, data)
+            continue
+        # Staged side: a rename/move or copy also removes `old` from the index.
+        if x == "D":
+            add_staged(old, None)
+        elif x in "MARC":
+            add_staged(new, _index_blob_bytes(repo, index_map, new))
+            if x in "RC":
+                add_staged(old, None)
+        # Working side: the working tree always reflects both paths of a rename
+        # (the old path is gone) and any staged/unstaged edit to the new one.
+        if old and old != new:
+            add_working(old, None)
+        add_working(new, _disk_bytes(repo, new))
+
+    staged = {rel: _sha256_hex(data or b"") for rel, data in staged_bytes.items()}
+    working = {rel: _sha256_hex(data or b"") for rel, data in working_bytes.items()}
+    return DirtyBaseline(repo, True, has_head, head_sha, staged, working,
+                         tuple(untracked), tuple(order), staged_bytes,
+                         working_bytes)
+
+
+def _has_commit(root: Path) -> bool:
+    ok, _ = _git_try(root, ["rev-parse", "--verify", "HEAD"])
+    return ok
+
+
+def _apply_patch(dest: Path, diff: str | bytes) -> None:
+    """Apply a tracked diff (via stdin in binary mode, preserving CRLF and
+    non-ASCII paths) in `dest`."""
+    raw = diff if isinstance(diff, bytes) else (diff or "").encode("utf-8")
+    if not raw.strip():
         return
     p = subprocess.run(
-        ["git", "apply", "--whitespace=nowarn"],
-        cwd=str(dest), input=diff, capture_output=True, text=True,
-        encoding="utf-8", errors="replace", timeout=60)
+        ["git", "-c", "core.quotepath=false", "apply", "--whitespace=nowarn"],
+        cwd=str(dest), input=raw, capture_output=True, timeout=60)
     if p.returncode != 0:
-        raise WorktreeError(
-            ((p.stdout or "") + (p.stderr or "")).strip()
-            or f"git apply exited {p.returncode}")
+        err = ((p.stdout or b"").decode("utf-8", "replace")
+               + (p.stderr or b"").decode("utf-8", "replace")).strip()
+        raise WorktreeError(err or f"git apply exited {p.returncode}")
 
 
 def _cleanup_partial(root: Path, dest: Path, branch: str) -> None:
@@ -430,8 +682,14 @@ def create_session_worktree(
     if not safe:
         raise WorktreeError("worktree name is empty")
     policy = str(dirty_policy or "refuse").strip().lower()
+    if not _has_commit(repo):
+        raise WorktreeError(
+            "this repository has no commits yet (unborn HEAD); an isolated git "
+            "worktree cannot be cut. Use the isolated staging copy fallback "
+            "(subagent_patchback) or commit an initial snapshot first (never "
+            "auto-commit).")
 
-    carried_diff = ""
+    carried_diff = b""
     carried_untracked: list[str] = []
     stash_ref = ""
     carried = False
@@ -445,7 +703,7 @@ def create_session_worktree(
                 + (f" (+{len(files) - 20} more)" if len(files) > 20 else ""))
         if policy == "carry_over":
             carried = True
-            carried_diff = _git_raw(repo, ["diff", "HEAD"])
+            carried_diff = _git_bytes(repo, ["diff", "--binary", "HEAD"])
             carried_untracked = _untracked_files(repo)
         elif policy == "stash":
             stash_ref = _git(

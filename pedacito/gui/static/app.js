@@ -8,7 +8,7 @@
 // vnodes / text, never innerHTML.
 import { html, render, useState, useEffect, useRef, useMemo, useCallback } from './vendor.js';
 
-import { ALLOWED_IMAGE_MIMES, AssistantMsg, Composer, FoldMsg, Hello, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_ATTACH_BYTES, MessageList, MessageView, OptField, QuestionCard, ReviewCard, SystemMsg, UserMsg, attachFiles, clearContextSuggest, confirmAiSummaries, contextMention, ctxSuggestTimer, handlePromptPaste, inputEl, insertPinned, makeImageThumb, openRulesDialog, refinePrompt, removePinned, requestContextSuggest, stick, toggleCreative, undoRefine } from './views/chat.js';
+import { ALLOWED_IMAGE_MIMES, AssistantMsg, Composer, FoldMsg, Hello, MAX_COMPOSE_TEXT_CHARS, MAX_GUI_BODY_BYTES, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_ATTACH_BYTES, MessageList, MessageView, OptField, QuestionCard, ReviewCard, SystemMsg, UserMsg, askScratchpadProjectChoice, askTruncatedInputDecision, attachFiles, clearContextSuggest, composeTextPreview, confirmAiSummaries, contextMention, ctxSuggestTimer, estimateJsonBytes, handlePromptPaste, hasRedactedPlaceholder, inputEl, insertPinned, looksLikeScratchpadEdit, makeImageThumb, openRulesDialog, profileSupportsVision, refinePrompt, removePinned, requestContextSuggest, restoreRedactedQueueText, stick, toggleCreative, undoRefine, wireAttachmentItem } from './views/chat.js';
 import { ActivityPane, CalibrationBadge, InterleavedFeed, LlmHeartbeat, PlanPane, TelemetryBar, actParts, applyPlanPayload, calChoicesTip, ilvBrief, loadPlan, loadPromptReport, planEdit, savePlan, tuneTip } from './views/plan.js';
 import { ReviewPane, branchFromCheckpoint, codeLine, cpTime, decide, editBox, fetchCheckpoints, fileHunks, hselOf, loadCheckpoints, loadDiffFile, loadReview, markedCells, openArena, openCheckpointsDialog, openGitDialog, reloadReview, restoreCheckpoint, setDiffMode, toggleEdit, toggleFileSel, toggleHunk, uniLine } from './views/review.js';
 import { AGENT_ACTIVE, HardwareBadge, PopoutAgents, _gb, _gbShort, _memCompact, _memText, agentsDialog, procsDialog, serversDialog } from './views/agents.js';
@@ -16,7 +16,7 @@ import { HelpDrawer, HowPane } from './views/help.js';
 import { openBenchmarks } from './views/benchmarks.js';
 import { SecurityBanner } from './views/security.js';
 import { decidePermission, syncPermissionModal } from './views/permission.js';
-import { SearchMessageList, SessionsSidebar, loadRecentSessions, toggleSessionsSidebar } from './views/sessions.js';
+import { SearchMessageList, SessionTabItem, SessionsSidebar, clearScopedDraft, closeGuiSession, loadRecentSessions, persistSessionDrafts, pruneScopedMap, readScopedDraft, readSessionDrafts, safeJsonMap, scopeKey, threadScopeKey, toggleSessionsSidebar, writeScopedDraft } from './views/sessions.js';
 import { openIndexScopeModal } from './views/index_scope.js';
 import { md } from './views/markdown.js';
 import { CommandPalette, closePalette, openPalette } from './views/palette.js';
@@ -24,7 +24,7 @@ import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
 import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal } from './views/themes.js';
 import { askBtw, browseDialog, btwClear, btwClose, btwToggle, checksDialog, consolidateSession, deleteCurrentThread, openMemoryDialog, openPruneDialog, openRenameSymbolDialog, openResetDialog, renameThread, restoreDialog, securityPreflight } from './views/dialogs.js';
-import { LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, helpClose, helpOpen, helpToggle, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, switchSessionProfile, switchToTaskMode, toggleComposer } from './views/workspace.js';
+import { LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, toggleComposer, useForceStopReady } from './views/workspace.js';
 
 // ------------------------------------------------------------------ helpers ---
 const $ = (id) => document.getElementById(id);
@@ -58,8 +58,10 @@ const clear = (el) => { while (el.firstChild) el.removeChild(el.firstChild); ret
 PDC.h = h; PDC.$ = $; PDC.clear = clear;
 
 PDC.api = (path, body, method) => {
+  const m = String(method || (body === undefined ? 'GET' : 'POST')).toUpperCase();
+  const hasBody = body !== undefined && m !== 'GET' && m !== 'HEAD';
   const headers = {};
-  if (body !== undefined || method) headers['Content-Type'] = 'application/json';
+  if (hasBody || method) headers['Content-Type'] = 'application/json';
   if (S.activeSessionId && S.activeSessionId !== GUI_DEFAULT_SESSION) {
     headers['X-Pedacito-Session'] = S.activeSessionId;
   }
@@ -67,9 +69,9 @@ PDC.api = (path, body, method) => {
     headers['Authorization'] = 'Bearer ' + PDC.remote.token;
     if (PDC.remote.csrf) headers['X-Pedacito-CSRF'] = PDC.remote.csrf;
   }
-  const opts = body === undefined && !method
-    ? { method: 'GET', headers }
-    : { method: method || 'POST', headers, body: JSON.stringify(body || {}) };
+  const opts = hasBody
+    ? { method: m, headers, body: JSON.stringify(body || {}) }
+    : { method: m, headers };
   return fetch(path, opts).then((r) => r.json().then(
     (j) => { j._status = r.status; return j; },
     () => ({ ok: false, detail: 'bad response', _status: r.status })));
@@ -100,7 +102,7 @@ PDC.picardText = (normalText) => {
   return (S && S.status && S.status.picard_mode) ? PDC.t('picard.action', null, 'Make It So') : normalText;
 };
 PDC.picardTitle = (normalText, baseTitle) => {
-  if (!PDC.isPicardMode() && !PDC.personaLabel('action', '')) return baseTitle || '';
+  if (!PDC.isPicardMode() && !PDC.personaLabel('action', '') && !PDC.personaLabel('cancel', '') && !PDC.personaLabel('confirm', '') && !PDC.personaLabel('approve_plan', '')) return baseTitle || '';
   const sem = String(normalText || '').trim();
   const base = String(baseTitle || '').trim();
   if (!sem) return base;
@@ -140,7 +142,7 @@ PDC.setLang = (lang, persist) => {
   const code = normalizeLang(lang);
   PDC.lang = code;
   document.documentElement.lang = code;
-  try { localStorage.setItem('pedacito_lang', code); } catch (e) {}
+  lsSet('pedacito_lang', code);
   emit();
   if (typeof PDC.rerenderSettings === 'function') {
     try { PDC.rerenderSettings(); } catch (e) {}
@@ -155,7 +157,7 @@ PDC.setLang = (lang, persist) => {
         }
       }
       if (j && !j.ok) PDC.toast(j.detail || PDC.t('errors.unknown', null, 'Something went wrong.'), true);
-      else { try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {} }
+      else lsSet('pedacito_settings_sync', String(Date.now()));
     }, () => {});
   }
 };
@@ -164,8 +166,7 @@ function loadI18n() {
     if (!j || !j.ok) return;
     if (j.catalogs) PDC.i18n = j.catalogs;
     if (Array.isArray(j.supported) && j.supported.length) PDC.supportedLangs = j.supported;
-    let saved = '';
-    try { saved = localStorage.getItem('pedacito_lang') || ''; } catch (e) {}
+    const saved = lsGet('pedacito_lang', '') || '';
     const serverLang = normalizeLang(j.lang);
     const next = SUPPORTED_LANGS.indexOf(saved) >= 0 ? saved : serverLang;
     if (next !== PDC.lang) {
@@ -255,22 +256,68 @@ PDC.modal = (title, body, buttons, opts) => {
 PDC.confirm = (text, okLabel, danger) => new Promise((resolve) => {
   let done = false;
   const semLabel = okLabel || 'OK';
+  const useConfirmPersona = !danger || GENERIC_PERSONA_LABELS.has(String(semLabel).trim().toLowerCase());
+  const okText = useConfirmPersona ? (PDC.personaLabel('confirm', '') || PDC.picardText(semLabel)) : semLabel;
   PDC.modal('Please confirm', h('p', { text: text, style: 'white-space:pre-wrap;margin:0' }), [
     { label: PDC.personaLabel('cancel', 'Cancel'), title: PDC.picardTitle('Cancel') || null, onclick: () => { done = true; resolve(false); } },
-    { label: PDC.picardText(semLabel), title: PDC.picardTitle(semLabel), primary: !danger, danger: !!danger, onclick: () => { done = true; resolve(true); } }
+    { label: okText, title: PDC.picardTitle(semLabel) || null, primary: !danger, danger: !!danger, noPersona: true, onclick: () => { done = true; resolve(true); } }
   ], { narrow: true, onClose: () => { if (!done) resolve(false); } });
 });
 
-PDC.prompt = (title, initial, okLabel, placeholder) => new Promise((resolve) => {
+PDC.prompt = (title, initial, okLabel, placeholder, opts) => new Promise((resolve) => {
+  if (typeof okLabel === 'object' && okLabel !== null) {
+    opts = okLabel; okLabel = opts.okLabel; placeholder = opts.placeholder;
+  } else if (typeof placeholder === 'object' && placeholder !== null) {
+    opts = placeholder; placeholder = opts.placeholder;
+  }
+  opts = opts || {};
   let done = false;
   const semLabel = okLabel || 'OK';
-  const inp = h('input', { type: 'text', value: initial || '', class: 'grow', placeholder: placeholder || '' });
-  const m = PDC.modal(title || 'Prompt', h('div', { class: 'row' }, inp), [
+  const isMulti = !!opts.multiline;
+  const preserveWs = !!(opts.preserveWhitespace || isMulti);
+  const valOf = () => (preserveWs ? inp.value : inp.value.trim());
+  const inp = isMulti
+    ? h('textarea', {
+        value: initial || '',
+        rows: String(opts.rows || 8),
+        spellcheck: false,
+        class: 'grow mono queue-edit-ta',
+        style: 'width:100%;min-height:140px;white-space:pre;overflow:auto;',
+        placeholder: placeholder || '',
+      })
+    : h('input', {
+        type: opts.password ? 'password' : 'text',
+        value: initial || '',
+        autocomplete: opts.password ? 'off' : null,
+        class: 'grow',
+        placeholder: placeholder || '',
+      });
+  const body = isMulti
+    ? h('div', {},
+        opts.note ? h('p', { class: 'muted small-text', style: 'margin:0 0 8px', text: opts.note }) : null,
+        inp)
+    : h('div', { class: 'row' }, inp);
+  const submit = (closeFn) => {
+    const out = valOf();
+    if (opts.validate) {
+      const err = opts.validate(out);
+      if (err) { PDC.toast(err, true); return false; }
+    }
+    done = true;
+    if (closeFn) closeFn();
+    resolve(out);
+    return true;
+  };
+  const m = PDC.modal(title || 'Prompt', body, [
     { label: PDC.personaLabel('cancel', 'Cancel'), title: PDC.picardTitle('Cancel') || null, onclick: () => { done = true; resolve(null); } },
-    { label: PDC.picardText(semLabel), title: PDC.picardTitle(semLabel), primary: true, onclick: () => { done = true; resolve(inp.value.trim()); } }
-  ], { narrow: true, onClose: () => { if (!done) resolve(null); } });
+    { label: PDC.picardText(semLabel), title: PDC.picardTitle(semLabel), primary: true, stay: true, onclick: (close) => submit(close) }
+  ], { narrow: !isMulti, wide: isMulti, onClose: () => { if (!done) resolve(null); } });
   inp.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); done = true; m.close(); resolve(inp.value.trim()); }
+    if (isMulti) {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(m.close); }
+      return;
+    }
+    if (e.key === 'Enter') { e.preventDefault(); submit(m.close); }
   });
   setTimeout(() => { inp.focus(); }, 30);
 });
@@ -283,34 +330,134 @@ PDC.decidePermission = decidePermission;
 // ------------------------------------------------------- markdown to vnodes ---
 PDC.md = md;
 
-// ------------------------------------------------------------- the store ------
+// ------------------------------------------------- guarded storage & scope ----
+const MEM_LOCAL = Object.create(null);
+const MEM_SESSION = Object.create(null);
+let storageDenied = false;
+
+function markStorageDenied() {
+  if (!storageDenied) {
+    storageDenied = true;
+    if (typeof S !== 'undefined' && S && S.ui) {
+      S.ui.storageDenied = true;
+      emit();
+    }
+  }
+}
+
+function lsGet(key, fallback) {
+  try {
+    const v = localStorage.getItem(key);
+    return v !== null ? v : (Object.prototype.hasOwnProperty.call(MEM_LOCAL, key) ? MEM_LOCAL[key] : (fallback !== undefined ? fallback : null));
+  } catch (e) {
+    markStorageDenied();
+    return Object.prototype.hasOwnProperty.call(MEM_LOCAL, key) ? MEM_LOCAL[key] : (fallback !== undefined ? fallback : null);
+  }
+}
+function lsSet(key, val) {
+  const s = String(val);
+  MEM_LOCAL[key] = s;
+  try { localStorage.setItem(key, s); return true; }
+  catch (e) { markStorageDenied(); return false; }
+}
+function lsRemove(key) {
+  delete MEM_LOCAL[key];
+  try { localStorage.removeItem(key); return true; }
+  catch (e) { markStorageDenied(); return false; }
+}
+function ssGet(key, fallback) {
+  try {
+    const v = sessionStorage.getItem(key);
+    return v !== null ? v : (Object.prototype.hasOwnProperty.call(MEM_SESSION, key) ? MEM_SESSION[key] : (fallback !== undefined ? fallback : null));
+  } catch (e) {
+    markStorageDenied();
+    return Object.prototype.hasOwnProperty.call(MEM_SESSION, key) ? MEM_SESSION[key] : (fallback !== undefined ? fallback : null);
+  }
+}
+function ssSet(key, val) {
+  const s = String(val);
+  MEM_SESSION[key] = s;
+  try { sessionStorage.setItem(key, s); return true; }
+  catch (e) { markStorageDenied(); return false; }
+}
+function ssRemove(key) {
+  delete MEM_SESSION[key];
+  try { sessionStorage.removeItem(key); return true; }
+  catch (e) { markStorageDenied(); return false; }
+}
+
+(function probeStorage() {
+  const k = '__pdc_storage_probe__';
+  try {
+    localStorage.setItem(k, '1');
+    localStorage.removeItem(k);
+    sessionStorage.setItem(k, '1');
+    sessionStorage.removeItem(k);
+  } catch (e) {
+    storageDenied = true;
+  }
+})();
+
+const GUI_DEFAULT_SESSION = 'gui-default';
 const DRAFT_KEY = 'pedacito_draft_prompt';
+const SCOPED_OPTS_KEY = 'pdc_scoped_opts_v1';
+
+function scopeIdentityOf(s, sid) {
+  s = s || S.status || {};
+  return {
+    workspace: String(s.root || '__scratchpad__'),
+    session: String(sid || s.session_id || S.activeSessionId || GUI_DEFAULT_SESSION),
+    thread: String(s.active_thread_id || '__default__'),
+  };
+}
+function currentScope(modeOverride) {
+  const id = (RT && RT.resolvedIdentity) ? RT.resolvedIdentity : scopeIdentityOf(S.status, S.activeSessionId);
+  return {
+    workspace: id.workspace,
+    session: id.session,
+    thread: id.thread,
+    mode: String(modeOverride || (typeof S !== 'undefined' ? S.mode : 'auto-route') || 'auto-route'),
+  };
+}
+
 function readDraft() {
-  try { return localStorage.getItem(DRAFT_KEY) || ''; } catch (e) { return ''; }
+  if (typeof RT === 'undefined' || !RT.identityResolved) return '';
+  return readScopedDraft(currentScope());
 }
 function writeDraft(text) {
-  try {
-    if (text) localStorage.setItem(DRAFT_KEY, text);
-    else localStorage.removeItem(DRAFT_KEY);
-  } catch (e) {}
+  const val = String(text || '');
+  if (typeof RT !== 'undefined') {
+    RT.composerRev = (RT.composerRev || 0) + 1;
+    pendingSubmit = null;
+    if (!RT.identityResolved) {
+      RT.dirtyDraftBeforeLoad = true;
+      return;
+    }
+    writeScopedDraft(currentScope(), val);
+    // Legacy key only updated for default scratchpad when storage works;
+    // readDraft() NEVER reads bare DRAFT_KEY so drafts cannot leak across projects/windows.
+    if (!storageDenied && !((S.status || {}).root) && S.activeSessionId === GUI_DEFAULT_SESSION) {
+      try {
+        if (text) localStorage.setItem(DRAFT_KEY, text);
+        else localStorage.removeItem(DRAFT_KEY);
+      } catch (e) { markStorageDenied(); }
+    }
+  }
 }
 function clearDraft() { writeDraft(''); }
+
 const UPDATE_DISMISSED_KEY = 'pedacito_update_dismissed';
 function readUpdateDismissed() {
-  try { return localStorage.getItem(UPDATE_DISMISSED_KEY) || null; }
-  catch (e) { return null; }
+  return lsGet(UPDATE_DISMISSED_KEY, null) || null;
 }
 function writeUpdateDismissed(version) {
-  try {
-    if (version) localStorage.setItem(UPDATE_DISMISSED_KEY, version);
-    else localStorage.removeItem(UPDATE_DISMISSED_KEY);
-  } catch (e) {}
+  if (version) lsSet(UPDATE_DISMISSED_KEY, version);
+  else lsRemove(UPDATE_DISMISSED_KEY);
 }
 const REMINDER_DISMISSED_KEY = 'pedacito_update_reminder_dismissed_at';
 const REMINDER_TTL_MS = 7 * 24 * 3600 * 1000;
 function readReminderDismissedAt() {
-  try { return Number(localStorage.getItem(REMINDER_DISMISSED_KEY) || 0) || 0; }
-  catch (e) { return 0; }
+  return Number(lsGet(REMINDER_DISMISSED_KEY, '0') || 0) || 0;
 }
 function isReminderDismissed(ts) {
   const t = Number(ts || 0);
@@ -318,7 +465,7 @@ function isReminderDismissed(ts) {
 }
 function dismissUpdateReminder() {
   const now = Date.now();
-  try { localStorage.setItem(REMINDER_DISMISSED_KEY, String(now)); } catch (e) {}
+  lsSet(REMINDER_DISMISSED_KEY, String(now));
   if (S && S.ui) S.ui.reminderDismissedAt = now;
   emit();
 }
@@ -347,36 +494,14 @@ function isNewerVersion(candidate, base) {
   }
   return a[1] > b[1] || (a[1] === b[1] && a[2] > b[2]);
 }
-const savedDraft = readDraft();
 const savedUpdateDismissed = readUpdateDismissed();
-const savedMode = (() => {
-  try { return localStorage.getItem('pedacito_mode') || 'auto-route'; }
-  catch (e) { return 'auto-route'; }
-})();
-const savedCreative = (() => {
-  try { return localStorage.getItem('pedacito_creative') === '1'; }
-  catch (e) { return false; }
-})();
-
-const GUI_DEFAULT_SESSION = 'gui-default';
-const SESSION_DRAFTS_KEY = 'pdc_session_drafts';
-function readSessionDrafts() {
-  try {
-    const v = JSON.parse(sessionStorage.getItem(SESSION_DRAFTS_KEY) || '{}');
-    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
-  } catch (e) { return {}; }
-}
-function persistSessionDrafts() {
-  try { sessionStorage.setItem(SESSION_DRAFTS_KEY, JSON.stringify(S.sessionDrafts)); } catch (e) {}
-}
+const savedMode = lsGet('pedacito_mode', 'auto-route') || 'auto-route';
+const savedCreative = lsGet('pedacito_creative', '0') === '1';
 
 const S = {
   status: {},
   statusLoaded: false,
-  activeSessionId: (() => {
-    try { return sessionStorage.getItem('pedacito_active_session') || GUI_DEFAULT_SESSION; }
-    catch (e) { return GUI_DEFAULT_SESSION; }
-  })(),
+  activeSessionId: ssGet('pedacito_active_session', GUI_DEFAULT_SESSION) || GUI_DEFAULT_SESSION,
   guiSessions: [],
   sessionDrafts: readSessionDrafts(),
   sessionScroll: {},
@@ -389,7 +514,7 @@ const S = {
   plan: { path: '', exists: false, text: '', tasks: [] },
   review: null, diff: null, diffRel: '', sel: {}, hsel: {}, editing: false,
   editAfterLoad: false,
-  ws: { tab: localStorage.getItem('pedacito_ws_tab') || 'files', files: [],
+  ws: { tab: lsGet('pedacito_ws_tab', 'files') || 'files', files: [],
         indexed: [], indexedSet: null, sig: '', filter: '', truncated: false,
         loading: false, backups: [], backupsAt: 0,
         pages: [], page: '', previewRev: 0,
@@ -398,18 +523,21 @@ const S = {
   cp: { items: [], head_id: '', loaded: false },
   mode: savedMode,
   creative: savedCreative,
-  drafts: savedDraft ? { [savedMode]: savedDraft } : {}, attachments: [],
+  drafts: {}, attachments: [],
   pinned: [],
-  opts: (() => { try { return JSON.parse(localStorage.getItem('pedacito_opts') || '{}'); } catch (e) { return {}; } })(),
+  opts: {},
   ui: { diffOpen: false, wsCollapsed: false, termFollow: true, optsOpen: false,
         sessionsOpen: false, sessionQuery: '', sessionHits: null, sessionRecent: [],
         reviewTab: 'diff',
-        diffMode: localStorage.getItem('pedacito_diff_mode') || 'split',
+        diffMode: lsGet('pedacito_diff_mode', 'split') || 'split',
         view: 'chat', popout: null, popoutAgents: null, folds: {}, planEditing: false, pendingProfile: null,
         refining: false, previousPrompt: null, switchingProfile: false,
-        actionBusy: false, planGenerating: false, planGenFrom: null,
+        actionBusy: false, preflightBusy: false, planGenerating: false, planGenFrom: null,
         suggest: null, suggestSeq: 0,
         modeCheck: null, modeConfirm: null, autoAck: null,
+        storageDenied: storageDenied,
+        steerFailure: null, steeringBusy: false,
+        cancelledAttachNotice: '',
         updateDismissed: savedUpdateDismissed,
         reminderDismissedAt: readReminderDismissedAt(),
         reminderChecking: false,
@@ -430,17 +558,28 @@ S.ui.paletteOpen = false;
 S.ui.slashSuggest = null;
 S.ui.reviewComments = {};
 S.ui.openHunkComment = null;
-S.ui.webAlerts = (() => {
-  try { return localStorage.getItem('pedacito_web_alerts') === '1'; }
-  catch (e) { return false; }
-})();
+S.ui.webAlerts = lsGet('pedacito_web_alerts', '0') === '1';
 PDC.S = S;
+PDC.storageAvailable = () => !storageDenied;
 
 const RT = {
   GUI_DEFAULT_SESSION,
   es: null,
   sessionEpoch: 0,
+  composerRev: 0,
+  identityResolved: false,
+  resolvedIdentity: null,
+  dirtyDraftBeforeLoad: false,
+  dirtyOptsBeforeLoad: false,
+  switchingSession: false,
+  scopedAttachments: Object.create(null),
+  scopedPinned: Object.create(null),
+  pendingAttachReads: new Map(),
+  cancelledReadsByScope: Object.create(null),
+  rawQueueTexts: new Map(),
   lastJobId: 0,
+  lastEndedJob: null,
+  handledEndedJobId: 0,
   lastReviewKey: '',
   lastFilesSig: '',
   lastNewRoot: null,
@@ -463,38 +602,49 @@ function setTitleAttention(badge) {
     document.title = badge ? (badge + ' ' + BASE_DOC_TITLE) : BASE_DOC_TITLE;
   } catch (e) {}
 }
+function sanitizeDesktopBody(body) {
+  const raw = String(body || '').replace(/[\r\n]+/g, ' ').trim();
+  if (!raw) return '';
+  // W020: keep OS desktop notifications free of filesystem paths or secrets.
+  if (/(?:\/(?:Users|home|root|etc|var|tmp|mnt|opt|srv)\/|[A-Za-z]:\\|\\\\|\b(?:sk-|ghp_|gho_|xox[baprs]-|AKIA)[A-Za-z0-9_-]+)/i.test(raw)) {
+    return '';
+  }
+  return raw.slice(0, 160);
+}
 function fireWebNotification(title, body) {
   if (!S.ui.webAlerts || typeof Notification === 'undefined') return;
   if (Notification.permission !== 'granted') return;
   try {
-    const n = new Notification(title || 'pedacito', { body: body || '' });
+    const safeTitle = sanitizeDesktopBody(title) || 'pedacito';
+    const safeBody = sanitizeDesktopBody(body);
+    const n = new Notification(safeTitle, { body: safeBody });
     n.onclick = () => { try { window.focus(); } catch (e) {} };
   } catch (e) {}
 }
 function toggleWebAlerts() {
   if (S.ui.webAlerts) {
     S.ui.webAlerts = false;
-    try { localStorage.setItem('pedacito_web_alerts', '0'); } catch (e) {}
+    lsSet('pedacito_web_alerts', '0');
     emit();
     return;
   }
   if (typeof Notification === 'undefined') {
     PDC.toast(PDC.t('gui.alerts.unsupported', null, 'Tab-badge alerts enabled (browser Web Notifications unavailable).'));
     S.ui.webAlerts = true;
-    try { localStorage.setItem('pedacito_web_alerts', '1'); } catch (e) {}
+    lsSet('pedacito_web_alerts', '1');
     emit();
     return;
   }
   if (Notification.permission === 'granted') {
     S.ui.webAlerts = true;
-    try { localStorage.setItem('pedacito_web_alerts', '1'); } catch (e) {}
+    lsSet('pedacito_web_alerts', '1');
     PDC.toast(PDC.t('gui.alerts.enabled', null, 'Attention notifications enabled.'));
     emit();
     return;
   }
   Notification.requestPermission().then((perm) => {
     S.ui.webAlerts = perm === 'granted';
-    try { localStorage.setItem('pedacito_web_alerts', S.ui.webAlerts ? '1' : '0'); } catch (e) {}
+    lsSet('pedacito_web_alerts', S.ui.webAlerts ? '1' : '0');
     PDC.toast(S.ui.webAlerts
       ? PDC.t('gui.alerts.enabled', null, 'Attention notifications enabled.')
       : PDC.t('gui.alerts.denied', null, 'Browser notification permission was denied.'), !S.ui.webAlerts);
@@ -695,6 +845,33 @@ OPTS.plan = OPTS.auto.filter((o) => o.k !== 'plan_only');
 OPTS.how = [];
 if (!MODES[S.mode]) S.mode = 'auto-route';
 if (S.mode === 'how') S.howDrawer.open = true;
+function loadScopedOpts(identity) {
+  const out = {};
+  if (!identity) return out;
+  const map = safeJsonMap(lsGet(SCOPED_OPTS_KEY, '{}'));
+  Object.keys(OPTS).forEach((m) => {
+    const k = scopeKey({ ...identity, mode: m });
+    const entry = map[k];
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      out[m] = { ...entry };
+    }
+  });
+  return out;
+}
+function saveScopedOpts(identity, optsObj) {
+  if (!identity) return;
+  const map = safeJsonMap(lsGet(SCOPED_OPTS_KEY, '{}'));
+  Object.keys(OPTS).forEach((m) => {
+    const k = scopeKey({ ...identity, mode: m });
+    const val = optsObj && optsObj[m];
+    if (val && typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length) {
+      map[k] = { ...val };
+    } else {
+      delete map[k];
+    }
+  });
+  lsSet(SCOPED_OPTS_KEY, JSON.stringify(pruneScopedMap(map)));
+}
 function opt(mode, k) {
   const o = (S.opts[mode] = S.opts[mode] || {});
   if (!(k in o)) {
@@ -703,14 +880,76 @@ function opt(mode, k) {
   }
   return o[k];
 }
-function saveOpts() { try { localStorage.setItem('pedacito_opts', JSON.stringify(S.opts)); } catch (e) {} }
+function saveOpts() {
+  if (!RT.identityResolved || !RT.resolvedIdentity) {
+    RT.dirtyOptsBeforeLoad = true;
+    return;
+  }
+  saveScopedOpts(RT.resolvedIdentity, S.opts);
+}
+
+// ---- origin & pending attachment/voice ownership helpers (N3, I1) ----------
+function captureComposerOrigin() {
+  const id = RT.resolvedIdentity || scopeIdentityOf(S.status, S.activeSessionId);
+  return {
+    epoch: RT.sessionEpoch,
+    composerRev: RT.composerRev,
+    session: String(S.activeSessionId || GUI_DEFAULT_SESSION),
+    root: String((S.status && S.status.root) || ''),
+    thread: String((S.status && S.status.active_thread_id) || ''),
+    mode: String(S.mode || 'auto-route'),
+    scopeKey: threadScopeKey(id),
+  };
+}
+function isComposerOriginMatch(origin) {
+  if (!origin) return false;
+  return origin.epoch === RT.sessionEpoch
+    && origin.composerRev === RT.composerRev
+    && origin.session === String(S.activeSessionId || GUI_DEFAULT_SESSION)
+    && origin.root === String((S.status && S.status.root) || '')
+    && origin.thread === String((S.status && S.status.active_thread_id) || '')
+    && origin.mode === String(S.mode || 'auto-route');
+}
+function registerPendingAttach(seq, info) {
+  RT.pendingAttachReads.set(seq, info);
+}
+function unregisterPendingAttach(seq) {
+  RT.pendingAttachReads.delete(seq);
+}
+function cancelPendingAttachments(forScopeKey) {
+  const cancelled = [];
+  RT.pendingAttachReads.forEach((info, seq) => {
+    if (!forScopeKey || !info || info.scopeKey === forScopeKey) {
+      if (info) {
+        info.cancelled = true;
+        if (info.reader && info.reader.readyState === 1) {
+          try { info.reader.abort(); } catch (e) {}
+        }
+        if (info.name) cancelled.push(info.name);
+        const sk = info.scopeKey || forScopeKey;
+        if (sk && info.name) {
+          const list = RT.cancelledReadsByScope[sk] || [];
+          if (list.indexOf(info.name) < 0) list.push(info.name);
+          RT.cancelledReadsByScope[sk] = list;
+        }
+      }
+      RT.pendingAttachReads.delete(seq);
+    }
+  });
+  return cancelled;
+}
+function consumeCancelledAttachNotice() {
+  const msg = S.ui.cancelledAttachNotice || '';
+  if (msg) { S.ui.cancelledAttachNotice = ''; emit(); }
+  return msg;
+}
 
 // --------------------------------------------------------------- actions ------
 let refreshInFlight = null, refreshPending = false, refreshNeedFull = false;
 function refreshState(opts) {
   if (opts && opts.full) refreshNeedFull = true;
   if (refreshInFlight) { refreshPending = true; return refreshInFlight; }
-  const lite = !refreshNeedFull && !!RT.es && RT.es.readyState === 1 && S.msgs.length > 0;
+  const lite = !refreshNeedFull && !!RT.es && RT.es.readyState === 1;
   refreshNeedFull = false;
   const epoch = RT.sessionEpoch;
   refreshInFlight = PDC.api(lite ? '/api/state?lite=1' : '/api/state')
@@ -738,7 +977,7 @@ function adoptNewProject(root) {
   if (el && document.activeElement !== el) el.value = root;
   if (S.mode === 'new') {
     S.mode = 'task';
-    try { localStorage.setItem('pedacito_mode', 'task'); } catch (e) {}
+    try { localStorage.setItem('pedacito_mode', 'task'); } catch (e) { markStorageDenied(); }
   }
   S.ui.optsOpen = false;
   emit();
@@ -749,18 +988,214 @@ RT.adoptNewProject = adoptNewProject;
 RT.bindCoreSseHandlers = function bindCoreSseHandlers(on) {
   on('hardware', (ev) => PDC.setMemory(ev.memory));
   on('job', (e) => {
-    if (e.state === 'end' && e.kind === 'new' && e.project_root) adoptNewProject(e.project_root);
+    if (e && e.state === 'start') {
+      if (!e.job || !RT.lastEndedJob || e.job !== RT.lastEndedJob.id) RT.lastEndedJob = null;
+    }
+    if (e && e.state === 'end') {
+      RT.lastEndedJob = {
+        id: e.job || 0,
+        terminal_status: e.terminal_status || '',
+        error: e.error || '',
+      };
+      if (e.kind === 'new' && e.project_root) adoptNewProject(e.project_root);
+    }
     refreshState();
   });
 };
 
+function resolveTerminalStatus(s, prevJob) {
+  if (!s || typeof s !== 'object') return 'done';
+  const refId = RT.lastJobId || (RT.lastEndedJob && RT.lastEndedJob.id) || 0;
+  const ended = (!s.job && RT.lastEndedJob && (!RT.lastEndedJob.id || !refId || RT.lastEndedJob.id === refId))
+    ? RT.lastEndedJob : null;
+  const raw = String(
+    s.terminal_status
+    || (ended && ended.terminal_status)
+    || (s.last_turn_failure && s.last_turn_failure.terminal_status)
+    || ''
+  ).trim().toLowerCase();
+  if (raw) {
+    if (raw === 'canceled' || raw === 'stopped') return 'cancelled';
+    if (raw === 'error' || raw === 'budget' || raw === 'budget_exceeded') return 'failed';
+    if (raw === 'failed' || raw === 'cancelled' || raw === 'partial' || raw === 'blocked') return raw;
+    if (raw === 'done' || raw === 'completed' || raw === 'success' || raw === 'ok') {
+      if (!s.error && !s.last_job_error && !(ended && ended.error)
+          && !(prevJob && prevJob.cancelled) && !s.cancelled && s.last_job_done !== false) return 'done';
+    }
+  }
+  if ((prevJob && prevJob.cancelled) || s.cancelled) return 'cancelled';
+  if (s.error || s.last_job_error || (ended && ended.error)) return 'failed';
+  if (s.last_job_done === false) return 'failed';
+  return 'done';
+}
+
+function terminalStatusAlert(termStatus) {
+  const es = PDC.lang === 'es';
+  if (termStatus === 'failed') {
+    return {
+      title: PDC.t('gui.alerts.job_failed', null, 'Pedacito: Run failed'),
+      badge: '\u26A0',
+      nonSuccess: true,
+    };
+  }
+  if (termStatus === 'cancelled') {
+    return {
+      title: PDC.t('gui.alerts.job_cancelled', null, es ? 'Pedacito: Ejecuci\u00f3n detenida' : 'Pedacito: Run stopped'),
+      badge: '\u26A0',
+      nonSuccess: true,
+    };
+  }
+  if (termStatus === 'partial') {
+    return {
+      title: PDC.t('gui.alerts.job_partial', null, es ? 'Pedacito: Ejecuci\u00f3n parcial' : 'Pedacito: Run partial'),
+      badge: '\u26A0',
+      nonSuccess: true,
+    };
+  }
+  if (termStatus === 'blocked') {
+    return {
+      title: PDC.t('gui.alerts.job_blocked', null, es ? 'Pedacito: Ejecuci\u00f3n bloqueada' : 'Pedacito: Run blocked'),
+      badge: '\u26A0',
+      nonSuccess: true,
+    };
+  }
+  return {
+    title: PDC.t('gui.alerts.job_done', null, 'Pedacito: Run finished'),
+    badge: '\u25CF',
+    nonSuccess: false,
+  };
+}
+
+function _saveScopeState(id) {
+  if (!id) return;
+  const sk = threadScopeKey(id);
+  const draftVal = inputEl ? inputEl.value : (S.drafts[S.mode] || '');
+  writeScopedDraft({ ...id, mode: S.mode }, draftVal);
+  RT.scopedAttachments[sk] = (S.attachments || []).filter((a) => a && !a._pending).map((a) => ({ ...a }));
+  RT.scopedPinned[sk] = (S.pinned || []).map((p) => ({ ...p }));
+}
+
+function _hydrateScopeState(id, overrideDraft) {
+  const sk = threadScopeKey(id);
+  S.opts = loadScopedOpts(id);
+  S.attachments = (RT.scopedAttachments[sk] || []).map((a) => ({ ...a }));
+  S.pinned = (RT.scopedPinned[sk] || []).map((p) => ({ ...p }));
+  const cancelled = RT.cancelledReadsByScope[sk];
+  if (Array.isArray(cancelled) && cancelled.length) {
+    delete RT.cancelledReadsByScope[sk];
+    const es = PDC.lang === 'es';
+    S.ui.cancelledAttachNotice = es
+      ? 'Se cancel\u00f3 la lectura pendiente al cambiar de proyecto/conversaci\u00f3n: ' + cancelled.join(', ')
+      : 'Pending attachment read was cancelled when switching away: ' + cancelled.join(', ');
+  } else {
+    S.ui.cancelledAttachNotice = '';
+  }
+  const restored = overrideDraft !== undefined && overrideDraft !== null
+    ? String(overrideDraft)
+    : readScopedDraft({ ...id, mode: S.mode });
+  S.drafts = restored ? { [S.mode]: restored } : {};
+  if (inputEl) inputEl.value = restored;
+}
+
 function applyStatus(s) {
   const prev = S.status;
+  // WP-9102 / Phase A fix: routine `/api/state?lite=1` polls omit static
+  // catalogs (`calibration`, `profile_catalog`, `persona_packs`) and send
+  // compact hashes instead. Preserve the last full catalogs on `S.status` so
+  // hosted badges, calibration states, and vision checks are never wiped to `{}`
+  // on the next lite poll; trigger one full refresh only if a hash changed.
+  let needFullForHash = false;
+  if (s && typeof s === 'object') {
+    if (s.calibration === undefined) {
+      if (prev && prev.calibration !== undefined) {
+        s.calibration = prev.calibration;
+        if (s.calibration_hash && prev.calibration_hash && s.calibration_hash !== prev.calibration_hash) {
+          needFullForHash = true;
+        }
+      } else if (s.calibration_hash) {
+        needFullForHash = true;
+      }
+    }
+    if (s.profile_catalog === undefined && prev && prev.profile_catalog !== undefined) {
+      s.profile_catalog = prev.profile_catalog;
+    }
+    if (s.persona_packs === undefined) {
+      if (prev && prev.persona_packs !== undefined) {
+        s.persona_packs = prev.persona_packs;
+        if (s.persona_packs_hash && prev.persona_packs_hash && s.persona_packs_hash !== prev.persona_packs_hash) {
+          needFullForHash = true;
+        }
+      } else if (s.persona_packs_hash) {
+        needFullForHash = true;
+      }
+    }
+  }
+  if (prev && prev.job && s && s.job && prev.job.id === s.job.id && prev.job.cancelled) {
+    if (!s.job.cancelled && prev.job._localCancelledAt && (Date.now() - prev.job._localCancelledAt) < 5000) {
+      s.job.cancelled = true;
+      s.job.cancelled_at = prev.job.cancelled_at;
+      s.job._localCancelledAt = prev.job._localCancelledAt;
+    } else if (s.job.cancelled && !s.job.cancelled_at && prev.job.cancelled_at) {
+      s.job.cancelled_at = prev.job.cancelled_at;
+    }
+  }
   S.status = s;
   S.statusLoaded = true;
+  const nextId = scopeIdentityOf(s, S.activeSessionId);
+  const prevId = RT.resolvedIdentity;
+  const idChanged = !prevId
+    || prevId.workspace !== nextId.workspace
+    || prevId.session !== nextId.session
+    || prevId.thread !== nextId.thread;
+
+  if (!RT.identityResolved) {
+    RT.identityResolved = true;
+    RT.resolvedIdentity = nextId;
+    RT.switchingSession = false;
+    const loadedOpts = loadScopedOpts(nextId);
+    if (RT.dirtyOptsBeforeLoad) {
+      Object.keys(S.opts || {}).forEach((m) => {
+        loadedOpts[m] = Object.assign({}, loadedOpts[m] || {}, S.opts[m] || {});
+      });
+      S.opts = loadedOpts;
+      saveScopedOpts(nextId, S.opts);
+    } else {
+      S.opts = loadedOpts;
+    }
+    RT.dirtyOptsBeforeLoad = false;
+    if (RT.dirtyDraftBeforeLoad) {
+      const typed = inputEl ? inputEl.value : (S.drafts[S.mode] || '');
+      S.drafts[S.mode] = typed;
+      writeScopedDraft({ ...nextId, mode: S.mode }, typed);
+      RT.dirtyDraftBeforeLoad = false;
+    } else {
+      _hydrateScopeState(nextId);
+    }
+  } else if (idChanged) {
+    let carry = null;
+    if (RT.pendingCarryDraft && RT.pendingCarryDraft.targetRoot === (s.root || '')) {
+      carry = RT.pendingCarryDraft.text;
+      RT.pendingCarryDraft = null;
+    }
+    if (!RT.switchingSession && prevId) {
+      _saveScopeState(prevId);
+      cancelPendingAttachments(threadScopeKey(prevId));
+    }
+    RT.switchingSession = false;
+    RT.composerRev++;
+    pendingSubmit = null;
+    RT.resolvedIdentity = nextId;
+    S.ui.modeCheck = null;
+    S.ui.modeConfirm = null;
+    S.ui.autoAck = null;
+    S.ui.steerFailure = null;
+    S.ui.previousPrompt = null;
+    S.ui.suggest = null;
+    S.ui.slashSuggest = null;
+    _hydrateScopeState(nextId, carry);
+  }
   if (PDC.syncSettingsFromState) PDC.syncSettingsFromState(s);
   if (Array.isArray(s.gui_sessions)) S.guiSessions = s.gui_sessions;
-  if (prev && prev.root !== s.root && S.pinned.length) S.pinned = [];
   syncPermissionModal(s);
   if (prev.active_thread_id && s.active_thread_id && s.active_thread_id !== prev.active_thread_id) {
     S.msgs = [];
@@ -776,6 +1211,14 @@ function applyStatus(s) {
   const rkey = s.review ? s.review.id + ':' + s.review.outcome : '';
   if (rkey !== RT.lastReviewKey) { RT.lastReviewKey = rkey; loadReview(); }
   const j = s.job;
+  if (j && j.id) {
+    if (RT.lastEndedJob && RT.lastEndedJob.id && RT.lastEndedJob.id !== j.id) RT.lastEndedJob = null;
+    if (RT.handledEndedJobId === j.id) RT.handledEndedJobId = 0;
+  }
+  if ((s.root || '') !== (prev.root || '')) {
+    RT.lastEndedJob = null;
+    RT.handledEndedJobId = 0;
+  }
   if (S.rateLimit && j && j.id !== S.rateLimit.jobId) S.rateLimit = null;
   if (s.new_project_root && s.new_project_root !== RT.lastNewRoot) {
     if (RT.lastNewRoot === null) RT.lastNewRoot = s.new_project_root;
@@ -784,34 +1227,51 @@ function applyStatus(s) {
   if (s.plan) applyPlanPayload(s.plan);
   else if (j && (j.kind === 'auto' || j.kind === 'task')) loadPlan();
   if (j && j.id !== RT.lastJobId) loadPlan();
+  const endedJobId = RT.lastJobId || (RT.lastEndedJob && RT.lastEndedJob.id) || 0;
+  const justEnded = !j && (
+    RT.lastJobId > 0
+    || (RT.lastEndedJob && RT.lastEndedJob.id && RT.lastEndedJob.id !== RT.handledEndedJobId)
+  );
+  const endedTermStatus = justEnded ? resolveTerminalStatus(s, prev && prev.job) : '';
+  const endedAlert = endedTermStatus ? terminalStatusAlert(endedTermStatus) : null;
+  if (justEnded) {
+    if (endedJobId) RT.handledEndedJobId = endedJobId;
+    if (!s.error && (endedTermStatus === 'failed' || endedTermStatus === 'partial' || endedTermStatus === 'blocked')) {
+      PDC.toast(endedAlert.title, true);
+    }
+  }
   if (document.hidden) {
     if (s.pending_permission && s.pending_permission.id !== lastAlertPermId) {
       lastAlertPermId = s.pending_permission.id || 'perm';
       setTitleAttention('\u26A0');
       fireWebNotification(
         PDC.t('gui.alerts.perm_title', null, 'Pedacito: Permission needed'),
-        s.pending_permission.action_summary || s.pending_permission.detail || ''
+        PDC.t('gui.alerts.perm_body', null, PDC.lang === 'es' ? 'Abre la pesta\u00f1a para revisar.' : 'Open the tab to review.')
       );
-    } else if (!j && RT.lastJobId) {
-      setTitleAttention(s.error ? '\u26A0' : '\u25CF');
+    } else if (justEnded && endedAlert) {
+      setTitleAttention(endedAlert.badge);
       fireWebNotification(
-        s.error
-          ? PDC.t('gui.alerts.job_failed', null, 'Pedacito: Run failed')
-          : PDC.t('gui.alerts.job_done', null, 'Pedacito: Run finished'),
-        s.error ? s.error.split('\n')[0] : ''
+        endedAlert.title,
+        endedAlert.nonSuccess
+          ? PDC.t('gui.alerts.open_tab_details', null, PDC.lang === 'es' ? 'Abre Pedacito para ver los detalles.' : 'Open Pedacito to view details.')
+          : ''
       );
     }
   }
-  if (!j && RT.lastJobId) {
-    collapseDone(); loadPlan(); loadReview(); loadFiles(); loadBackups();
-    loadPreview(true); loadRunnerTargets(true); loadCheckpoints(true);
+  if (justEnded) {
+    collapseDone(); loadPlan(); loadReview();
+    if (S.ws.tab === 'files') loadFiles();
+    if (S.ws.tab === 'backups') loadBackups();
+    if (S.ws.tab === 'preview') loadPreview(true);
+    if (S.ws.tab === 'runner') loadRunnerTargets(true);
+    if (S.ws.tab === 'checkpoints') loadCheckpoints(true);
     if (S.ws.tab === 'prompt') loadPromptReport(true);
   }
   if (!j && S.ui.planGenerating && !S.ui.planGenFrom) {
     S.ui.planGenerating = false;
     S.ui.planGenFrom = null;
   }
-  if (!j && S.ui.planGenerating && RT.lastJobId) {
+  if (justEnded && S.ui.planGenerating) {
     S.ui.planGenerating = false;
     S.ui.planGenFrom = null;
   }
@@ -835,8 +1295,7 @@ function applyStatus(s) {
   if (S.ui.pendingProfile !== null && (s.profile === S.ui.pendingProfile
       || (S.ui.pendingProfile === '' && s.profile === s.default_profile))) S.ui.pendingProfile = null;
   if (typeof s.gui_theme === 'string' && s.gui_theme && s.gui_theme !== lastServerTheme) {
-    let local = 'slate';
-    try { local = localStorage.getItem('pedacito_theme') || 'slate'; } catch (err) {}
+    const local = lsGet('pedacito_theme', 'slate') || 'slate';
     const follow = lastServerTheme === null ? local === 'slate' : true;
     if (follow) applyTheme(s.gui_theme, false);
     lastServerTheme = s.gui_theme;
@@ -846,9 +1305,16 @@ function applyStatus(s) {
     lastServerHighContrast = s.gui_high_contrast;
     loadActiveTheme();
   }
-  if (s.needs_setup && !sessionStorage.getItem('pedacito_setup_shown')) {
-    sessionStorage.setItem('pedacito_setup_shown', '1');
+  if (s.needs_setup && !ssGet('pedacito_setup_shown', '')) {
+    ssSet('pedacito_setup_shown', '1');
     callSettings();
+  }
+  if (needFullForHash && !RT.catalogRefreshPending) {
+    RT.catalogRefreshPending = true;
+    setTimeout(() => {
+      RT.catalogRefreshPending = false;
+      refreshState({ full: true });
+    }, 0);
   }
   emit();
 }
@@ -864,17 +1330,43 @@ function switchGuiSession(sid, opts) {
   const next = String(sid || GUI_DEFAULT_SESSION);
   const prev = S.activeSessionId || GUI_DEFAULT_SESSION;
   if (next === prev) return;
+  const prevId = RT.resolvedIdentity || scopeIdentityOf(S.status, prev);
   if (!opts || opts.keep !== false) {
     const msgs = $('messages');
     S.sessionDrafts[prev] = inputEl ? inputEl.value : (S.drafts[S.mode] || '');
     S.sessionScroll[prev] = msgs ? msgs.scrollTop : 0;
     persistSessionDrafts();
+    _saveScopeState(prevId);
   }
+  cancelPendingAttachments(threadScopeKey(prevId));
   if (RT.es) { RT.es.close(); RT.es = null; }
   RT.sessionEpoch++;
+  RT.composerRev++;
+  pendingSubmit = null;
+  RT.switchingSession = true;
+  RT.identityResolved = false;
+  RT.resolvedIdentity = null;
+  RT.dirtyDraftBeforeLoad = false;
+  RT.dirtyOptsBeforeLoad = false;
+  RT.lastJobId = 0;
+  RT.lastEndedJob = null;
+  RT.handledEndedJobId = 0;
   S.activeSessionId = next;
-  try { sessionStorage.setItem('pedacito_active_session', next); } catch (e) {}
+  ssSet('pedacito_active_session', next);
   S.ui.pendingProfile = null;
+  S.ui.modeCheck = null;
+  S.ui.modeConfirm = null;
+  S.ui.autoAck = null;
+  S.ui.steerFailure = null;
+  S.ui.previousPrompt = null;
+  S.ui.suggest = null;
+  S.ui.slashSuggest = null;
+  S.ui.cancelledAttachNotice = '';
+  S.drafts = {};
+  S.attachments = [];
+  S.pinned = [];
+  S.opts = {};
+  if (inputEl) inputEl.value = '';
   S.peek = null;
   RT.peeked = '';
   S.msgs = []; S.msgTick++;
@@ -883,14 +1375,6 @@ function switchGuiSession(sid, opts) {
   // GUI-03: load the fresh snapshot (which reconnects the SSE stream at the
   // right seq) instead of `connect(0)` + `refreshState({ full: true });`
   loadSnapshot();
-  requestAnimationFrame(() => {
-    if (S.activeSessionId !== next) return;
-    const draft = S.sessionDrafts[next] || '';
-    S.drafts[S.mode] = draft;
-    if (inputEl) inputEl.value = draft;
-    writeDraft(draft);
-    emit();
-  });
   emit();
 }
 
@@ -902,25 +1386,6 @@ function newGuiSession() {
     if (!newSid) { PDC.toast('Could not open a new tab.', true); return; }
     switchGuiSession(newSid);
   });
-}
-
-function closeGuiSession(sid) {
-  if (!sid || sid === GUI_DEFAULT_SESSION) return;
-  if (sid === S.activeSessionId) switchGuiSession(GUI_DEFAULT_SESSION, { keep: false });
-  PDC.api('/api/gui/sessions/close', { session_id: sid }).then((j) => {
-    if (!j.ok) { PDC.toast(j.detail || 'Could not close that tab.', true); return; }
-    S.guiSessions = j.sessions || S.guiSessions;
-    delete S.sessionDrafts[sid];
-    delete S.sessionScroll[sid];
-    persistSessionDrafts();
-    emit();
-  });
-}
-
-const ATTN_LABELS = { running: 'running', waiting_permission: 'perm', waiting_review: 'review', done: 'done', failed: 'failed' };
-function attentionBadge(state) {
-  const label = ATTN_LABELS[state];
-  return label ? html`<span class=${'attn attn-' + state} title=${state}>${label}</span>` : null;
 }
 
 function scrollSessionTabs(dir) {
@@ -941,22 +1406,9 @@ function SessionTabBar() {
         <button class="sess-scroll" id="sessScrollL" title="scroll tabs left"
                 aria-label="scroll tabs left" onClick=${() => scrollSessionTabs(-1)}>\u2039</button>
         <div class="session-tabs" id="sessionTabs">
-          ${rows.map((row) => {
-            const on = row.session_id === S.activeSessionId;
-            return html`
-              <div key=${row.session_id} class=${'sess-tab' + (on ? ' on' : '')}>
-                <button class="sess-tab-main" role="tab" aria-selected=${on ? 'true' : 'false'}
-                        title=${row.root || row.title}
-                        onClick=${() => switchGuiSession(row.session_id)}>
-                  ${attentionBadge(row.attention_state)}
-                  <span class="sess-tab-title">${row.title || row.session_id}</span>
-                </button>
-                ${row.session_id !== GUI_DEFAULT_SESSION ? html`
-                  <button class="sess-tab-close" title=${PDC.t('gui.session.close', null, 'Close tab')}
-                          aria-label=${PDC.t('gui.session.close', null, 'Close tab')}
-                          onClick=${() => closeGuiSession(row.session_id)}>\u00d7</button>` : null}
-              </div>`;
-          })}
+          ${rows.map((row) => html`
+            <${SessionTabItem} key=${row.session_id} row=${row} active=${row.session_id === S.activeSessionId}
+                               onSwitch=${switchGuiSession} onClose=${closeGuiSession} />`)}
         </div>
         <button class="sess-scroll" id="sessScrollR" title="scroll tabs right"
                 aria-label="scroll tabs right" onClick=${() => scrollSessionTabs(1)}>\u203a</button>
@@ -1039,28 +1491,88 @@ function clearHow() {
   S.how.draft = '';
   emit();
 }
-function copyText(text) {
-  const done = () => PDC.toast('Copied to the clipboard.');
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done));
-  } else fallbackCopy(text, done);
+function showManualCopyModal(text, prevFocus) {
+  const es = PDC.lang === 'es';
+  const ta = h('textarea', {
+    readonly: true,
+    rows: '6',
+    spellcheck: false,
+    class: 'mono grow',
+    style: 'width:100%;min-height:110px;',
+    value: text,
+  });
+  const note = h('p', {
+    class: 'muted small-text',
+    style: 'margin:0 0 8px',
+    text: es
+      ? 'El portapapeles del navegador fue denegado. Selecciona y copia el texto manualmente (Ctrl/Cmd+C).'
+      : 'Clipboard access was denied. Select and copy the text manually (Ctrl/Cmd+C).',
+  });
+  PDC.modal(
+    es ? 'Copiar texto manualmente' : 'Copy text manually',
+    h('div', {}, note, ta),
+    [{ label: PDC.t('common.close', null, 'Close'), primary: true }],
+    {
+      wide: true,
+      onClose: () => {
+        try { if (prevFocus && typeof prevFocus.focus === 'function') prevFocus.focus(); } catch (e) {}
+      },
+    }
+  );
+  setTimeout(() => { try { ta.focus(); ta.select(); } catch (e) {} }, 25);
 }
-function fallbackCopy(text, done) {
-  const ta = h('textarea', { value: text, style: 'position:fixed;left:-9999px;top:0' });
+
+function fallbackCopy(text, prevFocus) {
+  const ta = h('textarea', {
+    value: text,
+    readonly: true,
+    style: 'position:fixed;left:-9999px;top:0;opacity:0',
+  });
   document.body.appendChild(ta);
-  ta.select();
-  try { document.execCommand('copy'); done(); }
-  catch (e) { PDC.toast('Copy failed; select the command manually.', true); }
+  let ok = false;
+  try {
+    ta.focus();
+    ta.select();
+    if (typeof ta.setSelectionRange === 'function') ta.setSelectionRange(0, String(text || '').length);
+    ok = document.execCommand('copy') === true;
+  } catch (e) {
+    ok = false;
+  }
   ta.remove();
+  try { if (prevFocus && typeof prevFocus.focus === 'function') prevFocus.focus(); } catch (e) {}
+  if (ok) {
+    PDC.toast(PDC.t('gui.copy.done', null, 'Copied to the clipboard.'));
+    return true;
+  }
+  const es = PDC.lang === 'es';
+  PDC.toast(es
+    ? 'No se pudo copiar al portapapeles; selecciona el texto manualmente.'
+    : 'Copy failed; select the text manually.', true);
+  showManualCopyModal(text, prevFocus);
+  return false;
+}
+
+function copyText(text) {
+  const val = String(text == null ? '' : text);
+  const prevFocus = document.activeElement;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    return navigator.clipboard.writeText(val).then(
+      () => {
+        PDC.toast(PDC.t('gui.copy.done', null, 'Copied to the clipboard.'));
+        return true;
+      },
+      () => fallbackCopy(val, prevFocus)
+    );
+  }
+  return Promise.resolve(fallbackCopy(val, prevFocus));
 }
 function openSetting(name) {
   if (name === 'default_profile') { callSettings({ tab: 'profiles' }); return; }
   callSettings({ tab: 'all', search: name });
 }
 
-async function send(forceAuto) {
-  const s = S.status, j = s.job;
-  const text = (S.drafts[S.mode] || '').trim();
+function handleSideCommand(rawText) {
+  const text = String(rawText || '').trim();
   const btwCmd = /^\/btw(?:\s+([\s\S]*))?$/i.exec(text);
   if (btwCmd) {
     S.drafts[S.mode] = '';
@@ -1070,7 +1582,8 @@ async function send(forceAuto) {
     if (!arg) btwToggle();
     else if (arg.toLowerCase() === 'clear') btwClear();
     else askBtw(arg);
-    return;
+    emit();
+    return true;
   }
   const howCmd = /^\/how(?:\s+([\s\S]*))?$/i.exec(text);
   if (howCmd) {
@@ -1080,52 +1593,204 @@ async function send(forceAuto) {
     const question = (howCmd[1] || '').trim();
     helpOpen();
     if (question) askHow(question);
-    return;
+    emit();
+    return true;
   }
+  return false;
+}
+
+let sendSeq = 0;
+let sendInFlight = null;
+let pendingSubmit = null;
+
+function pendingSubmitSignature(capturedScope, capturedRev, forceAuto, body) {
+  const sigAttachments = (body.attachments || []).map((a) => (
+    a && a.kind === 'image'
+      ? { kind: a.kind, name: a.name, mime: a.mime, bytes: a.bytes, b64Len: (a.data_b64 || '').length, b64Head: (a.data_b64 || '').slice(0, 64) }
+      : a
+  ));
+  return JSON.stringify({
+    scope: scopeKey(capturedScope),
+    rev: capturedRev,
+    forceAuto: !!forceAuto,
+    body: Object.assign({}, body, { attachments: sigAttachments }),
+  });
+}
+
+function deliverSteer(text) {
+  if (!text || S.ui.steeringBusy) return Promise.resolve(false);
+  const capturedScope = currentScope();
+  const capturedEpoch = RT.sessionEpoch;
+  const capturedRev = RT.composerRev;
+  S.ui.steeringBusy = true;
+  emit();
+  return PDC.api('/api/steer', { text: text }).then((r) => {
+    if (r && r.ok) {
+      clearScopedDraft(capturedScope);
+      if (RT.sessionEpoch === capturedEpoch && RT.composerRev === capturedRev) {
+        S.drafts[S.mode] = '';
+        if (inputEl) inputEl.value = '';
+      }
+      S.ui.steerFailure = null;
+      PDC.toast(PDC.t('gui.composer.steer_delivered', null, 'Steering note delivered.'));
+      return true;
+    }
+    const detail = (r && r.detail) || PDC.t('gui.composer.steer_failed', null, 'Steering note was not delivered.');
+    S.ui.steerFailure = {
+      text: text,
+      detail: detail,
+      jobEnded: !(S.status && S.status.job),
+      epoch: RT.sessionEpoch,
+    };
+    PDC.toast(detail, true);
+    return false;
+  }, () => {
+    const detail = PDC.t('errors.connection_failed', null, 'Could not reach the server.');
+    S.ui.steerFailure = {
+      text: text,
+      detail: detail,
+      jobEnded: !(S.status && S.status.job),
+      epoch: RT.sessionEpoch,
+    };
+    PDC.toast(detail, true);
+    return false;
+  }).finally(() => {
+    S.ui.steeringBusy = false;
+    emit();
+  });
+}
+
+function retrySteer() {
+  const f = S.ui.steerFailure;
+  const note = (f && f.text) || (S.drafts[S.mode] || '').trim();
+  if (!note) { S.ui.steerFailure = null; emit(); return; }
+  S.drafts[S.mode] = note;
+  if (inputEl) inputEl.value = note;
+  const j = S.status && S.status.job;
+  if (j && j.kind === 'task' && S.status.allow_steering) {
+    deliverSteer(note);
+  } else {
+    S.ui.steerFailure = null;
+    emit();
+    send();
+  }
+}
+
+async function send(forceAuto) {
+  const s = S.status, j = s.job;
+  const text = (S.drafts[S.mode] || '').trim();
+  if (handleSideCommand(text)) return;
   if (j) {
     if (!text) return;
     if (j.kind === 'task' && s.allow_steering) {
-      PDC.api('/api/steer', { text: text }).then((r) => { if (!r.ok) PDC.toast(r.detail || 'not delivered', true); });
-      S.drafts[S.mode] = '';
-      if (inputEl) inputEl.value = '';
-      clearDraft();
+      await deliverSteer(text);
     }
     return;
   }
-  if (!text && !S.attachments.length && !(S.mode === 'auto' && opt('auto', 'plan_file'))) { PDC.toast('Type something first.', true); return; }
-  const needsProject = S.mode !== 'new' && S.mode !== 'explain' && S.mode !== 'how';
+  if (sendInFlight) return;
+  if ((S.attachments || []).some((a) => a && a._pending)) {
+    PDC.toast(PDC.t('gui.attach.pending', null, 'Wait for attachments to finish loading.'), true);
+    return;
+  }
+  if (!text && !S.attachments.length && !(S.mode === 'auto' && opt('auto', 'plan_file'))) {
+    PDC.toast('Type something first.', true);
+    return;
+  }
+
+  let effectiveMode = S.mode;
+  let forceAskInScratchpad = false;
+  if (!s.root && effectiveMode === 'auto-route') {
+    if (looksLikeScratchpadEdit(text)) {
+      const choice = await askScratchpadProjectChoice(S.drafts[S.mode] || text);
+      if (choice === 'ask') {
+        forceAskInScratchpad = true;
+      } else {
+        return;
+      }
+    }
+  } else if (!s.root && (effectiveMode === 'task' || effectiveMode === 'auto' || effectiveMode === 'plan')) {
+    await askScratchpadProjectChoice(S.drafts[S.mode] || text);
+    return;
+  }
+
+  const needsProject = effectiveMode !== 'new' && effectiveMode !== 'explain' && effectiveMode !== 'how' && effectiveMode !== 'auto-route';
   if (needsProject && !s.root) { PDC.toast('Open a project first.', true); return; }
-  if (needsProject && !s.has_index) { PDC.toast('Build the index first.', true); return; }
-  if (S.mode === 'new' && !(opt('new', 'project') || '').trim()) {
+  if (effectiveMode === 'new' && !(opt('new', 'project') || '').trim()) {
     PDC.toast('Choose a target directory for the new project.', true); return;
   }
-  const body = { mode: MODES[S.mode].run, text: text, attachments: S.attachments.slice() };
-  OPTS[S.mode].forEach((d) => { body[d.k] = opt(S.mode, d.k); });
-  if (S.pinned.length && (S.mode === 'task' || S.mode === 'auto'
-                          || S.mode === 'explain' || S.mode === 'auto-route'
-                          || S.mode === 'plan')) {
-    body.pinned = S.pinned.map((p) => p.insert || p.label)
-      .filter(Boolean).map((s) => String(s).replace(/^@/, ''));
+
+  const targetProfile = S.ui.pendingProfile !== null ? S.ui.pendingProfile : (s.profile || '');
+  const wireAttachments = (S.attachments || []).map(wireAttachmentItem);
+  const imageAttachments = wireAttachments.filter((a) => a && a.kind === 'image');
+  if (imageAttachments.length) {
+    const vis = profileSupportsVision(s, targetProfile);
+    if (!vis.ok) {
+      const es = PDC.lang === 'es';
+      PDC.toast(es
+        ? 'El perfil "' + (vis.profile || vis.model || 'actual') + '" es solo de texto y no admite im\u00e1genes. Cambia a un perfil con visi\u00f3n o quita las im\u00e1genes.'
+        : 'Profile "' + (vis.profile || vis.model || 'current') + '" is text-only and does not support images. Switch to a vision-capable profile or remove the image attachments.', true);
+      return;
+    }
   }
-  if (S.mode === 'task' || S.mode === 'auto' || S.mode === 'new'
-      || S.mode === 'auto-route') body.creative = !!S.creative;
-  if (S.mode === 'task') {
+
+  const runMode = forceAskInScratchpad
+    ? 'explain'
+    : ((!s.root && effectiveMode === 'auto-route' && !text && wireAttachments.length) ? 'explain' : MODES[effectiveMode].run);
+  const body = { mode: runMode, text: text, attachments: wireAttachments };
+  OPTS[effectiveMode].forEach((d) => { body[d.k] = opt(effectiveMode, d.k); });
+  if (S.pinned.length && (effectiveMode === 'task' || effectiveMode === 'auto'
+                          || effectiveMode === 'explain' || effectiveMode === 'auto-route'
+                          || effectiveMode === 'plan')) {
+    body.pinned = S.pinned.map((p) => p.insert || p.label)
+      .filter(Boolean).map((item) => String(item).replace(/^@/, '').replace(/^"([\s\S]*)"$/, '$1'));
+  }
+  if (effectiveMode === 'task' || effectiveMode === 'auto' || effectiveMode === 'new'
+      || effectiveMode === 'auto-route') body.creative = !!S.creative;
+  if (effectiveMode === 'task') {
     const ap = body.hybrid ? (body.architect_provider || s.architect_provider || '') : '';
     if (body.hybrid && !ap) { PDC.toast('Pick an Architect profile in Options first.', true); return; }
     body.architect_provider = ap;
     body.architect_model = ap ? ((s.profile_models || {})[ap] || '') : '';
   }
-  body.profile = S.ui.pendingProfile !== null ? S.ui.pendingProfile : (s.profile || '');
-  if (S.mode === 'plan') { body.plan_only = true; body.apply = false; }
-  if (S.mode === 'auto') {
+  body.profile = targetProfile;
+  if (effectiveMode === 'plan') { body.plan_only = true; body.apply = false; }
+  if (effectiveMode === 'auto') {
     body.plan_only = !!body.plan_only;
     body.apply = !body.plan_only;
-    if (!body.plan_only && !forceAuto && S.ui.autoAck !== text) {
+  }
+
+  const payloadBytes = estimateJsonBytes(body);
+  if (payloadBytes > MAX_GUI_BODY_BYTES) {
+    const es = PDC.lang === 'es';
+    PDC.toast(es
+      ? 'La solicitud supera el l\u00edmite de 60 MiB. Reduce el tama\u00f1o o n\u00famero de adjuntos.'
+      : 'Request payload exceeds the 60 MiB limit. Reduce attachment size or count.', true);
+    return;
+  }
+
+  const capturedScope = currentScope();
+  const capturedEpoch = RT.sessionEpoch;
+  const capturedRev = RT.composerRev;
+  const capturedScopeKey = scopeKey(capturedScope);
+  const baseSig = pendingSubmitSignature(capturedScope, capturedRev, forceAuto, body);
+  const pendingMatch = pendingSubmit
+    && pendingSubmit.scope === capturedScopeKey
+    && pendingSubmit.rev === capturedRev
+    && pendingSubmit.baseSig === baseSig;
+  const idempotencyKey = pendingMatch
+    ? pendingSubmit.key
+    : ('gui-' + Date.now() + '-' + (++sendSeq) + '-' + Math.random().toString(36).slice(2, 8));
+  body.idempotency_key = idempotencyKey;
+  sendInFlight = { token: idempotencyKey, epoch: RT.sessionEpoch };
+  S.ui.preflightBusy = true;
+  emit();
+  try {
+    if (effectiveMode === 'auto' && !body.plan_only && !forceAuto && S.ui.autoAck !== text) {
       let mc = S.ui.modeCheck;
       if (!mc || mc.text !== text) {
         try {
-          const j = await PDC.api('/api/mode-check', { text: text, mode: 'auto' });
-          mc = { text: text, mismatch: !!j.mismatch, reason: j.reason || '' };
+          const mj = await PDC.api('/api/mode-check', { text: text, mode: 'auto' });
+          mc = { text: text, mismatch: !!mj.mismatch, reason: mj.reason || '' };
           S.ui.modeCheck = mc;
         } catch (e) { mc = null; }
       }
@@ -1134,25 +1799,52 @@ async function send(forceAuto) {
         emit();
         return;
       }
+      if (forceAuto) body.force_auto = true;
+    } else if (effectiveMode === 'auto' && forceAuto) {
+      body.force_auto = true;
     }
-    if (forceAuto) body.force_auto = true;
-  }
-  const pre = await securityPreflight(body);
-  if (!pre.send) return;
-  if (pre.choice === 'ack') body.acknowledge_secrets = true;
-  else if (pre.choice === 'redact') body.redact_secrets = true;
-  const viaChat = !!text && S.mode !== 'new' && !(S.mode === 'auto' && forceAuto);
-  if (viaChat) { body.prompt = text; body.mode = MODES[S.mode].api; }
-  const starter = (S.mode === 'auto' && forceAuto)
-    ? PDC.api('/api/auto', body).then((j) => {
-        if (!j.ok) PDC.toast(j.detail || 'could not start', true);
-        refreshState();
-        return j;
-      })
-    : startRun(body, viaChat ? '/api/chat' : '/api/run');
-  starter.then((r) => {
-    if (r.ok) {
-      if (S.mode === 'new' && body.build !== 'preview') {
+
+    const textPreview = composeTextPreview(text, wireAttachments);
+    if (textPreview.totalChars > MAX_COMPOSE_TEXT_CHARS) {
+      const proceed = await askTruncatedInputDecision(textPreview);
+      if (!proceed) return;
+      body.acknowledge_truncation = true;
+      body.allow_truncate = true;
+    }
+
+    const pre = await securityPreflight(body);
+    if (!pre || !pre.send) return;
+    if (pre.choice === 'ack') body.acknowledge_secrets = true;
+    else if (pre.choice === 'redact') body.redact_secrets = true;
+
+    const viaChat = !!text && effectiveMode !== 'new' && !(effectiveMode === 'auto' && forceAuto);
+    if (viaChat) {
+      body.prompt = text;
+      body.mode = forceAskInScratchpad ? 'ask' : MODES[effectiveMode].api;
+    }
+    pendingSubmit = {
+      key: idempotencyKey,
+      scope: capturedScopeKey,
+      rev: capturedRev,
+      baseSig: baseSig,
+    };
+    let r = null;
+    try {
+      r = (effectiveMode === 'auto' && forceAuto)
+        ? await PDC.api('/api/auto', body).then((res) => {
+            if (!res.ok) PDC.toast(res.detail || 'could not start', true);
+            refreshState();
+            return res;
+          })
+        : await startRun(body, viaChat ? '/api/chat' : '/api/run');
+    } catch (e) {
+      PDC.toast(PDC.t('errors.connection_failed', null, 'Could not reach the server.'), true);
+      refreshState();
+      r = null;
+    }
+    if (r && r.ok) {
+      if (pendingSubmit && pendingSubmit.key === idempotencyKey) pendingSubmit = null;
+      if (effectiveMode === 'new' && body.build !== 'preview') {
         const el = document.getElementById('path');
         if (el && document.activeElement !== el) el.value = body.project;
         S.opts.new = S.opts.new || {};
@@ -1160,12 +1852,26 @@ async function send(forceAuto) {
         saveOpts();
         refreshState();
       }
-      S.drafts[S.mode] = '';
-      if (inputEl) inputEl.value = '';
-      clearDraft();
-      S.attachments = []; stick.current = true; emit();
+      clearScopedDraft(capturedScope);
+      if (RT.sessionEpoch === capturedEpoch) {
+        if (RT.composerRev === capturedRev) {
+          S.drafts[effectiveMode] = '';
+          if (inputEl) inputEl.value = '';
+          if (!storageDenied && !((S.status || {}).root) && S.activeSessionId === GUI_DEFAULT_SESSION) {
+            try { localStorage.removeItem(DRAFT_KEY); } catch (e) { markStorageDenied(); }
+          }
+          S.attachments = [];
+          S.pinned = [];
+        }
+        stick.current = true;
+        emit();
+      }
     }
-  });
+  } finally {
+    sendInFlight = null;
+    S.ui.preflightBusy = false;
+    emit();
+  }
 }
 
 // ---- review (staged diff) ----
@@ -1177,7 +1883,7 @@ PDC.startRun = startRun;
 PDC.openWsTab = (t) => setWsTab(t);
 PDC.enterTaskMode = () => {
   S.mode = 'task';
-  try { localStorage.setItem('pedacito_mode', 'task'); } catch (e) {}
+  lsSet('pedacito_mode', 'task');
   emit();
 };
 PDC.applyPlanPayload = applyPlanPayload;
@@ -1257,7 +1963,7 @@ function applyTheme(t, userPick) {
   if (t === 'slate') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme', t);
   document.documentElement.dataset.themeName = t;
-  try { localStorage.setItem('pedacito_theme', t); } catch (err) {}
+  lsSet('pedacito_theme', t);
   const btn = $('themeBtn');
   if (btn) btn.title = 'theme: ' + t + ' \u2014 open the Theme Manager';
   if (!userPick) return;
@@ -1291,8 +1997,7 @@ function paintThemePayload(payload, explicitEngine) {
   const active = payload.active_theme;
   const tokens = payload.themes[active];
   if (!tokens) return;
-  let marker = '';
-  try { marker = localStorage.getItem('pedacito_theme') || ''; } catch (err) {}
+  const marker = lsGet('pedacito_theme', '') || '';
   const attr = document.documentElement.getAttribute('data-theme') || '';
   if (!explicitEngine) {
     if (isCssScheme(marker)) {
@@ -1305,7 +2010,7 @@ function paintThemePayload(payload, explicitEngine) {
     if (!marker && isCssScheme(attr)) {
       clearThemeTokens();
       document.documentElement.dataset.themeName = attr;
-      try { localStorage.setItem('pedacito_theme', attr); } catch (err) {}
+      lsSet('pedacito_theme', attr);
       return;
     }
   }
@@ -1315,12 +2020,12 @@ function paintThemePayload(payload, explicitEngine) {
     if (css === 'slate') document.documentElement.removeAttribute('data-theme');
     else document.documentElement.setAttribute('data-theme', css);
     document.documentElement.dataset.themeName = css;
-    try { localStorage.setItem('pedacito_theme', css); } catch (err) {}
+    lsSet('pedacito_theme', css);
   } else {
     applyThemeTokens(tokens, active);
     document.documentElement.removeAttribute('data-theme');
     document.documentElement.dataset.themeName = active;
-    try { localStorage.setItem('pedacito_theme', active); } catch (err) {}
+    lsSet('pedacito_theme', active);
   }
 }
 
@@ -1335,7 +2040,7 @@ function setHighContrast(on) {
   return PDC.api('/api/themes/high-contrast', { on: !!on }).then((j) => {
     if (j && j.ok) {
       applyThemePayload(j);
-      try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {}
+      lsSet('pedacito_settings_sync', String(Date.now()));
       if (PDC.refreshState) PDC.refreshState();
     }
     return j;
@@ -1346,8 +2051,7 @@ PDC.setHighContrast = setHighContrast;
 function openThemeManager() { openThemeManagerModal(showThemeManager); }
 
 function showThemeManager(initial) {
-  let marker0 = '';
-  try { marker0 = localStorage.getItem('pedacito_theme') || ''; } catch (err) {}
+  const marker0 = lsGet('pedacito_theme', '') || '';
   const attr0 = document.documentElement.getAttribute('data-theme') || '';
   const st = {
     themes: initial.themes || {},
@@ -2051,7 +2755,11 @@ function TopBar() {
   const activeImage = !!activeCal.is_image_model;
   const eng = s.engine || {};
   const teleVisible = Boolean((s.root && s.telemetry && s.telemetry.context_tokens) || s.job || (s.llm_call && s.llm_call.started));
-  const phase = eng.phase || (j ? 'gather' : 'idle');
+  const rawPhase = eng.phase || (j ? 'gather' : 'idle');
+  const termStatus = (!j && (rawPhase === 'done' || s.terminal_status || RT.lastEndedJob))
+    ? resolveTerminalStatus(s, null)
+    : '';
+  const phase = (termStatus && termStatus !== 'done') ? termStatus : rawPhase;
   const phaseName = {
     idle: PDC.t('gui.phase.idle', null, 'Idle'),
     gather: PDC.t('gui.phase.gather', null, 'Gathering'),
@@ -2059,6 +2767,10 @@ function TopBar() {
     verify: PDC.t('gui.phase.verify', null, 'Verifying'),
     repair: PDC.t('gui.phase.repair', null, 'Repairing'),
     done: PDC.t('gui.phase.done', null, 'Done'),
+    failed: PDC.t('gui.phase.failed', null, PDC.lang === 'es' ? 'Fallido' : 'Failed'),
+    cancelled: PDC.t('gui.phase.cancelled', null, PDC.lang === 'es' ? 'Detenido' : 'Stopped'),
+    partial: PDC.t('gui.phase.partial', null, PDC.lang === 'es' ? 'Parcial' : 'Partial'),
+    blocked: PDC.t('gui.phase.blocked', null, PDC.lang === 'es' ? 'Bloqueado' : 'Blocked'),
   }[phase] || PDC.t('gui.phase.idle', null, 'Idle');
   return html`
     <header id="topbar">
@@ -2333,7 +3045,7 @@ function WorkspacePane() {
         <${WorkspaceFilesView} />
       </div>
       <div class="ws-body" id="wsPreview" hidden=${tab !== 'preview'}>
-        <${WorkspacePreviewTab} />
+        ${tab === 'preview' ? html`<${WorkspacePreviewTab} />` : null}
       </div>
       <div class="ws-body" id="wsRunner" hidden=${tab !== 'runner'}>
         ${tab === 'runner' ? html`<${RunnerTabView} />` : null}
@@ -2597,8 +3309,16 @@ function App() {
 }
 
 // --------------------------------------------------------------- settings ----
+const IS_OPAQUE_PREVIEW_SANDBOX = (
+  (typeof window !== 'undefined' && window.origin === 'null')
+  || (typeof window !== 'undefined' && window.self !== window.top
+      && String((window.location && window.location.pathname) || '').startsWith('/preview/'))
+);
+
 let settingsReady = false;
-const settingsPromise = import('./settings.js').then(() => { settingsReady = true; }, () => {});
+const settingsPromise = IS_OPAQUE_PREVIEW_SANDBOX
+  ? Promise.resolve()
+  : import('./settings.js').then(() => { settingsReady = true; }, () => {});
 function callSettings(opts) {
   if (settingsReady) { if (PDC.openSettings) PDC.openSettings(opts); }
   else settingsPromise.then(() => { if (PDC.openSettings) PDC.openSettings(opts); });
@@ -2609,97 +3329,101 @@ function initViewState() {
   if (S.ui.view) document.body.dataset.view = S.ui.view;
 }
 
-(function initPopout() {
-  try {
-    const params = new URLSearchParams(location.search);
-    if (params.get('popout') !== '1') return;
-    const view = params.get('view') || '';
-    if (view !== 'agent' && view !== 'diff' && view !== 'trace') return;
-    S.ui.popout = view;
-    S.ui.view = view;
-    document.body.dataset.popout = '1';
-    document.body.dataset.view = view;
-  } catch (e) {}
-})();
+if (!IS_OPAQUE_PREVIEW_SANDBOX) {
+  (function initPopout() {
+    try {
+      const params = new URLSearchParams(location.search);
+      if (params.get('popout') !== '1') return;
+      const view = params.get('view') || '';
+      if (view !== 'agent' && view !== 'diff' && view !== 'trace') return;
+      S.ui.popout = view;
+      S.ui.view = view;
+      document.body.dataset.popout = '1';
+      document.body.dataset.view = view;
+    } catch (e) {}
+  })();
 
-render(html`<${App}/>`, $('root'));
-initViewState();
-loadI18n();
-loadActiveTheme();
-loadSnapshot();
-setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
-document.addEventListener('keydown', (e) => {
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
-      && (e.key === 'k' || e.key === 'K')) {
-    const blockingModal = document.querySelector('.overlay:not(.pal-overlay)');
-    if (!blockingModal) {
-      e.preventDefault();
-      if (S.ui.paletteOpen) closePalette();
-      else openPalette();
-      return;
-    }
-  }
-  if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    if (S.ui.paletteOpen) {
-      e.preventDefault();
-      closePalette();
-      return;
-    }
-    const j = job();
-    const busyUi = document.querySelector('.overlay, #ctxMenu, #modeMenu, #optsBox');
-    const inSearch = document.activeElement && document.activeElement.id === 'inThreadSearch' && S.search.q;
-    if (j && !j.cancelled && !busyUi && !inSearch && !S.ui.suggest && !S.ui.slashSuggest && !S.ui.optsOpen) {
-      e.preventDefault();
-      stop();
-      return;
-    }
-  }
-  const reloadKey = e.key === 'F5'
-    || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R'));
-  if (!reloadKey) {
+  render(html`<${App}/>`, $('root'));
+  initViewState();
+  loadI18n();
+  loadActiveTheme();
+  loadSnapshot();
+  setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
+  document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
-        && (e.key === 'f' || e.key === 'F')) {
-      const el = document.activeElement;
-      const typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
-        || (el.tagName === 'SELECT'));
-      if (!typing) {
+        && (e.key === 'k' || e.key === 'K')) {
+      const blockingModal = document.querySelector('.overlay:not(.pal-overlay)');
+      if (!blockingModal) {
         e.preventDefault();
-        const box = $('inThreadSearch');
-        if (box) { box.focus(); box.select(); }
+        if (S.ui.paletteOpen) closePalette();
+        else openPalette();
+        return;
       }
     }
-    return;
-  }
-  e.preventDefault();
-  window.location.reload();
-});
-window.addEventListener('storage', (e) => {
-  if (!e) return;
-  if (e.key === 'pedacito_lang' && e.newValue) PDC.setLang(e.newValue, false);
-  else if (e.key === 'pedacito_settings_sync') { loadI18n(); loadActiveTheme(); refreshState(); }
-});
-
-(function initRemote() {
-  if ('serviceWorker' in navigator &&
-      (location.protocol === 'https:' ||
-       ['localhost', '127.0.0.1', '::1'].includes(location.hostname))) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
-  }
-  const params = new URLSearchParams(location.search);
-  const code = params.get('pair');
-  if (code) {
-    history.replaceState(null, '', location.pathname + location.hash);
-    PDC.api('/api/remote/pair', { code: code }).then((j) => {
-      if (j.ok && j.token) {
-        PDC.remote = { token: j.token, csrf: j.csrf || '' };
-        PDC.toast(PDC.t('gui.remote.paired', null, 'Paired with the remote workspace.'));
-        refreshState();
-      } else {
-        PDC.toast(j.detail || 'Pairing failed', true);
+    if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.defaultPrevented) return;
+      if (S.ui.paletteOpen) {
+        e.preventDefault();
+        closePalette();
+        return;
       }
-    });
-  }
-})();
+      const j = job();
+      const busyUi = document.querySelector('.overlay, #ctxMenu, #modeMenu, #optsBox');
+      const inSearch = document.activeElement && document.activeElement.id === 'inThreadSearch' && S.search.q;
+      const forceReady = isForceStopReady(j);
+      if (j && (!j.cancelled || forceReady) && !busyUi && !inSearch && !S.ui.suggest && !S.ui.slashSuggest && !S.ui.optsOpen) {
+        e.preventDefault();
+        stop(forceReady);
+        return;
+      }
+    }
+    const reloadKey = e.key === 'F5'
+      || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R'));
+    if (!reloadKey) {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
+          && (e.key === 'f' || e.key === 'F')) {
+        const el = document.activeElement;
+        const typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
+          || (el.tagName === 'SELECT'));
+        if (!typing) {
+          e.preventDefault();
+          const box = $('inThreadSearch');
+          if (box) { box.focus(); box.select(); }
+        }
+      }
+      return;
+    }
+    e.preventDefault();
+    window.location.reload();
+  });
+  window.addEventListener('storage', (e) => {
+    if (!e) return;
+    if (e.key === 'pedacito_lang' && e.newValue) PDC.setLang(e.newValue, false);
+    else if (e.key === 'pedacito_settings_sync') { loadI18n(); loadActiveTheme(); refreshState(); }
+  });
+
+  (function initRemote() {
+    if ('serviceWorker' in navigator &&
+        (location.protocol === 'https:' ||
+         ['localhost', '127.0.0.1', '::1'].includes(location.hostname))) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+    const params = new URLSearchParams(location.search);
+    const code = params.get('pair');
+    if (code) {
+      history.replaceState(null, '', location.pathname + location.hash);
+      PDC.api('/api/remote/pair', { code: code }).then((j) => {
+        if (j.ok && j.token) {
+          PDC.remote = { token: j.token, csrf: j.csrf || '' };
+          PDC.toast(PDC.t('gui.remote.paired', null, 'Paired with the remote workspace.'));
+          refreshState();
+        } else {
+          PDC.toast(j.detail || 'Pairing failed', true);
+        }
+      });
+    }
+  })();
+}
 
 
-export { $, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, clear, clearHow, composerHeightNow, consolidateSession, copyText, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, helpClose, helpToggle, imageGenDialog, inputEl, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, stop, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, writeDraft };
+export { $, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, resolveTerminalStatus, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft };

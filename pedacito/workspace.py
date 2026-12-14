@@ -78,10 +78,16 @@ IGNORE_TEMPLATE = """\
 """
 
 
+class _AutoStamp(str):
+    """Marker `str` subclass returned by `stamp()` so `write_session()` knows
+    when a timestamp came from `stamp()` (eligible for readable `_<slug>.md`
+    filenames) vs an explicit literal `when=...` supplied by a caller/test."""
+
+
 def stamp() -> str:
     """Current time as a sortable filesystem-safe string (backup and session
     names)."""
-    return datetime.now().strftime("%Y%m%d-%H%M%S")
+    return _AutoStamp(datetime.now().strftime("%Y%m%d-%H%M%S"))
 
 
 RUN_LOG_NAME = "log.txt"
@@ -393,20 +399,24 @@ def restore(root: Path, snapshot: Path, dry_run: bool = False) -> list[str]:
 
 def write_session(root: Path | None, task: str, steps: list[str], reply: str,
                   results, backup: Path | None, when: str | None = None,
-                  raw_reply: str | None = None) -> Path:
+                  raw_reply: str | None = None, *,
+                  slug: bool | str | None = None) -> Path:
     """Write a Markdown record of one task (request, lookups, reply, edits)
-    to `.pedacito/sessions/<timestamp>.md`, or to the per-user
-    `sessions/global/` folder when `root` is None. `raw_reply`, when given, is
-    the reply as the model emitted it, before trimming or continuation rounds."""
+    to `.pedacito/sessions/<timestamp>_<slug>.md` (or `<timestamp>.md` when no
+    slug applies), or to the per-user `sessions/global/` folder when `root` is
+    None. `raw_reply`, when given, is the reply as the model emitted it, before
+    trimming or continuation rounds."""
     d = session_dir(root)
     d.mkdir(parents=True, exist_ok=True)
+    auto_when = (when is None) or isinstance(when, _AutoStamp)
     when = when or stamp()
     # Every persisted field passes the canonical union scrubber (WP-8101), so a
     # secret in the task text, a lookup line or the reply never lands in a
     # session file unredacted.
     _scrub = safety.scrub
+    scrubbed_task = _scrub(task)
     lines = [
-        f"# {when}", "", f"**Task:** {_scrub(task)}", "", "## Lookups", "",
+        f"# {when}", "", f"**Task:** {scrubbed_task}", "", "## Lookups", "",
         *(f"- {_scrub(s)}" for s in (steps or ["(none)"])),
         "", "## Response", "", _scrub(reply).strip() or "(empty)", "", "## Edits", "",
     ]
@@ -423,10 +433,18 @@ def write_session(root: Path | None, task: str, steps: list[str], reply: str,
             and any(backup.rglob("*")):
         lines += ["", f"Originals saved to `{backup.relative_to(root)}`.",
                   f"Restore with `pedacito restore {root} --snapshot {backup.name}`."]
-    p = d / f"{when}.md"
+    slug_part = ""
+    if isinstance(slug, str):
+        from . import session_store
+        slug_part = session_store.session_slug(_scrub(slug))
+    elif slug is True or (slug is None and auto_when):
+        from . import session_store
+        slug_part = session_store.session_slug(scrubbed_task)
+    stem = f"{when}_{slug_part}" if slug_part else str(when)
+    p = d / f"{stem}.md"
     n = 2
     while p.exists():             # two tasks in one second must not overwrite
-        p = d / f"{when}-{n}.md"
+        p = d / f"{stem}-{n}.md"
         n += 1
     p.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return p
@@ -488,7 +506,12 @@ def prune(root: Path, keep_sessions: int = 0, keep_backups: int = 0,
         if size > log_max_bytes:
             removed["log_bytes"] = size - log_max_bytes
             if not dry_run:
-                data = lp.read_bytes()[-log_max_bytes:]
+                # Bound the tail read: seek to the last `log_max_bytes` instead
+                # of reading the whole (possibly huge) log into memory
+                # (WP-9102.6).
+                with lp.open("rb") as fh:
+                    fh.seek(size - log_max_bytes)
+                    data = fh.read()
                 nl = data.find(b"\n")
                 lp.write_bytes(data[nl + 1:] if nl >= 0 else data)
     return removed
@@ -750,9 +773,12 @@ def _process_start_time_ps(pid: int) -> float:
     import subprocess
     import datetime as _dt
     try:
+        env = dict(os.environ)
+        env["LC_ALL"] = "C"
         out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
                              shell=False, capture_output=True, text=True,
-                             encoding="utf-8", errors="replace", timeout=2.0)
+                             encoding="utf-8", errors="replace", env=env,
+                             timeout=2.0)
         text = (out.stdout or "").strip()
         if not text:
             return 0.0
@@ -817,6 +843,23 @@ _IN_PROC_OWNERS: dict[str, set[str]] = {}
 # Tokens this process has minted for each root, kept until the root fully
 # unlocks so the last owner's release can verify the on-disk lockfile.
 _IN_PROC_TOKENS: dict[str, set[str]] = {}
+
+# Per-root serialization for the cross-process ``run.lock`` claim. Writing
+# ``run.lock`` fsyncs a temp file and, on contention, probes a foreign pid's
+# start time (``/proc`` or ``ps``). None of that may run under
+# ``ProjectLockManager._cond`` (which every root's acquire shares), so the
+# first-owner claim is serialized per root with its own lock instead
+# (WP-9102.6).
+_CLAIM_GUARD = threading.Lock()
+_CLAIM_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _claim_lock_for(key: str) -> threading.Lock:
+    with _CLAIM_GUARD:
+        lock = _CLAIM_LOCKS.get(key)
+        if lock is None:
+            lock = _CLAIM_LOCKS[key] = threading.Lock()
+        return lock
 
 
 def _safe_int(value, default: int = 0) -> int:
@@ -999,6 +1042,12 @@ class ProjectLockManager:
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._owners: dict[str, list[_InProcOwner]] = {}
+        # Roots whose first in-process owner is mid-claim (the cross-process
+        # ``run.lock`` write runs OUTSIDE ``_cond``). Reserving the slot under
+        # ``_cond`` closes the mutual-exclusion race where two concurrent
+        # ``acquire()`` calls both saw ``owners == []`` and both became the
+        # first owner (WP-9102.2C).
+        self._claiming: set[str] = set()
 
     # ------------------------------------------------------------- acquire
     def acquire(self, root: Path | str, *, mode: str = "exclusive",
@@ -1009,10 +1058,13 @@ class ProjectLockManager:
         path.parent.mkdir(parents=True, exist_ok=True)
         key = _lock_key(path)
         pid = os.getpid()
+        # `_process_start_time` reads /proc or runs `ps`; it must never run
+        # under `_cond` (WP-9102.6).
         start = _process_start_time(pid)
         tid = threading.get_ident()
         deadline = (None if wait_timeout <= 0
                     else time.monotonic() + float(wait_timeout))
+        first_token: str | None = None
         with self._cond:
             while True:
                 owners = self._owners.get(key, [])
@@ -1040,8 +1092,32 @@ class ProjectLockManager:
                 if not self._conflicts(owners, mode):
                     token = uuid.uuid4().hex
                     if not owners:
-                        self._write_lockfile(path, pid, start, token,
-                                             session_id, mode, key)
+                        if key in self._claiming:
+                            # Another thread reserved this root's first-owner
+                            # slot but has not registered its owner yet. Wait
+                            # for it to finish and re-evaluate: it may conflict
+                            # with us, so two racing acquirers can NEVER both
+                            # become the first owner (WP-9102.2C).
+                            if deadline is None:
+                                raise ProjectBusy(
+                                    "another pedacito run is claiming this "
+                                    "project; wait for it, or delete the "
+                                    "run.lock if it is stale")
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise ProjectBusy(
+                                    "another pedacito run is claiming this "
+                                    "project")
+                            self._cond.wait(timeout=min(0.05, remaining))
+                            continue
+                        # First in-process owner: the cross-process ``run.lock``
+                        # write (fsync + a possible stale-takeover ps/proc
+                        # probe) must not run under `_cond`. Reserve the claim
+                        # so no racing thread takes this same path, record the
+                        # token and do the claim below.
+                        self._claiming.add(key)
+                        first_token = token
+                        break
                     owner = LockOwner(pid, start, token, session_id, mode,
                                       time.time())
                     self._owners.setdefault(key, []).append(
@@ -1056,6 +1132,26 @@ class ProjectLockManager:
                 if remaining <= 0:
                     raise ProjectBusy(reason)
                 self._cond.wait(timeout=min(0.05, remaining))
+
+        # First owner: claim the cross-process lockfile OUTSIDE `_cond`,
+        # serialized per root so two racing threads cannot both write run.lock.
+        token = first_token  # type: ignore[assignment]
+        try:
+            with _claim_lock_for(key):
+                self._write_lockfile(path, pid, start, token, session_id, mode, key)
+                with self._cond:
+                    owner = LockOwner(pid, start, token, session_id, mode,
+                                      time.time())
+                    self._owners.setdefault(key, []).append(
+                        _InProcOwner(owner, tid))
+                    _register_in_process(key, token)
+                    return owner
+        finally:
+            # Always release the reserved claim slot and wake anyone waiting on
+            # it, whether the claim succeeded or the lockfile write failed.
+            with self._cond:
+                self._claiming.discard(key)
+                self._cond.notify_all()
 
     def _find_reentry(self, owners, session_id: str, tid: int):
         for o in owners:
@@ -1140,6 +1236,12 @@ class ProjectLockManager:
                 return
             # `run.lock` already exists: take it over only when genuinely stale.
             holder = _read_lockfile(path)
+            # An own-pid lockfile held by ANOTHER `ProjectLockManager` in this
+            # process (the in-process registry is shared across managers, but
+            # each manager's `_owners` is not) is a genuine conflict, not
+            # "already ours": `_is_stale` reports own-pid holders as non-stale
+            # whenever any in-process owner holds the key, so the check below
+            # raises `ProjectBusy` instead of silently sharing or stealing it.
             if holder is not None and not _is_stale(holder, pid, key):
                 raise ProjectBusy(
                     f"another pedacito run (pid {holder.get('pid')}) is using "
@@ -1264,13 +1366,16 @@ _LOCK_TLS = threading.local()
 
 
 def acquire_lock(root, *, mode: str = "exclusive", session_id: str = "",
-                 wait_timeout: float = 0.0) -> Path:
+                 wait_timeout: float = 0.0, return_owner: bool = False):
     """Claim `<root>/.pedacito/run.lock` for this process (see
     `ProjectLockManager`). Two different threads or sessions cannot both hold
     an exclusive lock: the second raises `ProjectBusy` (or waits when
     `wait_timeout > 0`). Returns the lock file path for backwards
-    compatibility; a stale lock (dead pid, or a live pid whose creation time
-    no longer matches) is taken over."""
+    compatibility (the explicit `LockOwner` token instead when `return_owner`
+    is set, so a different thread -- e.g. the HTTP handler releasing a worker's
+    lock on Force Stop -- can later release this exact owner); a stale lock
+    (dead pid, or a live pid whose creation time no longer matches) is taken
+    over."""
     path = _lock_path(root)
     owner = _DEFAULT_LOCK_MANAGER.acquire(
         root, mode=mode, session_id=session_id, wait_timeout=wait_timeout)
@@ -1283,11 +1388,17 @@ def acquire_lock(root, *, mode: str = "exclusive", session_id: str = "",
     # into two TLS entries, leaking the release.
     key = _norm_path_key(path)
     held.setdefault(key, []).append(owner)
-    return path
+    return owner if return_owner else path
 
 
-def release_lock(root) -> None:
-    """Release this thread's most recent `acquire_lock` on `root`."""
+def release_lock(root, owner: LockOwner | None = None) -> None:
+    """Release this thread's most recent `acquire_lock` on `root`, or the
+    explicit `owner` token when given (so a different thread can release a
+    worker's lock cleanly). With an explicit token, the manager releases that
+    exact owner and the thread-local stack is left untouched."""
+    if owner is not None:
+        _DEFAULT_LOCK_MANAGER.release(root, owner)
+        return
     path = _lock_path(root)
     key = _norm_path_key(path)
     held = getattr(_LOCK_TLS, "owners", {})
@@ -1530,19 +1641,43 @@ def atomic_update_text(
     """Atomically read-modify-write a text file, returning the new text.
 
     Serialised against sibling threads (per-path lock) AND other processes
-    (advisory lock on ``<path>.lock``) for the whole read-modify-write."""
+    (advisory lock on ``<path>.lock``) for the whole read-modify-write.
+
+    A no-op fast path (WP-9102.6): when the updater leaves the content
+    unchanged, the file is not rewritten, no temp file is created, and the
+    ``<path>.lock`` file is not touched, so an idempotent caller (e.g. the
+    ``.git/info/exclude`` registration on every ``open_project``) no longer
+    rewrites the file or its mtime.
+    """
     p = Path(path)
+    with _file_lock(p):
+        try:
+            before = _read_text_retry(p)
+        except FileNotFoundError:
+            before = ""
+        new = updater(before)
+        if not isinstance(new, str):
+            raise TypeError("atomic_update_text updater must return a str")
+        if new == before and p.exists():
+            return new
     with _file_lock(p), _advisory_file_lock(p):
         try:
             text = _read_text_retry(p)
         except FileNotFoundError:
             text = ""
-        text = updater(text)
-        if not isinstance(text, str):
-            raise TypeError("atomic_update_text updater must return a str")
+        # Reuse the fast-path result when the file did not change in the gap
+        # between the two reads; otherwise re-run the updater against the
+        # latest content. This keeps impure updaters (a count captured in a
+        # closure) from double-counting while preserving the no-op fast path.
+        if text == before:
+            final = new
+        else:
+            final = updater(text)
+            if not isinstance(final, str):
+                raise TypeError("atomic_update_text updater must return a str")
         p.parent.mkdir(parents=True, exist_ok=True)
-        fileio.write_bytes(p, text.encode("utf-8"))
-        return text
+        fileio.write_bytes(p, final.encode("utf-8"))
+        return final
 
 
 # ------------------------------------------------------- maintenance lifecycle

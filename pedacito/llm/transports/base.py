@@ -169,6 +169,26 @@ class _BaseTransportMixin:
                       "tool_calls": [], "finish_reason": "", "usage": {}}
         except stream_error_cls as e:
             low = (getattr(e, "err_type", "") or str(e)).lower()
+            text = "".join(out_parts)
+            reasoning_text = "".join(reasoning_parts)
+            if out_parts or reasoning_parts:
+                # Partial text/reasoning was already emitted to the caller:
+                # NEVER retry or re-emit it (WP-9105 5A). Surface a
+                # non-retryable LLMError and keep the partial reply in
+                # `partial_text` so Gemini and OpenAI Responses both fail fast
+                # with zero retries.
+                self.partial_text = text
+                self.last_reasoning_chars = len(reasoning_text)
+                self.stream_tokens_committed = True
+                self.stream_truncated = True
+                self.last_stream_content = text[-_STREAM_LIVE_BUFFER:]
+                self.last_stream_reasoning = reasoning_text[-_STREAM_LIVE_BUFFER:]
+                err = LLMError(
+                    f"{provider_name} stream error after partial output: {e}")
+                err.retryable = False
+                err.hard_quota = False
+                err.tokens_committed = True
+                raise err from e
             if any(w in low for w in ("overload", "rate_limit",
                                       "resource_exhausted", "unavailable")):
                 raise _Transient(f"{provider_name} stream error: {e}",

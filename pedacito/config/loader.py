@@ -55,6 +55,11 @@ def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
     Returns (settings, profiles), where profiles are named override sets
     (`[profiles.qwen]` tables).
     """
+    from .. import migrations as _migrations
+    try:
+        data = _migrations.migrate_raw_config_dict(data, path=path)
+    except _migrations.MigrationError as exc:
+        raise ConfigError(str(exc)) from exc
     flat: dict = {}
     profiles: dict = {}
     unknown: list[str] = []
@@ -656,6 +661,19 @@ def load(root: Path | None = None, explicit: Path | None = None,
     never need it. `pedacito config` passes require_hardware=False so it can
     inspect and repair an incomplete file."""
     user_config = _live_config().USER_CONFIG
+    from .. import migrations as _migrations
+    if (user_config.parent / _migrations.MIGRATION_DIR / _migrations.JOURNAL_FILE).is_file():
+        try:
+            _migrations.recover_interrupted_user_migrations(user_config.parent)
+        except _migrations.MigrationError as exc:
+            raise ConfigError(str(exc)) from exc
+    if root is not None:
+        proj_mig_dir = Path(root) / ".pedacito" / _migrations.MIGRATION_DIR
+        if (proj_mig_dir / _migrations.JOURNAL_FILE).is_file():
+            try:
+                _migrations.recover_interrupted_migrations(Path(root))
+            except _migrations.MigrationError as exc:
+                raise ConfigError(str(exc)) from exc
     cfg = Config()
     # The file a reset command should edit: the explicit --config layer when
     # one was passed, otherwise the user config. Recorded so the TUI can share

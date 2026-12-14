@@ -21,7 +21,8 @@ def test_new_gui_session_switches_active_tab_and_sse() -> None:
     # switchGuiSession must update S.activeSessionId and loadSnapshot (which
     # cleanly reconnects SSE and refreshes state without replaying old toasts).
     sw_idx = src.index("function switchGuiSession(sid, opts)")
-    sw_block = src[sw_idx : sw_idx + 1200]
+    sw_end = src.index("function newGuiSession()", sw_idx)
+    sw_block = src[sw_idx:sw_end]
     assert "S.activeSessionId = next;" in sw_block
     assert "loadSnapshot();" in sw_block
 

@@ -72,7 +72,76 @@ STOP_NO_PROGRESS = "max_no_progress_steps"
 STOP_SECONDS = "max_task_seconds"
 STOP_TOKENS = "max_task_completion_tokens"
 STOP_CANCELLED = "cancelled"
+STOP_TRUNCATED = "truncated"
 STOP_ERROR = "error"
+
+# LH4: Canonical terminal finish reasons normalised across all adapters.
+FINISH_NORMAL = "normal"
+FINISH_OUTPUT_CAP = "output_cap"
+FINISH_INCOMPLETE_STREAM = "incomplete_stream"
+FINISH_REASONING_ONLY = "reasoning_only"
+FINISH_REPEATED_TOKEN = "repeated_token"
+FINISH_CANCELLED = "cancelled"
+
+INCOMPLETE_PROSE_MARKER = "[incomplete: generation truncated before completion]"
+_MAX_TRUNCATION_RETRIES = 2
+
+
+def normalize_finish_reason(raw_reason, *, content: str = "",
+                            tool_calls=(), reasoning: str = "",
+                            reasoning_chars: int = 0) -> str:
+    """Normalise an adapter finish/stop reason to a canonical LH4 terminal state.
+
+    Maps OpenAI (`length`/`stop`/`tool_calls`), Anthropic (`max_tokens`/
+    `end_turn`/`tool_use`), Gemini (`MAX_TOKENS`/`STOP`), llama.cpp (`limit`/
+    `eos`), Responses (`incomplete`/`max_output_tokens`), incomplete streams,
+    repeated-token aborts, cancellations, and reasoning-only outputs onto one
+    of the six ``FINISH_*`` constants.
+    """
+    raw = str(raw_reason or "").strip().lower()
+    has_visible = bool(str(content or "").strip())
+    has_calls = bool(tool_calls)
+    has_reasoning = bool(str(reasoning or "").strip()) or int(reasoning_chars or 0) > 0
+
+    if raw in ("cancelled", "canceled", "abort", "aborted",
+               "user_cancelled", "stop_cancelled"):
+        return FINISH_CANCELLED
+    if (raw in ("repeated_token", "repetition", "repeat",
+                "repetition_abort", "loop_detected", "degenerate_repeat")
+            or "repeat" in raw):
+        return FINISH_REPEATED_TOKEN
+    if (raw in ("incomplete", "incomplete_stream", "stream_error",
+                "stream_truncated", "connection_lost", "eof",
+                "unexpected_eof", "truncated", "partial",
+                "network_error", "timeout")
+            or raw.startswith(("incomplete", "stream_", "truncat"))):
+        return FINISH_INCOMPLETE_STREAM
+    if raw in ("reasoning_only", "thinking_only"):
+        return FINISH_REASONING_ONLY
+    if raw in ("length", "max_tokens", "max_output_tokens", "token_limit",
+               "limit", "output_cap", "output_limit", "model_length"):
+        if not has_visible and not has_calls and has_reasoning:
+            return FINISH_REASONING_ONLY
+        return FINISH_OUTPUT_CAP
+    if not has_visible and not has_calls and has_reasoning:
+        return FINISH_REASONING_ONLY
+    if raw in ("", "stop", "end_turn", "tool_calls", "tool_use",
+               "function_call", "eos", "normal", "complete",
+               "completed", "done"):
+        return FINISH_NORMAL
+    if "error" in raw or "fail" in raw:
+        return FINISH_INCOMPLETE_STREAM
+    return FINISH_NORMAL
+
+
+def _mark_incomplete_prose(text: str, terminal: str) -> str:
+    """Keep visible partial prose and ensure it is explicitly marked incomplete."""
+    body = str(text or "").rstrip()
+    if not body:
+        return f"[incomplete: generation stopped ({terminal}) with no visible output]"
+    if INCOMPLETE_PROSE_MARKER in body or "[incomplete:" in body.lower():
+        return body
+    return f"{body}\n\n{INCOMPLETE_PROSE_MARKER} ({terminal})"
 
 MAX_CALLS_PER_TURN = 8
 MAX_OBSERVATION_CHARS = 12000
@@ -207,6 +276,8 @@ class InterleavedResult:
     folds: int = 0
     seconds: float = 0.0
     applied: bool = True
+    incomplete: bool = False
+    finish_reason: str = ""
 
 
 # =========================================================================
@@ -260,27 +331,33 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
             "Table of contents of one file (classes, functions with line "
             "ranges), or of a directory.",
             {"file": _STR}, ("file",)),
-        _fn("edit_file",
-            "Replace text in an existing file. `search` must match the file "
-            "EXACTLY and be unique (include enough surrounding lines). Or "
-            "anchor by `symbol` (replaces that whole definition) or by "
-            "start_line/end_line (replaces that range). The result reports "
-            "syntax, undefined-name and frontend-contract errors this edit "
-            "introduced: fix them in your next call.",
-            {"file": _STR,
-             "search": {**_STR, "description": "Exact existing text to "
-                        "replace (omit when using symbol or lines)."},
-             "replace": {**_STR, "description": "The new text (empty string "
-                         "deletes the matched text)."},
-             "symbol": {**_STR, "description": "Definition to replace "
-                        "instead of `search`, e.g. `Cart.total`."},
-             "start_line": _INT, "end_line": _INT},
-            ("file", "replace")),
-        _fn("write_file",
-            "Create a file, or replace a whole file with `content`. Prefer "
-            "edit_file for changes to an existing file.",
-            {"file": _STR, "content": _STR}, ("file", "content")),
-        _fn("delete_file", "Delete a file.", {"file": _STR}, ("file",)),
+    ]
+    readonly_subagent = bool(getattr(cfg, "_subagent_readonly", False))
+    if not readonly_subagent:
+        schemas.extend([
+            _fn("edit_file",
+                "Replace text in an existing file. `search` must match the file "
+                "EXACTLY and be unique (include enough surrounding lines). Or "
+                "anchor by `symbol` (replaces that whole definition) or by "
+                "start_line/end_line (replaces that range). The result reports "
+                "syntax, undefined-name and frontend-contract errors this edit "
+                "introduced: fix them in your next call.",
+                {"file": _STR,
+                 "search": {**_STR, "description": "Exact existing text to "
+                            "replace (omit when using symbol or lines)."},
+                 "replace": {**_STR, "description": "The new text (empty string "
+                             "deletes the matched text)."},
+                 "symbol": {**_STR, "description": "Definition to replace "
+                            "instead of `search`, e.g. `Cart.total`."},
+                 "start_line": _INT, "end_line": _INT},
+                ("file", "replace")),
+            _fn("write_file",
+                "Create a file, or replace a whole file with `content`. Prefer "
+                "edit_file for changes to an existing file.",
+                {"file": _STR, "content": _STR}, ("file", "content")),
+            _fn("delete_file", "Delete a file.", {"file": _STR}, ("file",)),
+        ])
+    schemas.append(
         _fn("run_test",
             "Run the project's tests (pytest or the Node runner), optionally "
             "scoped. Returns the pass/fail tally and the condensed "
@@ -290,9 +367,10 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
              "filter": {**_STR, "description": "pytest -k expression."},
              "command": {**_STR, "description": "Alternative: a full test "
                          "command such as `pytest -q tests/test_x.py`."}}),
-    ]
-    if apply and (getattr(cfg, "allow_write", False)
-                  or security.permission_broker_active()):
+    )
+    if not readonly_subagent and apply and (
+            getattr(cfg, "allow_write", False)
+            or security.permission_broker_active()):
         # The step schema advertises `move`, so the interleaved tool set must
         # offer the same action whenever writes are enabled (or a broker can
         # approve it) instead of rejecting it as unknown (F-15).
@@ -381,14 +459,10 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
             {"command": {**_STR, "description": "Executable and arguments."},
              "file": {**_STR, "description": "Optional output image path."}},
             ("command",)))
-    if bool(getattr(cfg, "allow_subagents", False)) or broker:
-        schemas.append(_fn(
-            "task",
-            "Delegate a self-contained sub-question to a read-only subagent "
-            "and return its findings.",
-            {"content": {**_STR, "description": "The question for the "
-                         "subagent."}},
-            ("content",)))
+    if (bool(getattr(cfg, "allow_subagents", False)) or broker) \
+            and int(getattr(cfg, "_depth", 0) or 0) < 1:
+        from .tools import schema as _schema_mod
+        schemas.append(_schema_mod.task_tool_schema(cfg))
     if bool(getattr(cfg, "_interactive", False)):
         schemas.append(_fn(
             "question",
@@ -493,6 +567,14 @@ def _json_catalog(schemas: list[dict]) -> str:
     return "\n".join(lines)
 
 
+_SUBAGENT_DELEGATION_RULE = """\
+- Delegation (`task`): when the user requests subagent delegation or isolated \
+multi-file work, call `task` with `role` (`"explore"`, `"general"`, or \
+`"verifier"`), optional `profile`, and `evidence_scope` (disjoint file paths). \
+Do not re-do work you delegated; verify and synthesize child results before \
+`finish`."""
+
+
 def build_system_prompt(cfg, schemas: list[dict], *, native: bool,
                         root=None) -> str:
     """The run's one system prompt. Deterministic: no clock, no counters."""
@@ -504,6 +586,9 @@ def build_system_prompt(cfg, schemas: list[dict], *, native: bool,
         text = prompts.lean_interleaved_system(cfg)
     else:
         text = SYSTEM_PROMPT
+        if bool(getattr(cfg, "allow_subagents", False)) \
+                and "task" in tool_names(schemas):
+            text += "\n" + _SUBAGENT_DELEGATION_RULE
         if prompts is not None:
             try:
                 text = prompts.with_project_rules(text, cfg, root)
@@ -518,16 +603,67 @@ def build_system_prompt(cfg, schemas: list[dict], *, native: bool,
 
 
 def build_first_user(agent, task: str) -> str:
-    """The first user turn: repo map (when the index has one) plus the task."""
+    """The first user turn: explicit pins, repo map, bounded prior conversation
+    context (LH1), and the task."""
+    from . import select as select_mod
+
+    cfg = getattr(agent, "cfg", None)
+    parts: list[str] = []
+
+    # LH5: resolve explicit @-mentions and pill pins, honoring explicit unpins
+    # and recording unresolved/ambiguous issues before execution.
+    pinned_context = ""
+    index_or_root = getattr(agent, "index", None)
+    if index_or_root is not None:
+        try:
+            refs = [str(ref).strip() for ref in
+                    (getattr(cfg, "_pinned_refs", ()) or ())
+                    if str(ref).strip()
+                    and not str(ref).strip().lower().startswith("skill:")]
+            unpinned_refs = [str(ref).strip() for ref in
+                             (getattr(cfg, "_unpinned_refs", ()) or ())
+                             if str(ref).strip()]
+            inserted_refs = [str(ref).strip() for ref in
+                             (getattr(cfg, "_inserted_pin_refs", ()) or ())
+                             if str(ref).strip()]
+            resolution = select_mod.resolve_prompt_pins(
+                task, index_or_root,
+                explicit_refs=refs,
+                unpinned_refs=unpinned_refs,
+                inserted_refs=inserted_refs,
+            )
+            agent.pinned_items = list(resolution.pins)
+            agent.pin_issues = list(resolution.issues)
+            agent.pin_unpinned = list(resolution.unpinned)
+            agent.pin_disclosure = str(resolution.disclosure or "")
+            if resolution.pins:
+                pinned_context = select_mod.render_pinned_context(
+                    resolution.pins)
+            agent.pinned_context = pinned_context
+        except Exception:
+            pinned_context = ""
+    if pinned_context:
+        parts.append("### Explicitly Pinned Context\n\n" + pinned_context)
+
     repo_map = ""
     try:
         repo_map = agent._map(task)[0] or ""
     except Exception:
         repo_map = ""
-    parts = []
     if repo_map.strip():
         parts.append("REPOSITORY MAP:\n" + repo_map.strip())
+
+    # LH1: bounded active-branch conversation context (subordinate to policy).
+    conv_ctx = str(getattr(cfg, "_conversation_context", "") or "").strip()
+    if conv_ctx:
+        parts.append(conv_ctx)
+
     parts.append("TASK:\n" + task.strip())
+
+    prior_failure = str(getattr(cfg, "_prior_turn_failure", "") or "").strip()
+    if prior_failure:
+        parts.append("[Prior turn outcome]\n" + prior_failure[:800])
+
     return "\n\n".join(parts)
 
 
@@ -812,6 +948,64 @@ def _parse_xml_tool_calls(text: str, valid) -> list[ToolCall]:
     return calls
 
 
+_XML_TOOL_CALL_TAG_RE = re.compile(
+    r"<\s*/?\s*tool_call\b|<\s*function\s*=",
+    re.IGNORECASE,
+)
+_XML_FUNC_OPEN_RE = re.compile(
+    r"<\s*function\s*=\s*([A-Za-z0-9_.\-]+)\s*>",
+    re.IGNORECASE,
+)
+# Qwen4 token-glitch: `<tool_call>` (or `<|tool_call|>`) emitted in place of
+# the opening `{"` of a JSON tool-call object, e.g.:
+# `<tool_call>arguments": {"command": "..."}, "tool": "run"}`
+_GLITCHED_TOOL_CALL_JSON_RE = re.compile(
+    r"<\s*\|?\s*tool_call\s*\|?\s*>\s*"
+    r'(?=(?:arguments|tool|name|action|tool_calls)"\s*:)',
+    re.IGNORECASE,
+)
+_CLOSING_TOOL_CALL_TAG_RE = re.compile(
+    r"<\s*(?:/\s*\|?|\|\s*/)\s*tool_call\s*\|?\s*>",
+    re.IGNORECASE,
+)
+
+
+def _repair_glitched_tool_call_json(text: str) -> str:
+    """Repair Qwen4's `<tool_call>arguments": ...` token glitch into valid
+    JSON `{"arguments": ...`, stripping any trailing `</tool_call>` tag.
+    Valid XML `<tool_call><function=...>` and normal JSON are untouched."""
+    if not _GLITCHED_TOOL_CALL_JSON_RE.search(text):
+        return text
+    repaired = _GLITCHED_TOOL_CALL_JSON_RE.sub('{"', text)
+    return _CLOSING_TOOL_CALL_TAG_RE.sub("", repaired)
+
+
+def xml_tool_call_error(text: str, valid) -> str:
+    """The corrective protocol diagnostic for an unparsed XML `<tool_call>` or
+    `<function=...>` block, or "" when no leaked XML tool call is present or
+    at least one runnable XML call parsed."""
+    body = str(text or "")
+    if not _XML_TOOL_CALL_TAG_RE.search(body):
+        return ""
+    if _parse_xml_tool_calls(body, valid):
+        return ""
+    if _repair_glitched_tool_call_json(body) != body \
+            and parse_text_tool_calls(body, valid):
+        return ""
+    unknown: list[str] = []
+    for m in _XML_FUNC_OPEN_RE.finditer(body):
+        raw_name = m.group(1).strip()
+        if raw_name and canonical_name(raw_name, valid) not in valid:
+            unknown.append(raw_name)
+    if unknown:
+        bad = ", ".join(f"`{n}`" for n in list(dict.fromkeys(unknown))[:4])
+        return f"XML tool call named unknown tool {bad}"
+    return (
+        "the XML `<tool_call>` block could not be parsed "
+        "(missing or malformed `<function=NAME>...</function>`)"
+    )
+
+
 def parse_text_tool_calls(text: str, valid) -> list[ToolCall]:
     """Tool calls a model wrote in plain text: Qwen3.5/3.8 XML
     `<tool_call><function=...>...</function></tool_call>`, a single JSON call
@@ -823,6 +1017,7 @@ def parse_text_tool_calls(text: str, valid) -> list[ToolCall]:
     xml_calls = _parse_xml_tool_calls(body, valid)
     if xml_calls:
         return xml_calls
+    body = _repair_glitched_tool_call_json(body)
     decoder = json.JSONDecoder()
     pos = 0
     while True:
@@ -955,17 +1150,24 @@ class _ModelIO:
             return ModelTurn()
         usage = raw.get("usage") or {}
         msg = raw
+        choice_finish = ""
         if isinstance(raw.get("choices"), list) and raw["choices"]:
-            msg = (raw["choices"][0] or {}).get("message") or {}
+            ch0 = raw["choices"][0] or {}
+            msg = ch0.get("message") or {}
+            choice_finish = ch0.get("finish_reason") or ""
         content = msg.get("content") or msg.get("text") or ""
         if not isinstance(content, str):
             content = str(content)
+        reasoning = (msg.get("reasoning_content") or msg.get("reasoning")
+                     or raw.get("reasoning_content") or raw.get("reasoning") or "")
         return ModelTurn(
             content=content,
             tool_calls=_calls_from_native(msg.get("tool_calls"), valid, turn),
             usage=usage if isinstance(usage, dict) else {},
-            finish_reason=str(msg.get("finish_reason")
-                              or raw.get("finish_reason") or ""))
+            finish_reason=str(msg.get("finish_reason") or choice_finish
+                              or raw.get("finish_reason")
+                              or raw.get("stop_reason") or ""),
+            reasoning=str(reasoning or ""))
 
     def _json_turn(self, messages, max_tokens, cancel_event, valid) -> ModelTurn:
         chat = self.client.chat
@@ -973,8 +1175,12 @@ class _ModelIO:
             if cancel_event is not None and _accepts(chat, "cancel_event") else {}
         text = chat(messages, max_tokens, **kw)
         text = text if isinstance(text, str) else str(text or "")
+        finish = str(getattr(self.client, "last_finish_reason", "") or "")
+        if not finish and bool(getattr(self.client, "stream_truncated", False)):
+            finish = "incomplete_stream"
+        reasoning = str(getattr(self.client, "last_reasoning", "") or "")
         return ModelTurn(content=text, tool_calls=parse_text_tool_calls(
-            text, valid))
+            text, valid), finish_reason=finish, reasoning=reasoning)
 
     # --------------------------------------------------- real LLMClient
     def _llm_native(self, messages, tools, max_tokens, cancel_event, valid,
@@ -987,41 +1193,37 @@ class _ModelIO:
         stream = bool(getattr(client, "stream_callback", None)
                       or getattr(client, "on_stream", None)
                       or getattr(client, "on_stream_event", None))
-        attempts = 0
-        while True:
-            attempts += 1
-            try:
-                data = client.chat_turn(
-                    messages, tools=tools, max_tokens=max_tokens,
-                    cancel_event=external, stream=stream)
-                break
-            except llm_mod._Transient as exc:
-                if attempts > 5:
-                    raise llm_mod.LLMError(
-                        f"The server kept refusing requests: {exc}") from exc
-                wait = exc.retry_after if exc.retry_after is not None \
-                    else min(2.0 * 2 ** (attempts - 1), 20.0)
-                client._sleep_cancelable(wait, cancel_event=external)
-            except llm_mod.LLMError as exc:
-                if not isinstance(exc, (llm_mod.ContextOverflowError,
-                                        llm_mod.CancelledError,
-                                        llm_mod.RunCancelledError,
-                                        llm_mod.BudgetExceeded)) \
-                        and client._tools_rejected(exc):
-                    client._native_ok = False
-                    raise NativeUnsupported(str(exc)) from exc
-                raise
+        # Rate-limit & transient-HTTP retries live in LLMClient's single
+        # `_execute_with_retry()` (shared with chat()); this loop must NOT
+        # add a second, nested retry around chat_turn() (WP-9105).
+        try:
+            data = client.chat_turn(
+                messages, tools=tools, max_tokens=max_tokens,
+                cancel_event=external, stream=stream)
+        except llm_mod.LLMError as exc:
+            if not isinstance(exc, (llm_mod.ContextOverflowError,
+                                    llm_mod.CancelledError,
+                                    llm_mod.RunCancelledError,
+                                    llm_mod.BudgetExceeded)) \
+                    and client._tools_rejected(exc):
+                client._native_ok = False
+                raise NativeUnsupported(str(exc)) from exc
+            raise
         content = data.get("content") or ""
         calls = _calls_from_native(data.get("tool_calls") or [], valid, turn)
         usage = dict(data.get("usage") or {})
-        finish = data.get("finish_reason") or ""
+        finish = data.get("finish_reason") or data.get("stop_reason") or ""
+        if not finish and bool(getattr(client, "stream_truncated", False)):
+            finish = "incomplete_stream"
         client.last_finish_reason = finish
         if calls and getattr(client, "_native_ok", None) is None:
             client._native_ok = True
         # Carry provider reasoning blocks (signed thinking) forward so the next
         # tool turn can replay them (CORE-02 / ARCH-12).
+        reasoning = str(data.get("reasoning") or data.get("reasoning_content")
+                        or getattr(client, "last_reasoning", "") or "")
         mt = ModelTurn(content=content, tool_calls=calls, usage=usage,
-                       finish_reason=finish)
+                       finish_reason=finish, reasoning=reasoning)
         mt.reasoning_items = list(
             getattr(client, "last_reasoning_items", None) or [])
         return mt
@@ -1836,7 +2038,10 @@ class _ToolRunner:
 
     @staticmethod
     def _pytest_args(command: str) -> tuple[str, str] | None:
-        """(target, filter) from a `pytest ...` command line, else None."""
+        """(target, filter) from a simple `pytest ...` command line when it
+        can be represented losslessly by `tool_run_test(target, filter)`,
+        else None (so callers route custom flags like `-o`, `-p`, `-m`, `-c`,
+        `--override-ini`, etc. through `run`)."""
         from . import proc
         try:
             parts = proc.split_command(command)
@@ -1853,12 +2058,42 @@ class _ToolRunner:
         i = 0
         while i < len(parts):
             tok = parts[i]
-            if tok == "-k" and i + 1 < len(parts):
+            if tok == "-k":
+                if i + 1 >= len(parts) or not parts[i + 1] or filt:
+                    return None
                 filt = parts[i + 1]
                 i += 2
                 continue
-            if not tok.startswith("-") and not target:
-                target = tok
+            if tok.startswith("-k="):
+                if filt or len(tok) <= 3:
+                    return None
+                filt = tok[3:]
+                i += 1
+                continue
+            if tok in ("-q", "--quiet", "-v", "--verbose",
+                       "-x", "--exitfirst", "--tb=short"):
+                i += 1
+                continue
+            if (len(tok) >= 2 and tok.startswith("-")
+                    and not tok.startswith("--")
+                    and set(tok[1:]) <= {"q", "v", "x"}):
+                i += 1
+                continue
+            if tok == "--maxfail":
+                if i + 1 >= len(parts) or not parts[i + 1].isdigit():
+                    return None
+                i += 2
+                continue
+            if tok.startswith("--maxfail="):
+                if not tok[len("--maxfail="):].isdigit():
+                    return None
+                i += 1
+                continue
+            if tok.startswith("-"):
+                return None
+            if target:
+                return None
+            target = tok
             i += 1
         return target, filt
 
@@ -1866,11 +2101,16 @@ class _ToolRunner:
         target = _as_text(_arg(args, "target", "file", "path")).strip()
         filt = _as_text(_arg(args, "filter", "pattern", "k")).strip()
         command = _as_text(_arg(args, "command")).strip()
-        if command and not target:
+        if command:
             parsed = self._pytest_args(command)
             if parsed is None:
                 return self._t_run({"command": command})
-            target, filt = parsed[0], filt or parsed[1]
+            cmd_target, cmd_filt = parsed
+            if (target and cmd_target and cmd_target != target) \
+                    or (filt and cmd_filt and cmd_filt != filt):
+                return self._t_run({"command": command})
+            target = target or cmd_target
+            filt = filt or cmd_filt
         obs = self._exec(tools_mod.tool_run_test, self.cfg, target, filt)
         return self._record_test(obs)
 
@@ -1987,13 +2227,12 @@ class _ToolRunner:
         return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
 
     def _t_task(self, args: dict) -> ToolOutcome:
-        brief = _as_text(_arg(args, "content", "question")).strip()
-        if not brief:
-            return ToolOutcome("ERROR: task needs `content`.", ok=False)
         try:
-            from . import subagent
-            obs = subagent.tool_task(self.index, self.cfg, self.client, brief,
-                                     parent=self.agent)
+            from .tools import execution as _exec_mod
+            obs = _exec_mod.tool_task_dispatch(
+                self.index, self.cfg, self.client, args,
+                parent=self.agent, ws=self.ws,
+            )
         except Exception as exc:
             return ToolOutcome(
                 f"ERROR: task failed ({type(exc).__name__}: {str(exc)[:200]}).",
@@ -2134,7 +2373,11 @@ class _Loop:
         self.finish_refused = False
         self.pre_stop_intercepts = 0       # bounded (max 2) pre-stop gate
         self.text_nudges = 0
-        self.envelope_nudges = 0           # bounded (max 1) BUG-010 correction
+        self.envelope_nudges = 0           # consecutive BUG-010 nudges (max 1)
+        self.wrapper_nudges = 0            # consecutive arguments_wrapper nudges (max 1)
+        self.xml_nudges = 0                # consecutive leaked XML nudges (max 1)
+        self._total_schema_nudges = 0      # per-run cap across all schema nudges (max 4)
+        self.truncation_retries = 0        # bounded LH4 regeneration retries
         self.folds = 0
         self.t0 = time.time()
         self._user0 = ""
@@ -2372,7 +2615,13 @@ class _Loop:
             pass
         self._user0 = build_first_user(self.agent, self.task)
         self._start_messages()
-        max_tokens = max(1024, int(getattr(cfg, "max_tokens_answer", 3000) or 3000))
+        ctx = int(getattr(cfg, "context_tokens", 0) or 0)
+        reserve = int(getattr(cfg, "reserve_tokens", 0) or 0)
+        max_tokens = max(256, int(getattr(cfg, "max_tokens_answer", 3000) or 3000))
+        if ctx > 0:
+            headroom = (max(256, ctx - reserve) if ctx > reserve
+                        else max(256, ctx // 2))
+            max_tokens = min(max_tokens, headroom)
         stop = ""
         while True:
             stop = self._lease_stop()
@@ -2388,12 +2637,38 @@ class _Loop:
                 stop, res.error = exc.reason, exc.message
                 break
             self._count_tokens(turn)
+            r_chars = (len(turn.reasoning or "")
+                       or int(getattr(self.agent.client,
+                                      "last_reasoning_chars", 0) or 0))
+            terminal = normalize_finish_reason(
+                turn.finish_reason,
+                content=turn.content,
+                tool_calls=turn.tool_calls,
+                reasoning=turn.reasoning,
+                reasoning_chars=r_chars,
+            )
+            res.finish_reason = terminal
             calls = turn.tool_calls[:MAX_CALLS_PER_TURN]
             self.emit("interleaved_turn", calls=[c.name for c in calls],
                       tokens=self.completion_tokens, mode=self.io.mode,
-                      text=bool(turn.content.strip()))
+                      text=bool(turn.content.strip()),
+                      finish_reason=terminal)
+            if terminal == FINISH_CANCELLED:
+                stop = STOP_CANCELLED
+                break
             if not calls:
-                stop = self._text_only(turn)
+                if terminal in (FINISH_OUTPUT_CAP, FINISH_INCOMPLETE_STREAM,
+                                FINISH_REPEATED_TOKEN, FINISH_REASONING_ONLY):
+                    stop = self._handle_truncated_text(turn, terminal)
+                else:
+                    stop = self._text_only(turn)
+                if stop:
+                    break
+                continue
+            batch_ok, batch_err = self._validate_tool_batch(calls, terminal)
+            if not batch_ok:
+                stop = self._handle_aborted_batch(turn, calls, terminal,
+                                                  batch_err)
                 if stop:
                     break
                 continue
@@ -2447,8 +2722,10 @@ class _Loop:
         gate intercepts it (0 edits on an edit task, or edits after the last
         test run).
 
-        An unnamed ``{"arguments": ...}`` wrapper or a clearly code-shaped
-        reply fails on the FIRST turn: re-asking it would only burn budget.
+        Malformed tool-call envelopes (`tool_calls_text`, `xml_tool_call`,
+        `arguments_wrapper`) each get one corrective nudge showing valid
+        interleaved syntax; a second failure stops with `STOP_ERROR`. A
+        clearly code-shaped prose reply fails on the first turn.
         """
         text = turn.content.strip()
         # BUG-010: a bare text-emitted `{"tool_calls": [...]}` that could not
@@ -2466,25 +2743,59 @@ class _Loop:
                 '{"tool_calls": [{"name": "read", "arguments": '
                 '{"file": "a.py"}}]}\n'
                 f"Valid tool names: {names}.")
-            self.result.error = msg
             self.emit("schema_error", protocol="tool_calls_text",
                       message=msg)
-            if self.envelope_nudges < 1:
+            if self.envelope_nudges < 1 and self._total_schema_nudges < 4:
                 self.envelope_nudges += 1
+                self._total_schema_nudges += 1
                 self._append({"turn": turn, "calls": [], "results": [],
                               "content": text, "nudge": msg})
                 self.no_progress += 1
                 return self._progress_stop()
+            self.result.error = msg
+            self.result.summary = "ERROR: " + msg
+            return STOP_ERROR
+        xml_err = xml_tool_call_error(text, self.valid)
+        if xml_err:
+            names = ", ".join(sorted(self.valid))
+            msg = (
+                f"Your reply contained an unparsed XML tool call ({xml_err}). "
+                "Call a valid tool directly (or reply with "
+                '{"tool": "read", "arguments": {"file": "a.py"}}).\n'
+                f"Valid tool names: {names}.")
+            self.emit("schema_error", protocol="xml_tool_call", message=msg)
+            if self.xml_nudges < 1 and self._total_schema_nudges < 4:
+                self.xml_nudges += 1
+                self._total_schema_nudges += 1
+                self._append({"turn": turn, "calls": [], "results": [],
+                              "content": text, "nudge": msg})
+                self.no_progress += 1
+                return self._progress_stop()
+            self.result.error = msg
             self.result.summary = "ERROR: " + msg
             return STOP_ERROR
         wrapper_err = arguments_wrapper_error(text)
         if wrapper_err:
-            self.result.error = wrapper_err
-            self.result.summary = "ERROR: " + wrapper_err
+            names = ", ".join(sorted(self.valid))
+            msg = (
+                'Your reply wrapped the arguments in {"arguments": {...}} '
+                "without a tool name. Include the tool name at the top level, "
+                'e.g. {"tool": "read", "arguments": {"file": "a.py"}}.\n'
+                f"Valid tool names: {names}.")
             self.emit("schema_error", protocol="arguments_wrapper",
-                      message=wrapper_err)
+                      message=msg)
+            if self.wrapper_nudges < 1 and self._total_schema_nudges < 4:
+                self.wrapper_nudges += 1
+                self._total_schema_nudges += 1
+                self._append({"turn": turn, "calls": [], "results": [],
+                              "content": text, "nudge": msg})
+                self.no_progress += 1
+                return self._progress_stop()
+            self.result.error = msg
+            self.result.summary = "ERROR: " + msg
             return STOP_ERROR
-        if _code_shaped_prose(text):
+        if bool(self.valid & {"edit_file", "write_file"}) \
+                and _code_shaped_prose(text):
             msg = ("the reply contained code or an edit block but no tool "
                    "call. Call the tool directly (edit_file/write_file) with "
                    "its arguments as one JSON object -- do not paste the code "
@@ -2519,9 +2830,167 @@ class _Loop:
             return STOP_NO_PROGRESS
         return ""
 
+    # ---------------------------------------------- LH4 truncation guards
+    def _validate_tool_batch(self, calls: list[ToolCall],
+                             terminal: str) -> tuple[bool, str]:
+        """Validate an ENTIRE proposed tool call batch before executing any call.
+
+        Returns ``(True, "")`` only when the generation completed normally and
+        every call in the batch has a tool name and valid parsed JSON arguments.
+        Any output-cap, incomplete stream, repeated-token abort, cancellation,
+        or invalid/truncated JSON arguments aborts the whole batch so zero
+        mutating calls execute and no clipped ``finish`` is accepted as success.
+        """
+        if terminal == FINISH_CANCELLED:
+            return False, "generation cancelled before tool execution"
+        if terminal in (FINISH_OUTPUT_CAP, FINISH_INCOMPLETE_STREAM,
+                        FINISH_REPEATED_TOKEN):
+            return (
+                False,
+                f"generation stopped early ({terminal}); proposed tool batch "
+                f"of {len(calls)} call(s) aborted before execution",
+            )
+        for call in calls:
+            if call.error:
+                return (
+                    False,
+                    f"tool call `{call.name or '?'}` ({call.id}) has "
+                    f"invalid/truncated arguments ({call.error}); entire "
+                    f"batch aborted before execution",
+                )
+            if not str(call.name or "").strip():
+                return (
+                    False,
+                    f"tool call ({call.id}) has an empty tool name; entire "
+                    "batch aborted before execution",
+                )
+        return True, ""
+
+    def _has_regeneration_headroom(self) -> bool:
+        """True when context headroom still allows a bounded regeneration turn."""
+        ctx = int(getattr(self.cfg, "context_tokens", 0) or 0)
+        if ctx <= 0:
+            return True
+        min_room = min(512, max(128, ctx // 8))
+        used = self._estimate()
+        if used + min_room >= ctx:
+            self._fold_if_needed(force=True)
+            used = self._estimate()
+        return used + min_room < ctx
+
+    def _handle_aborted_batch(self, turn: ModelTurn, calls: list[ToolCall],
+                              terminal: str, batch_err: str) -> str:
+        """Abort an incomplete/malformed tool batch without executing any call.
+
+        Preserves every tool_call_id in the transcript so committed history
+        stays valid, emits telemetry, and allows bounded regeneration only when
+        budget and context headroom permit.
+        """
+        self.text_nudges = 0
+        self.emit("truncated_turn", terminal=terminal,
+                  finish_reason=turn.finish_reason,
+                  aborted_calls=[c.name for c in calls],
+                  reason=batch_err)
+        full_calls = list(turn.tool_calls)
+        aborted_results: list[str] = []
+        for call in full_calls:
+            if call.error:
+                aborted_results.append(
+                    f"ERROR: truncated/invalid arguments ({call.error}); "
+                    "batch aborted before execution. Re-emit a smaller, "
+                    "complete tool call from the last committed state."
+                )
+            else:
+                aborted_results.append(
+                    f"[aborted: {batch_err}; this call was NOT executed. "
+                    "Re-emit from the last committed state with smaller, "
+                    "complete tool calls.]"
+                )
+        self._append({"turn": turn, "calls": full_calls,
+                      "results": aborted_results,
+                      "content": turn.content})
+        max_retries = (1 if terminal == FINISH_REPEATED_TOKEN
+                       else _MAX_TRUNCATION_RETRIES)
+        can_retry = (self.truncation_retries < max_retries
+                     and not self._lease_stop()
+                     and self._has_regeneration_headroom())
+        if can_retry:
+            self.truncation_retries += 1
+            self.no_progress += 1
+            prog_stop = self._progress_stop()
+            if prog_stop:
+                self.result.incomplete = True
+                self.result.error = f"stopped: {batch_err}"
+                if turn.content.strip():
+                    self.result.summary = _mark_incomplete_prose(
+                        turn.content.strip(), terminal)
+                return STOP_TRUNCATED
+            return ""
+        self.result.incomplete = True
+        self.result.error = f"stopped: {batch_err}"
+        if turn.content.strip():
+            self.result.summary = _mark_incomplete_prose(
+                turn.content.strip(), terminal)
+        return STOP_TRUNCATED
+
+    def _handle_truncated_text(self, turn: ModelTurn, terminal: str) -> str:
+        """Handle a truncated or reasoning-only text turn (no tool calls).
+
+        Never accepts clipped prose or reasoning-only exhaustion as a completed
+        answer; preserves visible partial prose marked incomplete and permits
+        bounded regeneration only when budget and context headroom allow.
+        """
+        partial = turn.content.strip()
+        if terminal == FINISH_REASONING_ONLY:
+            self.emit("reasoning_only", finish_reason=turn.finish_reason,
+                      terminal=terminal)
+        self.emit("truncated_turn", terminal=terminal,
+                  finish_reason=turn.finish_reason,
+                  aborted_calls=[], partial_chars=len(partial))
+        max_retries = (1 if terminal == FINISH_REPEATED_TOKEN
+                       else _MAX_TRUNCATION_RETRIES)
+        can_retry = (self.truncation_retries < max_retries
+                     and not self._lease_stop()
+                     and self._has_regeneration_headroom())
+        if can_retry:
+            self.truncation_retries += 1
+            self.no_progress += 1
+            if terminal == FINISH_REASONING_ONLY:
+                nudge = (
+                    "Your previous reply exhausted the output budget on "
+                    "reasoning with no visible output. Emit ONE concise tool "
+                    "call (or call `finish` with a brief summary) directly."
+                )
+            else:
+                nudge = (
+                    f"Your previous reply was truncated ({terminal}) before "
+                    "completing. Continue concisely from the last complete "
+                    "point, or call `finish` with a brief summary."
+                )
+            self._append({"turn": turn, "calls": [], "results": [],
+                          "content": partial, "nudge": nudge})
+            prog_stop = self._progress_stop()
+            if prog_stop:
+                self.result.incomplete = True
+                self.result.summary = _mark_incomplete_prose(partial, terminal)
+                self.result.error = (
+                    f"stopped: generation truncated ({terminal})")
+                return STOP_TRUNCATED
+            return ""
+        self.result.incomplete = True
+        self._append({"turn": turn, "calls": [], "results": [],
+                      "content": partial})
+        self.result.summary = _mark_incomplete_prose(partial, terminal)
+        self.result.error = f"stopped: generation truncated ({terminal})"
+        return STOP_TRUNCATED
+
     def _run_calls(self, turn: ModelTurn, calls: list[ToolCall]) -> str:
         res = self.result
         self.text_nudges = 0
+        self.envelope_nudges = 0
+        self.wrapper_nudges = 0
+        self.xml_nudges = 0
+        res.error = ""
         self.runner.turn = res.turns
         results: list[str | None] = [None] * len(calls)
         progressed = False
@@ -2728,7 +3197,13 @@ class _Loop:
                 res.summary = self._auto_summary()
         else:
             res.ok = False
-            if not res.error:
+            if stop == STOP_NO_PROGRESS:
+                res.error = (
+                    "stopped: max_no_progress_steps "
+                    f"({getattr(self.cfg, 'max_no_progress_steps', 0)}) "
+                    "turns in a row made no progress"
+                )
+            elif not res.error:
                 res.error = {
                     STOP_CALLS: "stopped: max_total_model_calls "
                                 f"({getattr(self.cfg, 'max_total_model_calls', 0)}) reached",
@@ -2741,13 +3216,15 @@ class _Loop:
                                  f"({getattr(self.cfg, 'max_task_completion_tokens', 0)}) "
                                  "reached",
                     STOP_CANCELLED: "cancelled",
+                    STOP_TRUNCATED: "stopped: generation truncated before completion",
                 }.get(stop, stop)
             if not res.summary:
                 res.summary = self._auto_summary()
         self.emit("finish", ok=res.ok, stop_reason=res.stop_reason,
                   summary=res.summary[:1000], changed_files=res.changed_files,
                   turns=res.turns, tool_calls=res.tool_calls,
-                  applied=ws.apply, error=res.error)
+                  applied=ws.apply, error=res.error,
+                  incomplete=res.incomplete, finish_reason=res.finish_reason)
         return res
 
     def _auto_summary(self) -> str:

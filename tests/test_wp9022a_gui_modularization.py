@@ -127,8 +127,12 @@ def test_styles_modularized_and_imported_cleanly_at_top_of_app_css():
 
 
 def test_sw_shell_precaches_all_views_and_styles_with_v2_cache():
+    from pedacito import __version__
+
     sw = _read(STATIC / "sw.js")
-    assert "const CACHE = 'pedacito-shell-v3';" in sw
+    assert f"const PED_VERSION = '{__version__}';" in sw
+    assert "const CACHE_PREFIX = 'pedacito-shell-';" in sw
+    assert "const CACHE = `${CACHE_PREFIX}${PED_VERSION}`;" in sw
     shell = re.search(r"const SHELL = \[(.*?)\];", sw, flags=re.S)
     assert shell, "SHELL array not found"
     entries = set(re.findall(r"'([^']+)'", shell.group(1)))

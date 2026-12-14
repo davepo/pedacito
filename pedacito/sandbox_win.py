@@ -336,8 +336,71 @@ def _env_block(env: dict[str, str]) -> bytes:
     return ("\0".join(items) + "\0\0").encode("utf-16-le")
 
 
-def _command_line(argv: list[str]) -> str:
-    return subprocess.list2cmdline([str(a) for a in argv])
+_CMD_META_CHARS = set("&|<>()^;=%!")
+
+
+def _is_batch_shim(exe: str) -> bool:
+    low = str(exe or "").strip().lower()
+    return low.endswith(".cmd") or low.endswith(".bat")
+
+
+def _comspec_executable(env: dict[str, str] | None = None) -> str:
+    amb_env = getattr(os, "environ", None)
+    for src in (env, amb_env):
+        if not src:
+            continue
+        for k, v in src.items():
+            if str(k).upper() == "COMSPEC" and str(v or "").strip():
+                return str(v).strip()
+    return "cmd.exe"
+
+
+def _reject_cmd_arg(arg: str) -> None:
+    """Fail closed on arguments `cmd.exe` cannot pass through `/d /s /c`
+    quoting without BatBadBut (CVE-2024-24576) command injection.
+
+    ``cmd.exe`` treats every ``"`` as a quote toggle (so ``list2cmdline``'s
+    ``\\"`` closes a quote instead of escaping it), always expands ``%VAR%``
+    inside double quotes, and raw CR/LF/NUL act as command separators or
+    truncation. None of those can be safely escaped on the command line, so
+    reject them outright rather than risk an injected command executing."""
+    if "\r" in arg or "\n" in arg or "\x00" in arg:
+        raise ValueError(
+            "cannot pass an argument containing CR/LF/NUL to cmd.exe "
+            "(command-injection guard)")
+    if '"' in arg:
+        raise ValueError(
+            "cannot safely pass an embedded double-quote in a .cmd/.bat "
+            "argument to cmd.exe (command-injection guard)")
+    if "%" in arg:
+        raise ValueError(
+            "cannot safely pass a '%' in a .cmd/.bat argument to cmd.exe "
+            "(%VAR% expansion would run injected text)")
+
+
+def _quote_cmd_arg(arg: str) -> str:
+    s = str(arg)
+    _reject_cmd_arg(s)
+    q = subprocess.list2cmdline([s])
+    if s and not q.startswith('"') and any(c in _CMD_META_CHARS for c in s):
+        return f'"{q}"'
+    return q
+
+
+def _command_line(argv: list[str], env: dict[str, str] | None = None) -> str:
+    items = [str(a) for a in argv]
+    if items and _is_batch_shim(items[0]):
+        comspec = subprocess.list2cmdline([_comspec_executable(env)])
+        inner = " ".join(_quote_cmd_arg(a) for a in items)
+        # /d disables AutoRun; /s forces cmd.exe's Rule 2 (strip only the first
+        # and last quote after /c); /v:off disables delayed `!VAR!` expansion so
+        # a `!` inside the quotes stays literal. Together they preserve paths
+        # with spaces and argument boundaries while closing the BatBadBut
+        # (CVE-2024-24576) breakout (`"`, `%`, CR/LF/NUL are rejected outright;
+        # the remaining metacharacters are kept inside double quotes where
+        # cmd.exe treats them literally).
+        return f'{comspec} /d /v:off /s /c "{inner}"'
+    return subprocess.list2cmdline(items)
 
 
 def _under(path: Path, parent: Path) -> bool:
@@ -1266,7 +1329,7 @@ def _spawn_child(argv, *, cwd: Path, env: dict[str, str],
         si.hStdError = wintypes.HANDLE(err_w)
         pi = PROCESS_INFORMATION()
 
-        cmdline = _command_line(argv)
+        cmdline = _command_line(argv, env=env)
         cmd_buf = ctypes.create_unicode_buffer(cmdline)
         env_block = _env_block(env)
         env_buf = ctypes.create_string_buffer(env_block)

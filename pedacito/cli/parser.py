@@ -354,6 +354,11 @@ def _add_spec_items(p, items, t, active_lang):
 _ROOT_VALUE_OPTS = frozenset({"--lang"})
 _ROOT_FLAGS = frozenset({"--safe-mode", "--attach-daemon"})
 _HELP_FLAGS = frozenset({"-h", "--help", "--version"})
+_CODEMOD_VALUE_OPTS = frozenset({
+    "--file", "--symbol", "--option", "--root",
+    "--config", "--profile", "--lang",
+})
+_CODEMOD_VALUE_EQ = tuple(opt + "=" for opt in _CODEMOD_VALUE_OPTS)
 
 
 def _command_position(argv: list[str]) -> int:
@@ -369,6 +374,53 @@ def _command_position(argv: list[str]) -> int:
             continue
         break
     return i
+
+
+def _reorder_codemod_argv(argv: list[str]) -> list[str]:
+    """Place ``codemod preview|apply`` positionals ahead of known options.
+
+    Python 3.11's argparse eagerly binds an optional positional
+    (``project``, ``nargs="?"``) to its default before intermixed options
+    (``--file``, ``--option``, ``--allow-write``), rejecting a trailing
+    ``PROJECT`` path as an unrecognized argument. Moving known options after
+    the positionals makes ``codemod preview|apply RECIPE --file F PROJECT``
+    parse identically across Python 3.11–3.14.
+    """
+    pos = _command_position(argv)
+    if pos >= len(argv) or argv[pos] != "codemod":
+        return argv
+    action_idx = pos + 1
+    while action_idx < len(argv):
+        tok = argv[action_idx]
+        if tok == "--lang":
+            action_idx += 2
+            continue
+        if tok.startswith("--lang="):
+            action_idx += 1
+            continue
+        break
+    if action_idx >= len(argv) or argv[action_idx] not in ("preview", "apply"):
+        return argv
+    tail = argv[action_idx + 1:]
+    positionals: list[str] = []
+    options: list[str] = []
+    j = 0
+    while j < len(tail):
+        tok = tail[j]
+        if tok == "--":
+            options.extend(tail[j:])
+            break
+        if tok in _CODEMOD_VALUE_OPTS and j + 1 < len(tail):
+            options.extend(tail[j:j + 2])
+            j += 2
+            continue
+        if tok.startswith(_CODEMOD_VALUE_EQ) or tok.startswith("-"):
+            options.append(tok)
+            j += 1
+            continue
+        positionals.append(tok)
+        j += 1
+    return argv[:action_idx + 1] + positionals + options
 
 
 def _default_subcommand() -> str:
@@ -494,6 +546,8 @@ class _PedacitoArgumentParser(argparse.ArgumentParser):
                 argv = argv + [_default_subcommand()]
             elif argv[pos] not in names and not argv[pos].startswith("-"):
                 pass                 # argparse reports the invalid choice
+            else:
+                argv = _reorder_codemod_argv(argv)
         return super().parse_args(argv, namespace)
 
 

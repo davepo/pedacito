@@ -72,7 +72,8 @@ def is_lean_profile(cfg) -> bool:
 
 def pack_for(cfg) -> str:
     """Prompt pack for this run: explicit setting, then the model card's
-    choice, then the tier."""
+    choice, then tight context-window scaling (<=4096 -> tiny, <8192 -> small),
+    then the tier."""
     explicit = (getattr(cfg, "prompt_pack", "") or "").strip().lower()
     if explicit in PACKS:
         return explicit
@@ -80,7 +81,16 @@ def pack_for(cfg) -> str:
     chosen = (card.get("choices") or {}).get("prompt_pack")
     if chosen in PACKS:
         return chosen
-    return _TIER_PACK.get(getattr(cfg, "active_tier", "") or "", "full")
+    tier_pack = _TIER_PACK.get(getattr(cfg, "active_tier", "") or "", "full")
+    try:
+        ctx = int(getattr(cfg, "context_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        ctx = 0
+    if 0 < ctx <= 4096:
+        return "tiny"
+    if 0 < ctx < 8192:
+        return "tiny" if tier_pack == "tiny" else "small"
+    return tier_pack
 
 
 # --------------------------------------------------------------------------
@@ -176,6 +186,20 @@ def project_rules_block(cfg=None, root=None) -> str:
     if not text:
         return ""
     limit = int(getattr(cfg, "max_rules_chars", 6000) or 0) if cfg else 6000
+    if cfg is not None and limit > 0:
+        try:
+            ctx = int(getattr(cfg, "context_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            ctx = 0
+        if 0 < ctx <= 8192:
+            # Scale default rules cap on tight 4k-8k windows so .pedacito/rules.md
+            # never consumes >~10-12% of a small local context window (WP-9105).
+            src = str((getattr(cfg, "sources", None) or {}).get(
+                "max_rules_chars", "default") or "default").strip().lower()
+            scaled = (max(400, int(ctx * 0.35)) if ctx <= 4096
+                      else max(800, int(ctx * 0.45)))
+            if src in ("", "default") or limit > ctx:
+                limit = min(limit, scaled)
     if limit > 0 and len(text) > limit:
         text = (text[:limit].rstrip()
                 + f"\n[... truncated; read {RULES_REL} for the rest]")

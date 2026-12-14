@@ -63,77 +63,51 @@ _PARKED_RATE_LIMITS_LOCK = threading.RLock()
 
 
 def cancel_parked_rate_limit(session_id: str) -> None:
-    """Drop a parked prompt and cancel its cooldown timer, if any."""
+    """Drop a parked prompt and clear its visible rate-limit countdown.
+
+    WP-9105 5C: the cooldown is NEVER replayed by re-running ``fn(job)``. This
+    hook only forgets the parked record (kept for callers that still invoke it
+    on Stop / session close) and clears the active countdown metadata so the
+    card disappears once the call is cancelled."""
     with _PARKED_RATE_LIMITS_LOCK:
         record = _PARKED_RATE_LIMITS.pop(str(session_id), None)
     if record and record.get("timer") is not None:
         record["timer"].cancel()
-
-
-def _arm_parked_rate_limit(session_id: str) -> None:
-    """Arm an opted-in, settled parked prompt exactly once."""
-    with _PARKED_RATE_LIMITS_LOCK:
-        record = _PARKED_RATE_LIMITS.get(str(session_id))
-        if record is None or not record["ready"] or record.get("timer") is not None:
-            return
-        state = record["state"]
-        with state.lock:
-            cfg = state.cfg
-            enabled = bool(getattr(cfg, "auto_resume_rate_limits", False))
-        if not enabled:
-            return
-        delay = max(0.0, record["reset_at"] - time.time())
-        timer = threading.Timer(
-            delay, _resume_parked_rate_limit,
-            args=(str(session_id), record))
-        timer.daemon = True
-        record["timer"] = timer
-        timer.start()
-
-
-def _resume_parked_rate_limit(session_id: str, record: dict) -> None:
-    """Claim and re-dispatch a due prompt only if its GUI session is unchanged."""
-    with _PARKED_RATE_LIMITS_LOCK:
-        if _PARKED_RATE_LIMITS.get(session_id) is not record:
-            return
-        _PARKED_RATE_LIMITS.pop(session_id, None)
-    state = record["state"]
-    if REGISTRY.get(session_id, create=False) is not state:
-        return
-    with state.lock:
-        cfg = state.cfg
-        job = state.job
-        valid = (
-            str(state.session_id) == session_id
-            and state.root == record["root"]
-            and bool(getattr(cfg, "auto_resume_rate_limits", False))
-            and not (job is not None and job.active)
-        )
-    if not valid:
-        return
-    resumed = spawn(record["kind"], record["title"], record["fn"],
-                    _target_state=state)
-    if resumed is not None:
-        state.bus.publish("rate_limit_resume", reset_at=record["reset_at"])
+    state = record.get("state") if record else None
+    if state is None:
+        try:
+            state = REGISTRY.get(session_id, create=False)
+        except Exception:
+            state = None
+    if state is not None:
+        clear = getattr(state, "clear_rate_limit", None)
+        if callable(clear):
+            try:
+                clear()
+            except Exception:
+                pass
 
 
 def set_auto_resume_rate_limits(target_state, enabled: bool) -> None:
-    """Update the active GUI config and arm/cancel its parked prompt."""
+    """Update the active GUI config (no top-level replay) and mirror the
+    opt-in into the live countdown metadata so the card's toggle stays honest
+    across a reload. The actual in-place wait lives in
+    ``LLMClient._execute_with_retry`` (5A); this surface never re-runs the
+    task."""
     with target_state.lock:
         cfg = target_state.cfg
         if cfg is not None:
             cfg.auto_resume_rate_limits = bool(enabled)
-        sid = str(getattr(target_state, "session_id", "") or "")
-    if enabled:
-        _arm_parked_rate_limit(sid)
-    else:
-        with _PARKED_RATE_LIMITS_LOCK:
-            record = _PARKED_RATE_LIMITS.get(sid)
-            timer = record.get("timer") if record else None
-            if record is not None:
-                record["timer"] = None
-        if timer is not None:
-            timer.cancel()
+        rl = target_state.rate_limit
+    if isinstance(rl, dict):
+        rl = dict(rl)
+        rl["auto_resume"] = bool(enabled)
+        setter = getattr(target_state, "set_rate_limit", None)
+        if callable(setter):
+            try:
+                setter(rl)
+            except Exception:
+                pass
 
 
 def _uninterruptible(fn, *args, **kwargs):
@@ -145,6 +119,20 @@ def _uninterruptible(fn, *args, **kwargs):
             continue
 
 
+def _owns_state(target_state, job: Job | None) -> bool:
+    """True while `job` still owns the single job slot on `target_state`.
+
+    A force-detached worker (job A) that finishes late must never release a
+    lock, restore shared client/agent/cfg state, fold telemetry, append a
+    phantom message or flush a thread that a newer job (B) owns. Every
+    late-callback side effect in the worker is gated on this identity check.
+    """
+    if target_state is None or job is None:
+        return False
+    with target_state.lock:
+        return getattr(target_state, "job", None) is job
+
+
 # --- running jobs -------------------------------------------------------------
 
 STALL_NOTE_AFTER_S = 45.0
@@ -152,7 +140,8 @@ _STALL_POLL_S = 5.0
 
 
 def _waiting_on_human(target_state) -> bool:
-    """True while a Permission or Review modal is open waiting for human input."""
+    """True while a Permission, Review or Question modal is open waiting for
+    human input."""
     if target_state is None:
         return False
     if getattr(target_state, "pending_permission", None) is not None:
@@ -160,6 +149,12 @@ def _waiting_on_human(target_state) -> bool:
     if getattr(target_state, "_perm_slots", None):
         return True
     if getattr(target_state, "pending_review", None) is not None:
+        return True
+    # An open QuestionCard parks the worker on `_answers` until the user picks
+    # an answer (or it times out). It is human-waiting, not a model stall.
+    if getattr(target_state, "question_mid", 0):
+        return True
+    if getattr(target_state, "_answers", None):
         return True
     rv = getattr(target_state, "review", None)
     if rv is not None and not getattr(rv, "outcome", ""):
@@ -173,6 +168,29 @@ def _waiting_on_human(target_state) -> bool:
         except Exception:
             pass
     return False
+
+
+# Job kinds that never wait on the model (they drive index/config/local work):
+# the stall watcher must stay silent for these instead of claiming the model is
+# hung. Phase values that mean the worker is running local tools/tests, not
+# waiting on a model reply.
+_NON_LLM_KINDS = frozenset({"project", "index", "check", "calibrate",
+                            "benchmark", "campaign"})
+_LOCAL_TOOL_PHASES = frozenset({"verify", "repair", "tests", "test"})
+
+
+def _is_llm_wait_phase(job: Job | None, target_state) -> bool:
+    """True when the active job is genuinely waiting on a model reply (the
+    only state where a stall message is honest). Non-LLM jobs and active
+    local tool/test execution never qualify."""
+    if job is None or not job.active:
+        return False
+    if job.kind not in RUN_KINDS or job.kind in _NON_LLM_KINDS:
+        return False
+    phase = str(getattr(target_state, "phase", "") or "").strip()
+    if phase in _LOCAL_TOOL_PHASES:
+        return False
+    return True
 
 
 def stall_status(job: Job | None, llm_call: dict | None, now: float) -> str:
@@ -202,8 +220,15 @@ _MANUAL_FORCE_CANCEL_S = 2.0
 
 def _watch_stall(job: Job, target_state) -> None:
     """Keep a silent job visible: publish `stall_status` into the session's
-    note (carried by /api/state) and the transcript while the job is quiet."""
+    note (carried by /api/state) and ONE in-place transcript row while the job
+    is quiet, strictly for LLM-waiting phases.
+
+    Non-LLM jobs (project/index/check/calibrate/benchmark) and active local
+    tool/test execution never show a "waiting on model" stall. The message is
+    updated in-place (`set_message`) instead of appending a new chat row and
+    flushing the thread to disk every 5 seconds."""
     noted = ""
+    stall_mid = 0
     was_waiting = False
     while job.active:
         done_ev = getattr(job, "done_event", None)
@@ -221,6 +246,7 @@ def _watch_stall(job: Job, target_state) -> None:
         try:
             now = time.time()
             publish_clear = False
+            text = None
             with target_state.lock:
                 if _waiting_on_human(target_state):
                     was_waiting = True
@@ -236,16 +262,30 @@ def _watch_stall(job: Job, target_state) -> None:
                         prev_reset = float(
                             getattr(job, "stall_reset_at", 0.0) or 0.0)
                         job.stall_reset_at = max(prev_reset, now)
-                    text = stall_status(
-                        job, dict(target_state.llm_call or {}), now)
-                    if text != noted:
-                        target_state.note = text
+                    if not _is_llm_wait_phase(job, target_state):
+                        # An index/calibrate/benchmark/tool/test phase: stay
+                        # silent, and drop any stale stall note.
+                        text = None
+                        if noted and target_state.note == noted:
+                            target_state.note = ""
+                            noted = ""
+                            publish_clear = True
+                    else:
+                        text = stall_status(
+                            job, dict(target_state.llm_call or {}), now)
+                        if text != noted:
+                            target_state.note = text
             if publish_clear:
                 target_state.bus.publish("status")
             if text is None or text == noted:
                 continue
             if text:
-                target_state.add_message("system", text, kind="stall")
+                if stall_mid:
+                    # One row, updated in place -- no 5s append + disk flush.
+                    target_state.set_message(stall_mid, text=text, kind="stall")
+                else:
+                    msg = target_state.add_message("system", text, kind="stall")
+                    stall_mid = int((msg or {}).get("id") or 0)
             target_state.bus.publish("status")
             noted = text
         except (OSError, ValueError, RuntimeError, AttributeError) as exc:
@@ -427,7 +467,6 @@ def spawn(kind: str, title: str, fn, *, echo=None,
 
     def worker():
         err = ""
-        parked_record = None
         # One run-scoped telemetry collector per job: every LLM call the job
         # makes folds into it (events.note_call), and the result cards read
         # the aggregate while the run is still open.
@@ -436,109 +475,134 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             try:
                 fn(job)
             except KeyboardInterrupt:
-                STATE.add_message(
-                    "system", "Stopped. Anything already written can be "
-                    "undone with Restore (project menu).", kind="cancelled")
+                job.terminal_status = "cancelled"
+                if _owns_state(target_state, job):
+                    target_state.add_message(
+                        "system", "Stopped. Anything already written can be "
+                        "undone with Restore (project menu).", kind="cancelled")
             except CancelledError:
                 # A streamed call aborted through its cancel_event (the clean
                 # path Stop uses); show the user-facing stop state instead of
                 # an opaque transport error.
                 job.stop_reason = job.stop_reason or "Stopped by user"
                 job.stream_phase = "stopped"
-                STATE.add_message(
-                    "system", "Stopped by user. Anything already written can "
-                    "be undone with Restore (project menu).",
-                    kind="cancelled")
+                job.terminal_status = "cancelled"
+                if _owns_state(target_state, job):
+                    target_state.add_message(
+                        "system", "Stopped by user. Anything already written can "
+                        "be undone with Restore (project menu).",
+                        kind="cancelled")
             except RateLimitPausedError as e:
                 err = str(e)
+                job.terminal_status = "blocked"
+                reset_at = e.reset_at or time.time() + e.retry_after_s
                 fields = {
                     "provider": e.provider,
                     "retry_after_s": e.retry_after_s,
-                    "reset_at": e.reset_at,
+                    "reset_at": reset_at,
                     "auto_resume": bool(getattr(run_cfg,
                                                 "auto_resume_rate_limits",
                                                 False)),
+                    "credential_id": str(getattr(e, "credential_id", "") or ""),
+                    "hard_quota": bool(getattr(e, "hard_quota", False)),
+                    "job_id": job.id,
                 }
-                reset_at = e.reset_at or time.time() + e.retry_after_s
-                with _PARKED_RATE_LIMITS_LOCK:
-                    parked_record = {
-                        "fn": fn, "kind": kind, "title": title,
-                        "session_id": sid, "reset_at": reset_at,
-                        "state": target_state, "root": root, "timer": None,
-                        "ready": False,
-                    }
-                    _PARKED_RATE_LIMITS[sid] = parked_record
+                # WP-9105 5C: NEVER replay fn(job) from the top. Authorized
+                # auto-resume already waits in-place inside
+                # LLMClient._execute_with_retry() (5A); reaching this handler
+                # means auto_resume is off / hard quota / budget exceeded, so
+                # the surface only parks: store the countdown metadata for
+                # /api/state & /api/snapshot (RateLimitCard survives reload /
+                # tab switch) and stop. No timer re-runs the task.
+                setter = getattr(target_state, "set_rate_limit", None)
+                if callable(setter):
+                    try:
+                        setter(fields)
+                    except (OSError, ValueError, RuntimeError, AttributeError):
+                        pass
                 reset_label = time.strftime("%H:%M:%S", time.localtime(reset_at))
-                STATE.add_message(
-                    "system",
-                    f"Rate limited by {e.provider or 'provider'}; task "
-                    f"paused until {reset_label}."
-                    + (" Auto-resume is enabled." if fields["auto_resume"]
-                       else " Enable auto-resume to continue automatically."),
-                    kind="rate_limit_pause")
-                try:
-                    target_state.bus.publish("rate_limit_pause", **fields)
-                except (OSError, ValueError, RuntimeError, AttributeError) as exc:
-                    logger.debug("Could not publish rate-limit pause event: %s", exc)
-                    pass
+                if _owns_state(target_state, job):
+                    target_state.add_message(
+                        "system",
+                        f"Rate limited by {e.provider or 'provider'}; task "
+                        f"paused until {reset_label}."
+                        + (" Auto-resume is enabled." if fields["auto_resume"]
+                           else " Enable auto-resume to continue automatically."),
+                        kind="rate_limit_pause")
+                    try:
+                        target_state.bus.publish("rate_limit_pause", **fields)
+                    except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+                        logger.debug("Could not publish rate-limit pause event: %s", exc)
+                        pass
             except (ConfigError, LLMError) as e:
                 err = str(e)
-                STATE.add_message("error", err)
-                record_turn_failure(error=err)
+                job.terminal_status = "failed"
+                if _owns_state(target_state, job):
+                    target_state.add_message("error", err)
+                    record_turn_failure(error=err)
             except SystemExit as e:
                 # index.build signals a fatal condition (e.g. the model cannot
                 # respond) with SystemExit. It is a BaseException, so without
                 # this handler it would kill the worker thread silently and
                 # leave the page stuck with no error shown.
                 err = str(e).strip() or "The job stopped before finishing."
-                STATE.add_message("error", err)
-                record_turn_failure(error=err)
+                job.terminal_status = "failed"
+                if _owns_state(target_state, job):
+                    target_state.add_message("error", err)
+                    record_turn_failure(error=err)
             except Exception as e:  # surface it in the UI, keep the server up
                 traceback.print_exc()
                 err = f"{type(e).__name__}: {e}"
-                STATE.add_message("error", err)
-                # E-03: keep a bounded stderr tail in the ledger so a follow-up
-                # question sees the actual exception, not just its class name.
-                stderr_tail = traceback.format_exc()
-                record_turn_failure(error=err, stderr=stderr_tail)
+                job.terminal_status = "failed"
+                if _owns_state(target_state, job):
+                    target_state.add_message("error", err)
+                    # E-03: keep a bounded stderr tail in the ledger so a
+                    # follow-up question sees the actual exception, not just
+                    # its class name.
+                    stderr_tail = traceback.format_exc()
+                    record_turn_failure(error=err, stderr=stderr_tail)
         except KeyboardInterrupt:
             pass            # a Stop that arrived after the job body finished
         finally:
             job.telemetry = _uninterruptible(events_mod.end_run)
+            # One canonical terminal outcome (W089): a nonzero Auto exit was
+            # already stored on `job.terminal_status` by run_auto; here the
+            # cancelled/error handlers above fill the rest, and end_job's
+            # fallback covers a plain clean return.
+            if not job.terminal_status:
+                job.terminal_status = (
+                    "cancelled" if job.cancelled else
+                    "failed" if err else "success")
             _uninterruptible(_notify_job, job, err, run_cfg,
                              Path(str(root or "")).name, sid)
             # H4: fold the per-job client's usage/cache telemetry back into the
             # session's shared client so /api/state reflects real calls, tokens,
-            # cost and a warm cache TTL the moment the run settles.
-            _uninterruptible(_merge_client_usage, STATE.client, job.client)
-            _uninterruptible(STATE.end_job, job, err)
-            if parked_record is not None:
-                with _PARKED_RATE_LIMITS_LOCK:
-                    if _PARKED_RATE_LIMITS.get(sid) is parked_record:
-                        parked_record["ready"] = True
-                _arm_parked_rate_limit(sid)
-            # Auto-fire the next queued prompt once this run settled cleanly.
-            # A user Stop/Cancel or job error leaves the queue intact: never
-            # auto-fire into a cancelled or failed run (the queued items stay
-            # for the user to edit, resume or clear).
-            if (not err and not job.cancel_event.is_set()
-                    and job.stream_phase != "stopped"):
-                nxt = target_state.pop_next_prompt()
-                if nxt is not None:
-                    spawned = _uninterruptible(
-                        _dispatch_queued_prompt, target_state, nxt)
-                    if spawned is None:
-                        # A concurrent spawn() claimed the slot in the brief
-                        # gap after end_job(): put the item back at the head
-                        # so it is never silently lost.
-                        with target_state.lock:
-                            target_state.prompt_queue.insert(0, nxt)
+            # cost and a warm cache TTL the moment the run settles. A detached
+            # worker must never fold stale telemetry into a newer job's client.
+            if _owns_state(target_state, job):
+                _uninterruptible(_merge_client_usage, STATE.client, job.client)
+                _uninterruptible(STATE.end_job, job, err)
+            # WP-9105 5C: clear the rate-limit countdown on any non-parked
+            # settle (resume / complete / cancel). A blocked run keeps it so
+            # the card stays visible for a manual re-run or an auto-resume
+            # toggle.
+            if job.terminal_status != "blocked":
+                clear = getattr(target_state, "clear_rate_limit", None)
+                if callable(clear):
+                    _uninterruptible(clear)
+            # Auto-fire the next queued prompt ONLY when this run settled as a
+            # clean success (WP-9103 item 7). A Stop (cancelled), a failed Auto,
+            # a blocked or a partial run never auto-drains: the queued items stay
+            # for the user to edit, resume or clear.
+            _uninterruptible(_drain_queue, target_state, job)
             # The run may have loaded/evicted models: let the topbar chip see
             # the post-run memory now, not at its next poll.
             _uninterruptible(_push_hardware)
             # the turn is over: the thread on disk must match what the user
-            # just saw, including anything the throttled saves held back
-            _uninterruptible(STATE.save_active_thread, force=True)
+            # just saw, including anything the throttled saves held back. A
+            # detached worker must not flush a newer turn's thread, either.
+            if _owns_state(target_state, job):
+                _uninterruptible(STATE.save_active_thread, force=True)
             _uninterruptible(run_bus.close)
 
     with session_ctx.use_session(run_ctx):
@@ -553,7 +617,9 @@ def spawn(kind: str, title: str, fn, *, echo=None,
 
 
 def _split_queued_attachments(raw_attachments: list) -> tuple[list[dict], list[dict]]:
-    """Separate queued text attachments from image attachments safely."""
+    """Separate queued text attachments from image attachments and validate all
+    images. Raises ``ValueError``/``OSError`` on an invalid image so dispatch can
+    surface a clear recoverable error instead of silently dropping it."""
     text_items: list[dict] = []
     raw_images: list[dict] = []
     for item in raw_attachments or []:
@@ -571,35 +637,156 @@ def _split_queued_attachments(raw_attachments: list) -> tuple[list[dict], list[d
             text_items.append(item)
     images: list[dict] = []
     if raw_images:
-        try:
-            from .. import imagegen as imagegen_mod
-            images = imagegen_mod.normalize_image_attachments(raw_images)
-            for norm, raw in zip(images, raw_images):
-                thumb = raw.get("thumb")
-                if isinstance(thumb, str) and thumb.startswith("data:image/"):
-                    norm["thumb"] = thumb[:40_000]
-        except Exception:
-            images = []
+        from .. import imagegen as imagegen_mod
+        images = imagegen_mod.normalize_image_attachments(raw_images)
+        for norm, raw in zip(images, raw_images):
+            thumb = raw.get("thumb")
+            if isinstance(thumb, str) and thumb.startswith("data:image/"):
+                norm["thumb"] = thumb[:40_000]
     return text_items, images
 
 
-def _dispatch_queued_prompt(target_state, nxt: dict) -> None:
+def queue_context_fingerprint(target_state) -> dict:
+    """The context a queued request is bound to at enqueue (WP-9103 item 7):
+    project root, session, thread and active profile. Compared at drain time so
+    a drifted target pauses instead of running against the wrong project/thread
+    or profile."""
+    with target_state.lock:
+        root = str(target_state.root) if target_state.root else ""
+        sid = str(getattr(target_state, "session_id", "") or "")
+        tid = str(getattr(target_state, "thread_id", "") or "")
+        req = str(getattr(target_state, "profile_request", "") or "")
+        cfg = target_state.cfg
+        active = str(getattr(cfg, "active_profile", "") or "") \
+            if cfg is not None else ""
+    return {"root": root, "session_id": sid, "thread_id": tid,
+            "profile": req or active}
+
+
+def _queue_drift_reason(target_state, nxt: dict) -> str:
+    """A human-readable reason the queued item must NOT run against the current
+    context, or "" when it still matches the enqueue-time fingerprint."""
+    ctx = nxt.get("context")
+    if not ctx:
+        # A legacy item (enqueued without a fingerprint) has no context to
+        # compare: leave it to fire, matching the pre-fingerprint behaviour.
+        return ""
+    if not isinstance(ctx, dict):
+        return ""
+    now = queue_context_fingerprint(target_state)
+    if ctx.get("session_id") and str(ctx.get("session_id")) != now["session_id"]:
+        return "the session changed since this prompt was queued"
+    if str(ctx.get("root") or "") != now["root"]:
+        return "the project changed since this prompt was queued"
+    if ctx.get("thread_id") and str(ctx.get("thread_id")) != now["thread_id"]:
+        return "the thread changed since this prompt was queued"
+    if str(ctx.get("profile") or "") != now["profile"]:
+        return "the active profile changed since this prompt was queued"
+    return ""
+
+
+def _pending_review_open(target_state) -> bool:
+    """True while a diff review is open and unsigned -- never auto-drain past it."""
+    if target_state is None:
+        return False
+    with target_state.lock:
+        rv = target_state.review
+        rq = getattr(target_state, "review_queue", None)
+    if rv is not None and not getattr(rv, "outcome", ""):
+        return True
+    if rq is not None:
+        pending_fn = getattr(rq, "pending_reviews", None)
+        if callable(pending_fn):
+            try:
+                if pending_fn():
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def _pause_queued(target_state, nxt: dict, reason: str) -> None:
+    """Retain the queued item visibly at the head and tell the user why."""
+    with target_state.lock:
+        target_state.prompt_queue.insert(0, nxt)
+    try:
+        target_state.add_message(
+            "system",
+            f"Queued prompt paused: {reason}. It stays in the queue and will "
+            "run once the context matches again.", kind="queue_paused")
+    except Exception:
+        pass
+    target_state._publish_queue()
+
+
+def _drop_queued_error(target_state, nxt: dict, detail: str) -> None:
+    """Consume a queued item that can never run, with a clear visible error."""
+    try:
+        target_state.add_message(
+            "error", f"A queued prompt could not run: {detail}")
+    except Exception:
+        pass
+    target_state._publish_queue()
+
+
+def _drain_queue(target_state, job: Job) -> None:
+    """Drain the next queued prompt iff `job` settled as a clean success.
+
+    The single canonical terminal outcome gates draining: only
+    ``terminal_status == "success"`` auto-fires the queue. A Stop (``cancelled``),
+    a failed Auto (``failed``), a rate-limit pause (``blocked``) or a ``partial``
+    run leaves the queue untouched. `_dispatch_queued_prompt` owns retention
+    (drift / pending-review pause and slot-contention re-insert), so a ``None``
+    result needs no re-insert here."""
+    if not _owns_state(target_state, job):
+        return
+    if job.terminal_status != "success":
+        return
+    nxt = target_state.pop_next_prompt()
+    if nxt is not None:
+        _dispatch_queued_prompt(target_state, nxt)
+
+
+def _dispatch_queued_prompt(target_state, nxt: dict):
     """Auto-fire one queued prompt on ``target_state`` after a clean settle.
 
-    Runs inside the just-finished worker's ``session_ctx.use_session(run_ctx)``
-    context, so ``STATE`` (and therefore ``spawn``) still resolve to this tab;
-    the runner itself re-binds a fresh context for the new job. The text is
-    the raw user intent (never redacted before it reaches the model); it was
-    redacted on every outbound copy while it sat in the queue.
-    """
-    raw_mode = str(nxt.get("mode") or "task").strip().lower() or "task"
+    The queued item is an immutable request (WP-9103 item 7): text, mode,
+    validated attachments, pins, creative flag, the complete option set and the
+    enqueue-time context fingerprint all ride one record. It dispatches with the
+    SAME routing, permission, outbound, review and budget checks as a direct
+    Send by rebuilding `opts` exactly as `routes.jobs._run_impl` does and calling
+    the same ``run_*`` functions.
+
+    Returns the spawned ``Job``, or ``None`` when the item was not dispatched
+    (paused for a changed context or an open diff review, re-queued after slot
+    contention, or consumed after an unrecoverable validation error). On ``None``
+    the item is already retained or consumed -- callers must not re-insert."""
+    drift = _queue_drift_reason(target_state, nxt)
+    if drift:
+        _pause_queued(target_state, nxt, drift)
+        return None
+    if _pending_review_open(target_state):
+        _pause_queued(target_state, nxt, "a diff review is pending")
+        return None
+
+    raw_mode = str(nxt.get("mode") or "").strip().lower()
     text = str(nxt.get("text") or "").strip()
     attachments_raw = list(nxt.get("attachments") or [])
     if not text and not attachments_raw:
-        return
+        _drop_queued_error(target_state, nxt, "the prompt is empty")
+        return None
+    try:
+        text_attachments, images = _split_queued_attachments(attachments_raw)
+    except (ValueError, OSError) as exc:
+        # Invalid image attachments are never dropped silently: surface a
+        # clear, recoverable error instead.
+        _drop_queued_error(target_state, nxt, str(exc))
+        return None
+
     pinned = list(nxt.get("pinned") or [])
     creative = bool(nxt.get("creative", False))
-    text_attachments, images = _split_queued_attachments(attachments_raw)
+    options = dict(nxt.get("options") or {})
+
     route_meta: dict = {}
     if raw_mode in ("auto-route", "plan"):
         from .. import intent_router
@@ -623,16 +810,25 @@ def _dispatch_queued_prompt(target_state, nxt: dict) -> None:
         if decision.resolved_route == "plan":
             route_meta["plan_only"] = True
     else:
-        mode = raw_mode
-    if mode not in ("task", "explain", "ask", "auto", "new"):
-        mode = "task"
-    fn = {"task": run_task, "explain": run_explain, "ask": run_explain,
-          "auto": run_auto, "new": run_new}[mode]
+        # ask/explain are read-only Q&A; unknown modes are refused, never
+        # silently coerced to task.
+        mode = {"ask": "explain", "explain": "explain"}.get(raw_mode, raw_mode)
+
+    fn_map = {"task": run_task, "explain": run_explain, "auto": run_auto}
+    if mode not in fn_map:
+        _drop_queued_error(target_state, nxt,
+                           f"unsupported queued mode {raw_mode!r}")
+        return None
+    fn = fn_map[mode]
+    kind = {"task": "task", "explain": "explain", "auto": "auto"}[mode]
     title = {"task": "running queued task", "explain": "answering queued prompt",
-             "ask": "answering queued prompt", "auto": "running queued auto",
-             "new": "creating project"}[mode]
-    kind = mode if mode in ("task", "explain", "auto", "new") else "task"
+             "auto": "running queued auto"}[mode]
+
+    # Rebuild opts exactly as a direct Send would (see routes.jobs._run_impl),
+    # carrying the complete stored options (plan_only, verification command,
+    # limits, creative, pins, validated attachments) through the same run_*.
     opts = {
+        **options,
         "text": text,
         "pinned": pinned,
         "attachments": text_attachments,
@@ -642,15 +838,23 @@ def _dispatch_queued_prompt(target_state, nxt: dict) -> None:
         **route_meta,
     }
     if mode == "auto":
-        opts.setdefault("plan_only", False)
-        opts["apply"] = not bool(opts["plan_only"])
-    return spawn(kind, title, lambda job: fn(job, opts),
-                 echo=lambda: echo_submission(kind, {
-                     "text": text,
-                     "pinned": pinned,
-                     "attachments": text_attachments,
-                     "images": images,
-                 }))
+        # NEVER default a queued Auto to apply when Plan only was requested.
+        opts["plan_only"] = auto_plan_only(opts)
+        opts["apply"] = not opts["plan_only"]
+
+    spawned = spawn(kind, title, lambda job: fn(job, opts),
+                    echo=lambda: echo_submission(kind, {
+                        "text": text,
+                        "pinned": pinned,
+                        "attachments": text_attachments,
+                        "images": images,
+                    }))
+    if spawned is None:
+        # A concurrent spawn() claimed the slot in the brief gap after
+        # end_job(): put the item back at the head so it is never lost.
+        with target_state.lock:
+            target_state.prompt_queue.insert(0, nxt)
+    return spawned
 
 
 def _route_fields(opts: dict) -> dict:
@@ -844,8 +1048,10 @@ def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
         return
     try:
         from .. import notify as notify_mod
+        status = str(getattr(job, "terminal_status", "") or "")
         event = ("budget" if "budget exceeded" in err
-                 else "failed" if err else "done")
+                 else "failed" if err or status in ("failed", "blocked", "partial")
+                 else "done")
         detail = err or job.title
         note = notify_mod.make_notification(
             event, detail, session_id=sid, project=project)
@@ -868,6 +1074,14 @@ def stop_job(force: bool = False) -> bool:
     with STATE.lock:
         job = STATE.job
         if job is None or not job.active:
+            # WP-9105 5C: a parked/blocked job is no longer active, but Stop
+            # must still clear the visible rate-limit countdown card.
+            clear = getattr(STATE, "clear_rate_limit", None)
+            if callable(clear):
+                try:
+                    clear()
+                except Exception:
+                    pass
             return False
         if job.cancelled:
             cancelled_at = float(getattr(job, "cancelled_at", 0.0) or 0.0)
@@ -974,7 +1188,22 @@ _TOOL_WATCH_KEYS = frozenset({
     "tool_calls", "tool", "tool_name", "action", "name",
     "arguments", "parameters", "args", "function",
 })
-_TOOL_XML_RE = re.compile(r"<tool_call\b[^>]*>.*?</tool_call>", re.DOTALL | re.IGNORECASE)
+_FENCED_TOOL_XML_RE = re.compile(
+    r"```(?:xml|tool|tool_call)?[ \t]*\r?\n\s*(?:"
+    r"<(?:[a-z0-9_-]+:)?tool_call\b[^>]*>.*?</(?:[a-z0-9_-]+:)?tool_call>"
+    r"|<(?:[a-z0-9_-]+:)?invoke\b[^>]*>.*?</(?:[a-z0-9_-]+:)?invoke>"
+    r"|<(?:[a-z0-9_-]+:)?function_calls\b[^>]*>.*?</(?:[a-z0-9_-]+:)?function_calls>"
+    r")\s*\r?\n```[ \t]*",
+    re.DOTALL | re.IGNORECASE,
+)
+_TOOL_XML_RE = re.compile(
+    r"<(?:[a-z0-9_-]+:)?tool_call\b[^>]*>.*?</(?:[a-z0-9_-]+:)?tool_call>"
+    r"|<(?:[a-z0-9_-]+:)?invoke\b[^>]*>.*?</(?:[a-z0-9_-]+:)?invoke>"
+    r"|<(?:[a-z0-9_-]+:)?function_calls\b[^>]*>.*?</(?:[a-z0-9_-]+:)?function_calls>"
+    r"|<(?:[a-z0-9_-]+:)?(?:tool_call|invoke)\b[^>]*/\s*>"
+    r"|<(?:[a-z0-9_-]+:)?(?:tool_call|invoke)\b[^>]*>\s*(?:<function\b|<parameter\b|\{).*$",
+    re.DOTALL | re.IGNORECASE,
+)
 _FIRST_JSON_KEY_RE = re.compile(r'^\{\s*"([^"\\]{1,40})"\s*:')
 
 
@@ -1056,7 +1285,8 @@ def strip_tool_protocol_json(text: str) -> str:
     """Remove raw protocol tool-call JSON / XML envelopes from assistant prose."""
     if not text:
         return ""
-    s = _TOOL_XML_RE.sub("", str(text))
+    s = _FENCED_TOOL_XML_RE.sub("", str(text))
+    s = _TOOL_XML_RE.sub("", s)
     out: list[str] = []
     i = 0
     n = len(s)
@@ -1106,6 +1336,11 @@ class _Feed:
     def _emit_clean(self, text: str) -> None:
         if not text:
             return
+        # WP-9103 3A-B2: a force-detached streaming worker that wakes up after
+        # a newer job claimed the slot must not append to the newer job's
+        # transcript or terminal.
+        if not _owns_state(STATE, self.job):
+            return
         site = getattr(self.client, "site", "") or "answer"
         if not self.stream_mid or site != self.stream_site:
             msg = STATE.add_message("stream", "", site=site, job=self.job.id)
@@ -1115,9 +1350,17 @@ class _Feed:
 
     def _drain(self, *, final: bool = False) -> None:
         while self._buf:
+            low_buf = self._buf.lower()
             idx_brace = self._buf.find("{")
             idx_fence = self._buf.find("```")
-            idx_xml = self._buf.lower().find("<tool_call")
+            idx_xml = min(
+                (i for i in (
+                    low_buf.find("<tool_call"),
+                    low_buf.find("<invoke"),
+                    low_buf.find("<function_calls"),
+                ) if i >= 0),
+                default=-1,
+            )
             candidates = [i for i in (idx_brace, idx_fence, idx_xml) if i >= 0]
             if not candidates:
                 self._emit_clean(self._buf)
@@ -1127,15 +1370,24 @@ class _Feed:
             if pos > 0:
                 self._emit_clean(self._buf[:pos])
                 self._buf = self._buf[pos:]
-            # Now self._buf starts with '{', '```', or '<tool_call'.
-            if self._buf.lower().startswith("<tool_call"):
-                end_xml = self._buf.lower().find("</tool_call>")
+                low_buf = self._buf.lower()
+            # Now self._buf starts with '{', '```', or an XML tool tag.
+            xml_close = None
+            if low_buf.startswith("<tool_call"):
+                xml_close = "</tool_call>"
+            elif low_buf.startswith("<invoke"):
+                xml_close = "</invoke>"
+            elif low_buf.startswith("<function_calls"):
+                xml_close = "</function_calls>"
+            if xml_close is not None:
+                end_xml = low_buf.find(xml_close)
                 if end_xml != -1:
-                    self._buf = self._buf[end_xml + len("</tool_call>"):].lstrip("\r\n")
+                    self._buf = self._buf[end_xml + len(xml_close):].lstrip("\r\n")
                     continue
                 if not final and len(self._buf) < self._MAX_BUF:
                     return
-                self._emit_clean(self._buf)
+                cleaned = _TOOL_XML_RE.sub("", self._buf)
+                self._emit_clean(cleaned)
                 self._buf = ""
                 return
             if self._buf.startswith("```"):
@@ -1333,6 +1585,38 @@ class _Feed:
                           f"{f.get('loaded', '?')} ({f.get('elapsed_s', 0)}s)")
         elif kind == "call":
             STATE.bus.publish("usage", usage=STATE.usage_snapshot())
+        elif kind == "rate_limit_resume":
+            # WP-9105 5C: the in-place cooldown finished and the call resumed;
+            # clear the card immediately (not only when the whole job ends).
+            clear = getattr(STATE, "clear_rate_limit", None)
+            if callable(clear):
+                try:
+                    clear()
+                except Exception:
+                    pass
+            STATE.bus.publish("rate_limit_resume")
+        elif kind == "rate_limit":
+            # Live in-place cooldown (5A): mirror the countdown into STATE so
+            # /api/state & /api/snapshot carry the same card a reload would
+            # rebuild, and forward the typed event to the page for the live
+            # tick. `phase == "waiting"` events arrive once per 0.25s slice.
+            fields = {
+                "provider": str(f.get("provider") or ""),
+                "reset_at": float(f.get("reset_at") or 0.0),
+                "retry_after_s": float(f.get("retry_after_s") or 0.0),
+                "auto_resume": bool(
+                    getattr(STATE.cfg, "auto_resume_rate_limits", False)),
+                "job_id": self.job.id,
+                "credential_id": str(f.get("credential_id") or ""),
+                "hard_quota": bool(f.get("hard_quota")),
+            }
+            setter = getattr(STATE, "set_rate_limit", None)
+            if callable(setter):
+                try:
+                    setter(fields)
+                except Exception:
+                    pass
+            STATE.bus.publish("rate_limit", **fields)
         elif kind == "complex_auto":
             self.activity(str(f.get("text") or
                               "Auto-enabled Complex scaffolding."))
@@ -1351,8 +1635,16 @@ class _Feed:
 
 
 @contextmanager
-def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
-    """Attach the page to a client/config for the length of one job."""
+def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
+            target_state=None):
+    """Attach the page to a client/config for the length of one job.
+
+    `target_state` is the `State` this job was spawned on (defaults to the
+    current `STATE`). It gates the teardown so a force-detached worker that
+    unwinds after a newer job claimed the slot never releases the newer job's
+    workspace lock nor restores the shared client/agent/cfg it no longer owns.
+    """
+    target_state = target_state if target_state is not None else STATE
     cfg, client, root = p.cfg, p.client, p.root
     if cfg is not None and cfg is STATE.cfg:
         cfg = session_ctx.clone_config(cfg)
@@ -1445,8 +1737,10 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
     try:
         if lock:
             try:
-                workspace.acquire_lock(root)
+                owner = workspace.acquire_lock(root, return_owner=True)
                 held = True
+                job.lock_owner = owner
+                job.lock_root = root
             except workspace.ProjectBusy as e:
                 raise ConfigError(str(e)) from e
         yield feed
@@ -1493,12 +1787,25 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
                 else:
                     cfg.__dict__[k] = v
 
-        _uninterruptible(_restore_session)
+        owns = _owns_state(target_state, job)
+        if owns:
+            _uninterruptible(_restore_session)
         # WP-8102 (F11): release the per-job client's transport session so a
         # long-lived GUI never leaks socket pools. Never touches STATE.client.
         _uninterruptible(_close_client, client)
+        # A detached worker (job A) must never release a lock owned by a newer
+        # job (B) running on the same root. Atomically pop THIS job's exact
+        # `LockOwner` token: either this worker releases it here, or
+        # `force_end_cancelled_job()` already did on the HTTP thread -- never
+        # both, and never Job B's distinct token.
         if held:
-            _uninterruptible(workspace.release_lock, root)
+            with target_state.lock:
+                owner = job.lock_owner
+                lock_root = job.lock_root
+                job.lock_owner = None
+                job.lock_root = None
+            if owner is not None and lock_root is not None:
+                _uninterruptible(workspace.release_lock, lock_root, owner=owner)
 
 
 _MISSING = object()
@@ -1607,7 +1914,9 @@ def _push_hardware() -> None:
 
 
 def _evict_other_servers(cfg) -> None:
-    """Unload models resident on OTHER local servers before a run.
+    """Unload models resident on OTHER local servers before a run, and evict
+    conflicting residents on the SAME Lemonade server (an image model left
+    holding VRAM when an LLM is about to load, or vice versa).
 
     The handshake is a no-op with one server, with `auto_evict_servers` off,
     or when every other server is asleep. It runs in the job's worker thread,
@@ -1616,6 +1925,10 @@ def _evict_other_servers(cfg) -> None:
         from .. import servers
         result = servers.evict_other_local_servers(
             getattr(cfg, "active_profile", "") or cfg.base_url, cfg)
+        # A multi-model Lemonade server may hold an image model resident from a
+        # previous probe; evict it before this run loads a different model.
+        servers.evict_conflicting_same_server_models(
+            cfg.base_url, cfg.model, cfg)
         # The freed VRAM/RAM must reach the topbar chip right away.
         _push_hardware()
     except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
@@ -1660,8 +1973,10 @@ def _ensure_index(job: Job) -> None:
 
 
 def _prose(reply: str) -> str:
-    """The model's reply without its search/replace blocks or tool JSON."""
+    """The model's reply without its search/replace blocks or tool JSON/XML."""
     text = _EDIT_BLOCK_RE.sub("", reply or "")
+    text = _FENCED_TOOL_XML_RE.sub("", text)
+    text = _TOOL_XML_RE.sub("", text)
     text = strip_tool_protocol_json(text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
@@ -1708,37 +2023,172 @@ def _extract_images(opts: dict) -> list[dict]:
     return imagegen_mod.normalize_image_attachments(raw)
 
 
-def compose(text: str, attachments: list | None) -> str:
-    """The typed text plus any attached text files, capped to a sane size."""
-    parts = [(text or "").strip()]
+def inspect_text_attachments(text: str, attachments: list | None, *,
+                             max_chars: int = MAX_TEXT_CHARS) -> dict:
+    """Measure combined prompt + text attachments before sending (P2).
+
+    Returns exact char/line counts, whether clipping would occur, the exact
+    retained range (`retained_chars`, `retained_lines`), and per-attachment
+    clipping status so callers never silently clip oversized inputs.
+    """
+    typed = (text or "").strip()
+    parts: list[tuple[str, str]] = []
+    if typed:
+        parts.append(("(prompt)", typed))
     for a in attachments or []:
-        if _is_image_item(a):
+        if not isinstance(a, dict) or _is_image_item(a):
             continue
         name = str(a.get("name") or "attachment")
         body = str(a.get("text") or "").strip()
         if body:
-            parts.append(f"--- attached file: {name} ---\n{body}")
-    out = "\n\n".join(p for p in parts if p)
-    if len(out) > MAX_TEXT_CHARS:
-        STATE.add_message("system", f"Input truncated from {len(out):,} to "
-                          f"{MAX_TEXT_CHARS:,} characters.")
-        out = out[:MAX_TEXT_CHARS]
-    return out
+            parts.append((name, f"--- attached file: {name} ---\n{body}"))
+    combined = "\n\n".join(body for _name, body in parts)
+    total_chars = len(combined)
+    total_lines = combined.count("\n") + 1 if combined else 0
+    exceeds = total_chars > max_chars
+
+    clipped_files: list[dict] = []
+    cursor = 0
+    for idx_part, (name, body) in enumerate(parts):
+        if idx_part > 0:
+            cursor += 2  # "\n\n"
+        start = cursor
+        end = start + len(body)
+        cursor = end
+        if name == "(prompt)":
+            continue
+        kept_end = min(end, max_chars)
+        kept = max(0, kept_end - start)
+        if kept < len(body):
+            clipped_files.append({
+                "name": name,
+                "total_chars": len(body),
+                "retained_chars": kept,
+                "omitted_chars": len(body) - kept,
+                "omitted_completely": kept == 0,
+            })
+
+    retained_prefix = combined[:max_chars] if exceeds else combined
+    return {
+        "combined": combined,
+        "total_chars": total_chars,
+        "total_lines": total_lines,
+        "max_chars": max_chars,
+        "exceeds": exceeds,
+        "retained_chars": len(retained_prefix),
+        "retained_lines": (retained_prefix.count("\n") + 1
+                           if retained_prefix else 0),
+        "omitted_chars": max(0, total_chars - len(retained_prefix)),
+        "omitted_lines": max(
+            0, total_lines - (retained_prefix.count("\n") + 1
+                              if retained_prefix else 0)),
+        "clipped_files": clipped_files,
+    }
+
+
+def compose(text: str, attachments: list | None, *,
+            allow_truncate: bool = False,
+            max_chars: int = MAX_TEXT_CHARS) -> str:
+    """The typed text plus any attached text files, with P2 size honesty.
+
+    Never silently clips oversized attachments after submission: when combined
+    text exceeds `max_chars`, raises `ConfigError` disclosing the exact
+    retained range and affected files unless `allow_truncate=True` was
+    explicitly confirmed. When truncation is explicitly confirmed, appends an
+    unmistakable retained-range disclosure to the prompt so the model never
+    computes whole-dataset answers from a clipped prefix.
+    """
+    info = inspect_text_attachments(text, attachments, max_chars=max_chars)
+    out = info["combined"]
+    if not info["exceeds"]:
+        return out
+
+    affected = ", ".join(f["name"] for f in info["clipped_files"]) or "input"
+    if not allow_truncate:
+        raise ConfigError(
+            f"Combined text/attachments ({info['total_chars']:,} chars, "
+            f"{info['total_lines']:,} lines) exceed the {max_chars:,}-character "
+            f"inline limit (affected: {affected}). Only chars 1-"
+            f"{info['retained_chars']:,} (lines 1-{info['retained_lines']:,} "
+            f"of {info['total_lines']:,}) would be retained, omitting "
+            f"{info['omitted_chars']:,} chars. Refusing silent truncation so "
+            "whole-file/whole-dataset conclusions are never computed from a "
+            "clipped prefix: narrow the input, reference the full local file "
+            "on disk for exact analysis, or explicitly confirm truncation "
+            "(allow_truncate=True)."
+        )
+
+    # Explicitly confirmed lossy send: cut on a clean line boundary and append
+    # an explicit retained-range banner visible to both user and model.
+    banner_reserve = 260
+    keep_limit = max(200, max_chars - banner_reserve)
+    clipped = out[:keep_limit]
+    nl = clipped.rfind("\n")
+    if nl > keep_limit // 2:
+        clipped = clipped[:nl]
+    kept_chars = len(clipped)
+    kept_lines = clipped.count("\n") + 1 if clipped else 0
+    omitted_chars = max(0, info["total_chars"] - kept_chars)
+    omitted_lines = max(0, info["total_lines"] - kept_lines)
+    notice = (
+        f"[ATTACHMENT TRUNCATED: kept chars 1-{kept_chars:,} "
+        f"(lines 1-{kept_lines:,} of {info['total_lines']:,}; omitted "
+        f"{omitted_chars:,} chars / {omitted_lines:,} lines; affected: "
+        f"{affected}). Do NOT treat this prefix as the complete file or "
+        "compute whole-dataset totals from it.]"
+    )
+    STATE.add_message("system", notice)
+    return clipped + "\n\n" + notice
 
 
 def _echo_user(mode: str, text: str, attachments: list | None,
-               opts: dict | None = None, images: list | None = None) -> None:
+               opts: dict | None = None, images: list | None = None,
+               job: Job | None = None) -> str:
+    """Record the user prompt once and return its canonical turn ID (LH1)."""
+    from .. import conversation_ctx as conv_ctx_mod
+
     if opts is not None and opts.get("_echoed"):
-        return                      # already recorded synchronously by spawn
+        explicit = conv_ctx_mod.normalize_turn_id(opts.get("turn_id"))
+        if explicit:
+            return explicit
+        if job is not None:
+            jid = conv_ctx_mod.normalize_turn_id(
+                getattr(job, "submission_turn_id", ""))
+            if jid:
+                return jid
+        last_echoed = conv_ctx_mod.normalize_turn_id(
+            getattr(STATE, "_last_echoed_turn_id", ""))
+        if last_echoed:
+            return last_echoed
+        # Fallback when a caller manually added the user row and set _echoed.
+        snap = STATE.messages_snapshot()
+        for m in reversed(snap):
+            if str(m.get("role") or "") == "user":
+                return conv_ctx_mod.normalize_turn_id(
+                    m.get("turn_id") or m.get("id"))
+        return ""
     # E-08: persist the FULL prompt text (the UI collapses long messages
     # visually); truncation here used to destroy prompt history for replay.
     shown = text
     combined = list(attachments or ()) + list(images or ())
-    STATE.add_message("user", shown, mode=mode, attachments=[
+    msg = STATE.add_message("user", shown, mode=mode, attachments=[
         _attachment_summary(a) for a in combined if isinstance(a, dict)])
+    turn_id = conv_ctx_mod.normalize_turn_id(
+        msg.get("turn_id") or msg.get("id") if isinstance(msg, dict) else "")
+    try:
+        STATE._last_echoed_turn_id = turn_id
+    except (AttributeError, TypeError):
+        pass
+    active_job = job if job is not None else getattr(STATE, "job", None)
+    if active_job is not None and turn_id:
+        try:
+            active_job.submission_turn_id = turn_id
+        except (AttributeError, TypeError):
+            pass
+    return turn_id
 
 
-def echo_submission(mode: str, body: dict) -> None:
+def echo_submission(mode: str, body: dict) -> str:
     """Record the submitted prompt before the worker thread starts.
 
     The job functions also call `_echo_user`, but they see the `_echoed`
@@ -1750,10 +2200,10 @@ def echo_submission(mode: str, body: dict) -> None:
     plan_file = str(body.get("plan_file") or "").strip()
     if not text.strip() and not attachments and not images and not (
             mode == "auto" and plan_file):
-        return
+        return ""
     shown = text or (f"plan: {plan_file}" if mode == "auto" and plan_file
                      else "")
-    _echo_user(mode, shown, attachments, images=images)
+    return _echo_user(mode, shown, attachments, images=images)
 
 
 # --- project ------------------------------------------------------------------
@@ -1796,10 +2246,17 @@ def open_project(path: str, profile: str, announce: bool = True,
     # Only when the caller passed no explicit profile, and only when the saved
     # name still exists in the project's config -- never silently switching a
     # local session to a hosted profile the thread did not explicitly choose.
+    from . import core as core_mod
     requested = str(profile or "").strip()
     restored = ""
+    preloaded_records = None
     if not requested:
-        candidate = saved_thread_profile(p)
+        if saved_thread_profile is core_mod.saved_thread_profile:
+            preloaded_records = core_mod.load_thread_records(p)
+            candidate = (str(preloaded_records[0].get("profile") or "")
+                         if preloaded_records else "")
+        else:
+            candidate = saved_thread_profile(p)
         if candidate:
             try:
                 probe = cli_mod._config(args_for(str(p), candidate))
@@ -1811,8 +2268,35 @@ def open_project(path: str, profile: str, announce: bool = True,
     args = args_for(str(p), active_profile)
     cfg = cli_mod._config(args)
     root = cli_mod._root(args)
-    STATE.set_root(root)            # adopt + auto-detect any existing index
+    with STATE.lock:
+        active_job = job if job is not None else (
+            STATE.job if STATE.job is not None and STATE.job.active else None)
+    # WP-9103 3A-B2: propagate the job's Stop token BEFORE `_refresh` so a
+    # force-detached open can abort mid-refresh instead of overwriting later.
+    if active_job is not None:
+        cfg._cancel_event = active_job.cancel_event
+    if (preloaded_records is not None
+            and core_mod.threads_dir(p).resolve() == core_mod.threads_dir(root).resolve()):
+        STATE.set_root(root, thread_records=preloaded_records)
+    else:
+        STATE.set_root(root)            # adopt + auto-detect any existing index
     workspace.ensure(root, cfg.manage_gitignore, cfg.create_ignore_file)
+
+    # WP-9101: auto-migrate a legacy JSON-era index or outdated
+    # sessions/calibration state on open (idempotent, fast no-op when already
+    # current). Best-effort: a migration failure must never abort opening.
+    migration_note = ""
+    try:
+        from .. import migrations as migrations_mod
+        res = migrations_mod.detect_and_migrate_workspace(
+            root, cfg, refresh_index=False)
+        if getattr(res, "changed", False):
+            backups = [str(b) for b in (getattr(res, "backups", None) or []) if b]
+            suffix = (f" (backup: {', '.join(backups)})" if backups else "")
+            migration_note = ("Upgraded a legacy project index/state to the "
+                              f"current format safely{suffix}.")
+    except Exception as exc:
+        logger.warning("Workspace migration skipped on open (%s): %s", root, exc)
 
     idx = index_mod.Index.load(root)
     if idx is not None:
@@ -1820,38 +2304,42 @@ def open_project(path: str, profile: str, announce: bool = True,
 
     client = LLMClient(cfg)
     with STATE.lock:
-        active_job = job if job is not None else (
-            STATE.job if STATE.job is not None and STATE.job.active else None)
         if active_job is not None:
             active_job.client = client
             if hasattr(client, "cancel_event"):
                 client.cancel_event = active_job.cancel_event
     agent = Agent(idx, client, cfg) if idx is not None else None
 
-    with STATE.lock:
-        STATE.args, STATE.cfg = args, cfg
-        STATE.client, STATE.idx, STATE.agent = client, idx, agent
-        STATE.profile_request = active_profile or ""
-        STATE.thinking_override = None
-        STATE.index_gen += 1
-        STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
-        STATE.review = None
-        STATE.plan_path = None
-        STATE.last_auto = {}
-        STATE.last_resolved_route = ""
-        # A project that opts out of update checks must not keep showing the
-        # startup check's banner (pedacito.update).
-        if not update_mod.updates_enabled(cfg):
-            STATE.update = None
-    STATE.apply_index(idx)
-    _sync_index_watcher(idx, cfg)
-    remember_recent(str(root))
+    # WP-9103 3A-B2: a force-detached open_project() worker (job A) that wakes
+    # up after a newer job (B) claimed the slot must never overwrite B's
+    # cfg/client/idx/agent/review or append a phantom "Opened ..." message.
+    owns = _owns_state(STATE, active_job) if active_job is not None else True
+    if owns:
+        with STATE.lock:
+            STATE.args, STATE.cfg = args, cfg
+            STATE.client, STATE.idx, STATE.agent = client, idx, agent
+            STATE.profile_request = active_profile or ""
+            STATE.thinking_override = None
+            STATE.index_gen += 1
+            STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
+            STATE.review = None
+            STATE.plan_path = None
+            STATE.last_auto = {}
+            STATE.last_resolved_route = ""
+            # A project that opts out of update checks must not keep showing the
+            # startup check's banner (pedacito.update).
+            if not update_mod.updates_enabled(cfg):
+                STATE.update = None
+        STATE.apply_index(idx)
+        _sync_index_watcher(idx, cfg)
+        remember_recent(str(root))
     if active_job is not None and active_job.cancel_event.is_set():
         raise CancelledError("Stopped by user")
-    _probe_server(client, cfg)
+    if owns:
+        _probe_server(client, cfg)
     if active_job is not None and active_job.cancel_event.is_set():
         raise CancelledError("Stopped by user")
-    if announce:
+    if announce and owns:
         bits = [f"model {cfg.model}"]
         if cfg.active_profile:
             bits.insert(0, f"profile {cfg.active_profile}")
@@ -1860,6 +2348,163 @@ def open_project(path: str, profile: str, announce: bool = True,
         STATE.add_message("system", f"Opened {root} \u2014 {', '.join(bits)}; "
                           f"{state}.", kind="opened",
                           needs_index=idx is None)
+        if migration_note:
+            STATE.add_message("system", migration_note, kind="system")
+
+
+def _client_identity(cfg) -> tuple:
+    """Fields that determine whether an existing LLMClient instance can be reused
+    after an in-place config reload."""
+    if cfg is None:
+        return ()
+    return (
+        str(getattr(cfg, "model", "") or ""),
+        str(getattr(cfg, "base_url", "") or ""),
+        str(getattr(cfg, "provider", "") or ""),
+        str(getattr(cfg, "api_key", "") or ""),
+        str(getattr(cfg, "api_key_env", "") or ""),
+        str(getattr(cfg, "api_key_keyring", "") or ""),
+        str(getattr(cfg, "api_key_ref", "") or ""),
+    )
+
+
+def reload_config_in_place(
+    profile: str | None = None,
+    *,
+    preserve_profile_request: bool = True,
+) -> dict:
+    """Reload ``STATE.cfg`` in place without spawning a ``"project"`` job,
+    without refreshing the index, and without wiping ``STATE.review`` or
+    ``STATE.plan_path``.
+
+    ``STATE.client`` is swapped ONLY when the model, endpoint, or credential
+    identity actually changed; otherwise the existing client is retained with
+    its ``cfg`` updated.
+    """
+    from .. import config as config_mod
+
+    with STATE.lock:
+        root = STATE.root
+        old_cfg = STATE.cfg
+        old_client = STATE.client
+        old_agent = STATE.agent
+        old_idx = STATE._idx if hasattr(STATE, "_idx") else STATE.idx
+        old_req = STATE.profile_request
+        override = STATE.thinking_override
+        STATE._user_cfg_stamp = None
+        STATE._user_raw_prefs = None
+        STATE._global_cfg_stamp = None
+        STATE._global_cfg = None
+        STATE._user_cfg = None
+
+    target_profile = (
+        old_req if (profile is None and preserve_profile_request)
+        else str(profile or "").strip()
+    )
+
+    if root is None:
+        if old_cfg is not None or not preserve_profile_request:
+            try:
+                new_cfg = config_mod.load(
+                    root=None,
+                    profile=target_profile or None,
+                    require_hardware=False,
+                    warn_budgets=False,
+                    upgrade_user_config=False,
+                )
+            except ConfigError:
+                new_cfg = None
+            if new_cfg is not None:
+                if override is not None:
+                    apply_thinking_override(new_cfg, override)
+                need_swap = (
+                    old_client is not None
+                    and _client_identity(old_cfg) != _client_identity(new_cfg)
+                )
+                new_client = LLMClient(new_cfg) if need_swap else old_client
+                if not need_swap and old_client is not None:
+                    old_client.cfg = new_cfg
+                with STATE.lock:
+                    if STATE.root is None:
+                        STATE.cfg = new_cfg
+                        STATE.client = new_client
+                        if need_swap:
+                            STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
+                        if not preserve_profile_request:
+                            STATE.profile_request = target_profile
+            elif not preserve_profile_request:
+                with STATE.lock:
+                    if STATE.root is None:
+                        STATE.cfg = None
+                        STATE.client = None
+                        STATE.agent = None
+                        STATE.profile_request = target_profile
+                        STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
+        return {"reloaded": False}
+
+    used_profile = target_profile
+    args = args_for(str(root), used_profile)
+    try:
+        new_cfg = config_mod.load(
+            root=root,
+            profile=used_profile or None,
+            require_hardware=False,
+            warn_budgets=False,
+            upgrade_user_config=False,
+        )
+    except ConfigError:
+        if used_profile:
+            used_profile = ""
+            args = args_for(str(root), "")
+            try:
+                new_cfg = config_mod.load(
+                    root=root,
+                    profile=None,
+                    require_hardware=False,
+                    warn_budgets=False,
+                    upgrade_user_config=False,
+                )
+            except ConfigError:
+                return {"reloaded": False, "reload_pending": False}
+        else:
+            return {"reloaded": False, "reload_pending": False}
+
+    if override is not None:
+        apply_thinking_override(new_cfg, override)
+
+    need_swap = (
+        old_client is None
+        or _client_identity(old_cfg) != _client_identity(new_cfg)
+    )
+    if need_swap:
+        new_client = LLMClient(new_cfg)
+        new_agent = Agent(old_idx, new_client, new_cfg) if old_idx is not None else None
+    else:
+        new_client = old_client
+        if new_client is not None:
+            new_client.cfg = new_cfg
+        if old_agent is not None:
+            new_agent = old_agent
+            new_agent.cfg = new_cfg
+        else:
+            new_agent = Agent(old_idx, new_client, new_cfg) if old_idx is not None else None
+
+    with STATE.lock:
+        STATE.args = args
+        STATE.cfg = new_cfg
+        STATE.client = new_client
+        STATE.agent = new_agent
+        if preserve_profile_request:
+            STATE.profile_request = used_profile
+        else:
+            STATE.profile_request = used_profile
+        if need_swap:
+            STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
+    try:
+        STATE.bus.publish("status", profile=new_cfg.active_profile, model=new_cfg.model)
+    except Exception:
+        pass
+    return {"reloaded": True, "reload_pending": False}
 
 
 def switch_profile(profile: str) -> dict:
@@ -1899,6 +2544,7 @@ def switch_profile(profile: str) -> dict:
     return {"ok": True, "profile": cfg.active_profile, "model": cfg.model,
             "profiles": sorted(cfg.profiles or {}),
             "auto_route_specialties": bool(cfg.auto_route_specialties),
+            "allow_subagents": bool(getattr(cfg, "allow_subagents", False)),
             **thinking_status_fields(cfg)}
 
 
@@ -1977,9 +2623,16 @@ def _probe_server(client, cfg) -> None:
                               "not in its list")
 
 
-def check_model(job: Job) -> None:
-    """Server reachable and the model actually generates (loads it), like
-    `pedacito config --check`."""
+def check_model(job: Job):
+    """LH6: Truthful model readiness check for the GUI model chip.
+
+    Distinguishes ``reachable``, ``listed``, ``resident``,
+    ``generation_verified``, ``unverified_identity``, ``missing_model``,
+    ``inaccessible``, and ``wrong_served_model`` with exact evidence and an
+    actionable next step. Never claims ``reachable and generating`` when hosted
+    warmup was skipped or the requested model identity was not confirmed, and
+    never writes stale green status after a profile switch.
+    """
     p = _project(need_index=False)
     client = _isolated_client(p.client, p.cfg)
     if client is not None:
@@ -1989,19 +2642,195 @@ def check_model(job: Job) -> None:
             pass
     with STATE.lock:
         job.client = client
-    loaded = client.check(warn=False)
+
+    start_identity = (
+        str(getattr(p.cfg, "active_profile", "") or ""),
+        str(getattr(p.cfg, "model", "") or ""),
+        str(getattr(p.cfg, "base_url", "") or ""),
+    )
+
+    # LH2: a model check probes residency (warmup / generation), so it must
+    # hold the cross-process GPU lease for the probe's duration.
+    from .. import leases as leases_mod
+    sess = session_ctx.current_session()
+    sid = sess.session_id if sess is not None else "gui-default"
+    lease = leases_mod.default_lease_manager().acquire(
+        sid, p.cfg.base_url, p.cfg.model, cfg=p.cfg,
+        priority=leases_mod.LeasePriority.NORMAL,
+        cancel_event=job.cancel_event)
+
+    try:
+        if callable(getattr(client, "check_readiness", None)):
+            report = client.check_readiness(probe_generation=True, force=True)
+        else:
+            from ..llm.routing import _is_local_server
+            from ..llm.transports.local import _suggest_smaller_preset
+            loaded = client.check(warn=False)
+            if job.cancel_event.is_set():
+                raise CancelledError("Stopped by user")
+            if isinstance(loaded, (list, tuple)):
+                listed_ids = [str(x).strip() for x in loaded if str(x).strip()]
+            else:
+                listed_ids = [s.strip() for s in str(loaded or "").split(",") if s.strip()]
+            req_model = str(getattr(p.cfg, "model", "") or "").strip()
+            want_low = req_model.lower()
+            matched = (
+                not listed_ids
+                or any(
+                    x.lower() == want_low
+                    or ("@" not in want_low and x.lower().split("@", 1)[0] == want_low)
+                    for x in listed_ids
+                )
+            )
+            hosted = not _is_local_server(p.cfg)
+            if listed_ids and not matched:
+                report = {
+                    "status": "missing_model",
+                    "ok": False,
+                    "hosted": hosted,
+                    "requested_model": req_model,
+                    "resolved_model": "",
+                    "alias_mapped": False,
+                    "listed_models": listed_ids,
+                    "evidence": (
+                        f"Endpoint reachable; requested model '{req_model}' is missing "
+                        f"from model list ({', '.join(listed_ids)})."
+                    ),
+                    "next_step": f"Select one of the listed models ({', '.join(listed_ids[:5])}) or load '{req_model}'.",
+                    "suggested_preset": None,
+                }
+            elif hosted:
+                report = {
+                    "status": "listed" if listed_ids else "unverified_identity",
+                    "ok": True if listed_ids else None,
+                    "hosted": True,
+                    "requested_model": req_model,
+                    "resolved_model": req_model if listed_ids else "",
+                    "alias_mapped": False,
+                    "listed_models": listed_ids,
+                    "evidence": (
+                        f"Hosted catalog confirmed '{req_model}'; generation probe skipped to avoid billing."
+                        if listed_ids else
+                        "Hosted endpoint returned an empty model list; generation probe skipped to avoid billing."
+                    ),
+                    "next_step": "Entitlement, tool support, and context are verified on your first turn.",
+                    "suggested_preset": None,
+                }
+            else:
+                try:
+                    try:
+                        from .. import servers as servers_mod
+                        servers_mod.evict_conflicting_same_server_models(
+                            p.cfg.base_url, p.cfg.model, p.cfg)
+                    except Exception:
+                        pass
+                    client.warmup()
+                except LLMError as exc:
+                    msg = str(exc)
+                    preset = _suggest_smaller_preset(p.cfg, msg)
+                    report = {
+                        "status": "inaccessible",
+                        "ok": False,
+                        "hosted": False,
+                        "requested_model": req_model,
+                        "resolved_model": "",
+                        "alias_mapped": False,
+                        "listed_models": listed_ids,
+                        "evidence": msg.splitlines()[0][:200] if msg else "model check failed",
+                        "next_step": preset["summary"] if preset else "Check server logs or load the model manually.",
+                        "suggested_preset": preset,
+                    }
+                    raise
+                report = {
+                    "status": "generation_verified",
+                    "ok": True,
+                    "hosted": False,
+                    "requested_model": req_model,
+                    "resolved_model": req_model,
+                    "alias_mapped": False,
+                    "listed_models": listed_ids,
+                    "evidence": f"Confirmed '{req_model}' via model list and generation probe.",
+                    "next_step": "",
+                    "suggested_preset": None,
+                }
+    except LLMError as exc:
+        err_line = str(exc).splitlines()[0][:200] if str(exc) else "model check failed"
+        with STATE.lock:
+            if STATE.job is None or STATE.job is job:
+                cur_cfg = STATE.cfg
+                same_profile = cur_cfg is None or (
+                    str(getattr(cur_cfg, "active_profile", "") or ""),
+                    str(getattr(cur_cfg, "model", "") or ""),
+                    str(getattr(cur_cfg, "base_url", "") or ""),
+                ) == start_identity
+                if same_profile:
+                    STATE.model_checked = True
+                    STATE.model_ok = False
+                    STATE.model_status = f"model check failed: {err_line}"
+        raise
+    finally:
+        lease.release()
+
     if job.cancel_event.is_set():
         raise CancelledError("Stopped by user")
-    client.warmup()
-    if job.cancel_event.is_set():
-        raise CancelledError("Stopped by user")
+
+    status = str(report.get("status") or "")
+    listed = report.get("listed_models") or []
+    loaded_str = ", ".join(listed)
+    evidence = str(report.get("evidence") or "")
+    next_step = str(report.get("next_step") or "")
+    req_model = str(report.get("requested_model") or getattr(p.cfg, "model", "") or "")
+    resolved = str(report.get("resolved_model") or req_model)
+    alias_note = f" (alias -> {resolved})" if report.get("alias_mapped") else ""
+
+    if status == "generation_verified":
+        ctx_tokens = int(getattr(p.cfg, "context_tokens", 0) or 0)
+        ctx_src = (getattr(p.cfg, "sources", None) or {}).get("context_tokens", "default")
+        step_cap = int(getattr(p.cfg, "max_tokens_step", 0) or 0)
+        models_part = f" \u00b7 models: {loaded_str}" if loaded_str else ""
+        status_text = (
+            f"reachable and generating \u2014 {req_model}{alias_note} \u00b7 "
+            f"window {ctx_tokens:,} ({ctx_src}) \u00b7 reply cap {step_cap:,}{models_part}"
+        )
+    elif status == "listed":
+        listed_note = (
+            "hosted; generation not probed \u2014 no billing"
+            if report.get("hosted")
+            else "not yet probed"
+        )
+        status_text = (
+            f"listed ({listed_note}) "
+            f"\u2014 {evidence}"
+            + (f" {next_step}" if next_step else "")
+        )
+    elif status == "resident":
+        status_text = f"resident (generation not probed) \u2014 {evidence}"
+    elif status == "reachable":
+        status_text = f"reachable (model not verified) \u2014 {evidence}" + (f" Next: {next_step}" if next_step else "")
+    elif status == "unverified_identity":
+        status_text = f"unverified identity \u2014 {evidence}" + (f" Next: {next_step}" if next_step else "")
+    else:
+        status_text = f"{status}: {evidence}" + (f" Next: {next_step}" if next_step else "")
+
     with STATE.lock:
-        STATE.model_checked, STATE.model_ok = True, True
-        STATE.model_status = (
-            f"reachable and generating \u2014 window {p.cfg.context_tokens:,} "
-            f"({p.cfg.sources.get('context_tokens', 'default')}) \u00b7 reply "
-            f"cap {p.cfg.max_tokens_step:,} \u00b7 models: {loaded}")
-    STATE.add_message("system", STATE.model_status, kind="model")
+        if STATE.job is not None and STATE.job is not job:
+            return report
+        cur_cfg = STATE.cfg
+        if cur_cfg is not None:
+            cur_identity = (
+                str(getattr(cur_cfg, "active_profile", "") or ""),
+                str(getattr(cur_cfg, "model", "") or ""),
+                str(getattr(cur_cfg, "base_url", "") or ""),
+            )
+            if cur_identity != start_identity:
+                return report
+        STATE.model_checked = True
+        STATE.model_ok = report.get("ok")
+        STATE.model_status = status_text
+        if report.get("ok") is False:
+            job.terminal_status = "failed"
+    STATE.add_message("system", status_text, kind="model")
+    return report
 
 
 def run_calibrate(job: Job, opts: dict) -> None:
@@ -2024,10 +2853,12 @@ def run_calibrate(job: Job, opts: dict) -> None:
                           require_hardware=False, warn_budgets=False)
     label = name or cfg.active_profile or "the current config"
     if imagegen.profile_is_image_model(cfg):
+        cfg._cancel_event = job.cancel_event
         STATE.add_message(
             "system", f"Probing image profile '{label}' \u2014 {cfg.model} at "
             f"{cfg.base_url} (1-call image check).", kind="calibrating")
-        card = modelcard.calibrate_image_model(cfg, verbose=True)
+        card = modelcard.calibrate_image_model(
+            cfg, verbose=True, cancel_event=job.cancel_event)
         path = modelcard.save_card(card)
         m = card.get("measured") or {}
         if m.get("image_ok"):
@@ -2083,7 +2914,6 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
     marks each profile done."""
     from .. import config as config_mod
     from .. import imagegen
-    from .. import llm as llm_mod
     from .. import modelcard, roles
     quick = str(opts.get("mode") or "quick") != "full"
     recalibrate = bool(opts.get("recalibrate"))
@@ -2134,8 +2964,30 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                 with STATE.lock:
                     job.title = (f"probing image {n} "
                                  f"({idx + 1}/{len(todo)})")
+                cfg._cancel_event = job.cancel_event
+                client = LLMClient(cfg)
+                client.cancel_event = job.cancel_event
+                with STATE.lock:
+                    job.client = client
+                from .. import leases as leases_mod
+                from ..llm.diagnostics import verified_unload_model
+                lease = leases_mod.default_lease_manager().acquire(
+                    "gui-calibrate", cfg.base_url, cfg.model, cfg=cfg,
+                    exclusive=True, priority=leases_mod.LeasePriority.EXCLUSIVE,
+                    timeout_s=0.0, cancel_event=job.cancel_event)
                 try:
-                    card = modelcard.calibrate_image_model(cfg, verbose=True)
+                    # Under the pool reservation, evict conflicting residents on
+                    # OTHER servers and on THIS same server before the probe
+                    # (never evict before acquiring the lease).
+                    try:
+                        from .. import servers as servers_mod
+                        servers_mod.evict_other_local_servers(cfg.base_url, cfg)
+                        servers_mod.evict_conflicting_same_server_models(
+                            cfg.base_url, cfg.model, cfg)
+                    except Exception:
+                        pass
+                    card = modelcard.calibrate_image_model(
+                        cfg, verbose=True, cancel_event=job.cancel_event)
                     path = modelcard.save_card(card)
                     done += 1
                     m = card.get("measured") or {}
@@ -2152,6 +3004,16 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                         "system", f"Image probe of '{n}' failed: "
                         f"{str(exc).splitlines()[0][:240]} \u2014 skipping.",
                         kind="error")
+                finally:
+                    # The image model (e.g. Qwen-Image-2512-GGUF, ~18 GiB)
+                    # must NEVER stay resident for the next profile to load.
+                    # Unload (verified + readiness-invalidated) while STILL
+                    # holding the exclusive lease, then release.
+                    try:
+                        verified_unload_model(client, reason="unload",
+                                              cancel_event=job.cancel_event)
+                    finally:
+                        lease.release()
                 continue
             with STATE.lock:
                 job.title = (f"calibrating {n} "
@@ -2162,11 +3024,22 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
             with STATE.lock:
                 job.client = client
             from .. import leases as leases_mod
+            from ..llm.diagnostics import verified_unload_model
             lease = leases_mod.default_lease_manager().acquire(
                 "gui-calibrate", cfg.base_url, cfg.model, cfg=cfg,
                 exclusive=True, priority=leases_mod.LeasePriority.EXCLUSIVE,
                 timeout_s=0.0, cancel_event=job.cancel_event)
             try:
+                # Under the pool reservation, evict conflicting idle weights on
+                # OTHER local servers BEFORE warmup (never evict before
+                # acquiring the lease).
+                try:
+                    from .. import servers as servers_mod
+                    servers_mod.evict_other_local_servers(cfg.base_url, cfg)
+                    servers_mod.evict_conflicting_same_server_models(
+                        cfg.base_url, cfg.model, cfg)
+                except Exception:
+                    pass
                 client.check(warn=False)
                 client.warmup()
                 card = modelcard.calibrate(client, cfg, verbose=True,
@@ -2187,10 +3060,27 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                     f"{str(exc).splitlines()[0][:240]} \u2014 skipping and "
                     "continuing.", kind="error")
             finally:
-                lease.release()
-                llm_mod.unload_model(client)
+                # Owner-authorized handoff: unload (verified + readiness-
+                # invalidated) while STILL holding the exclusive lease, then
+                # release. The exclusive lease never self-vetoes; releasing
+                # first would race a sibling acquisition against the unload.
+                try:
+                    verified_unload_model(client, reason="unload",
+                                          cancel_event=job.cancel_event)
+                finally:
+                    lease.release()
     except (CancelledError, KeyboardInterrupt):
         pass                    # spawn's handler reports the stop
+    # Reload the freshly saved calibration into the shared project config so
+    # the next job resolves the new card in place — no restart required.
+    if done:
+        try:
+            with STATE.lock:
+                active_cfg = STATE.cfg
+            if active_cfg is not None:
+                modelcard.apply(active_cfg)
+        except Exception:
+            pass
     fail_note = (f" ({len(failed)} failed: {', '.join(failed)})"
                  if failed else "")
     STATE.add_message(
@@ -2428,16 +3318,17 @@ def build_index(job: Job, summarise: bool = True) -> None:
                     setattr(obj, name, value)
                 else:
                     obj.__dict__.pop(name, None)
-    with STATE.lock:
-        STATE.idx = idx
-        STATE.agent = Agent(idx, p.client, p.cfg)
-        STATE.index_gen += 1
-    STATE.apply_index(idx)
-    if not idx.files:
-        STATE.add_message("system", EMPTY_INDEX_MESSAGE, kind="indexed")
-    else:
-        STATE.add_message("system", f"Indexed {len(idx.chunks)} units across "
-                          f"{len(idx.files)} files.", kind="indexed")
+    if _owns_state(STATE, job):
+        with STATE.lock:
+            STATE.idx = idx
+            STATE.agent = Agent(idx, p.client, p.cfg)
+            STATE.index_gen += 1
+        STATE.apply_index(idx)
+        if not idx.files:
+            STATE.add_message("system", EMPTY_INDEX_MESSAGE, kind="indexed")
+        else:
+            STATE.add_message("system", f"Indexed {len(idx.chunks)} units across "
+                              f"{len(idx.files)} files.", kind="indexed")
 
 
 def _undo_external_writes(root) -> list[str]:
@@ -2543,14 +3434,9 @@ def _apply_security_choices(cfg, opts: dict) -> None:
         pass
 
 
-def _set_pinned_refs(cfg, opts: dict) -> None:
-    """Attach the composer's explicit pinned context to this run.
-
-    The prompt's own `@file`/`@symbol` mentions are parsed by the agent; this
-    list carries the Pinned pills (and API clients' `pinned` payload) so a
-    pin survives even when the visible prompt text no longer shows the token.
-    """
-    values = opts.get("pinned") or []
+def _extract_pin_list(values) -> list[str]:
+    if not values:
+        return []
     if isinstance(values, dict):
         values = [values]
     refs: list[str] = []
@@ -2561,11 +3447,138 @@ def _set_pinned_refs(cfg, opts: dict) -> None:
         text = str(value or "").strip().lstrip("@").strip()
         if text and text not in refs:
             refs.append(text)
+    return refs
+
+
+def _set_pinned_refs(cfg, opts: dict) -> None:
+    """Attach the composer's explicit pinned/unpinned context to this run (LH5).
+
+    The prompt's own `@file`/`@symbol` mentions are parsed by the agent; this
+    list carries the Pinned pills (and API clients' `pinned` payload) plus any
+    explicitly unpinned paths (`unpinned`) and UI-inserted pin tokens
+    (`inserted_pins`) so removing a pill removes forced inclusion cleanly.
+    """
+    refs = _extract_pin_list(opts.get("pinned"))
+    unpinned = _extract_pin_list(opts.get("unpinned"))
+    inserted = _extract_pin_list(opts.get("inserted_pins"))
     try:
         cfg._pinned_refs = refs
+        cfg._unpinned_refs = unpinned
+        cfg._inserted_pin_refs = inserted
     except (AttributeError, TypeError, ValueError) as exc:
         logger.debug("Could not pin GUI references: %s", exc)
         pass
+
+
+def _report_pin_preflight(prompt: str, index_or_root, cfg) -> None:
+    """Surface unresolved/ambiguous `@` pins and explicit-unpin disclosures
+    cleanly before execution (LH5)."""
+    if index_or_root is None:
+        return
+    try:
+        from .. import select as select_mod
+        file_refs = [
+            ref for ref in (getattr(cfg, "_pinned_refs", ()) or ())
+            if not str(ref).strip().lower().startswith("skill:")
+        ]
+        res = select_mod.resolve_prompt_pins(
+            prompt, index_or_root,
+            explicit_refs=file_refs,
+            unpinned_refs=getattr(cfg, "_unpinned_refs", ()) or (),
+            inserted_refs=getattr(cfg, "_inserted_pin_refs", ()) or (),
+        )
+        if res.issues:
+            STATE.add_message("system", select_mod.format_pin_issues(res.issues),
+                              kind="pin_notice")
+        if res.disclosure:
+            STATE.add_message("system", res.disclosure, kind="pin_notice")
+    except Exception as exc:
+        logger.debug("Pin preflight notice skipped: %s", exc)
+
+
+def _active_session_store_ref() -> tuple[str, str]:
+    """Return ``(session_store_id, active_branch)`` for the active GUI thread."""
+    try:
+        with STATE.lock:
+            tid = getattr(STATE, "thread_id", "")
+            threads = getattr(STATE, "threads", None) or {}
+            rec = threads.get(tid) if isinstance(threads, dict) else None
+            if isinstance(rec, dict):
+                sid = str(rec.get("session_store_id") or "").strip()
+                # The thread's branch lives under `session_store_branch`
+                # (`active_branch` is the *SessionStore session's* last-forked
+                # branch, which points at a sibling after a fork). Reading the
+                # wrong key made every reopen bind to `""` and fall back to
+                # `sess.active_branch` (the sibling), leaking fork turns into
+                # the original thread's model context.
+                branch = str(rec.get("session_store_branch")
+                             or rec.get("active_branch") or "").strip()
+                return sid, branch
+    except Exception:
+        pass
+    return "", ""
+
+
+def _attach_conversation_context(
+    cfg,
+    *,
+    root,
+    current_turn_id: str = "",
+    purpose: str = "prompt",
+    client=None,
+    opts: dict | None = None,
+):
+    """Build and attach LH1 bounded, branch-aware conversation context to `cfg`."""
+    from .. import conversation_ctx as conv_ctx_mod
+    from .. import session_store
+
+    sid, branch = _active_session_store_ref()
+    if opts:
+        sid = str(opts.get("session_store_id") or sid or "").strip()
+        branch = str(opts.get("branch_name") or branch or "").strip()
+
+    prior_snapshot = STATE.messages_snapshot()
+    ctx = None
+    if root is not None and sid:
+        try:
+            with session_store.SessionStore(root, read_only=True) as store:
+                ctx = conv_ctx_mod.build_context(
+                    prior_messages=prior_snapshot,
+                    store=store,
+                    session_id=sid,
+                    branch_name=branch,
+                    current_turn_id=current_turn_id,
+                    cfg=cfg,
+                    client=client,
+                    purpose=purpose,
+                )
+        except Exception as exc:
+            logger.debug("SessionStore context read skipped: %s", exc)
+            ctx = None
+
+    if ctx is None:
+        ctx = conv_ctx_mod.build_context(
+            prior_messages=prior_snapshot,
+            branch_name=branch,
+            current_turn_id=current_turn_id,
+            cfg=cfg,
+            client=client,
+            purpose=purpose,
+        )
+    try:
+        cfg._conversation_context = ctx.prompt_block
+        cfg._conversation_ctx_meta = {
+            "included_turn_ids": list(ctx.included_turn_ids),
+            "excluded_turn_ids": list(ctx.excluded_turn_ids),
+            "token_estimate": ctx.token_estimate,
+            "token_budget": ctx.token_budget,
+            "compacted": ctx.compacted,
+            "branch_name": ctx.branch_name,
+            "session_id": ctx.session_id,
+        }
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return ctx
 
 
 _EXECUTION_MODES = ("two_phase", "interleaved", "auto")
@@ -2670,13 +3683,17 @@ def run_task(job: Job, opts: dict) -> None:
     _ensure_index(job)
     p = _project()
     images = _extract_images(opts)
-    task = compose(opts.get("text", ""), opts.get("attachments"))
+    allow_truncate = bool(opts.get("allow_truncate") or opts.get("confirm_truncate")
+                          or opts.get("acknowledge_truncation"))
+    task = compose(opts.get("text", ""), opts.get("attachments"),
+                   allow_truncate=allow_truncate)
     if not task and images:
         task = "Inspect the attached image(s)."
     if not task:
         raise ConfigError("Describe the change you want first.")
-    _echo_user("task", opts.get("text", "") or task, opts.get("attachments"),
-               opts, images=images)
+    current_turn_id = _echo_user("task", opts.get("text", "") or task,
+                                 opts.get("attachments"), opts, images=images,
+                                 job=job)
     write = opts.get("write", "review")
     reviewing, apply = write == "review", write == "apply"
     plan_pref = opts.get("plan", "auto")
@@ -2684,9 +3701,13 @@ def run_task(job: Job, opts: dict) -> None:
     cfg, client, root = p.cfg, p.client, p.root
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
+    _report_pin_preflight(task, p.idx or root, cfg)
     _apply_execution_mode(cfg, opts)
-    # E-03: a follow-up task in the same thread sees the prior failure ledger.
+    # E-03 + LH1: carry prior failure ledger AND bounded active-branch history.
     _begin_turn(cfg)
+    _attach_conversation_context(
+        cfg, root=root, current_turn_id=current_turn_id,
+        purpose="prompt", client=client, opts=opts)
     blocked = _escalation_blocked(cfg, root, opts, "task")
     if blocked:
         STATE.add_message("assistant", blocked, kind="error", level="warn",
@@ -2694,14 +3715,19 @@ def run_task(job: Job, opts: dict) -> None:
         return
     _record_resolved_route(cfg, "task")
 
-    _evict_other_servers(cfg)
     sess = session_ctx.current_session()
     sid = sess.session_id if sess is not None else "gui-default"
     from .. import leases as leases_mod
+    # LH2: reserve the cross-process GPU lease BEFORE any eviction — never
+    # evict before acquiring, or a sibling process can steal the GPU mid-race.
     lease = leases_mod.default_lease_manager().acquire(
         sid, cfg.base_url, cfg.model, cfg=cfg,
         priority=leases_mod.LeasePriority.NORMAL,
         cancel_event=job.cancel_event)
+    prev_lease = getattr(sess, "model_lease", None) if sess is not None else None
+    if sess is not None:
+        sess.model_lease = lease
+    _evict_other_servers(cfg)
     saved_steps = cfg.max_steps
     saved_creative = cfg.creative_mode
     saved_hybrid = (cfg.hybrid_routing, cfg.architect_provider,
@@ -2762,7 +3788,15 @@ def run_task(job: Job, opts: dict) -> None:
             feed.end_stream()
             _post_task_result(tr, client, reviewing, opts, job=job)
     finally:
-        lease.release()
+        active_lease = getattr(sess, "model_lease", None) if sess is not None else lease
+        if sess is not None:
+            sess.model_lease = prev_lease
+        try:
+            if active_lease is not None:
+                active_lease.release()
+        finally:
+            if active_lease is not lease:
+                lease.release()
         cfg.max_steps = saved_steps
         cfg.creative_mode = saved_creative
         (cfg.hybrid_routing, cfg.architect_provider,
@@ -2841,10 +3875,14 @@ def run_explain(job: Job, opts: dict) -> None:
     With no project open this becomes the standalone Ask: answer the prompt
     directly with the selected global profile instead of refusing. The state
     payload marks the session as the scratchpad until a project is opened."""
-    from .. import imagegen as imagegen_mod
+    from .. import conversation_ctx as conv_ctx_mod
+    from .. import session_store as session_store_mod
 
     images = _extract_images(opts)
-    question = compose(opts.get("text", ""), opts.get("attachments"))
+    allow_truncate = bool(opts.get("allow_truncate") or opts.get("confirm_truncate")
+                          or opts.get("acknowledge_truncation"))
+    question = compose(opts.get("text", ""), opts.get("attachments"),
+                       allow_truncate=allow_truncate)
     if not question and images:
         question = "Describe the attached image(s)."
     if not question:
@@ -2854,36 +3892,77 @@ def run_explain(job: Job, opts: dict) -> None:
     if root is None:
         p = _global_project(str(opts.get("profile") or ""))
     else:
+        _ensure_index(job)
         p = _project()
-    _echo_user("explain", opts.get("text", "") or question,
-               opts.get("attachments"), opts, images=images)
+    current_turn_id = _echo_user(
+        "explain", opts.get("text", "") or question,
+        opts.get("attachments"), opts, images=images, job=job)
     _set_pinned_refs(p.cfg, opts)
+    if p.agent is not None:
+        _report_pin_preflight(question, p.idx or p.root, p.cfg)
     _record_resolved_route(p.cfg, "ask")
     # E-03: a follow-up question in the same thread sees the prior failure.
     prior_note = _begin_turn(p.cfg)
     if prior_note:
         question = question + "\n\n[Prior turn outcome]\n" + prior_note
+    if p.agent is not None:
+        _attach_conversation_context(
+            p.cfg, root=p.root, current_turn_id=current_turn_id,
+            purpose="prompt", client=p.client, opts=opts)
+    from .. import leases as leases_mod
+    sess = session_ctx.current_session()
+    sid = sess.session_id if sess is not None else "gui-default"
+    # LH2: reserve the cross-process GPU lease BEFORE any eviction — a sibling
+    # process must never steal the GPU between an eviction and this answer.
+    lease = leases_mod.default_lease_manager().acquire(
+        sid, p.cfg.base_url, p.cfg.model, cfg=p.cfg,
+        priority=leases_mod.LeasePriority.NORMAL,
+        cancel_event=job.cancel_event)
     _evict_other_servers(p.cfg)
-    with session(p, job, interactive=False, lock=False) as feed:
+    with session(p, job, interactive=False, lock=False) as feed, lease:
         p.client.warmup()
         if p.agent is not None:
-            answer = explain_mod.answer(p.agent, question, verbose=True,
-                                        stream=True, images=images or None)
+            answer = explain_mod.answer(
+                p.agent, question, verbose=True, stream=True,
+                images=images or None,
+                conversation_context=getattr(
+                    p.cfg, "_conversation_context", ""))
         else:
             p.client.site = "answer"
-            # CORE-05: the Scratchpad Ask keeps real multi-turn memory --
-            # prior user/assistant turns ride along (bounded to ~12 turns), so
-            # a follow-up question in the same chat is answered in context.
-            history = model_transcript_snapshot(STATE.messages_snapshot())
-            prior = [m for m in history
-                     if str(m.get("role") or "") in ("user", "assistant")
-                     and str(m.get("text") or "").strip()][-12:]
-            user_content = imagegen_mod.make_multimodal_content(question, images)
-            messages = [{"role": "system", "content": SCRATCH_SYSTEM}]
-            for m in prior:
-                messages.append({"role": str(m.get("role") or "user"),
-                                 "content": str(m.get("text") or "")})
-            messages.append({"role": "user", "content": user_content})
+            # LH1: build a single bounded active-branch context BEFORE the
+            # current submission, deduplicated strictly by turn ID (never by
+            # text), and append the new multimodal user turn ONCE.
+            sid, branch = _active_session_store_ref()
+            sid = str(opts.get("session_store_id") or sid or "").strip()
+            branch = str(opts.get("branch_name") or branch or "").strip()
+            prior_snap = STATE.messages_snapshot()
+            messages = None
+            if sid:
+                try:
+                    with session_store_mod.SessionStore(None, read_only=True) as store:
+                        messages, _ctx = conv_ctx_mod.build_scratchpad_messages(
+                            SCRATCH_SYSTEM, question,
+                            images=images,
+                            prior_messages=prior_snap,
+                            store=store,
+                            session_id=sid,
+                            branch_name=branch,
+                            current_turn_id=current_turn_id,
+                            cfg=p.cfg,
+                            client=p.client,
+                        )
+                except Exception:
+                    messages = None
+            if messages is None:
+                messages, _ctx = conv_ctx_mod.build_scratchpad_messages(
+                    SCRATCH_SYSTEM, question,
+                    images=images,
+                    prior_messages=prior_snap,
+                    branch_name=branch,
+                    current_turn_id=current_turn_id,
+                    cfg=p.cfg,
+                    client=p.client,
+                )
             answer = p.client.chat(
                 messages,
                 max_tokens=p.cfg.max_tokens_answer, stream=True)
@@ -2989,7 +4068,10 @@ def run_auto(job: Job, opts: dict) -> None:
     _ensure_index(job)
     p = _project()
     images = _extract_images(opts)
-    goal = compose(opts.get("text", ""), opts.get("attachments"))
+    allow_truncate = bool(opts.get("allow_truncate") or opts.get("confirm_truncate")
+                          or opts.get("acknowledge_truncation"))
+    goal = compose(opts.get("text", ""), opts.get("attachments"),
+                   allow_truncate=allow_truncate)
     plan_file = (opts.get("plan_file") or "").strip()
     if not goal and not plan_file:
         raise ConfigError("Give a goal, attach a spec, or choose a plan file.")
@@ -3004,8 +4086,9 @@ def run_auto(job: Job, opts: dict) -> None:
         raise ConfigError(
             f"Refusing sensitive plan file `{plan_target}` (secret/credential "
             "material cannot be used as a plan).")
-    _echo_user("auto", opts.get("text", "") or goal or f"plan: {plan_file}",
-               opts.get("attachments"), opts)
+    current_turn_id = _echo_user(
+        "auto", opts.get("text", "") or goal or f"plan: {plan_file}",
+        opts.get("attachments"), opts, job=job)
     # Applying is the default: the GUI behaves like `pedacito auto --apply`
     # unless the user explicitly ticked "Plan only".
     apply = not auto_plan_only(opts)
@@ -3029,18 +4112,37 @@ def run_auto(job: Job, opts: dict) -> None:
         STATE.plan_path = plan_path
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
+    if goal:
+        _report_pin_preflight(goal, p.idx or root, cfg)
     _apply_execution_mode(cfg, opts)
-    # E-03: a follow-up Auto turn in the same thread sees the prior failure.
+    # E-03 + LH1: carry prior failure ledger AND bounded active-branch history.
     _begin_turn(cfg)
+    _attach_conversation_context(
+        cfg, root=root, current_turn_id=current_turn_id,
+        purpose="prompt", client=client, opts=opts)
     if apply:
         blocked = _escalation_blocked(cfg, root, opts, "auto")
         if blocked:
+            job.terminal_status = "blocked"
             STATE.add_message("assistant", blocked, kind="error", level="warn",
                               **_route_fields(opts))
             return
         _record_resolved_route(cfg, "auto")
     else:
         _record_resolved_route(cfg, "plan")
+    # LH2: reserve the cross-process GPU lease BEFORE any eviction (matching
+    # run_task) — never evict before acquiring, or a sibling process can steal
+    # the GPU mid-race.
+    from .. import leases as leases_mod
+    sess = session_ctx.current_session()
+    sid = sess.session_id if sess is not None else "gui-default"
+    lease = leases_mod.default_lease_manager().acquire(
+        sid, cfg.base_url, cfg.model, cfg=cfg,
+        priority=leases_mod.LeasePriority.NORMAL,
+        cancel_event=job.cancel_event)
+    prev_lease = getattr(sess, "model_lease", None) if sess is not None else None
+    if sess is not None:
+        sess.model_lease = lease
     _evict_other_servers(cfg)
     # Snapshot the backup names before the run so the files this run writes
     # can be reported afterwards. Forcing cfg.backup on while applying makes
@@ -3055,16 +4157,37 @@ def run_auto(job: Job, opts: dict) -> None:
     saved_creative = cfg.creative_mode
     if "creative" in opts:
         cfg.creative_mode = bool(opts.get("creative"))
-    # An applying Auto run accepts the tool trust boundary: the lookup phase
-    # may move, write, delete and run commands even when the global opt-ins
-    # are off. Plan-only keeps the user's real settings (it must not write).
+    # An applying Auto run without explicit preflight grant / read-only posture
+    # accepts the legacy tool trust boundary for the run; when a
+    # DelegationRunPlan / preflight grant or read-only/plan/safe_mode posture
+    # is active, preserve the isolated preflight grants instead of forcing
+    # allow_write=True / allow_shell=True (WP-9110 item 1.5).
     auto_optins = ("allow_write", "allow_shell")
     saved_optins = {name: cfg.__dict__.get(name, _MISSING)
                     for name in auto_optins}
+    has_delegation_grants = (
+        opts.get("_delegation_plan") is not None
+        or opts.get("_delegation_grants") is not None
+        or opts.get("approved_grants") is not None
+        or opts.get("delegation_grants") is not None
+        or getattr(cfg, "_delegation_plan", None) is not None
+    )
+    perm_mode = str(getattr(cfg, "permission_mode", "") or "").strip().lower()
+    pol = getattr(cfg, "policy", None)
+    pol_mode = str(getattr(pol, "mode", "") or "").strip().lower() if pol is not None else ""
+    pol_sandbox = str(getattr(pol, "sandbox_mode", "") or "").strip().lower() if pol is not None else ""
+    read_only_posture = (
+        bool(getattr(cfg, "safe_mode", False))
+        or perm_mode in ("plan", "read_only", "readonly")
+        or pol_mode in ("plan", "read_only", "readonly")
+        or pol_sandbox == "read-only"
+    )
+    force_auto_optins = apply and not has_delegation_grants and not read_only_posture
     if apply:
         cfg.backup = True
-        for name in auto_optins:
-            setattr(cfg, name, True)
+        if force_auto_optins:
+            for name in auto_optins:
+                setattr(cfg, name, True)
     if images:
         cfg._task_images = list(images)
     try:
@@ -3077,13 +4200,23 @@ def run_auto(job: Job, opts: dict) -> None:
         if images and hasattr(cfg, "_task_images"):
             delattr(cfg, "_task_images")
         cfg.creative_mode = saved_creative
+        active_lease = getattr(sess, "model_lease", None) if sess is not None else lease
+        if sess is not None:
+            sess.model_lease = prev_lease
+        try:
+            if active_lease is not None:
+                active_lease.release()
+        finally:
+            if active_lease is not lease:
+                lease.release()
         if apply:
             cfg.backup = saved_backup
-            for name, value in saved_optins.items():
-                if value is _MISSING:
-                    cfg.__dict__.pop(name, None)
-                else:
-                    setattr(cfg, name, value)
+            if force_auto_optins:
+                for name, value in saved_optins.items():
+                    if value is _MISSING:
+                        cfg.__dict__.pop(name, None)
+                    else:
+                        setattr(cfg, name, value)
     git_status: dict = {}
     changed: list[str] = []
     if apply:
@@ -3094,48 +4227,60 @@ def run_auto(job: Job, opts: dict) -> None:
     # U-03: surface the exact `gate_plan()` blockers in the result card (and
     # the Plan tab banner) instead of a bare "see the Plan tab and terminal".
     gate_issues = list(getattr(cfg, "_last_gate_issues", None) or [])
-    with STATE.lock:
-        STATE.plan_issues = [_plan_issue_dict(i) for i in gate_issues]
-    if not apply and code == 0:
-        STATE.add_message(
-            "assistant", f"Plan ready: {total} task(s). Review or edit it in "
-            "the Plan tab, then run it.", kind="plan_ready", level="info",
-            auto=True, files=[], **_route_fields(opts))
-    else:
-        text = (f"Auto finished: {done}/{total} task(s) done."
-                if code == 0 else
-                f"Auto stopped: {done}/{total} task(s) done; see the Plan "
-                "tab and terminal.")
-        if gate_issues and code != 0:
-            shown_issues = gate_issues[:6]
-            lines = []
-            for i in shown_issues:
-                lines.append(_plan_issue_line(i))
-            text += ("\n\nPlan check blocked execution:\n"
-                     + "\n".join(lines))
-            if len(gate_issues) > len(shown_issues):
-                text += f"\n- ... and {len(gate_issues) - len(shown_issues)} more"
-        if changed:
-            shown = changed[:40]
-            text += (f"\n\nApplied changes to {len(changed)} file(s):\n"
-                     + "\n".join(f"- {name}" for name in shown))
-            if len(changed) > len(shown):
-                text += f"\n- ... and {len(changed) - len(shown)} more"
-        elif apply and code == 0:
-            text += "\n\nNo files were changed."
-        STATE.add_message(
-            "assistant", text, kind="result",
-            level="ok" if code == 0 else "warn", auto=True,
-            files=changed, changed=changed, git=git_status,
-            stats=_usage_stats(client), **_job_inline_meta(job),
-            **_route_fields(opts))
-    # E-03: persist a compact turn-failure ledger (exit code + gate blockers)
-    # so a follow-up question in the same thread sees exactly why Auto stopped.
+    # W089: a nonzero Auto exit is a FAILED run -- never reported (or queued)
+    # as success. Record the canonical verdict before the worker settles, even
+    # when the worker has lost its slot (the verdict belongs to the job, not
+    # the shared STATE).
     if code != 0:
-        record_turn_failure(
-            exit_code=code, plan_issues=gate_issues,
-            error=f"Auto stopped: {done}/{total} task(s) done.")
-    _security_post_run(root, cfg, files=changed or None)
+        job.terminal_status = "failed"
+    elif apply and done and total and done < total:
+        job.terminal_status = "partial"
+    # WP-9103 3A-B2: a force-detached worker (job A) must never overwrite a
+    # newer job's (B) plan issues, transcript, failure ledger or security
+    # banner once it has lost the single job slot.
+    if _owns_state(STATE, job):
+        with STATE.lock:
+            STATE.plan_issues = [_plan_issue_dict(i) for i in gate_issues]
+        if not apply and code == 0:
+            STATE.add_message(
+                "assistant", f"Plan ready: {total} task(s). Review or edit it in "
+                "the Plan tab, then run it.", kind="plan_ready", level="info",
+                auto=True, files=[], **_route_fields(opts))
+        else:
+            text = (f"Auto finished: {done}/{total} task(s) done."
+                    if code == 0 else
+                    f"Auto stopped: {done}/{total} task(s) done; see the Plan "
+                    "tab and terminal.")
+            if gate_issues and code != 0:
+                shown_issues = gate_issues[:6]
+                lines = []
+                for i in shown_issues:
+                    lines.append(_plan_issue_line(i))
+                text += ("\n\nPlan check blocked execution:\n"
+                         + "\n".join(lines))
+                if len(gate_issues) > len(shown_issues):
+                    text += f"\n- ... and {len(gate_issues) - len(shown_issues)} more"
+            if changed:
+                shown = changed[:40]
+                text += (f"\n\nApplied changes to {len(changed)} file(s):\n"
+                         + "\n".join(f"- {name}" for name in shown))
+                if len(changed) > len(shown):
+                    text += f"\n- ... and {len(changed) - len(shown)} more"
+            elif apply and code == 0:
+                text += "\n\nNo files were changed."
+            STATE.add_message(
+                "assistant", text, kind="result",
+                level="ok" if code == 0 else "warn", auto=True,
+                files=changed, changed=changed, git=git_status,
+                stats=_usage_stats(client), **_job_inline_meta(job),
+                **_route_fields(opts))
+        # E-03: persist a compact turn-failure ledger (exit code + gate blockers)
+        # so a follow-up question in the same thread sees exactly why Auto stopped.
+        if code != 0:
+            record_turn_failure(
+                exit_code=code, plan_issues=gate_issues,
+                error=f"Auto stopped: {done}/{total} task(s) done.")
+        _security_post_run(root, cfg, files=changed or None)
 
 
 def _int_or_none(value) -> int | None:
@@ -3257,6 +4402,7 @@ def run_new(job: Job, opts: dict) -> None:
             "\u201cBuild\u201d to create the project.", kind="result",
             level="info", stats=_usage_stats(client))
     elif code != 0:
+        job.terminal_status = "failed"
         STATE.add_message(
             "assistant", "The build finished with failures \u2014 see the "
             "terminal.", kind="result", level="warn",

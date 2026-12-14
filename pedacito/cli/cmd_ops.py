@@ -1492,7 +1492,7 @@ def _cmd_sessions(args) -> int:
         scratch_days = _days("scratch_days", "scratch_max_age_days", 7)
         dry_run = bool(getattr(args, "dry_run", False))
         try:
-            with session_store.SessionStore(root) as store:
+            with session_store.SessionStore(root, read_only=dry_run) as store:
                 report = store.gc(
                     auto_archive_days=archive_days,
                     tool_output_gc_days=tool_days,
@@ -1587,7 +1587,7 @@ def _cmd_sessions(args) -> int:
         seen: set[tuple] = set()
         for root in roots:
             try:
-                with session_store.SessionStore(root) as store:
+                with session_store.SessionStore(root, read_only=True) as store:
                     for h in store.search(target, limit=limit,
                                           include_archived=include_archived,
                                           git_branch=branch_filter):
@@ -1630,7 +1630,7 @@ def _cmd_sessions(args) -> int:
     seen_ids: set[str] = set()
     for root in roots:
         try:
-            with session_store.SessionStore(root) as store:
+            with session_store.SessionStore(root, read_only=True) as store:
                 for rec in store.list_sessions(
                         limit=limit, include_archived=include_archived,
                         pinned_only=pinned_only, git_branch=branch_filter):

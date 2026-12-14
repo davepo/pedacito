@@ -57,6 +57,13 @@ def connect(db_path: Path | str, *, read_only: bool = False) -> sqlite3.Connecti
         try:
             conn = sqlite3.connect(uri + "?mode=ro", uri=True,
                                    check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            # busy_timeout BEFORE the schema_version probe: a concurrent
+            # writer holds the write lock only briefly, and a reader that
+            # waits it out keeps the WAL's uncheckpointed tail visible.
+            # Probing first and degrading straight to immutable=1 on a
+            # transient SQLITE_BUSY silently ignores those frames.
+            conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
             # Force the open now: connect() is lazy, and a WAL database on
             # read-only media only fails when the -shm file is first needed.
             conn.execute("PRAGMA schema_version").fetchone()
@@ -68,8 +75,8 @@ def connect(db_path: Path | str, *, read_only: bool = False) -> sqlite3.Connecti
                     pass
             conn = sqlite3.connect(uri + "?immutable=1", uri=True,
                                    check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
         conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
@@ -118,23 +125,35 @@ class SQLiteStore:
         self._db_path = Path(db_path)
         self._lock = threading.RLock()
         self._read_only = bool(read_only)
+        # A read-only open of a store whose database does not exist yet must
+        # not create the file (or its directory) and must read as empty.
+        # Subclasses key their read paths off `self.missing` and leave
+        # `self._conn` as None in that case.
+        self._missing = self._read_only and not self._db_path.exists()
         if not self._read_only:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
         # One connection guarded by `self._lock`; `check_same_thread=False`
         # lets it serve every thread without tripping sqlite's owner check.
-        self._conn = connect(self._db_path, read_only=self._read_only)
+        self._conn = (connect(self._db_path, read_only=self._read_only)
+                      if not self._missing else None)
         self._closed = False
 
     @property
     def read_only(self) -> bool:
         return self._read_only
 
+    @property
+    def missing(self) -> bool:
+        """True when a read-only open found no database file to read."""
+        return self._missing
+
     # -- lifecycle ---------------------------------------------------------
     def close(self) -> None:
         with self._lock:
             if not self._closed:
                 try:
-                    self._conn.close()
+                    if self._conn is not None:
+                        self._conn.close()
                 finally:
                     self._closed = True
 

@@ -24,6 +24,7 @@ const PERM_TIMEOUT_S = 120;
 const PERM_DIFF_CLIP = 30;
 let permModal = null, permShownId = '';
 let permCountdownTimer = null, permKeydown = null, permResolvedId = '';
+let permDeadlineMs = 0, permDeadlineId = '';
 
 function stopPermExtras() {
   if (permCountdownTimer) { clearInterval(permCountdownTimer); permCountdownTimer = null; }
@@ -76,8 +77,8 @@ function renderPermDiff(diffText) {
 }
 
 function decidePermission(id, decision) {
-  if (id && permResolvedId === id && permModal) return;
-  if (id && permModal && permShownId === id) permResolvedId = id;
+  if (id && permResolvedId === id) return;
+  if (id) permResolvedId = id;
   stopPermExtras();
   if (permModal) { const m = permModal; permModal = null; permShownId = ''; m.close(); }
   // A remote/PWA session approves/denies through the remote permission endpoint
@@ -230,7 +231,6 @@ function showPermissionModal(pp, s) {
   const choose = (decision) => {
     if (resolved) return;
     resolved = true;
-    permResolvedId = pp.id;
     stopPermExtras();
     PDC.decidePermission(pp.id, decision);
   };
@@ -286,12 +286,15 @@ function showPermissionModal(pp, s) {
   // Keyboard shortcuts (capture phase so background inputs never swallow Y/S/P/N/Esc
   // and matched keys never fall through to a deny/close handler):
   // Y = Allow Once, S = Session, P = Project (when shown), N/Esc = Deny.
+  // W006: ignore held key-repeat and active IME composition, and scope strictly
+  // to the active, connected permission dialog.
   permKeydown = (e) => {
-    if (resolved || !permModal || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (resolved || !permModal || !permModal.box || !permModal.box.isConnected) return;
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.repeat || e.isComposing || e.keyCode === 229) return;
     const target = e.target;
     const t = (target && target.tagName) || '';
-    if (target && target.closest && target.closest('.modal')
-        && (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT')) return;
+    if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT' || (target && target.isContentEditable)) return;
     const k = (e.key || '').toLowerCase();
     if (k === 'y') { e.preventDefault(); e.stopPropagation(); choose('allow_once'); }
     else if (k === 's') { e.preventDefault(); e.stopPropagation(); choose('allow_session'); }
@@ -306,8 +309,12 @@ function showPermissionModal(pp, s) {
   const primaryBtn = permModal && permModal.box && permModal.box.querySelector('.modal-foot button.primary');
   if (primaryBtn && primaryBtn.focus) primaryBtn.focus();
 
-  // Live 120s countdown inside the modal (the modal's box is the first .modal).
-  let remaining = PERM_TIMEOUT_S;
+  // Live 120s countdown inside the modal; preserve deadline across language switches (W012).
+  if (permDeadlineId !== pp.id || !permDeadlineMs) {
+    permDeadlineId = pp.id || '';
+    permDeadlineMs = pp.expires_at ? Number(pp.expires_at) * 1000 : Date.now() + PERM_TIMEOUT_S * 1000;
+  }
+  let remaining = Math.max(0, Math.ceil((permDeadlineMs - Date.now()) / 1000));
   const countdownEl = body.querySelector('.perm-countdown');
   if (countdownEl) {
     countdownEl.textContent = PDC.t('gui.perm.countdown', { seconds: remaining },

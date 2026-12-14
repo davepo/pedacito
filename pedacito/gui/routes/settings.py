@@ -181,6 +181,123 @@ def _security_cfg():
     """The live config (global fallback when no project is open)."""
     return _how_config()
 
+
+def _profile_is_confirmed_local(cfg, name: str) -> bool:
+    """True only when `name` resolves to a known local-only profile on `cfg`."""
+    from .. import roles as roles_mod
+    profiles = getattr(cfg, "profiles", None) or {}
+    if not name or name not in profiles:
+        return False
+    pbody = profiles.get(name)
+    if not isinstance(pbody, dict):
+        return False
+    p_base = str(pbody.get("base_url") or "").strip()
+    p_prov = str(pbody.get("provider") or pbody.get("server_type") or "").strip()
+    if p_base:
+        if not config_mod._endpoint_is_local(
+                p_base, p_prov or str(getattr(cfg, "provider", "") or "")):
+            return False
+    elif p_prov:
+        if not config_mod._endpoint_is_local("", p_prov):
+            return False
+    else:
+        from .. import llm as llm_mod
+        if llm_mod.is_external_provider(cfg):
+            return False
+    try:
+        if roles_mod.profile_is_hosted(cfg, name):
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _is_confirmed_local_only(cfg, body: dict | None = None) -> bool:
+    """True ONLY when every execution leg (active config, pending profile
+    override, routes/roles, architect/hybrid, and children/subagents) is
+    confirmed local-only. Any ambiguity or hosted route returns False."""
+    from .. import llm as llm_mod
+    if cfg is None or llm_mod.is_external_provider(cfg):
+        return False
+    body = body if isinstance(body, dict) else {}
+
+    req_base = str(body.get("base_url") or "").strip()
+    req_prov = str(body.get("provider") or "").strip()
+    if req_base or req_prov:
+        if not config_mod._endpoint_is_local(
+                req_base or str(getattr(cfg, "base_url", "") or ""),
+                req_prov or str(getattr(cfg, "provider", "") or "")):
+            return False
+
+    if "profile" in body:
+        req_profile = str(body.get("profile") or "").strip()
+    else:
+        with STATE.lock:
+            req_profile = str(getattr(STATE, "profile_request", "") or "").strip()
+    if req_profile:
+        if not _profile_is_confirmed_local(cfg, req_profile):
+            return False
+    elif "profile" in body and body.get("profile") == "":
+        def_prof = str(getattr(cfg, "default_profile", "") or "").strip()
+        active_prof = str(getattr(cfg, "active_profile", "") or "").strip()
+        if def_prof and def_prof != active_prof:
+            if not _profile_is_confirmed_local(cfg, def_prof):
+                return False
+
+    hybrid = (bool(body.get("hybrid")) if "hybrid" in body
+              else bool(getattr(cfg, "hybrid_routing", False)))
+    arch_prof = str(
+        body.get("architect_provider") if "architect_provider" in body
+        else (getattr(cfg, "architect_provider", "") or "")
+    ).strip()
+    arch_model = str(
+        body.get("architect_model") if "architect_model" in body
+        else (getattr(cfg, "architect_model", "") or "")
+    ).strip()
+    if arch_prof:
+        if not _profile_is_confirmed_local(cfg, arch_prof):
+            return False
+    elif hybrid and arch_model and arch_model != str(getattr(cfg, "model", "") or "").strip():
+        return False
+
+    scout = str(getattr(cfg, "scout_profile", "") or "").strip()
+    if scout and not _profile_is_confirmed_local(cfg, scout):
+        return False
+
+    roles_map = getattr(cfg, "roles", None) or {}
+    if isinstance(roles_map, dict):
+        for role_prof in roles_map.values():
+            rp = str(role_prof or "").strip()
+            if rp and not _profile_is_confirmed_local(cfg, rp):
+                return False
+
+    auto_route = (bool(body.get("auto_route_specialties"))
+                  if "auto_route_specialties" in body
+                  else bool(getattr(cfg, "auto_route_specialties", False)))
+    if auto_route and bool(getattr(cfg, "auto_route_allow_hosted", False)):
+        for pname in (getattr(cfg, "profiles", None) or {}):
+            if not _profile_is_confirmed_local(cfg, str(pname)):
+                return False
+
+    sub_prof = str(body.get("subagent_profile") or "").strip()
+    if sub_prof and not _profile_is_confirmed_local(cfg, sub_prof):
+        return False
+    for child in (body.get("children") or body.get("subagents") or ()):
+        if isinstance(child, dict):
+            c_prof = str(child.get("profile") or "").strip()
+            if c_prof and not _profile_is_confirmed_local(cfg, c_prof):
+                return False
+            c_base = str(child.get("base_url") or "").strip()
+            c_prov = str(child.get("provider") or "").strip()
+            if (c_base or c_prov) and not config_mod._endpoint_is_local(c_base, c_prov):
+                return False
+        elif isinstance(child, str) and child.strip():
+            if not _profile_is_confirmed_local(cfg, child.strip()):
+                return False
+
+    return True
+
+
 @get("/api/security/status")
 def _security_status(q, body=None):
     """Unacknowledged secrets and unignored sensitive files, masked."""
@@ -194,10 +311,12 @@ def _security_scan(q, body):
 
     The page asks this before a run: `needs_confirmation` is True only when
     the endpoint is external, the workspace policy is "warn", and the text
-    carries unacknowledged secrets. Localhost/LAN providers never trigger a
-    pause even when the prompt contains a key.
+    carries unacknowledged secrets. Confirmed local-only execution skips the
+    expensive workspace scan, while hosted profiles use the cached advisory
+    workspace status (`use_cache=True`) and keep send-time payload checks
+    authoritative.
     """
-    from .. import llm as llm_mod
+    body = body or {}
     root = _project_root()
     cfg = _security_cfg()
     parts = [str(body.get("text") or "")]
@@ -211,9 +330,24 @@ def _security_scan(q, body):
     text = "\n\n".join(part for part in parts if part)
     prompt = security.unacknowledged_findings(
         security.scan_text_for_secrets(text, "<prompt>"), root)
-    status = security.security_status(root, cfg, use_cache=False)
-    external = llm_mod.is_external_provider(cfg)
+    confirmed_local = _is_confirmed_local_only(cfg, body)
+    external = not confirmed_local
     mode = security.outbound_mode(cfg)
+    if confirmed_local:
+        status = {
+            "root": str(root) if root is not None else "",
+            "mode": mode,
+            "findings": [],
+            "unignored_sensitive_files": [],
+            "unignored_env": [],
+            "secrets_found": False,
+            "env_unignored": False,
+            "count": 0,
+            "workspace_scan_skipped": True,
+        }
+    else:
+        status = security.security_status(root, cfg, use_cache=True)
+        status = {**status, "workspace_scan_skipped": False}
     out = {
         **status,
         "ok": True,
@@ -592,6 +726,7 @@ def _profile_switch(q, body):
     anything."""
     name = str(body.get("profile", "")).strip()
     toggles = {k: body[k] for k in ("auto_route_specialties",
+                                    "allow_subagents",
                                     "disable_thinking") if k in body}
     with STATE.lock:
         root = STATE.root
@@ -620,6 +755,8 @@ def _profile_switch(q, body):
                      "profiles": sorted(cfg.profiles or {}),
                      "auto_route_specialties": bool(
                          cfg.auto_route_specialties),
+                     "allow_subagents": bool(
+                         getattr(cfg, "allow_subagents", False)),
                      **gui_core.thinking_status_fields(cfg)}
     known = sorted(cfg.profiles) if cfg else []
     if name and known and name not in known:
@@ -659,21 +796,26 @@ def _check_model(q, body):
     return _busy_reply(jobs.spawn("check", "checking model", jobs.check_model))
 
 def _reload_after_settings() -> dict:
-    """Re-resolve the open project's config so a saved change applies now."""
-    with STATE.lock:
-        root, profile = STATE.root, STATE.profile_request
-    if root is None:
-        return {"reloaded": False}
-    job = jobs.spawn("project", "applying settings",
-                     lambda j: jobs.open_project(str(root), profile,
-                                                 announce=False, job=j))
-    return {"reloaded": bool(job),
-            "reload_pending": job is None}
+    """Re-resolve the live config in place so saved settings apply immediately
+    without spawning a `"project"` job, refreshing the index, or wiping
+    ``STATE.review`` or ``STATE.plan_path``."""
+    return jobs.reload_config_in_place(preserve_profile_request=True)
+
 
 def _settings_write(fn):
     def route(q, body):
         try:
             data = fn(body)
+        except settings_api.RawConfigConflictError as e:
+            return 409, {
+                "ok": False,
+                "stale": True,
+                "detail": str(e),
+                "expected_revision": e.expected_revision,
+                "current_revision": e.current_revision,
+                "current_text": e.current_text,
+                "submitted_text": e.submitted_text,
+            }
         except ConfigError as e:
             return 400, {"ok": False, "detail": str(e)}
         return 200, {"ok": True, **data, **_reload_after_settings()}
@@ -690,8 +832,16 @@ post("/api/settings/profile")(_settings_write(
         dict(b.get("values") or {}), str(b.get("source", "")))))
 
 post("/api/settings/raw")(_settings_write(
-    lambda b: settings_api.save_raw(b.get("file", "user"),
-                                    str(b.get("text", "")))))
+    lambda b: settings_api.save_raw(
+        b.get("file", "user"),
+        str(b.get("text", "")),
+        expected_revision=(
+            str(b.get("revision") if "revision" in b else b.get("expected_revision") or "")
+            if ("revision" in b or "expected_revision" in b)
+            else None
+        ),
+        force=bool(b.get("force", False)),
+    )))
 
 post("/api/settings/setup")(_settings_write(
     lambda b: settings_api.create_user_config(
@@ -700,9 +850,16 @@ post("/api/settings/setup")(_settings_write(
 
 post("/api/settings/setup-hosted")(_settings_write(
     lambda b: settings_api.create_hosted_config(
-        str(b.get("base_url", "")).strip(), str(b.get("model", "")).strip(),
-        str(b.get("provider", "")).strip(), str(b.get("api_key_env", "")).strip(),
-        str(b.get("api_key_ref", "")).strip())))
+        str(b.get("base_url", "")).strip(),
+        str(b.get("model", "")).strip(),
+        str(b.get("provider", "")).strip(),
+        str(b.get("api_key_env", "")).strip(),
+        str(b.get("api_key_ref", "")).strip(),
+        api_key=str(b.get("api_key", "")).strip(),
+        preset_id=str(b.get("preset_id", "")).strip(),
+        credential_id=str(b.get("credential_id", "")).strip(),
+        verify=bool(b.get("verify", False)),
+    )))
 
 post("/api/settings/trust")(_settings_write(
     lambda b: settings_api.trust_project_config()))

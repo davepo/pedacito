@@ -58,13 +58,13 @@ function parseVersion(value) {
   return [major, minor];
 }
 
-function checkProtocol(serverVersion, expected = PROTOCOL_VERSION) {
+export function checkProtocol(serverVersion, expected = PROTOCOL_VERSION) {
   const [sMajor, sMinor] = parseVersion(serverVersion);
-  const [eMajor, eMinor] = parseVersion(expected);
-  if (sMajor !== eMajor || sMinor > eMinor) {
+  const [eMajor] = parseVersion(expected);
+  if (sMajor !== eMajor || sMinor < 0) {
     throw new ProtocolMismatchError(
       `server speaks protocol ${serverVersion}; this SDK speaks ${expected} ` +
-        "(major must match and the server must not be newer)",
+        "(major version must match)",
     );
   }
 }
@@ -72,7 +72,7 @@ function checkProtocol(serverVersion, expected = PROTOCOL_VERSION) {
 /** Build the argv used to start a warm RPC session. */
 export function buildArgv(project = ".", options = {}) {
   const python = options.pythonExe ||
-    process.env.PEDCATO_PYTHON ||
+    process.env.PEDACITO_PYTHON ||
     (process.platform === "win32" ? "python" : "python3");
   const argv = [python, "-m", "pedacito", "rpc", String(project)];
   if (options.profile) argv.push("--profile", String(options.profile));
@@ -102,6 +102,7 @@ export class PedacitoClient extends EventEmitter {
     this.closed = false;
     this.stderrTail = [];
     this.helloResult = null;
+    this.capabilities = [];
   }
 
   async start() {
@@ -109,18 +110,31 @@ export class PedacitoClient extends EventEmitter {
     if (this.child) return this.helloResult;
     const argv = this.options.argv || buildArgv(this.project, this.options);
     const [command, ...args] = argv;
-    this.child = spawn(command, args, {
+    const child = spawn(command, args, {
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
-    this.child.on("error", (error) => this._failAll(error));
-    this.child.on("exit", () => {
+    this.child = child;
+    child.on("error", (error) => {
+      if (this.child === child) {
+        this.child = null;
+        this.helloResult = null;
+        this.capabilities = [];
+      }
+      this._failAll(error);
+    });
+    child.on("exit", () => {
+      if (this.child === child) {
+        this.child = null;
+        this.helloResult = null;
+        this.capabilities = [];
+      }
       this._failAll(new PedacitoError("pedacito rpc exited"));
       this.emit("close");
     });
-    if (this.child.stderr) {
-      createInterface({ input: this.child.stderr }).on("line", (line) => {
+    if (child.stderr) {
+      createInterface({ input: child.stderr }).on("line", (line) => {
         const text = String(line || "").trim();
         if (!text) return;
         this.stderrTail.push(text.slice(0, 2000));
@@ -128,8 +142,8 @@ export class PedacitoClient extends EventEmitter {
         this.emit("stderr", text);
       });
     }
-    if (this.child.stdout) {
-      createInterface({ input: this.child.stdout }).on("line", (line) => {
+    if (child.stdout) {
+      createInterface({ input: child.stdout }).on("line", (line) => {
         const text = String(line || "").trim();
         if (!text) return;
         let frame;
@@ -156,6 +170,9 @@ export class PedacitoClient extends EventEmitter {
     const hello = await this.hello();
     checkProtocol(String(hello.protocol_version || ""));
     this.helloResult = hello;
+    this.capabilities = Array.isArray(hello.capabilities)
+      ? hello.capabilities.map((c) => String(c))
+      : [];
     return hello;
   }
 

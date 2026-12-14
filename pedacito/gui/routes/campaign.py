@@ -220,6 +220,13 @@ def _spawn_campaign_job(root, journal, run_cfg, *, channels=None,
             pass
 
     def _run_job(_job):
+        # WP-9103: propagate the job's Stop token into the campaign worker's
+        # config so every LLM call the per-WP executor makes aborts on Stop.
+        if run_cfg is not None:
+            try:
+                run_cfg._cancel_event = _job.cancel_event
+            except (AttributeError, TypeError, ValueError):
+                pass
         cockpit.run_campaign(
             root, journal.campaign_id, cfg=run_cfg,
             channels=channels, allow_unsafe_self_edit=allow_unsafe)

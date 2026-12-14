@@ -5,9 +5,10 @@ Pedacito's optional features ship behind extras in ``pyproject.toml``:
     vision      -> Pillow >= 10         (screenshot capture / pixel analysis)
     browser     -> playwright >= 1.40   (headless browser automation)
     keyring     -> keyring >= 25        (OS keychain API-key storage)
+    voice       -> faster-whisper >= 1.0 (local speech recognition)
     desktop     -> PySide6 >= 6.7       (native QtWebEngine desktop shell)
     router      -> model2vec >= 0.3 + numpy >= 1.24 (CPU semantic routing)
-    full        -> vision + browser + keyring in one step
+    full        -> vision + browser + keyring + voice + router + desktop in one step
 
 This module reports, for each extra, whether its packages are importable in
 the current interpreter, the version of the primary package, and the exact
@@ -49,7 +50,15 @@ _EXTRA_SPECS: dict[str, tuple[str, ...]] = {
     "voice": ("faster-whisper>=1.0",),
     "desktop": ("PySide6>=6.7",),
     "router": ("model2vec>=0.3", "numpy>=1.24"),
-    "full": ("Pillow>=10", "playwright>=1.40", "keyring>=25"),
+    "full": (
+        "Pillow>=10",
+        "playwright>=1.40",
+        "keyring>=25",
+        "faster-whisper>=1.0",
+        "model2vec>=0.3",
+        "numpy>=1.24",
+        "PySide6>=6.7",
+    ),
 }
 _EXTRA_MODULES: dict[str, tuple[str, ...]] = {
     "vision": ("PIL",),
@@ -58,7 +67,15 @@ _EXTRA_MODULES: dict[str, tuple[str, ...]] = {
     "voice": ("faster_whisper",),
     "desktop": _DESKTOP_MODULES,
     "router": ("model2vec", "numpy"),
-    "full": ("PIL", "playwright", "keyring"),
+    "full": (
+        "PIL",
+        "playwright",
+        "keyring",
+        "faster_whisper",
+        "model2vec",
+        "numpy",
+        *_DESKTOP_MODULES,
+    ),
 }
 _EXTRA_VERSION_DIST: dict[str, str] = {
     "vision": "Pillow",
@@ -156,25 +173,45 @@ def _installed_version(dist: str) -> str:
         return ""
 
 
+def _raw_install_method() -> str:
+    """Raw install method from update.detect_install_method()."""
+    try:
+        return update_mod.detect_install_method()
+    except Exception:
+        return "unknown"
+
+
 def _install_method() -> str:
     """"pipx" when Pedacito was installed with pipx, else "pip"."""
+    return "pipx" if _raw_install_method() == "pipx" else "pip"
+
+
+def _has_pip() -> bool:
     try:
-        method = update_mod.detect_install_method()
-    except Exception:
-        method = "unknown"
-    return "pipx" if method == "pipx" else "pip"
+        return importlib.util.find_spec("pip") is not None
+    except (ImportError, ValueError, AttributeError):
+        return False
 
 
-def _install_argv(method: str, specs: tuple[str, ...]) -> tuple[str, ...]:
+def _install_argv(method: str, specs: tuple[str, ...], *,
+                  raw_method: str | None = None) -> tuple[str, ...]:
     """The argv list (shell=False) that installs `specs`.
 
     pipx: ``pipx inject pedacito <spec>...`` (via ``shutil.which``), so the
-    packages land in Pedacito's own pipx venv. Otherwise the running
-    interpreter's pip: ``<python> -m pip install <spec>...``.
+    packages land in Pedacito's own pipx venv.
+    user-pip: ``<python> -m pip install --user <spec>...``.
+    uv-venv (when pip is absent): ``uv pip install --python <python> <spec>...``.
+    Otherwise the running interpreter's pip: ``<python> -m pip install <spec>...``.
     """
     if method == "pipx":
         pipx = shutil.which("pipx") or "pipx"
         return tuple([pipx, "inject", "pedacito", *specs])
+    if raw_method == "user-pip":
+        return tuple([sys.executable, "-m", "pip", "install", "--user", *specs])
+    if not _has_pip():
+        uv = shutil.which("uv")
+        if uv:
+            return tuple([uv, "pip", "install", "--python", sys.executable, *specs])
     return tuple([sys.executable, "-m", "pip", "install", *specs])
 
 
@@ -186,7 +223,8 @@ def _extra_installed(name: str) -> bool:
     return all(_module_present(m) for m in _EXTRA_MODULES[name])
 
 
-def extra_status(name: str) -> ExtraStatus:
+def extra_status(name: str, *, _method: str | None = None,
+                 _raw_method: str | None = None) -> ExtraStatus:
     """Status of one extra (an unknown name raises ``ValueError``)."""
     if name not in EXTRAS:
         raise ValueError(
@@ -194,15 +232,22 @@ def extra_status(name: str) -> ExtraStatus:
     specs = _extra_specs(name)
     installed = _extra_installed(name)
     version = _installed_version(_EXTRA_VERSION_DIST[name]) if installed else ""
-    method = _install_method()
+    if _method is None:
+        raw_method = _raw_install_method() if _raw_method is None else _raw_method
+        method = _install_method() if _raw_method is None else ("pipx" if raw_method == "pipx" else "pip")
+    else:
+        raw_method = _raw_method
+        method = _method
     return ExtraStatus(name=name, installed=installed, version=version,
                        packages=specs, install_method=method,
-                       install_argv=_install_argv(method, specs))
+                       install_argv=_install_argv(method, specs, raw_method=raw_method))
 
 
 def all_extras_status() -> tuple[ExtraStatus, ...]:
     """Status of every extra, in ``EXTRAS`` order."""
-    return tuple(extra_status(n) for n in EXTRAS)
+    raw_method = _raw_install_method()
+    method = "pipx" if raw_method == "pipx" else "pip"
+    return tuple(extra_status(n, _method=method, _raw_method=raw_method) for n in EXTRAS)
 
 
 def status_to_dict(status: ExtraStatus) -> dict:
@@ -218,7 +263,7 @@ def status_to_dict(status: ExtraStatus) -> dict:
 
 
 def install_extra(name: str, *, confirm: bool = False, dry_run: bool = False,
-                  timeout_s: int = 300) -> dict:
+                  timeout_s: int = 300, on_line=None) -> dict:
     """Install one extra, always ``shell=False``, always confirmation-gated.
 
     Without ``confirm=True`` this refuses (unless ``dry_run``) and returns a
@@ -233,9 +278,10 @@ def install_extra(name: str, *, confirm: bool = False, dry_run: bool = False,
         return {"ok": False, "refused": False, "name": name,
                 "detail": f"unknown extra {name!r} "
                           f"(extras: {', '.join(EXTRAS)})"}
-    status = extra_status(name)
+    raw_method = _raw_install_method()
+    method = "pipx" if raw_method == "pipx" else "pip"
+    status = extra_status(name, _method=method, _raw_method=raw_method)
     argv = list(status.install_argv)
-    method = status.install_method
     if not confirm and not dry_run:
         return {"ok": False, "refused": True, "name": name,
                 "argv": argv, "install_method": method,
@@ -247,12 +293,36 @@ def install_extra(name: str, *, confirm: bool = False, dry_run: bool = False,
                 "argv": argv, "install_method": method,
                 "packages": list(status.packages)}
     lines: list[str] = []
-    code = update_mod.run_upgrade(argv, on_line=lines.append,
+
+    def _collect(line: str) -> None:
+        lines.append(line)
+        if on_line is not None:
+            try:
+                on_line(line)
+            except Exception:
+                pass
+
+    code = update_mod.run_upgrade(argv, on_line=_collect,
                                   timeout=float(timeout_s))
-    return {"ok": code == 0, "refused": False, "dry_run": False, "name": name,
-            "argv": argv, "install_method": method,
-            "packages": list(status.packages), "returncode": code,
-            "output": "\n".join(lines)}
+    if code == 0:
+        importlib.invalidate_caches()
+    res: dict = {
+        "ok": code == 0, "refused": False, "dry_run": False, "name": name,
+        "argv": argv, "install_method": method,
+        "packages": list(status.packages), "returncode": code,
+        "output": "\n".join(lines),
+    }
+    if code == 0 and name in ("browser", "full"):
+        res["post_install_argv"] = [
+            sys.executable, "-m", "playwright", "install", "chromium"
+        ]
+        res["post_install_notice"] = (
+            f"Run `{sys.executable} -m playwright install chromium` "
+            "to download the Chromium browser binary."
+        )
+    if code != 0 and raw_method == "user-pip" and update_mod.externally_managed():
+        res["pep668_externally_managed"] = True
+    return res
 
 
 # The default CPU router model mirrors pedacito.semantic_router's own default;

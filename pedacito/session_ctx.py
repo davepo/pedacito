@@ -149,14 +149,19 @@ class RunBudget:
     Session-scoped and synchronized: every method takes an internal lock, so a
     worker thread, the GUI stop thread, and the teardown path can all consult
     the same budget without corrupting its counters. The dataclass is mutable
-    *by design* -- ``reserved_usd`` and ``spent_usd`` are live counters, and
-    the reservation table and poison flag are runtime state -- but the
-    mutation surface is exactly the three methods below, all under the lock.
+    *by design* -- ``reserved_usd`` and ``spent_usd`` are live counters,
+    ``deadline_monotonic`` may be refreshed at per-task boundaries when no
+    whole-run cap is set, and the reservation table and poison flag are
+    runtime state -- and every mutation goes through the locked methods below.
 
     ``deadline_monotonic`` is a ``time.monotonic()`` timestamp that starts
     *before* model load; ``remaining_seconds()`` and ``check()`` read it so a
     deadline governs leases, backoff, streaming, gates, tests, teardown and
-    child launches without any wall-clock drift.
+    child launches without any wall-clock drift. ``is_whole_run_deadline`` and
+    ``whole_run_deadline_monotonic`` distinguish an explicit whole-run cap
+    (``--max-minutes > 0``) from a per-task fallback derived from
+    ``cfg.max_task_seconds`` so multi-task Auto loops refresh per-task
+    deadlines without ever extending a whole-run cap.
 
     A strict cost cap is ``max_cost_usd > 0``. In strict mode every potentially
     billable call must be reserved first with known pricing and a bounded
@@ -174,11 +179,25 @@ class RunBudget:
     # request already on the wire) can finish and record its result. New
     # billable calls still fail in check(); only timeout clamping uses this.
     grace_seconds: float = 0.0
+    # True when the deadline came from an explicit whole-run cap
+    # (--max-minutes > 0); False when derived from per-task max_task_seconds.
+    is_whole_run_deadline: bool = False
+    whole_run_deadline_monotonic: float | None = None
     _lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False, compare=False)
     _reservations: dict[str, float] = field(
         default_factory=dict, repr=False, compare=False)
     _poisoned: bool = field(default=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.whole_run_deadline_monotonic is not None:
+            self.whole_run_deadline_monotonic = float(
+                self.whole_run_deadline_monotonic)
+            self.is_whole_run_deadline = True
+            if self.deadline_monotonic is None:
+                self.deadline_monotonic = self.whole_run_deadline_monotonic
+        elif self.is_whole_run_deadline and self.deadline_monotonic is not None:
+            self.whole_run_deadline_monotonic = float(self.deadline_monotonic)
 
     @property
     def strict(self) -> bool:
@@ -301,6 +320,74 @@ class RunBudget:
                 return
             self.spent_usd += max(0.0, float(actual_usd))
 
+    def whole_run_expired(self, *, now: float | None = None) -> bool:
+        """True when this budget carries a whole-run deadline that has passed."""
+        with self._lock:
+            if not self.is_whole_run_deadline:
+                return False
+            cap = self.whole_run_deadline_monotonic
+            if cap is None:
+                cap = self.deadline_monotonic
+            if cap is None:
+                return False
+            anchor = time.monotonic() if now is None else float(now)
+            return anchor >= float(cap)
+
+    def set_whole_run_deadline(self, deadline_monotonic: float) -> float:
+        """Bind or tighten the whole-run monotonic deadline under the lock.
+
+        Never loosens an already-bound earlier whole-run deadline.
+        """
+        target = float(deadline_monotonic)
+        with self._lock:
+            was_whole = self.is_whole_run_deadline
+            if was_whole and self.whole_run_deadline_monotonic is not None:
+                target = min(float(self.whole_run_deadline_monotonic), target)
+            self.is_whole_run_deadline = True
+            self.whole_run_deadline_monotonic = target
+            if (not was_whole
+                    or self.deadline_monotonic is None
+                    or float(self.deadline_monotonic) > target):
+                self.deadline_monotonic = target
+            return target
+
+    def refresh_task_deadline(
+        self,
+        task_seconds: float | None,
+        *,
+        now: float | None = None,
+    ) -> float | None:
+        """Refresh the active per-task ``deadline_monotonic`` at a task boundary.
+
+        - When ``is_whole_run_deadline`` is False (unbounded multi-task run
+          capped only per-task by ``max_task_seconds``): sets
+          ``deadline_monotonic`` to ``now + task_seconds`` (or ``None`` when
+          ``task_seconds <= 0``), preserving all cost/spend/reservation state.
+        - When ``is_whole_run_deadline`` is True: never extends past
+          ``whole_run_deadline_monotonic``; clamps ``deadline_monotonic`` to
+          ``min(whole_run_deadline_monotonic, now + task_seconds)`` when
+          ``task_seconds > 0`` (or keeps ``whole_run_deadline_monotonic`` when
+          ``task_seconds <= 0``).
+        """
+        anchor = time.monotonic() if now is None else float(now)
+        secs = max(0.0, float(task_seconds or 0.0))
+        task_deadline = (anchor + secs) if secs > 0.0 else None
+        with self._lock:
+            if self.is_whole_run_deadline:
+                whole_cap = self.whole_run_deadline_monotonic
+                if whole_cap is None:
+                    whole_cap = self.deadline_monotonic
+                if whole_cap is None:
+                    self.deadline_monotonic = task_deadline
+                elif task_deadline is None:
+                    self.deadline_monotonic = float(whole_cap)
+                else:
+                    self.deadline_monotonic = min(
+                        float(whole_cap), task_deadline)
+            else:
+                self.deadline_monotonic = task_deadline
+            return self.deadline_monotonic
+
     def snapshot(self) -> dict[str, Any]:
         """JSON-safe summary of the budget's limits and live state."""
         with self._lock:
@@ -309,6 +396,10 @@ class RunBudget:
                     float(self.deadline_monotonic)
                     if self.deadline_monotonic is not None else None),
                 "remaining_seconds": self.remaining_seconds(),
+                "is_whole_run_deadline": bool(self.is_whole_run_deadline),
+                "whole_run_deadline_monotonic": (
+                    float(self.whole_run_deadline_monotonic)
+                    if self.whole_run_deadline_monotonic is not None else None),
                 "max_cost_usd": float(self.max_cost_usd),
                 "reserved_usd": round(float(self.reserved_usd), 6),
                 "spent_usd": round(float(self.spent_usd), 6),

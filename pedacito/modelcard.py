@@ -216,12 +216,14 @@ def _refilter_saved_cards() -> dict:
 
 def card_fingerprint(info: dict | None = None, cfg=None) -> dict:
     """The served artifact's identity: file size, server context length,
-    model digest and quantization -- whatever is actually known (ARCH-25).
+    model digest, quantization, and optional runtime/tokenizer/template/alias
+    target -- whatever is actually known (ARCH-25 / A3).
 
     ``info`` is live server metadata (``client.model_info()``); ``cfg`` only
-    contributes the file size / digest / quant the config already carries.
-    The client's ``context_tokens`` budget is deliberately NOT a fingerprint
-    field: auto-fit may shrink it without the served model changing at all.
+    contributes the file size / digest / quant / template / runtime the config
+    already carries. The client's ``context_tokens`` budget is deliberately NOT
+    a fingerprint field: auto-fit may shrink it without the served model
+    changing at all.
     """
     info = info if isinstance(info, dict) else {}
 
@@ -250,25 +252,170 @@ def card_fingerprint(info: dict | None = None, cfg=None) -> dict:
         quant = str(getattr(cfg, "model_quant", "") or "").strip()
     if quant:
         fp["quantization"] = quant.lower()
+    runtime = str(info.get("runtime") or info.get("source") or "").strip()
+    if not runtime and cfg is not None:
+        runtime = str(getattr(cfg, "server_kind", "") or "").strip()
+    if runtime:
+        fp["runtime"] = runtime.lower()
+    tokenizer = str(info.get("tokenizer") or info.get("tokenizer_id") or "").strip()
+    if not tokenizer and cfg is not None:
+        tokenizer = str(getattr(cfg, "tokenizer", "") or "").strip()
+    if tokenizer:
+        fp["tokenizer"] = tokenizer
+    template = str(info.get("template") or info.get("chat_template") or "").strip()
+    if not template and cfg is not None:
+        template = str(getattr(cfg, "chat_template", "") or getattr(cfg, "template", "") or "").strip()
+    if template:
+        fp["template"] = template
+    resolved = str(info.get("resolved_model") or info.get("canonical_model") or "").strip()
+    if resolved:
+        fp["resolved_model"] = resolved
     return fp
+
+
+def _legacy_card_fingerprint(card) -> dict:
+    """Extract any implicit identity fields stored on a legacy card without a
+    ``fingerprint`` dict (e.g. ``measured.size_bytes``, ``measured.context_length``)."""
+    if not isinstance(card, dict) or not card:
+        return {}
+    measured = card.get("measured") if isinstance(card.get("measured"), dict) else {}
+    pseudo_info = {
+        "size_bytes": measured.get("size_bytes") or card.get("size_bytes"),
+        "context_length": measured.get("context_length") or card.get("context_length"),
+        "digest": measured.get("model_digest") or card.get("model_digest"),
+        "quantization": measured.get("quantization") or card.get("quantization"),
+        "runtime": measured.get("runtime") or card.get("runtime"),
+        "tokenizer": measured.get("tokenizer") or card.get("tokenizer"),
+        "template": measured.get("template") or card.get("template"),
+        "resolved_model": card.get("resolved_model"),
+    }
+    return card_fingerprint(pseudo_info, None)
+
+
+_FINGERPRINT_FIELDS = (
+    "size_bytes",
+    "context_length",
+    "model_digest",
+    "quantization",
+    "runtime",
+    "tokenizer",
+    "template",
+    "resolved_model",
+)
 
 
 def fingerprint_drift(card, info: dict | None = None, cfg=None) -> list[str]:
     """Fingerprint fields where current evidence contradicts the saved card.
 
-    Empty for a card without a fingerprint (pre-WP-9006 cards stay valid) and
-    whenever either side is unknown -- a missing reader is never a change.
-    A non-empty result means the card measured a DIFFERENT artifact (another
-    quant, a re-pulled digest, a resized server window) and must not steer
-    budgets until re-calibration.
+    Also inspects legacy cards lacking an explicit ``fingerprint`` dict by
+    reading implicit identity fields (``measured.size_bytes``,
+    ``measured.context_length``, ``url``, etc.) when present. Empty when no
+    saved identity exists or whenever either side is unknown.
     """
-    fp = (card or {}).get("fingerprint") if isinstance(card, dict) else None
-    if not isinstance(fp, dict) or not fp:
+    if not isinstance(card, dict) or not card:
         return []
+    fp = card.get("fingerprint")
+    if not isinstance(fp, dict) or not fp:
+        fp = _legacy_card_fingerprint(card)
     now = card_fingerprint(info, cfg)
-    return [key for key in ("size_bytes", "context_length", "model_digest",
-                            "quantization")
-            if fp.get(key) and now.get(key) and fp[key] != now[key]]
+    drift = [
+        key for key in _FINGERPRINT_FIELDS
+        if fp.get(key) and now.get(key) and str(fp[key]).lower() != str(now[key]).lower()
+    ]
+    card_url = str(card.get("url") or "").strip()
+    cfg_url = str(getattr(cfg, "base_url", "") or "").strip() if cfg is not None else ""
+    if card_url and cfg_url:
+        try:
+            from .llm.transports.local import _canonical_endpoint
+            if _canonical_endpoint(card_url) != _canonical_endpoint(cfg_url):
+                drift.append("endpoint")
+        except Exception:
+            if card_url.rstrip("/").lower() != cfg_url.rstrip("/").lower():
+                drift.append("endpoint")
+    return drift
+
+
+def verify_card_identity(card, info: dict | None = None, cfg=None, *,
+                         invalidate_on_mismatch: bool = True) -> dict:
+    """A3: Verify a model card's artifact/endpoint/runtime/quantization/
+    tokenizer/template/context identity against live info and config.
+
+    Legacy cards without a ``fingerprint`` dict are marked
+    ``verified=False, requires_reprobe=True, legacy_no_fingerprint=True`` so
+    callers know identity could not be verified and must re-probe / cold-prefill
+    before reusing persisted KV or calibration assumptions. Any detected
+    contradiction or repointed alias triggers ``invalidate_readiness``.
+    """
+    if not isinstance(card, dict) or not card:
+        return {
+            "verified": False,
+            "status": "missing_card",
+            "requires_reprobe": True,
+            "legacy_no_fingerprint": False,
+            "drift": [],
+            "alias_repointed": False,
+            "missing_identity_fields": ["card"],
+            "reason": "No saved model card.",
+        }
+
+    fp = card.get("fingerprint")
+    has_fp = isinstance(fp, dict) and bool(fp)
+    drift = fingerprint_drift(card, info, cfg)
+    alias_repointed = "resolved_model" in drift
+
+    if drift:
+        if invalidate_on_mismatch:
+            try:
+                from .llm.transports.local import invalidate_readiness
+                url = str(getattr(cfg, "base_url", "") or card.get("url") or "")
+                model = str(getattr(cfg, "model", "") or card.get("model") or "")
+                if url:
+                    invalidate_readiness(
+                        url, model or None,
+                        reason="alias_repointed" if alias_repointed else "fingerprint_drift:" + ",".join(drift),
+                    )
+            except Exception:
+                pass
+        return {
+            "verified": False,
+            "status": "drifted",
+            "requires_reprobe": True,
+            "legacy_no_fingerprint": not has_fp,
+            "drift": drift,
+            "alias_repointed": alias_repointed,
+            "missing_identity_fields": [],
+            "reason": f"Model card identity drifted on: {', '.join(drift)}.",
+        }
+
+    if not has_fp:
+        missing = [
+            k for k in ("endpoint", "runtime", "quantization", "tokenizer", "template", "context_length")
+            if not (card.get(k) or (card.get("measured") or {}).get(k))
+        ]
+        return {
+            "verified": False,
+            "status": "unverified_identity",
+            "requires_reprobe": True,
+            "legacy_no_fingerprint": True,
+            "drift": [],
+            "alias_repointed": False,
+            "missing_identity_fields": missing,
+            "reason": (
+                "Legacy model card lacks a fingerprint; endpoint/runtime/quantization/"
+                "tokenizer/template/context identity cannot be verified without re-probing."
+            ),
+        }
+
+    return {
+        "verified": True,
+        "status": "verified",
+        "requires_reprobe": False,
+        "legacy_no_fingerprint": False,
+        "drift": [],
+        "alias_repointed": False,
+        "missing_identity_fields": [],
+        "reason": "",
+    }
 
 
 def load(cfg, allow_stale: bool = False) -> dict | None:
@@ -280,12 +427,20 @@ def load(cfg, allow_stale: bool = False) -> dict | None:
     if not isinstance(card, dict) or card.get("version") not in (1, CARD_VERSION):
         return None
     card["_needs_recalibrate"] = card.get("version") != CARD_VERSION
-    # ARCH-25: fingerprint stale invalidation -- a card whose served artifact
-    # changed (quant re-pull, digest, server num_ctx) is shown but not applied.
+    # ARCH-25 / A3: fingerprint stale invalidation -- a card whose served artifact
+    # changed (quant re-pull, digest, server num_ctx, alias) is shown but not applied.
+    fp = card.get("fingerprint")
+    if not isinstance(fp, dict) or not fp:
+        card["_identity_unverified"] = True
+        card["_requires_reprobe"] = True
+    else:
+        card["_identity_unverified"] = False
+        card["_requires_reprobe"] = False
     drift = fingerprint_drift(card, cfg=cfg)
     if drift:
         card["_needs_recalibrate"] = True
         card["_fingerprint_drift"] = drift
+        card["_requires_reprobe"] = True
     age_days = (time.time() - float(card.get("ts", 0))) / 86400
     if age_days > CARD_TTL_DAYS and not allow_stale:
         return None
@@ -2077,12 +2232,24 @@ def _mean_sd(vals: list) -> tuple[float, float]:
     return mean, statistics.stdev(vals)
 
 
-def _repeat(probe, repeats: int, *args):
+def _repeat(probe, repeats: int, *args, cancel_event=None):
     """Run `probe(*args)` `repeats` times; each call returns `(value, ...,
-    notes)`. Returns (per-position value lists, flattened notes)."""
+    notes)`. Returns (per-position value lists, flattened notes). A set
+    `cancel_event` aborts the batch between probes (Stop must not wait out a
+    full calibration suite)."""
     cols: list[list] = []
     notes: list[str] = []
+    if cancel_event is None and args:
+        # The probe's first arg is the client; honour its cancellation token
+        # (or its config's) so a GUI Stop aborts a long calibration batch.
+        cancel_event = getattr(args[0], "cancel_event", None)
+        if cancel_event is None and args[0] is not None:
+            cancel_event = getattr(getattr(args[0], "cfg", None),
+                                   "_cancel_event", None)
     for _ in range(repeats):
+        if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+            from .llm import CancelledError
+            raise CancelledError("calibration cancelled (Stop pressed)")
         out = probe(*args)
         vals = list(out[:-1])
         if not cols:
@@ -2101,7 +2268,7 @@ def _store(measured: dict, name: str, values: list) -> None:
     measured[f"{name}_sd"] = round(sd, 2)
 
 
-def calibrate_image_model(cfg, verbose: bool = True) -> dict:
+def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
     """Calibrate an image-generator profile with ONE lightweight probe.
 
     A single `generate_image` call ("solid blue square on white background",
@@ -2127,7 +2294,7 @@ def calibrate_image_model(cfg, verbose: bool = True) -> dict:
         with tempfile.TemporaryDirectory(prefix="pedacito-image-") as td:
             result = imagegen.generate_image(
                 cfg, "solid blue square on white background",
-                size="512x512", steps=4, root=td)
+                size="512x512", steps=4, root=td, cancel_event=cancel_event)
             ok = bool(result.get("ok"))
             fmt = str(result.get("format") or "")
             width = int(result.get("width") or 0)
@@ -2159,19 +2326,24 @@ def calibrate_image_model(cfg, verbose: bool = True) -> dict:
 
 
 def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
-              repeats: int | None = None) -> dict:
+              repeats: int | None = None, cancel_event=None) -> dict:
     """Run the suite and return the card (not saved; see `save_card`).
 
     Each skill probe runs `repeats` times (default 3, or 1 for `quick`) so the
     card records a mean and spread instead of one noisy sample; `choose()`
-    reads the means."""
+    reads the means. A set `cancel_event` (or the client's) aborts between
+    probes so Stop never waits out the whole suite."""
     from .config import _endpoint_is_local, is_hosted, is_local_moe
+
+    cancel_event = (cancel_event if cancel_event is not None
+                    else getattr(client, "cancel_event", None))
 
     # An image-generator profile has no chat/edit surface: run the image probe
     # instead of the text-LLM suite (the `client` is never used).
     from . import imagegen
     if imagegen.profile_is_image_model(cfg):
-        return calibrate_image_model(cfg, verbose=verbose)
+        return calibrate_image_model(cfg, verbose=verbose,
+                                     cancel_event=cancel_event)
 
     if repeats is None:
         repeats = 1 if quick else 3

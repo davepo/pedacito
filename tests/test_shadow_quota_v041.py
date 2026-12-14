@@ -142,7 +142,8 @@ def test_plan_counts_bytes_without_following_links(tmp_path):
     root = tmp_path / "proj"
     root.mkdir()
     _py(root, "a.py", "x = 1\n")
-    cp = checkpoints.create_checkpoint(root, "base", mode="manual")
+    cp = checkpoints.create_checkpoint(root, "base", mode="manual",
+                                       content_addressed=False)
     snap = checkpoints.snapshot_dir(root, cp["id"])
 
     outside = tmp_path / "outside.bin"
@@ -248,7 +249,8 @@ def test_apply_skips_a_target_that_became_protected(tmp_path):
     root = tmp_path / "proj"
     root.mkdir()
     _py(root, "a.py", "x = 1\n")
-    cp = checkpoints.create_checkpoint(root, "base", mode="manual")
+    cp = checkpoints.create_checkpoint(root, "base", mode="manual",
+                                       content_addressed=False)
     plan = {"to_delete": [
         {"kind": "snapshot", "id": cp["id"],
          "rel": checkpoints.snapshot_dir(root, cp["id"]).relative_to(root).as_posix(),
@@ -276,7 +278,8 @@ def test_concurrent_gc_preserves_protected_history(tmp_path):
     root = tmp_path / "proj"
     root.mkdir()
     _py(root, "a.py", "x = 1\n")
-    cp = checkpoints.create_checkpoint(root, "base", mode="manual")
+    cp = checkpoints.create_checkpoint(root, "base", mode="manual",
+                                       content_addressed=False)
     bak = root / ".pedacito" / "backups" / "20200101-000000"
     bak.mkdir(parents=True)
     (bak / "a.py").write_text("old\n", encoding="utf-8")
@@ -324,7 +327,8 @@ def test_enforce_quota_reports_unsatisfiable(tmp_path):
     root = tmp_path / "proj"
     root.mkdir()
     _py(root, "a.py", "x = 1\n")
-    checkpoints.create_checkpoint(root, "base", mode="manual")
+    checkpoints.create_checkpoint(root, "base", mode="manual",
+                                  content_addressed=False)
     snap = checkpoints.snapshot_dir(root, checkpoints.head_id(root))
     (snap / "big.txt").write_bytes(b"B" * (2 * 1024 * 1024))
     cfg = Config()

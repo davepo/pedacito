@@ -12,6 +12,7 @@ test_gui."""
 # parameter, which ruff otherwise reads as a redefinition.
 # ruff: noqa: F811
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -283,10 +284,16 @@ def test_load_caps_at_the_newest_threads(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "MAX_THREADS", 2)
     d = core.threads_dir(tmp_path)
     d.mkdir(parents=True)
-    for i, ts in enumerate((100.0, 300.0, 200.0)):
-        (d / f"t{i}.json").write_text(json.dumps(
+    base_ts = 1_700_000_000.0
+    for i, offset in enumerate((100.0, 300.0, 200.0)):
+        ts = base_ts + offset
+        p = d / f"t{i}.json"
+        p.write_text(json.dumps(
             {"id": f"t{i}", "title": "x", "created_at": ts, "updated_at": ts,
              "messages": []}), encoding="utf-8")
+        # load_thread_records pre-sorts by filesystem mtime before parsing JSON;
+        # set explicit mtimes so coarse NTFS clock resolution cannot tie them.
+        os.utime(p, (ts, ts))
     recs = core.load_thread_records(tmp_path)
     assert [r["id"] for r in recs] == ["t1", "t2"]
     # an empty project loads no threads and still gets a usable chat

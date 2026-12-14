@@ -105,13 +105,13 @@ function ExternalRoots() {
   const total = readRoots.length + writeRoots.length + grants.length;
 
   const rootRow = (value, kind) => html`
-    <li key={kind + ':' + value} class="security-row">
+    <li key=${kind + ':' + value} class="security-row">
       <code>${value}</code>
       <button class="small" title=${PDC.t('gui.security.roots_revoke', null, 'Revoke')}
               onClick=${() => revoke(kind, value)}>${PDC.t('gui.security.roots_revoke', null, 'Revoke')}</button>
     </li>`;
   const grantRow = (g) => html`
-    <li key={'grant:' + g.category + ':' + g.key} class="security-row">
+    <li key=${'grant:' + g.category + ':' + g.key} class="security-row">
       <code>${g.key}</code>
       <span class="mask">${g.label || g.category} \u00B7 ${g.scope || 'session'}</span>
       <button class="small" title=${PDC.t('gui.security.roots_revoke', null, 'Revoke')}

@@ -185,11 +185,16 @@ def forget(root, needle: str, scope: str = "project") -> int:
     n = [0]
 
     def mutate(data: dict[str, list[str]]) -> None:
+        # Count against the FINAL state, not by accumulation: `_update_memory`
+        # runs the updater more than once (a no-op fast path), and `n[0] +=`
+        # would double-count the same removed line across those passes.
+        removed = 0
         for c in CATEGORIES:
             keep = [x for x in data[c]
                     if low not in x.lower() and _hash(x) != low]
-            n[0] += len(data[c]) - len(keep)
+            removed += len(data[c]) - len(keep)
             data[c] = keep
+        n[0] = removed
 
     _update_memory(path, mutate)
     return n[0]

@@ -26,7 +26,7 @@ from ... import security as security_mod
 from ... import todo as todo_mod
 from ... import fileio, trajectories, workspace
 from ...edits import Result, parse_edits
-from ...llm import CancelledError, LLMError
+from ...llm import CancelledError, LLMError, RunCancelledError
 
 from ..planner import (
     _REMEDIATION_TITLE,
@@ -1127,8 +1127,18 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
         exc_type = sys.exc_info()[0]
         if exc_type is None:
             status = "completed"
-        elif issubclass(exc_type, CancelledError):
+        elif issubclass(exc_type, (CancelledError, KeyboardInterrupt)):
+            # CancelledError/RunCancelledError and a KeyboardInterrupt from the
+            # Stop thread are both user cancellations, not failures.
             status = "cancelled"
+            if pre_entry is not None and getattr(cfg, "checkpoints", True):
+                try:
+                    from ... import checkpoints as _ckpts
+                    _ckpts.record_cancelled_checkpoint(
+                        root, f"cancelled: {task[:60]}", mode="cancelled",
+                    )
+                except Exception:
+                    pass
         else:
             status = "failed"
         _svc._journal_close(cfg, status=status)
@@ -1220,6 +1230,9 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
             try:
                 return _svc._run_task_once(root, cfg, esc, Agent(idx, esc, cfg), idx,
                                       task, **kw)
+            except (CancelledError, RunCancelledError, KeyboardInterrupt):
+                # A Stop must never silently fall back to a worker run.
+                raise
             except LLMError as e:
                 # The escalate model is unreachable mid-run: fall back to the
                 # ordinary worker ladder rather than dropping the task.
@@ -1230,7 +1243,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
             cfg._task_escalation_reason = reason
     try:
         tr = _svc._run_task_once(root, cfg, client, agent, idx, task, **kw)
-    except (BudgetExceeded, CancelledError):
+    except (BudgetExceeded, CancelledError, RunCancelledError, KeyboardInterrupt):
         raise
     except LLMError as e:
         fb = roles_mod.client_for(cfg, "fallback", client)

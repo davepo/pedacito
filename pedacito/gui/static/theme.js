@@ -31,6 +31,17 @@
       Object.keys(cached).forEach(function (k) {
         if (cached[k]) r.setProperty(k, cached[k]);
       });
+      var bgHex = String(cached['--bg'] || '').replace('#', '');
+      if (bgHex.length === 6) {
+        var lum = (0.2126 * parseInt(bgHex.slice(0, 2), 16)
+          + 0.7152 * parseInt(bgHex.slice(2, 4), 16)
+          + 0.0722 * parseInt(bgHex.slice(4, 6), 16)) / 255;
+        var sch = lum > 0.55 ? 'light' : 'dark';
+        r.colorScheme = sch;
+        document.documentElement.dataset.scheme = sch;
+      }
+    } else {
+      document.documentElement.removeAttribute('data-scheme');
     }
     var lang = localStorage.getItem('pedacito_lang');
     if (LANGS.indexOf(lang) >= 0) {

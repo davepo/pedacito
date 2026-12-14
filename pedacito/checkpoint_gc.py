@@ -123,9 +123,52 @@ def _protected_snapshot_ids(root: Path) -> dict[str, str]:
     return protected
 
 
-def _snapshot_targets(root: Path, protected: dict[str, str]
+def _manifest_storage(path: Path) -> str | None:
+    """A manifest file's ``storage`` field, or None when unreadable/invalid."""
+    import json
+    try:
+        if not path.is_file() or path.is_symlink() \
+                or security.is_junction_or_reparse(path):
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    storage = data.get("storage")
+    return str(storage) if isinstance(storage, str) else None
+
+
+def _content_addressed_snapshot_ids(root: Path) -> set[str]:
+    """Checkpoint ids whose snapshot is content-addressed (no directory tree).
+
+    A content-addressed snapshot's on-disk record is its manifest (the bytes
+    live in the shared recovery store, keyed by SHA-256). GC treats the
+    manifest as the deletable snapshot record, so the id is excluded from the
+    ordinary manifest quota accounting to avoid double counting.
+    """
+    base = checkpoints.checkpoint_root(root) / checkpoints.MANIFEST_DIR
+    out: set[str] = set()
+    try:
+        entries = sorted(base.glob("*.json")) if base.is_dir() else []
+    except OSError:
+        return out
+    for p in entries:
+        if _manifest_storage(p) == "content_addressed":
+            out.add(p.stem)
+    return out
+
+
+def _snapshot_targets(root: Path, protected: dict[str, str],
+                      ca_ids: set[str] | None = None
                       ) -> tuple[list[dict], list[dict]]:
-    """(eligible, protected) tree-snapshot targets, oldest (index) first."""
+    """(eligible, protected) snapshot targets, oldest (index) first.
+
+    A legacy directory snapshot targets its ``snapshots/<cid>/`` tree; a
+    content-addressed snapshot targets its ``manifests/<cid>.json`` record
+    (the shared blobs are accounted separately via ``recovery_store_bytes``).
+    """
+    ca_ids = ca_ids if ca_ids is not None else _content_addressed_snapshot_ids(root)
     data = checkpoints._load_index(root)
     eligible: list[dict] = []
     kept: list[dict] = []
@@ -134,15 +177,26 @@ def _snapshot_targets(root: Path, protected: dict[str, str]
         if not cid:
             continue
         sdir = checkpoints.snapshot_dir(root, cid)
+        is_dir = False
         try:
-            if not sdir.is_dir() or sdir.is_symlink() \
-                    or security.is_junction_or_reparse(sdir):
-                continue
+            is_dir = sdir.is_dir() and not sdir.is_symlink() \
+                and not security.is_junction_or_reparse(sdir)
         except OSError:
+            is_dir = False
+        if is_dir:
+            rec = {"kind": KIND_SNAPSHOT, "id": cid,
+                   "rel": sdir.relative_to(root).as_posix(),
+                   "bytes": _count_regular_bytes(sdir)}
+        elif cid in ca_ids:
+            mpath = checkpoints.snapshot_manifest_path(root, cid)
+            rec = {"kind": KIND_SNAPSHOT, "id": cid,
+                   "rel": mpath.relative_to(root).as_posix(),
+                   "bytes": _count_regular_bytes(mpath),
+                   "content_addressed": True}
+        else:
+            # Neither a directory tree nor a content-addressed manifest: a
+            # broken/dangling checkpoint. Leave it out of the quota walk.
             continue
-        rec = {"kind": KIND_SNAPSHOT, "id": cid,
-               "rel": sdir.relative_to(root).as_posix(),
-               "bytes": _count_regular_bytes(sdir)}
         if cid in protected:
             rec["reason"] = protected[cid]
             kept.append(rec)
@@ -207,7 +261,8 @@ def _backup_targets(root: Path) -> tuple[list[dict], list[dict]]:
     return eligible, []
 
 
-def _manifest_targets(root: Path, protected: dict[str, str]
+def _manifest_targets(root: Path, protected: dict[str, str],
+                      ca_ids: set[str] | None = None
                       ) -> tuple[list[dict], list[dict]]:
     """(eligible, protected) snapshot integrity manifests, oldest id first.
 
@@ -215,7 +270,12 @@ def _manifest_targets(root: Path, protected: dict[str, str]
     to the quota before WP-8106. It mirrors its checkpoint's protection: a
     protected head/ancestor/in-flight/safety snapshot keeps its manifest too.
     An orphan manifest (its snapshot already gone) is eligible.
+
+    A content-addressed snapshot's manifest is the snapshot record itself and
+    is accounted (and deleted) as a ``snapshot`` target, so it is excluded here
+    to avoid double counting.
     """
+    ca_ids = ca_ids if ca_ids is not None else _content_addressed_snapshot_ids(root)
     base = checkpoints.checkpoint_root(root) / checkpoints.MANIFEST_DIR
     eligible: list[dict] = []
     kept: list[dict] = []
@@ -231,6 +291,8 @@ def _manifest_targets(root: Path, protected: dict[str, str]
         except OSError:
             continue
         cid = p.stem
+        if cid in ca_ids:
+            continue
         rec = {"kind": KIND_MANIFEST, "id": cid,
                "rel": p.relative_to(root).as_posix(),
                "bytes": _count_regular_bytes(p)}
@@ -283,10 +345,11 @@ def plan_checkpoint_gc(root: Path, quota_bytes: int) -> dict[str, Any]:
     root = Path(root).resolve()
     quota = max(0, int(quota_bytes))
     protected_ids = _protected_snapshot_ids(root)
-    snap_eligible, snap_kept = _snapshot_targets(root, protected_ids)
+    ca_ids = _content_addressed_snapshot_ids(root)
+    snap_eligible, snap_kept = _snapshot_targets(root, protected_ids, ca_ids)
     rat_eligible, rat_kept = _ratchet_targets(root)
     bak_eligible, _ = _backup_targets(root)
-    man_eligible, man_kept = _manifest_targets(root, protected_ids)
+    man_eligible, man_kept = _manifest_targets(root, protected_ids, ca_ids)
     conv_eligible, _ = _conversation_targets(root)
     eligible = (snap_eligible + rat_eligible + bak_eligible
                 + man_eligible + conv_eligible)
@@ -365,6 +428,30 @@ def _validate_target(root: Path, t: dict, protected_ids: dict[str, str],
     if not isinstance(rel, str):
         return False, "missing rel"
     kind = t.get("kind")
+    if bool(t.get("content_addressed")) and kind == KIND_SNAPSHOT:
+        # A content-addressed snapshot's rel is its manifest file (no directory
+        # tree). Validate containment like any other store path, then treat it
+        # as a deletable file.
+        path = root / rel
+        try:
+            if path.is_symlink() or security.is_junction_or_reparse(path):
+                return False, "link-or-junction"
+            resolved = path.resolve()
+            if not resolved.is_relative_to((root / ".pedacito").resolve()):
+                return False, "escapes .pedacito"
+        except OSError:
+            return False, "unresolvable"
+        cid = str(t.get("id") or "")
+        if not cid:
+            return False, "missing id"
+        # The rel must be THIS snapshot's own manifest under
+        # `.pedacito/checkpoints/manifests/` -- never an arbitrary store path
+        # such as `.pedacito/index.db` (WP-9102.2C P2).
+        if _rel_kind(rel) != KIND_MANIFEST or Path(rel).stem != cid:
+            return False, "unsafe or mismatched store path"
+        if cid in protected_ids:
+            return False, "became protected"
+        return (True, "") if path.is_file() else (False, "already-absent")
     if _rel_kind(rel) is None or _rel_kind(rel) != kind:
         return False, "unsafe or mismatched store path"
     path = root / rel

@@ -673,6 +673,8 @@
   "gui.scout": "Scout",
   "gui.auto_route": "Auto-Delegieren",
   "gui.auto_route_title": "Delegation an Spezialisten (auto_route_specialties): Jede Aufgabe geht an das Modellprofil, dessen Spezialisierungen am besten passen. Das Routing nach Chat-Modus (Ask/Task/Auto/Plan) ist davon getrennt.",
+  "gui.subagents": "Subagenten",
+  "gui.subagents_title": "Subagenten (allow_subagents): Erlaubt dem Agenten, isolierte Worker-Subagenten für parallele Recherche-, Programmier- oder Prüfaufgaben zu starten.",
   "gui.post_edit_verify": "Nach Änderung prüfen",
   "gui.indexed": "indiziert",
   "gui.no_index": "kein Index",
@@ -1883,5 +1885,16 @@
   "tui.persona.unknown": "Unbekanntes Persona-Paket '{id}'. Verfügbar: {available}",
   "tui.persona.usage": "Verwendung: /persona [id|list|default]",
   "cli.opt.persona_pack": "stilistisches Persona-Paket (default, the_captain, the_maverick, the_fixer, the_atelier, the_alchemist oder Benutzerpaket-ID)",
-  "cli.opt.agent_role": "funktionale AgentPersona-Rolle (planner, builder, reviewer, tester, documenter, creator); Alias für --persona"
+  "cli.opt.agent_role": "funktionale AgentPersona-Rolle (planner, builder, reviewer, tester, documenter, creator); Alias für --persona",
+  "gui.session.subagent_pill": "Subagent",
+  "gui.session.subagents_count": "{count} Subagent(en)",
+  "gui.session.status_running": "Läuft",
+  "gui.session.status_waiting_subagent": "Wartet auf Subagent",
+  "gui.session.status_waiting_permission": "Wartet auf Berechtigung",
+  "gui.session.status_waiting_review": "Wartet auf Prüfung",
+  "gui.session.status_paused_rate_limit": "Pausiert (Rate-Limit-Abklingzeit)",
+  "gui.session.status_done": "Abgeschlossen",
+  "gui.session.status_stopped": "Gestoppt",
+  "gui.session.status_failed": "Fehlgeschlagen",
+  "gui.session.status_idle": "Leerlauf"
 }

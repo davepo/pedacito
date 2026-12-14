@@ -64,6 +64,8 @@ EXCLUDED_DIRS = frozenset({
     ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".nox",
     ".idea", ".vscode", ".next", ".nuxt", ".output", ".turbo",
     ".gradle", "target", "vendor", "Pods", "Carthage",
+    "Library", "Temp", "Obj", "Intermediate", "Saved",
+    "DerivedDataCache", "Binaries", ".godot",
 })
 
 # pytest's per-run temp tree is a PREFIX (`pytest-of-<user>`), not a fixed
@@ -81,13 +83,18 @@ BINARY_EXTS = frozenset({
     ".exe", ".dll", ".so", ".dylib", ".a", ".o", ".obj", ".pyc", ".pyo",
     ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp3", ".mp4", ".webm",
     ".ogg", ".wav", ".mov", ".avi", ".mkv", ".sqlite", ".db", ".wasm",
+    # Game, scientific, and ML binary/columnar artifacts.
+    ".uasset", ".fbx", ".glb", ".dds", ".ktx2",
+    ".h5", ".hdf5", ".nc", ".npy", ".npz", ".fits", ".vtk",
+    ".safetensors", ".gguf", ".pt", ".pth", ".ckpt", ".onnx",
+    ".parquet", ".arrow",
 })
 
 MAX_BINARY_BYTES = 2_000_000       # "binary artifacts over 2MB" are skipped
 MAX_TEXT_BYTES = 8_000_000         # sanity cap for very large text files
 MAX_LABEL = 200
 
-MODES = ("task", "auto", "new", "manual", "restore")
+MODES = ("task", "auto", "new", "manual", "restore", "cancelled")
 
 
 @contextmanager
@@ -271,6 +278,23 @@ def _is_binary(path: Path) -> bool:
         return True
 
 
+SQLITE_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3"})
+
+
+def _is_live_db(path: Path) -> bool:
+    """True when `path` is a SQLite database or one of its live sidecars.
+
+    A live database can change mid-run (or mid-copy), so a checkpoint snapshot
+    of it is never a consistent code-Undo backup. It is omitted from snapshots
+    entirely rather than promised as restorable (G4 / W062).
+    """
+    name = path.name.lower()
+    if name.endswith("-wal") or name.endswith("-shm") \
+            or name.endswith("-journal"):
+        return True
+    return path.suffix.lower() in SQLITE_SUFFIXES
+
+
 def _trackable(path: Path) -> bool:
     """True when `path` is a regular source/asset file worth snapshotting."""
     try:
@@ -280,6 +304,10 @@ def _trackable(path: Path) -> bool:
         size = path.stat().st_size
     except OSError:
         return False
+    # Live SQLite DBs are never a consistent snapshot, so they are omitted
+    # (and therefore never misclassified as newly-created on Undo).
+    if _is_live_db(path):
+        return False
     binary = _is_binary(path)
     if binary:
         return size <= MAX_BINARY_BYTES
@@ -287,22 +315,40 @@ def _trackable(path: Path) -> bool:
 
 
 def iter_workspace_files(root) -> list[tuple[str, Path]]:
-    """Every snapshot-tracked file under `root`, as (relative POSIX, path)."""
+    """Every snapshot-tracked file under `root`, as (relative POSIX, path).
+
+    Respects ``.pedacitoignore`` and ``.gitignore`` (and their built-in
+    defaults) via :class:`~pedacito.select.Matcher`, so an ignored file or
+    directory is never snapshotted into a checkpoint (WP-9102.6)."""
     root = Path(root).resolve()
     out: list[tuple[str, Path]] = []
     if not root.is_dir():
         return out
+    try:
+        from .select import Matcher
+        matcher = Matcher.from_files(root)
+    except Exception:                       # never block a checkpoint on ignore IO
+        matcher = None
     for dirpath, dirnames, filenames in os.walk(root):
         d = Path(dirpath)
-        dirnames[:] = sorted(
-            name for name in dirnames
-            if not _excluded_dir(name) and not (d / name).is_symlink()
-            and not security.is_junction_or_reparse(d / name))
+        kept_dirs: list[str] = []
+        for name in sorted(dirnames):
+            child = d / name
+            if _excluded_dir(name) or child.is_symlink() \
+                    or security.is_junction_or_reparse(child):
+                continue
+            if matcher is not None and matcher.prunable_dir(
+                    child.relative_to(root).as_posix()):
+                continue
+            kept_dirs.append(name)
+        dirnames[:] = kept_dirs
         for name in sorted(filenames):
             p = d / name
             try:
                 rel = p.relative_to(root).as_posix()
             except ValueError:
+                continue
+            if matcher is not None and matcher.excluded(rel):
                 continue
             # Defense in depth: secret/credential material is never opened,
             # hashed or copied into `.pedacito/checkpoints/snapshots/<id>/`
@@ -404,6 +450,12 @@ def verify_recovery_snapshot(root, checkpoint_id: str,
     genuine empty snapshot passes only when its verified manifest says zero
     files. This is the recovery-only gate; ordinary ``checkout``/``undo`` keep
     their legacy snapshot behavior.
+
+    Handles both storage formats transparently: a legacy directory snapshot
+    (``storage == "directory"``) is walked and every file re-hashed, while a
+    content-addressed snapshot (``storage == "content_addressed"``) verifies
+    that each named SHA-256 blob exists in the recovery store and still hashes
+    to its digest.
     """
     root = Path(root)
     cid = str(checkpoint_id or "")
@@ -412,13 +464,12 @@ def verify_recovery_snapshot(root, checkpoint_id: str,
         return False, "the journal has no WAL identity"
     try:
         manifest_path = snapshot_manifest_path(root, cid)
-        snapshot_root = snapshot_dir(root, cid)
         store_root = checkpoint_root(root).resolve()
     except (CheckpointError, OSError) as exc:
         return False, f"the checkpoint path is unsafe: {exc}"
 
-    # The manifest and snapshot must live inside the checkpoint store; a
-    # junction or symlinked parent would otherwise redirect the read.
+    # The manifest must live inside the checkpoint store; a junction or
+    # symlinked parent would otherwise redirect the read.
     if manifest_path.is_symlink() \
             or security.is_junction_or_reparse(manifest_path):
         return False, "the snapshot manifest is a symlink or junction"
@@ -427,16 +478,6 @@ def verify_recovery_snapshot(root, checkpoint_id: str,
             return False, "the snapshot manifest escapes the checkpoint store"
     except OSError as exc:
         return False, f"the snapshot manifest path cannot be resolved: {exc}"
-    if snapshot_root.is_symlink() \
-            or security.is_junction_or_reparse(snapshot_root):
-        return False, "the snapshot directory is a symlink or junction"
-    try:
-        if not snapshot_root.resolve().is_relative_to(store_root):
-            return False, "the snapshot directory escapes the checkpoint store"
-    except OSError as exc:
-        return False, f"the snapshot path cannot be resolved: {exc}"
-    if not snapshot_root.is_dir():
-        return False, "the snapshot directory is missing"
 
     # Ownership is recorded twice: on the index entry and in the manifest.
     data = _load_index(root)
@@ -486,6 +527,39 @@ def verify_recovery_snapshot(root, checkpoint_id: str,
         if safe != rel:
             return False, "the snapshot manifest path is not normalized"
         hashes[rel] = digest
+
+    storage = str(manifest.get("storage") or "directory")
+    if storage == "content_addressed":
+        store = _recovery_store(root)
+        for rel in sorted(hashes):
+            digest = hashes[rel]
+            try:
+                blob = store.object_path(digest)
+            except ValueError:
+                return False, f"the snapshot names an invalid digest for {rel}"
+            if not blob.is_file():
+                return False, (f"the snapshot is missing its content-addressed "
+                               f"blob for {rel!r}")
+            try:
+                actual_digest = _file_sha256(blob)
+            except OSError as exc:
+                return False, f"the snapshot blob cannot be read: {rel} ({exc})"
+            if actual_digest != digest:
+                return False, f"the snapshot blob hash does not match: {rel}"
+        return True, ""
+
+    # Legacy directory snapshot.
+    snapshot_root = snapshot_dir(root, cid)
+    if snapshot_root.is_symlink() \
+            or security.is_junction_or_reparse(snapshot_root):
+        return False, "the snapshot directory is a symlink or junction"
+    try:
+        if not snapshot_root.resolve().is_relative_to(store_root):
+            return False, "the snapshot directory escapes the checkpoint store"
+    except OSError as exc:
+        return False, f"the snapshot path cannot be resolved: {exc}"
+    if not snapshot_root.is_dir():
+        return False, "the snapshot directory is missing"
 
     actual: dict[str, Path] = {}
     try:
@@ -747,7 +821,7 @@ def create_checkpoint(root, label: str, mode: str = "task",
                       parent_id: str | None = None,
                       wal_id: str = "",
                       require_complete: bool = False,
-                      content_addressed: bool = False) -> dict:
+                      content_addressed: bool = True) -> dict:
     """Snapshot the tracked workspace and append one checkpoint.
 
     `parent_id` defaults to the active head, which makes the normal case a
@@ -770,7 +844,9 @@ def create_checkpoint(root, label: str, mode: str = "task",
     store (``.pedacito/recovery/objects/...``) instead of a per-checkpoint
     directory tree, and records a manifest whose ``storage`` is
     ``"content_addressed"``. :func:`restore_checkpoint` reads both formats
-    transparently; the default keeps the legacy directory snapshot.
+    transparently; ``content_addressed=True`` is the default (WP-9102.6), so
+    a fresh checkpoint never copies a redundant full-tree directory snapshot.
+    Pass ``content_addressed=False`` for a legacy directory snapshot.
     """
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -778,6 +854,10 @@ def create_checkpoint(root, label: str, mode: str = "task",
         raise CheckpointError(
             f"Unknown checkpoint mode {mode!r}; choose from {', '.join(MODES)}.")
     label = _clean_label(label)
+    # The git HEAD is read outside the index lock: `git rev-parse` is a
+    # subprocess that can block, and it must never be held under the
+    # cross-process `_ckpt_index_lock` (WP-9102.6).
+    git_head = _git_head(root)
 
     with _ckpt_index_lock(root):
         data = _load_index(root)
@@ -796,8 +876,6 @@ def create_checkpoint(root, label: str, mode: str = "task",
 
         target = snapshot_dir(root, cp_id)
         tmp = target.with_name(target.name + ".tmp")
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True, exist_ok=True)
         current = dict(iter_workspace_files(root))
         copied: dict[str, Path] = {}
         hashes: dict[str, str] = {}
@@ -821,12 +899,21 @@ def create_checkpoint(root, label: str, mode: str = "task",
                     continue
                 copied[rel] = store.object_path(digest)
                 hashes[rel] = digest
-            if failed and require_complete:
+            if failed:
+                # A content-addressed snapshot has no directory tree to fall
+                # back on: a partial store is un-restorable, so fail cleanly
+                # rather than record a checkpoint without a usable recovery
+                # point (W059). Any blob already written is immutable and
+                # deduplicated, so nothing existing is corrupted.
                 sample = ", ".join(sorted(failed)[:5])
                 raise CheckpointError(
                     f"snapshot incomplete: {len(failed)} file(s) could not be "
                     f"copied and verified ({sample})")
         else:
+            # The temp tree is only built for a legacy directory snapshot; a
+            # content-addressed snapshot never touches `snapshots/`.
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.mkdir(parents=True, exist_ok=True)
             use_fast_copy = (fileio.copy_file_atomic is _REAL_COPY_FILE_ATOMIC)
             for rel, src in current.items():
                 dest = tmp / rel
@@ -876,7 +963,10 @@ def create_checkpoint(root, label: str, mode: str = "task",
                     storage="content_addressed" if content_addressed
                     else "directory")
             except (OSError, CheckpointError) as exc:
-                if require_complete:
+                # A content-addressed checkpoint is unusable without its
+                # manifest (there is no directory tree to fall back on), so it
+                # fails cleanly regardless of `require_complete` (W059).
+                if require_complete or content_addressed:
                     shutil.rmtree(target, ignore_errors=True)
                     try:
                         snapshot_manifest_path(root, cp_id).unlink()
@@ -884,8 +974,8 @@ def create_checkpoint(root, label: str, mode: str = "task",
                         pass
                     raise CheckpointError(
                         f"snapshot manifest could not be written: {exc}") from exc
-                # Keep the legacy checkpoint; it simply has no verified
-                # manifest, so recovery will refuse it.
+                # Keep the legacy directory checkpoint; it simply has no
+                # verified manifest, so recovery will refuse it.
 
         changed = _changed_paths_fast(root, parent, hashes, copied)
 
@@ -899,7 +989,7 @@ def create_checkpoint(root, label: str, mode: str = "task",
             # The git HEAD at snapshot time lets `undo` refuse a restore that
             # would overwrite a commit made after the run (DF-005). Pre-existing
             # checkpoints simply lack the key and stay fully usable.
-            "git_head": _git_head(root),
+            "git_head": git_head,
             "files_changed": changed,
             # BUG-14: `file_count` used to mean "files in the snapshot", so a
             # 14-file project with 3 changed files looked like "14 files
@@ -971,15 +1061,72 @@ def ensure_pre_run_checkpoint(root, label: str = "pre-run",
                     head = _find_entry(data, data.get("head_id") or "")
                     if head is None:
                         head = data["checkpoints"][-1]
-                    head_dir = snapshot_dir(root, str(head.get("id") or ""))
-                    if head_dir.is_dir():
+                    # `_checkpoint_snapshot_map` reads both the legacy
+                    # directory snapshot and a content-addressed snapshot, so
+                    # the "unchanged head" fast path works either way.
+                    try:
+                        head_map = _checkpoint_snapshot_map(
+                            root, str(head.get("id") or ""))
+                    except CheckpointError:
+                        head_map = None
+                    if head_map is not None:
                         live = dict(iter_workspace_files(root))
-                        if not _changed_paths(_snapshot_map(head_dir), live):
+                        if not _changed_paths(head_map, live):
                             return dict(head)
-            return create_checkpoint(root, label, mode=mode, wal_id=wal_id,
-                                     require_complete=True)
+            entry = create_checkpoint(root, label, mode=mode, wal_id=wal_id,
+                                      require_complete=True)
+            _mark_pre_run(root, str(entry.get("id") or ""))
+            entry["pre_run"] = True
+            return entry
     except (OSError, CheckpointError):
         return None
+
+
+def _mark_pre_run(root, checkpoint_id: str) -> None:
+    """Stamp a freshly created pre-run checkpoint as a run baseline.
+
+    ``undo_last_run`` uses the flag to tell a pre-run baseline (a run was
+    interrupted before recording its post checkpoint) from a completed run's
+    post checkpoint, so a cancelled run's partial edits revert to the baseline
+    itself instead of jumping to the baseline's parent -- the *previous*
+    completed run (WP-9103.6)."""
+    if not checkpoint_id:
+        return
+    with _ckpt_index_lock(root):
+        data = _load_index(root)
+        entry = _find_entry(data, checkpoint_id)
+        if entry is not None:
+            entry["pre_run"] = True
+            _save_index(root, data)
+
+
+def record_cancelled_checkpoint(root, label: str = "cancelled run",
+                                mode: str = "cancelled",
+                                wal_id: str = "") -> dict | None:
+    """Record a `cancelled` partial-edit checkpoint after a run is interrupted
+    mid-write (WP-9103.6).
+
+    The new checkpoint snapshots the current (partially edited) workspace with
+    the run's ``pre`` baseline as its parent, so ``undo_last_run`` reverts ONLY
+    the cancelled run's partial edits back to that baseline without a false
+    clobber error. A clean cancellation (no tracked file actually changed) is a
+    no-op and returns ``None`` -- there is nothing to revert.
+    """
+    root = Path(root).resolve()
+    data = _load_index(root)
+    head_id = str(data.get("head_id") or "")
+    if not head_id:
+        return None
+    try:
+        head_map = _checkpoint_snapshot_map(root, head_id)
+    except CheckpointError:
+        head_map = None
+    if head_map is None:
+        return None
+    live = dict(iter_workspace_files(root))
+    if not _changed_paths(head_map, live):
+        return None
+    return create_checkpoint(root, label, mode=mode, wal_id=wal_id)
 
 
 class CheckpointList(list):
@@ -1006,23 +1153,44 @@ def list_checkpoints(root) -> CheckpointList:
     by_id = {str(c.get("id")): c for c in entries}
     head = str(data.get("head_id") or "")
 
-    def depth(entry: dict) -> int:
-        seen = set()
-        n = 0
-        parent = entry.get("parent_id")
-        while parent and parent in by_id and parent not in seen:
-            seen.add(parent)
-            n += 1
-            parent = by_id[parent].get("parent_id")
-        return n
+    # Index children in one O(C) pass (was O(C^2): every entry re-scanned the
+    # whole list) -- WP-9102.6.
+    children_map: dict[str, list[str]] = {}
+    for c in entries:
+        pid = str(c.get("parent_id") or "")
+        if pid:
+            children_map.setdefault(pid, []).append(str(c.get("id")))
+
+    # Memoized depth: each ancestor chain is walked once, so the total cost is
+    # O(C) instead of O(C^2). Iterative (no recursion) to survive long linear
+    # histories, and cycle-guarded.
+    depth_by_id: dict[str, int] = {}
+
+    def depth(cid: str) -> int:
+        if cid in depth_by_id:
+            return depth_by_id[cid]
+        path: list[str] = []
+        cur = cid
+        seen: set[str] = set()
+        while cur and cur in by_id and cur not in seen and cur not in depth_by_id:
+            path.append(cur)
+            seen.add(cur)
+            cur = str(by_id[cur].get("parent_id") or "")
+        # `cur` is now the first cached ancestor (base = its depth), or a
+        # parentless/broken id (base = -1, so the nearest path node above it
+        # gets depth 0).
+        base = depth_by_id[cur] if cur in depth_by_id else -1
+        for node in reversed(path):
+            base += 1
+            depth_by_id[node] = base
+        return depth_by_id.get(cid, 0)
 
     for entry in entries:
         cid = str(entry.get("id"))
         entry["head"] = cid == head
         entry["is_head"] = cid == head
-        entry["depth"] = depth(entry)
-        entry["children"] = [str(c.get("id")) for c in entries
-                             if str(c.get("parent_id") or "") == cid]
+        entry["depth"] = depth(cid)
+        entry["children"] = children_map.get(cid, [])
 
     out = CheckpointList(entries)
     out._head_id = head
@@ -1262,9 +1430,12 @@ def restore_checkpoint(root, checkpoint_id: str, files=None) -> dict:
                 if rel in target:
                     if target_hashes.get(rel) == current_hashes.get(rel) \
                             and current_hashes.get(rel) is not None:
-                        # The bytes on disk already match the checkpoint; the
-                        # copy below would be a no-op, so say so honestly.
+                        # The bytes on disk already match the checkpoint; skip
+                        # the copy so an unchanged file's mtime is never
+                        # rewritten (W090). A single-file restore must never
+                        # touch every other file across the repo.
                         identical.append(rel)
+                        continue
                     try:
                         fileio.copy_file_atomic(target[rel], dest)
                         restored.append(rel)
@@ -1282,7 +1453,10 @@ def restore_checkpoint(root, checkpoint_id: str, files=None) -> dict:
                 dest = root / rel
                 if target_hashes.get(rel) == current_hashes.get(rel) \
                         and current_hashes.get(rel) is not None:
+                    # Skip the copy: the file is already identical, so its
+                    # mtime must stay untouched (W090).
                     identical.append(rel)
+                    continue
                 try:
                     fileio.copy_file_atomic(src, dest)
                     restored.append(rel)
@@ -1325,12 +1499,13 @@ def _undo_clobber_warning(root, head_entry: dict) -> str:
     only in files the run itself changed, which undo is meant to revert)."""
     head_id = str(head_entry.get("id") or "")
     own = set(head_entry.get("files_changed") or [])
-    head_dir = snapshot_dir(root, head_id)
-    if not head_dir.is_dir():
+    try:
+        head_map = _checkpoint_snapshot_map(root, head_id)
+    except CheckpointError:
         return ""
     try:
         live = dict(iter_workspace_files(root))
-        changed = _changed_paths(_snapshot_map(head_dir), live)
+        changed = _changed_paths(head_map, live)
     except OSError:
         return ""
     external = [rel for rel in changed if rel not in own]
@@ -1433,7 +1608,13 @@ def undo_last_run(root, force: bool = False) -> dict:
     head = _find_entry(data, data.get("head_id") or "")
     if head is None:
         head = data["checkpoints"][-1]
-    git_warning = _undo_git_head_warning(root, dict(head))
+    head_entry = dict(head)
+    head_mode = str(head_entry.get("mode") or "")
+    # A `cancelled` partial-edit checkpoint, or a pre-run baseline with no post
+    # checkpoint, marks an interrupted run. Undo then reverts ONLY that run's
+    # partial edits, never the PREVIOUS completed run (WP-9103.6).
+    interrupted = head_mode == "cancelled" or bool(head_entry.get("pre_run"))
+    git_warning = _undo_git_head_warning(root, head_entry)
     if git_warning and not force:
         # BUG-019: revert a pending external backup even when a moved git HEAD
         # blocks the workspace undo -- the external file sits outside the repo,
@@ -1450,26 +1631,35 @@ def undo_last_run(root, force: bool = False) -> dict:
             "hint": "re-run with --force to revert anyway, or `pedacito "
                     "checkout` to restore a chosen checkpoint.",
         }
-    warning = _undo_clobber_warning(root, dict(head))
-    if warning and not force:
-        # BUG-019: same as the git-HEAD case -- the external file is outside
-        # the repo, so reverting it never clobbers in-repo workspace changes.
-        ext = _undo_pending_external_backup(root)
-        if ext.get("ok"):
-            return _external_only_undo(
-                ext, note=f"workspace undo skipped: {warning}")
-        return {
-            "ok": False,
-            "detail": warning,
-            "clobber": True,
-            "hint": "pass --force to revert anyway, or `pedacito checkout` to "
-                    "restore a chosen checkpoint.",
-        }
-    target = str(head.get("parent_id") or head.get("id"))
+    if interrupted:
+        # Revert the interrupted run's partial edits to its pre-run baseline:
+        # a `cancelled` checkpoint's parent IS that baseline, while a pre-run
+        # baseline reverts to itself. `--force` must never jump past this to
+        # the baseline's parent (the previous completed run).
+        target = (str(head_entry.get("parent_id") or head_entry.get("id"))
+                  if head_mode == "cancelled"
+                  else str(head_entry.get("id")))
+    else:
+        warning = _undo_clobber_warning(root, head_entry)
+        if warning and not force:
+            # BUG-019: same as the git-HEAD case -- the external file is outside
+            # the repo, so reverting it never clobbers in-repo workspace changes.
+            ext = _undo_pending_external_backup(root)
+            if ext.get("ok"):
+                return _external_only_undo(
+                    ext, note=f"workspace undo skipped: {warning}")
+            return {
+                "ok": False,
+                "detail": warning,
+                "clobber": True,
+                "hint": "pass --force to revert anyway, or `pedacito checkout` to "
+                        "restore a chosen checkpoint.",
+            }
+        target = str(head_entry.get("parent_id") or head_entry.get("id"))
     result = restore_checkpoint(root, target)
     result["undone_to"] = target
-    result["from"] = str(head.get("id") or "")
-    result["from_label"] = str(head.get("label") or "")
+    result["from"] = str(head_entry.get("id") or "")
+    result["from_label"] = str(head_entry.get("label") or "")
     # WP-8501: revert the most recent approved external file edit in the same
     # step, so a broken host-app config is fixed by the one `/undo`.
     ext = _undo_pending_external_backup(root)

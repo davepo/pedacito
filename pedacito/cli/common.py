@@ -42,7 +42,7 @@ from ..config import (Config, ConfigError, REFERENCE_TEMPLATE, TEMPLATE,
                      find_project_config, interactive_setup,
                      is_project_config_path, load as load_config,
                      write_template)
-from ..llm import LLMClient, LLMError, estimate_tokens
+from ..llm import CancelledError, LLMClient, LLMError, estimate_tokens
 from ..select import CODE_EXTS, REFERENCE_EXTS, Matcher, is_venv_dir, select
 
 
@@ -67,7 +67,7 @@ def _load_cli_images(args) -> list[dict]:
 def _root(args) -> Path:
     """--root if given, otherwise inferred from the paths."""
     if getattr(args, "root", None):
-        return Path(args.root).resolve()
+        return Path(args.root).expanduser().resolve()
     paths = getattr(args, "paths", None) or getattr(args, "project", None) \
         or ["."]
     if isinstance(paths, str):
@@ -373,6 +373,10 @@ def _config(args) -> Config:
         except Exception:
             existing = None
         if existing is None or existing.get("_needs_recalibrate"):
+            model_name = str(getattr(cfg, "model", "") or "").strip()
+            if model_name:
+                print(f"[calibrating {model_name} (one-time micro-probe)...]",
+                      file=sys.stderr)
             try:
                 if modelcard.auto_micro_calibrate(cfg):
                     modelcard.apply(cfg)
@@ -406,56 +410,111 @@ def _light_config(args) -> Config:
     return cfg
 
 
+def _cancel_token(cfg) -> bool:
+    """True when the run's cancellation token is set (a threading.Event, any
+    object with `is_set()`, or a callable predicate, read off the config)."""
+    source = getattr(cfg, "_cancel_event", None)
+    if source is None:
+        return False
+    checker = getattr(source, "is_set", None)
+    try:
+        if callable(checker):
+            return bool(checker())
+        if callable(source):
+            return bool(source())
+        return bool(source)
+    except Exception:
+        return False
+
+
 def _refresh(idx, args, cfg, root: Path, verbose: bool = True):
     """Bring a loaded index back in line with what is on disk.
 
     Files edited between sessions are re-chunked (fast, local); summaries
     survive by content hash, so only changed parts lose theirs.
     """
-    changed, missing = idx.stale()
-    # stale() may refresh recorded [mtime, size] entries; persist them so the
-    # next run can skip the hashes.
-    stats_dirty = idx.stats_refreshed
-    for rel in missing:
-        idx.forget(rel)
-    for rel in changed:
-        idx = index_mod.reindex_file(idx, rel, cfg, save=False)
+    def _cancel():
+        """Raise when the run's Stop token is set (checked between files)."""
+        if _cancel_token(cfg):
+            raise CancelledError("refresh cancelled (Stop pressed)")
 
-    # Files added since the last index.
-    exts = set(CODE_EXTS)
-    if cfg.include_references:
-        exts |= set(REFERENCE_EXTS)
-    exts |= {e if e.startswith(".") else "." + e for e in cfg.extra_extensions}
-    on_disk = set()
-    for f in select(_project_paths(args, root), root,
-                    _matcher(args, root), exts):
-        try:
-            on_disk.add(f.resolve().relative_to(root).as_posix())
-        except ValueError:
-            on_disk.add(f.name)
-    added = sorted(on_disk - set(idx.files))
+    # Propagate the run's Stop token into the index's incremental save so
+    # `save_files` aborts a long batch write too.
+    saved_cancel = getattr(idx, "cancel_event", None)
+    idx.cancel_event = getattr(cfg, "_cancel_event", None)
+    try:
+        changed, missing = idx.stale()
+        # stale() may refresh recorded [mtime, size] entries; persist ONLY those
+        # (plus changed/missing/added) so the next run can skip the hashes
+        # without rewriting every unchanged file in the repo.
+        refreshed_stat_files = list(idx.refreshed_stat_files)
+        for rel in missing:
+            idx.forget(rel)
+        for rel in changed:
+            _cancel()
+            idx = index_mod.reindex_file(idx, rel, cfg, save=False)
 
-    if verbose and (changed or missing or added):
-        bits = []
-        if changed:
-            bits.append(f"{len(changed)} changed")
-        if missing:
-            bits.append(f"{len(missing)} removed")
-        if added:
-            bits.append(f"{len(added)} new")
-        print(f"  index refreshed ({', '.join(bits)})", file=sys.stderr)
+        # Files added since the last index. indexable_exts(cfg) normalises
+        # extensionless `extra_extensions` (e.g. "Justfile" -> "justfile") exactly
+        # like a clean build, so an incremental refresh never drops them.
+        exts = index_mod.indexable_exts(cfg)
+        root_resolved = Path(root).resolve()
+        select_paths = _project_paths(args, root)
+        on_disk = set()
+        for f in select(select_paths, root, _matcher(args, root), exts):
+            try:
+                on_disk.add(f.resolve().relative_to(root_resolved).as_posix())
+            except ValueError:
+                on_disk.add(f.name)
+        added = sorted(on_disk - set(idx.files))
 
-    # Splice new files in rather than rebuilding, which would discard every
-    # cached summary.
-    for rel in added:
-        idx = index_mod.reindex_file(idx, rel, cfg, save=False)
-    if verbose and added:
-        print("  new files need summaries: run `pedacito index` when convenient",
-              file=sys.stderr)
+        # WP-9101: files that still exist but are no longer selected (an ignore or
+        # extension rule changed) must be dropped so the index matches a clean
+        # rebuild. Check against the whole root so a subpath refresh (e.g. `ask
+        # tests/foo.py`) never forgets files merely outside its requested scope.
+        full_root = all(Path(p).resolve() == root_resolved for p in select_paths)
+        still_selected = on_disk if full_root else set()
+        if not full_root:
+            for f in select([str(root)], root, _matcher(args, root), exts):
+                try:
+                    still_selected.add(f.resolve().relative_to(root_resolved).as_posix())
+                except ValueError:
+                    pass
+        now_ignored = []
+        for rel in sorted(set(idx.files) - still_selected):
+            if (root / rel).exists():
+                idx.forget(rel)
+                now_ignored.append(rel)
 
-    if changed or missing or added or stats_dirty:
-        idx.save()
-    return idx
+        if verbose and (changed or missing or added or now_ignored):
+            bits = []
+            if changed:
+                bits.append(f"{len(changed)} changed")
+            if missing:
+                bits.append(f"{len(missing)} removed")
+            if added:
+                bits.append(f"{len(added)} new")
+            if now_ignored:
+                bits.append(f"{len(now_ignored)} ignored")
+            print(f"  index refreshed ({', '.join(bits)})", file=sys.stderr)
+
+        # Splice new files in rather than rebuilding, which would discard every
+        # cached summary.
+        for rel in added:
+            _cancel()
+            idx = index_mod.reindex_file(idx, rel, cfg, save=False)
+        if verbose and added:
+            print("  new files need summaries: run `pedacito index` when convenient",
+                  file=sys.stderr)
+
+        if changed or missing or added or refreshed_stat_files or now_ignored:
+            # WP-9101: incremental persistence -- rewrite only the files that
+            # actually changed (plus stat-only refreshes), never the whole repo.
+            idx.save_files(changed + missing + added + refreshed_stat_files
+                           + now_ignored)
+        return idx
+    finally:
+        idx.cancel_event = saved_cancel
 
 
 def _evict_other_local_servers(cfg) -> bool:
@@ -512,6 +571,15 @@ def _get_index(args, cfg, client, rebuild: bool, summarise: bool = True):
     """Load and refresh the project's index, or build it if none exists or
     `rebuild` is set."""
     root = _root(args)
+    # WP-9101: auto-migrate a legacy JSON-era index or outdated
+    # sessions/calibration state on open (idempotent, fast no-op when already
+    # current). Best-effort: a migration failure must never abort the command.
+    try:
+        from .. import migrations as migrations_mod
+        migrations_mod.detect_and_migrate_workspace(root, cfg, refresh_index=False)
+    except Exception as exc:
+        print(f"[warn] workspace migration skipped ({root}): {exc}",
+              file=sys.stderr)
     if not rebuild:
         existing = index_mod.Index.load(root)
         if existing is not None:
@@ -609,6 +677,8 @@ def _preparse_lang(argv=None) -> str:
     """Resolve the active CLI language before `build_parser()` runs, so
     `pdc --lang es --help` and `pdc <subcmd> --lang es --help` print
     localized descriptions and help text."""
+    import tomllib
+
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     cli_lang = None
     i = 0
@@ -626,9 +696,13 @@ def _preparse_lang(argv=None) -> str:
             and not os.environ.get("PEDACITO_LANGUAGE"):
         try:
             if USER_CONFIG.is_file():
-                cfg_stub = load_config(root=None, require_hardware=False,
-                                       warn_budgets=False,
-                                       upgrade_user_config=False)
+                data = tomllib.loads(USER_CONFIG.read_text(encoding="utf-8-sig"))
+                if isinstance(data, dict):
+                    raw_lang = data.get("language")
+                    if not raw_lang and isinstance(data.get("universal"), dict):
+                        raw_lang = data["universal"].get("language")
+                    if isinstance(raw_lang, str) and raw_lang.strip():
+                        cfg_stub = SimpleNamespace(language=raw_lang.strip())
         except Exception:
             cfg_stub = None
     lang = i18n.detect_lang(cli_lang, cfg=cfg_stub)

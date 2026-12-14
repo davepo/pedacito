@@ -4,13 +4,13 @@ This is the checklist for cutting a Pedacito (`pdc`) release. It covers the
 two-file version contract, the pre-flight gates, and the merge → tag → build →
 publish sequence.
 
-## Current release: v0.9.0
+## Current release: v0.9.1
 
 | Item | State |
 |---|---|
-| Release branch | `v0.9.0-dev` (WP-9001–WP-9023: security/sandboxes/recovery/SQLite; dual-loop runtime, calibration and local multi-level thinking; broker permissions, named credentials, index scope and the CLI/TUI/GUI/PySide6 overhaul; Persona Packs, Eval Harness v3, grounding gate, bounded RLM composition, `pdc evolve` and structural decomposition) |
-| Version in the tree | `0.9.0` in `pyproject.toml` and `pedacito/__init__.py` (bump both together in this release; see step 2) |
-| CHANGELOG | `## v0.9.0 — 2026-12-11` covers all four v0.9.0 waves (WP-9001–WP-9023) |
+| Release branch | `release/v0.9.1-dev` (Waves 1–3: SQLite/migrations, `/api/state` & security/platform fixes, Stop/Force Stop/Undo/Review/atomic queue, onboarding/settings/WASM/MCP, unified hosted retries/cooldowns, PySide6 Desktop parity, TUI zero-deadlock/signals/clipboard, CLI/router/deps/scheduler W036–W040/runner heartbeat, multi-role delegation & single-GPU model swapping) |
+| Version in the tree | `0.9.1` in `pyproject.toml` and `pedacito/__init__.py` (bump both together in this release; see step 2) |
+| CHANGELOG | `## v0.9.1 — 2026-12-13` covers all three v0.9.1 waves |
 | Merged to `main`, tagged, built for upload, or published | No. Each of these happens only after the release is approved (steps 1, 5, 6 and 9 below) |
 
 Check PyPI and `git tag --list` before quoting what is published. This file

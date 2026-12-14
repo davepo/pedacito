@@ -49,7 +49,44 @@ def test_extras_match_pyproject_specs():
     assert deps._EXTRA_VERSION_DIST["desktop"] == "PySide6"
     assert deps._EXTRA_VERSION_DIST["router"] == "model2vec"
     assert deps._EXTRA_SPECS["full"] == (
-        "Pillow>=10", "playwright>=1.40", "keyring>=25")
+        "Pillow>=10",
+        "playwright>=1.40",
+        "keyring>=25",
+        "faster-whisper>=1.0",
+        "model2vec>=0.3",
+        "numpy>=1.24",
+        "PySide6>=6.7",
+    )
+    assert deps._EXTRA_MODULES["full"] == (
+        "PIL",
+        "playwright",
+        "keyring",
+        "faster_whisper",
+        "model2vec",
+        "numpy",
+        "PySide6",
+        "PySide6.QtWebEngineWidgets",
+    )
+
+
+def test_full_extra_matches_pyproject_and_covers_all_six_extras():
+    import tomllib
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    optional = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"][
+        "optional-dependencies"
+    ]
+    user_extras = ("vision", "browser", "keyring", "voice", "router", "desktop")
+    for name in (*user_extras, "full"):
+        assert tuple(optional[name]) == deps._EXTRA_SPECS[name]
+    expected_specs = tuple(
+        spec for name in user_extras for spec in deps._EXTRA_SPECS[name]
+    )
+    expected_modules = tuple(
+        mod for name in user_extras for mod in deps._EXTRA_MODULES[name]
+    )
+    assert deps._EXTRA_SPECS["full"] == expected_specs
+    assert deps._EXTRA_MODULES["full"] == expected_modules
 
 
 def test_extra_status_shape_and_shell_free(monkeypatch):

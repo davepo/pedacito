@@ -4,11 +4,12 @@ from __future__ import annotations
 import sys
 import time
 
-from ..diagnostics import _close, _hosted_sampling, _omit_hosted_temp
+from ..diagnostics import _close, _hosted_sampling, _omit_hosted_temp, _oom_hint
 from ..errors import LLMError, RunCancelledError, _Transient
-from ..routing import _api_key
+from ..routing import _api_key, requests
 from ..streaming import _STREAM_LIVE_BUFFER
 from ..tokens import CHARS_PER_TOKEN, estimate_messages
+from .http import _classify_error
 
 
 class _AnthropicTransportMixin:
@@ -120,6 +121,7 @@ class _AnthropicTransportMixin:
                 self.stats["calls"] += 1
         self.request_started_at = time.monotonic()
         self.stream_truncated = False
+        self.stream_tokens_committed = False
         self.partial_text = ""
         self.stream_repetition = False
         self.stream_phase = ""
@@ -263,19 +265,45 @@ class _AnthropicTransportMixin:
                     tool_choice=tool_choice)
             raise
 
+        seen_tool = [False]
+
+        class _AnthropicStreamProxy:
+            def __init__(self, resp):
+                self._resp = resp
+
+            def iter_lines(self, *args, **kwargs):
+                for raw in self._resp.iter_lines(*args, **kwargs):
+                    line = (raw.decode("utf-8", "replace")
+                            if isinstance(raw, bytes) else str(raw or ""))
+                    if line.startswith("data:") and (
+                        "input_json_delta" in line or '"tool_use"' in line
+                    ):
+                        seen_tool[0] = True
+                    yield raw
+
+            def close(self):
+                return self._resp.close()
+
+            def __getattr__(self, name):
+                return getattr(self._resp, name)
+
+        dropped: Exception | None = None
         with self._active_response_lock:
             self._active_response = r
         try:
             if self._response_is_json(r):
                 # A server (or test) answered a stream request with JSON.
                 try:
-                    return self._consume_anthropic_data(
+                    out_text = self._consume_anthropic_data(
                         r.json(), native=native, prompt_est=prompt_est, t0=t0)
+                    self.stream_tokens_committed = bool(
+                        (out_text or "").strip() or self.last_tool_calls)
+                    return out_text
                 finally:
                     _close(r)
             parsed = transport_anthropic.parse_sse_stream(
-                r, on_text=on_text, on_reasoning=on_reasoning,
-                cancel_check=cancel_check)
+                _AnthropicStreamProxy(r), on_text=on_text,
+                on_reasoning=on_reasoning, cancel_check=cancel_check)
         except transport_anthropic.StreamCancelled:
             cancelled = True
             parsed = {"text": "".join(out_parts),
@@ -283,10 +311,43 @@ class _AnthropicTransportMixin:
                       "tool_calls": [], "finish_reason": "", "usage": {}}
         except transport_anthropic.StreamError as e:
             low = (e.err_type or "").lower()
+            committed = bool(out_parts or reasoning_parts or seen_tool[0])
+            if committed:
+                # Partial output (text/reasoning/tool deltas) was already
+                # emitted: raise non-retryable so the partial reply is NEVER
+                # retried or re-emitted by _execute_with_retry.
+                text = "".join(out_parts)
+                reasoning_text = "".join(reasoning_parts)
+                self.partial_text = text
+                self.stream_tokens_committed = True
+                self.stream_truncated = True
+                self.last_reasoning_chars = len(reasoning_text)
+                self.last_stream_content = text[-_STREAM_LIVE_BUFFER:]
+                self.last_stream_reasoning = reasoning_text[-_STREAM_LIVE_BUFFER:]
+                raise _classify_error(
+                    LLMError(
+                        f"Anthropic stream error after partial output: {e}"),
+                    retryable=False, hard_quota=False,
+                    tokens_committed=True) from e
             if "overload" in low or "rate_limit" in low:
-                raise _Transient(f"Anthropic stream error: {e}",
-                                 retry_after=None, rate_limited=True) from e
-            raise LLMError(f"Anthropic stream error: {e}") from e
+                raise _classify_error(
+                    _Transient(f"Anthropic stream error: {e}",
+                               retry_after=None, rate_limited=True),
+                    retryable=True, hard_quota=False) from e
+            raise _classify_error(
+                LLMError(f"Anthropic stream error: {e}"),
+                retryable=False, hard_quota=False) from e
+        except requests.exceptions.RequestException as e:
+            if self._cancel_requested(external_cancel):
+                cancelled = True
+                parsed = {"text": "".join(out_parts),
+                          "reasoning": "".join(reasoning_parts),
+                          "tool_calls": [], "finish_reason": "", "usage": {}}
+            else:
+                dropped = e
+                parsed = {"text": "".join(out_parts),
+                          "reasoning": "".join(reasoning_parts),
+                          "tool_calls": [], "finish_reason": "", "usage": {}}
         finally:
             with self._active_response_lock:
                 if self._active_response is r:
@@ -302,6 +363,40 @@ class _AnthropicTransportMixin:
                 "Stopped by user; the partial reply is kept in "
                 "client.partial_text.")
 
+        if dropped is not None:
+            self._record_failure()
+            text = parsed["text"]
+            reasoning_text = parsed["reasoning"]
+            committed = bool(text.strip() or reasoning_text or seen_tool[0])
+            self.partial_text = text
+            self.last_reasoning_chars = len(reasoning_text)
+            self.stream_tokens_committed = committed
+            self.last_stream_content = text[-_STREAM_LIVE_BUFFER:]
+            self.last_stream_reasoning = reasoning_text[-_STREAM_LIVE_BUFFER:]
+            if text.strip() and not seen_tool[0]:
+                self.stream_truncated = True
+                self._account({}, None, time.time() - t0, prompt_est, text)
+                emit(final=True)
+                self.last_stream_content = text
+                self.last_stream_reasoning = reasoning_text[-_STREAM_LIVE_BUFFER:]
+                self.last_stream_tokens = int(self.last_completion_tokens or 0)
+                self.last_stream_tok_per_s = self.last_tok_per_s
+                print(
+                    f"\n[connection dropped mid-reply ({type(dropped).__name__}); "
+                    "treating the reply as cut off]",
+                    file=sys.stderr,
+                )
+                return text
+            oom = _oom_hint(str(dropped))
+            raise _classify_error(
+                LLMError(
+                    f"The connection to {self.cfg.base_url} dropped mid-reply "
+                    f"({type(dropped).__name__}: {str(dropped)[:160]}).{oom}"),
+                retryable=(not committed) and not bool(oom),
+                hard_quota=False,
+                tokens_committed=committed,
+            ) from dropped
+
         text = parsed["text"]
         reasoning_text = parsed["reasoning"]
         self.last_finish_reason = parsed["finish_reason"]
@@ -310,6 +405,8 @@ class _AnthropicTransportMixin:
         self.last_reasoning_chars = len(reasoning_text)
         self.partial_text = text
         self.last_tool_calls = list(parsed.get("tool_calls") or [])
+        self.stream_tokens_committed = bool(
+            text.strip() or reasoning_text or self.last_tool_calls)
         if native and parsed.get("tool_calls"):
             text = parsed["tool_calls"][0]["arguments_json"]
             if self._native_ok is None and text:

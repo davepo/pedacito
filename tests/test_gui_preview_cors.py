@@ -85,7 +85,7 @@ def test_preview_keeps_the_sandbox_without_allow_same_origin(gui, tmp_path):
         sandbox = [d for d in directives if d.startswith("sandbox")]
         assert sandbox and "allow-same-origin" not in sandbox[0], path
         assert "allow-scripts" in sandbox[0]
-        assert "unsafe-eval" not in csp
+        assert "'unsafe-eval'" not in csp
 
 
 @pytest.mark.parametrize("path", ["/api/state", "/api/settings", "/"])

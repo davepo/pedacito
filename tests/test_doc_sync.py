@@ -449,8 +449,8 @@ def test_preview_csp_is_eval_free_and_the_gui_csp_is_unchanged():
                         flags=re.M | re.S)
     assert preview, "PREVIEW_CSP is missing from gui/server.py"
     block = preview.group(1)
-    assert "unsafe-eval" not in block
-    assert "script-src 'self' 'unsafe-inline'" in block
+    assert "'unsafe-eval'" not in block
+    assert "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'" in block
     # Project assets are served through the preview constant, not their own
     # inline policy that could drift back to eval.
     assert 'send_header("Content-Security-Policy", PREVIEW_CSP)' in src

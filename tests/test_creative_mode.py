@@ -437,7 +437,7 @@ def test_preview_serves_pages_with_framing_headers_and_mime(gui, tmp_path):
     csp = h["content-security-policy"]
     assert "frame-ancestors 'self'" in csp
     assert "script-src 'self' 'unsafe-inline'" in csp
-    assert "unsafe-eval" not in csp                    # preview CSP is eval-free
+    assert "'unsafe-eval'" not in csp                  # preview CSP is JS eval-free (allows wasm-unsafe-eval)
     # WP-8108: previewed HTML gets the opaque-origin localStorage shim injected
     # (right after the doctype, since this fixture has no <head>), so the served
     # body is the page plus that <script> -- the page's own markup survives

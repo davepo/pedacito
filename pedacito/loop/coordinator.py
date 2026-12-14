@@ -69,7 +69,7 @@ from .verify import (
     pip_name,
     run_verify,
 )
-from .phases.prepare import ensure_run_budget
+from .phases.prepare import ensure_run_budget, refresh_task_run_budget
 from .phases.finalize import _auto_finish_tally, _settled_for_plan
 from .phases.repair import (
     _EMPTY_REPORT_RETRY_NOTE,
@@ -171,6 +171,7 @@ class PhaseState:
     strict_bad: bool = False
     red_tasks: list = field(default_factory=list)
     partial_tasks: list = field(default_factory=list)
+    stop_reason: str = ""
 
 
 class RunCoordinator:
@@ -281,7 +282,14 @@ class RunCoordinator:
         scaffold_build = bool(answer_system)
         if scaffold_build:
             stop_on_fail = False
-        import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
+
+        # WP-9103 3A-B3: snapshot the run-scoped state this method mutates
+        # BEFORE any mutation or early return (including the `gate_code` return
+        # below), so a cancelled or gate-blocked run never leaks `PLAN.md` into
+        # `cfg.protected_paths` nor pops a pre-existing `cfg._pinned_refs`.
+        _MISSING = object()
+        saved_protected = cfg.__dict__.get("protected_paths", _MISSING)
+        saved_pinned = cfg.__dict__.get("_pinned_refs", _MISSING)
 
         if getattr(cfg, "safe_mode", False):
             from .. import config as config_mod
@@ -290,47 +298,90 @@ class RunCoordinator:
             verify = ""
             auto_install = False
 
-        if pinned is not None:
-            cfg._pinned_refs = [str(p).lstrip("@").strip()
-                                for p in pinned if str(p).strip()]
-        elif goal:
-            # An Auto goal's @file/@symbol mentions apply to every generated task,
-            # even when the planner shortens a task title and drops them.
-            try:
-                from .. import select as select_mod
-                refs = [str(p).lstrip("@").strip()
-                        for p in (getattr(cfg, "_pinned_refs", None) or ())
-                        if str(p).strip()]
-                for pin in select_mod.parse_pinned_references(
-                        goal, idx if idx is not None else root):
-                    ref = pin.symbol_name if pin.kind == "symbol" else pin.path
-                    if ref and ref not in refs:
-                        refs.append(ref)
-                cfg._pinned_refs = refs
-            except Exception:
-                pass
-
-        # WP-4104C: validate the checklist at the actual execution boundary, before
-        # any task can write. Warnings are logged only; a definite plan error stops
-        # the run, and an unreadable/escaping plan is invalid (exit 2).
-        if validate_plan:
-            try:
-                from .. import plan as plan_mod
-                gate_code = plan_mod.gate_plan(root, Path(plan_path), idx, cfg=cfg)
-            except Exception as exc:      # validation must not become a new failure
-                gate_code = None
+        try:
+            if pinned is not None:
+                cfg._pinned_refs = [str(p).lstrip("@").strip()
+                                    for p in pinned if str(p).strip()]
+            elif goal:
+                # An Auto goal's @file/@symbol mentions apply to every generated
+                # task, even when the planner shortens a task title and drops them.
                 try:
-                    workspace.log_event(root, f"plan check skipped: "
-                                              f"{type(exc).__name__}", "WARN")
+                    from .. import select as select_mod
+                    refs = [str(p).lstrip("@").strip()
+                            for p in (getattr(cfg, "_pinned_refs", None) or ())
+                            if str(p).strip()]
+                    for pin in select_mod.parse_pinned_references(
+                            goal, idx if idx is not None else root):
+                        ref = pin.symbol_name if pin.kind == "symbol" else pin.path
+                        if ref and ref not in refs:
+                            refs.append(ref)
+                    cfg._pinned_refs = refs
                 except Exception:
                     pass
-            if gate_code is not None:
-                return gate_code
 
+            # WP-4104C: validate the checklist at the actual execution boundary,
+            # before any task can write. Warnings are logged only; a definite
+            # plan error stops the run, and an unreadable/escaping plan is
+            # invalid (exit 2).
+            if validate_plan:
+                try:
+                    from .. import plan as plan_mod
+                    gate_code = plan_mod.gate_plan(root, Path(plan_path), idx,
+                                                   cfg=cfg)
+                except Exception as exc:  # validation must not become a new failure
+                    gate_code = None
+                    try:
+                        workspace.log_event(root, f"plan check skipped: "
+                                                  f"{type(exc).__name__}", "WARN")
+                    except Exception:
+                        pass
+                if gate_code is not None:
+                    return gate_code
+
+            return self._run_loop_body(
+                root, cfg, client, idx, plan_path, apply, verify,
+                repair_rounds, max_tasks, max_minutes, stop_on_fail,
+                answer_system, auto_install, goal, on_task, strict,
+                verify_final, validate_plan, pinned, scaffold_build)
+        finally:
+            # Restore `protected_paths` and `_pinned_refs` to their pre-run
+            # value (or drop them when they were absent), then drop the
+            # remaining run-scoped blackboard/baseline attributes, so a later
+            # run (or a sibling surface sharing this config) never inherits a
+            # leaked run state.
+            if saved_protected is _MISSING:
+                cfg.__dict__.pop("protected_paths", None)
+            else:
+                try:
+                    cfg.protected_paths = saved_protected
+                except Exception:
+                    pass
+            if saved_pinned is _MISSING:
+                cfg.__dict__.pop("_pinned_refs", None)
+            else:
+                try:
+                    cfg._pinned_refs = saved_pinned
+                except Exception:
+                    pass
+            for attr in ("_auto_step", "_static_baseline", "_contract_baseline",
+                         "_frontend_baseline", "_lang_baseline",
+                         "_plan_pending_files"):
+                try:
+                    cfg.__dict__.pop(attr, None)
+                except Exception:
+                    pass
+
+    def _run_loop_body(
+        self, root, cfg, client, idx, plan_path, apply, verify,
+        repair_rounds, max_tasks, max_minutes, stop_on_fail,
+        answer_system, auto_install, goal, on_task, strict,
+        verify_final, validate_plan, pinned, scaffold_build,
+    ) -> int:
         attempted = 0
         done = 0
         failed = 0
         strict_bad = False
+        import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
         # TUI-01/P3-01: a bounded final repair pass re-attempts the tasks a
         # scaffold build left marked [!]. Capped by the configured repair
         # rounds (never more than one extra shot per failed task). A plain
@@ -350,7 +401,7 @@ class RunCoordinator:
         # Establish the run's deadline + strict cost budget from the same anchor
         # the loop already uses, before any model load or lease, so gates, tests,
         # backoff and child launches are all clamped to it.
-        _svc.ensure_run_budget(cfg, max_minutes, now=started_at)
+        run_budget = _svc.ensure_run_budget(cfg, max_minutes, now=started_at)
         # Reports/edit summaries carried into later task prompts so a fresh
         # context still benefits from earlier findings.
         context_notes: list[str] = []
@@ -661,7 +712,11 @@ class RunCoordinator:
                 # gets a bounded final repair pass -- reopen the [!] boxes and
                 # re-attempt them once, instead of leaving the build half-done.
                 if (final_repairs_left > 0 and failed and max_tasks == 0
-                        and not _svc._cancel_requested(cfg, client)):
+                        and not _svc._cancel_requested(cfg, client)
+                        and not (run_budget is not None
+                                 and getattr(run_budget,
+                                             "is_whole_run_deadline", False)
+                                 and run_budget.whole_run_expired())):
                     final_repairs_left -= 1
                     reopened = _svc.reopen_failed(
                         plan_path, notify=plan_changed)
@@ -708,14 +763,31 @@ class RunCoordinator:
                     print("\nAll tasks complete.", file=sys.stderr)
                     workspace.log_event(root, "all tasks complete")
                 break
-            if max_minutes and \
-                    time.monotonic() - started_at >= max_minutes * 60:
-                print(f"\n[stopping: time limit reached "
-                      f"({max_minutes} min); remaining tasks are still "
-                      f"unchecked in {plan_path.name}]", file=sys.stderr)
-                workspace.log_event(
-                    root, f"auto stopped: {max_minutes}-minute limit reached",
-                    "WARN")
+            task_now = time.monotonic()
+            run_budget, budget_expired = _svc.refresh_task_run_budget(
+                cfg, max_minutes, now=task_now, started_at=started_at)
+            if budget_expired:
+                reason_code = "max_minutes" if max_minutes else "run_deadline"
+                self.state.stop_reason = reason_code
+                try:
+                    events_mod.get(root, cfg).emit(
+                        "budget_stop", reason_code=reason_code)
+                except Exception:
+                    pass
+                if max_minutes:
+                    print(f"\n[stopping: time limit reached "
+                          f"({max_minutes} min); remaining tasks are still "
+                          f"unchecked in {plan_path.name}]", file=sys.stderr)
+                    workspace.log_event(
+                        root, f"auto stopped: {max_minutes}-minute limit reached",
+                        "WARN")
+                else:
+                    print(f"\n[stopping: run budget deadline expired; "
+                          f"remaining tasks are still unchecked in "
+                          f"{plan_path.name}]", file=sys.stderr)
+                    workspace.log_event(
+                        root, "auto stopped: run budget deadline expired",
+                        "WARN")
                 break
             _, task = nxt
             # WP-8104: files the remaining plan tasks (and the goal) still queue
@@ -1401,6 +1473,15 @@ class RunCoordinator:
                         break
                     if rounds <= 0:
                         break
+                    if (run_budget is not None
+                            and getattr(run_budget, "is_whole_run_deadline", False)
+                            and run_budget.whole_run_expired()):
+                        print("  [stopping repair: run budget deadline expired]",
+                              file=sys.stderr)
+                        workspace.log_event(
+                            root, "repair stopped: run budget deadline expired",
+                            "WARN")
+                        break
                     print(f"  [verification failed; asking the model to fix it "
                           f"({rounds} round(s) left)]", file=sys.stderr)
                     workspace.log_event(root, f"verify failed: {check_label}",
@@ -1670,6 +1751,10 @@ class RunCoordinator:
             # inside the loop, so pay for it once now, for the record. Repair
             # and exit-code responsibility after the loop stays with the
             # caller (auto's post-run verification pass).
+            if (run_budget is not None
+                    and not getattr(run_budget, "is_whole_run_deadline", False)):
+                _svc.refresh_task_run_budget(
+                    cfg, max_minutes, started_at=started_at)
             ok, out = _svc.run_verify(root, verify, cfg=cfg)
             cfg._verify_final_ran = True
             cfg._verify_final_ok = ok
@@ -1682,9 +1767,6 @@ class RunCoordinator:
                       f"{'passed' if ok else 'FAILED'}",
                 "INFO" if ok else "ERROR")
 
-        cfg._auto_step = 0
-        cfg._static_baseline = None
-        cfg._contract_baseline = None
         if ratchet_on:
             try:
                 ratchet_mod.prune(
@@ -1822,6 +1904,7 @@ _svc.register("_verify_unlaunchable", _verify_unlaunchable)
 _svc.register("distill_repair_lesson", distill_repair_lesson)
 _svc.register("emit_plan_updated", emit_plan_updated)
 _svc.register("ensure_run_budget", ensure_run_budget)
+_svc.register("refresh_task_run_budget", refresh_task_run_budget)
 _svc.register("insert_task_before", insert_task_before)
 _svc.register("install_modules", install_modules)
 _svc.register("mark_done", mark_done)

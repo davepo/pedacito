@@ -55,6 +55,71 @@ def _effective_root() -> Path:
     root = _project_root()
     return root if root is not None else STATE.scratchpad_path()
 
+_PLANNER_GENERATED_MARKER = "> planner-generated: one title = one intended change"
+
+
+def _plan_git_state(root: Path, plan_name: str) -> tuple[bool, bool]:
+    """`(tracked, dirty)` for the auto-plan file, best-effort (never raises).
+
+    `tracked` means git has the file committed; `dirty` means the working-tree
+    copy differs from the index. Either means the user owns the file, so a
+    reset must preserve it. A non-git folder (or a missing ``git``) reports
+    ``(False, False)`` and falls back to the content heuristic.
+    """
+    try:
+        tracked = gitops._git(root, "ls-files", "--", plan_name)
+        status = gitops._git(root, "status", "--porcelain=v1", "--", plan_name)
+    except Exception:
+        return False, False
+    is_tracked = bool((tracked.stdout or "").strip())
+    is_dirty = bool((status.stdout or "").strip())
+    return is_tracked, is_dirty
+
+
+def _is_plan_checklist(text: str) -> bool:
+    """True when `text` is Pedacito's auto-plan checklist shape.
+
+    A generated plan carries the planner marker, or the ``# Plan`` header plus a
+    ``Goal:`` line. A bare ``- [ ]`` / ``- [x]`` checklist (no prose) is the
+    auto-plan's mid-run form. Anything with free prose is a handwritten plan.
+    """
+    if _PLANNER_GENERATED_MARKER in text:
+        return True
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped.startswith("# Plan") and re.search(r"(?m)^Goal: ", text):
+        return True
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    return bool(lines) and all(
+        re.match(r"^(?:[-*]|\d+[.)])\s*\[[ xX!\-]\]\s", ln) for ln in lines)
+
+
+def _should_remove_plan(root: Path, plan_path: Path, plan_name: str,
+                        explicit=None) -> bool:
+    """Whether a Reset may remove the auto-plan file (W021).
+
+    An explicit opt-in/out wins. Otherwise the plan is removed only when
+    Pedacito demonstrably owns an *unmodified generated* plan: it is the
+    auto-plan checklist shape AND it is neither git-tracked nor dirty (a
+    committed or hand-edited PLAN.md is preserved).
+    """
+    if explicit is True:
+        return True
+    if explicit is False:
+        return False
+    if not plan_path.is_file() or plan_path.is_symlink():
+        return False
+    tracked, dirty = _plan_git_state(root, plan_name)
+    if tracked or dirty:
+        return False
+    try:
+        text = plan_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return _is_plan_checklist(text)
+
+
 @post("/api/project/reset")
 def _project_reset(q, body):
     """Wipe this workspace's `.pedacito/` state exactly like `pedacito reset`:
@@ -116,15 +181,22 @@ def _project_reset(q, body):
         plan_removed = False
         if (plan_name and not Path(plan_name).is_absolute()
                 and ".." not in plan_name.split("/")
-                and plan_path.is_file() and not plan_path.is_symlink()):
-            if dry_run:
-                plan_removed = True
-            else:
-                try:
-                    plan_path.unlink()
+                and not plan_path.is_symlink()):
+            # W021: remove the auto-plan only when Pedacito demonstrably owns
+            # an unmodified generated plan (or the user explicitly opts in via
+            # `remove_plan`). A handwritten, git-tracked, unowned or externally
+            # modified PLAN.md is preserved by default. The decision is computed
+            # once so the dry-run preview matches the actual reset byte-for-byte.
+            if _should_remove_plan(root, plan_path, plan_name,
+                                   explicit=body.get("remove_plan")):
+                if dry_run:
                     plan_removed = True
-                except OSError:
-                    pass
+                else:
+                    try:
+                        plan_path.unlink()
+                        plan_removed = True
+                    except OSError:
+                        pass
     finally:
         if lock_held:
             workspace.release_lock(root)

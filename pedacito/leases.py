@@ -31,13 +31,23 @@ Rules (all best-effort, all local, no network in the hot path):
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import threading
 import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from enum import IntEnum
+from enum import Enum, IntEnum
+from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlparse
+
+try:  # pragma: no cover - Windows has no fcntl; msvcrt is the equivalent.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 
 
 class LeasePriority(IntEnum):
@@ -45,6 +55,19 @@ class LeasePriority(IntEnum):
     NORMAL = 20       # interactive / rpc / acp tasks
     HIGH = 30         # user-triggered urgent repair / foreground
     EXCLUSIVE = 100   # calibrate, models scan, explicit unload
+
+
+class HandoffState(str, Enum):
+    """Parent->child single-GPU handoff state-machine values (M9 contract)."""
+
+    ACTIVE = "ACTIVE"
+    SUSPENDING_PARENT = "SUSPENDING_PARENT"
+    PARENT_UNLOADED = "PARENT_UNLOADED"
+    CHILD_BATCH_RUNNING = "CHILD_BATCH_RUNNING"
+    CHILD_UNLOADED = "CHILD_UNLOADED"
+    RELOADING_PARENT = "RELOADING_PARENT"
+    FAILED_RELOAD_RECOVERABLE = "FAILED_RELOAD_RECOVERABLE"
+    CANCELLED = "CANCELLED"
 
 
 @dataclass(frozen=True)
@@ -62,6 +85,45 @@ AGING_RATE = 10.0        # points per second of waiting
 AGING_CAP = 100.0
 # A default acquire times out after this many seconds.
 DEFAULT_TIMEOUT_S = 300.0
+# Cross-process device-lease liveness (LH2): a holder that fails to heartbeat
+# within this many seconds (or whose PID is gone) is stale and reclaimable.
+DEFAULT_HEARTBEAT_TTL_S = 30.0
+# How often a queued cross-process waiter polls the record for visibility.
+LEASE_POLL_INTERVAL_S = 0.05
+
+
+def canonical_device_url(base_url: str) -> str:
+    """One canonical device/pool identity per shared backend (LH2 / A5).
+
+    Folds every loopback alias of the same endpoint onto one key --
+    ``http://127.0.0.1:11434``, ``http://localhost:11434`` and
+    ``http://[::1]:11434`` (plus trailing slashes, default ports, and the
+    ``/v1``/``/api/v1`` suffix) all resolve to ``http://127.0.0.1:11434`` --
+    so two processes that spell the same GPU-backed server differently still
+    coordinate on the same cross-process lease record.
+    """
+    url = str(base_url or "").strip().rstrip("/")
+    try:
+        parts = urlparse(url)
+    except ValueError:
+        return url.lower()
+    scheme = (parts.scheme or "http").lower()
+    host = (parts.hostname or "").lower()
+    if host in ("localhost", "::1", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1"):
+        host = "127.0.0.1"
+    port = parts.port
+    if port is not None and (
+            (scheme == "http" and port == 80)
+            or (scheme == "https" and port == 443)):
+        port = None
+    host_part = f"[{host}]" if ":" in host else host
+    port_part = f":{port}" if port is not None else ""
+    path = parts.path.rstrip("/")
+    for suffix in ("/api/v1", "/v1"):
+        if path.endswith(suffix):
+            path = path[: -len(suffix)].rstrip("/")
+            break
+    return f"{scheme}://{host_part}{port_part}{path}"
 
 
 @dataclass
@@ -88,6 +150,56 @@ class LeaseHandle:
 
     def __exit__(self, *exc: Any) -> None:
         self.release()
+
+
+@dataclass
+class HandoffTicket:
+    """An active parent->child GPU handoff reservation (M9 contract).
+
+    The parent's slot is suspended but reserved: only this ticket's child may
+    acquire the pool while it is active, and the parent's ``resume_parent``
+    reclaims the slot ahead of any unrelated sibling waiter. ``acquire_child``
+    and ``resume_parent`` are thin wrappers over the owning
+    :class:`ModelLeaseManager` (which holds the actual pool state).
+    """
+
+    ticket_id: str
+    parent_lease_id: str
+    parent_session_id: str
+    parent_key: ModelKey
+    pool_key: str
+    state: str  # HandoffState value
+    created_at: float
+    _manager: "ModelLeaseManager" = field(repr=False)
+
+    def acquire_child(
+        self,
+        child_session_id: str,
+        child_key: ModelKey | None = None,
+        *,
+        cfg: Any = None,
+        cancel_event: threading.Event | None = None,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+    ) -> LeaseHandle:
+        """Acquire a lease for the handoff child on the reserved pool."""
+        return self._manager._handoff_acquire_child(
+            self.ticket_id, child_session_id, child_key, cfg=cfg,
+            cancel_event=cancel_event, timeout_s=timeout_s)
+
+    def resume_parent(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+    ) -> LeaseHandle:
+        """Reclaim the parent's reserved slot ahead of unrelated siblings."""
+        return self._manager._handoff_resume_parent(
+            self.ticket_id, cancel_event=cancel_event, timeout_s=timeout_s)
+
+    def abort(self) -> None:
+        """Unwind the handoff: release child leases, clear the reservation,
+        and release the cross-process device token if the pool is now idle."""
+        self._manager._handoff_abort(self.ticket_id)
 
 
 @dataclass(frozen=True)
@@ -153,6 +265,23 @@ class _Waiter:
     granted: bool = False
     cancelled: bool = False
     record: "_LeaseRecord | None" = None
+    handoff_ticket_id: str | None = None   # set -> reserved for a handoff
+    handoff_resume: bool = False           # set -> the parent's return slot
+
+
+@dataclass
+class _HandoffState:
+    """In-pool reservation held across a parent->child handoff."""
+
+    ticket_id: str
+    parent_lease_id: str
+    parent_session_id: str
+    parent_key: ModelKey
+    parent_priority: LeasePriority
+    parent_do_not_evict: bool
+    parent_pinned: bool
+    child_leases: list = field(default_factory=list)
+    aborted: bool = False
 
 
 @dataclass
@@ -166,6 +295,7 @@ class _Pool:
     resident_mc: int = 0
     last_resident: "ModelKey | None" = None
     waiters: list = field(default_factory=list)  # _Waiter
+    handoff: "_HandoffState | None" = None
 
 
 class ModelLeaseManager:
@@ -176,7 +306,10 @@ class ModelLeaseManager:
     each ``server_url`` its own pool.
     """
 
-    def __init__(self, *, single_gpu_pool: bool = True) -> None:
+    def __init__(self, *, single_gpu_pool: bool = True,
+                 cross_process: bool = False,
+                 lease_dir: str | Path | None = None,
+                 device_lease: "CrossProcessDeviceLease | None" = None) -> None:
         self.single_gpu_pool = bool(single_gpu_pool)
         self._cond = threading.Condition()
         self._pools: dict[str, _Pool] = {}
@@ -190,6 +323,19 @@ class ModelLeaseManager:
         self._evicting: set[ModelKey] = set()
         self._seq = 0
         self._clock = time.monotonic
+        # Cross-process device arbitration (LH2): when enabled, a local pool
+        # additionally reserves a file-backed device token so cooperating
+        # processes (GUI/TUI/CLI/daemon) cannot overlap incompatible loads.
+        if device_lease is not None:
+            self._device_lease = device_lease
+        elif cross_process:
+            self._device_lease = CrossProcessDeviceLease(lease_dir)
+        else:
+            self._device_lease = None
+        # pool_key -> cross-process token currently held by THIS process.
+        self._device_tokens: dict[str, str] = {}
+        # pool_keys where a thread is performing the (blocking) file acquire.
+        self._device_acquiring: set[str] = set()
 
     # ------------------------------------------------------------- identity
     def _new_id(self) -> str:
@@ -199,8 +345,36 @@ class ModelLeaseManager:
         self._seq += 1
         return self._seq
 
-    def _pool_key(self, server_url: str) -> str:
-        return "_gpu_pool" if self.single_gpu_pool else server_url
+    def _pool_key(self, server_url: str, cfg: Any = None) -> str:
+        """The canonical serialisation domain for ``server_url``.
+
+        ``single_gpu_pool=True`` (the default, unknown topology) folds every
+        local endpoint onto one pool. When splitting, pools are keyed by an
+        *explicitly configured* device assignment (``gpu_device`` /
+        ``gpu_devices``) when present, else by the canonical server URL. This
+        satisfies A5 / LH2: split ONLY on verified disjoint devices, never on
+        a bare second GPU whose placement is unknown.
+        """
+        if self.single_gpu_pool:
+            return "_gpu_pool"
+        device = self._explicit_device(server_url, cfg)
+        if device:
+            return f"device:{device}"
+        return canonical_device_url(server_url)
+
+    def _explicit_device(self, server_url: str, cfg: Any) -> str:
+        """A configured disjoint device id (``gpu0``/``gpu1``) for this
+        server, or "" when the topology is unknown and must not be split."""
+        if cfg is None:
+            return ""
+        canonical = canonical_device_url(server_url)
+        mapping = getattr(cfg, "gpu_devices", None)
+        if isinstance(mapping, dict):
+            for key, value in mapping.items():
+                if canonical_device_url(key) == canonical and value:
+                    return str(value)
+        device = str(getattr(cfg, "gpu_device", "") or "").strip()
+        return device
 
     def _pool(self, pool_key: str) -> _Pool:
         pool = self._pools.get(pool_key)
@@ -211,6 +385,80 @@ class ModelLeaseManager:
 
     def _aging(self, waiter: _Waiter, now: float) -> float:
         return min(AGING_CAP, max(0.0, now - waiter.enqueued_at) * AGING_RATE)
+
+    # ------------------------------------------------------- cross-process
+    def _ensure_device_token(self, pool_key: str, session_id: str,
+                             key: ModelKey,
+                             cancel_event: threading.Event | None,
+                             timeout_s: float) -> None:
+        """Ensure THIS process holds the cross-process device token for
+        ``pool_key`` (LH2). Single-flight: exactly one thread per pool does
+        the blocking file acquire; the rest wait for it under ``self._cond``.
+        """
+        if self._device_lease is None:
+            return
+        deadline = None
+        if timeout_s and timeout_s > 0:
+            deadline = self._clock() + float(timeout_s)
+        while True:
+            with self._cond:
+                if pool_key in self._device_tokens:
+                    return
+                if pool_key not in self._device_acquiring:
+                    self._device_acquiring.add(pool_key)
+                    is_acquirer = True
+                else:
+                    is_acquirer = False
+            if is_acquirer:
+                if deadline is not None and self._clock() >= deadline:
+                    with self._cond:
+                        self._device_acquiring.discard(pool_key)
+                        self._cond.notify_all()
+                    raise TimeoutError(
+                        f"timed out waiting for device lease on {pool_key}")
+                remaining = None
+                if deadline is not None:
+                    remaining = max(0.0, deadline - self._clock())
+                try:
+                    tok = self._device_lease.acquire(
+                        pool_key, session_id=session_id,
+                        server_url=key.server_url, model_id=key.model_id,
+                        timeout_s=remaining if remaining is not None
+                        else timeout_s, cancel_event=cancel_event)
+                except BaseException:
+                    with self._cond:
+                        self._device_acquiring.discard(pool_key)
+                        self._cond.notify_all()
+                    raise
+                with self._cond:
+                    self._device_tokens[pool_key] = tok
+                    self._device_acquiring.discard(pool_key)
+                    self._cond.notify_all()
+                return
+            # Not the acquirer: wait (bounded) for the token or the failure.
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("lease acquisition cancelled")
+            if deadline is not None and self._clock() >= deadline:
+                raise TimeoutError(
+                    f"timed out waiting for device lease on {pool_key}")
+            with self._cond:
+                if pool_key in self._device_tokens:
+                    return
+                self._cond.wait(timeout=LEASE_POLL_INTERVAL_S)
+
+    def _release_device_if_idle(self, pool_key: str) -> None:
+        """Give the cross-process device token back when the pool is fully
+        idle (no active/exclusive lease, waiter, or active handoff)."""
+        if self._device_lease is None:
+            return
+        with self._cond:
+            pool = self._pools.get(pool_key)
+            if pool is not None and (pool.exclusive or pool.active
+                                     or pool.waiters or pool.handoff):
+                return
+            tok = self._device_tokens.pop(pool_key, None)
+        if tok is not None:
+            self._device_lease.release(tok)
 
     # ------------------------------------------------------------- acquire
     def _max_concurrency(self, cfg: Any, key: ModelKey) -> int:
@@ -293,17 +541,28 @@ class ModelLeaseManager:
                        priority: LeasePriority, exclusive: bool,
                        do_not_evict: bool, pin: bool, timeout_s: float,
                        cancel_event: threading.Event | None,
-                       cfg: Any) -> LeaseHandle:
+                       cfg: Any, *, handoff_ticket_id: str | None = None,
+                       handoff_resume: bool = False,
+                       pool_key_override: str | None = None) -> LeaseHandle:
         mc = self._max_concurrency(cfg, key)
+        pool_key = (pool_key_override if pool_key_override is not None
+                    else self._pool_key(key.server_url, cfg))
         deadline = None
         if timeout_s and timeout_s > 0:
             deadline = self._clock() + float(timeout_s)
         waited_s = 0.0
         wait_info: LeaseWaitInfo | None = None
+        # Cross-process device reservation (LH2): block here (with
+        # cancellation/timeout and single-flight) only while another process
+        # owns the device; this is the process boundary of GPU arbitration.
+        self._ensure_device_token(pool_key, session_id, key, cancel_event,
+                                  timeout_s)
         with self._cond:
-            pool = self._pool(self._pool_key(key.server_url))
+            pool = self._pool(pool_key)
             waiter = _Waiter(key, priority, exclusive, do_not_evict, pin,
                              session_id, mc, self._clock(), self._next_seq())
+            waiter.handoff_ticket_id = handoff_ticket_id
+            waiter.handoff_resume = handoff_resume
             pool.waiters.append(waiter)
             self._drain(pool)
             if not waiter.granted:
@@ -317,33 +576,42 @@ class ModelLeaseManager:
         if wait_info is not None:
             self._emit_lease_waiting(session_id, key, wait_info)
 
-        with self._cond:
-            while not waiter.granted:
-                if waiter.cancelled:
-                    # release_session() dropped this waiter; exit immediately
-                    # instead of hanging until the acquire timeout.
-                    raise RuntimeError("lease acquisition cancelled")
-                if cancel_event is not None and cancel_event.is_set():
-                    self._drop_waiter(pool, waiter)
-                    self._drain(pool)
-                    raise RuntimeError("lease acquisition cancelled")
-                if deadline is not None and self._clock() >= deadline:
-                    self._drop_waiter(pool, waiter)
-                    self._drain(pool)
-                    raise TimeoutError(
-                        f"timed out waiting for model lease on "
-                        f"{key.server_url}/{key.model_id}")
-                wait = 0.05
-                if deadline is not None:
-                    wait = min(wait, max(0.0, deadline - self._clock()))
-                self._cond.wait(timeout=wait)
-            waited_s = round(max(0.0, self._clock() - waiter.enqueued_at), 2)
-            rec = waiter.record
-            assert rec is not None
-            # ``rec`` was registered in ``self._leases`` atomically inside
-            # ``_grant`` under this same lock: there is no window where the
-            # pool counts the lease but can_evict/release_session cannot see
-            # it (ARCH-14 grant/register split-brain).
+        dropped = False
+        try:
+            with self._cond:
+                while not waiter.granted:
+                    if waiter.cancelled:
+                        # release_session() dropped this waiter; exit immediately
+                        # instead of hanging until the acquire timeout.
+                        raise RuntimeError("lease acquisition cancelled")
+                    if cancel_event is not None and cancel_event.is_set():
+                        self._drop_waiter(pool, waiter)
+                        self._drain(pool)
+                        dropped = True
+                        raise RuntimeError("lease acquisition cancelled")
+                    if deadline is not None and self._clock() >= deadline:
+                        self._drop_waiter(pool, waiter)
+                        self._drain(pool)
+                        dropped = True
+                        raise TimeoutError(
+                            f"timed out waiting for model lease on "
+                            f"{key.server_url}/{key.model_id}")
+                    wait = 0.05
+                    if deadline is not None:
+                        wait = min(wait, max(0.0, deadline - self._clock()))
+                    self._cond.wait(timeout=wait)
+                waited_s = round(max(0.0, self._clock() - waiter.enqueued_at), 2)
+                rec = waiter.record
+                assert rec is not None
+                # ``rec`` was registered in ``self._leases`` atomically inside
+                # ``_grant`` under this same lock: there is no window where the
+                # pool counts the lease but can_evict/release_session cannot see
+                # it (ARCH-14 grant/register split-brain).
+        finally:
+            # If this waiter dropped out (cancel/timeout) it may have been the
+            # last user of the pool; give the cross-process device back.
+            if dropped:
+                self._release_device_if_idle(pool_key)
 
         if wait_info is not None:
             self._emit_lease_acquired(session_id, key, waited_s)
@@ -480,6 +748,12 @@ class ModelLeaseManager:
     def _drain(self, pool: _Pool) -> None:
         """Grant as many queued waiters as the current pool state allows."""
         while True:
+            if pool.handoff is not None:
+                # Reserved return priority: while a handoff is active, only
+                # the handoff's own child/resume waiters may acquire; sibling
+                # tabs queue behind the reservation (LH2 / M9).
+                self._drain_handoff(pool)
+                return
             if pool.exclusive is not None:
                 return                       # exclusive holds the pool
             if not pool.active:
@@ -500,6 +774,53 @@ class ModelLeaseManager:
                     self._grant(pool, same)
                     continue
             return
+
+    def _drain_handoff(self, pool: _Pool) -> None:
+        """Grant only the active handoff's own waiters (child + parent resume);
+        unrelated siblings remain queued behind the reserved slot."""
+        ho = pool.handoff
+        if ho is None:
+            return
+        if pool.exclusive is not None:
+            return
+        if not pool.active:
+            waiter = self._pick_handoff_waiter(pool, ho.ticket_id)
+            if waiter is None:
+                return
+            self._grant(pool, waiter)
+            return
+        resident = pool.resident
+        mc = pool.resident_mc
+        if mc == 0 or len(pool.active) < mc:
+            same = self._first_handoff_same_key(pool, ho.ticket_id, resident)
+            if same is not None:
+                self._grant(pool, same)
+                return
+
+    def _pick_handoff_waiter(self, pool: _Pool,
+                             ticket_id: str) -> "_Waiter | None":
+        now = self._clock()
+        candidates = [w for w in pool.waiters
+                      if w.handoff_ticket_id == ticket_id
+                      and not self._eviction_blocked_locked(w.key.server_url,
+                                                            w.key.model_id)]
+        if not candidates:
+            return None
+        exclusive = [w for w in candidates if w.exclusive]
+        if exclusive:
+            return max(exclusive,
+                       key=lambda w: (self._aging(w, now), -w.seq))
+        return max(candidates, key=lambda w: self._waiter_score(w, pool, now))
+
+    def _first_handoff_same_key(self, pool: _Pool, ticket_id: str,
+                                resident: ModelKey) -> "_Waiter | None":
+        for w in pool.waiters:
+            if w.handoff_ticket_id == ticket_id and not w.exclusive \
+                    and w.key == resident \
+                    and not self._eviction_blocked_locked(w.key.server_url,
+                                                          w.key.model_id):
+                return w
+        return None
 
     def _head_waiter_blocks(self, pool: _Pool, same: _Waiter) -> bool:
         """Whether ``same`` (a same-key shared waiter) must yield the pool.
@@ -580,20 +901,26 @@ class ModelLeaseManager:
             pool.resident = waiter.key
             pool.resident_mc = waiter.mc
             pool.last_resident = waiter.key
+        if (waiter.handoff_ticket_id is not None and pool.handoff is not None
+                and pool.handoff.ticket_id == waiter.handoff_ticket_id
+                and not waiter.handoff_resume):
+            pool.handoff.child_leases.append(rec.lease_id)
 
     # -------------------------------------------------------------- release
     def release(self, lease_id: str) -> None:
         with self._cond:
-            self._release_locked(lease_id)
+            pool_key = self._release_locked(lease_id)
             self._cond.notify_all()
+        if pool_key is not None:
+            self._release_device_if_idle(pool_key)
 
-    def _release_locked(self, lease_id: str) -> None:
+    def _release_locked(self, lease_id: str) -> str | None:
         rec = self._leases.pop(lease_id, None)
         if rec is None or rec.pool_key is None:
-            return
+            return None
         pool = self._pools.get(rec.pool_key)
         if pool is None:
-            return
+            return rec.pool_key
         if rec.exclusive:
             if pool.exclusive is rec:
                 pool.exclusive = None
@@ -603,6 +930,7 @@ class ModelLeaseManager:
             if not pool.active:
                 pool.resident = None
         self._drain(pool)
+        return rec.pool_key
 
     def release_session(self, session_id: str) -> int:
         """Release every lease held by ``session_id`` (hosted included) and
@@ -611,11 +939,14 @@ class ModelLeaseManager:
         Dropped waiters are marked ``cancelled`` and woken so their acquire
         calls raise immediately instead of hanging until the acquire timeout
         (ARCH-14 300s hang)."""
+        touched: set[str] = set()
         with self._cond:
             ids = [lid for lid, rec in self._leases.items()
                    if rec.session_id == session_id]
             for lid in ids:
-                self._release_locked(lid)
+                pool_key = self._release_locked(lid)
+                if pool_key is not None:
+                    touched.add(pool_key)
             for pool in self._pools.values():
                 dropped = [w for w in pool.waiters
                            if w.session_id == session_id]
@@ -624,7 +955,10 @@ class ModelLeaseManager:
                         w.cancelled = True
                         pool.waiters.remove(w)
                     self._drain(pool)
+                    touched.add(pool.key)
             self._cond.notify_all()
+        for pool_key in touched:
+            self._release_device_if_idle(pool_key)
         return len(ids)
 
     # -------------------------------------------------------------- eviction
@@ -771,6 +1105,174 @@ class ModelLeaseManager:
                 out["stale_cleared"] += 1
         return out
 
+    # -------------------------------------------------------------- handoff
+    def suspend_for_handoff(
+        self,
+        parent_lease: LeaseHandle,
+        child_key: ModelKey | None = None,
+        *,
+        cancel_event: threading.Event | None = None,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+    ) -> HandoffTicket:
+        """Atomically suspend ``parent_lease`` while holding reserved return
+        priority for the parent on the same pool (M9 / LH2).
+
+        Prevents self-deadlock (including same-model ``max_concurrency=1``):
+        the parent leaves the pool so its own child can acquire, and prevents
+        unrelated sibling tabs/processes from stealing the GPU mid-handoff.
+        """
+        del child_key  # accepted for contract parity; acquire_child may use it
+        del cancel_event, timeout_s
+        with self._cond:
+            rec = self._leases.get(parent_lease.lease_id)
+            if rec is None or rec.pool_key is None:
+                raise ValueError("parent lease is not held (or is hosted)")
+            if rec.exclusive:
+                raise ValueError("cannot hand off an exclusive lease")
+            pool = self._pools.get(rec.pool_key)
+            if pool is None:
+                raise ValueError("unknown pool for the parent lease")
+            if pool.handoff is not None:
+                raise RuntimeError("a handoff is already active on this pool")
+            # Suspend WITHOUT draining: remove the parent from the active set
+            # but keep the reserved slot open for the handoff participants.
+            self._leases.pop(rec.lease_id, None)
+            if rec in pool.active:
+                pool.active.remove(rec)
+            if not pool.active:
+                pool.resident = None
+            ticket_id = f"handoff_{uuid.uuid4().hex}"
+            pool.handoff = _HandoffState(
+                ticket_id=ticket_id,
+                parent_lease_id=rec.lease_id,
+                parent_session_id=rec.session_id,
+                parent_key=rec.key,
+                parent_priority=rec.priority,
+                parent_do_not_evict=rec.do_not_evict,
+                parent_pinned=rec.pinned,
+            )
+            ticket = HandoffTicket(
+                ticket_id=ticket_id, parent_lease_id=rec.lease_id,
+                parent_session_id=rec.session_id, parent_key=rec.key,
+                pool_key=rec.pool_key,
+                state=HandoffState.SUSPENDING_PARENT.value,
+                created_at=self._clock(), _manager=self)
+        self._emit_event("subagent_swap", {
+            "parent_session_id": rec.session_id,
+            "from_state": "ACTIVE", "to_state": "SUSPENDING_PARENT",
+            "server_url": rec.key.server_url, "loaded_model": rec.key.model_id,
+        })
+        return ticket
+
+    def resume_from_handoff(
+        self,
+        ticket: HandoffTicket,
+        *,
+        cancel_event: threading.Event | None = None,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+    ) -> LeaseHandle:
+        """Reclaim the parent's reserved slot (alias of
+        ``ticket.resume_parent``) once the child batch has finished."""
+        return self._handoff_resume_parent(ticket.ticket_id,
+                                           cancel_event=cancel_event,
+                                           timeout_s=timeout_s)
+
+    def _handoff_pool(self, ticket_id: str) -> _Pool:
+        """Locate the pool backing an active handoff, else raise."""
+        for pool in self._pools.values():
+            if pool.handoff is not None and pool.handoff.ticket_id == ticket_id:
+                if pool.handoff.aborted:
+                    raise RuntimeError("handoff aborted")
+                return pool
+        raise RuntimeError("handoff ticket is no longer active")
+
+    def _handoff_acquire_child(
+        self, ticket_id: str, child_session_id: str,
+        child_key: ModelKey | None, *, cfg: Any = None,
+        cancel_event: threading.Event | None = None,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+    ) -> LeaseHandle:
+        with self._cond:
+            pool = self._handoff_pool(ticket_id)
+            ho = pool.handoff
+            if child_key is None:
+                child_key = ho.parent_key
+        return self._acquire_local(
+            child_session_id, child_key, LeasePriority.HIGH, False,
+            False, False, timeout_s, cancel_event, cfg,
+            handoff_ticket_id=ticket_id, pool_key_override=pool.key)
+
+    def _handoff_resume_parent(
+        self, ticket_id: str, *, cancel_event: threading.Event | None = None,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+    ) -> LeaseHandle:
+        with self._cond:
+            pool = self._handoff_pool(ticket_id)
+            ho = pool.handoff
+            pool_key = pool.key
+            session_id = ho.parent_session_id
+            key = ho.parent_key
+            priority = ho.parent_priority
+            do_not_evict = ho.parent_do_not_evict
+            pinned = ho.parent_pinned
+        handle = self._acquire_local(
+            session_id, key, priority, False, do_not_evict, pinned,
+            timeout_s, cancel_event, None, handoff_ticket_id=ticket_id,
+            handoff_resume=True, pool_key_override=pool_key)
+        # Reservation fulfilled: release the reserved slot for siblings.
+        with self._cond:
+            pool = self._pools.get(pool_key)
+            if pool is not None and pool.handoff is not None \
+                    and pool.handoff.ticket_id == ticket_id:
+                pool.handoff = None
+                self._drain(pool)
+                self._cond.notify_all()
+        self._emit_event("subagent_swap", {
+            "parent_session_id": session_id,
+            "from_state": "RELOADING_PARENT", "to_state": "ACTIVE",
+            "loaded_model": key.model_id, "server_url": key.server_url,
+        })
+        return handle
+
+    def _handoff_abort(self, ticket_id: str) -> None:
+        pool_key: str | None = None
+        with self._cond:
+            for pool in self._pools.values():
+                if pool.handoff is not None \
+                        and pool.handoff.ticket_id == ticket_id:
+                    ho = pool.handoff
+                    pool_key = pool.key
+                    for lid in list(ho.child_leases):
+                        self._release_locked(lid)
+                    pool.handoff = None
+                    self._drain(pool)
+                    self._cond.notify_all()
+                    break
+        if pool_key is not None:
+            self._release_device_if_idle(pool_key)
+
+    @contextmanager
+    def eviction_guard(
+        self,
+        key: ModelKey,
+        *,
+        owner_lease_id: str = "",
+        server_wide: bool = False,
+    ) -> Iterator[bool]:
+        """An eviction guard matching the M9 contract signature.
+
+        Wraps :meth:`eviction_lease`; ``server_wide`` guards the whole server
+        (``model_id == ""``). ``owner_lease_id`` is accepted for contract
+        parity: the guard already never bypasses another holder's active or
+        pinned lease, and an exclusive (calibrate/scan) lease never vetoes its
+        own holder's unload.
+        """
+        del owner_lease_id
+        url = key.server_url
+        model_id = "" if server_wide else key.model_id
+        with self.eviction_lease(url, model_id) as allowed:
+            yield allowed
+
     def snapshot(self) -> dict[str, Any]:
         """JSON-safe accounting of active leases, pinned models and waiters."""
         with self._cond:
@@ -805,22 +1307,320 @@ class ModelLeaseManager:
                         "exclusive_holder": exclusive,
                         "queue_position": position,
                     })
+        handoffs = [
+            {"ticket_id": pool.handoff.ticket_id,
+             "parent_session_id": pool.handoff.parent_session_id,
+             "parent_model": pool.handoff.parent_key.model_id,
+             "child_leases": list(pool.handoff.child_leases),
+             "aborted": pool.handoff.aborted}
+            for pool in self._pools.values() if pool.handoff is not None]
         return {"active_leases": leases, "pinned": pinned,
-                "single_gpu_pool": self.single_gpu_pool, "waiters": waiters}
+                "single_gpu_pool": self.single_gpu_pool, "waiters": waiters,
+                "handoffs": handoffs}
+
+
+def _pid_alive(pid: int) -> bool:
+    """Best-effort PID liveness (POSIX only). Windows skips this and relies on
+    the heartbeat TTL, because ``os.kill(pid, 0)`` there terminates the process
+    rather than probing it."""
+    if not pid:
+        return False
+    if os.name == "nt":  # pragma: no cover - Windows
+        return True
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True        # exists, owned by another user
+    except OSError:
+        return False
+    return True
+
+
+class _Flock:
+    """A brief, OS-released-on-crash advisory lock guarding a read-modify-write
+    of one lease record. ``fcntl.flock`` on POSIX, ``msvcrt.locking`` on
+    Windows. Never held across a wait: a killed process drops it instantly."""
+
+    def __init__(self, path: str) -> None:
+        self.path = str(path)
+        self.fd: int | None = None
+
+    def __enter__(self) -> "_Flock":
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:  # pragma: no cover - Windows
+                import msvcrt
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    if os.fstat(fd).st_size == 0:
+                        os.write(fd, b"\0")
+                except OSError:
+                    pass
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        except Exception:
+            os.close(fd)
+            raise
+        self.fd = fd
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        fd, self.fd = self.fd, None
+        if fd is None:
+            return
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            else:  # pragma: no cover - Windows
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
+
+
+class CrossProcessDeviceLease:
+    """Crash-recoverable file-backed device lease for cooperating local
+    processes (GUI, TUI, CLI, daemon, scheduler) with no always-on daemon.
+
+    Lock directory: ``USER_STATE_DIR/leases/`` (overridable for tests). Each
+    canonical pool identity gets one JSON record guarded by a brief
+    ``fcntl.flock``/``msvcrt`` lock. A record carries a unique ownership
+    token (generation + UUID + PID + process start time) plus a heartbeat, so:
+
+    * a crashed process leaves a record whose heartbeat expires / PID dies and
+      is reclaimed cleanly by the next waiter (never wedging the GPU);
+    * an old/stale owner's ``release(token)`` NEVER clears a newer
+      reservation (the token no longer matches the record's).
+    """
+
+    def __init__(self, lease_dir: str | Path | None = None, *,
+                 heartbeat_ttl_s: float = DEFAULT_HEARTBEAT_TTL_S,
+                 poll_interval_s: float = LEASE_POLL_INTERVAL_S) -> None:
+        if lease_dir is None:
+            from .config import USER_STATE_DIR
+            lease_dir = Path(USER_STATE_DIR) / "leases"
+        self.lease_dir = Path(lease_dir)
+        self.lease_dir.mkdir(parents=True, exist_ok=True)
+        self.heartbeat_ttl_s = float(heartbeat_ttl_s)
+        self.heartbeat_interval_s = max(0.05, self.heartbeat_ttl_s / 3.0)
+        self.poll_interval_s = float(poll_interval_s)
+        self._pid = os.getpid()
+        self._started_at = _process_start_time(self._pid)
+        self._owner_id = f"{self._pid}:{uuid.uuid4().hex[:8]}"
+        self._held: dict[str, str] = {}            # pool_hash -> token
+        self._heartbeats: dict[str, tuple[threading.Thread,
+                                          threading.Event]] = {}
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------- paths
+    @staticmethod
+    def _pool_hash(pool_key: str) -> str:
+        key = str(pool_key)
+        if "://" in key:                     # URL alias -> canonical identity
+            key = canonical_device_url(key)
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+
+    def _record_path(self, pool_hash: str) -> Path:
+        return self.lease_dir / f"{pool_hash}.lease"
+
+    @staticmethod
+    def _lock_path(record_path: Path) -> Path:
+        return Path(str(record_path) + ".lock")
+
+    @staticmethod
+    def _token_pool_hash(token: str) -> str:
+        return token.split(":", 1)[0]
+
+    # ------------------------------------------------------- record helpers
+    def _read_record(self, path: Path) -> dict[str, Any] | None:
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        if not raw.strip():
+            return None
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            return None          # corrupt -> reclaimable
+        return record if isinstance(record, dict) else None
+
+    def _write_record(self, path: Path, record: dict[str, Any] | None) -> None:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(record or {}, sort_keys=True),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _stale(self, record: dict[str, Any] | None) -> bool:
+        if not record:
+            return True
+        heartbeat = float(record.get("heartbeat_at", 0) or 0)
+        if time.time() - heartbeat > self.heartbeat_ttl_s:
+            return True
+        pid = int(record.get("pid", 0) or 0)
+        if pid and pid != self._pid and not _pid_alive(pid):
+            return True
+        return False
+
+    # ------------------------------------------------------------- acquire
+    def acquire(
+        self,
+        pool_key: str,
+        *,
+        session_id: str,
+        server_url: str,
+        model_id: str,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        """Reserve the device slot for ``pool_key`` and return an ownership
+        token. Blocks (with cancellation/timeout) while a live other owner
+        holds the slot; recovers a stale record cleanly."""
+        pool_key = str(pool_key or "")
+        pool_hash = self._pool_hash(pool_key)
+        with self._lock:
+            existing = self._held.get(pool_hash)
+            if existing is not None:
+                return existing
+        record_path = self._record_path(pool_hash)
+        lock_path = self._lock_path(record_path)
+        deadline = None
+        if timeout_s and timeout_s > 0:
+            deadline = time.monotonic() + float(timeout_s)
+        token = ""
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("lease acquisition cancelled")
+            with _Flock(str(lock_path)):
+                record = self._read_record(record_path)
+                if not record or self._stale(record):
+                    generation = (int(record.get("generation", 0)) + 1
+                                  if record else 1)
+                    token = f"{pool_hash}:{generation}:{uuid.uuid4().hex[:16]}"
+                    self._write_record(record_path, {
+                        "token": token,
+                        "generation": generation,
+                        "owner_id": self._owner_id,
+                        "pid": self._pid,
+                        "started_at": self._started_at,
+                        "heartbeat_at": time.time(),
+                        "server_url": str(server_url or ""),
+                        "model_id": str(model_id or ""),
+                        "session_id": str(session_id or ""),
+                        "pool_key": pool_key,
+                    })
+                    break
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"timed out waiting for device lease on {pool_key}")
+            time.sleep(self.poll_interval_s)
+        with self._lock:
+            self._held[pool_hash] = token
+        self._start_heartbeat(token)
+        return token
+
+    # ------------------------------------------------------------ heartbeat
+    def heartbeat(self, token: str) -> None:
+        """Refresh the record's liveness stamp. No-op when the token is stale
+        (a newer owner now holds the slot)."""
+        pool_hash = self._token_pool_hash(token)
+        record_path = self._record_path(pool_hash)
+        with _Flock(str(self._lock_path(record_path))):
+            record = self._read_record(record_path)
+            if record and record.get("token") == token:
+                record["heartbeat_at"] = time.time()
+                self._write_record(record_path, record)
+
+    def _start_heartbeat(self, token: str) -> None:
+        stop = threading.Event()
+
+        def loop() -> None:
+            while not stop.wait(self.heartbeat_interval_s):
+                path = self._record_path(self._token_pool_hash(token))
+                try:
+                    with _Flock(str(self._lock_path(path))):
+                        record = self._read_record(path)
+                        if not record or record.get("token") != token:
+                            return          # reclaimed: stop refreshing
+                        record["heartbeat_at"] = time.time()
+                        self._write_record(path, record)
+                except Exception:
+                    return
+
+        thread = threading.Thread(target=loop, daemon=True,
+                                  name=f"pedacito-lease-hb-{token[:8]}")
+        with self._lock:
+            self._heartbeats[token] = (thread, stop)
+        thread.start()
+
+    def _stop_heartbeat(self, token: str) -> None:
+        with self._lock:
+            entry = self._heartbeats.pop(token, None)
+        if entry is not None:
+            entry[1].set()
+
+    # ------------------------------------------------------------- release
+    def release(self, token: str) -> bool:
+        """Release the slot ONLY if ``token`` still owns it. A stale owner's
+        token never clears a newer reservation. Returns True when released."""
+        pool_hash = self._token_pool_hash(token)
+        with self._lock:
+            held = self._held.get(pool_hash)
+            if held is not None and held != token:
+                return False
+            self._held.pop(pool_hash, None)
+        record_path = self._record_path(pool_hash)
+        cleared = False
+        with _Flock(str(self._lock_path(record_path))):
+            record = self._read_record(record_path)
+            if record and record.get("token") == token:
+                self._write_record(record_path, None)
+                cleared = True
+        self._stop_heartbeat(token)
+        return cleared
+
+    def current_holder(self, pool_key: str) -> dict[str, Any] | None:
+        """The live record for ``pool_key`` (or None). Unknown external owners
+        are reported, never silently claimed."""
+        record = self._read_record(
+            self._record_path(self._pool_hash(str(pool_key))))
+        if not record:
+            return None
+        out = dict(record)
+        out["stale"] = self._stale(record)
+        return out
+
+
+def _process_start_time(pid: int) -> float:
+    """The wall-clock birth of ``/proc/<pid>`` (0.0 when unavailable)."""
+    try:
+        return os.path.getmtime(f"/proc/{pid}")
+    except Exception:
+        return 0.0
 
 
 # ------------------------------------------------------------------ singleton
 _default_manager: ModelLeaseManager | None = None
 _default_lock = threading.Lock()
 
-
 def default_lease_manager() -> ModelLeaseManager:
-    """The process-default lease manager (one GPU pool)."""
+    """The process-default lease manager (one GPU pool).
+
+    Cross-process arbitration (LH2) is ON by default so separate OS processes
+    (GUI/TUI/CLI/daemon/scheduler) automatically serialize incompatible local
+    loads via :class:`CrossProcessDeviceLease`. Tests isolate the lease dir via
+    the ``USER_STATE_DIR`` fixture; production must never silently disable it.
+    """
     global _default_manager
     if _default_manager is None:
         with _default_lock:
             if _default_manager is None:
-                _default_manager = ModelLeaseManager()
+                _default_manager = ModelLeaseManager(cross_process=True)
     return _default_manager
 
 
@@ -832,6 +1632,8 @@ def reset_default_lease_manager() -> None:
 
 
 __all__ = [
-    "LeasePriority", "ModelKey", "LeaseHandle", "LeaseWaitInfo",
-    "ModelLeaseManager", "default_lease_manager", "reset_default_lease_manager",
+    "LeasePriority", "HandoffState", "ModelKey", "LeaseHandle",
+    "LeaseWaitInfo", "HandoffTicket", "CrossProcessDeviceLease",
+    "ModelLeaseManager", "canonical_device_url", "default_lease_manager",
+    "reset_default_lease_manager",
 ]

@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
+import uuid
+
 from . import get, post
 from ._context import *  # noqa: F403
+from ..core import MAX_QUEUED_PROMPTS
 
 def _daemon_sessions() -> list:
     """Live daemon sessions, or [] when no daemon is running. Never raises and
@@ -128,14 +131,49 @@ def _agents_route(method: str, path: str, query, body):
         return _agent_cancel(sid, body)
     return 404, {"ok": False, "detail": f"unknown agent action {action!r}"}
 
+def _parse_archived_filter(raw: str) -> tuple[str, bool, bool]:
+    """Return ``(mode, include_archived, only_archived)`` for `?archived=`."""
+    val = str(raw or "").strip().lower()
+    if val in ("only", "archived"):
+        return "only", True, True
+    if val in ("1", "true", "yes", "all"):
+        return "all", True, False
+    return "active", False, False
+
+
+def _parse_int_param(raw: str, default: int, *, minimum: int, maximum: int) -> int:
+    try:
+        v = int(str(raw or "").strip())
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, v))
+
+
 def _sessions_tree(q, body=None):
-    """`GET /api/sessions`: the SessionStore session tree (or list)."""
+    """`GET /api/sessions`: the SessionStore session tree (or list) with
+    archived filtering and pagination beyond 100."""
     from .. import session_store
     root = _project_root()
+    archived_mode, include_archived, only_archived = _parse_archived_filter(
+        _q1(q, "archived", "0"))
+    limit = _parse_int_param(_q1(q, "limit", "100"), 100, minimum=1, maximum=1000)
+    offset_raw = _q1(q, "offset", "")
+    if offset_raw:
+        offset = _parse_int_param(offset_raw, 0, minimum=0, maximum=100_000)
+    else:
+        page = _parse_int_param(_q1(q, "page", "1"), 1, minimum=1, maximum=10_000)
+        offset = (page - 1) * limit
     try:
-        with session_store.SessionStore(root) as store:
-            sid = str((q.get("id") or q.get("session") or [""])[0] or "")
-            sessions = store.list_sessions(limit=100)
+        with session_store.SessionStore(root, read_only=True) as store:
+            sid = str((((q or {}).get("id") or (q or {}).get("session") or [""])[0]) or "")
+            fetch_cap = max(offset + limit + 1, 10000 if only_archived else 5000)
+            all_sessions = store.list_sessions(
+                limit=fetch_cap, include_archived=include_archived)
+            if only_archived:
+                all_sessions = [s for s in all_sessions if s.archived]
+            total = len(all_sessions)
+            sessions = all_sessions[offset:offset + limit]
+            has_more = (offset + limit) < total
             tree = ""
             target = ""
             if sid:
@@ -147,30 +185,156 @@ def _sessions_tree(q, body=None):
                 latest = sessions[0]
                 target = latest.session_id
                 tree = store.render_tree(target, ascii_only=True)
+            session_rows = [_session_summary_dict(s) for s in sessions]
+            _resolve_legacy_subagent_parents(session_rows, sessions)
             return 200, {
                 "ok": True,
                 "root": "" if root is None else str(root),
                 "session_id": target,
                 "tree": tree,
-                "sessions": [_session_summary_dict(s) for s in sessions],
-                "count": len(sessions),
+                "sessions": session_rows,
+                "count": len(session_rows),
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "has_more": has_more,
+                "next_offset": (offset + limit) if has_more else None,
+                "archived": archived_mode,
             }
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
 
+def _subagent_meta_fields(meta: dict | None) -> dict:
+    """Structured subagent/parent metadata extracted from `metadata_json`."""
+    from .. import session_store
+    m = meta if isinstance(meta, dict) else {}
+    is_sub = bool(m.get("subagent"))
+    raw_parent_store = str(m.get("parent_store_id") or "").strip()
+    raw_parent_sid = str(m.get("parent_session_id") or "").strip()
+    parent_sid = raw_parent_store or raw_parent_sid
+    parent_tab = str(m.get("parent_tab_id") or "").strip()
+    if not parent_tab and raw_parent_sid.startswith("gui-"):
+        parent_tab = raw_parent_sid
+    try:
+        seq = int(m.get("subagent_seq") or 0)
+    except (TypeError, ValueError):
+        seq = 0
+    return {
+        "is_subagent": is_sub,
+        "parent_session_id": parent_sid if is_sub else "",
+        "parent_tab_id": parent_tab if is_sub else "",
+        "subagent_role": str(m.get("role") or "").strip() if is_sub else "",
+        "subagent_seq": seq if is_sub else 0,
+        "subagent_model": (
+            session_store.short_model_tag(
+                str(m.get("model") or ""), str(m.get("profile") or "")
+            )
+            if is_sub
+            else ""
+        ),
+    }
+
+
+def _resolve_legacy_subagent_parents(
+    rows: list[dict], records: list | None = None
+) -> None:
+    """Attach legacy subagent rows whose `parent_session_id` is a GUI tab id
+    (`gui-default` / `gui-...`) to the closest parent GUI session in `rows`."""
+    if not rows:
+        return
+    tab_by_sid: dict[str, str] = {}
+    for rec in (records or ()):
+        meta = getattr(rec, "metadata", None)
+        if isinstance(meta, dict):
+            tab = str(meta.get("gui_tab_id") or "").strip()
+            if tab:
+                tab_by_sid[str(rec.session_id)] = tab
+    known_parent_ids = {
+        str(r.get("session_id") or "")
+        for r in rows
+        if not r.get("is_subagent") and r.get("session_id")
+    }
+    gui_parents = [
+        r for r in rows
+        if not r.get("is_subagent") and str(r.get("mode") or "") == "gui"
+    ]
+    if not gui_parents:
+        return
+    for r in rows:
+        if not r.get("is_subagent"):
+            continue
+        psid = str(r.get("parent_session_id") or "").strip()
+        if psid in known_parent_ids:
+            continue
+        ptab = str(r.get("parent_tab_id") or "").strip()
+        if not ptab and psid.startswith("gui-"):
+            ptab = psid
+        if not ptab or (psid and not psid.startswith("gui-")):
+            continue
+        pool = [
+            p for p in gui_parents
+            if tab_by_sid.get(str(p.get("session_id") or "")) == ptab
+        ] or gui_parents
+        sub_ts = float(r.get("created_at") or r.get("updated_at") or 0.0)
+        spanning = [
+            p for p in pool
+            if (float(p.get("created_at") or p.get("updated_at") or 0.0) - 5.0)
+            <= sub_ts
+            <= (float(p.get("updated_at") or 0.0) + 60.0)
+        ]
+        if spanning:
+            best = min(
+                spanning,
+                key=lambda p: abs(float(p.get("updated_at") or 0.0) - sub_ts),
+            )
+        else:
+            earlier = [
+                p for p in pool
+                if float(p.get("created_at") or p.get("updated_at") or 0.0)
+                <= sub_ts + 60.0
+            ]
+            cand = earlier or pool
+            best = min(
+                cand,
+                key=lambda p: abs(float(p.get("updated_at") or 0.0) - sub_ts),
+            )
+        r["parent_session_id"] = str(best.get("session_id") or psid)
+        r["parent_tab_id"] = ptab
+
+
+def _resolve_session_status(session_id: str, meta: dict | None) -> str:
+    """Resolve the normalized status string for a saved session row: live
+    in-flight state from ``REGISTRY`` first, then persisted metadata, else
+    ``'idle'``."""
+    live = ""
+    try:
+        live = REGISTRY.live_status_for_session(session_id)
+    except Exception:
+        live = ""
+    if live:
+        return gui_core.normalize_session_status(live)
+    m = meta if isinstance(meta, dict) else {}
+    raw = str(m.get("last_status") or m.get("status") or "").strip()
+    return gui_core.normalize_session_status(raw)
+
+
 def _session_summary_dict(s) -> dict:
     """One SessionStore session as the GUI picker renders it (additive)."""
+    meta = getattr(s, "metadata", None)
     return {
         "session_id": s.session_id,
         "title": s.title,
         "mode": s.mode,
         "active_branch": s.active_branch,
         "head_turn_id": s.head_turn_id,
+        "created_at": getattr(s, "created_at", s.updated_at),
         "updated_at": s.updated_at,
         "pinned": bool(s.pinned),
         "archived": bool(s.archived),
         "git_branch": s.git_branch,
         "pr_url": s.pr_url,
+        "status": _resolve_session_status(s.session_id, meta),
+        **_subagent_meta_fields(meta),
     }
 
 def _sessions_handoff(sid: str, body: dict):
@@ -184,7 +348,7 @@ def _sessions_handoff(sid: str, body: dict):
                      "detail": "target_mode must be 'task' or 'auto'."}
     root = _project_root()
     try:
-        with session_store.SessionStore(root) as store:
+        with session_store.SessionStore(root, read_only=True) as store:
             rec = store.get_session(sid)
             if rec is None:
                 return 404, {"ok": False, "detail": f"no such session {sid!r}"}
@@ -209,20 +373,28 @@ def _sessions_search(query, body=None):
     scope = _q1(query, "scope", "repo").strip() or "repo"
     branch = _q1(query, "branch").strip()
     pr = _q1(query, "pr").strip()
-    archived = _q1(query, "archived", "0").lower() in ("1", "true", "yes")
+    archived_mode, include_archived, only_archived = _parse_archived_filter(
+        _q1(query, "archived", "0"))
+    limit = _parse_int_param(_q1(query, "limit", "100"), 100, minimum=1, maximum=1000)
+    offset = _parse_int_param(_q1(query, "offset", "0"), 0, minimum=0, maximum=100_000)
     root = _project_root()
     try:
         roots = session_store.discover_stores(root, scope=scope)
         hits: list[dict] = []
         seen: set[tuple] = set()
+        fetch_cap = max(offset + limit + 1, 2000 if only_archived else 500)
         for r in roots:
-            with session_store.SessionStore(r) as store:
-                for h in store.search(q, limit=100, include_archived=archived,
+            with session_store.SessionStore(r, read_only=True) as store:
+                for h in store.search(q, limit=fetch_cap,
+                                      include_archived=include_archived,
                                       git_branch=branch, pr_url=pr):
+                    if only_archived and not h.archived:
+                        continue
                     key = (h.session_id, h.turn_id, h.role)
                     if key in seen:
                         continue
                     seen.add(key)
+                    h_meta = getattr(h, "metadata", None)
                     hits.append({
                         "session_id": h.session_id,
                         "title": h.title,
@@ -237,8 +409,24 @@ def _sessions_search(query, body=None):
                         "role": h.role,
                         "snippet": h.snippet,
                         "rank": h.rank,
+                        "status": _resolve_session_status(h.session_id, h_meta),
+                        **_subagent_meta_fields(h_meta),
                     })
-        return 200, {"ok": True, "query": q, "hits": hits}
+        total = len(hits)
+        page_hits = hits[offset:offset + limit]
+        _resolve_legacy_subagent_parents(page_hits)
+        has_more = (offset + limit) < total
+        return 200, {
+            "ok": True,
+            "query": q,
+            "hits": page_hits,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": has_more,
+            "next_offset": (offset + limit) if has_more else None,
+            "archived": archived_mode,
+        }
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
 
@@ -314,6 +502,89 @@ def _sessions_queue_get(sid: str):
     return 200, {"ok": True, "session_id": sid,
                  "queue": target.list_prompt_queue()}
 
+_QUEUEABLE_MODES = frozenset({"auto-route", "ask", "task", "auto", "plan"})
+
+
+def _normalize_queue_mode(mode) -> str:
+    """Canonical queued mode; `explain`/`ask` are read-only Q&A. Raises
+    ``ValueError`` for anything else -- a queued request is NEVER silently
+    coerced to Task, and `new` (a workspace switch, not a follow-up) is refused
+    visibly (WP-9103 item 7)."""
+    mode = str(mode or "task").strip().lower() or "task"
+    if mode == "explain":
+        mode = "ask"
+    if mode not in _QUEUEABLE_MODES:
+        raise ValueError(
+            f"Unsupported queued mode {mode!r}. Use Ask, Task, Auto or Plan.")
+    return mode
+
+
+def _validate_queue_attachments(attachments) -> None:
+    """Reject invalid image attachments at enqueue with a recoverable error.
+
+    Reuses the same strict image splitter dispatch runs, so a queued request
+    can never hold a broken image that later disappears silently."""
+    jobs._split_queued_attachments(list(attachments or []))
+
+
+def _queue_options(options, mode: str) -> dict:
+    """The complete, JSON-safe option set carried by one queued request.
+
+    ``plan`` is always read-only; ``auto`` canonicalises ``plan_only``/``apply``
+    at enqueue so dispatch can never flip a Plan-only request back to writing."""
+    out: dict = {}
+    for key, value in (options or {}).items():
+        if value is None:
+            continue
+        if isinstance(value, (str, int, float, bool)):
+            out[str(key)] = value
+        elif isinstance(value, (list, tuple)):
+            out[str(key)] = [v for v in value
+                             if isinstance(v, (str, int, float, bool))]
+    if mode == "plan":
+        out["plan_only"] = True
+        out["apply"] = False
+    elif mode == "auto":
+        out["plan_only"] = bool(out.get("plan_only"))
+        out["apply"] = not out["plan_only"]
+    return out
+
+
+def _enqueue_immutable(target, sid: str, text: str, mode: str, body: dict) -> dict:
+    """Enqueue ONE complete, immutable request in a single locked operation.
+
+    Bound to project/root, session, thread and active profile (the context
+    fingerprint), plus the full option set, pins and validated attachments.
+    Nothing is published before the whole item is in place, so a finishing
+    worker can never take a half-built request."""
+    pinned = [str(p) for p in (body.get("pinned") or []) if p]
+    attachments = [dict(a) for a in (body.get("attachments") or [])
+                   if isinstance(a, dict)]
+    creative = bool(body.get("creative", False))
+    options = _queue_options(body.get("options") or {}, mode)
+    profile = str(body.get("profile") or "").strip()
+    context = jobs.queue_context_fingerprint(target)
+    with target.lock:
+        if len(target.prompt_queue) >= MAX_QUEUED_PROMPTS:
+            raise QueueFullError(
+                f"Queue is full ({MAX_QUEUED_PROMPTS} prompts).")
+        item = {
+            "id": f"q_{uuid.uuid4().hex[:8]}",
+            "text": text,
+            "mode": mode,
+            "created_at": time.time(),
+            "pinned": pinned,
+            "attachments": attachments,
+            "creative": creative,
+            "options": options,
+            "profile": profile,
+            "context": context,
+        }
+        target.prompt_queue.append(item)
+    target._publish_queue()
+    return target._queue_item_view(item)
+
+
 def _sessions_queue_post(sid: str, body: dict):
     """`POST /api/sessions/<id>/queue`: enqueue (default) / edit / cancel / clear."""
     target = REGISTRY.get(sid, create=False)
@@ -323,15 +594,18 @@ def _sessions_queue_post(sid: str, body: dict):
         or "enqueue"
     if action == "enqueue":
         text = str((body or {}).get("text") or "").strip()
-        if not text:
-            return 400, {"ok": False, "detail": "A non-empty text is required."}
-        mode = str((body or {}).get("mode") or "task").strip().lower() or "task"
-        pinned = (body or {}).get("pinned") or []
+        attachments = list((body or {}).get("attachments") or [])
+        if not text and not attachments:
+            return 400, {"ok": False,
+                         "detail": "A non-empty prompt or an attachment is "
+                                   "required."}
         try:
-            item = target.enqueue_prompt(text, mode=mode, pinned=pinned)
+            mode = _normalize_queue_mode((body or {}).get("mode"))
+            _validate_queue_attachments(attachments)
+            item = _enqueue_immutable(target, sid, text, mode, body or {})
         except QueueFullError as exc:
             return 429, {"ok": False, "detail": str(exc)}
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             return 400, {"ok": False, "detail": str(exc)}
         return 200, {"ok": True, "session_id": sid, "item": item,
                      "queue": target.list_prompt_queue()}
@@ -375,10 +649,10 @@ def _sessions_import_summary(sid: str, body: dict):
     limit = (body or {}).get("max_chars", session_store.SUMMARY_DEFAULT_CHARS)
     root = _project_root()
     try:
-        with session_store.SessionStore(root) as store:
+        with session_store.SessionStore(root, read_only=True) as store:
             res = store.distill_summary(sid, max_chars=limit)
         if not res.get("ok"):
-            with session_store.SessionStore(None) as store:
+            with session_store.SessionStore(None, read_only=True) as store:
                 res = store.distill_summary(sid, max_chars=limit)
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
@@ -396,12 +670,16 @@ def _sessions_import_summary(sid: str, body: dict):
     }
 
 def _sessions_open(sid: str, body: dict):
-    """`POST /api/sessions/<id>/open`: load a session's turns into the active
-    GUI thread so the user can resume it (CORE-05 / F-02)."""
+    """`POST /api/sessions/<id>/open`: load a session's turns into a matching
+    or fresh GUI thread so the user can resume it without clobbering the old
+    conversation (CORE-05 / F-02)."""
     if not sid:
         return 400, {"ok": False, "detail": "A session id is required."}
-    result = STATE.import_session_turns(sid)
+    branch = str((body or {}).get("branch") or "").strip()
+    result = STATE.import_session_turns(sid, branch=branch)
     if not result.get("ok"):
+        if result.get("busy"):
+            return 409, result
         code = 404 if "no such session" in str(result.get("detail") or "") \
             else 400
         return code, result
@@ -412,41 +690,65 @@ def _sessions_fork(sid: str, body: dict):
     from .. import session_store
     if not sid:
         return 400, {"ok": False, "detail": "A session id is required."}
-    from_turn = str((body or {}).get("from_turn") or "").strip()
+    from_turn = str((body or {}).get("from_turn")
+                    or (body or {}).get("turn_id") or "").strip()
     branch = str((body or {}).get("branch") or "").strip()
+    want_open = bool((body or {}).get("open", False))
     root = _project_root()
     if root is None:
         return 400, {"ok": False, "detail": "Open a project first."}
+    with STATE.lock:
+        active_job = STATE.job is not None and STATE.job.active
+        active_rec = STATE.threads.get(STATE.thread_id) or {}
+        active_linked = str(active_rec.get("session_store_id") or "") == sid
+    if active_job and (active_linked or want_open):
+        return 409, {"ok": False,
+                     "detail": "A job is running on this session. Stop it before forking."}
     try:
         with session_store.SessionStore(root) as store:
             rec = store.get_session(sid)
             if rec is None:
                 return 404, {"ok": False, "detail": f"no such session {sid!r}"}
             if not branch:
-                branch = f"fork-{int(time.time())}"
+                branch = f"fork-{int(time.time())}-{uuid.uuid4().hex[:4]}"
             branch = store.fork_branch(
                 rec.session_id, branch, from_turn_id=from_turn or None)
             store.switch_branch(rec.session_id, branch.branch_name)
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
-    return 200, {"ok": True, "session_id": rec.session_id,
-                 "branch": branch.branch_name,
-                 "head_turn_id": branch.head_turn_id}
+    payload = {"ok": True, "session_id": rec.session_id,
+               "branch": branch.branch_name,
+               "head_turn_id": branch.head_turn_id,
+               "fork_turn_id": branch.fork_turn_id}
+    if active_linked or want_open:
+        reopened = STATE.import_session_turns(
+            rec.session_id, branch=branch.branch_name)
+        if reopened.get("ok"):
+            payload["reopened"] = True
+            payload["thread_id"] = reopened.get("thread_id", "")
+            payload["turns"] = reopened.get("turns", 0)
+    return 200, payload
 
 def _sessions_delete(sid: str, body: dict):
-    """`POST /api/sessions/<id>/delete`: delete via `SessionStore.delete_session`."""
-    from .. import session_store
+    """`POST /api/sessions/<id>/delete`: delete via `SessionStore.delete_session`
+    and reconcile linked GUI thread JSONs and pending mirrors."""
     if not sid:
         return 400, {"ok": False, "detail": "A session id is required."}
     root = _project_root()
+    with STATE.lock:
+        active_job = STATE.job is not None and STATE.job.active
+        active_rec = STATE.threads.get(STATE.thread_id) or {}
+        if active_job and str(active_rec.get("session_store_id") or "") == sid:
+            return 409, {"ok": False,
+                         "detail": "Stop the running job before deleting this session."}
     try:
-        with session_store.SessionStore(root) as store:
-            deleted = store.delete_session(sid)
+        deleted, removed_threads = gui_core.delete_store_session_and_reconcile(
+            root, sid)
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
     if not deleted:
         return 404, {"ok": False, "detail": f"no such session {sid!r}"}
-    return 200, {"ok": True, "deleted": sid}
+    return 200, {"ok": True, "deleted": sid, "removed_threads": removed_threads}
 
 def _render_export(sess, turns, fmt: str) -> str:
     """Redacted Markdown or JSON transcript for `_sessions_export`.
@@ -480,13 +782,14 @@ def _sessions_export(sid: str, query):
     fmt = _q1(query, "format", "md").strip().lower() or "md"
     if fmt not in ("md", "json"):
         fmt = "md"
+    branch = _q1(query, "branch").strip()
     root = _project_root()
     try:
-        with session_store.SessionStore(root) as store:
+        with session_store.SessionStore(root, read_only=True) as store:
             sess = store.get_session(sid)
             if sess is None:
                 return 404, {"ok": False, "detail": f"no such session {sid!r}"}
-            turns = store.lineage(sess.session_id)
+            turns = store.lineage(sess.session_id, branch_name=branch or None)
             content = _render_export(sess, turns, fmt)
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}

@@ -673,6 +673,8 @@
   "gui.scout": "Scout",
   "gui.auto_route": "自動委任",
   "gui.auto_route_title": "スペシャリストへの委任（auto_route_specialties）: 各タスクは、専門分野が最も合うモデルプロファイルに委任されます。チャットモードのルーティング（Ask/Task/Auto/Plan）とは別です。",
+  "gui.subagents": "サブエージェント",
+  "gui.subagents_title": "サブエージェント（allow_subagents）: 並列の調査・コーディング・検証タスクのために、隔離されたワーカーサブエージェントをエージェントが起動できるようにします。",
   "gui.post_edit_verify": "編集後の検証",
   "gui.indexed": "インデックス済み",
   "gui.no_index": "インデックスなし",
@@ -1883,5 +1885,16 @@
   "tui.persona.unknown": "不明なペルソナパック '{id}'。利用可能: {available}",
   "tui.persona.usage": "使い方: /persona [id|list|default]",
   "cli.opt.persona_pack": "スタイル用ペルソナパック (default, the_captain, the_maverick, the_fixer, the_atelier, the_alchemist またはユーザー定義ID)",
-  "cli.opt.agent_role": "機能 AgentPersona ロール (planner, builder, reviewer, tester, documenter, creator); --persona の別名"
+  "cli.opt.agent_role": "機能 AgentPersona ロール (planner, builder, reviewer, tester, documenter, creator); --persona の別名",
+  "gui.session.subagent_pill": "サブエージェント",
+  "gui.session.subagents_count": "{count} 件のサブエージェント",
+  "gui.session.status_running": "実行中",
+  "gui.session.status_waiting_subagent": "サブエージェント待機中",
+  "gui.session.status_waiting_permission": "許可待ち",
+  "gui.session.status_waiting_review": "レビュー待ち",
+  "gui.session.status_paused_rate_limit": "一時停止中（レート制限クールダウン）",
+  "gui.session.status_done": "完了",
+  "gui.session.status_stopped": "停止",
+  "gui.session.status_failed": "失敗",
+  "gui.session.status_idle": "待機"
 }

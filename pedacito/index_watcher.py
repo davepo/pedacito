@@ -69,6 +69,37 @@ def _classify(before: dict[str, tuple[int, int]],
     return added, modified, removed
 
 
+def _flush_batch(store, removed, records) -> None:
+    """Apply watched removals and upserts in ONE ``BEGIN IMMEDIATE``
+    transaction.
+
+    ``IndexStore`` has no batch-delete method and is frozen for this WP, so the
+    deletes + upserts run here against the store's connection inside a single
+    ``store.write_transaction()`` (which also holds the store lock), reusing
+    ``upsert_files_batch``'s exact row shapes. ``chunks`` / ``chunk_calls``
+    cascade from ``files`` via the schema's ``ON DELETE CASCADE`` foreign keys,
+    and the FTS5 ``chunks_fts`` stays in step through the ``trg_chunks_*``
+    triggers.
+    """
+    with store.write_transaction() as conn:
+        for rel in removed:
+            conn.execute("DELETE FROM files WHERE rel = ?", (rel,))
+        for rec in records:
+            conn.execute("DELETE FROM files WHERE rel = ?", (rec["rel"],))
+            conn.execute(
+                "INSERT INTO files(rel, hash, mtime_ns, size, is_reference,"
+                " summary, imports_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (rec["rel"], rec.get("file_hash", ""),
+                 int(rec.get("mtime_ns", 0)), int(rec.get("size", 0)),
+                 1 if rec.get("is_reference") else 0,
+                 store._redact(rec.get("file_summary", "")),
+                 index_store._dumps(rec.get("imports", []))))
+            store._insert_chunks(rec["rel"], list(rec.get("chunks", [])))
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            ("updated_at", str(time.time())))
+
+
 class IndexWatcher:
     """Debounced incremental AST watcher updating an ``Index`` / ``IndexStore``."""
 
@@ -79,10 +110,35 @@ class IndexWatcher:
         self.debounce_ms = max(0, int(debounce_ms))
         self.patterns = _indexable_patterns(cfg)
         self._before: dict[str, tuple[int, int]] | None = None
+        self._matcher_cache: tuple[tuple, object] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     # -- one pass ---------------------------------------------------------
+    def _matcher(self, root):
+        """``Matcher.from_files(root)`` cached by ignore-file ``(mtime_ns, size)``.
+
+        A poll of an unchanged tree must not re-read and re-parse ``.gitignore`` /
+        ``.pedacitoignore`` on every pass -- the matcher is rebuilt only when
+        one of those files actually changed.
+        """
+        names = (".pedacitoignore", ".gitignore")
+        key: list[tuple[int, int] | None] = []
+        for name in names:
+            try:
+                st = (root / name).stat()
+                key.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                key.append(None)
+        key_tuple = tuple(key)
+        cached = self._matcher_cache
+        if cached is not None and cached[0] == key_tuple:
+            return cached[1]
+        from .select import Matcher
+        matcher = Matcher.from_files(root)
+        self._matcher_cache = (key_tuple, matcher)
+        return matcher
+
     def _filter_ignored(self, root, snap: dict[str, tuple[int, int]]
                         ) -> dict[str, tuple[int, int]]:
         """Drop snapshot entries excluded by the project's ignore rules
@@ -90,8 +146,7 @@ class IndexWatcher:
         build-dir exclusions, nested ignore files honoured). Best-effort:
         an unreadable ignore file must not stop the watch."""
         try:
-            from .select import Matcher
-            matcher = Matcher.from_files(root)
+            matcher = self._matcher(root)
             return {rel: st for rel, st in snap.items()
                     if not matcher.excluded(rel)}
         except _WATCH_ERRORS as exc:
@@ -121,8 +176,9 @@ class IndexWatcher:
                                     (_clock() - t0) * 1000.0)
 
         added, modified, removed = _classify(before, after)
+        files_set = set(self.index.files)
         for rel in removed:
-            if rel in self.index.files:
+            if rel in files_set:
                 self.index.forget(rel)
         # WP-8102: track per-file reindex success so a file that failed to
         # re-chunk (locked, unreadable, undecodable) is never upserted into the
@@ -141,8 +197,9 @@ class IndexWatcher:
 
         # Persist the changes incrementally into the SQLite backing store.
         # WP-9004: the per-file metadata is read under the index lock (a
-        # concurrent mutation must not tear a record) and written as ONE
-        # batched transaction instead of N separate upserts.
+        # concurrent mutation must not tear a record); WP-9101: deletes and
+        # upserts are then written as ONE batched transaction instead of N
+        # separate per-file commits.
         if added or modified or removed:
             try:
                 with self.index._lock:
@@ -150,10 +207,7 @@ class IndexWatcher:
                     records = [self.index._record_for(rel)
                                for rel in sorted(reindexed) if rel in present]
                 with _store_factory(root) as store:
-                    for rel in removed:
-                        store.remove_file(rel)
-                    if records:
-                        store.upsert_files_batch(records)
+                    _flush_batch(store, removed, records)
             except _WATCH_ERRORS as exc:
                 logger.debug("Could not persist watched index changes: %s", exc)
                 pass  # persistence is best-effort; the in-memory Index is updated

@@ -47,7 +47,9 @@ function applyThemeTokens(tokens, name) {
   Object.keys(css).forEach((key) => {
     if (css[key]) root.style.setProperty(key, css[key]);
   });
-  root.style.colorScheme = themeContrast(tokens.bg) === '#111111' ? 'light' : 'dark';
+  const scheme = themeContrast(tokens.bg) === '#111111' ? 'light' : 'dark';
+  root.style.colorScheme = scheme;
+  root.dataset.scheme = scheme;
   document.documentElement.dataset.themeName = name || '';
   const btn = $('themeBtn');
   if (btn && name) btn.title = 'theme: ' + name + ' \u2014 open the Theme Manager';
@@ -67,6 +69,7 @@ function clearThemeTokens() {
     danger: '#000000',
   })).forEach((key) => root.style.removeProperty(key));
   root.style.colorScheme = '';
+  root.removeAttribute('data-scheme');
   try {
     localStorage.removeItem('pedacito_theme_tokens');
     localStorage.removeItem('pedacito_theme_css');

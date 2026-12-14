@@ -166,7 +166,12 @@ def test_general_worker_gets_an_isolated_worktree(tmp_path, monkeypatch):
     outcome = subagent.run_parallel_subagents(
         parent, [subagent.SubagentSpec("general", "write", ("src/",))],
         runner=runner)[0]
-    assert outcome.ok
+    # The child wrote an out-of-scope file (new.txt vs the "src/" scope): the
+    # isolated patch-back refuses it, so the outcome is a clean (not ok)
+    # failure while the parent is left untouched.
+    assert not outcome.ok
+    assert outcome.patch_result is not None
+    assert outcome.patch_result.action == "conflict"
     assert outcome.worktree_branch.startswith("pedacito/sub-1-")
     assert not (parent.root / "new.txt").exists()      # parent untouched
 

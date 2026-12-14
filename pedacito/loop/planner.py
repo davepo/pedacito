@@ -16,7 +16,7 @@ from .. import fileio
 from .. import instructions as instructions_mod
 from .. import prompts as prompts_mod
 from .. import workspace
-from ..llm import LLMError
+from ..llm import CancelledError, LLMError, RunCancelledError
 from .types import TaskResult, _snapshot_stats, _task_stats, LoopServices
 
 
@@ -761,6 +761,10 @@ Rules:
   30-row height and the width unchanged"): a worker's attention goes to its
   title, and a numeric or visible constraint that lives only in the goal
   prose is easily lost mid-edit.
+- When the goal explicitly asks to delegate work to specific subagents,
+  roles (`explore`, `general`, `verifier`), or model profiles, preserve
+  those delegation instructions (role, profile name, and target file scope)
+  in the generated task titles rather than stripping them out.
 - A task may be investigation-only ("Reproduce...", "Locate the cause...",
   "Check..."). Keep such a title free of edit verbs and put the actual code
   change in a later task; the loop treats it as a checkpoint and does not
@@ -863,12 +867,21 @@ _CREATE_VERB_RE = re.compile(
     r"^\s*(?:create|add|write|scaffold)\b", re.IGNORECASE)
 
 
+_DELEGATION_WORD_RE = re.compile(
+    r"\b(?:delegate|delegated|delegation|subagent|sub-agent|profile|"
+    r"verifier|task\s+tool)\b",
+    re.IGNORECASE,
+)
+
+
 def _is_verify_only_filler(task: str) -> bool:
     """True for a verification-only filler task (no edit verb, nothing to
     implement): its deliverable is already covered by the loop's per-task
     verification."""
     low = (task or "").strip().lower()
     if not _VERIFY_ONLY_FILLER_RE.match(low):
+        return False
+    if _DELEGATION_WORD_RE.search(low):
         return False
     return not _EDIT_WORDS_RE.search(low)
 
@@ -926,6 +939,8 @@ def _trivial_append_goal(text: str) -> bool:
     Such a goal needs exactly one edit task -- any further planner tasks are
     redundant verification the loop already runs after the edit."""
     if not _TRIVIAL_APPEND_VERB_RE.match(text or ""):
+        return False
+    if _DELEGATION_WORD_RE.search(text or ""):
         return False
     if not _TRIVIAL_APPEND_QUOTE_RE.search(text or ""):
         return False
@@ -1235,6 +1250,36 @@ def hybrid_active(cfg) -> bool:
             and model != str(getattr(cfg, "model", "") or "").strip())
 
 
+def _evict_before_architect(cfg, editor, arch_cfg) -> None:
+    """Unload the outgoing editor model BEFORE the architect loads (Hybrid
+    Stage 1 ordering, LH2 / W096). Same-server: verified unload of the editor;
+    cross-server: ``evict_other_local_servers`` when both endpoints are local
+    and ``auto_evict_servers`` is on. Never raises, so a dead eviction never
+    turns into a failed run."""
+    from .. import servers as servers_mod
+    from ..llm.diagnostics import verified_unload_model
+    try:
+        if not getattr(cfg, "auto_evict_servers", True):
+            return
+        editor_cfg = getattr(editor, "cfg", None)
+        if editor_cfg is None:
+            return
+        editor_url = servers_mod.normalize_url(
+            str(getattr(editor_cfg, "base_url", "") or ""))
+        arch_url = servers_mod.normalize_url(
+            str(getattr(arch_cfg, "base_url", "") or ""))
+        if not (servers_mod.is_local_url(editor_url)
+                and servers_mod.is_local_url(arch_url)):
+            return
+        if editor_url == arch_url:
+            # Same server: the architect replaces the editor's resident model.
+            verified_unload_model(editor, reason="model_swap")
+        else:
+            servers_mod.evict_other_local_servers(arch_url, cfg)
+    except Exception:
+        pass
+
+
 def _architect_client(cfg, editor):
     """The cached Stage-1 architect client for (architect_provider,
     architect_model). Unreachable servers cache None and warn once, exactly
@@ -1248,16 +1293,37 @@ def _architect_client(cfg, editor):
     key = (provider, model)
     cache = cfg.__dict__.setdefault("_architect_clients", {})
     if key in cache:
-        return cache[key]
+        cached = cache[key]
+        if cached is not None:
+            # Turn 2+ (cached architect): Stage 2 rewarmed the editor, so the
+            # editor is resident again on the single GPU. Evict it before the
+            # architect re-runs, exactly like the cache-miss path, and re-warm
+            # the architect (LH2 / W096 single-GPU ordering).
+            _evict_before_architect(cfg, editor, cached.cfg)
+            try:
+                cached.warmup()
+            except (CancelledError, RunCancelledError, KeyboardInterrupt):
+                raise
+            except Exception:
+                pass
+        return cached
     new_cfg = roles_mod.resolve_model_config(cfg, provider, model)
     if new_cfg is None:
         cache[key] = None
         return None
     from ..llm import LLMClient
     try:
+        # Hybrid Stage 1 ordering (LH2 / W096): unload/evict the outgoing
+        # editor model BEFORE the architect's warmup loads its weights, never
+        # after (which would warm up against a still-resident editor).
+        _evict_before_architect(cfg, editor, new_cfg)
         client = LLMClient(new_cfg)
         client.check(warn=False)
         client.warmup()
+    except (CancelledError, RunCancelledError, KeyboardInterrupt):
+        # Pressing Stop must never be read as "the architect is unavailable"
+        # and silently start a fallback model run.
+        raise
     except LLMError as e:
         print(f"[hybrid] architect '{model}' is unavailable "
               f"({str(e).splitlines()[0][:100]}); the editor runs alone",
@@ -1313,8 +1379,8 @@ def _hybrid_stage1(root, cfg, client, agent, idx, task):
     if capture is not None:
         arch = capture.wrap(arch)
     acfg = arch.cfg
-    _svc._hybrid_evict(cfg, str(getattr(cfg, "base_url", "") or ""),
-                  str(getattr(acfg, "base_url", "") or ""))
+    # The editor->architect handoff already ran inside `_architect_client`
+    # (BEFORE warmup); nothing to evict here anymore.
     label = f"Hybrid Stage 1 (Architect): {acfg.model}"
     print(f"\n[{label}]", file=sys.stderr)
     workspace.log_event(root, label)
@@ -1343,6 +1409,9 @@ def _hybrid_stage1(root, cfg, client, agent, idx, task):
              {"role": "user", "content": user}],
             max_tokens=int(getattr(cfg, "max_tokens_plan", 2000) or 2000),
             stream=False, cancel_event=getattr(cfg, "_cancel_event", None))
+    except (CancelledError, RunCancelledError, KeyboardInterrupt):
+        # A Stop must propagate, never degrade into an editor-only fallback.
+        raise
     except LLMError as e:
         print(f"[hybrid] architect planning failed "
               f"({str(e).splitlines()[0][:100]}); the editor runs alone",
