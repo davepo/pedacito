@@ -14,7 +14,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import resource
+try:
+    import resource
+except ImportError:  # Windows has no POSIX resource module
+    resource = None  # type: ignore[assignment]
 import sqlite3
 import sys
 import tempfile
@@ -137,7 +140,11 @@ def run_corpus(
         tracemalloc_peak_mib = peak_bytes / (1024.0 * 1024.0)
         tracemalloc.stop()
 
-        rss_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+        rss_mib = (
+            resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+            if resource is not None
+            else 0.0
+        )
 
         counts = _db_counts(root / ".pedacito" / "index.db")
 

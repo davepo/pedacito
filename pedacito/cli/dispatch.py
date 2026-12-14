@@ -652,6 +652,17 @@ def main(argv=None) -> int:
         broken_pipe = True
         _silence_broken_pipe(real_stdout, real_stderr)
         return 0
+    except OSError as exc:
+        if sys.platform == "win32":
+            import errno as _errno
+            if getattr(exc, "errno", None) in (
+                getattr(_errno, "EPIPE", 32),
+                getattr(_errno, "EINVAL", 22),
+            ):
+                broken_pipe = True
+                _silence_broken_pipe(real_stdout, real_stderr)
+                return 0
+        raise
     except KeyboardInterrupt:
         try:
             print("\nCancelled.", file=sys.stderr)

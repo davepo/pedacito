@@ -198,6 +198,21 @@ def _worker_wait_cancel(lease_dir, pool_key, started_q, cancel_event, result_q):
         result_q.put(f"cancelled:{exc}")
 
 
+def _cleanup_procs(*procs) -> None:
+    for p in procs:
+        if p is None:
+            continue
+        try:
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=2)
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=2)
+        except Exception:
+            pass
+
+
 def test_two_processes_hold_wait_cancel_no_midstream_eviction(tmp_path):
     """A holds the GPU; B waits with bounded visibility and cancels cleanly;
     A is never evicted mid-stream."""
@@ -209,37 +224,40 @@ def test_two_processes_hold_wait_cancel_no_midstream_eviction(tmp_path):
     cancel_event = multiprocessing.Event()
 
     a = multiprocessing.Process(
-        target=_worker_hold, args=(lease_dir, "pool", ready_q, release_q))
-    a.start()
-    a_token = ready_q.get(timeout=10)
-
+        target=_worker_hold, args=(lease_dir, "pool", ready_q, release_q), daemon=True)
     b = multiprocessing.Process(
         target=_worker_wait_cancel,
-        args=(lease_dir, "pool", started_q, cancel_event, result_q))
-    b.start()
-    assert started_q.get(timeout=10) == "starting"
+        args=(lease_dir, "pool", started_q, cancel_event, result_q), daemon=True)
+    try:
+        a.start()
+        a_token = ready_q.get(timeout=15)
 
-    # Bounded queue visibility: we can see exactly who holds the pool, and B
-    # must NOT have evicted A.
-    d = leases.CrossProcessDeviceLease(lease_dir, heartbeat_ttl_s=30.0)
-    assert _wait_until(lambda: d.current_holder("pool") is not None)
-    holder = d.current_holder("pool")
-    assert holder["session_id"] == "proc-a"
-    assert holder["token"] == a_token
-    time.sleep(0.3)                      # let B enter its wait loop
-    assert result_q.empty(), "B acquired while A still held the GPU"
+        b.start()
+        assert started_q.get(timeout=15) == "starting"
 
-    cancel_event.set()
-    result = result_q.get(timeout=10)
-    assert result.startswith("cancelled:"), result
-    # A still holds -- no mid-stream eviction.
-    assert d.current_holder("pool")["token"] == a_token
+        # Bounded queue visibility: we can see exactly who holds the pool, and B
+        # must NOT have evicted A.
+        d = leases.CrossProcessDeviceLease(lease_dir, heartbeat_ttl_s=30.0)
+        assert _wait_until(lambda: d.current_holder("pool") is not None)
+        holder = d.current_holder("pool")
+        assert holder["session_id"] == "proc-a"
+        assert holder["token"] == a_token
+        time.sleep(0.3)                      # let B enter its wait loop
+        assert result_q.empty(), "B acquired while A still held the GPU"
 
-    release_q.put("release")
-    a.join(timeout=10)
-    b.join(timeout=10)
-    assert not a.is_alive() and not b.is_alive()
-    assert _wait_until(lambda: d.current_holder("pool") is None)
+        cancel_event.set()
+        result = result_q.get(timeout=15)
+        assert result.startswith("cancelled:"), result
+        # A still holds -- no mid-stream eviction.
+        assert d.current_holder("pool")["token"] == a_token
+
+        release_q.put("release")
+        a.join(timeout=10)
+        b.join(timeout=10)
+        assert not a.is_alive() and not b.is_alive()
+        assert _wait_until(lambda: d.current_holder("pool") is None)
+    finally:
+        _cleanup_procs(a, b)
 
 
 def _worker_crash(lease_dir, pool_key, token_file):
@@ -255,10 +273,13 @@ def test_process_crash_is_recovered_cleanly(tmp_path):
     lease_dir = str(tmp_path)
     token_file = tmp_path / "token-a"
     a = multiprocessing.Process(
-        target=_worker_crash, args=(lease_dir, "pool", str(token_file)))
-    a.start()
-    a.join(timeout=10)
-    assert not a.is_alive()
+        target=_worker_crash, args=(lease_dir, "pool", str(token_file)), daemon=True)
+    try:
+        a.start()
+        a.join(timeout=15)
+        assert not a.is_alive()
+    finally:
+        _cleanup_procs(a)
     a_token = token_file.read_text(encoding="utf-8")
 
     # B (a fresh cooperating process) recovers the stale lease without wedging.
@@ -282,9 +303,12 @@ def test_stale_owner_token_from_old_process_never_releases(tmp_path):
     lease_dir = str(tmp_path)
     token_file = tmp_path / "token-a"
     a = multiprocessing.Process(
-        target=_worker_crash, args=(lease_dir, "pool", str(token_file)))
-    a.start()
-    a.join(timeout=10)
+        target=_worker_crash, args=(lease_dir, "pool", str(token_file)), daemon=True)
+    try:
+        a.start()
+        a.join(timeout=15)
+    finally:
+        _cleanup_procs(a)
     a_token = token_file.read_text(encoding="utf-8")
 
     d = leases.CrossProcessDeviceLease(lease_dir, heartbeat_ttl_s=0.5)
@@ -304,20 +328,23 @@ def test_alias_urls_share_one_cross_process_record(tmp_path):
     release_q = multiprocessing.Queue()
     a = multiprocessing.Process(
         target=_worker_hold,
-        args=(lease_dir, "http://127.0.0.1:11434", ready_q, release_q))
-    a.start()
-    ready_q.get(timeout=10)
+        args=(lease_dir, "http://127.0.0.1:11434", ready_q, release_q), daemon=True)
+    try:
+        a.start()
+        ready_q.get(timeout=15)
 
-    d = leases.CrossProcessDeviceLease(lease_dir, heartbeat_ttl_s=30.0)
-    # The alias spells a different URL but must hit the same pool record.
-    with pytest.raises(TimeoutError):
-        d.acquire("http://localhost:11434", session_id="b", server_url=LOCAL,
-                  model_id="model-b", timeout_s=0.3)
-    with pytest.raises(TimeoutError):
-        d.acquire("http://[::1]:11434", session_id="b", server_url=LOCAL,
-                  model_id="model-b", timeout_s=0.3)
-    release_q.put("release")
-    a.join(timeout=10)
+        d = leases.CrossProcessDeviceLease(lease_dir, heartbeat_ttl_s=30.0)
+        # The alias spells a different URL but must hit the same pool record.
+        with pytest.raises(TimeoutError):
+            d.acquire("http://localhost:11434", session_id="b", server_url=LOCAL,
+                      model_id="model-b", timeout_s=0.3)
+        with pytest.raises(TimeoutError):
+            d.acquire("http://[::1]:11434", session_id="b", server_url=LOCAL,
+                      model_id="model-b", timeout_s=0.3)
+        release_q.put("release")
+        a.join(timeout=10)
+    finally:
+        _cleanup_procs(a)
 
 
 # --------------------------------------------------------------------------- #
@@ -352,15 +379,18 @@ def test_manager_cross_process_real_processes_serialize(tmp_path):
     ready_q = multiprocessing.Queue()
     release_q = multiprocessing.Queue()
     a = multiprocessing.Process(
-        target=_worker_manager_hold, args=(lease_dir, LOCAL, ready_q, release_q))
-    a.start()
-    assert ready_q.get(timeout=10)
-    mgr = leases.ModelLeaseManager(cross_process=True, lease_dir=lease_dir)
-    with pytest.raises(TimeoutError):
-        mgr.acquire("s2", LOCAL, "model-b", timeout_s=0.4)
-    release_q.put("release")
-    a.join(timeout=10)
-    assert not a.is_alive()
+        target=_worker_manager_hold, args=(lease_dir, LOCAL, ready_q, release_q), daemon=True)
+    try:
+        a.start()
+        assert ready_q.get(timeout=15)
+        mgr = leases.ModelLeaseManager(cross_process=True, lease_dir=lease_dir)
+        with pytest.raises(TimeoutError):
+            mgr.acquire("s2", LOCAL, "model-b", timeout_s=0.4)
+        release_q.put("release")
+        a.join(timeout=10)
+        assert not a.is_alive()
+    finally:
+        _cleanup_procs(a)
     b = mgr.acquire("s2", LOCAL, "model-b", timeout_s=10)
     assert b is not None
     b.release()

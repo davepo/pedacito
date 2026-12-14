@@ -8,6 +8,7 @@ on:
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -34,7 +35,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: ruff check pedacito/ tests/ scripts/
       - name: Unit + fake-server end-to-end tests
-        run: pytest -q
+        run: pytest -q -o faulthandler_timeout=120
       - name: Prompt-injection redteam (deterministic)
         run: python -m pedacito redteam --mode deterministic
 

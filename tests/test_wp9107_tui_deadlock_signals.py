@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import io
 import os
-import pty
+try:
+    import pty
+except ImportError:  # Windows has no POSIX pty/termios
+    pty = None  # type: ignore[assignment]
 import signal
 import sys
 import threading
@@ -358,6 +361,7 @@ def test_close_any_overlay_closes_each_popup_without_cancelling(tmp_path):
         session.close()
 
 
+@pytest.mark.skipif(pty is None, reason="pty unavailable on Windows")
 def test_run_interactive_esc_closes_overlay_without_cancelling_pty(tmp_path):
     """Real pty: while a task runs with the /btw overlay open, Esc closes the
     overlay and never cancels the task."""
@@ -398,6 +402,7 @@ def test_run_interactive_esc_closes_overlay_without_cancelling_pty(tmp_path):
 # --------------------------------------------------------------------------- #
 # 5. Screen-reader mode signals & clean shutdown (W010)
 # --------------------------------------------------------------------------- #
+@pytest.mark.skipif(pty is None, reason="pty unavailable on Windows")
 def test_screen_reader_installs_signal_handlers_on_real_tty(tmp_path):
     master, slave = pty.openpty()
     stdin = os.fdopen(slave, "r", encoding="utf-8", errors="replace")
@@ -588,6 +593,7 @@ def test_run_in_worker_refuses_when_task_already_running(tmp_path):
         session.close()
 
 
+@pytest.mark.skipif(pty is None, reason="pty unavailable on Windows")
 def test_screen_reader_readline_returns_promptly_on_sigint(tmp_path):
     """Blocker 3a (unit): `_readline` in screen-reader mode returns promptly when
     `_sigint_pending` is set instead of wedging in a PEP 475-retried read."""
@@ -615,6 +621,7 @@ def test_screen_reader_readline_returns_promptly_on_sigint(tmp_path):
         os.close(master)
 
 
+@pytest.mark.skipif(pty is None, reason="pty unavailable on Windows")
 def test_screen_reader_perm_prompt_aborts_on_perm_cancel(tmp_path):
     """Blocker 3b: Ctrl+C during a screen-reader permission prompt aborts it
     immediately (the worker's cooked read observes `_perm_cancel`)."""
@@ -642,6 +649,7 @@ def test_screen_reader_perm_prompt_aborts_on_perm_cancel(tmp_path):
         os.close(master)
 
 
+@pytest.mark.skipif(pty is None, reason="pty unavailable on Windows")
 def test_screen_reader_idle_double_sigint_exits_cleanly(tmp_path):
     """Blocker 3a (real pty + real SIGINT): an idle double Ctrl+C exits the
     screen-reader loop cleanly instead of being swallowed."""
