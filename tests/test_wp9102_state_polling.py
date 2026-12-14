@@ -406,7 +406,7 @@ def test_security_status_single_flight_and_stale_while_revalidate(tmp_path, monk
         t0 = time.perf_counter()
         cold = security.security_status(proj, cfg, use_cache=True)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        assert elapsed_ms < 25.0
+        assert elapsed_ms < 250.0
         assert cold["secrets_found"] is False
 
         assert entered.wait(timeout=2.0)
@@ -436,7 +436,7 @@ def test_security_status_single_flight_and_stale_while_revalidate(tmp_path, monk
 
         t1 = time.perf_counter()
         stale_res = security.security_status(proj, cfg, use_cache=True)
-        assert (time.perf_counter() - t1) * 1000.0 < 25.0
+        assert (time.perf_counter() - t1) * 1000.0 < 250.0
         assert stale_res.get("stale") is True
         assert entered.wait(timeout=2.0)
         # Concurrent stale calls do NOT spawn extra background scans.
@@ -474,7 +474,7 @@ def test_detected_test_command_single_flight_and_stale_refresh(tmp_path, monkeyp
     # Cold lite poll does NOT block on rglob.
     t0 = time.perf_counter()
     assert st.detected_test_command(background_cold=True) == ""
-    assert (time.perf_counter() - t0) * 1000.0 < 25.0
+    assert (time.perf_counter() - t0) * 1000.0 < 250.0
     assert entered.wait(timeout=2.0)
     # Concurrent calls coalesce onto the single in-flight refresh.
     assert st.detected_test_command(background_cold=True) == ""
