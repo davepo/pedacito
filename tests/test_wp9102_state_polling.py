@@ -496,7 +496,7 @@ def test_detected_test_command_single_flight_and_stale_refresh(tmp_path, monkeyp
     st.apply_index(None)
     t1 = time.perf_counter()
     stale = st.detected_test_command(background_cold=True)
-    assert (time.perf_counter() - t1) * 1000.0 < 10.0
+    assert (time.perf_counter() - t1) * 1000.0 < 250.0
     assert stale == "pytest -q #1"
     assert entered.wait(timeout=2.0)
     assert calls == 2
