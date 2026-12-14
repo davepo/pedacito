@@ -282,6 +282,30 @@ def test_real_pty_redraw_narrow_and_wide(tmp_path, width):
             stdin=slave_in, stdout=slave_out,
             width=width, height=24, color=True,
         )
+        # On macOS a PTY buffer is only 1024 bytes, so writing a full-screen
+        # redraw to the slave without concurrently draining master deadlocks
+        # inside os.write(). Drain master_fd on a daemon thread before redraw.
+        chunks: list[str] = []
+        os.set_blocking(master_fd, False)
+        stop_drain = threading.Event()
+
+        def _drain_master() -> None:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    data = os.read(master_fd, 65536)
+                    if data:
+                        chunks.append(data.decode("utf-8", "replace"))
+                        continue
+                except BlockingIOError:
+                    if stop_drain.is_set():
+                        break
+                    time.sleep(0.005)
+                except OSError:
+                    break
+
+        drainer = threading.Thread(target=_drain_master, daemon=True)
+        drainer.start()
         try:
             session._git_cache = (time.time(), {"branch": "pty", "dirty": [],
                                                 "untracked": [], "conflicts": []})
@@ -295,19 +319,9 @@ def test_real_pty_redraw_narrow_and_wide(tmp_path, width):
             session.close()
             slave_in.close()
             slave_out.close()
+            stop_drain.set()
+            drainer.join(timeout=3.0)
 
-        os.set_blocking(master_fd, False)
-        chunks = []
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
-            try:
-                data = os.read(master_fd, 65536)
-                if data:
-                    chunks.append(data.decode("utf-8", "replace"))
-                    if "\x1b[?2026l" in chunks[-1]:
-                        break
-            except BlockingIOError:
-                time.sleep(0.01)
         output = "".join(chunks)
         assert "PTY" in output
         assert "\u4f60\u597d" in output

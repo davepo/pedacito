@@ -377,13 +377,21 @@ def test_open_project_announces_legacy_migration_notice(monkeypatch, tmp_path):
     fake_client = FakeClient(cfg)
     fake_agent = FakeAgent(fake_client)
 
-    monkeypatch.setattr(gui_jobs.cli_mod, "_config", lambda args: cfg)
-    monkeypatch.setattr(gui_jobs.cli_mod, "_root", lambda args: root)
+    # Replace gui_jobs.cli_mod with a local proxy instead of mutating
+    # pedacito.cli.common._root (a lazy `from .common import _root` in another
+    # module during this test would otherwise capture the test lambda).
+    monkeypatch.setattr(
+        gui_jobs,
+        "cli_mod",
+        SimpleNamespace(
+            _config=lambda args: cfg,
+            _root=lambda args: root,
+            _refresh=lambda idx, args, cfg, root, verbose=False: idx,
+        ),
+    )
     monkeypatch.setattr(st, "set_root", lambda *a, **k: None)
     monkeypatch.setattr(gui_jobs.workspace, "ensure", lambda *a, **k: None)
     monkeypatch.setattr(gui_jobs.index_mod.Index, "load", lambda r: idx)
-    monkeypatch.setattr(gui_jobs.cli_mod, "_refresh",
-                        lambda idx, args, cfg, root, verbose=False: idx)
 
     res = migrations_mod.MigrationResult(
         ok=True, changed=True,
@@ -442,13 +450,21 @@ def test_open_project_no_notice_when_no_migration(monkeypatch, tmp_path):
     fake_client = FakeClient(cfg)
     fake_agent = FakeAgent(fake_client)
 
-    monkeypatch.setattr(gui_jobs.cli_mod, "_config", lambda args: cfg)
-    monkeypatch.setattr(gui_jobs.cli_mod, "_root", lambda args: root)
+    # Replace gui_jobs.cli_mod with a local proxy instead of mutating
+    # pedacito.cli.common._root (a lazy `from .common import _root` in another
+    # module during this test would otherwise capture the test lambda).
+    monkeypatch.setattr(
+        gui_jobs,
+        "cli_mod",
+        SimpleNamespace(
+            _config=lambda args: cfg,
+            _root=lambda args: root,
+            _refresh=lambda idx, args, cfg, root, verbose=False: idx,
+        ),
+    )
     monkeypatch.setattr(st, "set_root", lambda *a, **k: None)
     monkeypatch.setattr(gui_jobs.workspace, "ensure", lambda *a, **k: None)
     monkeypatch.setattr(gui_jobs.index_mod.Index, "load", lambda r: idx)
-    monkeypatch.setattr(gui_jobs.cli_mod, "_refresh",
-                        lambda idx, args, cfg, root, verbose=False: idx)
     monkeypatch.setattr(
         "pedacito.migrations.detect_and_migrate_workspace",
         lambda *a, **k: migrations_mod.MigrationResult(ok=True, changed=False))

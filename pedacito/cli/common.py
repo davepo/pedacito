@@ -458,11 +458,12 @@ def _refresh(idx, args, cfg, root: Path, verbose: bool = True):
         # extensionless `extra_extensions` (e.g. "Justfile" -> "justfile") exactly
         # like a clean build, so an incremental refresh never drops them.
         exts = index_mod.indexable_exts(cfg)
+        root_resolved = Path(root).resolve()
         select_paths = _project_paths(args, root)
         on_disk = set()
         for f in select(select_paths, root, _matcher(args, root), exts):
             try:
-                on_disk.add(f.resolve().relative_to(root).as_posix())
+                on_disk.add(f.resolve().relative_to(root_resolved).as_posix())
             except ValueError:
                 on_disk.add(f.name)
         added = sorted(on_disk - set(idx.files))
@@ -471,12 +472,12 @@ def _refresh(idx, args, cfg, root: Path, verbose: bool = True):
         # extension rule changed) must be dropped so the index matches a clean
         # rebuild. Check against the whole root so a subpath refresh (e.g. `ask
         # tests/foo.py`) never forgets files merely outside its requested scope.
-        full_root = all(Path(p).resolve() == root for p in select_paths)
+        full_root = all(Path(p).resolve() == root_resolved for p in select_paths)
         still_selected = on_disk if full_root else set()
         if not full_root:
             for f in select([str(root)], root, _matcher(args, root), exts):
                 try:
-                    still_selected.add(f.resolve().relative_to(root).as_posix())
+                    still_selected.add(f.resolve().relative_to(root_resolved).as_posix())
                 except ValueError:
                     pass
         now_ignored = []

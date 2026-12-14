@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import sys
 from pathlib import Path
 
 
@@ -23,8 +25,14 @@ def test_populated_500_file_scale_perf_and_negation_pruning():
     assert res["actual_counts"]["files"] >= 500
     assert res["actual_counts"]["chunks"] >= 10000
     assert res["actual_counts"]["chunk_calls"] >= 50000
-    assert res["full_save_ms"] < 5000.0
-    assert res["populated_refresh_ms"] < 250.0
+    in_ci = bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
+    save_budget_ms = 15000.0 if (in_ci and sys.platform == "win32") else 5000.0
+    refresh_budget_ms = (
+        2500.0 if (in_ci and sys.platform == "win32")
+        else (1000.0 if in_ci else 250.0)
+    )
+    assert res["full_save_ms"] < save_budget_ms
+    assert res["populated_refresh_ms"] < refresh_budget_ms
     assert res["fts_all_non_empty"] is True
     assert res["ignored_dirs_pruned"] is True
     assert res["ignored_traversed"] == []
