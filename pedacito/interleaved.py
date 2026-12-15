@@ -51,7 +51,6 @@ import inspect
 import io
 import json
 import re
-import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -3246,31 +3245,32 @@ class _Stop(Exception):
 # Public entry point
 # =========================================================================
 def _take_checkpoint(checkpoint, ws: VirtualWorkspace, task: str) -> str:
-    """Pre-run checkpoint. `True` snapshots the tree with
-    `checkpoints.create_checkpoint` (only when edits will really land on
-    disk); a string or dict names a checkpoint the caller already took; a
-    callable is invoked with the workspace and may return an id."""
+    """Pre-run checkpoint. `True` snapshots the tree through the central
+    fail-closed `checkpoints.acquire_pre_run_checkpoint` helper (only when
+    edits will really land on disk); a string or dict names a checkpoint the
+    caller already took; a callable is invoked with the workspace and may
+    return an id. A checkpoint failure propagates (fail-closed, W059) so
+    `run_interleaved` aborts before any mutating tool call runs."""
     if checkpoint is None or checkpoint is False:
         return ""
-    try:
-        if checkpoint is True:
-            if not ws.apply:
-                return ""
-            from . import checkpoints
-            entry = checkpoints.create_checkpoint(
-                ws.root, (task or "interleaved run")[:80], mode="task")
-            return str(entry.get("id", ""))
-        if isinstance(checkpoint, str):
-            return checkpoint
-        if isinstance(checkpoint, dict):
-            return str(checkpoint.get("id", ""))
-        if callable(checkpoint):
-            got = checkpoint(ws)
-            if isinstance(got, dict):
-                return str(got.get("id", ""))
-            return str(got or "")
-    except Exception as exc:
-        print(f"  [interleaved] checkpoint skipped: {exc}", file=sys.stderr)
+    if checkpoint is True:
+        if not ws.apply:
+            return ""
+        from . import checkpoints
+        entry = checkpoints.acquire_pre_run_checkpoint(
+            ws.root, (task or "interleaved run")[:80], mode="task",
+            enabled=bool(getattr(ws.cfg, "checkpoints", True)),
+            require=True)
+        return str(entry.get("id", "")) if isinstance(entry, dict) else ""
+    if isinstance(checkpoint, str):
+        return checkpoint
+    if isinstance(checkpoint, dict):
+        return str(checkpoint.get("id", ""))
+    if callable(checkpoint):
+        got = checkpoint(ws)
+        if isinstance(got, dict):
+            return str(got.get("id", ""))
+        return str(got or "")
     return ""
 
 

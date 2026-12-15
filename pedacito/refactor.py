@@ -35,6 +35,7 @@ for refactoring callers while the engine stays independently testable.
 
 from __future__ import annotations
 
+import ast
 import difflib
 import io
 import keyword
@@ -499,6 +500,88 @@ def _rename_treesitter(text: str, old: str, new: str, suffix: str
     return b"".join(pieces).decode("utf-8", "replace"), len(hits)
 
 
+def _validate_rename_syntax(path: Path, text: str,
+                            warnings: list[str]) -> str | None:
+    """Run the shared syntax gate, but treat a missing optional tree-sitter
+    grammar as "no syntax gate available for this language" with a warning
+    instead of an uncaught TreeSitterUnavailableError (R11-NEW-03)."""
+    from .edits import _validate
+    try:
+        return _validate(path, text)
+    except Exception as exc:                # TreeSitterUnavailableError / RuntimeError
+        from .chunker_ts import TreeSitterUnavailableError
+        if isinstance(exc, TreeSitterUnavailableError) or (
+                isinstance(exc, RuntimeError)
+                and "tree-sitter" in str(exc).lower()):
+            note = (f"{path.name}: syntax gate skipped (tree-sitter grammar "
+                    "unavailable offline)")
+            if note not in warnings:
+                warnings.append(note)
+            return None
+        raise
+
+
+def _definition_lines(text: str, suffix: str, name: str) -> list[int]:
+    """Line numbers where `name` is DEFINED (not merely used) in `text`.
+
+    Python uses the real AST; other languages use conservative declaration
+    patterns so ambiguity/collision checks still work offline without the
+    optional tree-sitter grammars."""
+    lines: set[int] = set()
+    if suffix == ".py":
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError):
+            return []
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef)) and node.name == name:
+                lines.add(int(getattr(node, "lineno", 0) or 0))
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == name:
+                        lines.add(int(getattr(node, "lineno", 0) or 0))
+            elif isinstance(node, ast.AnnAssign):
+                if isinstance(node.target, ast.Name) and node.target.id == name:
+                    lines.add(int(getattr(node, "lineno", 0) or 0))
+        lines.discard(0)
+        return sorted(lines)
+    escaped = re.escape(name)
+    patterns = [
+        rf"(?m)^[ \t]*(?:export\s+)?(?:default\s+)?(?:async\s+)?"
+        rf"function\s*\*?\s*({escaped})\b",
+        rf"(?m)^[ \t]*(?:export\s+)?(?:default\s+)?class\s+({escaped})\b",
+        rf"(?m)^[ \t]*(?:export\s+)?(?:const|let|var)\s+({escaped})\s*=",
+        rf"(?m)^[ \t]*(?:export\s+)?(?:interface|type|enum)\s+({escaped})\b",
+        rf"(?m)^[ \t]*(?:pub\s+)?(?:async\s+)?fn\s+({escaped})\b",
+        rf"(?m)^[ \t]*func\s+(?:\([^)]*\)\s*)?({escaped})\b",
+        rf"(?m)^[ \t]*(?:public\s+|private\s+|protected\s+|static\s+|"
+        rf"async\s+|get\s+|set\s+)*({escaped})\s*\([^;{{}}\n]*\)\s*\{{",
+    ]
+    for pattern in patterns:
+        for match in re.finditer(pattern, text):
+            lines.add(text.count("\n", 0, match.start(1)) + 1)
+    return sorted(lines)
+
+
+def _definition_sites(root: Path, files: list[str], name: str) -> list[str]:
+    """`rel:line` candidates where `name` is defined across `files`."""
+    out: list[str] = []
+    for rel in files:
+        if safety.is_protected(rel) or security.is_sensitive_path(rel):
+            continue
+        path = root / rel
+        try:
+            if fileio.is_git_lfs_pointer(path):
+                continue
+            text, _style = fileio.read(path, errors="strict")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line in _definition_lines(text, Path(rel).suffix.lower(), name):
+            out.append(f"{rel}:{line}")
+    return out
+
+
 def _iter_project_files(root: Path) -> list[str]:
     """Project-relative source files the rename may consider: Python plus
     every tree-sitter language, skipping VCS/tooling/dependency directories,
@@ -597,8 +680,6 @@ def rename_symbol_across_project(root, old_name: str, new_name: str,
     (rel, path) -> error-or-None lets a caller snapshot or permission-gate
     each file just before the write pass.
     """
-    from .edits import _validate
-
     root = Path(root).resolve()
     old_name = (old_name or "").strip()
     new_name = (new_name or "").strip()
@@ -638,6 +719,40 @@ def rename_symbol_across_project(root, old_name: str, new_name: str,
     except ValueError as e:
         return fail(str(e))
 
+    # R11-NEW-02: a bare-name rename must resolve to ONE definition; two
+    # same-named defs in different files (or duplicated in one) are ambiguous
+    # and refused before any write. A qualified `Class.symbol` query already
+    # names its receiver, so it is exempt from the bare-name ambiguity check.
+    if not qualified:
+        old_sites = _definition_sites(root, files, base_old)
+        # Duplicate definitions within one language are a true bare-name
+        # ambiguity (e.g. two Python modules defining duplicate_name). The
+        # same symbol name implemented in different languages (a Python
+        # function plus its JS counterpart) is kept as the historical
+        # cross-language rename pair.
+        by_ext: dict[str, list[str]] = {}
+        for site in old_sites:
+            ext = Path(site.rsplit(":", 1)[0]).suffix.lower()
+            by_ext.setdefault(ext, []).append(site)
+        ambiguous = [site for group in by_ext.values() if len(group) > 1
+                     for site in group]
+        if ambiguous:
+            listing = ", ".join(ambiguous[:8])
+            more = f", +{len(ambiguous) - 8} more" if len(ambiguous) > 8 else ""
+            return fail(f"`{base_old}` is ambiguous: it is defined in "
+                        f"{len(ambiguous)} places ({listing}{more}); pass "
+                        "--file to narrow the rename, use a qualified "
+                        "`Class.symbol` query, or rename with edit blocks.")
+    # The target name must not collide with an existing definition anywhere
+    # in the candidate scope (including a same-file duplicate such as
+    # `compute_total -> helper` when `helper` already exists).
+    new_sites = _definition_sites(root, files, base_new)
+    if new_sites:
+        listing = ", ".join(new_sites[:8])
+        more = f", +{len(new_sites) - 8} more" if len(new_sites) > 8 else ""
+        return fail(f"name collision: `{base_new}` is already defined at "
+                    f"{listing}{more}; pick an unused name.")
+
     changes: dict[str, tuple[str, str, int, object]] = {}
     skipped: list[str] = []
     warnings: list[str] = []
@@ -654,6 +769,11 @@ def rename_symbol_across_project(root, old_name: str, new_name: str,
             skipped.append(f"{rel} (sensitive file: never read or renamed)")
             continue
         path = root / rel
+        if fileio.is_git_lfs_pointer(path):
+            skipped.append(
+                f"{rel} (Git-LFS pointer, not editable; use `git lfs pull` "
+                "or `git lfs track` instead)")
+            continue
         try:
             text, style = fileio.read(path, errors="strict")
         except (OSError, UnicodeDecodeError):
@@ -716,8 +836,8 @@ def rename_symbol_across_project(root, old_name: str, new_name: str,
                     break
         if n == 0:
             continue
-        bad = _validate(path, new_text)
-        if bad and not _validate(path, text):
+        bad = _validate_rename_syntax(path, new_text, warnings)
+        if bad and not _validate_rename_syntax(path, text, warnings):
             return fail(f"the rename would leave {rel} with {bad}; "
                         "nothing written.")
         if bad:
@@ -848,7 +968,6 @@ def tool_rename_symbol(index, cfg, old: str, new: str, file: str = "",
 
 def tool_rename(index, cfg, old: str, new: str, file: str = "") -> str:
     """Rename a definition and its high-confidence references."""
-    from .edits import _validate
     from .tools import (
         _note_mutation,
         _protected_error,
@@ -1006,8 +1125,8 @@ def tool_rename(index, cfg, old: str, new: str, file: str = "") -> str:
                                 "word match -- verify it is the same member")
         if n == 0:
             continue
-        bad = _validate(path, new_text)
-        if bad and not _validate(path, text):
+        bad = _validate_rename_syntax(path, new_text, warnings)
+        if bad and not _validate_rename_syntax(path, text, warnings):
             return f"ERROR: the rename would leave {rel} with {bad}; nothing written."
         changes[rel] = (text, new_text, n, style)
     if not changes:

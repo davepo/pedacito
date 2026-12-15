@@ -1439,6 +1439,10 @@ def _chunk_with_imports(rel: str, path: Path, cfg, raw: bytes | None = None
         max_ref = int(getattr(cfg, "max_reference_bytes", 2_000_000) or 2_000_000)
         if not is_text_unity_asset(path, max_ref):
             return [], []
+    if raw is not None and fileio.is_git_lfs_pointer_bytes(raw):
+        return [], []
+    if raw is None and fileio.is_git_lfs_pointer(path):
+        return [], []
     is_code_ast = suffix in PY_EXTS or _ts_available_for(suffix)
     if is_code_ast:
         max_code = _max_code_bytes(cfg)
@@ -1709,6 +1713,11 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
                 print(f"  [skip] {rel}: sensitive file (never indexed)",
                       file=sys.stderr)
             continue
+        if fileio.is_git_lfs_pointer(f):
+            if verbose:
+                print(f"  [skip] {fileio.git_lfs_pointer_skip_reason(rel)}",
+                      file=sys.stderr)
+            continue
         kept.append((f, rel))
     if not kept:
         if verbose:
@@ -1849,6 +1858,12 @@ def _reindex_file_into(index: Index, rel: str, cfg) -> bool:
             index.forget(rel)
         return False
     path = root / rel
+    if fileio.is_git_lfs_pointer(path):
+        if rel in index.files:
+            index.forget(rel)
+        print(f"[skip] {fileio.git_lfs_pointer_skip_reason(rel)}",
+              file=sys.stderr)
+        return False
     suffix = path.suffix.lower()
     raw: bytes | None = None
     st = file_stat(path)

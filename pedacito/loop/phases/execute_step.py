@@ -375,11 +375,12 @@ def _review(root: Path, results, task: str, cfg, backup_dir, stamp: str,
         print(f"  {detail}", file=sys.stderr)
         # The sign-off is the Task's write: record its checkpoint now, so the
         # next run branches from exactly what the user accepted.
-        try:
-            checkpoints_mod.create_checkpoint(
-                root, f"review: {task[:180]}", mode="task")
-        except Exception as e:
-            workspace.log_event(root, f"review checkpoint skipped: {e}", "WARN")
+        checkpoints_mod.record_checkpoint(
+            root, f"review: {task[:180]}", mode="task",
+            enabled=bool(getattr(cfg, "checkpoints", True)),
+            prefix="review checkpoint",
+            on_error=lambda message: workspace.log_event(
+                root, f"review checkpoint skipped: {message}", "WARN"))
         # A reviewer may sign off on only some files (the GUI can), dropping
         # the rest from `diffs`; only those were written.
         written = {d.rel for d in diffs}
@@ -979,8 +980,20 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             # baseline is recorded here and the accepted review adds its child.
             if writes:
                 _svc._recover_atomic(root, cfg)
-            pre_entry = _svc._checkpoint_task(
-                root, cfg, task, "pre")
+            try:
+                pre_entry = _svc._checkpoint_task(
+                    root, cfg, task, "pre", required=writes)
+            except checkpoints_mod.CheckpointRequiredError as exc:
+                msg = str(exc)
+                print(f"\nERROR: {msg}", file=sys.stderr)
+                try:
+                    workspace.log_event(root, f"ERROR: {msg}", "ERROR")
+                except Exception:
+                    pass
+                _svc._journal_close(cfg, status="failed")
+                return TaskResult([], msg, False, [], idx, None, [],
+                                  ok=False, settled=False,
+                                  no_change_needed=False)
         if not getattr(cfg, "_auto_step", 0):
             # Standalone task (ask/chat/eval): no outer loop owns the static or
             # contract baseline, so drop any leftover one and let _run_task_once

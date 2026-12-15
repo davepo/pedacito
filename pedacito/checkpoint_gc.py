@@ -104,6 +104,28 @@ def _protected_snapshot_ids(root: Path) -> dict[str, str]:
     for cid, c in entries.items():
         if str(c.get("mode") or "") == "restore":
             protected.setdefault(cid, "safety-snapshot")
+    # R6-NEW-02: protect branch checkpoints -- non-head history that diverged
+    # from an ancestor of the active head (e.g. cp3 created after restoring an
+    # older cp1, then switching the head back to cp2; cp3 shares parent cp1
+    # with the head chain but is NOT a descendant of cp2). An undone future
+    # checkpoint that is a direct descendant of the current head remains
+    # ordinary orphan history eligible for GC.
+    head = str(data.get("head_id") or "")
+    if head:
+        def _descends_from_head(cid: str) -> bool:
+            seen_c: set[str] = set()
+            cur = str(entries.get(cid, {}).get("parent_id") or "")
+            while cur and cur in entries and cur not in seen_c:
+                if cur == head:
+                    return True
+                seen_c.add(cur)
+                cur = str(entries[cur].get("parent_id") or "")
+            return False
+        for cid, c in entries.items():
+            if cid in protected:
+                continue
+            if bool(c.get("branch")) or not _descends_from_head(cid):
+                protected.setdefault(cid, "branch-checkpoint")
     # An in-flight WAL / recovery owns its bound checkpoint and its pre-run
     # checkpoint; deleting either would break rollback of an interrupted task.
     try:

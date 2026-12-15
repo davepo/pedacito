@@ -2405,13 +2405,17 @@ def _cmd_rename(args) -> int:
     if args.apply:
         # Record the exact pre-rename workspace so `pedacito undo` restores it
         # (a stale head would otherwise make Undo revert to before an earlier
-        # task, losing the rename's own baseline).
+        # task, losing the rename's own baseline). Fail closed (W059): a
+        # mutating rename must not write without a verified recovery point.
         try:
-            checkpoints_mod.ensure_pre_run_checkpoint(
+            checkpoints_mod.acquire_pre_run_checkpoint(
                 root, f"baseline before rename {args.old} -> {args.new}",
-                mode="manual")
-        except Exception as e:
-            print(f"rename: pre-run checkpoint skipped: {e}", file=sys.stderr)
+                mode="manual",
+                enabled=bool(getattr(cfg, "checkpoints", True)),
+                require=True)
+        except checkpoints_mod.CheckpointRequiredError as e:
+            print(f"rename refused: {e}", file=sys.stderr)
+            return 2
 
     res = refactor.rename_symbol_across_project(
         root, args.old, args.new, scope_file=args.file or None,
@@ -2497,11 +2501,13 @@ def _cmd_rename(args) -> int:
         if state["dir"] is not None:
             print(f"\noriginals snapshotted under {state['dir']}; "
                   "`pedacito restore` undoes the rename.")
-        try:
-            checkpoints_mod.create_checkpoint(
-                root, f"rename {args.old} -> {args.new}", mode="manual")
-        except Exception as e:
-            print(f"rename: post-run checkpoint skipped: {e}", file=sys.stderr)
+        checkpoints_mod.record_checkpoint(
+            root, f"rename {args.old} -> {args.new}", mode="manual",
+            enabled=bool(getattr(cfg, "checkpoints", True)),
+            prefix="rename: post-run checkpoint",
+            on_error=lambda message: print(
+                f"rename: post-run checkpoint skipped: {message}",
+                file=sys.stderr))
         _rename_docs_advisory(root, args.old)
     return 0
 
@@ -2610,11 +2616,12 @@ def _cmd_codemod(args) -> int:
         if refusal:
             return _codemod_fail(refusal)
     try:
-        checkpoints_mod.ensure_pre_run_checkpoint(
-            root, f"baseline before codemod {recipe}", mode="manual")
-    except Exception as exc:
-        print(i18n.t("cli.codemod.checkpoint_skipped", error=str(exc)),
-              file=sys.stderr)
+        checkpoints_mod.acquire_pre_run_checkpoint(
+            root, f"baseline before codemod {recipe}", mode="manual",
+            enabled=bool(getattr(cfg, "checkpoints", True)),
+            require=True)
+    except checkpoints_mod.CheckpointRequiredError as exc:
+        return _codemod_fail(str(exc), code=2)
     result = codemod_mod.apply(
         root, request, index=index, cfg=cfg, before_write=_gate)
     code = _print_codemod_result(result, recipe, applied=True, root=root)
@@ -2645,12 +2652,13 @@ def _cmd_codemod(args) -> int:
     except Exception as exc:                 # a stale index is not fatal
         print(i18n.t("cli.codemod.index_skipped", error=str(exc)),
               file=sys.stderr)
-    try:
-        checkpoints_mod.create_checkpoint(
-            root, f"codemod {recipe}", mode="manual")
-    except Exception as exc:
-        print(i18n.t("cli.codemod.checkpoint_skipped", error=str(exc)),
-              file=sys.stderr)
+    checkpoints_mod.record_checkpoint(
+        root, f"codemod {recipe}", mode="manual",
+        enabled=bool(getattr(cfg, "checkpoints", True)),
+        prefix="codemod checkpoint",
+        on_error=lambda message: print(
+            i18n.t("cli.codemod.checkpoint_skipped", error=message),
+            file=sys.stderr))
     return 0
 
 

@@ -414,6 +414,83 @@ def note_created(backup_dir, rel: str) -> None:
         pass
 
 
+# --- minimal Git-LFS pointer non-corruption guard (W024) -------------------
+_GIT_LFS_VERSION = "version https://git-lfs.github.com/spec/v1"
+_GIT_LFS_GUIDANCE = (
+    "This is a Git-LFS pointer file, not source text. Fetch the real content "
+    "with `git lfs pull`, manage the asset with `git lfs track`, or edit it "
+    "outside Pedacito; it is never rewritten as plain text."
+)
+
+
+def is_git_lfs_pointer_bytes(data: bytes) -> bool:
+    """True when `data` is a standard Git-LFS pointer document.
+
+    A pointer is a tiny text file whose header is the LFS version line plus an
+    ``oid sha256:...`` line and a ``size N`` line (optional ``ext-*`` lines
+    are allowed). Treating it as ordinary source would corrupt the pointer on
+    save (W024)."""
+    if not data:
+        return False
+    head = bytes(data[:4096])
+    try:
+        text = head.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    if text.startswith(BOM):
+        text = text[1:]
+    lines = [line.rstrip("\r") for line in text.split("\n")]
+    if not lines or lines[0] != _GIT_LFS_VERSION:
+        return False
+    fields: dict[str, str] = {}
+    for raw in lines[1:]:
+        if not raw.strip():
+            continue
+        if " " not in raw:
+            return False
+        key, value = raw.split(" ", 1)
+        key, value = key.strip(), value.strip()
+        if key in fields:
+            return False
+        fields[key] = value
+    if any(not (key.startswith("ext-") or key in ("version", "oid", "size"))
+           for key in fields):
+        return False
+    oid = fields.get("oid", "")
+    size = fields.get("size", "")
+    return oid.startswith("sha256:") and bool(oid.split(":", 1)[1].strip()) \
+        and size.isdigit()
+
+
+def is_git_lfs_pointer(path_or_bytes) -> bool:
+    """True when a path's header (or raw bytes) is a Git-LFS pointer."""
+    if isinstance(path_or_bytes, (bytes, bytearray, memoryview)):
+        return is_git_lfs_pointer_bytes(bytes(path_or_bytes))
+    try:
+        p = Path(path_or_bytes)
+        if not p.is_file():
+            return False
+        with p.open("rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return False
+    return is_git_lfs_pointer_bytes(head)
+
+
+def git_lfs_pointer_refusal(rel: str, action: str = "edit") -> str:
+    """Actionable refusal text for an attempt to mutate/index an LFS pointer."""
+    return (f"refusing to {action} '{rel}': it is a Git-LFS pointer file, not "
+            "source text. Fetch the real content with `git lfs pull`, manage "
+            "the asset with `git lfs track`, or edit it outside Pedacito.")
+
+
+def git_lfs_pointer_skip_reason(rel: str, action: str = "index") -> str:
+    """Clear skip/indexing reason naming the `git lfs` remediation."""
+    return (f"{rel}: Git-LFS pointer file skipped from {action}; fetch the "
+            "real content with `git lfs pull` (or track/manage the asset with "
+            "`git lfs`)")
+
+
 def normalise_rel(name: str) -> str:
     """Turn a user- or model-typed path (backslashes, quotes, backticks) into
     the forward-slash relative path the index stores. Leading `./` segments

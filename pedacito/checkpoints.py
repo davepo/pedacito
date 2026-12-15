@@ -120,6 +120,15 @@ class CheckpointError(ValueError):
     """A checkpoint id, path or request is invalid."""
 
 
+class CheckpointRequiredError(CheckpointError):
+    """A mutating run could not acquire its required pre-run checkpoint.
+
+    Raised fail-closed: when checkpoints are enabled, the run must stop before
+    touching any source file rather than proceeding without a verified recovery
+    point (W059).
+    """
+
+
 # --- index --------------------------------------------------------------------
 
 def checkpoint_root(root) -> Path:
@@ -861,11 +870,21 @@ def create_checkpoint(root, label: str, mode: str = "task",
 
     with _ckpt_index_lock(root):
         data = _load_index(root)
+        head_before = str(data.get("head_id") or "")
+        last_id = (str(data["checkpoints"][-1].get("id") or "")
+                   if data["checkpoints"] else "")
         parent = str(parent_id) if parent_id else None
         if parent is not None and _find_entry(data, parent) is None:
             raise CheckpointError(f"No parent checkpoint {parent!r}.")
         if parent is None:
             parent = data.get("head_id")
+        # A checkpoint created while the active head is an older checkpoint
+        # (or attached to a non-head parent) is a branch, not linear history.
+        # Remember it so GC never deletes an active user branch even if the
+        # head later moves back to its sibling (R6-NEW-02).
+        branch_created = bool(
+            parent_id and str(parent_id) != head_before
+            or (head_before and last_id and head_before != last_id))
 
         seq = int(data.get("next_seq") or 1)
         cp_id = _new_id(seq, label)
@@ -906,6 +925,10 @@ def create_checkpoint(root, label: str, mode: str = "task",
                 # point (W059). Any blob already written is immutable and
                 # deduplicated, so nothing existing is corrupted.
                 sample = ", ".join(sorted(failed)[:5])
+                try:
+                    snapshot_manifest_path(root, cp_id).unlink()
+                except OSError:
+                    pass
                 raise CheckpointError(
                     f"snapshot incomplete: {len(failed)} file(s) could not be "
                     f"copied and verified ({sample})")
@@ -977,42 +1000,62 @@ def create_checkpoint(root, label: str, mode: str = "task",
                 # Keep the legacy directory checkpoint; it simply has no
                 # verified manifest, so recovery will refuse it.
 
-        changed = _changed_paths_fast(root, parent, hashes, copied)
-
-        entry = {
-            "id": cp_id,
-            "parent_id": parent,
-            "timestamp": _now_iso(),
-            "mode": mode,
-            "label": label,
-            "wal_id": str(wal_id or ""),
-            # The git HEAD at snapshot time lets `undo` refuse a restore that
-            # would overwrite a commit made after the run (DF-005). Pre-existing
-            # checkpoints simply lack the key and stay fully usable.
-            "git_head": git_head,
-            "files_changed": changed,
-            # BUG-14: `file_count` used to mean "files in the snapshot", so a
-            # 14-file project with 3 changed files looked like "14 files
-            # changed". Keep `file_count` as the changed count and name both
-            # totals explicitly.
-            "file_count": len(changed),
-            "changed_file_count": len(changed),
-            "snapshot_file_count": len(copied),
-        }
-        data["checkpoints"].append(entry)
-        data["head_id"] = cp_id
-        data["next_seq"] = seq + 1
         try:
+            changed = _changed_paths_fast(root, parent, hashes, copied)
+
+            entry = {
+                "id": cp_id,
+                "parent_id": parent,
+                "timestamp": _now_iso(),
+                "mode": mode,
+                "label": label,
+                "wal_id": str(wal_id or ""),
+                # The git HEAD at snapshot time lets `undo` refuse a restore that
+                # would overwrite a commit made after the run (DF-005). Pre-existing
+                # checkpoints simply lack the key and stay fully usable.
+                "git_head": git_head,
+                "files_changed": changed,
+                # BUG-14: `file_count` used to mean "files in the snapshot", so a
+                # 14-file project with 3 changed files looked like "14 files
+                # changed". Keep `file_count` as the changed count and name both
+                # totals explicitly.
+                "file_count": len(changed),
+                "changed_file_count": len(changed),
+                "snapshot_file_count": len(copied),
+            }
+            if branch_created:
+                entry["branch"] = True
+            data["checkpoints"].append(entry)
+            data["head_id"] = cp_id
+            data["next_seq"] = seq + 1
             _save_index(root, data)
         except BaseException:
-            if require_complete:
-                shutil.rmtree(target, ignore_errors=True)
-                try:
-                    snapshot_manifest_path(root, cp_id).unlink()
-                except OSError:
-                    pass
+            # R6-NEW-04 / W059: a failed checkpoint must never leave an
+            # unindexed manifest (or snapshot tree) behind, regardless of
+            # `require_complete` -- post-run callers use the default False.
+            shutil.rmtree(target, ignore_errors=True)
+            try:
+                snapshot_manifest_path(root, cp_id).unlink()
+            except OSError:
+                pass
             raise
         return dict(entry)
+
+
+def _baseline_checkpoint_strict(root, label: str, mode: str) -> dict:
+    """`ensure_baseline` without swallowing a snapshot failure."""
+    with _ckpt_index_lock(root):
+        data = _load_index(root)
+        if data["checkpoints"]:
+            entry = _find_entry(data, data.get("head_id") or "")
+            if entry is not None:
+                return dict(entry)
+            raise CheckpointError(
+                "the active checkpoint head is missing from index.json")
+    return create_checkpoint(root, label, mode=mode, require_complete=True)
+
+
+_LAST_CHECKPOINT_ERROR: BaseException | None = None
 
 
 def ensure_baseline(root, label: str = "baseline",
@@ -1022,15 +1065,41 @@ def ensure_baseline(root, label: str = "baseline",
     Returns the baseline entry (existing or newly created), or None when the
     workspace cannot be snapshotted.
     """
+    global _LAST_CHECKPOINT_ERROR
     try:
-        with _ckpt_index_lock(root):
+        return _baseline_checkpoint_strict(root, label, mode)
+    except (OSError, CheckpointError) as exc:
+        _LAST_CHECKPOINT_ERROR = exc
+        return None
+
+
+def _ensure_pre_run_checkpoint_strict(root, label: str, mode: str,
+                                      wal_id: str) -> dict:
+    """The failing body of `ensure_pre_run_checkpoint` (raises on error)."""
+    with _ckpt_index_lock(root):
+        if not wal_id:
             data = _load_index(root)
             if data["checkpoints"]:
-                entry = _find_entry(data, data.get("head_id") or "")
-                return dict(entry) if entry is not None else None
-        return create_checkpoint(root, label, mode=mode)
-    except (OSError, CheckpointError):
-        return None
+                head = _find_entry(data, data.get("head_id") or "")
+                if head is None:
+                    head = data["checkpoints"][-1]
+                # `_checkpoint_snapshot_map` reads both the legacy
+                # directory snapshot and a content-addressed snapshot, so
+                # the "unchanged head" fast path works either way.
+                try:
+                    head_map = _checkpoint_snapshot_map(
+                        root, str(head.get("id") or ""))
+                except CheckpointError:
+                    head_map = None
+                if head_map is not None:
+                    live = dict(iter_workspace_files(root))
+                    if not _changed_paths(head_map, live):
+                        return dict(head)
+        entry = create_checkpoint(root, label, mode=mode, wal_id=wal_id,
+                                  require_complete=True)
+        _mark_pre_run(root, str(entry.get("id") or ""))
+        entry["pre_run"] = True
+        return entry
 
 
 def ensure_pre_run_checkpoint(root, label: str = "pre-run",
@@ -1051,34 +1120,115 @@ def ensure_pre_run_checkpoint(root, label: str = "pre-run",
     verify the exact UUID association. Without ``wal_id`` (legacy callers) the
     fast path is preserved.
 
-    Returns None when the workspace cannot be snapshotted.
+    Returns None when the workspace cannot be snapshotted (legacy behavior).
+    Mutating runs use :func:`acquire_pre_run_checkpoint`, which fails closed.
     """
+    global _LAST_CHECKPOINT_ERROR
     try:
-        with _ckpt_index_lock(root):
-            if not wal_id:
-                data = _load_index(root)
-                if data["checkpoints"]:
-                    head = _find_entry(data, data.get("head_id") or "")
-                    if head is None:
-                        head = data["checkpoints"][-1]
-                    # `_checkpoint_snapshot_map` reads both the legacy
-                    # directory snapshot and a content-addressed snapshot, so
-                    # the "unchanged head" fast path works either way.
-                    try:
-                        head_map = _checkpoint_snapshot_map(
-                            root, str(head.get("id") or ""))
-                    except CheckpointError:
-                        head_map = None
-                    if head_map is not None:
-                        live = dict(iter_workspace_files(root))
-                        if not _changed_paths(head_map, live):
-                            return dict(head)
-            entry = create_checkpoint(root, label, mode=mode, wal_id=wal_id,
-                                      require_complete=True)
-            _mark_pre_run(root, str(entry.get("id") or ""))
-            entry["pre_run"] = True
-            return entry
-    except (OSError, CheckpointError):
+        return _ensure_pre_run_checkpoint_strict(root, label, mode, wal_id)
+    except (OSError, CheckpointError) as exc:
+        _LAST_CHECKPOINT_ERROR = exc
+        return None
+
+
+def _checkpoint_required_message(action: str, exc: BaseException,
+                                 root) -> str:
+    try:
+        store = str(checkpoint_root(root))
+    except Exception:
+        store = ".pedacito/checkpoints"
+    return (f"{action} failed: {exc}. No files were changed because a valid "
+            "recovery point is required before editing. Check free disk space "
+            f"and write permissions for {store} (and the recovery store under "
+            ".pedacito/recovery), then retry. If you intentionally run without "
+            "checkpoints, disable them in config.")
+
+
+def acquire_pre_run_checkpoint(root, label: str = "pre-run", *,
+                               mode: str = "task", wal_id: str = "",
+                               enabled: bool = True, baseline: bool = False,
+                               require: bool = True, on_error=None) -> dict | None:
+    """The ONE front-door helper for a pre-run checkpoint (W059).
+
+    When ``enabled`` is false (``checkpoints = false``), returns None and the
+    caller may proceed without a checkpoint. Otherwise a missing/failed
+    checkpoint raises :class:`CheckpointRequiredError` by default, so every
+    mutating surface (task loop, interleaved, scaffold, rename, codemod, GUI)
+    blocks before touching source files instead of swallowing the error.
+    ``require=False`` is only for read-only/review paths where the baseline is
+    best-effort.
+    """
+    global _LAST_CHECKPOINT_ERROR
+    if not enabled:
+        return None
+    action = ("baseline checkpoint" if baseline else "pre-run checkpoint")
+    try:
+        _LAST_CHECKPOINT_ERROR = None
+        if baseline:
+            entry = ensure_baseline(root, label, mode=mode)
+        else:
+            entry = ensure_pre_run_checkpoint(
+                root, label, mode=mode, wal_id=wal_id)
+        if entry is None:
+            cause = _LAST_CHECKPOINT_ERROR
+            raise (cause if cause is not None else CheckpointError(
+                "snapshot could not be created"))
+        if not isinstance(entry, dict) or not entry.get("id"):
+            raise CheckpointError(
+                "checkpoint creation returned no checkpoint id")
+        return entry
+    except Exception as exc:
+        if require:
+            raise CheckpointRequiredError(
+                _checkpoint_required_message(action, exc, root)) from exc
+        if on_error is not None:
+            try:
+                on_error(str(exc))
+            except Exception:
+                pass
+        else:
+            try:
+                from . import workspace
+                workspace.log_event(
+                    root, f"{action} skipped: {exc}", "WARN")
+            except Exception:
+                pass
+        return None
+
+
+def record_checkpoint(root, label: str, *, mode: str = "task",
+                      wal_id: str = "", enabled: bool = True,
+                      require_complete: bool = False,
+                      prefix: str = "checkpoint",
+                      on_error=None) -> dict | None:
+    """Best-effort post-run checkpoint through one shared error boundary.
+
+    Unlike a pre-run checkpoint, a post-run failure does not block a run whose
+    edits already landed; it is logged and None returned. `create_checkpoint`
+    itself now cleans up any manifest/snapshot it staged on failure, so this
+    helper can never leak an orphan manifest (R6-NEW-04).
+    """
+    if not enabled:
+        return None
+    try:
+        entry = create_checkpoint(root, label, mode=mode, wal_id=wal_id,
+                                  require_complete=require_complete)
+        if not isinstance(entry, dict) or not entry.get("id"):
+            raise CheckpointError(
+                "checkpoint creation returned no checkpoint id")
+        return entry
+    except Exception as exc:
+        if on_error is not None:
+            try:
+                on_error(str(exc))
+            except Exception:
+                pass
+        else:
+            try:
+                from . import workspace
+                workspace.log_event(root, f"{prefix} skipped: {exc}", "WARN")
+            except Exception:
+                pass
         return None
 
 
@@ -1361,12 +1511,15 @@ def _delete_tracked(root: Path, rel: str) -> bool:
     return True
 
 
-def restore_checkpoint(root, checkpoint_id: str, files=None) -> dict:
+def restore_checkpoint(root, checkpoint_id: str, files=None,
+                       dry_run: bool = False) -> dict:
     """Restore selected files, or the whole workspace, from a checkpoint.
 
     Any dirty changes are captured as a ``restore`` checkpoint first, so the
     one-click undo is itself undoable.  The restored checkpoint becomes the
-    active head: the next run branches from it.
+    active head: the next run branches from it.  With ``dry_run=True`` the
+    preview computes every restore/delete/identical entry WITHOUT writing any
+    file, creating a safety checkpoint or moving the active head (R6-NEW-01).
     """
     root = Path(root).resolve()
     # `_ckpt_index_lock` (a per-root re-entrant cross-process lock) is held
@@ -1407,7 +1560,7 @@ def restore_checkpoint(root, checkpoint_id: str, files=None) -> dict:
                     for rel in affected)
 
         safety = None
-        if dirty:
+        if dirty and not dry_run:
             safety = create_checkpoint(
                 root,
                 f"Before restoring {entry.get('label') or cp_id}",
@@ -1436,11 +1589,17 @@ def restore_checkpoint(root, checkpoint_id: str, files=None) -> dict:
                         # touch every other file across the repo.
                         identical.append(rel)
                         continue
-                    try:
-                        fileio.copy_file_atomic(target[rel], dest)
+                    if dry_run:
                         restored.append(rel)
-                    except OSError:
-                        skipped.append(rel)
+                    else:
+                        try:
+                            fileio.copy_file_atomic(target[rel], dest)
+                            restored.append(rel)
+                        except OSError:
+                            skipped.append(rel)
+                elif dry_run:
+                    if rel in affected and (root / rel).is_file():
+                        deleted.append(rel)
                 elif _delete_tracked(root, rel):
                     deleted.append(rel)
         else:
@@ -1457,6 +1616,9 @@ def restore_checkpoint(root, checkpoint_id: str, files=None) -> dict:
                     # mtime must stay untouched (W090).
                     identical.append(rel)
                     continue
+                if dry_run:
+                    restored.append(rel)
+                    continue
                 try:
                     fileio.copy_file_atomic(src, dest)
                     restored.append(rel)
@@ -1470,15 +1632,20 @@ def restore_checkpoint(root, checkpoint_id: str, files=None) -> dict:
                 except CheckpointError:
                     skipped.append(rel)
                     continue
-                if _delete_tracked(root, rel):
+                if dry_run:
+                    deleted.append(rel)
+                elif _delete_tracked(root, rel):
                     deleted.append(rel)
 
-        _set_head(root, cp_id)
+        previous_head = str(data.get("head_id") or "")
+        if not dry_run:
+            _set_head(root, cp_id)
         return {
             "ok": True,
             "checkpoint": cp_id,
             "label": entry.get("label", ""),
-            "head_id": cp_id,
+            "head_id": previous_head if dry_run else cp_id,
+            "dry_run": bool(dry_run),
             "restored": sorted(restored),
             "restored_files": sorted(restored),
             "deleted": sorted(deleted),

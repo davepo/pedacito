@@ -4116,26 +4116,32 @@ def _run_new(root: Path, cfg, client, spec: Spec, *,
 
     wants_skeleton = plan_only or apply or review
 
+    def _new_checkpoint(label: str) -> None:
+        checkpoints_mod.record_checkpoint(
+            root, label, mode="new",
+            enabled=bool(getattr(cfg, "checkpoints", True)),
+            prefix="new: checkpoint",
+            on_error=lambda message: workspace.log_event(
+                root, f"new: checkpoint skipped: {message}", "WARN"))
+
+    if wants_skeleton:
+        # The pre-run baseline is the empty (or harness-only) directory. It
+        # lets Undo return a scaffold to exactly what stood there before.
+        # Fail closed (W059): never write the skeleton without a recovery point.
+        try:
+            checkpoints_mod.acquire_pre_run_checkpoint(
+                root, "baseline before new project", mode="new",
+                enabled=bool(getattr(cfg, "checkpoints", True)),
+                baseline=True, require=True)
+        except checkpoints_mod.CheckpointRequiredError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
     # BUG-006: the command log belongs to the write path. The refusal above
     # already returned, and a dry run stops before writing anything -- so the
     # target only learns about this run once it has accepted a skeleton.
     if wants_skeleton and log_command:
         workspace.log_event(root, log_command)
-
-    def _new_checkpoint(label: str) -> None:
-        try:
-            checkpoints_mod.create_checkpoint(root, label, mode="new")
-        except Exception as e:
-            workspace.log_event(root, f"new: checkpoint skipped: {e}", "WARN")
-
-    if wants_skeleton:
-        # The pre-run baseline is the empty (or harness-only) directory. It
-        # lets Undo return a scaffold to exactly what stood there before.
-        try:
-            checkpoints_mod.ensure_baseline(
-                root, "baseline before new project", mode="new")
-        except Exception as e:
-            workspace.log_event(root, f"new: baseline skipped: {e}", "WARN")
     # BUG-303: the `new` path never attached an EventLog, so the most expensive
     # operation in a hunt left no per-call record (tokens, cache hits, finish
     # reason) and no gate events -- only `ask`/`chat` streamed. Attach on the

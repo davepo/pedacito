@@ -103,6 +103,8 @@ def _apply_external_group(root_resolved: Path, rel: str, group: list[Edit],
     if resolved.is_file() and not resolved.is_symlink() \
             and not security.is_junction_or_reparse(resolved):
         existed = True
+        if fileio.is_git_lfs_pointer(resolved):
+            return Result(False, rel, fileio.git_lfs_pointer_refusal(rel))
         try:
             original, style = fileio.read(resolved, errors="replace")
         except OSError as exc:
@@ -218,6 +220,17 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
         why = safety.is_protected(rel, cfg)
         if why:
             results.append(Result(False, rel, f"refused: {why}"))
+            del groups[rel]
+
+    # ---- Git-LFS pointer non-corruption guard (W024) -----------------------
+    # A pointer file is metadata, not editable text: rewriting it corrupts
+    # the real asset reference. Refuse edit/delete with `git lfs` guidance.
+    for rel in list(groups):
+        path = resolve_inside(root_resolved, rel)
+        if path is not None and path.is_file() \
+                and fileio.is_git_lfs_pointer(path):
+            results.append(Result(
+                False, rel, fileio.git_lfs_pointer_refusal(rel)))
             del groups[rel]
 
     # ---- opt-in write allowlist --------------------------------------------

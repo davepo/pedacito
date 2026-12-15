@@ -1436,7 +1436,22 @@ def _main(argv=None) -> int:
                 except checkpoints_mod.CheckpointError as e:
                     print(f"restore: {e}", file=sys.stderr)
                     return 2
-                result = checkpoints_mod.restore_checkpoint(root, cid)
+                dry = bool(getattr(args, "dry_run", False))
+                result = checkpoints_mod.restore_checkpoint(
+                    root, cid, dry_run=dry)
+                if dry:
+                    for rel in result["restored"]:
+                        print(f"  would restore {rel}", file=sys.stderr)
+                    for rel in result["deleted"]:
+                        print(f"  would delete  {rel}", file=sys.stderr)
+                    for rel in result.get("identical") or []:
+                        print(f"  unchanged {rel} (already byte-identical "
+                              "on disk)", file=sys.stderr)
+                    head = result.get("head_id") or checkpoints_mod.head_id(root)
+                    print(f"would restore {result['files']} file(s) from "
+                          f"checkpoint {cid}; head is unchanged ({head}) "
+                          "(dry run: nothing written)", file=sys.stderr)
+                    return 0
                 for rel in result["restored"]:
                     print(f"  restored {rel}", file=sys.stderr)
                 for rel in result["deleted"]:

@@ -906,6 +906,26 @@ def _refactor_rename(q, body):
         except workspace.ProjectBusy as e:
             return 409, {"ok": False, "detail": str(e)}
     try:
+        if apply_it:
+            from .. import checkpoints as checkpoints_mod
+            with STATE.lock:
+                cfg_now = STATE.cfg
+            # Validate ambiguity/collision/syntax before creating a recovery
+            # checkpoint: a refused rename must write nothing at all.
+            preflight = refactor_mod.rename_symbol_across_project(
+                root, old, new, scope_file=scope, dry_run=True)
+            if not preflight.get("ok"):
+                return 400, preflight
+            if preflight.get("files_modified"):
+                try:
+                    checkpoints_mod.acquire_pre_run_checkpoint(
+                        root, f"baseline before rename {old} -> {new}",
+                        mode="manual",
+                        enabled=bool(getattr(cfg_now, "checkpoints", True)),
+                        require=True)
+                except checkpoints_mod.CheckpointRequiredError as exc:
+                    msg = str(exc)
+                    return 500, {"ok": False, "error": msg, "detail": msg}
         res = refactor_mod.rename_symbol_across_project(
             root, old, new, scope_file=scope, dry_run=not apply_it,
             before_write=_snapshot if apply_it else None)
@@ -916,6 +936,10 @@ def _refactor_rename(q, body):
         if apply_it and res["files_modified"]:
             with STATE.lock:
                 idx, cfg = STATE.idx, STATE.cfg
+            checkpoints_mod.record_checkpoint(
+                root, f"rename {old} -> {new}", mode="manual",
+                enabled=bool(getattr(cfg, "checkpoints", True)),
+                prefix="rename: post-run checkpoint")
             if idx is not None:
                 from ..index import reindex_file
                 for rel in res["files_modified"]:
