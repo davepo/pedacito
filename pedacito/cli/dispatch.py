@@ -2599,7 +2599,13 @@ def _main(argv=None) -> int:
             except KeyboardInterrupt:
                 # Ctrl-C stops the current task, never the whole session.
                 try:
-                    locals_ref["client"].cancel()
+                    c = locals_ref["client"]
+                    c.cancel()
+                    if hasattr(c, "_cancel"):
+                        c._cancel.clear()
+                    ev = getattr(c, "cancel_event", None)
+                    if ev is not None and callable(getattr(ev, "clear", None)):
+                        ev.clear()
                 except Exception:
                     pass
                 print("\n  [cancelled; the session is still open -- edits "
@@ -2609,7 +2615,13 @@ def _main(argv=None) -> int:
                 # WP-9105 5C: surface the pause, never re-run the prompt. The
                 # interactive loop stays open so the user can re-run later.
                 try:
-                    locals_ref["client"].cancel()
+                    c = locals_ref["client"]
+                    c.cancel()
+                    if hasattr(c, "_cancel"):
+                        c._cancel.clear()
+                    ev = getattr(c, "cancel_event", None)
+                    if ev is not None and callable(getattr(ev, "clear", None)):
+                        ev.clear()
                 except Exception:
                     pass
                 print(f"\n{_rate_limit_banner(e, cfg)}", file=sys.stderr)

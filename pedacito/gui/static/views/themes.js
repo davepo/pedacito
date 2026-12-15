@@ -284,14 +284,91 @@ function buildThemeManagerUI(initial, st, callbacks) {
   return { grid, nameInp, delBtn, say, syncInputs, clear };
 }
 
+function showThemeConflictDialog(j, sentRevision, onReload) {
+  const expected = (j && j.expected_revision) || sentRevision || '';
+  const current = (j && j.current_revision) || '';
+  const revNote = (expected || current)
+    ? ' (' + (expected ? expected.slice(0, 8) : '?') + ' \u2192 ' + (current ? current.slice(0, 8) : '?') + ')'
+    : '';
+  const detail = (j && j.detail) || PDC.t('settings.conflict.detail', null,
+    'The config file changed since you loaded it. Reload before saving.');
+  const body = h('div', { id: 'settingsConflictDialog' },
+    h('p', { id: 'settingsConflictDetail', style: 'white-space:pre-wrap;margin:0 0 8px',
+      text: detail + revNote }),
+    h('p', { class: 'muted small-text', style: 'margin:0',
+      text: PDC.t('settings.conflict.hint', null,
+        'Another window or tab saved a newer config. Reload to get the latest values, then reapply your edit.') }));
+  PDC.modal(PDC.t('settings.conflict.title', null, 'Settings conflict'), body, [
+    { label: PDC.t('settings.conflict.reload', null, 'Reload'), primary: true, noPersona: true,
+      onclick: () => { if (onReload) onReload(); } },
+  ], { narrow: true });
+}
+
+function applyHighContrast(payload) {
+  const root = document.documentElement;
+  if (!payload.high_contrast) {
+    root.removeAttribute('data-high-contrast');
+    return;
+  }
+  root.setAttribute('data-high-contrast', 'true');
+  const painted = root.dataset.themeName || '';
+  const tokens = (payload.high_contrast_tokens || {})[painted];
+  if (tokens) applyThemeTokens(tokens, painted);
+}
+
+function paintThemePayload(payload, explicitEngine, isCssScheme, lsGet, lsSet) {
+  const active = payload.active_theme;
+  const tokens = payload.themes[active];
+  if (!tokens) return;
+  const marker = lsGet('pedacito_theme', '') || '';
+  const attr = document.documentElement.getAttribute('data-theme') || '';
+  if (!explicitEngine) {
+    if (isCssScheme(marker)) {
+      clearThemeTokens();
+      if (marker === 'slate') document.documentElement.removeAttribute('data-theme');
+      else document.documentElement.setAttribute('data-theme', marker);
+      document.documentElement.dataset.themeName = marker;
+      return;
+    }
+    if (!marker && isCssScheme(attr)) {
+      clearThemeTokens();
+      document.documentElement.dataset.themeName = attr;
+      lsSet('pedacito_theme', attr);
+      return;
+    }
+  }
+  if (isCssScheme(active)) {
+    const css = (!explicitEngine && isCssScheme(payload.gui_theme)) ? payload.gui_theme : active;
+    clearThemeTokens();
+    if (css === 'slate') document.documentElement.removeAttribute('data-theme');
+    else document.documentElement.setAttribute('data-theme', css);
+    document.documentElement.dataset.themeName = css;
+    lsSet('pedacito_theme', css);
+  } else {
+    applyThemeTokens(tokens, active);
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.dataset.themeName = active;
+    lsSet('pedacito_theme', active);
+  }
+}
+
+function applyThemePayloadHelper(payload, explicitEngine, isCssScheme, lsGet, lsSet) {
+  if (!payload || !payload.themes) return;
+  paintThemePayload(payload, explicitEngine, isCssScheme, lsGet, lsSet);
+  applyHighContrast(payload);
+}
+
 export {
   THEME_FIELDS,
   THEME_TOKEN_KEYS,
+  applyHighContrast,
+  applyThemePayloadHelper,
   applyThemeTokens,
   buildThemeManagerUI,
   clearThemeTokens,
   expandThemeHex,
   openThemeManagerModal,
+  showThemeConflictDialog,
   themeContrast,
   themeCssProperties,
 };

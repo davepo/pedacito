@@ -384,8 +384,8 @@ button.chip:hover:not(:disabled), label.chip:hover,
 
 /* -------------------------------------------------------------- composer -- */
 #composer { border-top: 1px solid var(--border); padding: 8px; background: var(--surface-alt);
-  display: flex; flex-direction: column; gap: 6px; flex: 0 1 auto; min-height: 0;
-  max-height: min(55vh, 100%); overflow-y: auto; position: relative; z-index: 3; }
+  display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto; min-height: 0;
+  max-height: 55vh; overflow-y: auto; position: relative; z-index: 3; }
 #composer.drop { outline: 2px dashed var(--accent); outline-offset: -4px; }
 #modeBar { display: flex; align-items: center; gap: 8px; flex: none; min-width: 0; }
 .mode-pill { display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
