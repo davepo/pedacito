@@ -1841,8 +1841,44 @@ function isCssScheme(name) { return CSS_SCHEMES.indexOf(name) >= 0; }
 
 let lastServerTheme = null;
 let lastServerHighContrast = null;
+let themeLoadedRevision = '';
+let themeRevisionRequest = null;
+function fetchThemeRevision() {
+  if (themeRevisionRequest) return themeRevisionRequest;
+  // Read-only revision probe; the query keeps it separate from the Settings
+  // modal's own /api/settings load/retry path.
+  themeRevisionRequest = PDC.api('/api/settings?theme_rev=1').then((d) => {
+    if (d && d.user && typeof d.user.revision === 'string') themeLoadedRevision = d.user.revision;
+    return themeLoadedRevision;
+  }).catch(() => themeLoadedRevision).finally(() => { themeRevisionRequest = null; });
+  return themeRevisionRequest;
+}
+function showThemeConflictDialog(j, sentRevision) {
+  const expected = (j && j.expected_revision) || sentRevision || '';
+  const current = (j && j.current_revision) || '';
+  const revNote = (expected || current)
+    ? ' (' + (expected ? expected.slice(0, 8) : '?') + ' \u2192 ' + (current ? current.slice(0, 8) : '?') + ')'
+    : '';
+  const detail = (j && j.detail) || PDC.t('settings.conflict.detail', null,
+    'The config file changed since you loaded it. Reload before saving.');
+  const body = h('div', { id: 'settingsConflictDialog' },
+    h('p', { id: 'settingsConflictDetail', style: 'white-space:pre-wrap;margin:0 0 8px',
+      text: detail + revNote }),
+    h('p', { class: 'muted small-text', style: 'margin:0',
+      text: PDC.t('settings.conflict.hint', null,
+        'Another window or tab saved a newer config. Reload to get the latest values, then reapply your edit.') }));
+  PDC.modal(PDC.t('settings.conflict.title', null, 'Settings conflict'), body, [
+    { label: PDC.t('settings.conflict.reload', null, 'Reload'), primary: true, noPersona: true,
+      onclick: () => {
+        fetchThemeRevision();
+        loadActiveTheme();
+        refreshState({ full: true });
+      } },
+  ], { narrow: true });
+}
 function applyTheme(t, userPick) {
-  if (!t) return;
+  if (!t) return Promise.resolve(false);
+  const prevTheme = document.documentElement.dataset.themeName || lastServerTheme || '';
   clearThemeTokens();
   if (t === 'slate') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme', t);
@@ -1850,13 +1886,27 @@ function applyTheme(t, userPick) {
   lsSet('pedacito_theme', t);
   const btn = $('themeBtn');
   if (btn) btn.title = 'theme: ' + t + ' \u2014 open the Theme Manager';
-  if (!userPick) return;
-  PDC.api('/api/settings/theme', { gui_theme: t }).then((j) => {
+  if (!userPick) return Promise.resolve(true);
+  const payload = { gui_theme: t };
+  if (themeLoadedRevision) payload.expected_revision = themeLoadedRevision;
+  return PDC.api('/api/settings/theme', payload).then((j) => {
     if (j && j.ok) {
       lastServerTheme = t;
       if (!j.persisted) PDC.toast('Theme kept in this browser: create a user config to store it in config.toml.');
-    } else PDC.toast('Theme kept in this browser (config not written): ' + ((j && j.detail) || 'server error'), true);
-  }).catch(() => PDC.toast('Theme kept in this browser (server unreachable).', true));
+      fetchThemeRevision();
+      return true;
+    }
+    if (j && j._status === 409) {
+      showThemeConflictDialog(j, payload.expected_revision || '');
+      loadActiveTheme().then((p) => { if ((!p || !p.ok) && prevTheme) applyTheme(prevTheme, false); });
+      return false;
+    }
+    PDC.toast('Theme kept in this browser (config not written): ' + ((j && j.detail) || 'server error'), true);
+    return false;
+  }).catch(() => {
+    PDC.toast('Theme kept in this browser (server unreachable).', true);
+    return false;
+  });
 }
 
 function applyThemePayload(payload, explicitEngine) {
@@ -1932,7 +1982,11 @@ function setHighContrast(on) {
 }
 PDC.setHighContrast = setHighContrast;
 
-function openThemeManager() { openThemeManagerModal(showThemeManager); }
+function openThemeManager() {
+  // Keep the revision captured at page load; only fetch if that probe failed.
+  const ready = themeLoadedRevision ? Promise.resolve(themeLoadedRevision) : fetchThemeRevision();
+  return ready.finally(() => openThemeManagerModal(showThemeManager));
+}
 
 function showThemeManager(initial) {
   const marker0 = lsGet('pedacito_theme', '') || '';
@@ -1992,14 +2046,16 @@ function showThemeManager(initial) {
   }
 
   function selectCssScheme(name) {
-    applyTheme(name, true);
-    st.mode = 'css';
-    st.cssActive = name;
-    renderGrid();
-    ui.say('Active: ' + ((CSS_SCHEME_META[name] || {}).label || name), 'ok');
-    if (document.documentElement.getAttribute('data-high-contrast') === 'true') {
-      loadActiveTheme();
-    }
+    applyTheme(name, true).then((ok) => {
+      if (!ok) return;
+      st.mode = 'css';
+      st.cssActive = name;
+      renderGrid();
+      ui.say('Active: ' + ((CSS_SCHEME_META[name] || {}).label || name), 'ok');
+      if (document.documentElement.getAttribute('data-high-contrast') === 'true') {
+        loadActiveTheme();
+      }
+    });
   }
 
   function selectTheme(name) {
@@ -3329,6 +3385,7 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
   }
   loadI18n();
   loadActiveTheme();
+  fetchThemeRevision();
   loadSnapshot();
   setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
   document.addEventListener('keydown', (e) => {

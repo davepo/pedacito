@@ -183,7 +183,7 @@ async function securityPreflight(body) {
 function restoreDialog() {
   const snaps = S.status.snapshots || [];
   const sel = h('select', {}, snaps.map((n, i) => h('option', { value: n, text: n + (i === 0 ? '  (newest)' : '') })));
-  PDC.modal(PDC.t('gui.menu.restore_backup', null, 'Restore a backup'), h('div', {}, h('p', { text: 'Copies the chosen snapshot back over the working tree. Files changed since then are overwritten; files created since stay on disk.' }), sel), [
+  PDC.modal(PDC.t('gui.menu.restore_backup', null, 'Restore a backup'), h('div', {}, h('p', { text: PDC.t('gui.restore_backup.body', null, 'Copies the chosen snapshot back over the working tree. Files changed since then are overwritten; files created since stay on disk.') }), sel), [
     { label: PDC.t('common.cancel', null, 'Cancel') },
     {
       label: PDC.t('common.restore', null, 'Restore'), danger: true,
@@ -434,12 +434,12 @@ function openResetDialog() {
   const out = h('div', { class: 'note-box', style: 'margin-top:10px' });
   const confirm = h('input', { type: 'checkbox' });
   const body = h('div', {},
-    h('p', { class: 'small-text', text: 'Deletes this project\u2019s .pedacito/ runtime state (index, sessions, consolidated handoff, backups, events, memory unless kept, generated rules without the authored checkbox) and the auto-plan file (PLAN.md). Source code and .pedacito.toml are never touched. Running background servers are stopped first.' }),
+    h('p', { class: 'small-text', text: PDC.t('gui.reset.body', null, 'Deletes this project\u2019s .pedacito/ runtime state (index, sessions, consolidated handoff, backups, events, memory unless kept, generated rules without the authored checkbox) and the auto-plan file (PLAN.md). Source code and .pedacito.toml are never touched. Running background servers are stopped first.') }),
     h('div', { class: 'reset-checks' },
-      h('label', { class: 'chk' }, keepMemory, ' Keep remembered facts (memory.md)'),
-      h('label', { class: 'chk' }, keepConfig, ' Keep authored rules, skills & prompts'),
-      h('label', { class: 'chk' }, reindex, ' Rebuild the static index after reset'),
-      h('label', { class: 'chk' }, confirm, ' I understand the index and backups will be removed')),
+      h('label', { class: 'chk' }, keepMemory, ' ' + PDC.t('gui.reset.keep_memory', null, 'Keep remembered facts (memory.md)')),
+      h('label', { class: 'chk' }, keepConfig, ' ' + PDC.t('gui.reset.keep_config', null, 'Keep authored rules, skills & prompts')),
+      h('label', { class: 'chk' }, reindex, ' ' + PDC.t('gui.reset.reindex', null, 'Rebuild the static index after reset')),
+      h('label', { class: 'chk' }, confirm, ' ' + PDC.t('gui.reset.confirm', null, 'I understand the index and backups will be removed'))),
     out);
   const options = () => ({
     keep_memory: keepMemory.checked,
@@ -450,10 +450,14 @@ function openResetDialog() {
     if (!j.ok) { out.className = 'note-box err'; out.textContent = j.detail || 'reset failed'; return; }
     out.className = 'note-box';
     PDC.clear(out);
-    out.appendChild(h('b', { text: dry ? 'Preview (nothing deleted)' : 'Reset complete' }));
+    out.appendChild(h('b', { text: dry ? PDC.t('gui.reset.preview_nothing', null, 'Preview (nothing deleted)') : PDC.t('gui.reset.complete', null, 'Reset complete') }));
     out.appendChild(h('div', {
       class: 'small-text',
-      text: (j.files || 0) + ' file(s), ' + _bytesText(j.bytes) + ' under .pedacito/ ' + (dry ? 'would be cleared.' : 'were cleared.'),
+      text: dry
+        ? PDC.t('gui.reset.preview_files', { files: j.files || 0, bytes: _bytesText(j.bytes) },
+            (j.files || 0) + ' file(s), ' + _bytesText(j.bytes) + ' under .pedacito/ would be cleared.')
+        : PDC.t('gui.reset.done_files', { files: j.files || 0, bytes: _bytesText(j.bytes) },
+            (j.files || 0) + ' file(s), ' + _bytesText(j.bytes) + ' under .pedacito/ were cleared.'),
     }));
     if ((j.running || []).length) {
       out.appendChild(h('div', {
@@ -471,19 +475,19 @@ function openResetDialog() {
   PDC.modal(PDC.t('gui.menu.reset', null, 'Reset project state'), body, [
     { label: PDC.t('common.cancel', null, 'Cancel') },
     {
-      label: 'Preview (Dry Run)',
+      label: PDC.t('gui.reset.preview_dry_run', null, 'Preview (Dry Run)'),
       onclick: () => {
         PDC.api('/api/project/reset', { ...options(), dry_run: true }).then((j) => show(j, true));
         return false;
       },
     },
     {
-      label: PDC.t('settings.reset.confirm_ok', null, 'Reset State'), danger: true,
+      label: PDC.t('gui.reset.confirm_ok', null, 'Reset it'), danger: true,
       onclick: () => {
-        if (!confirm.checked) { PDC.toast('Tick the confirmation first.', true); return false; }
+        if (!confirm.checked) { PDC.toast(PDC.t('gui.reset.tick_confirm', null, 'Tick the confirmation first.'), true); return false; }
         PDC.api('/api/project/reset', options()).then((j) => {
           show(j, false);
-          if (j.ok) { PDC.toast(j.summary || 'Project state reset.'); refreshState(); }
+          if (j.ok) { PDC.toast(j.summary || PDC.t('gui.reset.done', null, 'Project state reset.')); refreshState(); }
         });
         return false;
       },
@@ -537,9 +541,12 @@ function promptDialog(title, initial, okLabel, placeholder, opts) {
     resolve(out);
     return true;
   };
+  const noPersona = !!opts.noPersona;
+  const cancelText = noPersona ? PDC.t('common.cancel', null, 'Cancel') : PDC.personaLabel('cancel', 'Cancel');
+  const okText = noPersona ? semLabel : PDC.picardText(semLabel);
   const m = PDC.modal(title || 'Prompt', body, [
-    { label: PDC.personaLabel('cancel', 'Cancel'), title: PDC.picardTitle('Cancel') || null, onclick: () => { done = true; resolve(null); } },
-    { label: PDC.picardText(semLabel), title: PDC.picardTitle(semLabel), primary: true, stay: true, onclick: (close) => submit(close) }
+    { label: cancelText, title: noPersona ? null : (PDC.picardTitle('Cancel') || null), noPersona: noPersona, onclick: () => { done = true; resolve(null); } },
+    { label: okText, title: noPersona ? null : PDC.picardTitle(semLabel), primary: true, noPersona: noPersona, stay: true, onclick: (close) => submit(close) }
   ], { narrow: !isMulti, wide: isMulti, onClose: () => { if (!done) resolve(null); } });
   inp.addEventListener('keydown', (e) => {
     if (isMulti) {
@@ -735,7 +742,8 @@ function calibrateProfile(name) {
   const okLabel = cal.is_image_model
     ? PDC.t('gui.cal.probe_image', null, 'Probe image')
     : 'Run it';
-  PDC.confirm(promptMsg, okLabel).then((ok) => {
+  const confirmOpts = cal.is_image_model ? { noPersona: true } : undefined;
+  PDC.confirm(promptMsg, okLabel, confirmOpts).then((ok) => {
     if (!ok) return;
     PDC.api('/api/models/calibrate', { profile: name, mode: 'quick' }).then((j) => {
       if (!j.ok) { PDC.toast(j.detail || 'could not start the calibration', true); return; }

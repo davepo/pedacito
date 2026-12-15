@@ -1749,6 +1749,7 @@ function editQueuedPrompt(item) {
     {
       multiline: true,
       preserveWhitespace: true,
+      noPersona: true,
       note: note,
       validate: (nextVal) => {
         if (!String(nextVal || '').trim()) {
@@ -1800,6 +1801,7 @@ function PromptQueueDrawer() {
       ${queue.map((q, i) => html`
         <div key=${q.id || i} class="queue-item">
           <span class="queue-mode">${q.mode || 'task'}</span>
+          ${((q.options && q.options.plan_only) || q.plan_only) ? html`<span class="tag warn queue-plan-only" title=${PDC.t('gui.queue.plan_only_title', null, 'plan only \u2014 writes the checklist, changes no files')}>${PDC.t('gui.queue.plan_only', null, 'plan only')}</span>` : null}
           <span class="queue-text" title=${q.text}>${q.text}</span>
           ${(q.attachments && q.attachments.length) ? html`<span class="muted small-text">\uD83D\uDCCE ${q.attachments.length}</span>` : null}
           <button class="ghost small" title=${PDC.t('gui.queue.edit', null, 'Edit')} onClick=${() => editQueuedPrompt(q)}>${PDC.t('gui.queue.edit', null, 'Edit')}</button>

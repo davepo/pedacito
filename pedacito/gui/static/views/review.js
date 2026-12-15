@@ -1301,14 +1301,17 @@ function openCheckpointsDialog() {
           ? 'Base: parent \u21C4' : 'Base: workspace \u21C4',
         title: 'toggle the diff base',
         onclick: () => { against = against === 'parent' ? 'workspace' : 'parent'; diff = null; loadDiff(); } }),
-      h('button', { class: 'small danger', text: '\u21BA Restore Entire Workspace',
+      h('button', { class: 'small danger', text: '\u21BA ' + PDC.t('gui.cp.restore_all', null, 'Restore Entire Workspace'),
         onclick: () => {
-          const extNote = extPending.length
-            ? ('\n\nAlso reverts ' + extPending.length + ' pending external file write(s).')
-            : '';
-          PDC.confirm('Restore the whole workspace to ' + cp.id + '?\n\n'
+          let msg = PDC.t('gui.cp.restore_all_confirm', { id: cp.id },
+            'Restore the whole workspace to ' + cp.id + '?\n\n'
             + 'Dirty changes are saved in a safety checkpoint first. Files '
-            + 'created after that checkpoint are removed.' + extNote, 'Restore', true)
+            + 'created after that checkpoint are removed.');
+          if (extPending.length) {
+            msg += '\n\n' + PDC.t('gui.cp.restore_all_ext', { n: extPending.length },
+              'Also reverts ' + extPending.length + ' pending external file write(s).');
+          }
+          PDC.confirm(msg, PDC.t('common.restore', null, 'Restore'), true)
             .then((ok) => { if (ok) restoreCheckpoint(cp.id, null).then(loadDiff); });
         } }),
       h('button', { class: 'small primary', text: '\u2442 Branch Prompt From Here',
@@ -1355,11 +1358,12 @@ function openCheckpointsDialog() {
       row.appendChild(h('span', { class: 'cp-path mono ellip', text: f.path }));
       row.appendChild(h('span', { class: 'muted small-text',
         text: '+' + (f.added || 0) + ' / -' + (f.removed || 0) }));
-      row.appendChild(h('button', { class: 'small', text: 'Restore Selected File',
+      row.appendChild(h('button', { class: 'small', text: PDC.t('gui.cp.restore_selected', null, 'Restore Selected File'),
         onclick: (e) => {
           e.stopPropagation();
-          PDC.confirm('Restore only \u201c' + f.path + '\u201d from ' + cp.id + '?',
-            'Restore file', true).then((ok) => {
+          PDC.confirm(PDC.t('gui.cp.restore_selected_confirm', { path: f.path, id: cp.id },
+              'Restore only \u201c' + f.path + '\u201d from ' + cp.id + '?'),
+            PDC.t('gui.cp.restore_file', null, 'Restore file'), true).then((ok) => {
               if (ok) restoreCheckpoint(cp.id, [f.path]).then(loadDiff);
             });
         } }));
@@ -1376,8 +1380,8 @@ function openCheckpointsDialog() {
       || (S.cp.items.length ? S.cp.items[S.cp.items.length - 1].id : '');
     loadDiff();
   });
-  cpModal = PDC.modal('Checkpoints / Undo', body,
-    [{ label: 'Close' }], { wide: true });
+  cpModal = PDC.modal(PDC.t('gui.cp.title', null, 'Checkpoints / Undo'), body,
+    [{ label: PDC.t('common.close', null, 'Close') }], { wide: true });
 }
 
 

@@ -456,6 +456,13 @@ function loadSnapshot() {
 function connect(seq) {
   installTabEpochApiGuard();
   installSseHealthListeners();
+  // Pop-out windows poll on demand instead of holding a persistent EventSource.
+  // Chromium allows only 6 HTTP/1.1 connections per origin; six popouts each
+  // holding an SSE stream starved the main GUI's fetch/Exit requests.
+  if (S.ui && S.ui.popout) {
+    if (RT.es) { try { RT.es.close(); } catch (e) {} RT.es = null; }
+    return;
+  }
   if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = 0; }
   const epoch = RT.sessionEpoch;
   const sid = S.activeSessionId;
@@ -839,6 +846,13 @@ function loadFiles(force) {
     S.ws.sig = j.sig || '';
     S.ws.truncated = !!j.truncated;
     emit();
+    if (force) {
+      // Explicit Files Refresh (?refresh=1) must also revalidate the preview
+      // page list and state so a newly created index.html enables Preview
+      // without reopening the project.
+      loadPreview(true);
+      refreshState();
+    }
   }, () => {
     if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     S.ws.loading = false; emit();
