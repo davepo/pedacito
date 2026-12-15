@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 from functools import partial
-from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler
 from pathlib import Path
 
 import pytest
@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 from pedacito import gitops, notify  # noqa: E402
 from pedacito.config import Config  # noqa: E402
+from pedacito.local_server import LocalHTTPServer  # noqa: E402
 from pedacito.gui import core, jobs  # noqa: E402
 from test_gui import gui  # noqa: F401,E402
 
@@ -396,7 +397,7 @@ class _WebhookHandler(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def webhook_server():
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _WebhookHandler)
+    srv = LocalHTTPServer(("127.0.0.1", 0), _WebhookHandler)
     srv.received = []  # type: ignore[attr-defined]
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()

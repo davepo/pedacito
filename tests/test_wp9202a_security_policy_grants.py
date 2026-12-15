@@ -14,7 +14,7 @@ import queue
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
@@ -37,6 +37,7 @@ from pedacito import (  # noqa: E402
 )
 from pedacito.config import Config  # noqa: E402
 from pedacito.gui import core, jobs, server, settings_api  # noqa: E402
+from pedacito.local_server import LocalHTTPServer  # noqa: E402
 from pedacito.llm.errors import RateLimitPausedError  # noqa: E402
 from pedacito.tools import execution as exec_tools  # noqa: E402
 from pedacito.tui import TuiSession  # noqa: E402
@@ -963,7 +964,7 @@ def test_cli_plaintext_stdout_redacts_secret_canary_matching_logs(
             self.end_headers()
             self.wfile.write(body)
 
-    srv = HTTPServer(("127.0.0.1", 0), _Handler)
+    srv = LocalHTTPServer(("127.0.0.1", 0), _Handler)
     srv_t = threading.Thread(target=srv.serve_forever, daemon=True)
     srv_t.start()
     base_url = f"http://127.0.0.1:{srv.server_address[1]}/v1"

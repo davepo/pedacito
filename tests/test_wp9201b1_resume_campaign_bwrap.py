@@ -40,7 +40,8 @@ def _repo(root: Path) -> Path:
 
 def _branch_exists(root: Path, branch: str) -> bool:
     out = subprocess.run(["git", "branch", "--list", branch], cwd=root,
-                         capture_output=True, text=True, check=True).stdout
+                         capture_output=True, text=True, encoding="utf-8",
+                         check=True).stdout
     return bool(out.strip())
 
 
@@ -350,7 +351,8 @@ def test_cli_serve_survives_exit_under_bwrap_and_stops_cleanly(tmp_path):
     env = dict(os.environ)
     env["PEDACITO_CHECK_FOR_UPDATES"] = "false"
     proc = subprocess.run(argv, cwd=str(tmp_path), env=env,
-                          capture_output=True, text=True, timeout=30)
+                          capture_output=True, text=True, encoding="utf-8",
+                          timeout=30)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert "clibg [running]" in proc.stdout
     rec = next(r for r in processes.list_procs(root) if r["name"] == "clibg")

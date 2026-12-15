@@ -447,11 +447,13 @@ with billing.use_ledger(ledger, cfg):
         env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
         p1 = subprocess.Popen(
             [sys.executable, "-c", worker_code, srv.openai_base_url, str(ledger_path), "w1"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8", env=env,
         )
         p2 = subprocess.Popen(
             [sys.executable, "-c", worker_code, srv.openai_base_url, str(ledger_path), "w2"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8", env=env,
         )
         out1, err1 = p1.communicate(timeout=15)
         out2, err2 = p2.communicate(timeout=15)
@@ -498,7 +500,8 @@ with billing.use_ledger(ledger, cfg):
         env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
         proc = subprocess.Popen(
             [sys.executable, "-c", child_code, srv.openai_base_url, str(ledger_path)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8", env=env,
         )
         # Wait until the wire request has arrived at the server
         deadline = time.monotonic() + 10.0

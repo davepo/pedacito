@@ -19,7 +19,7 @@ import sys
 import termios
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
@@ -34,6 +34,7 @@ from pedacito import checkpoints as checkpoints_mod  # noqa: E402
 from pedacito import loop  # noqa: E402
 from pedacito import session_store  # noqa: E402
 from pedacito.config import Config  # noqa: E402
+from pedacito.local_server import LocalHTTPServer  # noqa: E402
 from pedacito.tui import TuiSession, _display_width  # noqa: E402
 from pedacito.tui.common import _wrap_ansi_text  # noqa: E402
 
@@ -543,7 +544,7 @@ def test_real_pty_ctrl_c_cancels_blocking_local_call_and_restores_echo(tmp_path)
             self.send_response(200)
             self.end_headers()
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LocalHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     port = server.server_address[1]
     server_thread = threading.Thread(

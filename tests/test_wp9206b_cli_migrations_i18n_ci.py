@@ -223,7 +223,7 @@ def test_migration_intermediate_dirs_are_restricted_0o700(tmp_path):
 
 def _git(root: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=str(root), check=True,
-                   capture_output=True, text=True)
+                   capture_output=True, text=True, encoding="utf-8")
 
 
 def test_pr_dry_run_json_emits_valid_json(tmp_path):

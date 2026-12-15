@@ -88,7 +88,8 @@ def _cli(repo: Path, env: dict[str, str], *args: str,
          timeout: int = 90) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-m", "pedacito", *args],
-        cwd=repo, env=env, capture_output=True, text=True, timeout=timeout)
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8",
+        timeout=timeout)
 
 
 # --------------------------------------------------------------- required (a)

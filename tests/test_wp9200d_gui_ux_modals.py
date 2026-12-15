@@ -10,7 +10,7 @@ import socket
 import subprocess
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
@@ -24,6 +24,7 @@ from pedacito import domcheck  # noqa: E402
 from pedacito.gui import jobs as gui_jobs  # noqa: E402
 from pedacito.gui import server as gui_server  # noqa: E402
 from pedacito.gui import settings_api  # noqa: E402
+from pedacito.local_server import LocalHTTPServer  # noqa: E402
 
 # ruff: noqa: F811
 from test_gui import gui as _shared_gui  # noqa: F401, E402
@@ -216,7 +217,7 @@ def test_discovery_per_url_timeout_and_embed_filter(gui):
         def log_message(self, *args):
             return
 
-    srv = HTTPServer(("127.0.0.1", 0), _Handler)
+    srv = LocalHTTPServer(("127.0.0.1", 0), _Handler)
     t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
     t_srv.start()
 
@@ -289,6 +290,7 @@ def test_desktop_bridge_without_qapplication_no_sigabrt():
         cwd=str(ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
