@@ -84,7 +84,8 @@ def _trace_runs(q, body=None):
         limit = 30
     runs = trace_store.list_trace_runs(
         Path(root), session_id="" if all_runs else scoped, limit=limit)
-    return 200, {"ok": True, "runs": runs}
+    diag = trace_store.scan_event_log_diagnostics(Path(root))
+    return 200, {"ok": True, "runs": runs, **diag}
 
 _LATEST_RUN_ALIASES = ("", "last", "latest")
 
@@ -169,13 +170,24 @@ def _trace(q, body=None):
         started_val = run_started
     # Top-level aliases of the run's identity, so a consumer reading the
     # envelope does not see an empty trace. `trace` stays nested and unchanged.
+    malformed = int(payload.get("malformed_count",
+                                payload.get("malformed_records", 0)) or 0)
+    truncated = int(payload.get("truncated_count",
+                                payload.get("truncated_records", 0)) or 0)
+    incomplete = bool(payload.get("incomplete") or malformed or truncated)
     return 200, {"ok": True,
                  "run": run_val,
                  "model": model_val,
                  "provider": provider_val,
                  "started_at": started_val,
                  "trace": payload,
-                 "debug_report_ready": True}
+                 "debug_report_ready": True,
+                 "malformed_records": malformed,
+                 "malformed_count": malformed,
+                 "truncated_records": truncated,
+                 "truncated_count": truncated,
+                 "total_lines": int(payload.get("total_lines", 0) or 0),
+                 "incomplete": incomplete}
 
 def _security_cfg():
     """The live config (global fallback when no project is open)."""

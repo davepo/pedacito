@@ -461,6 +461,61 @@ def _completed_plan_titles(markdown: str) -> set[str]:
             for m in _COMPLETED_PLAN_ITEM.finditer(markdown or "")}
 
 
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _last_fenced_code_block(text: str) -> str | None:
+    """Extract the last CommonMark fenced code block from `text`, preserving
+    its literal content/whitespace.
+
+    Line-based scanner (replaces the old ``re.findall`` regex, W067):
+    * a fence opens with >=3 backticks or tildes (up to 3 leading spaces);
+      backtick info strings may not themselves contain a backtick;
+    * it closes only on the SAME fence character with AT LEAST the opening
+      length and no info string, so a 4-backtick block can contain literal
+      3-backtick blocks and ~~~ fences work too;
+    * an unclosed final fence runs to end of document, as in CommonMark.
+    Returns the last block's content exactly (including its trailing newline
+    when the closing fence was present), or None when there is no fence."""
+    lines = str(text or "").splitlines(keepends=True)
+    blocks: list[tuple[int, int]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        raw = lines[i]
+        line = raw.rstrip("\r\n")
+        m = _FENCE_OPEN_RE.match(line)
+        if not m:
+            i += 1
+            continue
+        fence = m.group(1)
+        info = m.group(2)
+        marker = fence[0]
+        if marker == "`" and "`" in info:
+            i += 1
+            continue
+        close_re = re.compile(
+            rf"^ {{0,3}}{re.escape(marker)}{{{len(fence)},}}[ \t]*$")
+        start_content = i + 1
+        j = start_content
+        while j < n:
+            cand = lines[j].rstrip("\r\n")
+            if close_re.match(cand):
+                blocks.append((start_content, j))
+                i = j + 1
+                break
+            j += 1
+        else:
+            # Unclosed fence: CommonMark treats the rest of the document as
+            # code content.
+            blocks.append((start_content, n))
+            i = n
+    if not blocks:
+        return None
+    first, end = blocks[-1]
+    return "".join(lines[first:end])
+
+
 class CommandsMixin:
     """Slash-command handlers and task runners."""
 
@@ -6013,11 +6068,8 @@ class CommandsMixin:
             self._append("copy: no assistant reply to copy yet.", "system")
             return
         if arg.strip().lower() in ("code", "block", "--code"):
-            blocks = re.findall(r"```[^\n]*\n(.*?)```", text, re.DOTALL)
-            if blocks:
-                text = blocks[-1]
-            else:
-                text = text.strip()
+            block = _last_fenced_code_block(text)
+            text = block if block is not None else text.strip()
         try:
             ok, where = self._copy_to_clipboard(text)
         except Exception as exc:

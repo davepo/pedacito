@@ -2213,6 +2213,99 @@ function RunPreflightCard() {
     </div>`;
 }
 
+// W050: mobile soft-keyboard / rotation viewport handling. `window.visualViewport`
+// reports the visible viewport above the software keyboard (and its offset when
+// the browser pans); expose the keyboard inset as a CSS variable so the composer
+// and Send/Stop controls stay reachable and the composer is scrolled into view.
+const KEYBOARD_INSET_STYLE_ID = 'pvKeyboardInsetStyle';
+
+function ensureKeyboardInsetStyle() {
+  if (typeof document === 'undefined' || document.getElementById(KEYBOARD_INSET_STYLE_ID)) return;
+  const st = document.createElement('style');
+  st.id = KEYBOARD_INSET_STYLE_ID;
+  st.textContent = `
+    body.keyboard-open { height: var(--layout-viewport-height, 100vh); }
+    body.keyboard-open #composer {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: var(--keyboard-inset, 0px);
+      z-index: 40;
+      max-height: calc(var(--vvh, 100dvh) - 8px);
+      padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px));
+      flex: none;
+      overflow-y: auto;
+    }
+    @media (max-width: 980px) {
+      #composer { padding-bottom: calc(8px + var(--keyboard-inset, 0px) + env(safe-area-inset-bottom, 0px)); }
+      body.keyboard-open #composer { padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px)); }
+      body.keyboard-open #messages { min-height: 0; }
+    }`;
+  document.head.appendChild(st);
+}
+
+function syncKeyboardInset() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const root = document.documentElement;
+  const layoutHeight = Math.max(0, Number(window.innerHeight) || Number(root.clientHeight) || 0);
+  const vvHeight = Math.max(0, Number(vv.height) || 0);
+  const offsetTop = Math.max(0, Number(vv.offsetTop) || 0);
+  const inset = Math.max(0, Math.round(layoutHeight - vvHeight - offsetTop));
+  root.style.setProperty('--layout-viewport-height', Math.round(layoutHeight) + 'px');
+  root.style.setProperty('--vvh', Math.round(vvHeight) + 'px');
+  root.style.setProperty('--keyboard-inset', inset + 'px');
+  root.style.setProperty('--visual-viewport-top', Math.round(offsetTop) + 'px');
+  const keyboardOpen = inset > 1;
+  if (document.body) document.body.classList.toggle('keyboard-open', keyboardOpen);
+  const composer = document.getElementById('composer');
+  if (composer) {
+    composer.dataset.keyboardInset = String(inset);
+    if (keyboardOpen) {
+      const reveal = () => {
+        const target = document.getElementById('sendBtn') || composer;
+        if (target && typeof target.scrollIntoView === 'function') {
+          try { target.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) {}
+        }
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(reveal);
+      else reveal();
+    }
+  }
+}
+
+function installKeyboardInsetHandlers() {
+  if (typeof window === 'undefined') return () => {};
+  ensureKeyboardInsetStyle();
+  syncKeyboardInset();
+  const vv = window.visualViewport;
+  const onViewport = () => syncKeyboardInset();
+  if (vv) {
+    vv.addEventListener('resize', onViewport);
+    vv.addEventListener('scroll', onViewport);
+  }
+  window.addEventListener('resize', onViewport);
+  window.addEventListener('orientationchange', onViewport);
+  const onFocusIn = () => {
+    if (vv) syncKeyboardInset();
+  };
+  document.addEventListener('focusin', onFocusIn);
+  return () => {
+    if (vv) {
+      vv.removeEventListener('resize', onViewport);
+      vv.removeEventListener('scroll', onViewport);
+    }
+    window.removeEventListener('resize', onViewport);
+    window.removeEventListener('orientationchange', onViewport);
+    document.removeEventListener('focusin', onFocusIn);
+    document.documentElement.style.removeProperty('--keyboard-inset');
+    if (document.body) document.body.classList.remove('keyboard-open');
+    const composer = document.getElementById('composer');
+    if (composer) delete composer.dataset.keyboardInset;
+  };
+}
+
 function Composer() {
   const s = S.status, j = job(), m = MODES[S.mode] || MODES['auto-route'];
   const taRef = useRef(null);
@@ -2221,6 +2314,7 @@ function Composer() {
   const histRef = useRef({ index: -1, savedDraft: '' });
   const [menuOpen, setMenuOpen] = useState(false);
   const forceStopReady = useForceStopReady(j);
+  useEffect(() => installKeyboardInsetHandlers(), []);
   useEffect(() => {
     loadSlashCommands(true);
   }, [s.root]);

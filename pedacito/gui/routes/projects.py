@@ -499,7 +499,7 @@ def _project_prune(q, body):
 
 def _pending_ext_backups(root: Path) -> list[dict]:
     try:
-        from .. import external_backups
+        from pedacito import external_backups
         return list(external_backups.list_pending_external_writes(root) or [])
     except Exception:
         return []

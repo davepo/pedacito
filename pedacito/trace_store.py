@@ -87,6 +87,12 @@ class ExecutionTrace:
     spans: tuple[TraceSpan, ...]
     # Semantic-routing telemetry of the run ({} when no router ran).
     routing: dict[str, Any] = field(default_factory=dict)
+    # W088: JSONL completeness diagnostics for the selected run log. Malformed
+    # or mid-write-truncated records are never silently dropped from view.
+    malformed_records: int = 0
+    truncated_records: int = 0
+    total_lines: int = 0
+    incomplete: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -177,25 +183,135 @@ _EXCLUDED_PAYLOAD = {"seq", "t", "kind", "category", "session_id"}
 # readers
 # ---------------------------------------------------------------------------
 
-def _read_events(path: Path) -> list[dict]:
-    out: list[dict] = []
+class EventReadResult(list):
+    """List of valid event dicts with W088 JSONL completeness metadata.
+
+    Behaves exactly like a list for existing callers, while `malformed_records`
+    counts every unparseable/non-object JSONL line and `truncated_records`
+    counts the mid-write rotation tail (a bad final non-empty line)."""
+
+    def __init__(self, events=(), *, malformed_records: int = 0,
+                 truncated_records: int = 0, total_lines: int = 0) -> None:
+        super().__init__(events)
+        self.malformed_records = int(malformed_records)
+        self.truncated_records = int(truncated_records)
+        self.total_lines = int(total_lines)
+
+    @property
+    def malformed_count(self) -> int:
+        return self.malformed_records
+
+    @property
+    def truncated_count(self) -> int:
+        return self.truncated_records
+
+    @property
+    def incomplete(self) -> bool:
+        return bool(self.malformed_records or self.truncated_records)
+
+    def diagnostics(self) -> dict[str, Any]:
+        return {
+            "malformed_records": self.malformed_records,
+            "truncated_records": self.truncated_records,
+            "malformed_count": self.malformed_records,
+            "truncated_count": self.truncated_records,
+            "total_lines": self.total_lines,
+            "incomplete": self.incomplete,
+        }
+
+
+def _read_events(path: Path) -> EventReadResult:
+    """Read valid JSON-object records from one JSONL event file, keeping the
+    malformed/truncated counts instead of silently discarding bad lines.
+
+    A bad final non-empty line is classified as a `truncated_records` tail
+    (mid-write rotation) as well as malformed; bad lines followed by more
+    content are mid-file corruption (`malformed_records` only)."""
+    out = EventReadResult()
+    malformed = 0
+    truncated = 0
+    examined = 0
+    pending_bad = False
+    pending_truncatable = False
+    had_more = False
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            for idx, line in enumerate(fh):
-                if idx >= _MAX_EVENTS_PER_FILE:
-                    break
+            for line in fh:
                 if not line.strip():
                     continue
+                if examined >= _MAX_EVENTS_PER_FILE:
+                    had_more = True
+                    break
+                examined += 1
+                if pending_bad:
+                    malformed += 1
+                    pending_bad = False
+                    pending_truncatable = False
                 try:
                     rec = json.loads(line)
                 except ValueError:
-                    # Tolerate incomplete final record on mid-write rotation (W088).
+                    pending_bad = True
+                    pending_truncatable = True
                     continue
                 if isinstance(rec, dict):
                     out.append(rec)
+                else:
+                    pending_bad = True
+                    pending_truncatable = False
     except OSError:
-        return out
-    return out
+        pass
+    if pending_bad:
+        malformed += 1
+        if not had_more and pending_truncatable:
+            truncated += 1
+    result = EventReadResult(
+        out, malformed_records=malformed, truncated_records=truncated,
+        total_lines=examined)
+    return result
+
+
+def _diagnose_run_file(root: Path, run_key: str,
+                       requested_run: str) -> EventReadResult:
+    """Find the event file backing a trace run and return its read diagnostics.
+
+    Bounded/read-only and path-contained exactly like `list_trace_runs`. When
+    the requested run is `last`/latest and no valid events exist (for example
+    the only record is a truncated tail), the newest event file still supplies
+    its incomplete-data counts instead of looking clean."""
+    empty = EventReadResult()
+    try:
+        directory = security.resolve_safe_path(
+            root, f".pedacito/{events_mod.EVENT_DIR}")
+    except (security.SecurityError, OSError, ValueError):
+        return empty
+    if not directory.is_dir():
+        return empty
+    try:
+        files = sorted(directory.glob("*.jsonl"),
+                       key=lambda p: p.name, reverse=True)
+    except OSError:
+        return empty
+    wanted = str(requested_run or "last").strip() or "last"
+    latest = wanted.lower() in ("last", "latest", "")
+    first_diag: EventReadResult | None = None
+    first_valid_diag: EventReadResult | None = None
+    for path in files[:_MAX_EVENT_FILES]:
+        rel = f".pedacito/{events_mod.EVENT_DIR}/{path.name}"
+        try:
+            safe = security.resolve_safe_path(root, rel)
+        except (security.SecurityError, OSError, ValueError):
+            continue
+        diag = _read_events(safe)
+        if first_diag is None:
+            first_diag = diag
+        if diag and first_valid_diag is None:
+            first_valid_diag = diag
+        keys = [str(ev.get("session_id") or safe.stem) for ev in diag]
+        if run_key and (run_key in keys or safe.stem == run_key):
+            return diag
+    if latest:
+        return first_valid_diag or first_diag or empty
+    return empty
 
 
 def _file_started_at(path: Path) -> float:
@@ -606,6 +722,7 @@ def build_execution_trace(root: Path, *, session_id: str = "",
     root = Path(root).expanduser()
     events, run_key, started_at = autopsy_mod.timeline_events(root, run_id)
     result = autopsy_mod.autopsy(root, run_id)
+    diag = _diagnose_run_file(root, str(run_key or ""), str(run_id or "last"))
 
     sess = str(session_id or "")
     run_sess = str(run_key or "")
@@ -641,6 +758,10 @@ def build_execution_trace(root: Path, *, session_id: str = "",
             schema_actions=meta["schema_actions"] if meta else (),
             spans=(),
             routing=routing,
+            malformed_records=diag.malformed_records,
+            truncated_records=diag.truncated_records,
+            total_lines=diag.total_lines,
+            incomplete=diag.incomplete,
         )
 
     spans = _filter_spans(_build_spans(events, result, run_key, meta, routing),
@@ -662,6 +783,10 @@ def build_execution_trace(root: Path, *, session_id: str = "",
         schema_actions=meta["schema_actions"] if meta else (),
         spans=tuple(spans),
         routing=routing,
+        malformed_records=diag.malformed_records,
+        truncated_records=diag.truncated_records,
+        total_lines=diag.total_lines,
+        incomplete=diag.incomplete,
     )
 
 
@@ -734,12 +859,53 @@ def list_trace_runs(root: Path, *, session_id: str = "",
                 "model": model,
                 "provider": provider,
                 "autopsy_category": _redact(_run_category(group))[:60],
+                "malformed_records": evs.malformed_records,
+                "truncated_records": evs.truncated_records,
+                "malformed_count": evs.malformed_records,
+                "truncated_count": evs.truncated_records,
+                "total_lines": evs.total_lines,
+                "incomplete": bool(evs.incomplete),
             })
             if len(runs) >= limit:
                 break
         if len(runs) >= limit:
             break
     return runs
+
+
+def scan_event_log_diagnostics(root: Path, limit: int = 30) -> dict[str, Any]:
+    """Aggregate W088 JSONL diagnostics across the event files `list_trace_runs`
+    would inspect (bounded, read-only, path-contained)."""
+    root = Path(root).expanduser()
+    malformed = truncated = total_lines = 0
+    try:
+        directory = security.resolve_safe_path(
+            root, f".pedacito/{events_mod.EVENT_DIR}")
+        if not directory.is_dir():
+            return {"malformed_records": 0, "malformed_count": 0,
+                    "truncated_records": 0, "truncated_count": 0,
+                    "total_lines": 0, "incomplete": False}
+        files = sorted(directory.glob("*.jsonl"),
+                       key=lambda p: p.name, reverse=True)[:_MAX_EVENT_FILES]
+    except (security.SecurityError, OSError, ValueError):
+        return {"malformed_records": 0, "malformed_count": 0,
+                "truncated_records": 0, "truncated_count": 0,
+                "total_lines": 0, "incomplete": False}
+    for path in files:
+        rel = f".pedacito/{events_mod.EVENT_DIR}/{path.name}"
+        try:
+            safe = security.resolve_safe_path(root, rel)
+        except (security.SecurityError, OSError, ValueError):
+            continue
+        diag = _read_events(safe)
+        malformed += diag.malformed_records
+        truncated += diag.truncated_records
+        total_lines += diag.total_lines
+    return {
+        "malformed_records": malformed, "malformed_count": malformed,
+        "truncated_records": truncated, "truncated_count": truncated,
+        "total_lines": total_lines, "incomplete": bool(malformed or truncated),
+    }
 
 
 def _span_to_dict(span: TraceSpan) -> dict[str, Any]:
@@ -780,4 +946,12 @@ def trace_to_dict(trace: ExecutionTrace) -> dict[str, Any]:
         "schema_actions": list(trace.schema_actions),
         "routing": dict(trace.routing),
         "spans": [_span_to_dict(s) for s in trace.spans],
+        "malformed_records": int(getattr(trace, "malformed_records", 0) or 0),
+        "truncated_records": int(getattr(trace, "truncated_records", 0) or 0),
+        "malformed_count": int(getattr(trace, "malformed_records", 0) or 0),
+        "truncated_count": int(getattr(trace, "truncated_records", 0) or 0),
+        "total_lines": int(getattr(trace, "total_lines", 0) or 0),
+        "incomplete": bool(getattr(trace, "incomplete", False)
+                           or getattr(trace, "malformed_records", 0)
+                           or getattr(trace, "truncated_records", 0)),
     }

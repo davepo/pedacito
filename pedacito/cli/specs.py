@@ -781,9 +781,10 @@ COMMAND_SPECS = [
                  "default HEAD)"),
         arg(("--max-tasks",), type=int, default=None,
             help="stop after attempting this many tasks"),
-        arg(("--max-minutes",), type=int, default=None,
+        arg(("--max-minutes",), type=float, default=None,
             help="stop before starting a task once this many "
-                 "minutes have elapsed (0 = no limit, the default)"),
+                 "minutes have elapsed (fractional floats like 0.5 "
+                 "are accepted; 0 = no limit, the default)"),
         arg(("--keep-going",), action="store_true",
             help="continue past failed tasks instead of stopping"),
         arg(("--auto-install",), dest="auto_install", action="store_true",

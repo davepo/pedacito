@@ -47,26 +47,70 @@ def _mk(rel: str, qualname: str, start: int, end: int, sig: str,
 
 
 def _tabular(rel: str, text: str, delim: str) -> list[Chunk]:
-    """CSV/TSV: one chunk summarising column names, row count, and two sample
-    rows, so the model can see the shape without reading the whole table."""
+    """CSV/TSV: parse the FULL file as RFC-4180 logical records with
+    ``csv.reader`` and report true column/data-row counts plus samples.
+
+    Physical line splitting (and the old 50-line slice) mis-counted quoted
+    cells containing embedded newlines and could cut a record in half. Returns
+    one chunk summarising the whole table's shape."""
     lines = split_lines(text)
     if not lines:
         return []
+    header: list[str] | None = None
+    samples: list[list[str]] = []
+    last_row: list[str] | None = None
+    row_count = 0
+    parse_failed = False
     try:
-        reader = csv.reader(io.StringIO("\n".join(lines[:50])), delimiter=delim)
-        rows = list(reader)
+        # Feed the whole document to csv.reader: quoted cells may span any
+        # number of physical lines, and every record must be consumed so the
+        # row count is exact (not a clipped prefix).
+        reader = csv.reader(io.StringIO(text), delimiter=delim)
+        for row in reader:
+            if header is None:
+                header = row
+                continue
+            row_count += 1
+            if len(samples) < 2:
+                samples.append(row)
+            last_row = row
     except csv.Error:
-        rows = [lines[0].split(delim)]
-    header = rows[0] if rows else []
+        parse_failed = True
+    if parse_failed or header is None:
+        # Tolerant fallback for genuinely malformed delimited text: never
+        # throw away the whole reference file, but still avoid crashing.
+        header = [c.strip() for c in lines[0].split(delim)]
+        row_count = max(0, len(lines) - 1)
+        samples = [[c.strip() for c in ln.split(delim)]
+                   for ln in lines[1:3]]
+        last_row = ([c.strip() for c in lines[-1].split(delim)]
+                    if len(lines) > 1 else None)
+
+    def _render_row(row: list[str]) -> str:
+        # Collapse embedded newlines only for the one-line map/docline; quoted
+        # commas and cell contents stay intact.
+        return delim.join(" ".join(str(cell).split()) for cell in row)
+
     ncols = len(header)
-    sig = f"table: {ncols} columns x {len(lines) - 1} data rows"
+    sig = f"table: {ncols} columns x {row_count} data rows"
     doc = "columns: " + ", ".join(h.strip()[:40] for h in header[:25])
     if ncols > 25:
         doc += f", ... (+{ncols - 25})"
-    sample = " / ".join(l.strip() for l in lines[1:3])
+    sample = " / ".join(_render_row(r) for r in samples)
     if sample:
         doc += f" | sample: {sample[:200]}"
-    return [_mk(rel, "table", 1, len(lines), sig, doc, "\n".join(lines[:3]))]
+    if last_row is not None and row_count > len(samples):
+        last_text = _render_row(last_row)
+        if last_text and last_text not in sample:
+            doc += f" | last: {last_text[:160]}"
+    # Serialize the header + up to two logical sample records for the chunk's
+    # source excerpt (preserves embedded newlines inside quoted cells).
+    out = io.StringIO()
+    writer = csv.writer(out, delimiter=delim, lineterminator="\n")
+    writer.writerow(header)
+    for row in samples:
+        writer.writerow(row)
+    return [_mk(rel, "table", 1, len(lines), sig, doc, out.getvalue().rstrip("\n"))]
 
 
 def _structured(rel: str, text: str) -> list[Chunk]:

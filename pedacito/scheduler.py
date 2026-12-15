@@ -68,6 +68,7 @@ __all__ = [
     "record_occurrence",
     "occurrence_store_dir",
     "artifacts_dir",
+    "MISSED_POLICY",
 ]
 
 # 5-field cron bounds (minute, hour, day-of-month, month, day-of-week).
@@ -592,9 +593,13 @@ def run_task_guarded(cfg, root, task: str, *, max_cost_usd: float = 0.50,
 
     handle = None
     workdir = root
+    minutes = max(0.0, float(max_minutes or 0.0))
     budget = RunBudget(
-        deadline_monotonic=time.monotonic() + max(0.0, float(max_minutes)) * 60.0,
-        max_cost_usd=max(0.0, float(max_cost_usd)),
+        # W039: max_minutes=0 means "no time limit" consistently with
+        # default_runner (which passes --max-minutes 0 and no parent timeout).
+        deadline_monotonic=(time.monotonic() + minutes * 60.0
+                            if minutes > 0 else None),
+        max_cost_usd=max(0.0, float(max_cost_usd or 0.0)),
     )
     outcome: dict[str, Any] = {
         "ok": False, "event": "failed", "cost_usd": 0.0,
@@ -669,6 +674,49 @@ def _dispatch_occurrence(spec: ScheduleSpec, cfg, now: datetime,
     record_occurrence(spec.id, due, outcome or {})
 
 
+# W036: policy for due minutes skipped while the poller was paused/suspended.
+# Each omitted due minute is recorded durably as a structured `missed`
+# occurrence (never blindly replayed as a billable run); the backfill is
+# bounded to the most recent 24 hours per pause so a long host suspend cannot
+# flood the occurrence store.
+MISSED_POLICY = "record"
+_MAX_MISSED_BACKFILL_MINUTES = 24 * 60
+
+
+def _record_missed_due_occurrences(spec: ScheduleSpec, after_due: datetime,
+                                   before_due: datetime) -> int:
+    """Record every cron-matching minute in ``(after_due, before_due)`` that
+    was skipped across a poller pause as a durable `missed` occurrence.
+
+    Existing claims/outcomes are never overwritten (`claim_occurrence` is
+    atomic), and missed minutes are NOT dispatched late."""
+    if before_due <= after_due:
+        return 0
+    start = after_due + timedelta(minutes=1)
+    end = before_due - timedelta(minutes=1)
+    if start > end:
+        return 0
+    if (end - start).total_seconds() // 60 + 1 > _MAX_MISSED_BACKFILL_MINUTES:
+        start = end - timedelta(minutes=_MAX_MISSED_BACKFILL_MINUTES - 1)
+    missed = 0
+    cur = start
+    while cur <= end:
+        try:
+            matches = cron_matches(spec.cron, cur)
+        except ValueError:
+            break
+        if matches and claim_occurrence(spec.id, cur):
+            record_occurrence(spec.id, cur, {
+                "event": "missed", "ok": False, "cost_usd": 0.0,
+                "worktree": None, "patch": None,
+                "error": ("missed due minute while the scheduler poller was "
+                          "paused/suspended; not replayed (MISSED_POLICY=record)"),
+            })
+            missed += 1
+        cur += timedelta(minutes=1)
+    return missed
+
+
 def run_scheduler(cfg, *, runner=None, poll_seconds: float = 15.0,
                   stop: Callable[[], bool] | None = None,
                   _now: Callable[[], datetime] = datetime.now,
@@ -683,11 +731,24 @@ def run_scheduler(cfg, *, runner=None, poll_seconds: float = 15.0,
     deterministic tests.
     """
     dispatched = 0
+    missed = 0
+    last_due: datetime | None = None
     workers: list[threading.Thread] = []
     while not (stop is not None and stop()):
         now = _now()
         due = now.replace(second=0, microsecond=0)
-        for spec in load_schedules():
+        specs = load_schedules()
+        # W036: if the poller slept/suspended across one or more due minutes,
+        # durably record those skipped occurrences per MISSED_POLICY instead
+        # of silently forgetting them (no blind late replay).
+        if last_due is not None and due > last_due:
+            for spec in specs:
+                if spec.enabled:
+                    missed += _record_missed_due_occurrences(
+                        spec, last_due, due)
+        if last_due is None or due > last_due:
+            last_due = due
+        for spec in specs:
             if not spec.enabled:
                 continue
             if not cron_matches(spec.cron, now):
@@ -706,4 +767,7 @@ def run_scheduler(cfg, *, runner=None, poll_seconds: float = 15.0,
     # Let in-flight runs finish recording their outcomes before returning.
     for worker in workers:
         worker.join()
-    return {"ran": dispatched}
+    result = {"ran": dispatched}
+    if missed:
+        result["missed"] = missed
+    return result

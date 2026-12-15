@@ -394,41 +394,6 @@ def _checkpoints_list(q, body=None):
         "external_pending": ext_pending,
     }
 
-@get("/api/checkpoints/diff")
-def _checkpoints_diff(q, body=None):
-    """Unified diff for one checkpoint, against its parent or the live tree."""
-    root = _project_root()
-    if root is None:
-        return 400, {"ok": False, "detail": "No project is open."}
-    checkpoint_id = str(q.get("id", [""])[0] or "")
-    against = str(q.get("against", ["workspace"])[0] or "workspace").lower()
-    if not checkpoint_id:
-        return 400, {"ok": False, "detail": "An id is required."}
-    if against not in ("parent", "workspace"):
-        return 400, {"ok": False,
-                     "detail": "against must be 'parent' or 'workspace'."}
-    ext_pending = _pending_external_backups(root)
-    if checkpoint_id == "__external__":
-        return 200, {
-            "ok": True,
-            "checkpoint": "__external__",
-            "against": against,
-            "files": [],
-            "changed_files": [],
-            "diff": "",
-            "external_pending": ext_pending,
-        }
-    try:
-        out = checkpoints_mod.diff_checkpoint(root, checkpoint_id,
-                                              against=against)
-    except checkpoints_mod.CheckpointError as e:
-        return 404, {"ok": False, "detail": str(e)}
-    except OSError as e:
-        return 400, {"ok": False, "detail": str(e)}
-    out["ok"] = True
-    out["external_pending"] = ext_pending
-    return 200, out
-
 @post("/api/checkpoints/create")
 def _checkpoints_create(q, body):
     """Record a manual named checkpoint (the header's pin button)."""
