@@ -2043,6 +2043,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             pass
         self._install_cancelable_http(client)
         self._install_cancel_aware_chat(client)
+        # Clear a stale internal Stop flag from a previous interrupted probe
+        # before binding this run's token (the external token still controls
+        # cancellation if it is already set).
+        flag = getattr(client, "_cancel", None)
+        clear = getattr(flag, "clear", None)
+        if callable(clear):
+            try:
+                clear()
+            except Exception:
+                pass
         event = getattr(self, "_cancel_event", None)
         if event is None:
             try:
@@ -2171,14 +2181,37 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             return
         check = getattr(client, "check", None)
         warmup = getattr(client, "warmup", None)
+        worker_ev = self._worker_cancel_events.get(threading.get_ident())
+        run_ev = getattr(self, "_cancel_event", None)
+
+        def _was_cancelled() -> bool:
+            if self._worker_cancel_requested():
+                return True
+            for ev in (worker_ev, run_ev, getattr(self, "_cancel_event", None)):
+                try:
+                    if ev is not None and ev.is_set():
+                        return True
+                except Exception:
+                    continue
+            return False
+
         try:
+            if _was_cancelled():
+                raise llm_mod.CancelledError("Stopped by user.")
             if callable(check):
                 check(warn=False)
             if callable(warmup):
                 warmup()
         except llm_mod.LLMError as exc:
-            if self._worker_cancel_requested():
-                raise
+            if _was_cancelled():
+                # A Ctrl-C during model warmup/check is a cancellation, not
+                # a model warning for the next turn; clear the stale client
+                # Stop flag only when this run still owns the token (never
+                # clobber a newer run's cancellation token).
+                if getattr(self, "_cancel_event", None) is run_ev:
+                    self._reset_client_cancel_state()
+                raise llm_mod.CancelledError(
+                    str(exc) or "Stopped by user.") from exc
             self._append(f"model warning: {exc}", "error")
         except Exception:
             pass

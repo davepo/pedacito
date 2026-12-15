@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -44,13 +45,14 @@ from .. import i18n
 from . import registry as _registry
 
 
-def _rate_limit_banner(e) -> str:
+def _rate_limit_banner(e, cfg=None) -> str:
     """A clear, actionable rate-limit pause message with the true reset time.
 
     WP-9105 5C: surfaces (TUI/CLI) never replay the pending task after a
     ``RateLimitPausedError``; this banner tells the user when the provider
-    resets and what to do (enable auto-resume, or re-run once the cooldown
-    expires)."""
+    resets and what to do. When auto-resume is already enabled, never tell the
+    user to enable it: report the real reason the in-place wait could not run
+    (wall-clock budget/hard quota/retry cap) and the reset time."""
     provider = str(getattr(e, "provider", "") or "provider")
     try:
         reset_at = float(getattr(e, "reset_at", 0.0) or 0.0)
@@ -58,9 +60,102 @@ def _rate_limit_banner(e) -> str:
         reset_at = 0.0
     label = time.strftime("%H:%M:%S", time.localtime(reset_at)) if reset_at \
         else "unknown"
+    auto_resume = None
+    if cfg is not None:
+        auto_resume = bool(getattr(cfg, "auto_resume_rate_limits", False))
+    if auto_resume:
+        if bool(getattr(e, "hard_quota", False)):
+            return (f"Rate limited by {provider}: hard quota exhausted "
+                    f"(limits reset at {label}); auto-resume will not retry "
+                    "a hard quota. Top up or switch credentials/providers "
+                    "before retrying.")
+        return (f"Rate limited by {provider}: limits reset at {label}. "
+                "Auto-resume is already enabled (auto_resume_rate_limits = "
+                "true), but this cooldown exceeds the run's wall-clock "
+                "budget or hit the retry cap, so the task stopped here. "
+                "Re-run after the cooldown or raise --max-minutes / "
+                "max_task_seconds.")
     return (f"Rate limited by {provider}: limits reset at {label}. "
             "Enable auto-resume (auto_resume_rate_limits = true) to continue "
             "automatically, or re-run the task after the cooldown.")
+
+
+def _cli_bind_run_budget(args, cfg):
+    """Bind the CLI run's wall-clock RunBudget before the first model call.
+
+    R7V2-NEW-02: `pdc ask` and the planner call of `pdc auto -t` previously
+    ran without a RunBudget, so a long 429 could never be waited out in place
+    even when ``auto_resume_rate_limits = true`` and the deadline allowed it
+    (the coordinator only binds a budget once `run_loop` starts). Binding the
+    same budget here keeps budget deadlines and strict cost caps intact while
+    making ask/planner match `pdc auto`'s in-place resume behavior.
+    """
+    cmd = str(getattr(args, "cmd", "") or "")
+    if cmd not in ("ask", "auto"):
+        return None
+    try:
+        from .. import session_ctx
+        if session_ctx.current_run_budget(cfg) is not None:
+            return None
+        from ..loop import ensure_run_budget
+        max_minutes = 0
+        if cmd == "ask":
+            raw = getattr(args, "max_minutes", None)
+            if raw is not None:
+                val = float(raw)
+                cfg.max_task_seconds = (
+                    max(1, int(round(val * 60.0))) if val > 0 else 0)
+        else:
+            raw = getattr(args, "max_minutes", None)
+            max_minutes = (float(raw) if raw is not None
+                           else float(getattr(cfg, "auto_max_minutes", 0) or 0))
+        budget = ensure_run_budget(cfg, max_minutes)
+        try:
+            cfg._cli_run_budget_bound = True
+        except Exception:
+            pass
+        return budget
+    except Exception:
+        return None
+
+
+def _cli_evict_other_local_servers(cfg) -> bool:
+    """Local auto-evict guard for CLI runs (R7V2-NEW-04).
+
+    A hosted profile (including an explicit profile-scoped ``tier =
+    "hosted"`` on a loopback/LAN proxy) has no local VRAM to evict. Skip the
+    lifecycle probe storm entirely, and exclude hosted loopback sibling
+    profiles from a local profile's probe list so they are never treated as
+    local model servers."""
+    try:
+        from ..config import is_hosted
+        if is_hosted(cfg):
+            return False
+    except Exception:
+        pass
+    evict_fn = globals().get("_evict_other_local_servers")
+    if not callable(evict_fn):
+        try:
+            from .common import _evict_other_local_servers as evict_fn
+        except Exception:
+            return False
+    try:
+        profiles = getattr(cfg, "profiles", None)
+        if isinstance(profiles, dict) and profiles:
+            filtered = {
+                name: body for name, body in profiles.items()
+                if not (isinstance(body, dict)
+                        and str(body.get("tier", "") or "").strip().lower()
+                        == "hosted")
+            }
+            if len(filtered) != len(profiles):
+                evict_cfg = copy.copy(cfg)
+                evict_cfg.profiles = filtered
+                evict_cfg.sources = dict(getattr(cfg, "sources", None) or {})
+                return evict_fn(evict_cfg)
+    except Exception:
+        pass
+    return evict_fn(cfg)
 
 _RUNTIME = None
 _RUNTIME_DEFAULTS = None
@@ -1410,6 +1505,7 @@ def _main(argv=None) -> int:
                 args, cfg, _root(args), args.cmd)
             if getattr(budget_scope, "preflight_error", ""):
                 raise LLMError(budget_scope.preflight_error)
+            _cli_bind_run_budget(args, cfg)
         if args.cmd == "config":
             return _resolve_handler("config")(args, cfg)
 
@@ -1765,7 +1861,7 @@ def _main(argv=None) -> int:
             spec = scaffold.load_spec(
                 prompt=args.task, spec_file=args.spec,
                 max_chars=cfg.max_spec_chars)
-            _evict_other_local_servers(cfg)
+            _cli_evict_other_local_servers(cfg)
             # One run-scoped collector covers refine + plan + skeleton +
             # implementation, so the closing line aggregates the whole build.
             events_mod.begin_run()
@@ -1874,7 +1970,7 @@ def _main(argv=None) -> int:
                          summarise=not defer_model)
         # Evict resident models on other local servers (e.g. Strata <-> Lemonade)
         # before loading this profile so they never fight for VRAM/RAM.
-        if not defer_model and _evict_other_local_servers(cfg):
+        if not defer_model and _cli_evict_other_local_servers(cfg):
             cfg = _refit_after_evict(args, cfg)
             client = LLMClient(cfg)
         # Load the model here with a clear message rather than stalling
@@ -2261,7 +2357,11 @@ def _main(argv=None) -> int:
                 mirror.capture(getattr(agent, "_messages", None) or [])
                 if json_mode:
                     run_summary.update(events_mod.end_run())
-                print(f"\n{_rate_limit_banner(e)}", file=sys.stderr)
+                print(f"\n{_rate_limit_banner(e, cfg)}", file=sys.stderr)
+                try:
+                    e._cli_banner_emitted = True
+                except Exception:
+                    pass
                 elog.emit("exit", code=1)
                 _finish(1, ok=False, error=str(e))
                 raise
@@ -2512,7 +2612,7 @@ def _main(argv=None) -> int:
                     locals_ref["client"].cancel()
                 except Exception:
                     pass
-                print(f"\n{_rate_limit_banner(e)}", file=sys.stderr)
+                print(f"\n{_rate_limit_banner(e, cfg)}", file=sys.stderr)
             except LLMError as e:
                 print(f"\nERROR: {e}", file=sys.stderr)
         _close_session_mirror(locals_ref)
@@ -2544,8 +2644,9 @@ def _main(argv=None) -> int:
         print("\n" + i18n.t("cli.cancelled"), file=sys.stderr)
         return _emit_ask_json_early_error("cancelled", 130, cfg)
     except RateLimitPausedError as e:
-        banner = _redact_cli_text(_rate_limit_banner(e), cfg)
-        print(f"\n{banner}", file=sys.stderr)
+        banner = _redact_cli_text(_rate_limit_banner(e, cfg), cfg)
+        if not getattr(e, "_cli_banner_emitted", False):
+            print(f"\n{banner}", file=sys.stderr)
         try:
             workspace.log_event(_root(args), f"ERROR: {banner}", "ERROR")
         except Exception:
@@ -2569,6 +2670,12 @@ def _main(argv=None) -> int:
             pass                       # no project root yet; nothing to log to
         return _emit_ask_json_early_error(err_msg, 1, cfg)
     finally:
+        try:
+            if getattr(cfg, "_cli_run_budget_bound", False):
+                cfg.__dict__.pop("_run_budget", None)
+                cfg.__dict__.pop("_cli_run_budget_bound", None)
+        except Exception:
+            pass
         try:
             if budget_scope is not None and _budget_owned:
                 from .cmd_run import _end_budget_scope

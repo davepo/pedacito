@@ -175,8 +175,9 @@ class _ThreadLocalSession:
     attribute unchanged.
     """
 
-    def __init__(self):
+    def __init__(self, tracker=None):
         self._local = threading.local()
+        self._tracker = tracker
         self._sessions: list = []
         self._lock = threading.Lock()
 
@@ -184,6 +185,12 @@ class _ThreadLocalSession:
         sess = getattr(self._local, "session", None)
         if sess is None:
             sess = requests.Session()
+            if self._tracker is not None:
+                try:
+                    from .routing import track_session_cancellation
+                    track_session_cancellation(sess, self._tracker)
+                except Exception:
+                    pass
             self._local.session = sess
             with self._lock:
                 self._sessions.append(sess)
@@ -274,7 +281,11 @@ class LLMClient(
                       "total_tokens": 0, "reasoning_tokens": 0,
                       "cached_tokens": 0, "cache_write_tokens": 0,
                       "seconds": 0.0, "cost": 0.0, "by_site": {}}
-        self._session = _ThreadLocalSession()
+        self._active_connections: set = set()
+        self._active_connections_lock = threading.Lock()
+        self._active_cooldown_ticket = None
+        self._active_cooldown_key = None
+        self._session = _ThreadLocalSession(self._track_active_connection)
         self._session_used = False
         self._session_lock = threading.Lock()
         self._stats_lock = threading.Lock()
@@ -915,10 +926,42 @@ class LLMClient(
         caps = self._capabilities()
         return bool(caps is not None and caps.stream_resume is True)
 
+    def _track_active_connection(self, conn, active: bool) -> None:
+        with self._active_connections_lock:
+            if active:
+                self._active_connections.add(conn)
+            else:
+                self._active_connections.discard(conn)
+
+    def _abort_active_connections(self) -> None:
+        """Shutdown+close every live urllib3 connection from any thread.
+
+        A blocking non-stream request can be parked inside ``urlopen`` waiting
+        for response headers before any ``Response`` exists to register as
+        ``_active_response``; shutting down its socket aborts that read
+        promptly (Ctrl-C / Stop) instead of leaving the TCP connection ESTAB.
+        """
+        import socket as _socket
+        with self._active_connections_lock:
+            conns = list(self._active_connections)
+            self._active_connections.clear()
+        for conn in conns:
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(_socket.SHUT_RDWR)
+                except Exception:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def close(self) -> None:
         """Release the transport session and any in-flight SSE response
         (WP-8102). Idempotent and safe from any thread; a per-job client calls
         this when its job ends so a long-lived GUI never leaks socket pools."""
+        self._abort_active_connections()
         with self._session_lock:
             sess = self._session
         if sess is not None:
@@ -937,7 +980,9 @@ class LLMClient(
 
         The live SSE response is closed immediately as well, so a blocking
         socket read (a server that has not sent its next token yet) returns
-        at once instead of waiting for generation to finish.
+        at once instead of waiting for generation to finish. In-flight
+        connections are also shutdown so a blocking non-stream request parked
+        before response headers aborts and closes its TCP socket promptly.
         """
         self._cancel.set()
         event = getattr(self, "cancel_event", None)
@@ -947,6 +992,7 @@ class LLMClient(
                 setter()
             except Exception:
                 pass
+        self._abort_active_connections()
         with self._active_response_lock:
             response = self._active_response
         if response is not None:
@@ -1273,12 +1319,37 @@ class LLMClient(
     def _await_shared_cooldown(self, cancel_event=None) -> None:
         """Wait out an active shared cooldown for this client's credential slot
         (staggered), before sending. Returns immediately when the slot is free,
-        so an unaffected credential proceeds without waiting (W019)."""
+        so an unaffected credential proceeds without waiting (W019).
+
+        R7V2-NEW-03: when a surface pause hook is installed (GUI/TUI/daemon),
+        joining an active shared slot surfaces the countdown card/hook
+        immediately instead of silently sleeping with no visible state. Stop
+        still cancels via cancel_event; unrelated credential slots and active
+        sibling registrations are left untouched."""
+        if self._cancel_requested(cancel_event):
+            raise RunCancelledError(
+                "Stopped by user during the rate-limit wait.")
         provider, cred_id = self._credential_identity()
-        wake = _cooldowns.join(provider, cred_id)
-        if wake is None:
+        info = _cooldowns.join_info(provider, cred_id)
+        if info is None:
             return
-        self._wait_until(wake, cancel_event=cancel_event)
+        reset_at = float(info.get("reset_at") or 0.0)
+        retry_after_s = float(info.get("retry_after_s") or 0.0)
+        pause_hook = self._resolve_rate_limit_pause_hook()
+        if callable(pause_hook):
+            resumed = pause_hook(
+                provider, cred_id, reset_at, retry_after_s, False)
+            if not resumed or self._cancel_requested(cancel_event):
+                raise RunCancelledError(
+                    "Stopped by user during the rate-limit wait.")
+            return
+        deadline = self._run_deadline()
+        if deadline is not None and \
+                time.monotonic() + retry_after_s > float(deadline):
+            raise self._rate_limit_paused(
+                None, provider, cred_id, reset_at, retry_after_s, False)
+        self._wait_until(float(info.get("wake") or reset_at),
+                         cancel_event=cancel_event)
 
     def _in_place_wait_authorized(self, retry_after_s: float) -> bool:
         """True when a LONG cooldown may be waited out in-place: auto_resume is
@@ -1450,8 +1521,10 @@ class LLMClient(
                                 retry_after_s):
                             # A real 429 marks the shared slot so siblings wait
                             # it out too (staggered, never in lockstep).
+                            ticket = None
                             if is_429:
-                                _cooldowns.register(provider, cred_id, reset_at)
+                                _wake, ticket = _cooldowns.register_ex(
+                                    provider, cred_id, reset_at)
                             print(f"[rate limited by {provider}; waiting "
                                   f"{retry_after_s:.0f}s in place "
                                   "(auto-resume)]", file=sys.stderr)
@@ -1463,9 +1536,17 @@ class LLMClient(
                                     credential_id=cred_id, hard_quota=hard_quota,
                                     phase="waiting",
                                     remaining_s=max(0.0, reset_at - time.time()))
-                            self._wait_until(reset_at, cancel_event=cancel_event,
-                                             emit=_countdown)
+                            try:
+                                self._wait_until(
+                                    reset_at, cancel_event=cancel_event,
+                                    emit=_countdown)
+                            except BaseException:
+                                if ticket is not None:
+                                    _cooldowns.forget(provider, cred_id, ticket)
+                                raise
                             if self._cancel_requested(cancel_event):
+                                if ticket is not None:
+                                    _cooldowns.forget(provider, cred_id, ticket)
                                 raise RunCancelledError(
                                     "Stopped by user during the rate-limit "
                                     "wait.")
@@ -1486,16 +1567,33 @@ class LLMClient(
                                 raise RunCancelledError(
                                     "Stopped by user during the rate-limit "
                                     "wait.")
+                            ticket = None
                             if is_429:
-                                _cooldowns.register(provider, cred_id, reset_at)
-                            resumed = pause_hook(
-                                provider, cred_id, reset_at,
-                                retry_after_s, hard_quota)
+                                _wake, ticket = _cooldowns.register_ex(
+                                    provider, cred_id, reset_at)
+                            try:
+                                self._active_cooldown_ticket = ticket
+                                self._active_cooldown_key = (
+                                    provider, cred_id) if ticket else None
+                                resumed = pause_hook(
+                                    provider, cred_id, reset_at,
+                                    retry_after_s, hard_quota)
+                            except BaseException:
+                                if ticket is not None:
+                                    _cooldowns.forget(provider, cred_id, ticket)
+                                raise
+                            finally:
+                                self._active_cooldown_ticket = None
+                                self._active_cooldown_key = None
                             # A Stop may land while the surface hook is parked
                             # or in the same wakeup slice as its resume. Never
-                            # retry the pending request in that case.
+                            # retry the pending request in that case; forget
+                            # this call's cooldown so the next Ask does not
+                            # silently wait out a cancelled slot.
                             if not resumed or self._cancel_requested(
                                     cancel_event):
+                                if ticket is not None:
+                                    _cooldowns.forget(provider, cred_id, ticket)
                                 raise RunCancelledError(
                                     "Stopped by user during the rate-limit "
                                     "wait.")
@@ -1508,14 +1606,22 @@ class LLMClient(
                             hard_quota)
                     # A real 429 marks the shared slot (siblings wait) before
                     # the inline retry.
+                    ticket = None
                     if is_429:
-                        _cooldowns.register(provider, cred_id, reset_at)
+                        _wake, ticket = _cooldowns.register_ex(
+                            provider, cred_id, reset_at)
                     wait = retry_after_s
                     wait += random.uniform(0, 0.25 * max(wait, 1.0))
                     print(f"[rate limited by the server; waiting {wait:.0f}s "
                           f"({rate_waits}/{_MAX_RATE_LIMIT_RETRIES})]",
                           file=sys.stderr)
-                    self._sleep_cancelable(wait, cancel_event=cancel_event)
+                    try:
+                        self._sleep_cancelable(
+                            wait, cancel_event=cancel_event)
+                    except BaseException:
+                        if ticket is not None:
+                            _cooldowns.forget(provider, cred_id, ticket)
+                        raise
                     # The inline (<= _MAX_INLINE_RATE_WAIT) cooldown finished
                     # and the call resumes: clear the surface's rate-limit
                     # indicator too, not only on the long in-place wait path.

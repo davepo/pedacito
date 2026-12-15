@@ -16,6 +16,126 @@ class _LiveRequests:
 requests = _LiveRequests()
 
 
+_TRACKING_CLASSES = None
+
+
+def _tracked_classes():
+    """Build (lazily, once) a requests adapter + urllib3 pool subclasses that
+    report every in-flight HTTPConnection to a tracker callback.
+
+    Kept lazy so importing routing never imports requests/urllib3 eagerly,
+    and built only when a real Session is created."""
+    global _TRACKING_CLASSES
+    if _TRACKING_CLASSES is not None:
+        return _TRACKING_CLASSES
+    import requests.adapters as _adapters
+    from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+    from urllib3.poolmanager import PoolManager, ProxyManager
+
+    class _TrackedPoolMixin:
+        _pedacito_tracker = None
+
+        def _make_request(self, conn, *args, **kwargs):
+            tracker = getattr(self, "_pedacito_tracker", None)
+            if tracker is not None:
+                try:
+                    tracker(conn, True)
+                except Exception:
+                    pass
+            try:
+                return super()._make_request(conn, *args, **kwargs)
+            finally:
+                if tracker is not None:
+                    try:
+                        tracker(conn, False)
+                    except Exception:
+                        pass
+
+    class _TrackedHTTPPool(_TrackedPoolMixin, HTTPConnectionPool):
+        pass
+
+    class _TrackedHTTPSPool(_TrackedPoolMixin, HTTPSConnectionPool):
+        pass
+
+    class _TrackedPoolManager(PoolManager):
+        def __init__(self, tracker, *args, **kwargs):
+            self._pedacito_tracker = tracker
+            super().__init__(*args, **kwargs)
+            self.pool_classes_by_scheme = {
+                "http": _TrackedHTTPPool, "https": _TrackedHTTPSPool}
+
+        def _new_pool(self, scheme, host, port, request_context=None):
+            pool = super()._new_pool(
+                scheme, host, port, request_context=request_context)
+            pool._pedacito_tracker = self._pedacito_tracker
+            return pool
+
+    class _TrackedProxyManager(ProxyManager):
+        def __init__(self, tracker, *args, **kwargs):
+            self._pedacito_tracker = tracker
+            super().__init__(*args, **kwargs)
+            self.pool_classes_by_scheme = {
+                "http": _TrackedHTTPPool, "https": _TrackedHTTPSPool}
+
+        def _new_pool(self, scheme, host, port, request_context=None):
+            pool = super()._new_pool(
+                scheme, host, port, request_context=request_context)
+            pool._pedacito_tracker = self._pedacito_tracker
+            return pool
+
+    class _TrackingAdapter(_adapters.HTTPAdapter):
+        def __init__(self, tracker, *args, **kwargs):
+            self._pedacito_tracker = tracker
+            super().__init__(*args, **kwargs)
+
+        def init_poolmanager(self, connections, maxsize, block=False,
+                             **pool_kwargs):
+            self._pool_connections = connections
+            self._pool_maxsize = maxsize
+            self._pool_block = block
+            self.poolmanager = _TrackedPoolManager(
+                self._pedacito_tracker, num_pools=connections,
+                maxsize=maxsize, block=block, **pool_kwargs)
+
+        def proxy_manager_for(self, proxy, **proxy_kwargs):
+            if proxy in self.proxy_manager:
+                return self.proxy_manager[proxy]
+            manager = None
+            if proxy.lower().startswith("socks"):
+                manager = super().proxy_manager_for(proxy, **proxy_kwargs)
+            else:
+                proxy_headers = self.proxy_headers(proxy)
+                manager = _TrackedProxyManager(
+                    self._pedacito_tracker, proxy,
+                    num_pools=self._pool_connections,
+                    maxsize=self._pool_maxsize, block=self._pool_block,
+                    proxy_headers=proxy_headers, **proxy_kwargs)
+            self.proxy_manager[proxy] = manager
+            return manager
+
+    _TRACKING_CLASSES = (_TrackingAdapter,)
+    return _TRACKING_CLASSES
+
+
+def track_session_cancellation(session, tracker) -> None:
+    """Mount the in-flight connection tracker on a requests.Session.
+
+    Best-effort: test doubles and non-standard sessions without ``mount`` are
+    left untouched."""
+    if session is None or tracker is None:
+        return
+    mount = getattr(session, "mount", None)
+    if not callable(mount):
+        return
+    try:
+        adapter_cls = _tracked_classes()[0]
+        adapter = adapter_cls(tracker)
+        mount("http://", adapter)
+        mount("https://", adapter)
+    except Exception:
+        pass
+
+
 def _native_transport(cfg) -> str | None:
     """Select the native provider adapter, preserving the dispatch precedence."""
     from .. import transport_anthropic, transport_gemini, transport_openai

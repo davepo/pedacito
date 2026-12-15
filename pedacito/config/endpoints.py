@@ -101,6 +101,24 @@ def is_hosted(cfg: Config) -> bool:
     ).strip().lower()
     if tier == "hosted" or bool(getattr(cfg, "_hosted_server", False)):
         return True
+    # R7V2-NEW-01: a profile-scoped explicit `tier = "hosted"` is a declared
+    # billing class even when its base_url is loopback/LAN (a local forward
+    # proxy or a hosted mock). Derived role/specialist/helper configs clear
+    # active_tier before re-deriving hosted-ness (roles._refresh_hosted_flags),
+    # so honor the active profile's own explicit tier here or a hosted helper
+    # silently degrades to local $0 billing.
+    try:
+        profile = str(getattr(cfg, "active_profile", "") or "").strip()
+        profiles = getattr(cfg, "profiles", None)
+        body = profiles.get(profile) if isinstance(profiles, dict) and profile else None
+        if isinstance(body, dict):
+            own_tier = str(
+                body.get("tier", "") or body.get("active_tier", "") or ""
+            ).strip().lower()
+            if own_tier == "hosted":
+                return True
+    except Exception:
+        pass
     return not _endpoint_is_local(cfg.base_url, getattr(cfg, "provider", ""))
 
 

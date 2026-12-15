@@ -531,7 +531,8 @@ def close_all() -> None:
         _COOLDOWN.clear()
     with _CATALOG_LOCK:
         for cache in (_EXTRA_CACHE, _EXTRA_TIME, _CATALOG_CACHE,
-                      _CATALOG_TIME, _NAMED_TOOLS, _NAMED_TOOLS_TIME):
+                      _CATALOG_TIME, _NAMED_TOOLS, _NAMED_TOOLS_TIME,
+                      _NAMED_TOOLS_ERROR):
             cache.clear()
     for s in to_close:
         s.close()
@@ -965,6 +966,9 @@ def call(cfg, target: str, args: dict | None = None) -> str:
 _NAMED_SESSIONS: dict[str, "_Session | _HttpSession"] = {}
 _NAMED_TOOLS: dict[tuple[str, str, str], list[dict]] = {}
 _NAMED_TOOLS_TIME: dict[tuple[str, str, str], float] = {}
+# Last listing failure per cache key so call_mcp_tool can surface a real HTTP
+# 401/403 auth error instead of swallowing it into "unknown MCP tool".
+_NAMED_TOOLS_ERROR: dict[tuple[str, str, str], str] = {}
 _NAMED_LIST_TIMEOUT = 5.0      # seconds per server for a tools/list listing
 
 
@@ -1519,10 +1523,12 @@ def _open_named_session(name: str, spec: dict, timeout: int, cfg: Any = None):
     return s
 
 
-def _named_tools(cfg, name: str, spec: dict) -> list[dict]:
-    """One server's tool listing [{name, description, input_schema}], cached
-    per project root for the session; a down or slow server contributes nothing
-    and is retried after the same cool-down window as the legacy catalog."""
+def _named_tools_checked(cfg, name: str, spec: dict) -> tuple[list[dict], str]:
+    """`(tools, last_error)` for one named server, cached like `_named_tools`.
+
+    R11-NEW-08: retain the listing failure detail so call_mcp_tool can report
+    a real HTTP 401/403 auth rejection instead of an empty "unknown MCP tool"
+    catalog when the server refused authentication."""
     key = _named_cache_key(name, spec)
     with _CATALOG_LOCK:
         stale_keys = [
@@ -1533,26 +1539,39 @@ def _named_tools(cfg, name: str, spec: dict) -> list[dict]:
         for stale_key in stale_keys:
             _NAMED_TOOLS.pop(stale_key, None)
             _NAMED_TOOLS_TIME.pop(stale_key, None)
+            _NAMED_TOOLS_ERROR.pop(stale_key, None)
         cached = _NAMED_TOOLS.get(key)
         if cached is not None:
             if cached or time.time() - _NAMED_TOOLS_TIME.get(key, 0.0) \
                     < _RETRY_UNAVAILABLE_AFTER:
-                return list(cached)
+                return list(cached), str(_NAMED_TOOLS_ERROR.get(key, "") or "")
             _NAMED_TOOLS.pop(key, None)
+            _NAMED_TOOLS_ERROR.pop(key, None)
     try:
         s = _open_named_session(name, spec, int(_NAMED_LIST_TIMEOUT), cfg)
         result = s.request("tools/list")
-    except Exception:
+    except Exception as exc:
         _drop_named_session(name)
+        err = f"{type(exc).__name__}: {str(exc)[:400]}"
         with _CATALOG_LOCK:
             _NAMED_TOOLS[key] = []
             _NAMED_TOOLS_TIME[key] = time.time()
-        return []
+            _NAMED_TOOLS_ERROR[key] = err
+        return [], err
     out = _parse_named_tools(result)
     with _CATALOG_LOCK:
         _NAMED_TOOLS[key] = out
         _NAMED_TOOLS_TIME[key] = time.time()
-    return list(out)
+        _NAMED_TOOLS_ERROR.pop(key, None)
+    return list(out), ""
+
+
+def _named_tools(cfg, name: str, spec: dict) -> list[dict]:
+    """One server's tool listing [{name, description, input_schema}], cached
+    per project root for the session; a down or slow server contributes nothing
+    and is retried after the same cool-down window as the legacy catalog."""
+    tools, _err = _named_tools_checked(cfg, name, spec)
+    return tools
 
 
 def list_mcp_tools(cfg) -> list[dict]:
@@ -1639,6 +1658,8 @@ def forget_server(name: str) -> None:
             _NAMED_TOOLS.pop(key, None)
         for key in _keys_named_server(_NAMED_TOOLS_TIME, name):
             _NAMED_TOOLS_TIME.pop(key, None)
+        for key in _keys_named_server(_NAMED_TOOLS_ERROR, name):
+            _NAMED_TOOLS_ERROR.pop(key, None)
     for session in to_close:
         try:
             session.close()
@@ -1801,7 +1822,12 @@ def call_mcp_tool(cfg, server_name: str, tool_name: str,
         return (f"ERROR: MCP server '{server_name}' is not configured "
                 "(check [mcp_servers.<name>] and enable_mcp).")
     name = server_name.strip()
-    tools = {t["name"]: t for t in _named_tools(cfg, name, spec)}
+    listed, list_error = _named_tools_checked(cfg, name, spec)
+    if list_error and re.search(r"\bHTTP\s+(401|403)\b", list_error, re.I):
+        return (f"ERROR: MCP server '{name}' authentication failed "
+                f"({list_error[:400]}). Check the server's Authorization/env "
+                "or OAuth credentials.")
+    tools = {t["name"]: t for t in listed}
     tname = (tool_name or "").strip()
     if not tname:
         return (f"MCP tools on '{name}': "

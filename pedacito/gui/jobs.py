@@ -397,6 +397,25 @@ def _clear_state_rate_limit(state, provider: str = "") -> bool:
     return had
 
 
+def _forget_job_cooldown(job) -> None:
+    """Release the stopped job's own shared-cooldown registration (R7V2-NEW-03).
+
+    Keyed by the job's exact ticket so unrelated credential slots (or a
+    sibling request still cooling on the same slot) stay intact."""
+    if job is None:
+        return
+    client = getattr(job, "client", None)
+    key = getattr(client, "_active_cooldown_key", None)
+    ticket = getattr(client, "_active_cooldown_ticket", None)
+    if not key or ticket is None:
+        return
+    try:
+        from ..llm import cooldowns as _cooldowns
+        _cooldowns.forget(key[0], key[1], ticket)
+    except Exception:
+        pass
+
+
 def _rate_limit_auto_enabled(target_state, job, fallback_cfg=None) -> bool:
     """The user's live auto-resume preference (not the GUI-forced client flag)."""
     if target_state is not None:
@@ -1647,6 +1666,7 @@ def stop_job(force: bool = False) -> bool:
         if clear_rate:
             _publish_rate_limit_resume(STATE, rate_provider)
         return False
+    _forget_job_cooldown(job)
     if clear_rate:
         _publish_rate_limit_resume(STATE, rate_provider)
     if force_target is not None:
@@ -4422,6 +4442,20 @@ def run_task(job: Job, opts: dict) -> None:
             tr = loop.run_task(root, cfg, client, p.agent, idx, task,
                                apply=apply, review=reviewing,
                                images=images or None)
+            # Check Stop right after the commit window (R1 cooperative Stop):
+            # an atomic batch already in flight finishes safely (never
+            # interrupted mid-transaction), but the outcome must be reported
+            # honestly as cancelled -- not as a silent success -- noting any
+            # committed files that Restore can undo.
+            if job.cancel_event.is_set() or job.cancelled:
+                if getattr(tr, "idx", None) is not None:
+                    _swap_index(tr.idx)
+                if apply:
+                    _refresh_index(p)
+                feed.end_stream()
+                _note_cancelled_after_commit(
+                    job, _committed_files_from_result(tr))
+                return
             detail = budget.check_refusal(tr)
             if detail:
                 raise BudgetExceeded(detail)
@@ -4477,6 +4511,48 @@ def _usage_stats(client) -> dict:
     if run is not None and run.calls:
         out.update(run.summary())
     return out
+
+
+def _committed_files_from_result(tr) -> list[str]:
+    """Files a completed task result reports as successfully written."""
+    files: list[str] = []
+    for r in (getattr(tr, "results", None) or []):
+        if getattr(r, "ok", False):
+            name = str(getattr(r, "file", "") or "")
+            if name and name not in files:
+                files.append(name)
+    if not files:
+        for name in (getattr(tr, "changed", None) or []):
+            name = str(name or "")
+            if name and name not in files:
+                files.append(name)
+    return files
+
+
+def _note_cancelled_after_commit(job: Job, files: list[str] | None = None) -> None:
+    """Record an honest cancelled outcome after a commit already finished.
+
+    The atomic batch is never interrupted mid-transaction; when Stop lands in
+    its commit window we let it complete safely and then report cancelled,
+    naming committed files Restore can undo."""
+    job.terminal_status = "cancelled"
+    job.stop_reason = job.stop_reason or "Stopped by user"
+    job.stream_phase = "stopped"
+    names = [str(f) for f in (files or []) if str(f)]
+    shown = ", ".join(names[:8])
+    if len(names) > 8:
+        shown += f", ... (+{len(names) - 8} more)"
+    if names:
+        note = (
+            f"Cancelled after the atomic edit batch committed "
+            f"{len(names)} file(s) ({shown}). Nothing further was applied; "
+            "the committed files can be undone with Restore (project menu).")
+    else:
+        note = (
+            "Cancelled after the edit batch finished. Anything already "
+            "written can be undone with Restore (project menu).")
+    if _owns_state(STATE, job):
+        STATE.add_message("system", note, kind="cancelled")
 
 
 def _post_task_result(tr, client, reviewing: bool, opts: dict | None = None,
@@ -4883,6 +4959,11 @@ def run_auto(job: Job, opts: dict) -> None:
         _refresh_index(p)
         git_status = gitinfo.status(root)
         changed = _auto_changed_files(root, before_backups, before_git, git_status)
+    if apply and changed and (job.cancel_event.is_set() or job.cancelled):
+        _note_cancelled_after_commit(job, changed)
+        if _owns_state(STATE, job):
+            _security_post_run(root, cfg, files=changed or None)
+        return
     done, total = plan_progress(plan_path)
     # U-03: surface the exact `gate_plan()` blockers in the result card (and
     # the Plan tab banner) instead of a bare "see the Plan tab and terminal".

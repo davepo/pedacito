@@ -1904,19 +1904,27 @@ def _cmd_serve(args) -> int:
         # LAN gate in remote_server.validate_bind still applies unchanged.
         allow_remote = bool(getattr(args, "allow_remote", False)) \
             or bool(getattr(cfg, "remote_allow", False))
-        return remote_server.run_remote(
-            host=getattr(args, "host", None) or "127.0.0.1",
-            port=int(getattr(args, "port", None) or 0),
-            allow_remote=allow_remote,
-            tls_cert=getattr(args, "tls_cert", None),
-            tls_key=getattr(args, "tls_key", None),
-            tls_self_signed=bool(getattr(args, "tls_self_signed", False)),
-            insecure_lan_http=bool(getattr(args, "insecure_lan_http", False)),
-            remote_write=bool(getattr(args, "remote_write", False)),
-            token_ttl_s=int(getattr(cfg, "remote_token_ttl_s", 3600) or 3600),
-            read_only=bool(getattr(cfg, "remote_read_only", True)),
-            root=str(root) if root is not None else None,
-            profile=getattr(args, "profile", None) or None)
+        try:
+            return remote_server.run_remote(
+                host=getattr(args, "host", None) or "127.0.0.1",
+                port=int(getattr(args, "port", None) or 0),
+                allow_remote=allow_remote,
+                tls_cert=getattr(args, "tls_cert", None),
+                tls_key=getattr(args, "tls_key", None),
+                tls_self_signed=bool(getattr(args, "tls_self_signed", False)),
+                insecure_lan_http=bool(getattr(args, "insecure_lan_http", False)),
+                remote_write=bool(getattr(args, "remote_write", False)),
+                token_ttl_s=int(getattr(cfg, "remote_token_ttl_s", 3600) or 3600),
+                read_only=bool(getattr(cfg, "remote_read_only", True)),
+                root=str(root) if root is not None else None,
+                profile=getattr(args, "profile", None) or None)
+        except OSError as e:
+            # R9 §5.1: an unassignable bind address (e.g. an unreachable
+            # non-loopback IP) must print a clean one-line error and exit 2,
+            # never an unhandled traceback. Any LAN warning already printed
+            # by run_remote/validate_bind stays intact.
+            print(f"serve error: {e}", file=sys.stderr)
+            return 2
     from .. import processes
     root = _root(args)
     cfg = _light_config(args)

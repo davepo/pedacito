@@ -44,6 +44,30 @@ def _hint_segment_priority(segment: str) -> int:
     return 60
 
 
+_FENCE_OPEN_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
+
+
+def _fence_open(raw: str):
+    """CommonMark opening fence: ``(char, length, info)`` or None."""
+    m = _FENCE_OPEN_RE.match(raw)
+    if not m:
+        return None
+    marker, info = m.group(2), m.group(3)
+    if marker[0] == "`" and "`" in info:
+        return None
+    return marker[0], len(marker), info.strip().lower()
+
+
+def _fence_closes(raw: str, char: str, length: int) -> bool:
+    """CommonMark closing fence: same char, at least opening length, only
+    trailing spaces/tabs allowed (inner triple fences inside a four-backtick
+    outer fence therefore stay content)."""
+    m = re.match(
+        r"^ {0,3}" + re.escape(char) + "{" + str(int(length)) + r",}[ \t]*$",
+        raw)
+    return m is not None
+
+
 def _responsive_hint_bar(hint: str, width: int) -> str:
     """Fit the localized key-hint bar by dropping low-priority hints first so
     F3 / S+Tab / /help / /quit are never silently clipped."""
@@ -883,12 +907,26 @@ class RenderMixin:
             body = str(text)
             chunks = []
             in_fence = False
+            fence_char = ""
+            fence_len = 0
             colors_on = self._colors_on()
             w_lim = max(1, width)
             for raw in body.splitlines() or [""]:
-                if raw.strip().startswith("```"):
-                    in_fence = not in_fence
-                    continue
+                if not fence_char:
+                    opened = _fence_open(raw)
+                    if opened is not None:
+                        fence_char, fence_len, _info = opened
+                        in_fence = True
+                        continue
+                else:
+                    if _fence_closes(raw, fence_char, fence_len):
+                        fence_char = ""
+                        fence_len = 0
+                        in_fence = False
+                        continue
+                if in_fence:
+                    # A fenced diff line can still be styled normally below.
+                    pass
                 styled = style_unified_diff_line("  " + raw, color=colors_on)
                 chunks.extend(_wrap_ansi_text(
                     styled, w_lim, subsequent_indent="    "))
@@ -921,26 +959,48 @@ class RenderMixin:
         whole_line = kind in ("receipt", "success", "warn", "error")
         body = str(text)
         chunks: list[str] = []
+        fence_char = ""
+        fence_len = 0
         in_diff_fence = False
         in_code_fence = False
         role_used = False
         for raw in body.splitlines() or [""]:
             stripped_raw = raw.strip()
-            if stripped_raw.startswith("```"):
-                if in_diff_fence:
+            if not fence_char:
+                opened = _fence_open(raw)
+                if opened is not None:
+                    fence_char, fence_len, info = opened
+                    if fence_char == "`" and info.startswith(("diff", "patch")):
+                        in_diff_fence = True
+                        continue
+                    # A normal code fence: style the delimiter, never stamp
+                    # the role glyph on it (or on the rest of the block).
+                    in_code_fence = True
+                    styled = self._markdown_inline(raw)
+                    chunks.extend(_wrap_ansi_text(
+                        gutter + styled, max(1, width),
+                        subsequent_indent=gutter + "  "))
+                    continue
+            else:
+                if _fence_closes(raw, fence_char, fence_len):
+                    closing_diff = in_diff_fence
+                    fence_char = ""
+                    fence_len = 0
+                    in_code_fence = False
                     in_diff_fence = False
+                    if not closing_diff:
+                        styled = self._markdown_inline(raw)
+                        chunks.extend(_wrap_ansi_text(
+                            gutter + styled, max(1, width),
+                            subsequent_indent=gutter + "  "))
                     continue
-                if stripped_raw.startswith(("```diff", "```patch")):
-                    in_diff_fence = True
+                if in_diff_fence:
+                    styled = style_unified_diff_line(
+                        gutter + raw, color=self._colors_on())
+                    chunks.extend(_wrap_ansi_text(
+                        styled, max(1, width),
+                        subsequent_indent=gutter + "  "))
                     continue
-                # A normal code fence: style the delimiter, never stamp the
-                # role glyph on it (or on the rest of the fenced block).
-                in_code_fence = not in_code_fence
-                styled = self._markdown_inline(raw)
-                chunks.extend(_wrap_ansi_text(
-                    gutter + styled, max(1, width),
-                    subsequent_indent=gutter + "  "))
-                continue
             if in_diff_fence:
                 styled = style_unified_diff_line(
                     gutter + raw, color=self._colors_on())
@@ -1002,11 +1062,10 @@ class RenderMixin:
         off, so headless/screen-reader output stays byte-clean."""
         if not self._colors_on():
             return text
-        # Fenced code header: ```lang  or  ```
-        m = re.match(r"^(\s*```)(\w*)(.*)$", text)
+        # Fenced code delimiter: ```lang, ~~~, or 4+ backtick/tilde fences.
+        m = re.match(r"^(\s*(?:`{3,}|~{3,}))(.*)$", text)
         if m:
-            return ("\x1b[36m" + m.group(1) + m.group(2) + m.group(3)
-                    + "\x1b[0m")
+            return ("\x1b[36m" + m.group(1) + m.group(2) + "\x1b[0m")
         # ATX heading (#, ##, ### ...)
         hm = re.match(r"^(\s{0,3})(#{1,6}\s+)(.*)$", text)
         if hm:

@@ -278,9 +278,17 @@ class _HttpTransportMixin:
         with self._session_lock:
             old = self._session
             if type(old).__name__ == "_ThreadLocalSession":
-                self._session = type(old)()
+                self._session = type(old)(getattr(old, "_tracker", None))
             else:
-                self._session = requests.Session()
+                new_sess = requests.Session()
+                tracker = getattr(self, "_track_active_connection", None)
+                if tracker is not None:
+                    try:
+                        from ..routing import track_session_cancellation
+                        track_session_cancellation(new_sess, tracker)
+                    except Exception:
+                        pass
+                self._session = new_sess
             self._session_used = False
         try:
             old.close()
@@ -342,6 +350,9 @@ class _HttpTransportMixin:
                     self.url, headers=self.headers, json=payload,
                     timeout=req_timeout, stream=stream)
             except requests.exceptions.ConnectionError:
+                if self._cancel_requested():
+                    raise RunCancelledError(
+                        "Stopped by user; the request was cancelled.")
                 # A pooled keep-alive connection the server already closed
                 # looks like a refused connection; retry once on a fresh
                 # session before declaring the server unreachable.
@@ -356,6 +367,9 @@ class _HttpTransportMixin:
             with self._session_lock:
                 self._session_used = True
         except requests.exceptions.ConnectionError as e:
+            if self._cancel_requested():
+                raise RunCancelledError(
+                    "Stopped by user; the request was cancelled.") from e
             _fail()
             pre = _is_pre_connect_error(e)
             raise _classify_error(
@@ -510,6 +524,9 @@ class _HttpTransportMixin:
                 r = self._http_post(url, headers=headers, json=payload,
                                     timeout=req_timeout, stream=stream)
             except requests.exceptions.ConnectionError:
+                if self._cancel_requested():
+                    raise RunCancelledError(
+                        "Stopped by user; the request was cancelled.")
                 with self._session_lock:
                     used = self._session_used
                 if not used:
@@ -520,6 +537,9 @@ class _HttpTransportMixin:
             with self._session_lock:
                 self._session_used = True
         except requests.exceptions.ConnectionError as e:
+            if self._cancel_requested():
+                raise RunCancelledError(
+                    "Stopped by user; the request was cancelled.") from e
             _fail()
             pre = _is_pre_connect_error(e)
             raise _classify_error(
@@ -635,6 +655,9 @@ class _HttpTransportMixin:
                 r = self._http_post(url, headers=headers, json=payload,
                                     timeout=req_timeout, stream=stream)
             except requests.exceptions.ConnectionError:
+                if self._cancel_requested():
+                    raise RunCancelledError(
+                        "Stopped by user; the request was cancelled.")
                 with self._session_lock:
                     used = self._session_used
                 if not used:
@@ -645,6 +668,9 @@ class _HttpTransportMixin:
             with self._session_lock:
                 self._session_used = True
         except requests.exceptions.ConnectionError as e:
+            if self._cancel_requested():
+                raise RunCancelledError(
+                    "Stopped by user; the request was cancelled.") from e
             _fail()
             pre = _is_pre_connect_error(e)
             raise _classify_error(
