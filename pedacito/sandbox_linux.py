@@ -373,6 +373,34 @@ def build_wrapper_argv(
     return args + ["--", *argv]
 
 
+def strip_die_with_parent(argv: list[str]) -> list[str]:
+    """Drop bwrap's ``--die-with-parent`` flag for intentionally detached servers.
+
+    Background dev servers started by ``processes.start`` (GUI ``/api/procs``
+    and CLI ``pdc serve --``) must outlive the launching HTTP request thread or
+    short-lived CLI process. Bubblewrap's ``--die-with-parent`` installs
+    ``PR_SET_PDEATHSIG`` against the spawning thread, so keeping the flag would
+    SIGKILL the server as soon as that thread/process exits. Only the bwrap
+    prefix is rewritten; every other argv is returned unchanged.
+    """
+    args = list(argv or [])
+    if not args:
+        return args
+    if os.path.basename(str(args[0])).lower() != "bwrap":
+        return args
+    out: list[str] = []
+    seen_separator = False
+    for idx, token in enumerate(args):
+        if not seen_separator and token == "--":
+            seen_separator = True
+            out.append(token)
+            continue
+        if not seen_separator and idx > 0 and token == "--die-with-parent":
+            continue
+        out.append(token)
+    return out
+
+
 def probe() -> tuple[bool, str]:
     """Run a no-op child through `python -m pedacito.sandbox_linux` to prove
     Landlock ruleset creation + `PR_SET_NO_NEW_PRIVS` + `landlock_restrict_self`

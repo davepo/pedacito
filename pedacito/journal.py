@@ -72,12 +72,14 @@ JOURNAL_EVENT_TYPES = (
 # scanner must understand.
 FSYNC_ERROR_KIND = "fsync_error"
 
-# Resume is not implemented: no validated durable task-boundary, compatible
-# config or known preimage exists to resume from. Never advertise it.
-RESUME_NOT_IMPLEMENTED = (
-    "resume is not implemented: there is no validated durable task-boundary, "
-    "compatible config, or known preimage to resume from"
-)
+# Resume requires a validated durable completed-step boundary recorded after
+# the pre-run checkpoint (a post checkpoint, step edit, review, or subprocess
+# record). Arbitrary mid-tool crash replay is deliberately outside this
+# contract; resume reconciles ambiguous in-flight effects by restoring the
+# latest bound checkpoint before marking the run resumable.
+_RESUMABLE_EVENT_KINDS = frozenset({
+    "step", "edit", "subprocess", "review", "model_call",
+})
 
 
 def _safe_task_id(task_id: str) -> str:
@@ -518,6 +520,27 @@ def _pre_run_checkpoints(records: list[JournalRecord]) -> list[str]:
             and str(r.data.get("phase", "")) == "pre"]
 
 
+def _has_completed_step_boundary(records: list[JournalRecord]) -> bool:
+    """True when durable progress was recorded after the last pre-run baseline.
+
+    A pre-run checkpoint alone is only a rollback baseline; resuming requires
+    a completed post checkpoint or a recorded task step/edit/review/subprocess
+    after it. Legacy journal kinds stay understood conservatively.
+    """
+    last_pre = -1
+    for idx, rec in enumerate(records):
+        if rec.kind == "checkpoint" and str(rec.data.get("phase", "")) == "pre":
+            last_pre = idx
+    for idx, rec in enumerate(records):
+        if idx <= last_pre:
+            continue
+        if rec.kind in _RESUMABLE_EVENT_KINDS:
+            return True
+        if rec.kind == "checkpoint" and str(rec.data.get("phase", "")) != "pre":
+            return True
+    return False
+
+
 def _candidate(path: Path, records: list[JournalRecord],
                torn: bool, corrupt: bool,
                non_durable: bool) -> RecoveryCandidate | None:
@@ -527,13 +550,17 @@ def _candidate(path: Path, records: list[JournalRecord],
     when its last committed record is ``task_end``: trailing uncertainty or a
     lost durability guarantee means a new run may have begun (or the records
     may not survive a crash), so it must stay visible. Only a clean, durable,
-    terminated journal yields no candidate. ``resumable`` is always False.
+    terminated journal yields no candidate. An intact UUID journal with a
+    recorded checkpoint and a completed-step boundary after its pre-run
+    baseline is resumable; legacy title journals remain read-only.
     """
     if not records:
         return None
     last = records[-1]
     checkpoint_id = _last_checkpoint(records)
+    wal_id = last.wal_id or records[0].wal_id
     has_fsync_error = any(r.kind == FSYNC_ERROR_KIND for r in records)
+    resumable = False
     if corrupt:
         status, reason = ("corrupt",
                           "the journal contains corrupt records; refusing to "
@@ -557,17 +584,29 @@ def _candidate(path: Path, records: list[JournalRecord],
         status, reason = ("no_checkpoint",
                           "no durable checkpoint was recorded; there is no "
                           "boundary to resume from")
+    elif not wal_id or not _valid_uuid(wal_id):
+        status, reason = ("incomplete",
+                          "legacy title journals are visible for inspection "
+                          "only; resume needs a UUID-bound run and checkpoint")
+    elif not _has_completed_step_boundary(records):
+        status, reason = ("incomplete",
+                          "no completed-step boundary was recorded after the "
+                          "pre-run checkpoint; only rollback to the pre-run "
+                          "baseline is safe")
     else:
-        status, reason = ("incomplete", RESUME_NOT_IMPLEMENTED)
+        status = "incomplete"
+        resumable = True
+        reason = (f"resume available from completed-step boundary checkpoint "
+                  f"{checkpoint_id}")
     return RecoveryCandidate(
         task_id=last.task_id or records[0].task_id or path.stem,
         session_id=last.session_id or records[0].session_id,
         journal_path=path,
         checkpoint_id=checkpoint_id,
         status=status,
-        resumable=False,
+        resumable=resumable,
         reason=reason,
-        wal_id=last.wal_id or records[0].wal_id,
+        wal_id=wal_id,
     )
 
 
@@ -782,6 +821,211 @@ def _verify_recovery_checkpoint(
     return resolved_id, "", "", ""
 
 
+def _recorded_worktrees(records: list[JournalRecord]) -> list[dict[str, str]]:
+    """Every worktree path/branch recorded in a journal (deduped by path)."""
+    found: dict[str, dict[str, str]] = {}
+
+    def _add(path: Any, branch: Any = "") -> None:
+        raw = str(path or "").strip()
+        if not raw:
+            return
+        item = found.setdefault(raw, {"path": raw, "branch": ""})
+        branch_text = str(branch or "").strip()
+        if branch_text and not item["branch"]:
+            item["branch"] = branch_text
+
+    for rec in records:
+        data = rec.data if isinstance(rec.data, dict) else {}
+        branch = data.get("worktree_branch") or data.get("branch") or ""
+        for key in ("worktree", "worktree_path"):
+            _add(data.get(key), branch)
+        entries = data.get("worktrees")
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict):
+                    _add(entry.get("path") or entry.get("worktree_path"),
+                         entry.get("branch") or entry.get("worktree_branch")
+                         or "")
+                else:
+                    _add(entry)
+    return list(found.values())
+
+
+def _safe_pedacito_branch(branch: str) -> bool:
+    name = str(branch or "").strip()
+    return bool(name) and name.startswith("pedacito/") \
+        and name not in ("main", "master") and ".." not in name \
+        and not name.startswith("/")
+
+
+def cleanup_worktree(
+    root: Path | str,
+    worktree_path: Path | str,
+    *,
+    branch: str = "",
+    require_dead_owner: bool = True,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Remove one recorded Pedacito worktree (and optionally its temp branch).
+
+    Safety is fail-closed: the path must resolve inside the repository's
+    ``.pedacito/worktrees/`` base, carry a Pedacito ownership marker
+    (``.pedacito/sessions_state/<sid>/``) and, when ``require_dead_owner`` is
+    true, prove authoritative orphan status (every recorded owner PID is dead,
+    the session is not live in a daemon/GUI registry, and the project's write
+    lock is held by the caller). Branches are deleted only when they are
+    Pedacito temporary branches (``pedacito/...``). Returns a structured result;
+    never raises for an unsafe/foreign path.
+    """
+    out: dict[str, Any] = {
+        "ok": False, "path": str(worktree_path or ""), "branch": str(branch or ""),
+        "detail": "", "removed_worktree": False, "removed_branch": False,
+        "dry_run": bool(dry_run), "session_ids": [],
+    }
+    if not str(worktree_path or "").strip() and not str(branch or "").strip():
+        out["detail"] = ("no authoritative cross-process ownership/liveness "
+                         "proof: no worktree path or branch was recorded")
+        return out
+    from . import worktree as wt_mod
+    try:
+        repo = wt_mod._root(root)
+    except Exception as exc:  # noqa: BLE001 - no repo means no managed worktree
+        out["detail"] = ("no authoritative cross-process ownership/liveness "
+                         f"proof: repository cannot be resolved: {exc}")
+        return out
+    base = repo / ".pedacito" / "worktrees"
+    from . import security
+    if base.is_symlink() or security.is_junction_or_reparse(base):
+        out["detail"] = ("no authoritative cross-process ownership/liveness "
+                         "proof: .pedacito/worktrees base is a link")
+        return out
+    try:
+        resolved_repo = repo.resolve()
+        resolved_base = base.resolve()
+    except OSError as exc:
+        out["detail"] = ("no authoritative cross-process ownership/liveness "
+                         f"proof: worktrees base cannot be resolved: {exc}")
+        return out
+    if not resolved_base.is_relative_to(resolved_repo):
+        out["detail"] = ("no authoritative cross-process ownership/liveness "
+                         "proof: .pedacito/worktrees escapes the repository")
+        return out
+
+    wt = Path(str(worktree_path or ""))
+    if str(worktree_path or "").strip() and not wt.is_absolute():
+        wt = repo / wt
+    exists = bool(str(worktree_path or "").strip()) and wt.exists()
+    if str(worktree_path or "").strip():
+        if wt.is_symlink() or security.is_junction_or_reparse(wt):
+            out["detail"] = ("no authoritative cross-process ownership/liveness "
+                             "proof: worktree path is a link/reparse point")
+            return out
+        try:
+            resolved = wt.resolve()
+        except OSError as exc:
+            out["detail"] = ("no authoritative cross-process ownership/liveness "
+                             f"proof: worktree path cannot be resolved: {exc}")
+            return out
+        if not resolved.is_relative_to(resolved_base):
+            out["detail"] = ("no authoritative cross-process ownership/liveness "
+                             "proof: worktree path is outside "
+                             ".pedacito/worktrees/")
+            return out
+
+    detected_branch = ""
+    if exists:
+        sids = wt_mod._session_ids_of(wt)
+        out["session_ids"] = list(sids)
+        if not sids:
+            out["detail"] = ("no authoritative cross-process ownership/liveness "
+                             "proof: worktree has no Pedacito ownership marker")
+            return out
+        live_sessions = set()
+        try:
+            live_sessions |= wt_mod._gui_live_session_ids()
+            live_sessions |= wt_mod._daemon_live_session_ids(None)
+        except Exception:
+            pass
+        active = [sid for sid in sids if sid in live_sessions]
+        if active:
+            out["detail"] = ("worktree is owned by a live session ("
+                             + ", ".join(active) + "); refusing cleanup")
+            return out
+        if require_dead_owner:
+            for sid in sids:
+                owner_file = (wt / ".pedacito" / "sessions_state" / sid
+                              / "owner.pid")
+                try:
+                    owner = json.loads(owner_file.read_text(encoding="utf-8"))
+                    pid = int((owner or {}).get("pid") or 0)
+                except (OSError, ValueError, TypeError, AttributeError):
+                    out["detail"] = ("no authoritative cross-process "
+                                     "ownership/liveness proof: owner.pid is "
+                                     f"missing or unreadable for {sid}")
+                    return out
+                if pid <= 0 or wt_mod.is_pid_alive(pid):
+                    out["detail"] = ("no authoritative cross-process "
+                                     "ownership/liveness proof: owner pid "
+                                     f"{pid} for {sid} is still alive")
+                    return out
+        try:
+            detected_branch = wt_mod._worktree_branch(wt)
+        except Exception:
+            detected_branch = ""
+
+    branch_name = str(branch or detected_branch or "").strip()
+    if branch_name and not _safe_pedacito_branch(branch_name):
+        out["detail"] = (f"refusing to delete non-Pedacito branch "
+                         f"{branch_name!r}")
+        return out
+    if dry_run:
+        out.update(ok=True, branch=branch_name,
+                   detail="would remove " + (
+                       f"worktree {wt}" if exists else "recorded branch")
+                       + (f" and branch {branch_name}" if branch_name else ""))
+        return out
+
+    if exists:
+        handle = wt_mod.WorktreeHandle(
+            repo_root=repo, path=wt, branch=detected_branch,
+            name=wt.name, session_id=(out["session_ids"][0]
+                                      if out["session_ids"] else ""),
+            state_path=(wt / ".pedacito" / "sessions_state"
+                        / (out["session_ids"][0] if out["session_ids"] else "")))
+        try:
+            wt_mod.remove_session_worktree(handle, force=True,
+                                           delete_branch=False)
+            out["removed_worktree"] = not wt.exists()
+        except Exception as exc:  # noqa: BLE001
+            out["detail"] = f"worktree removal failed: {exc}"
+            return out
+        if wt.exists():
+            out["detail"] = f"worktree removal left {wt} in place"
+            return out
+
+    if branch_name:
+        try:
+            exists_branch = bool(wt_mod._git(
+                repo, ["branch", "--list", branch_name]).strip())
+            if exists_branch:
+                wt_mod._git(repo, ["branch", "-D", branch_name])
+                out["removed_branch"] = True
+        except Exception as exc:  # noqa: BLE001
+            out["detail"] = f"branch cleanup failed for {branch_name}: {exc}"
+            return out
+    try:
+        wt_mod._git(repo, ["worktree", "prune"])
+    except Exception:
+        pass
+    out.update(ok=True, branch=branch_name,
+               detail=("removed worktree and branch" if out["removed_worktree"]
+                       and out["removed_branch"] else
+                       "removed worktree" if out["removed_worktree"] else
+                       "removed branch" if out["removed_branch"] else
+                       "nothing to remove"))
+    return out
+
+
 def recover(root: Path | str, task_id: str, *, action: str,
             dry_run: bool = True) -> dict[str, Any]:
     """Preview or apply a recovery action for one task's journal.
@@ -846,10 +1090,120 @@ def recover(root: Path | str, task_id: str, *, action: str,
             return result
         result.update(resumable=cand.resumable, status=cand.status,
                       reason=cand.reason, checkpoint_id=cand.checkpoint_id)
-        result["ok"] = cand.resumable
-        result["code"] = "resume_unavailable"
-        result["detail"] = f"cannot resume: {cand.reason}"
-        return result
+        if not cand.resumable:
+            result["ok"] = False
+            result["code"] = "resume_unavailable"
+            result["detail"] = f"cannot resume: {cand.reason}"
+            return result
+        journal_wal_id = records[-1].wal_id or records[0].wal_id
+        resolved_id, detail, code, error = _verify_recovery_checkpoint(
+            root, cand.checkpoint_id, journal_wal_id)
+        if detail:
+            result.update(detail=detail, code=code, error=error)
+            if resolved_id:
+                result["checkpoint_id"] = resolved_id
+            return result
+        if dry_run:
+            result.update(ok=True, code="resume_preview",
+                          restored_checkpoint=resolved_id,
+                          detail=(f"would reconcile the workspace to "
+                                  f"checkpoint {resolved_id} and mark the "
+                                  "task resumable"))
+            return result
+        locked, reason = _acquire_project_lock(root)
+        if not locked:
+            result["detail"] = reason
+            result["code"] = "project_busy"
+            result["error"] = str(reason)
+            return result
+        try:
+            recs2, torn2, corrupt2, non_durable2 = _read_journal_with_status(path)
+            if not recs2:
+                result["detail"] = "the journal changed and is now empty or corrupt"
+                result["code"] = "journal_changed_empty"
+                return result
+            has_fsync_error2 = any(r.kind == FSYNC_ERROR_KIND for r in recs2)
+            if recs2[-1].kind == "task_end":
+                if torn2 or corrupt2 or non_durable2 or has_fsync_error2:
+                    result["detail"] = ("refusing to treat this task as "
+                                        "terminal: the journal changed and is "
+                                        "no longer intact")
+                    result["code"] = "journal_not_intact"
+                else:
+                    result["detail"] = ("the task became terminal since the "
+                                        "preview")
+                    result["code"] = "terminal"
+                return result
+            if corrupt2 or torn2 or non_durable2 or has_fsync_error2:
+                result["detail"] = ("refusing to resume: the journal changed "
+                                    "and is no longer intact")
+                result["code"] = "journal_not_intact"
+                return result
+            cand2 = _candidate(path, recs2, torn2, corrupt2, non_durable2)
+            if cand2 is None or not cand2.resumable:
+                result["detail"] = ("no completed-step boundary is available "
+                                    "to resume from")
+                result["code"] = "resume_unavailable"
+                return result
+            journal_wal_id2 = recs2[-1].wal_id or recs2[0].wal_id
+            resolved_id2, detail2, code2, error2 = \
+                _verify_recovery_checkpoint(root, cand2.checkpoint_id,
+                                            journal_wal_id2)
+            if detail2:
+                result.update(detail=detail2, code=code2, error=error2)
+                if resolved_id2:
+                    result["checkpoint_id"] = resolved_id2
+                return result
+            from . import checkpoints
+            restore = (getattr(checkpoints, "restore_checkpoint", None)
+                       or getattr(checkpoints, "restore", None))
+            if not callable(restore):
+                result["detail"] = "no checkpoint restore function available"
+                result["code"] = "restore_unavailable"
+                return result
+            restored = restore(root, resolved_id2)
+            if isinstance(restored, dict) and restored.get("ok") is False:
+                result["detail"] = ("checkpoint restore reported failure: "
+                                    f"{restored.get('detail') or restored}")
+                result["code"] = "restore_failed"
+                result["error"] = str(restored.get("detail") or restored)
+                return result
+            if isinstance(restored, dict) and restored.get("skipped"):
+                result["detail"] = (f"checkpoint restore was partial "
+                                    f"({len(restored['skipped'])} file(s) "
+                                    "skipped); refusing to mark the task "
+                                    "resumable")
+                result["code"] = "restore_partial"
+                result["skipped"] = len(restored["skipped"])
+                return result
+            if isinstance(restored, dict) and restored.get("safety_id"):
+                result["safety_id"] = str(restored["safety_id"])
+            durable, err = _append_terminal(
+                path,
+                wal_id=journal_wal_id2,
+                title=recs2[-1].task_id or recs2[0].task_id or path.stem,
+                session_id=recs2[-1].session_id or recs2[0].session_id,
+                status="resumed",
+                restored_checkpoint=resolved_id2)
+            if not durable:
+                result["detail"] = (f"checkpoint reconciled but the terminal "
+                                    f"record was not durable: {err}")
+                result["code"] = "terminal_not_durable"
+                result["error"] = str(err)
+                result["restored_checkpoint"] = resolved_id2
+                return result
+            result.update(ok=True, restored_checkpoint=resolved_id2,
+                          code="resume_applied",
+                          detail=(f"reconciled workspace to checkpoint "
+                                  f"{resolved_id2}; task marked resumed"))
+            return result
+        except Exception as exc:  # noqa: BLE001 - recovery reports, never raises
+            result["detail"] = f"resume failed: {exc}"
+            result["code"] = "restore_failed"
+            result["error"] = str(exc)
+            return result
+        finally:
+            _release_project_lock(root)
 
     if action == "rollback":
         if corrupt or torn or non_durable \
@@ -985,16 +1339,114 @@ def recover(root: Path | str, task_id: str, *, action: str,
             _release_project_lock(root)
 
     # action == "cleanup"
-    # No authoritative cross-process ownership/liveness mechanism exists in
-    # this release to prove a specific recorded worktree is orphaned (a
-    # caller-supplied session set is not proof that every session and OS
-    # process was enumerated). Refuse rather than falsely claim orphan status.
-    result["detail"] = ("cleanup requires an authoritative cross-process "
-                        "ownership/liveness check for the precise worktree/"
-                        "session, which is not available in this release; "
-                        "refusing")
-    result["code"] = "cleanup_unavailable"
-    return result
+    if corrupt or torn or non_durable \
+            or any(r.kind == FSYNC_ERROR_KIND for r in records):
+        result["detail"] = ("refusing cleanup: the journal is not intact "
+                            "(corrupt/torn/durability-lost)")
+        result["code"] = "journal_not_intact"
+        return result
+    entries = _recorded_worktrees(records)
+    if not entries:
+        result["detail"] = ("no authoritative cross-process ownership/liveness "
+                            "proof: no worktree was recorded for this journal")
+        result["code"] = "cleanup_unavailable"
+        return result
+    if dry_run:
+        previews = [cleanup_worktree(root, entry["path"],
+                                     branch=entry.get("branch", ""),
+                                     require_dead_owner=True, dry_run=True)
+                    for entry in entries]
+        failed = [p for p in previews if not p.get("ok")]
+        result["worktrees"] = previews
+        if failed:
+            result["detail"] = str(failed[0].get("detail") or
+                                   "worktree cleanup refused")
+            result["code"] = "cleanup_unavailable"
+            return result
+        result.update(ok=True, code="cleanup_preview",
+                      detail=("would clean up "
+                              f"{len(previews)} recorded worktree(s)"))
+        return result
+
+    locked, reason = _acquire_project_lock(root)
+    if not locked:
+        result["detail"] = reason
+        result["code"] = "project_busy"
+        result["error"] = str(reason)
+        return result
+    try:
+        recs2, torn2, corrupt2, non_durable2 = _read_journal_with_status(path)
+        if not recs2:
+            result["detail"] = "the journal changed and is now empty or corrupt"
+            result["code"] = "journal_changed_empty"
+            return result
+        has_fsync_error2 = any(r.kind == FSYNC_ERROR_KIND for r in recs2)
+        if recs2[-1].kind == "task_end":
+            if torn2 or corrupt2 or non_durable2 or has_fsync_error2:
+                result["detail"] = ("refusing to treat this task as terminal: "
+                                    "the journal changed and is no longer intact")
+                result["code"] = "journal_not_intact"
+            else:
+                result["detail"] = "the task became terminal since the preview"
+                result["code"] = "terminal"
+            return result
+        if corrupt2 or torn2 or non_durable2 or has_fsync_error2:
+            result["detail"] = ("refusing cleanup: the journal changed and is "
+                                "no longer intact")
+            result["code"] = "journal_not_intact"
+            return result
+        entries2 = _recorded_worktrees(recs2)
+        if not entries2:
+            result["detail"] = ("no authoritative cross-process "
+                                "ownership/liveness proof: no worktree was "
+                                "recorded for this journal")
+            result["code"] = "cleanup_unavailable"
+            return result
+        cleaned: list[dict[str, Any]] = []
+        for entry in entries2:
+            res = cleanup_worktree(root, entry["path"],
+                                   branch=entry.get("branch", ""),
+                                   require_dead_owner=True, dry_run=False)
+            cleaned.append(res)
+            if not res.get("ok"):
+                result["worktrees"] = cleaned
+                result["detail"] = str(res.get("detail") or
+                                       "worktree cleanup refused")
+                result["code"] = "cleanup_unavailable"
+                return result
+        removed_paths = [str(c.get("path")) for c in cleaned
+                         if c.get("removed_worktree")]
+        removed_branches = [str(c.get("branch")) for c in cleaned
+                            if c.get("removed_branch")]
+        result["worktrees"] = cleaned
+        result["removed_worktrees"] = removed_paths
+        result["removed_branches"] = removed_branches
+        journal_wal_id = recs2[-1].wal_id or recs2[0].wal_id
+        durable, err = _append_terminal(
+            path,
+            wal_id=journal_wal_id,
+            title=recs2[-1].task_id or recs2[0].task_id or path.stem,
+            session_id=recs2[-1].session_id or recs2[0].session_id,
+            status="cleaned_up",
+            removed_worktrees=removed_paths,
+            removed_branches=removed_branches)
+        if not durable:
+            result["detail"] = (f"worktrees cleaned but the terminal record "
+                                f"was not durable: {err}")
+            result["code"] = "terminal_not_durable"
+            result["error"] = str(err)
+            return result
+        result.update(ok=True, code="cleanup_applied",
+                      detail=(f"cleaned up {len(removed_paths)} worktree(s) "
+                              f"and {len(removed_branches)} branch(es)"))
+        return result
+    except Exception as exc:  # noqa: BLE001 - recovery reports, never raises
+        result["detail"] = f"cleanup failed: {exc}"
+        result["code"] = "cleanup_unavailable"
+        result["error"] = str(exc)
+        return result
+    finally:
+        _release_project_lock(root)
 
 
 def find_incomplete_tasks(root: Path | str) -> list[dict[str, Any]]:
@@ -1023,7 +1475,8 @@ def find_incomplete_tasks(root: Path | str) -> list[dict[str, Any]]:
         first = records[0]
         last = records[-1]
         checkpoint_id = _last_checkpoint(records)
-        resumable = False  # resume is not implemented (see _candidate)
+        cand = _candidate(path, records, torn, corrupt, non_durable)
+        resumable = bool(cand.resumable) if cand is not None else False
         out.append({
             "task_id": last.task_id or first.task_id or path.stem,
             "session_id": last.session_id or first.session_id,

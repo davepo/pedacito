@@ -416,14 +416,14 @@ def test_list_recovery_and_candidate_fields(tmp_path):
     assert c.journal_path == pend.path
 
 
-def test_candidate_never_advertises_resume(tmp_path):
+def test_candidate_never_advertises_resume_before_a_completed_step(tmp_path):
     j = journal.TaskJournal(tmp_path, "task", session_id="s")
     j.append("task_start")
     j.append("checkpoint", checkpoint_id="cp_x", phase="pre")
     result = journal.recover(tmp_path, j.wal_id, action="resume")
     assert result["ok"] is False
     assert result["resumable"] is False
-    assert "resume is not implemented" in result["reason"]
+    assert "completed-step boundary" in result["reason"]
 
 
 def test_recover_resume_refuses_without_checkpoint(tmp_path):
