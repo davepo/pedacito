@@ -366,8 +366,34 @@ def _profile_cfg(cfg, name: str):
     return new
 
 
+def _image_profile_rank(cfg, name: str) -> int:
+    """Rank a configured image profile: 0 = not an image generator, 1 =
+    name-heuristic only, 2 = metadata-verified (explicit `modality = "image"`
+    or authoritative server `labels`/`recipe`)."""
+    if not profile_is_image_model(cfg, name):
+        return 0
+    profiles = getattr(cfg, "profiles", None) or {}
+    body = profiles.get(name) if isinstance(profiles, dict) else None
+    if isinstance(body, dict):
+        modality = str(body.get("modality", "") or "").strip().lower()
+        if modality == "image":
+            return 2
+        meta = metadata_modality(labels=body.get("labels"),
+                                 recipe=body.get("recipe"))
+        if meta == "image":
+            return 2
+    return 1
+
+
 def _find_image_profile_name(cfg, explicit: str | None = None) -> str | None:
-    """The image profile's NAME (no config derivation, no network)."""
+    """The image profile's NAME (no config derivation, no network).
+
+    Resolution order: explicit `--profile` -> `cfg.image_profile` -> the
+    active profile when it is an image generator -> metadata-verified image
+    profiles (`labels=["image"]` / `recipe="sd-cpp"` / explicit modality) ->
+    heuristic-only name matches. Dispatches therefore never silently pick a
+    different image-named profile from merged config over the active one.
+    """
     profiles = getattr(cfg, "profiles", None) or {}
     if explicit:
         name = str(explicit).strip()
@@ -375,10 +401,19 @@ def _find_image_profile_name(cfg, explicit: str | None = None) -> str | None:
     image_profile = str(getattr(cfg, "image_profile", "") or "").strip()
     if image_profile and image_profile in profiles:
         return image_profile
+    active = str(getattr(cfg, "active_profile", "") or "").strip()
+    if active and active in profiles and profile_is_image_model(cfg, active):
+        return active
+    best: str | None = None
+    best_rank = 0
     for name in profiles:
-        if profile_is_image_model(cfg, name):
-            return name
-    return None
+        rank = _image_profile_rank(cfg, name)
+        if rank > best_rank:
+            best = name
+            best_rank = rank
+            if rank >= 2:
+                break
+    return best
 
 
 def has_image_profile(cfg) -> bool:
@@ -766,8 +801,64 @@ def apply_image_preset(prompt: str, preset: str = "") -> str:
     return text.rstrip().rstrip(",.") + ". " + guidance
 
 
+_DETERMINISTIC_IMAGE_ERROR_CODES = frozenset({
+    "unsupported_operation", "model_load_error",
+})
+
+
+def _image_error_fields(resp) -> tuple[str, str, str, object]:
+    """Best-effort `(code, type, message, payload)` from a server response."""
+    payload = None
+    try:
+        payload = resp.json()
+    except Exception:
+        payload = None
+    code = err_type = message = ""
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            code = str(err.get("code") or "").strip().lower()
+            err_type = str(err.get("type") or "").strip().lower()
+            message = str(err.get("message") or err.get("detail") or "")
+        elif isinstance(err, str):
+            message = err
+        if not code:
+            code = str(payload.get("code") or "").strip().lower()
+        if not err_type:
+            err_type = str(payload.get("type") or "").strip().lower()
+        if not message:
+            message = str(payload.get("message") or "")
+    # Lemonade sometimes puts the code only in `type` and vice versa.
+    if not code:
+        code = err_type
+    if not err_type:
+        err_type = code
+    return code, err_type, message, payload
+
+
+def _is_deterministic_image_error(resp) -> bool:
+    """True for a deterministic backend rejection that must never be retried
+    as VRAM contention or annotated with a VRAM hint."""
+    code, err_type, message, _payload = _image_error_fields(resp)
+    hay = " ".join((code, err_type, message)).lower()
+    if any(token in hay for token in _DETERMINISTIC_IMAGE_ERROR_CODES):
+        return True
+    if "not supported by gpu" in hay or "llama-server failed to start" in hay:
+        return True
+    if "failed to load model" in hay and not any(
+            token in hay for token in _VRAM_FAILURE_TOKENS):
+        return True
+    try:
+        text = str(getattr(resp, "text", "") or "").lower()
+    except Exception:
+        text = ""
+    return any(token in text for token in _DETERMINISTIC_IMAGE_ERROR_CODES)
+
+
 def _looks_like_vram_failure(resp) -> bool:
     """True for an error response whose body names VRAM/OOM pressure."""
+    if _is_deterministic_image_error(resp):
+        return False
     try:
         status = int(getattr(resp, "status_code", 0) or 0)
     except (TypeError, ValueError):
@@ -778,7 +869,10 @@ def _looks_like_vram_failure(resp) -> bool:
         text = str(getattr(resp, "text", "") or "").lower()
     except Exception:
         return False
-    return any(token in text for token in _VRAM_FAILURE_TOKENS)
+    if any(token in text for token in _VRAM_FAILURE_TOKENS):
+        return True
+    _code, _type, message, _payload = _image_error_fields(resp)
+    return any(token in message.lower() for token in _VRAM_FAILURE_TOKENS)
 
 
 # B-32: a local image server under VRAM pressure can answer a raw HTTP 500
@@ -789,25 +883,34 @@ _VRAM_RETRY_WAIT_S = 2.0
 
 
 def _looks_like_vram_contention(resp) -> bool:
-    """True for a raw server-side failure or an empty-results reply that the
-    OOM-token check misses (B-32). Only used for LOCAL servers."""
+    """True ONLY for an OOM/VRAM-token reply, an explicit "no results"
+    message, or an HTTP-200 empty-results reply. Deterministic backend errors
+    (`unsupported_operation`, `model_load_error`) and other raw HTTP 500s are
+    never misclassified as VRAM contention. Only used for LOCAL servers."""
+    if _is_deterministic_image_error(resp):
+        return False
     try:
         status = int(getattr(resp, "status_code", 0) or 0)
     except (TypeError, ValueError):
         return False
-    if status in (500, 502, 503, 507):
+    if _looks_like_vram_failure(resp):
         return True
     try:
         text = str(getattr(resp, "text", "") or "").lower()
     except Exception:
         text = ""
-    if "no results" in text:
+    _code, _type, message, payload = _image_error_fields(resp)
+    hay = (text + " " + message).lower()
+    if any(token in hay for token in _VRAM_FAILURE_TOKENS):
+        return True
+    if "no results" in hay:
         return True
     if status == 200:
-        try:
-            payload = resp.json()
-        except Exception:
-            return False
+        if not isinstance(payload, dict):
+            try:
+                payload = resp.json()
+            except Exception:
+                return False
         data = payload.get("data") if isinstance(payload, dict) else None
         if isinstance(data, list) and not data:
             return True
@@ -885,6 +988,33 @@ def _slug(prompt: str) -> str:
     return s[:40] or "image"
 
 
+def _validate_image_destination(cfg, resolved_root: Path, dest: Path,
+                                rel: str, *, output_path_supplied: bool) -> None:
+    """Apply the write-policy, sensitive-path, and protected-path gates to a
+    resolved image destination. Both the route and `generate_image` call this
+    BEFORE any network request so refused paths fail fast. `.pedacito/images/`
+    is the GUI's generated-image area and stays allowed (it is not VCS state
+    written by the model)."""
+    from . import policy as policy_mod
+    from . import safety
+    try:
+        d = policy_mod.enforce(cfg, "write", rel, root=resolved_root)
+    except Exception as exc:
+        raise ImageGenError(f"policy evaluation error (write): {exc}")
+    if d is not None and d.decision == "deny":
+        raise ImageGenError(f"refused by policy ({d.matched_rule}): {d.reason}")
+    allowed, why = security.check_sensitive_write(
+        resolved_root, rel, action="write")
+    if not allowed:
+        raise ImageGenError(f"refused: {why}")
+    if output_path_supplied:
+        low = rel.replace("\\", "/").lower()
+        if not low.startswith(".pedacito/images/"):
+            why = safety.is_protected(rel, cfg)
+            if why:
+                raise ImageGenError(f"refused: {why}")
+
+
 def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
                    cfg_scale=None, seed=None, negative_prompt="", profile=None,
                    root=None, timeout=None, user_out: bool = False,
@@ -919,6 +1049,22 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
         raise ImageGenError(
             "The image profile is missing a model id or base_url. Set both in "
             f"the [profiles.{profile_name}] table (model and base_url).")
+
+    # Resolve and validate an explicit output path BEFORE eviction probes or
+    # the image POST, so a refused path never makes the server generate an
+    # image only to discard it.
+    early_dest = None
+    early_rel = ""
+    if output_path and not user_out:
+        early_dest = security.resolve_safe_path(resolved_root,
+                                                str(output_path))
+        try:
+            early_rel = early_dest.relative_to(resolved_root).as_posix()
+        except ValueError:
+            early_rel = str(early_dest)
+        _validate_image_destination(
+            cfg, resolved_root, early_dest, early_rel,
+            output_path_supplied=True)
 
     try:
         local_server = bool(_is_local_server(pcfg))
@@ -1064,13 +1210,27 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
         resp = _post(body)
 
     if resp.status_code != 200:
+        deterministic_error = _is_deterministic_image_error(resp)
         try:
-            detail = str(resp.text or "")[:300]
+            detail = str(resp.text or "")[:2000]
         except Exception:
             detail = ""
-        if vram_handoff:
+        if not detail:
+            try:
+                _c, _t, _m, _payload = _image_error_fields(resp)
+                if _payload is not None:
+                    import json as _json
+                    detail = _json.dumps(_payload, ensure_ascii=False)[:2000]
+                elif _m:
+                    detail = _m[:2000]
+            except Exception:
+                detail = ""
+        if vram_handoff and not deterministic_error:
             detail = f"{detail}; {vram_handoff}"
-        if local_server and resp.status_code in (500, 502, 503, 507):
+        if local_server and not deterministic_error and (
+                _looks_like_vram_failure(resp)
+                or _looks_like_vram_contention(resp)
+                or vram_retried):
             detail += ("; the image model may not fit in free VRAM while "
                        "another model is resident -- wait for the lease to "
                        "free or evict the resident text model, then retry "
@@ -1119,40 +1279,31 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
             dest = (out_p.resolve() if out_p.is_absolute()
                     else (resolved_root / out_p).resolve())
             dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                rel = dest.relative_to(resolved_root).as_posix()
+            except ValueError:
+                rel = str(dest)
         else:
-            dest = security.resolve_safe_path(resolved_root, str(output_path))
+            dest = early_dest
+            rel = early_rel
     else:
         ext = {"png": "png", "jpg": "jpg", "webp": "webp"}.get(fmt, "bin")
         name = f"{time.strftime('%Y%m%d-%H%M%S')}_{_slug(str(prompt or ''))}.{ext}"
         dest = security.resolve_safe_path(
             resolved_root, str(Path(".pedacito") / "images" / name))
-    try:
-        rel = dest.relative_to(resolved_root).as_posix()
-    except ValueError:
-        rel = str(dest)
+        try:
+            rel = dest.relative_to(resolved_root).as_posix()
+        except ValueError:
+            rel = str(dest)
 
     # H7: refuse to write the image bytes over a secret/credential path
     # (`.env`, `id_rsa`), a VCS/hook path (`.git/hooks/x`), or the trusted
-    # policy file (`.pedacito/policy.toml`). The default output lives under
-    # `.pedacito/images/`, which is exempt from the protected-path guard.
-    if not user_out:
-        from . import policy as policy_mod
-        from . import safety
-        try:
-            d = policy_mod.enforce(cfg, "write", rel, root=resolved_root)
-        except Exception as exc:
-            raise ImageGenError(f"policy evaluation error (write): {exc}")
-        if d is not None and d.decision == "deny":
-            raise ImageGenError(
-                f"refused by policy ({d.matched_rule}): {d.reason}")
-        allowed, why = security.check_sensitive_write(
-            resolved_root, rel, action="write")
-        if not allowed:
-            raise ImageGenError(f"refused: {why}")
-        if output_path:
-            why = safety.is_protected(rel, cfg)
-            if why:
-                raise ImageGenError(f"refused: {why}")
+    # policy file (`.pedacito/policy.toml`). Explicit paths were already
+    # validated before the server call; the default stays under
+    # `.pedacito/images/` (exempt from the protected-path guard).
+    if not user_out and not early_dest:
+        _validate_image_destination(
+            cfg, resolved_root, dest, rel, output_path_supplied=bool(output_path))
 
     fileio.write_bytes(dest, image_bytes)
 

@@ -1005,6 +1005,16 @@ def _main(argv=None) -> int:
             pass
         return code
 
+    # R10-NEW-04: validate --image attachments BEFORE config loading/server
+    # probes, index work, client.check(), or client.warmup(), so malformed or
+    # missing inputs never cold-load a huge local model or hit the server.
+    try:
+        cli_images = _load_cli_images(args)
+    except (OSError, ValueError) as e:
+        msg = f"ERROR: {e}"
+        print(msg, file=sys.stderr)
+        return _emit_ask_json_early_error(msg, 2, None)
+
     if ask_json:
         # BUG-15: only an EXPLICIT --review is a conflict worth naming; the
         # `--json` contract already implies --no-review, and the config's
@@ -1768,13 +1778,6 @@ def _main(argv=None) -> int:
         # Slash commands rebind these, so share them through a dict.
         locals_ref = {"cfg": cfg, "client": client, "agent": agent, "idx": idx,
                       "resume_context": resume_context}
-
-        try:
-            cli_images = _load_cli_images(args)
-        except (OSError, ValueError) as e:
-            msg = f"ERROR: {e}"
-            print(msg, file=sys.stderr)
-            return _emit_ask_json_early_error(msg, 2, cfg)
 
         if args.cmd in ("ask", "auto"):
             # --allow-tool: task-local, validated, and cleared after the run.

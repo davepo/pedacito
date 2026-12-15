@@ -206,6 +206,111 @@ def _opt_float(val):
     except (TypeError, ValueError):
         return None
 
+# Active `/api/image/generate` requests keyed by their client-supplied
+# `cancel_id`; `/api/image/cancel` sets the matching event and client
+# disconnects are detected from the request socket while the model loads.
+_IMAGE_GENERATE_CANCELS: dict = {}
+_IMAGE_GENERATE_LOCK = threading.Lock()
+
+
+def _find_request_socket():
+    """The socket of the HTTP handler currently calling this route, if any."""
+    try:
+        frame = sys._getframe(1)
+    except Exception:
+        return None
+    while frame is not None:
+        handler = frame.f_locals.get("self")
+        if isinstance(handler, BaseHTTPRequestHandler):
+            return getattr(handler, "connection", None)
+        frame = frame.f_back
+    return None
+
+
+class _ImageCancelWatcher:
+    """Cancel-event adapter that also notices a disconnected HTTP client."""
+
+    def __init__(self, event, sock=None):
+        self._event = event
+        self._sock = sock
+
+    def set(self) -> None:
+        self._event.set()
+
+    def clear(self) -> None:
+        self._event.clear()
+
+    def is_set(self) -> bool:
+        if self._event.is_set():
+            return True
+        sock = self._sock
+        if sock is None:
+            return False
+        try:
+            import select as _select
+            import socket as _socket
+            if sock.fileno() < 0:
+                return True
+            readable, _w, _x = _select.select([sock], [], [], 0)
+            if readable:
+                try:
+                    peek = sock.recv(1, _socket.MSG_PEEK)
+                except (BlockingIOError, InterruptedError):
+                    return False
+                except OSError:
+                    return True
+                if not peek:
+                    return True
+        except (OSError, ValueError, AttributeError):
+            return True
+        return False
+
+
+def _normalize_gui_image_output_path(raw: str, *, scratchpad: bool):
+    """Validate and normalize the GUI ImageGen Save path BEFORE generation.
+
+    Scratchpad saves stay under `.pedacito/images/` (a bare name is placed
+    there, while an explicit safe `.pedacito/images/...` path is kept as-is).
+    Traversal, absolute paths, and VCS/Pedacito state paths are refused here
+    so no image request is ever sent for a doomed path.
+    """
+    cleaned = str(raw or "").strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned:
+        return None
+    if cleaned.startswith(("/", "~")) or (
+            len(cleaned) > 1 and cleaned[1] == ":") or any(
+                part == ".." for part in cleaned.split("/")):
+        raise ValueError(
+            "refused: output path must stay inside the workspace")
+    low = cleaned.lower()
+    in_pedacito_images = (low.startswith(".pedacito/images/")
+                          and len(cleaned.split("/")) >= 3
+                          and bool(cleaned.rsplit("/", 1)[-1]))
+    in_vcs_state = (low.startswith((".git/", ".pedacito/"))
+                    or "/.git/" in "/" + low
+                    or "/.pedacito/" in "/" + low)
+    if scratchpad:
+        if in_pedacito_images:
+            return cleaned
+        if in_vcs_state:
+            raise ValueError(
+                f"refused: `{cleaned}` is VCS/Pedacito state "
+                "(.git/ and .pedacito/ are never written by the model)")
+        name = Path(cleaned).name
+        if not name:
+            raise ValueError("refused: output path must name a file")
+        return str(Path(".pedacito") / "images" / name)
+    # Workspace: `.pedacito/images/...` is the generated-image area; other
+    # `.git/`/`.pedacito/` paths stay refused before any server call.
+    if in_vcs_state and not in_pedacito_images:
+        raise ValueError(
+            f"refused: `{cleaned}` is VCS/Pedacito state "
+            "(.git/ and .pedacito/ are never written by the model)")
+    return cleaned
+
+
 @post("/api/image/generate")
 def _image_generate(q, body):
     """Generate one image using a configured image profile and save it inside
@@ -214,6 +319,7 @@ def _image_generate(q, body):
     from .. import config as config_mod
     from .. import imagegen
 
+    body = body or {}
     prompt = str(body.get("prompt") or "").strip()
     if not prompt:
         return 400, {"ok": False, "detail": "Prompt is required."}
@@ -227,21 +333,43 @@ def _image_generate(q, body):
     cfg_scale = _opt_float(body.get("cfg_scale"))
     seed = _opt_int(body.get("seed"))
     profile = str(body.get("profile") or "").strip() or None
+    cancel_id = str(body.get("cancel_id") or "").strip()
+
+    scratchpad = STATE.root is None
+    if output_path:
+        try:
+            output_path = _normalize_gui_image_output_path(
+                output_path, scratchpad=scratchpad)
+        except ValueError as e:
+            return 400, {"ok": False, "detail": str(e)}
 
     root = _effective_root()
-    if STATE.root is None and output_path:
-        # When no project is open, keep generated files inside scratchpad
-        # `.pedacito/images/` so `/api/image/file` containment stays strict.
-        cleaned = output_path.lstrip("/\\")
-        if not cleaned.startswith(".pedacito/images/"):
-            output_path = str(Path(".pedacito") / "images" / Path(cleaned).name)
-
     with STATE.lock:
         cfg = STATE.cfg
     if cfg is None:
         cfg = config_mod.load(root=root, require_hardware=False,
                               warn_budgets=False)
 
+    if output_path:
+        try:
+            early_dest = security.resolve_safe_path(root, output_path)
+            try:
+                early_rel = early_dest.relative_to(root.resolve()).as_posix()
+            except (ValueError, OSError):
+                early_rel = str(early_dest)
+            imagegen._validate_image_destination(
+                cfg, root.resolve(), early_dest, early_rel,
+                output_path_supplied=True)
+        except security.SecurityError as e:
+            return 403, {"ok": False, "detail": str(e)}
+        except imagegen.ImageGenError as e:
+            return 400, {"ok": False, "detail": str(e)}
+
+    cancel_event = threading.Event()
+    cancel_key = cancel_id or f"__anon_{id(cancel_event)}"
+    with _IMAGE_GENERATE_LOCK:
+        _IMAGE_GENERATE_CANCELS[cancel_key] = cancel_event
+    watcher = _ImageCancelWatcher(cancel_event, _find_request_socket())
     try:
         res = imagegen.generate_image(
             cfg, prompt,
@@ -253,11 +381,15 @@ def _image_generate(q, body):
             negative_prompt=negative,
             profile=profile,
             root=root,
+            cancel_event=watcher,
         )
     except security.SecurityError as e:
         return 403, {"ok": False, "detail": str(e)}
     except imagegen.ImageGenError as e:
         return 400, {"ok": False, "detail": str(e)}
+    finally:
+        with _IMAGE_GENERATE_LOCK:
+            _IMAGE_GENERATE_CANCELS.pop(cancel_key, None)
 
     rel_path = str(res.get("rel_path") or "")
     url = "/api/image/file?path=" + quote(rel_path, safe="/")
@@ -275,6 +407,24 @@ def _image_generate(q, body):
         "vram_handoff": str(res.get("vram_handoff") or ""),
         "retried": bool(res.get("retried")),
     }
+
+@post("/api/image/cancel")
+def _image_cancel(q, body=None):
+    """Signal cancellation of an in-flight `/api/image/generate` request."""
+    body = body or {}
+    cancel_id = str(body.get("cancel_id") or "").strip()
+    with _IMAGE_GENERATE_LOCK:
+        if cancel_id:
+            events = [_IMAGE_GENERATE_CANCELS.get(cancel_id)]
+        else:
+            events = list(_IMAGE_GENERATE_CANCELS.values())
+    hit = False
+    for ev in events:
+        if ev is not None:
+            ev.set()
+            hit = True
+    return 200, {"ok": True, "cancelled": hit}
+
 
 @get("/api/image/file")
 def _image_file(q, body=None):

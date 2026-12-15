@@ -1407,7 +1407,14 @@ class CommandsMixin:
         except Exception:
             pass
         from .. import explain as explain_mod
-        self._append(f"\u00bb {'/plan' if plan else '/ask'} {question}", "user")
+        run_images = self._collect_task_images(question)
+        if run_images:
+            names = ", ".join(img.get("name", "image") for img in run_images)
+            self._append(
+                f"\u00bb {'/plan' if plan else '/ask'} {question}  "
+                f"[\U0001f5bc {len(run_images)} img: {names}]", "user")
+        else:
+            self._append(f"\u00bb {'/plan' if plan else '/ask'} {question}", "user")
         user_turn_id = self._mirror_turn("user", question)
         if not self._security_outbound_guard(question):
             self._redraw(force=True)
@@ -1420,6 +1427,10 @@ class CommandsMixin:
                 except Exception:
                     pass
             self.resume_context = ""
+        # Clear staged images once the ask/plan turn is accepted for dispatch.
+        if self.pending_images:
+            self.pending_images.clear()
+            self._dirty = True
         # WP-9107: paint an immediate status frame, then move the heavy
         # backend setup (evict, ensure, warmup) onto the worker so the UI
         # never freezes on the model/index handshake.
@@ -1430,6 +1441,10 @@ class CommandsMixin:
             client, agent, _idx = self._ensure_backend()
             self._sync_pins()
             self._refresh_warmup(client)
+            if run_images:
+                return explain_mod.answer(agent, question, verbose=False,
+                                          stream=not no_stream,
+                                          images=run_images)
             return explain_mod.answer(agent, question, verbose=False,
                                       stream=not no_stream)
 

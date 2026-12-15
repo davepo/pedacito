@@ -162,6 +162,17 @@ function profileSupportsVision(s, profileName) {
   if (cal.is_image_model || cat.is_image_model || cal.modality === 'image' || cat.modality === 'image') {
     return { ok: false, reason: 'image_generator', model, profile: prof };
   }
+  // Authoritative server labels (e.g. ["chat","vision","tool-calling"]) win
+  // over model-name heuristics: qwen3_5-4b-3d-coder-q8-0 is vision-capable
+  // even though its id has no vendor vision marker.
+  const rawLabels = cat.labels != null ? cat.labels : cal.labels;
+  let serverLabels = [];
+  if (Array.isArray(rawLabels)) serverLabels = rawLabels.map((x) => String(x).trim().toLowerCase()).filter(Boolean);
+  else if (typeof rawLabels === 'string') serverLabels = rawLabels.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+  if (serverLabels.length) {
+    const canSee = serverLabels.some((x) => x === 'vision' || x === 'multimodal' || x.indexOf('vision') >= 0);
+    return { ok: canSee, reason: canSee ? 'server_labels' : 'text_only', model, profile: prof };
+  }
   if (typeof cat.vision === 'boolean') return { ok: cat.vision, reason: cat.vision ? 'catalog' : 'text_only', model, profile: prof };
   if (typeof cal.vision === 'boolean') return { ok: cal.vision, reason: cal.vision ? 'calibration' : 'text_only', model, profile: prof };
   const caps = cal.capabilities || cat.capabilities || (cal.card_choices && cal.card_choices.capabilities) || null;

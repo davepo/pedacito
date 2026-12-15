@@ -1225,7 +1225,16 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
             or ""
         ).strip().lower()
         recipe = str(body.get("recipe") or cal.get("recipe") or "").strip().lower()
-        labels = body.get("labels") or cal.get("labels")
+        labels_raw = body.get("labels") or cal.get("labels")
+        if isinstance(labels_raw, str):
+            labels_list = [p.strip() for p in labels_raw.split(",")
+                           if p.strip()]
+        elif isinstance(labels_raw, (list, tuple, set, frozenset)):
+            labels_list = [str(p).strip() for p in labels_raw
+                           if str(p or "").strip()]
+        else:
+            labels_list = []
+        labels = labels_list or None
         is_img = bool(
             modality == "image"
             or imagegen_mod.is_image_model(
@@ -1236,7 +1245,7 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
             )
             or (cal.get("is_image_model") and modality not in ("text", "audio", "embedding"))
         )
-        out.append({
+        entry = {
             "name": name,
             "model": model_id,
             "base_url": base_url,
@@ -1269,7 +1278,23 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
             "max_concurrency": (
                 int(getattr(cfg, "max_concurrency", 0) or 0)
                 if cfg is not None and name == cfg.active_profile else 0),
-        })
+        }
+        # Authoritative server labels/recipe are forwarded to the GUI vision
+        # gate; a `"vision"` label marks a vision-capable chat model even when
+        # its name lacks a vendor vision marker (e.g. qwen3_5-4b-3d-coder).
+        if labels_list:
+            entry["labels"] = labels_list
+        if recipe:
+            entry["recipe"] = recipe
+        vision_flag = cal.get("vision") if isinstance(
+            cal.get("vision"), bool) else None
+        if labels_list:
+            vision_flag = any(
+                ("vision" in lab.lower()) or lab.lower() == "multimodal"
+                for lab in labels_list)
+        if isinstance(vision_flag, bool):
+            entry["vision"] = vision_flag
+        out.append(entry)
     return out
 
 
@@ -4936,6 +4961,35 @@ class State:
                 except _GUI_CORE_ERRORS as exc:
                     logger.debug("Could not load model calibration: %s", exc)
                     cal = {}
+            # Propagate authoritative server labels/recipe recorded on a
+            # saved model card into the calibration/catalog view so GUI vision
+            # gating can honor a server `"vision"` label.
+            try:
+                raw_cards = modelcard._load_all()
+            except Exception:
+                raw_cards = {}
+            if cfg is not None and isinstance(raw_cards, dict):
+                for pname, body in (cfg.profiles or {}).items():
+                    if not isinstance(body, dict):
+                        continue
+                    if body.get("labels") or body.get("recipe"):
+                        continue
+                    model = str(body.get("model")
+                                or getattr(cfg, "model", "") or "")
+                    base = str(body.get("base_url")
+                               or getattr(cfg, "base_url", "")
+                               or "").rstrip("/")
+                    card = raw_cards.get(f"{base}|{model}") if model else None
+                    if not isinstance(card, dict):
+                        continue
+                    labels = card.get("labels")
+                    recipe = card.get("recipe")
+                    if labels or recipe:
+                        cal[pname] = dict(cal.get(pname) or {})
+                        if labels:
+                            cal[pname].setdefault("labels", labels)
+                        if recipe:
+                            cal[pname].setdefault("recipe", recipe)
             det = profile_catalog(cfg, cal)
             for item in det:
                 pname = item.get("name")
@@ -4944,6 +4998,9 @@ class State:
                     cal[pname]["is_hosted"] = bool(item.get("is_hosted"))
                     cal[pname]["is_image_model"] = bool(item.get("is_image_model"))
                     cal[pname]["modality"] = item.get("modality", "text")
+                    for key in ("labels", "recipe", "vision"):
+                        if key in item and item.get(key) is not None:
+                            cal[pname][key] = item[key]
             cal_hash = hashlib.sha256(
                 json.dumps(cal, sort_keys=True, default=str).encode("utf-8")
             ).hexdigest()[:16]

@@ -2218,11 +2218,8 @@ function renameSymbolDialog() {
 // ------------------------------------------------------------------ image generation dialog ---
 function imageGenDialog() {
   const s = S.status || {};
-  const calMap = s.calibration || {};
-  const models = s.profile_models || {};
-  const imgProfiles = Object.keys(calMap).filter((n) => calMap[n] && calMap[n].is_image_model);
-  const activeProf = s.profile || s.default_profile || '';
-  const initialProf = imgProfiles.indexOf(activeProf) >= 0 ? activeProf : (imgProfiles[0] || '');
+  const noProfileLabel = PDC.t('gui.image.no_profile', null, '(no image profile configured)');
+  const es = PDC.lang === 'es';
 
   const promptEl = h('textarea', {
     id: 'imgGenPrompt', rows: '3',
@@ -2250,17 +2247,6 @@ function imageGenDialog() {
       + seamlessGuidance;
   });
   const profSel = h('select', { id: 'imgGenProfile' });
-  if (imgProfiles.length) {
-    imgProfiles.forEach((n) => {
-      const m = models[n] ? ' \u00B7 ' + models[n] : '';
-      const optEl = h('option', { value: n, text: n + m });
-      if (n === initialProf) optEl.selected = true;
-      profSel.appendChild(optEl);
-    });
-  } else {
-    profSel.appendChild(h('option', { value: '', text: PDC.t('gui.image.no_profile', null, '(no image profile configured)') }));
-    profSel.disabled = true;
-  }
 
   const sizes = ['512x512', '768x768', '1024x1024', '1024x768', '768x1024'];
   const sizeSel = h('select', { id: 'imgGenSize' });
@@ -2325,8 +2311,128 @@ function imageGenDialog() {
   const field = (label, el) => h('label', { class: 'img-gen-field' },
     h('span', { class: 'muted small-text', text: label }), el);
 
+  const setupNote = h('div', {
+    class: 'note-box',
+    text: PDC.t('gui.image.setup_hint', null, 'No image profile detected yet. Scan a local image server (e.g. Lemonade sd-cpp) or add a profile with modality = "image" in Settings.'),
+  });
+
+  let modalClosed = false;
+  let busy = false;
+  let controller = null;
+  let cancelId = '';
+  let timer = null;
+  let startedAt = 0;
+  let runSeq = 0;
+  let cancelledRequested = false;
+  let genBtn = null;
+  let cancelBtn = null;
+
+  const collectImageProfiles = (st) => {
+    const src = st || {};
+    const calMap = src.calibration || {};
+    const catMap = (src.profile_catalog && typeof src.profile_catalog === 'object' && !Array.isArray(src.profile_catalog))
+      ? src.profile_catalog : {};
+    const details = Array.isArray(src.profile_details) ? src.profile_details : [];
+    const models = Object.assign({}, src.profile_models || {});
+    const names = [];
+    const add = (n) => { if (n && names.indexOf(n) < 0) names.push(n); };
+    Object.keys(calMap).forEach((n) => {
+      if (calMap[n] && calMap[n].is_image_model) add(n);
+    });
+    Object.keys(catMap).forEach((n) => {
+      if (catMap[n] && catMap[n].is_image_model) add(n);
+      if (catMap[n] && catMap[n].model && !models[n]) models[n] = catMap[n].model;
+    });
+    details.forEach((d) => {
+      if (d && d.is_image_model) add(d.name);
+      if (d && d.name && d.model && !models[d.name]) models[d.name] = d.model;
+    });
+    const activeProf = src.profile || src.default_profile || '';
+    return { names, models, activeProf };
+  };
+
+  const paintProfiles = (st) => {
+    const info = collectImageProfiles(st);
+    const prev = profSel.value || '';
+    clear(profSel);
+    if (!info.names.length) {
+      profSel.appendChild(h('option', { value: '', text: noProfileLabel }));
+      profSel.disabled = true;
+      setupNote.hidden = false;
+      return;
+    }
+    profSel.disabled = false;
+    info.names.forEach((n) => {
+      const m = info.models[n] ? ' \u00B7 ' + info.models[n] : '';
+      profSel.appendChild(h('option', { value: n, text: n + m }));
+    });
+    const wanted = info.names.indexOf(prev) >= 0 ? prev
+      : (info.names.indexOf(info.activeProf) >= 0 ? info.activeProf : info.names[0]);
+    profSel.value = wanted;
+    setupNote.hidden = true;
+  };
+  paintProfiles(s);
+
+  const elapsedLabel = (sec) => PDC.t(
+    'gui.image.generating_elapsed', { seconds: sec },
+    es ? ('Cargando modelo / generando (' + sec + 's)\u2026')
+       : ('Loading model / generating (' + sec + 's)\u2026'));
+
+  const setButtonsBusy = (isBusy) => {
+    if (genBtn) genBtn.disabled = !!isBusy;
+    if (cancelBtn) cancelBtn.disabled = !isBusy;
+  };
+  const stopTimer = () => { if (timer) { clearInterval(timer); timer = null; } };
+  const tickElapsed = () => {
+    if (!busy) return;
+    const sec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+    statusEl.textContent = elapsedLabel(sec);
+  };
+
+  const postImage = (path, payload, signal) => {
+    const headers = { 'Content-Type': 'application/json' };
+    if (S.activeSessionId && S.activeSessionId !== GUI_DEFAULT_SESSION) {
+      headers['X-Pedacito-Session'] = S.activeSessionId;
+    }
+    if (PDC.remote && PDC.remote.token) {
+      headers['Authorization'] = 'Bearer ' + PDC.remote.token;
+      if (PDC.remote.csrf) headers['X-Pedacito-CSRF'] = PDC.remote.csrf;
+    }
+    return fetch(path, {
+      method: 'POST', headers, body: JSON.stringify(payload || {}), signal,
+    }).then((r) => r.json().then(
+      (j) => { j._status = r.status; return j; },
+      () => ({ ok: false, detail: 'bad response', _status: r.status })));
+  };
+
+  const cancelActive = (quiet) => {
+    if (!busy && !controller) { cancelId = ''; stopTimer(); return; }
+    cancelledRequested = true;
+    runSeq += 1;
+    stopTimer();
+    const id = cancelId;
+    cancelId = '';
+    if (id) {
+      try {
+        PDC.api('/api/image/cancel', { cancel_id: id }).catch(() => {});
+      } catch (e) { /* best-effort cancel signal */ }
+    }
+    if (controller) {
+      const ctrl = controller;
+      controller = null;
+      try { ctrl.abort(); } catch (e) { /* already settled */ }
+    }
+    busy = false;
+    setButtonsBusy(false);
+    if (!quiet) {
+      statusEl.textContent = PDC.t('gui.image.cancelled', null,
+        es ? 'Generaci\u00f3n cancelada.' : 'Generation cancelled.');
+      statusEl.className = 'img-gen-status muted small-text';
+    }
+  };
+
   const body = h('div', { class: 'img-gen-dialog' },
-    !imgProfiles.length ? h('div', { class: 'note-box', text: PDC.t('gui.image.setup_hint', null, 'No image profile detected yet. Scan a local image server (e.g. Lemonade sd-cpp) or add a profile with modality = "image" in Settings.') }) : null,
+    setupNote,
     field(PDC.t('gui.image.prompt_label', null, 'Prompt'), promptEl),
     field(PDC.t('gui.image.negative_label', null, 'Negative prompt (optional)'), negEl),
     h('div', { class: 'img-gen-grid' },
@@ -2342,7 +2448,6 @@ function imageGenDialog() {
     previewWrap,
   );
 
-  let busy = false;
   const doGenerate = () => {
     if (busy) return false;
     const prompt = (promptEl.value || '').trim();
@@ -2363,17 +2468,36 @@ function imageGenDialog() {
     if (outVal) payload.output_path = outVal;
     if (presetSel.value) payload.preset = presetSel.value;
 
+    const seq = ++runSeq;
+    cancelledRequested = false;
     busy = true;
-    statusEl.textContent = PDC.t('gui.image.generating', null, 'Generating image\u2026');
+    cancelId = 'img-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    payload.cancel_id = cancelId;
+    const ctrl = new AbortController();
+    controller = ctrl;
+    setButtonsBusy(true);
+    startedAt = Date.now();
+    statusEl.textContent = elapsedLabel(0);
     statusEl.className = 'img-gen-status muted small-text';
-    const genBtn = modal.box && modal.box.querySelector('.modal-foot button.primary');
-    if (genBtn) genBtn.disabled = true;
+    stopTimer();
+    timer = setInterval(tickElapsed, 1000);
 
-    PDC.api('/api/image/generate', payload).then((j) => {
+    const cleanup = () => {
+      if (seq !== runSeq) return false;
       busy = false;
-      if (genBtn) genBtn.disabled = false;
-      if (!j.ok) {
-        statusEl.textContent = j.detail || PDC.t('gui.image.failed', null, 'Image generation failed.');
+      controller = null;
+      cancelId = '';
+      stopTimer();
+      setButtonsBusy(false);
+      return true;
+    };
+
+    postImage('/api/image/generate', payload, ctrl.signal).then((j) => {
+      if (seq !== runSeq) return;
+      if (!cleanup()) return;
+      if (cancelledRequested) return;
+      if (!j || j.ok === false) {
+        statusEl.textContent = (j && j.detail) || PDC.t('gui.image.failed', null, 'Image generation failed.');
         statusEl.className = 'img-gen-status err small-text';
         return;
       }
@@ -2381,39 +2505,89 @@ function imageGenDialog() {
       const dims = (j.width && j.height) ? (j.width + '\u00d7' + j.height) : '';
       const lat = j.elapsed_s != null ? (Number(j.elapsed_s).toFixed(2) + 's') : '';
       const bits = [lastRelPath, dims, lat, j.model || ''].filter(Boolean);
-      metaText.textContent = bits.join(' \u00B7 ');
+      metaText.textContent = bits.join(' \u00b7 ');
       const bust = (j.url.indexOf('?') >= 0 ? '&' : '?') + '_t=' + Date.now();
       lastImageSrc = j.url + bust;
       previewImg.src = lastImageSrc;
       paintPreview();
       previewWrap.hidden = false;
       let doneText = PDC.t('gui.image.done', { path: lastRelPath }, 'Saved to ' + lastRelPath);
-      if (j.vram_handoff) doneText += ' \u00B7 ' + j.vram_handoff;
+      if (j.vram_handoff) doneText += ' \u00b7 ' + j.vram_handoff;
       statusEl.textContent = doneText;
       statusEl.className = 'img-gen-status ok small-text';
       refreshState();
-    }).catch(() => {
-      busy = false;
-      if (genBtn) genBtn.disabled = false;
+    }).catch((err) => {
+      if (seq !== runSeq) return;
+      if (!cleanup()) return;
+      if (cancelledRequested || (err && err.name === 'AbortError')) {
+        statusEl.textContent = PDC.t('gui.image.cancelled', null,
+          es ? 'Generaci\u00f3n cancelada.' : 'Generation cancelled.');
+        statusEl.className = 'img-gen-status muted small-text';
+        return;
+      }
       statusEl.textContent = PDC.t('errors.connection_failed', null, 'Could not reach the server.');
       statusEl.className = 'img-gen-status err small-text';
     });
     return false;
   };
 
+  const closeLabel = PDC.t('common.close', null, 'Close');
+  const cancelLabel = PDC.t('common.cancel', null, 'Cancel');
+  const openSettingsLabel = PDC.t('gui.image.open_settings', null, 'Open Settings');
   const modal = PDC.modal(
     PDC.t('gui.image.dialog_title', null, '\uD83C\uDFA8 Generate Image'),
     body,
     [
-      { label: PDC.t('common.close', null, 'Close') },
-      { label: PDC.t('gui.image.generate_btn', null, 'Generate'), primary: true, stay: true, onclick: doGenerate },
+      { label: closeLabel, noPersona: true },
+      { label: openSettingsLabel, noPersona: true,
+        onclick: (close) => {
+          cancelActive(true);
+          close();
+          setTimeout(() => callSettings({ tab: 'profiles' }), 0);
+          return false;
+        } },
+      { label: cancelLabel, noPersona: true,
+        onclick: () => { cancelActive(false); return false; } },
+      { label: PDC.t('gui.image.generate_btn', null, 'Generate'), primary: true,
+        noPersona: true, stay: true, onclick: doGenerate },
     ],
-    { wide: true },
+    { wide: true, onClose: () => { modalClosed = true; cancelActive(true); } },
   );
+  const footBtns = (modal && modal.box)
+    ? Array.from(modal.box.querySelectorAll('.modal-foot button')) : [];
+  genBtn = (modal && modal.box)
+    ? modal.box.querySelector('.modal-foot button.primary') : null;
+  footBtns.forEach((b) => {
+    if ((b.textContent || '').trim() === cancelLabel) cancelBtn = b;
+  });
+  setButtonsBusy(false);
+
+  // Refresh profiles asynchronously: the project may still be opening or the
+  // config may have changed since the last /api/state poll.
+  const refreshProfiles = () => {
+    if (modalClosed) return;
+    if (typeof refreshState !== 'function') return;
+    Promise.resolve(refreshState({ full: true })).then(() => {
+      if (modalClosed) return;
+      paintProfiles(S.status || {});
+      if (!profSel.disabled && profSel.options && profSel.options.length) return;
+      return PDC.api('/api/settings').then((sj) => {
+        if (modalClosed || !sj || sj.ok === false) return;
+        const cur = S.status || {};
+        paintProfiles({
+          calibration: sj.calibration || cur.calibration || {},
+          profile_models: cur.profile_models || {},
+          profile_catalog: cur.profile_catalog || {},
+          profile: sj.active_profile || cur.profile || '',
+          default_profile: cur.default_profile || '',
+        });
+      }).catch(() => {});
+    }).catch(() => {});
+  };
+  setTimeout(refreshProfiles, 0);
   setTimeout(() => { promptEl.focus(); }, 30);
   return modal;
 }
-
 // ------------------------------------------------------------------ project dialogs ---
 function _needRoot() {
   if (!S.status.root) { PDC.toast('Open a project first.', true); return false; }
