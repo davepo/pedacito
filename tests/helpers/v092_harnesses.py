@@ -1466,6 +1466,11 @@ def isolated_xdg_env(tmp_path) -> dict[str, str]:
         "XDG_DATA_HOME": str(xdg_data),
         "XDG_CACHE_HOME": str(xdg_cache),
         "HOME": str(home),
+        # Windows ignores XDG_*; align %APPDATA%/%LOCALAPPDATA% with the
+        # isolated config/state roots so config.toml and state stay sandboxed
+        # at the same place tests already write them.
+        "APPDATA": str(xdg_config),
+        "LOCALAPPDATA": str(xdg_state),
         "PEDACITO_CHECK_FOR_UPDATES": "0",
         "PEDACITO_AUTO_REFRESH_MODEL_CATALOG": "0",
     })

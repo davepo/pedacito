@@ -408,23 +408,44 @@ def webhook_server():
         srv.server_close()
 
 
+class _PlatformSys:
+    """Proxy so notify sees sys.platform='linux' without mutating global sys
+    (shutil.which on Windows still needs the real win32 PATHEXT search)."""
+
+    def __init__(self, platform: str) -> None:
+        self.platform = platform
+
+    def __getattr__(self, name: str):
+        return getattr(sys, name)
+
+
 def _fake_notify_send(tmp_path: Path, monkeypatch) -> Path:
     bindir = tmp_path / "fakebin"
     bindir.mkdir()
-    script = bindir / "notify-send"
     capture = tmp_path / "desktop_notify.txt"
-    script.write_text(
-        "#!/bin/sh\n"
-        "printf '%s\\n' \"$@\" >> \"$PEDACITO_NOTIFY_CAPTURE\"\n",
-        encoding="utf-8",
-    )
-    script.chmod(script.stat().st_mode | 0o111)
+    if sys.platform == "win32":
+        # Windows CreateProcess cannot execute the POSIX sh script; use a
+        # real executable .cmd shim that captures the forwarded argv.
+        script = bindir / "notify-send.cmd"
+        script.write_text(
+            "@echo off\n"
+            ">>\"%PEDACITO_NOTIFY_CAPTURE%\" echo %*\n",
+            encoding="utf-8",
+        )
+    else:
+        script = bindir / "notify-send"
+        script.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$@\" >> \"$PEDACITO_NOTIFY_CAPTURE\"\n",
+            encoding="utf-8",
+        )
+        script.chmod(script.stat().st_mode | 0o111)
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setenv("PEDACITO_NOTIFY_CAPTURE", str(capture))
     monkeypatch.setenv("DISPLAY", ":0")
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
     monkeypatch.delenv("PEDACITO_NOTIFY_DETAILED", raising=False)
-    monkeypatch.setattr(notify.sys, "platform", "linux")
+    monkeypatch.setattr(notify, "sys", _PlatformSys("linux"))
     return capture
 
 

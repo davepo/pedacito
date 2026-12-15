@@ -12,7 +12,6 @@ import asyncio
 import builtins
 import io
 import json
-import os
 import queue
 import shutil
 import socket
@@ -28,7 +27,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import cli, daemon, mcp, rpc, security, session_ctx  # noqa: E402
-from pedacito import acp, config as config_mod, secrets_store  # noqa: E402
+from pedacito import acp, config as config_mod, secrets_store, workspace  # noqa: E402
 from pedacito.config import Config  # noqa: E402
 from pedacito.sdk import (  # noqa: E402
     AsyncPedacitoClient,
@@ -320,10 +319,11 @@ def test_mcp_spec_fingerprint_edit_delete_reaps_children_across_roots(
     )
     assert session_a_v2.proc.poll() is not None
     assert session_b.proc.poll() is not None
-    # Old pids are gone (no live orphan child left behind).
+    # Old pids are gone (no live orphan child left behind). Use the
+    # cross-platform probe: os.kill(pid, 0) is not an existence check on
+    # Windows (it is TerminateProcess for signal 0).
     for pid in (pid_a1, pid_b):
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+        assert not workspace._pid_alive(pid)
 
 
 def test_mcp_logout_non_oauth_does_not_require_keyring(

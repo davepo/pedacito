@@ -412,12 +412,17 @@ def test_ts_lang_gate_is_offline_fast_without_npx(tmp_path, monkeypatch):
     assert results[0].status == "unavailable"
 
     # A project-local node_modules/.bin/eslint is used directly offline.
-    local = tmp_path / "node_modules" / ".bin" / "eslint"
-    local.parent.mkdir(parents=True)
-    local.write_text(
-        "#!/bin/sh\n"
-        "printf '[]'\n", encoding="utf-8")
-    local.chmod(0o755)
+    local_bin = tmp_path / "node_modules" / ".bin"
+    local_bin.mkdir(parents=True)
+    if sys.platform == "win32":
+        local = local_bin / "eslint.cmd"
+        local.write_text("@echo off\n@echo []\n", encoding="utf-8")
+    else:
+        local = local_bin / "eslint"
+        local.write_text(
+            "#!/bin/sh\n"
+            "printf '[]'\n", encoding="utf-8")
+        local.chmod(0o755)
     env2 = env_resolve.resolve_environment(tmp_path)
     t0 = time.monotonic()
     results2 = lang_gates.run_ts_gate(tmp_path, ["src/app.ts"],

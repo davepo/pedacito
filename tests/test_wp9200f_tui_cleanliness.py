@@ -8,15 +8,12 @@ for ``/rewind``, and the real ``LLMClient`` for lazy-client stream settings.
 from __future__ import annotations
 
 import codecs
-import fcntl
 import io
 import json
 import os
-import pty
 import re
 import struct
 import sys
-import termios
 import threading
 import time
 from http.server import BaseHTTPRequestHandler
@@ -24,11 +21,21 @@ from pathlib import Path
 
 import pytest
 
+if sys.platform != "win32":
+    import fcntl
+    import pty
+    import termios
+else:
+    fcntl = pty = termios = None  # type: ignore[assignment]
+
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts" / "dogfood"))
 
-from tui_driver import VT100Screen  # noqa: E402
+if sys.platform != "win32":
+    from tui_driver import VT100Screen  # noqa: E402
+else:
+    VT100Screen = None  # type: ignore[assignment]
 
 from pedacito import checkpoints as checkpoints_mod  # noqa: E402
 from pedacito import loop  # noqa: E402

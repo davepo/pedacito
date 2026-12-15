@@ -1018,31 +1018,88 @@ def estimate_local_electricity(
 # ------------------------------------------------------- file locking utils
 
 
+_WIN_LOCK_RETRY_S = 0.005
+_WIN_REPLACE_ATTEMPTS = 100
+_WIN_REPLACE_MAX_SLEEP_S = 0.05
+
+
+def _ensure_windows_lock_byte(fd: int) -> None:
+    """msvcrt.locking needs a lockable byte to exist: initialize the 1-byte
+    lock file idempotently before any process attempts to lock it."""
+    try:
+        if os.fstat(fd).st_size < 1:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, b"0")
+            os.fsync(fd)
+    except OSError:
+        pass
+
+
 @contextlib.contextmanager
 def _exclusive_file_lock(lock_path: Path):
-    """Cross-process exclusive advisory file lock (POSIX flock / Windows msvcrt)."""
+    """Cross-process exclusive advisory file lock (POSIX flock / Windows msvcrt).
+
+    Windows ``msvcrt.locking`` locks bytes relative to the current file
+    position and requires the region to exist, so the lock file is seeded with
+    one byte and both lock and unlock seek to offset 0. ``LK_NBLCK`` is polled
+    with a short retry loop instead of ``LK_LOCK`` because the latter gives up
+    after ~10 seconds and raises under contention.
+    """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
     try:
         if os.name == "nt":
             import msvcrt
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            _ensure_windows_lock_byte(fd)
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    time.sleep(_WIN_LOCK_RETRY_S)
         else:
             import fcntl
             fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
         try:
             yield
         finally:
-            if os.name == "nt":
-                import msvcrt
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_UN)
+            if locked:
+                if os.name == "nt":
+                    import msvcrt
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+def _replace_file(tmp: str, path: str) -> None:
+    """Atomic replace; on Windows retry transient sharing/access violations
+    (another process briefly reading/scanning the destination file)."""
+    if os.name != "nt":
+        os.replace(tmp, path)
+        return
+    last_exc: PermissionError | None = None
+    for attempt in range(_WIN_REPLACE_ATTEMPTS):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(min(_WIN_REPLACE_MAX_SLEEP_S,
+                           _WIN_LOCK_RETRY_S * (attempt + 1)))
+    if last_exc is not None:
+        raise last_exc
+    raise PermissionError(f"could not replace {path!r}")
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -1055,7 +1112,14 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
-    os.replace(str(tmp), str(path))
+    try:
+        _replace_file(str(tmp), str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # ------------------------------------------------------- durable ledger

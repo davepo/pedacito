@@ -132,7 +132,7 @@ def test_a1_diff_review_gather_write_reject_leaves_disk_untouched(tmp_path):
     root.mkdir()
     target = root / "test_todo.py"
     baseline = "def test_old():\n    assert 1 == 1\n"
-    target.write_text(baseline, encoding="utf-8")
+    target.write_text(baseline, encoding="utf-8", newline="\n")
 
     cfg = _cfg_for_task(root)
     client = _ScriptedClient(
@@ -163,7 +163,7 @@ def test_a2_diff_review_gather_append_plus_answer_accept_no_duplicate(tmp_path):
     root.mkdir()
     target = root / "ROUND4_PRIOR.md"
     baseline = "# Round 4 Prior Work\n\nBaseline file.\n"
-    target.write_text(baseline, encoding="utf-8")
+    target.write_text(baseline, encoding="utf-8", newline="\n")
 
     cfg = _cfg_for_task(root)
     marker = "ROUND4-PRIOR-COMPLETED-EDIT"

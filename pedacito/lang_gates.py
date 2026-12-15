@@ -132,10 +132,14 @@ def _local_node_bin(name: str, environment) -> str | None:
                 pass
     for root in roots:
         base = root / "node_modules" / ".bin"
-        candidates = [base / name]
         if os.name == "nt":
-            candidates.extend(base / (name + ext)
-                              for ext in (".cmd", ".bat", ".exe"))
+            # Windows CreateProcess cannot run the extensionless POSIX shim;
+            # prefer the .cmd/.bat/.exe wrappers npm creates next to it.
+            candidates = [base / (name + ext)
+                          for ext in (".cmd", ".bat", ".exe")]
+            candidates.append(base / name)
+        else:
+            candidates = [base / name]
         for candidate in candidates:
             try:
                 if not candidate.is_file():

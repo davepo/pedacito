@@ -258,8 +258,9 @@ def test_policy_engine_revalidates_managed_and_trusted_policy_and_fails_closed(
     assert d_corrupt.decision == "deny"
     assert "schema_error" in d_corrupt.matched_rule
 
-    # Permission error on managed_policy.toml -> fail-closed (skip if root)
-    if os.geteuid() != 0:
+    # Permission error on managed_policy.toml -> fail-closed (skip if root
+    # or on Windows where chmod 0o000 does not block the owner's read)
+    if os.name != "nt" and getattr(os, "geteuid", lambda: -1)() != 0:
         managed_path.write_text('[capabilities]\nallow_write = true\n',
                                 encoding="utf-8")
         assert eng.evaluate("write", "app.py").decision == "allow"

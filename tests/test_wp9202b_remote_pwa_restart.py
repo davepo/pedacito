@@ -8,6 +8,7 @@ permission broker, real sockets and real Chromium (when Playwright exists).
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import threading
@@ -40,6 +41,28 @@ requires_pw = pytest.mark.skipif(
 @pytest.fixture
 def gui(_shared_gui):  # noqa: F811
     return _shared_gui
+
+
+class _NamedOs:
+    """Per-module os proxy that reports a chosen os.name without mutating the
+    real os module (changing os.name globally breaks pathlib on Windows)."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __getattr__(self, attr: str):
+        return getattr(os, attr)
+
+
+def _patch_os_name(monkeypatch, module, name: str) -> None:
+    proxy = _NamedOs(name)
+    monkeypatch.setattr(module, "os", proxy)
+    # bind_routes() rebinds route functions into the GUI server module, so
+    # their __globals__ is the server namespace rather than the route module.
+    fn = getattr(module, "_restart_process", None)
+    globs = getattr(fn, "__globals__", None)
+    if isinstance(globs, dict) and globs.get("os") is not proxy:
+        monkeypatch.setitem(globs, "os", proxy)
 
 
 @pytest.fixture
@@ -270,7 +293,7 @@ def test_windows_popen_failure_keeps_real_gui_socket_serving(gui, monkeypatch):
             "command": [], "detail": "", "cancelling": False,
         }
         gui_core.STATE.job = None
-    monkeypatch.setattr(gui_jobs.os, "name", "nt")
+    _patch_os_name(monkeypatch, gui_jobs, "nt")
     monkeypatch.setattr(gui_jobs.time, "sleep", lambda _s: None)
     closed = {"called": False}
 
@@ -301,7 +324,7 @@ def test_windows_popen_failure_keeps_real_gui_socket_serving(gui, monkeypatch):
 def test_posix_bad_executable_reports_honest_error_and_route_500(
         gui, monkeypatch):
     closed = []
-    monkeypatch.setattr(gui_jobs.os, "name", "posix")
+    _patch_os_name(monkeypatch, gui_jobs, "posix")
     monkeypatch.setattr(gui_jobs.time, "sleep", lambda _s: None)
     monkeypatch.setitem(gui_jobs._restart_process.__globals__,
                         "_close_for_restart", lambda: closed.append(True))
@@ -337,7 +360,7 @@ def test_posix_bad_executable_reports_honest_error_and_route_500(
 
 
 def test_posix_execv_oserror_is_reported_honestly(monkeypatch):
-    monkeypatch.setattr(gui_jobs.os, "name", "posix")
+    _patch_os_name(monkeypatch, gui_jobs, "posix")
     monkeypatch.setattr(gui_jobs.time, "sleep", lambda _s: None)
     monkeypatch.setattr(gui_server, "_SERVER", None)
     monkeypatch.setattr(gui_server, "shutdown_server", lambda: None)

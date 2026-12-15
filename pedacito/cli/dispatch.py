@@ -487,6 +487,40 @@ def _configure_stdio_light() -> None:
             pass
 
 
+def _stream_is_tty(stream) -> bool:
+    """True only for a real terminal stream (not a pipe, capture, or NUL).
+
+    On Windows ``os.devnull`` is a character device and ``isatty()`` can
+    report True; additionally require a real console handle via GetConsoleMode.
+    """
+    if stream is None or getattr(stream, "closed", False):
+        return False
+    try:
+        if not stream.isatty():
+            return False
+    except (AttributeError, OSError, ValueError):
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+
+            handle = msvcrt.get_osfhandle(stream.fileno())
+            mode = ctypes.c_uint32()
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            if not kernel32.GetConsoleMode(
+                    ctypes.c_void_p(handle), ctypes.byref(mode)):
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def _stdio_is_interactive() -> bool:
+    """True when both stdin and stdout are attached to a real terminal."""
+    return _stream_is_tty(sys.stdin) and _stream_is_tty(sys.stdout)
+
+
 def _user_config_path_light() -> Path:
     """Resolve USER_CONFIG without eagerly importing pedacito.config.loader."""
     cli_mod = sys.modules.get("pedacito.cli")
@@ -1138,6 +1172,14 @@ def _main(argv=None) -> int:
     if getattr(args, "index_scope", False):
         return _cmd_index_scope(args, _root(args))
 
+    # A non-TTY `pdc setup` (including a bare `pdc` when no config exists)
+    # must never enter the interactive wizard: on Windows NUL stdin can look
+    # like a TTY and input() then raises EOFError. Treat it as non-interactive
+    # exactly like the POSIX pipe path, and keep EOFError as a last-resort
+    # clean exit rather than a traceback.
+    if args.cmd == "setup" and not _stdio_is_interactive():
+        args.non_interactive = True
+
     # Early offline dispatch (WP-8203b): these commands need no config, model
     # or index. Recovery is a local journal operation (even the preview must
     # work while another run holds the lock); imports are offline and
@@ -1148,6 +1190,14 @@ def _main(argv=None) -> int:
     # from the explicit registry, resolved through the synced runtime
     # namespace so monkeypatch overrides keep working.
     if args.cmd in _registry.EARLY_COMMANDS:
+        if args.cmd == "setup":
+            try:
+                return _resolve_handler(args.cmd)(args)
+            except EOFError:
+                print("Setup needs an interactive terminal; re-run with "
+                      "`pdc setup --yes` or `pdc setup --non-interactive`.",
+                      file=sys.stderr)
+                return 2
         return _resolve_handler(args.cmd)(args)
 
     # `acp` owns stdout for JSON-RPC 2.0. Point every human line at stderr
@@ -1409,8 +1459,7 @@ def _main(argv=None) -> int:
                     return 2
                 _LOCKED.append(root)
             headless = bool(getattr(args, "headless", False)) \
-                or sys.stdin is None or getattr(sys.stdin, "closed", False) \
-                or not sys.stdin.isatty()
+                or not _stdio_is_interactive()
             tui_stdout = sys.stdout
             if bare_invocation and headless:
                 tui_stdout = _TelemetrySuppressingStream(tui_stdout)

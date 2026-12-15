@@ -313,13 +313,14 @@ def test_lsp_cli_returns_nonzero_on_error_and_timeout(tmp_path):
     slow = tmp_path / "slow_lsp.py"
     slow.write_text(_SLOW_LSP, encoding="utf-8")
     cfg_slow = tmp_path / "slow.toml"
+    lsp_command = f'"{sys.executable}" "{slow}"'
     cfg_slow.write_text(
         '[profiles.default]\n'
         'base_url = "http://127.0.0.1:9/v1"\n'
         'model = "m"\n'
         'allow_lsp = true\n'
         'lsp_timeout = 1\n'
-        f'lsp_servers = {{ ".py" = "\\"{sys.executable}\\" \\"{slow}\\"" }}\n',
+        f'lsp_servers = {{ ".py" = {json.dumps(lsp_command)} }}\n',
         encoding="utf-8")
     lsp.close_all()
     try:
@@ -443,6 +444,8 @@ def test_bare_non_tty_pdc_does_not_print_telemetry(tmp_path):
         "PYTHONPATH": str(REPO),
         "XDG_CONFIG_HOME": str(xdg_cfg),
         "XDG_STATE_HOME": str(xdg_state),
+        "APPDATA": str(xdg_cfg),
+        "LOCALAPPDATA": str(xdg_state),
         "PEDACITO_CHECK_FOR_UPDATES": "false",
     })
     proc = subprocess.run(
