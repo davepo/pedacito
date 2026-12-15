@@ -92,12 +92,30 @@ def _api_key(cfg) -> str:
         key = os.environ.get(name, "") or key
     return key
 
+def _is_explicitly_hosted(cfg) -> bool:
+    """True when the config explicitly marks itself as hosted (``tier = "hosted"``
+    or ``_hosted_server``), even when ``base_url`` is on loopback (e.g. a local
+    forward proxy or loopback hosted test server)."""
+    if cfg is None:
+        return False
+    tier = str(
+        getattr(cfg, "active_tier", "") or getattr(cfg, "tier", "") or ""
+    ).strip().lower()
+    return tier == "hosted" or bool(getattr(cfg, "_hosted_server", False))
+
+
 def _is_local_server(cfg) -> bool:
     """True for endpoints the user self-hosts, where the acceleration keys make
     sense: loopback, private-LAN/CGNAT/mDNS addresses, or a provider table
     entry that names a local runtime. Delegates to the one canonical predicate
     in config.py so the acceleration/sampling keys, hosted detection, tier
-    heuristics and server discovery never disagree."""
+    heuristics and server discovery never disagree.
+
+    An explicit ``tier = "hosted"`` (or ``_hosted_server = True``) always wins
+    over loopback locality so hosted profiles never send local warmup probes,
+    local unload/eviction calls, or local accelerator fields."""
+    if _is_explicitly_hosted(cfg):
+        return False
     from ..config import _endpoint_is_local
     return _endpoint_is_local(
         str(getattr(cfg, "base_url", "") or ""),

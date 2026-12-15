@@ -89,14 +89,17 @@ def cost_blind_warning(cfg: Config) -> str:
 def is_hosted(cfg: Config) -> bool:
     """True when the config targets a remote API rather than a local server.
 
-    Signals: `tier = "hosted"`, a detected hosted server, or a non-local
-    base_url. `json_mode = "object"` is NOT a hosted signal (WP-8106): local
-    loopback/LAN servers may legitimately need JSON-object mode, and treating
-    it as hosted skipped every local budget fit. auto_fit and llm.py leave
-    hosted budgets unclamped because there is no hardware window to fit them
-    to.
+    Signals: `tier = "hosted"` / `active_tier = "hosted"`, a detected hosted
+    server, or a non-local base_url. `json_mode = "object"` is NOT a hosted
+    signal (WP-8106): local loopback/LAN servers may legitimately need
+    JSON-object mode, and treating it as hosted skipped every local budget fit.
+    auto_fit and llm.py leave hosted budgets unclamped because there is no
+    hardware window to fit them to.
     """
-    if cfg.active_tier == "hosted" or cfg._hosted_server:
+    tier = str(
+        getattr(cfg, "active_tier", "") or getattr(cfg, "tier", "") or ""
+    ).strip().lower()
+    if tier == "hosted" or bool(getattr(cfg, "_hosted_server", False)):
         return True
     return not _endpoint_is_local(cfg.base_url, getattr(cfg, "provider", ""))
 

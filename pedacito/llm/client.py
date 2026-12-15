@@ -449,6 +449,8 @@ class LLMClient(
         # resolves the level from these plus the config for every call.
         self._call_thinking_level: str | None = None
         self._call_disable_thinking: bool | None = None
+        self.last_quote = None
+        self._ambiguous_reservations: list[dict] = []
 
     @property
     def _active_reservation(self):
@@ -462,6 +464,24 @@ class LLMClient(
     @_active_reservation.setter
     def _active_reservation(self, value) -> None:
         self._reservation_local.token = value
+
+    @property
+    def _active_quote(self):
+        """The current thread's immutable :class:`billing.Quote` (or None)."""
+        return getattr(self._reservation_local, "quote", None)
+
+    @_active_quote.setter
+    def _active_quote(self, value) -> None:
+        self._reservation_local.quote = value
+
+    @property
+    def _active_ledger_reservation(self) -> str | None:
+        """The current thread's durable :class:`billing.BillingLedger` reservation id."""
+        return getattr(self._reservation_local, "ledger_res_id", None)
+
+    @_active_ledger_reservation.setter
+    def _active_ledger_reservation(self, value: str | None) -> None:
+        self._reservation_local.ledger_res_id = value
 
     @property
     def context_tokens(self) -> int:
@@ -1175,6 +1195,14 @@ class LLMClient(
         except Exception:
             return None
 
+    def _billing_ledger(self):
+        """The active task's durable ``BillingLedger``, or None when unbound."""
+        try:
+            from .. import billing
+            return billing.current_ledger(self.cfg)
+        except Exception:
+            return None
+
     def _run_deadline(self) -> float | None:
         """The active run's monotonic deadline, or None when uncapped."""
         budget = self._run_budget()
@@ -1729,47 +1757,200 @@ class LLMClient(
                 "continue.",
                 "max_cost")
 
-    def _reserve_call(self, messages: list[dict], max_tokens: int) -> str | None:
-        """Reserve this call against a strict :class:`RunBudget` (if active).
+    def _reserve_rendered_attempt(
+        self,
+        *,
+        payload: dict | None,
+        messages: list[dict] | None,
+        max_tokens: int,
+        endpoint: str = "",
+        cost_decision=None,
+        effort: str = "",
+    ):
+        """Quote and atomically reserve one fully rendered attempt (WP-9208).
 
-        Returns an opaque reservation token, or None when no strict run budget
-        is bound (legacy, uncapped behavior). A reservation left over from a
-        prior attempt in this thread that never reached ``_account`` (a 429/503
-        retry, a pre-send cancel, a fallback downgrade) is RELEASED cleanly as
-        ``$0`` -- never settled as unknown -- so it cannot poison a strict
-        budget.
+        Runs *after* compaction, routing, model/effort/tier selection, and
+        complete payload rendering (tools, schemas, images, cache markers).
+        Reserves against the durable :class:`billing.BillingLedger` (if bound)
+        and/or :class:`session_ctx.RunBudget` (if bound and strict). Unknown
+        pricing on a metered API fails closed under strict mode before any
+        request leaves the process.
         """
-        budget = self._run_budget()
-        if budget is None or not budget.strict:
-            self._active_reservation = None
-            return None
-        from ..session_ctx import RunBudgetError
-        if self._active_reservation is not None:
-            leftover = self._active_reservation
-            self._active_reservation = None
+        from .. import billing
+
+        wire_model = ""
+        if isinstance(payload, dict) and payload.get("model"):
+            wire_model = str(payload["model"])
+        elif cost_decision is not None:
+            wire_model = str(self._routed_wire_model(cost_decision) or "")
+        if not wire_model:
+            wire_model = str(getattr(self.cfg, "model", "") or "")
+
+        service_tier = ""
+        if isinstance(payload, dict) and payload.get("service_tier"):
+            service_tier = str(payload["service_tier"])
+
+        ledger = self._billing_ledger()
+        root_task_id = (
+            getattr(ledger, "root_task_id", "")
+            or str(getattr(self.cfg, "_root_task_id", "") or "")
+        )
+        child_id = str(getattr(self.cfg, "_child_task_id", "") or "")
+        quote = billing.quote_attempt(
+            self.cfg,
+            payload=payload,
+            messages=messages,
+            max_tokens=int(max_tokens or 0),
+            wire_model=wire_model,
+            endpoint=endpoint or str(getattr(self.cfg, "base_url", "") or ""),
+            effort=str(effort or ""),
+            service_tier=service_tier,
+            root_task_id=root_task_id,
+            child_id=child_id,
+            estimate_fn=self.estimate_tokens,
+        )
+        self._active_quote = quote
+        self.last_quote = quote
+        self._active_ledger_reservation = None
+        self._active_reservation = None
+
+        # 1. Durable cross-process ledger reservation (if bound).
+        if ledger is not None:
             try:
-                # The earlier attempt never billed anything (it was retried or
-                # cancelled before a usable response): release, never poison.
-                budget.settle_call(leftover, 0.0)
+                res_id = ledger.reserve(quote)
+            except billing.StrictBudgetRefusal as e:
+                raise self._budget_refusal(str(e), e.reason_code) from e
+            self._active_ledger_reservation = res_id
+
+        # 2. Session RunBudget reservation (if bound and strict).
+        budget = self._run_budget()
+        if budget is not None and budget.strict:
+            from ..session_ctx import RunBudgetError
+
+            prices = {
+                "input": quote.input_per_mtok,
+                "output": quote.output_per_mtok,
+                "cached": quote.cached_per_mtok,
+                "cache_write": quote.cache_write_per_mtok,
+            }
+            try:
+                token = budget.reserve_call(
+                    int(quote.estimated_input_tokens),
+                    int(quote.max_output_tokens),
+                    prices,
+                )
             except RunBudgetError as e:
+                # Roll back durable ledger reservation if RunBudget refused
+                # before anything was sent.
+                if ledger is not None and self._active_ledger_reservation:
+                    try:
+                        ledger.release_unbilled(
+                            self._active_ledger_reservation,
+                            reason="run_budget_refused",
+                        )
+                    except Exception:
+                        pass
+                    self._active_ledger_reservation = None
                 raise self._budget_refusal(str(e), "strict_cost") from e
-        p_in, p_out, p_cached, p_write = self._call_prices()
-        prices = {
-            "input": p_in,
-            "output": p_out,
-            "cached": p_cached,
-            "cache_write": p_write,
-        }
-        prompt_est = estimate_messages(messages, self.estimate_tokens)
-        try:
-            token = budget.reserve_call(prompt_est, int(max_tokens or 0), prices)
-        except RunBudgetError as e:
-            raise self._budget_refusal(str(e), "strict_cost") from e
-        self._active_reservation = token
-        return token
+            self._active_reservation = token
+        return quote
+
+    def _mark_attempt_dispatched(self) -> None:
+        """Record that the reserved attempt is now leaving the process."""
+        ledger = self._billing_ledger()
+        res_id = self._active_ledger_reservation
+        if ledger is not None and res_id:
+            try:
+                ledger.mark_dispatched(res_id)
+            except Exception:
+                pass
+
+    def _release_unbilled_attempt(
+        self, *, reason: str = "", status_code: int | None = None
+    ) -> None:
+        """Release the active reservation at ``$0`` ONLY when known unbilled."""
+        ledger = self._billing_ledger()
+        res_id = self._active_ledger_reservation
+        self._active_ledger_reservation = None
+        if ledger is not None and res_id:
+            try:
+                ledger.release_unbilled(
+                    res_id, reason=reason, status_code=status_code
+                )
+            except Exception:
+                pass
+
+        token = self._active_reservation
+        self._active_reservation = None
+        if token is not None:
+            budget = self._run_budget()
+            if budget is not None:
+                try:
+                    budget.settle_call(token, 0.0)
+                except Exception:
+                    pass
+
+    def _retain_ambiguous_attempt(
+        self, *, reason: str = "", poison: bool = False
+    ) -> None:
+        """Retain the worst-case upper-bound liability on an ambiguous failure."""
+        ledger = self._billing_ledger()
+        res_id = self._active_ledger_reservation
+        self._active_ledger_reservation = None
+        quote = self._active_quote
+        if ledger is not None and res_id:
+            try:
+                ledger.retain_ambiguous(res_id, reason=reason, poison=poison)
+            except Exception:
+                pass
+
+        # On RunBudget, DO NOT settle at $0: leave the reservation token in
+        # budget._reservations so reserved_usd continues to hold the upper
+        # bound against the cap, while clearing _active_reservation so a retry
+        # can never release it as $0.
+        token = self._active_reservation
+        self._active_reservation = None
+        if token is not None:
+            self._ambiguous_reservations.append({
+                "reservation_id": res_id or token,
+                "run_budget_token": token,
+                "attempt_id": getattr(quote, "attempt_id", ""),
+                "upper_bound_usd": getattr(quote, "upper_bound_usd", None),
+                "reason": str(reason or "ambiguous post-accept failure"),
+            })
+
+    def _handle_transport_exception(self, exc: BaseException) -> None:
+        """Release at $0 iff ``exc`` is known unbilled; else retain upper bound."""
+        status = getattr(exc, "status_code", None)
+        unbilled = bool(getattr(exc, "unbilled", False))
+        if not unbilled and status in (400, 401, 402, 403, 404, 422, 429, 502, 503, 529):
+            unbilled = True
+        if not unbilled and isinstance(
+            exc, (CircuitOpenError, SecretConfirmationRequired)
+        ):
+            unbilled = True
+        if unbilled and not bool(getattr(exc, "post_accept_ambiguous", False)):
+            self._release_unbilled_attempt(
+                reason=f"{type(exc).__name__}:{status or 'pre_send'}",
+                status_code=status,
+            )
+        else:
+            self._retain_ambiguous_attempt(
+                reason=f"{type(exc).__name__}:{status or 'post_accept'}",
+                poison=False,
+            )
+
+    def _reserve_call(self, messages: list[dict], max_tokens: int) -> str | None:
+        """Legacy reservation entry point; delegates to :meth:`_reserve_rendered_attempt`."""
+        self._reserve_rendered_attempt(
+            payload=None,
+            messages=messages,
+            max_tokens=int(max_tokens or 0),
+        )
+        return self._active_reservation or self._active_ledger_reservation
 
     def _settle_call(self, token, actual_usd=None) -> None:
-        """Settle a reservation.
+        """Settle a reservation on :class:`session_ctx.RunBudget`.
 
         Two spellings are accepted:
           * ``_settle_call(token, actual_usd)`` -- settle a specific
@@ -1805,35 +1986,22 @@ class LLMClient(
     def _call_prices(self) -> tuple[float, float, float, float]:
         """Resolve USD-per-million-token prices for the call being accounted.
 
-        Returns ``(input, output, cached, cache_write)``. A ``token_plan``
-        billing mode is $0 marginal spend. A hosted endpoint with no configured
-        ``price_input_per_mtok`` / ``price_output_per_mtok`` falls back to the
-        cached ``models.dev`` catalog (offline-safe: zero network when
-        ``allow_fetch=False``), priced at the actual wire model the cost router
-        chose rather than the session identity.
+        Returns ``(input, output, cached, cache_write)`` using scoped
+        :func:`billing.resolve_rates` (never leaking parent profile prices onto
+        a different helper/routed wire model). Unknown prices return ``0.0``
+        here for legacy float callers; strict accounting reads ``Quote`` where
+        unknown is ``None`` and explicit zero is ``0.0``.
         """
-        p_in = float(getattr(self.cfg, "price_input_per_mtok", 0) or 0)
-        p_out = float(getattr(self.cfg, "price_output_per_mtok", 0) or 0)
-        p_cached = float(getattr(self.cfg, "price_cached_per_mtok", 0) or 0)
-        p_write = float(getattr(self.cfg, "price_cache_write_per_mtok", 0) or 0)
-        if str(getattr(self.cfg, "billing_mode", "") or "").strip() == "token_plan":
-            return 0.0, 0.0, 0.0, 0.0
-        if p_in or p_out:
-            return p_in, p_out, p_cached, p_write
-        try:
-            from .. import model_catalog
-            wire_model = self._routed_wire_model(self.last_cost_route)
-            meta = model_catalog.lookup_model_meta(
-                str(getattr(self.cfg, "base_url", "") or ""),
-                str(wire_model or getattr(self.cfg, "model", "") or ""),
-                allow_fetch=False, cfg=self.cfg)
-            p_in = float(meta.get("price_input_per_mtok", 0) or 0)
-            p_out = float(meta.get("price_output_per_mtok", 0) or 0)
-            p_cached = p_cached or float(meta.get("price_cached_per_mtok", 0) or 0)
-            p_write = p_write or float(meta.get("price_cache_write_per_mtok", 0) or 0)
-        except Exception:
-            pass
-        return p_in, p_out, p_cached, p_write
+        from .. import billing
+
+        wire_model = str(self._routed_wire_model(self.last_cost_route) or "")
+        rates = billing.resolve_rates(self.cfg, wire_model=wire_model)
+        return (
+            float(rates.input_per_mtok or 0.0),
+            float(rates.output_per_mtok or 0.0),
+            float(rates.cached_per_mtok or 0.0),
+            float(rates.cache_write_per_mtok or 0.0),
+        )
 
     def _recorded_thinking_level(self) -> str:
         """The canonical thinking level the call being accounted for asked for.
@@ -1856,42 +2024,71 @@ class LLMClient(
                  prompt_est: int, out_text: str = "") -> dict:
         """Fold one response's usage into the stats; returns the call record
         handed to `on_call`."""
+        from .. import billing
+
         usage = usage or {}
         try:
             self.cache_metrics = self.context_manager.record_cache_metrics(usage)
         except Exception:
             pass
-        pt = int(usage.get("prompt_tokens") or 0)
-        ct = int(usage.get("completion_tokens") or 0)
-        reported_prompt = pt
-        if not pt and not ct:
-            # The server reported nothing: keep estimates so budgets and the
-            # per-task summary still mean something.
-            pt = prompt_est
-            ct = self.estimate_tokens(out_text) if out_text else 0
-        # Hosted APIs report a grand total and (reasoning models) how many of
-        # the completion tokens were hidden thinking; local servers rarely do.
+        out_tokens_est = self.estimate_tokens(out_text) if out_text else 0
+        quote = self._active_quote
+        if quote is None:
+            wire_model = str(self._routed_wire_model(self.last_cost_route) or "")
+            quote = billing.quote_attempt(
+                self.cfg,
+                payload=None,
+                messages=None,
+                max_tokens=0,
+                wire_model=wire_model,
+                estimate_fn=self.estimate_tokens,
+            )
+            self.last_quote = quote
+        # If actual reported prompt tokens crossed a long-context tier
+        # threshold that the pre-send estimate missed, requote at actual tier!
+        reported_prompt_raw = int(usage.get("prompt_tokens") or 0)
+        if reported_prompt_raw > 0:
+            actual_rates = billing.resolve_rates(
+                self.cfg,
+                wire_model=quote.model,
+                endpoint=quote.endpoint,
+                prompt_tokens=reported_prompt_raw,
+            )
+            if actual_rates.context_tier != quote.context_tier:
+                quote = billing.Quote(
+                    **{
+                        **quote.to_dict(),
+                        "context_tier": actual_rates.context_tier,
+                        "input_per_mtok": actual_rates.input_per_mtok,
+                        "output_per_mtok": actual_rates.output_per_mtok,
+                        "cached_per_mtok": actual_rates.cached_per_mtok,
+                        "cache_write_per_mtok": actual_rates.cache_write_per_mtok,
+                    }
+                )
+                self._active_quote = quote
+                self.last_quote = quote
+
+        attempt_cost = billing.compute_actual_cost(
+            quote,
+            usage,
+            prompt_est=prompt_est,
+            out_tokens_est=out_tokens_est,
+            timings=timings,
+        )
+        pt = attempt_cost.prompt_tokens
+        ct = attempt_cost.completion_tokens
+        reported_prompt = reported_prompt_raw
         total = int(usage.get("total_tokens") or 0) or (pt + ct)
-        details = usage.get("completion_tokens_details")
-        reasoning = int((details or {}).get("reasoning_tokens") or 0) \
-            if isinstance(details, dict) else 0
-        # Cache reads: OpenAI `cached_tokens`, DeepSeek's implicit hit tokens,
-        # Anthropic/DashScope `cache_read_input_tokens`, or a local server's KV
-        # reuse. Cache writes are the explicit-cache creation tokens.
-        cached = _usage_tokens(usage, "cached_tokens", "prompt_cache_hit_tokens",
-                               "cache_read_input_tokens")
-        cached = cached or (_positive_int((timings or {}).get("cache_n")) or 0)
-        written = _usage_tokens(usage, "cache_creation_input_tokens",
-                                "cache_write_tokens")
-        # Spend: token-plan runs bill $0; a hosted endpoint with no configured
-        # pricing falls back to the cached models.dev catalog (offline-safe).
-        p_in, p_out, p_cached, p_write = self._call_prices()
-        cost = 0.0
-        if p_in or p_out:
-            fresh = max(0, pt - cached - written)
-            cost = (fresh * p_in + cached * (p_cached or p_in)
-                    + written * (p_write or p_in)
-                    + ct * p_out) / 1_000_000
+        reasoning = attempt_cost.reasoning_tokens
+        cached = attempt_cost.cached_tokens
+        written = attempt_cost.cache_write_tokens
+        # Advisory/legacy stats show actual_usd when known, else estimated_usd
+        # (with `estimated=True` clearly flagged on the record).
+        cost = (
+            float(attempt_cost.actual_usd)
+            if attempt_cost.actual_usd is not None
+            else float(attempt_cost.estimated_usd or 0.0)
+        )
         site = self.site or "call"
         # Speed: the server's own measurement when it reports one (llama.cpp
         # `timings`); otherwise decode speed is completion tokens over the time
@@ -1979,9 +2176,19 @@ class LLMClient(
                   "ttft_s": round(ttft, 3),
                   "prefill_tok_per_sec": round(prefill_speed, 1),
                   "decode_tok_per_sec": round(decode_speed, 1),
-                  "cost": round(cost, 6), "model": self.cfg.model,
+                  "cost": round(cost, 6), "model": quote.model or self.cfg.model,
                   "provider": self.provider_label(),
                   "hosted": _hosted_call,
+                  "billing_mode": quote.billing_mode,
+                  "price_status": quote.price_status,
+                  "rate_source": quote.rate_source,
+                  "context_tier": quote.context_tier,
+                  "usage_reported": attempt_cost.usage_reported,
+                  "estimated": attempt_cost.is_estimated,
+                  "root_task_id": quote.root_task_id,
+                  "child_id": quote.child_id,
+                  "attempt_id": quote.attempt_id,
+                  "request_id": quote.request_id,
                   "thinking_level": self._recorded_thinking_level(),
                   "finish": self.last_finish_reason}
         try:
@@ -2009,17 +2216,34 @@ class LLMClient(
                 cb(record)
             except Exception:
                 pass          # telemetry must never break a call
-        # Strict cost reservation: settle the reserved maximum with the actual
-        # cost when the server reported real usage; a response without usage
-        # settles as unknown and (strict) refuses rather than estimating.
+        # Durable BillingLedger settlement (if bound).
+        ledger = self._billing_ledger()
+        ledger_res_id = self._active_ledger_reservation
+        self._active_ledger_reservation = None
+        ledger_err: Exception | None = None
+        if ledger is not None and ledger_res_id:
+            try:
+                ledger.settle(
+                    ledger_res_id,
+                    attempt_cost,
+                    seconds=seconds,
+                    site=site,
+                    finish_reason=self.last_finish_reason,
+                )
+            except billing.StrictBudgetRefusal as e:
+                ledger_err = self._budget_refusal(str(e), e.reason_code)
+        # Strict RunBudget settlement: settle the reserved maximum with the
+        # actual cost when the server reported real usage; a response without
+        # usage settles as unknown and (strict) refuses rather than estimating.
         if self._active_reservation is not None:
             budget = self._run_budget()
             if budget is not None and budget.strict:
-                reported = bool(usage) and bool(
-                    int(usage.get("prompt_tokens") or 0)
-                    or int(usage.get("completion_tokens") or 0))
-                self._settle_call(self._active_reservation,
-                                  cost if reported else None)
+                settle_usd = (
+                    attempt_cost.actual_usd
+                    if (attempt_cost.usage_reported or quote.billing_mode != billing.BILLING_METERED_API)
+                    else None
+                )
+                self._settle_call(self._active_reservation, settle_usd)
                 try:
                     from .. import events as events_mod
                     events_mod.note_budget(
@@ -2028,6 +2252,9 @@ class LLMClient(
                     pass
             else:
                 self._active_reservation = None
+        self._active_quote = None
+        if ledger_err is not None:
+            raise ledger_err
         return record
 
     def _retry_echo_safe(self, messages: list[dict], raw: str) -> bool:

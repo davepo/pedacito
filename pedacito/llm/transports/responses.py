@@ -138,6 +138,16 @@ class _OpenAIResponsesTransportMixin:
             _api_key(self.cfg), idempotency_key=self.idempotency_key())
         url = transport_openai.responses_endpoint(self.cfg.base_url)
 
+        # WP-9208: reserve AFTER complete payload rendering.
+        self._reserve_rendered_attempt(
+            payload=payload,
+            messages=msgs,
+            max_tokens=int(payload.get("max_output_tokens") or max_tokens or 0),
+            endpoint=url,
+            cost_decision=cost_decision,
+            effort=effective_effort,
+        )
+
         if _count_call:
             with self._stats_lock:
                 self.stats["calls"] += 1
@@ -150,9 +160,14 @@ class _OpenAIResponsesTransportMixin:
             "api_key_keyring in the profile.")
 
         if not stream:
-            r = self._native_http_post(url, payload, headers, stream=False,
-                                       auth_hint=auth_hint,
-                                       trip_circuit=trip_circuit)
+            self._mark_attempt_dispatched()
+            try:
+                r = self._native_http_post(url, payload, headers, stream=False,
+                                           auth_hint=auth_hint,
+                                           trip_circuit=trip_circuit)
+            except Exception as e:
+                self._handle_transport_exception(e)
+                raise
             try:
                 with self._active_response_lock:
                     self._active_response = r
@@ -169,7 +184,14 @@ class _OpenAIResponsesTransportMixin:
                             external_cancel=external_cancel, on_stream=on_stream,
                             provider_name="OpenAI Responses", stream=False,
                             on_parsed_extra=self._record_responses_state))
-                data = r.json()
+                data = self._parse_json_response(r, provider_name="OpenAI Responses")
+            except Exception as e:
+                if (
+                    self._active_reservation is not None
+                    or self._active_ledger_reservation is not None
+                ):
+                    self._handle_transport_exception(e)
+                raise
             finally:
                 with self._active_response_lock:
                     if self._active_response is r:
@@ -178,22 +200,35 @@ class _OpenAIResponsesTransportMixin:
             return self._consume_openai_responses_data(
                 data, native=native, prompt_est=prompt_est, t0=t0)
 
-        r = self._native_http_post(url, payload, headers, stream=True,
-                                   auth_hint=auth_hint,
-                                   trip_circuit=trip_circuit)
+        self._mark_attempt_dispatched()
+        try:
+            r = self._native_http_post(url, payload, headers, stream=True,
+                                       auth_hint=auth_hint,
+                                       trip_circuit=trip_circuit)
+        except Exception as e:
+            self._handle_transport_exception(e)
+            raise
         r = self._track_tool_deltas(r)
-        return self._guard_native_stream(
-            lambda: self._run_native_stream_resilient(
-                r,
-                parse_stream_fn=transport_openai.parse_sse_stream,
-                stream_cancelled_cls=transport_openai.StreamCancelled,
-                stream_error_cls=transport_openai.StreamError,
-                on_json_fallback=lambda d: self._consume_openai_responses_data(
-                    d, native=native, prompt_est=prompt_est, t0=t0),
-                native=native, prompt_est=prompt_est, t0=t0,
-                external_cancel=external_cancel, on_stream=on_stream,
-                provider_name="OpenAI Responses", stream=True,
-                on_parsed_extra=self._record_responses_state))
+        try:
+            return self._guard_native_stream(
+                lambda: self._run_native_stream_resilient(
+                    r,
+                    parse_stream_fn=transport_openai.parse_sse_stream,
+                    stream_cancelled_cls=transport_openai.StreamCancelled,
+                    stream_error_cls=transport_openai.StreamError,
+                    on_json_fallback=lambda d: self._consume_openai_responses_data(
+                        d, native=native, prompt_est=prompt_est, t0=t0),
+                    native=native, prompt_est=prompt_est, t0=t0,
+                    external_cancel=external_cancel, on_stream=on_stream,
+                    provider_name="OpenAI Responses", stream=True,
+                    on_parsed_extra=self._record_responses_state))
+        except Exception as e:
+            if (
+                self._active_reservation is not None
+                or self._active_ledger_reservation is not None
+            ):
+                self._handle_transport_exception(e)
+            raise
 
     def _guard_native_stream(self, call):
         """Run a ``_run_native_stream_resilient`` invocation and turn an SSE
