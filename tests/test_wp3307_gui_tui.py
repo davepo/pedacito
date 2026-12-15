@@ -70,11 +70,11 @@ def _two_hunk_fd(rel: str = "pricing.py",
 # ------------------------------------ 1. R3-BUG-01: Term.newLine() & reload ---
 
 def test_term_newline_assigns_cur_and_has_defensive_null_guards():
-    src = APP_JS.read_text(encoding="utf-8")
+    src = (APP_JS.parent / "views" / "dialogs.js").read_text(encoding="utf-8")
     m = re.search(
         r"Term\.prototype\.newLine\s*=\s*function\s*\(\)\s*\{([\s\S]*?)\n\};",
         src)
-    assert m, "Term.prototype.newLine not found in app.js"
+    assert m, "Term.prototype.newLine not found in views/dialogs.js"
     body = m.group(1)
     assert "this.el.appendChild(div);" in body
     assert "this.cur = div;" in body
