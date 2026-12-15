@@ -1306,6 +1306,14 @@ class LLMClient(
         err.__cause__ = cause
         return err
 
+    def _check_device_lease(self) -> None:
+        """Verify any held local GPU/device lease is still valid before sending."""
+        if not _is_local_server(self.cfg):
+            return
+        from .. import leases as leases_mod
+        leases_mod.default_lease_manager().verify_url(
+            self.cfg.base_url, cfg=self.cfg)
+
     def _execute_with_retry(self, fn, *args, **kwargs):
         """Run ``fn(*args, **kwargs)`` (one request attempt) under the SINGLE
         call-level retry pipeline shared by ``chat()`` and ``chat_turn()``:
@@ -1316,11 +1324,13 @@ class LLMClient(
         in-place when auto_resume is on and within budget, else handed back to
         the surface as ``RateLimitPausedError``. Never retries after partial
         output or a hard-quota/auth failure."""
+        from ..leases import LeaseLostError
+
         cancel_event = kwargs.get("cancel_event")
         policy = RetryPolicy(max_attempts=_MAX_RATE_LIMIT_RETRIES + 1,
                              base_s=2.0, cap_s=30.0)
         delay = 2.0
-        started = time.time()
+        active_load_waited = 0.0
         announced = False
         attempt = 0
         rate_waits = 0
@@ -1333,8 +1343,13 @@ class LLMClient(
             attempt += 1
             if attempt > 1:
                 self._check_run_deadline()
+            self._check_device_lease()
+            attempt_mono0 = time.monotonic()
+            attempt_wall0 = time.time()
             try:
                 return fn(*args, **kwargs)
+            except LeaseLostError:
+                raise
             except _Transient as e:
                 if getattr(self, "stream_tokens_committed", False):
                     # Partial output was already committed to the caller:
@@ -1440,7 +1455,21 @@ class LLMClient(
                                      credential_id=cred_id)
                     continue
                 # rate_limited=False: the local model is still loading.
-                waited = time.time() - started
+                # Track active monotonic wait time with wake reconciliation so
+                # host suspend/resume or wall-clock jumps never prematurely
+                # expire an active load wait (W060).
+                now_mono = time.monotonic()
+                now_wall = time.time()
+                req_mono = max(0.0, now_mono - attempt_mono0)
+                req_wall = max(0.0, now_wall - attempt_wall0)
+                req_cap = max(
+                    10.0, float(getattr(self.cfg, "timeout", 60.0) or 60.0) + 5.0)
+                if req_wall > req_cap or req_mono > req_cap:
+                    active_load_waited += min(req_mono, 2.0)
+                    delay = min(delay, 2.0)
+                else:
+                    active_load_waited += req_mono
+                waited = active_load_waited
                 if waited >= self.cfg.load_wait_seconds:
                     raise LLMError(
                         f"The model server was still not ready for "
@@ -1457,9 +1486,19 @@ class LLMClient(
                 elif attempt % 5 == 0:
                     print(f"[still waiting, {waited:.0f}s elapsed]",
                           file=sys.stderr)
-                self._sleep_cancelable(delay + random.uniform(0, 0.5),
-                                       cancel_event=cancel_event)
-                delay = min(delay * 1.6, 10.0)
+                sleep_s = delay + random.uniform(0, 0.5)
+                pre_sleep_mono = time.monotonic()
+                pre_sleep_wall = time.time()
+                self._sleep_cancelable(sleep_s, cancel_event=cancel_event)
+                sleep_mono = max(0.0, time.monotonic() - pre_sleep_mono)
+                sleep_wall = max(0.0, time.time() - pre_sleep_wall)
+                wake_threshold = max(sleep_s + 5.0, sleep_s * 3.0)
+                if sleep_wall > wake_threshold or sleep_mono > wake_threshold:
+                    active_load_waited += min(sleep_mono, sleep_s + 1.0)
+                    delay = min(delay, 2.0)
+                else:
+                    active_load_waited += sleep_mono
+                    delay = min(delay * 1.6, 10.0)
                 continue
             except LLMError as e:
                 # A 0-token mid-stream connection drop is retryable: retry the

@@ -218,7 +218,7 @@ def _agent(tmp_path, replies=("done",), steps=(), **cfg_attrs):
 
 
 def test_creative_answer_is_warm_roomy_and_designer_briefed(tmp_path):
-    agent, client, cfg = _agent(tmp_path)
+    agent, client, cfg = _agent(tmp_path, context_tokens=32768)
     agent.answer("redesign the landing page with a bold hero", "src", stream=False)
     assert agent._creative_task is True
     assert [t for s, t in client.log if s == "answer"] == [0.6]
@@ -250,7 +250,8 @@ def test_creative_mode_forces_every_task_and_respects_the_cap(tmp_path):
 
 
 def test_creative_floor_never_lowers_a_bigger_budget(tmp_path):
-    agent, client, _cfg = _agent(tmp_path, max_tokens_answer=12000)
+    agent, client, _cfg = _agent(tmp_path, max_tokens_answer=12000,
+                                 context_tokens=32768)
     agent.answer("build a website for my bakery", "src", stream=False)
     assert client.budgets == [12000]
 

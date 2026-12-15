@@ -33,6 +33,7 @@ from ..llm import (
     CancelledError,
     LLMError,
     _append_message_text,
+    estimate_messages,
     estimate_tokens,
 )
 from ..tools import TOOL_HELP, dispatch, mcp_injection, schema_for
@@ -291,10 +292,7 @@ def _write_step_budget(agent, step_schema: dict,
         if messages:
             est = (getattr(getattr(agent, "client", None),
                            "estimate_tokens", None) or estimate_tokens)
-            prompt_tok = sum(
-                est(str(m.get("content", "") or "")) for m in messages
-                if isinstance(m, dict)
-            ) + len(messages) * 4
+            prompt_tok = estimate_messages(messages, est)
             avail = max(128, ctx - prompt_tok - min(256, max(64, reserve // 4)))
             headroom = min(headroom, avail)
         req_cap = int(getattr(agent.cfg, "request_max_tokens_cap", 0) or 0)
@@ -2030,6 +2028,100 @@ def run_gather(agent, task: str, verbose: bool = True,
     # reject two user messages in a row.
     _append_message_text(messages[-1], "\n\n" + nudge(1))
 
+    # W057: universal context-budget preflight before any prefetch/delegation
+    # or model call. In-budget prompts stay byte-identical; over-budget initial
+    # prompts degrade optional notes/fewshot/map first, then fail clearly with
+    # zero wire calls if task/pins/images still overflow context_tokens.
+    from .answer import preflight_context_budget as _preflight_ctx_budget
+
+    step_schema = _svc.schema_for(agent.cfg)
+    _plain_mode = getattr(agent.cfg, "tool_mode", "grammar") == "plain"
+    _est_fn = getattr(gclient, "estimate_tokens", None) or estimate_tokens
+    _schema_tokens = (0 if _plain_mode
+                      else _est_fn(json.dumps(step_schema)))
+    _pinned_tok = _est_fn(pinned_section) if pinned_section else 0
+
+    def _run_gather_preflight(cur_msgs: list[dict], cur_budget: int) -> int:
+        return _preflight_ctx_budget(
+            agent.cfg, gclient, cur_msgs, cur_budget,
+            phase="gather",
+            extra_tokens=_schema_tokens,
+            images=active_images,
+            task=task,
+            pinned_tokens=_pinned_tok,
+            min_reply_tokens=min(max(1, cur_budget), 256),
+            allow_shrink_reply=True,
+        )
+
+    _init_budget = _write_step_budget(agent, step_schema, messages=messages)
+    try:
+        _run_gather_preflight(messages, _init_budget)
+    except LLMError:
+        if prefix_messages:
+            raise
+        # Deterministic degradation before refusing: drop optional system
+        # catalogs / fewshot examples, then shrink the project map.
+        _base_sys = gather_text + ("" if lean else hint)
+        if getattr(agent.cfg, "tool_mode", "grammar") == "plain":
+            _base_sys += tools_mod.plain_step_instructions(
+                allow_write=bool(getattr(agent.cfg, "allow_write", False)))
+        if project_notes:
+            _base_sys += "\n\n" + project_notes
+
+        def _rebuild_user0(rmap: str, ex: str) -> str:
+            u = (lead + "\n\n" if lead else "") \
+                + pinned_section \
+                + f"PROJECT MAP\n\n{rmap}\n\n" \
+                + (ex + "\n\n" if ex else "") \
+                + nested_section \
+                + conv_section \
+                + f"TASK\n{task}"
+            if prior_failure:
+                u += "\n\n[Prior turn outcome]\n" + prior_failure
+            return u
+
+        _cur_sys = _base_sys
+        _cur_ex = ""
+        _cur_map = repo_map
+        _cand_u = _rebuild_user0(_cur_map, _cur_ex)
+        messages[0] = {"role": "system", "content": _cur_sys}
+        messages[1] = {
+            "role": "user",
+            "content": imagegen_mod.make_multimodal_content(_cand_u, active_images),
+        }
+        _append_message_text(messages[-1], "\n\n" + nudge(1))
+        try:
+            _run_gather_preflight(
+                messages, _write_step_budget(agent, step_schema, messages=messages))
+        except LLMError:
+            import copy as _copy
+            _small = _copy.copy(agent.cfg)
+            for _ in range(2):
+                _small.flat_map_token_budget = max(
+                    200, int(_small.flat_map_token_budget) // 2)
+                try:
+                    _cur_map, _ = agent.index.map_for_prompt(_small, task=task)
+                except TypeError:
+                    break
+                _cand_u = _rebuild_user0(_cur_map, _cur_ex)
+                messages[1] = {
+                    "role": "user",
+                    "content": imagegen_mod.make_multimodal_content(
+                        _cand_u, active_images),
+                }
+                _append_message_text(messages[-1], "\n\n" + nudge(1))
+                try:
+                    _run_gather_preflight(
+                        messages,
+                        _write_step_budget(agent, step_schema, messages=messages))
+                    break
+                except LLMError:
+                    continue
+            else:
+                _run_gather_preflight(
+                    messages,
+                    _write_step_budget(agent, step_schema, messages=messages))
+
     # Step-0 prefetch (opt-in): read the task-named files/symbols before
     # the first model step. Runs through the normal tool path so the read
     # ledger and SOURCE block are populated; the reads do not count toward
@@ -2043,7 +2135,6 @@ def run_gather(agent, task: str, verbose: bool = True,
     if not is_repair:
         _execute_approved_delegation(agent, messages, gathered)
     step = 0
-    step_schema = _svc.schema_for(agent.cfg)
     done_confirmed = False   # one-shot "are you really done?" after a truncated reply
     step_recoveries = 0      # re-asks after a step died at the output cap
     duplicate_reads = 0      # consecutive reads that added no new lines
@@ -2298,6 +2389,12 @@ def run_gather(agent, task: str, verbose: bool = True,
         plain = getattr(agent.cfg, "tool_mode", "grammar") == "plain"
         raw = ""
         step_budget = _write_step_budget(agent, step_schema, messages=messages)
+        try:
+            step_budget = _run_gather_preflight(messages, step_budget)
+        except LLMError:
+            agent._fit(messages, gclient)
+            step_budget = _write_step_budget(agent, step_schema, messages=messages)
+            step_budget = _run_gather_preflight(messages, step_budget)
         try:
             if plain:
                 raw = gclient.chat(messages,

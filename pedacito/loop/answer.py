@@ -361,6 +361,127 @@ def _record_schema_rejection(agent, reason) -> None:
         pass
 
 
+def _message_image_count(messages: list[dict]) -> int:
+    count = 0
+    for msg in messages or ():
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in (
+                        "image_url", "image"):
+                    count += 1
+    return count
+
+
+def preflight_context_budget(
+    cfg,
+    client,
+    messages: list[dict],
+    max_tokens: int,
+    *,
+    phase: str = "answer",
+    extra_tokens: int = 0,
+    images: list[dict] | None = None,
+    task: str = "",
+    pinned_tokens: int = 0,
+    min_reply_tokens: int = 256,
+    creative: bool = False,
+    allow_shrink_reply: bool = True,
+    notices: list[str] | None = None,
+) -> int:
+    """Universal context-budget preflight before any model call (W057).
+
+    Enforces ``cfg.context_tokens`` across all phases (gather, planning,
+    answer, interleaved, repair) and both local and hosted profiles. Clamps
+    ``max_tokens`` strictly to available headroom within ``context_tokens``
+    (never requesting e.g. 8192 on a 4096-token window) and raises an
+    actionable ``LLMError`` before dispatch if the prompt cannot fit.
+    Never mutates ``messages`` (preserves byte-identical KV-cache prefixes).
+    """
+    est = getattr(client, "estimate_tokens", None) or estimate_tokens
+    ctx_tokens = int(getattr(cfg, "context_tokens", 0) or 0)
+    requested = int(max_tokens or 0)
+    if ctx_tokens <= 0:
+        return requested
+    reserve = max(0, int(getattr(cfg, "reserve_tokens", 0) or 0))
+    safety_reserve = reserve // 2
+    sys_tokens = 0
+    for m in messages or ():
+        if isinstance(m, dict) and m.get("role") == "system":
+            c = m.get("content")
+            if isinstance(c, str):
+                sys_tokens += est(c)
+            else:
+                sys_tokens += estimate_messages([m], est)
+    msg_img_count = _message_image_count(messages)
+    extra_img_count = len(images or ()) if msg_img_count == 0 else 0
+    img_tokens = (msg_img_count + extra_img_count) * IMAGE_TOKENS_ESTIMATE
+    total_msg = (estimate_messages(messages, est)
+                 + extra_img_count * IMAGE_TOKENS_ESTIMATE)
+    extra_tok = max(0, int(extra_tokens or 0))
+    total_in = total_msg + extra_tok
+    user_tokens = max(0, total_msg - sys_tokens - img_tokens)
+
+    req_cap = int(getattr(cfg, "request_max_tokens_cap", 0) or 0)
+    effective_reply = requested
+    if req_cap > 0 and effective_reply > req_cap:
+        effective_reply = req_cap
+
+    avail_headroom = ctx_tokens - total_in - safety_reserve
+    floor_reply = (min(effective_reply, max(1, int(min_reply_tokens)))
+                   if effective_reply > 0 else 0)
+    if effective_reply > avail_headroom:
+        if allow_shrink_reply and avail_headroom >= floor_reply:
+            clamped = max(0, avail_headroom) if effective_reply <= 0 else max(1, avail_headroom)
+            if notices is not None:
+                prefix = "creative reply budget" if creative else f"{phase} reply budget"
+                notices.append(f"{prefix} lowered {effective_reply} -> {clamped}")
+            effective_reply = clamped
+        else:
+            usable_user = max(
+                0,
+                ctx_tokens - effective_reply - safety_reserve
+                - sys_tokens - img_tokens - extra_tok)
+            over = total_in + effective_reply + safety_reserve - ctx_tokens
+            task_tokens = est(task) if task else user_tokens
+            img_line = (
+                f"\n  * attached images     (~{img_tokens:,} tokens -- "
+                "remove or shrink attachments)"
+                if img_tokens > 0 else ""
+            )
+            pin_line = (
+                f"\n  * pinned context      (~{pinned_tokens:,} tokens -- "
+                "unpin files that are not essential)"
+                if pinned_tokens > 0 else ""
+            )
+            raise LLMError(
+                f"The {phase} prompt would be ~{total_in:,} input tokens "
+                f"(user ~{user_tokens:,} + system ~{sys_tokens:,}"
+                + (f" + images ~{img_tokens:,}" if img_tokens > 0 else "")
+                + (f" + tools ~{extra_tok:,}" if extra_tok > 0 else "")
+                + f") but this model's {ctx_tokens:,}-token window "
+                f"only leaves ~{usable_user:,} tokens for the user prompt after "
+                f"the {effective_reply:,}-token reply budget and "
+                f"{safety_reserve:,}-token safety reserve.\n"
+                "Even after dropping notes, shrinking the map and trimming "
+                "source, the prompt does not fit.\n"
+                "Reduce ONE OR MORE of these before retrying:\n"
+                f"  * task / prompt text  (~{task_tokens:,} tokens -- shorten or "
+                "split the request)"
+                f"{pin_line}{img_line}\n"
+                "  * max_tokens_answer / reserve_tokens (free reply headroom on "
+                "tight 4k-8k windows)\n"
+                "  * max_gathered_chars   (less source quoted into the answer)\n"
+                "  * flat_map_token_budget (smaller project map)\n"
+                f"  * context_tokens       (currently {ctx_tokens:,};"
+                " raise the server's runtime context length if your GPU allows)"
+                f"\n(over-budget by ~{over:,} tokens)"
+            )
+    return effective_reply
+
+
 def answer_structured(agent, task: str, gathered: str,
                        max_tokens: int | None) -> str:
     """Structured-mode answer: request ONE strict JSON object, re-asking a
@@ -384,16 +505,25 @@ def answer_structured(agent, task: str, gathered: str,
             f"TASK\n{task}")
     est = getattr(agent.client, "estimate_tokens", None) or estimate_tokens
     reply_room = agent._answer_max_tokens(max_tokens)
-    limit = agent.cfg.context_tokens - reply_room - agent.cfg.reserve_tokens // 2
-    if est(user) > limit > 0 and not is_hosted(agent.cfg):
-        head = f"PROJECT MAP\n\n{repo_map}\n\nSOURCE YOU REQUESTED\n\n"
-        src, _dropped = _trim_gathered(
-            src, lambda text: est(head) + est(text) > limit,
-            requirements=getattr(agent, "requirements", None),
-            diagnostics=getattr(agent, "active_diagnostics", None),
-            index=agent.index)
-        user = (f"PROJECT MAP\n\n{repo_map}\n\nSOURCE YOU REQUESTED\n\n{src}"
-                f"\n\nTASK\n{task}")
+    ctx_tokens = int(getattr(agent.cfg, "context_tokens", 0) or 0)
+    reserve_half = max(0, int(getattr(agent.cfg, "reserve_tokens", 0) or 0)) // 2
+    sys_tokens = est(system or "")
+    trim_room = min(reply_room, max(256, int(max_tokens or agent.cfg.max_tokens_answer or 256)))
+    limit = (ctx_tokens - trim_room - reserve_half - sys_tokens) if ctx_tokens > 0 else 0
+    if is_hosted(agent.cfg):
+        raw_cap = int(getattr(agent.cfg, "max_prompt_tokens", 0) or 60000) - sys_tokens
+        limit = min(limit, raw_cap) if ctx_tokens > 0 else raw_cap
+    if ctx_tokens > 0 or is_hosted(agent.cfg):
+        if est(user) > limit:
+            head = f"PROJECT MAP\n\n{repo_map}\n\nSOURCE YOU REQUESTED\n\n"
+            tail_tok = est(f"\n\nTASK\n{task}")
+            src, _dropped = _trim_gathered(
+                src, lambda text: est(head) + est(text) + tail_tok > limit,
+                requirements=getattr(agent, "requirements", None),
+                diagnostics=getattr(agent, "active_diagnostics", None),
+                index=agent.index)
+            user = (f"PROJECT MAP\n\n{repo_map}\n\nSOURCE YOU REQUESTED\n\n{src}"
+                    f"\n\nTASK\n{task}")
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": user}]
     reasks = _MAX_STRUCTURED_REASKS
@@ -407,9 +537,16 @@ def answer_structured(agent, task: str, gathered: str,
                          "Your previous reply was rejected:\n" + feedback
                          + "\n\nReply again with ONE strict JSON object "
                          "only, exactly the {version, intents, edits} shape."})
+        effective_reply = preflight_context_budget(
+            agent.cfg, agent.client, msgs, reply_room,
+            phase="answer", task=task,
+            min_reply_tokens=min(reply_room, 256),
+            creative=bool(getattr(agent, "_creative_task", False)),
+            allow_shrink_reply=True,
+        )
         try:
             raw = agent.client.chat(
-                msgs, max_tokens=reply_room,
+                msgs, max_tokens=effective_reply,
                 json_schema=STRUCTURED_SCHEMA, stream=False,
                 **edit_generation_thinking_off(agent))
         except CancelledError:
@@ -673,11 +810,15 @@ def incremental_eligible(agent, task: str) -> bool:
             pass
     return len(names) >= 2
 
-def intent_source(agent, gathered: str) -> str:
+def intent_source(agent, gathered: str, *, max_source_tokens: int | None = None) -> str:
     """Gathered source trimmed for the intent-planner call (token-budgeted
     by the same utility packer the answer phase uses)."""
     est = getattr(agent.client, "estimate_tokens", None) or estimate_tokens
-    limit = max(1500, int((agent.cfg.context_tokens - 1200) * 0.55))
+    if max_source_tokens is not None:
+        limit = max(0, int(max_source_tokens))
+    else:
+        ctx = int(getattr(agent.cfg, "context_tokens", 0) or 0)
+        limit = max(256, int((ctx - 1200) * 0.55)) if ctx > 0 else 1500
     src, _dropped = _trim_gathered(
         gathered or "(nothing was looked up)",
         lambda t: est(t) > limit,
@@ -699,7 +840,23 @@ def plan_edit_intents(agent, task: str, gathered: str,
         repo_map, _tier = agent._map(task)
     except Exception:
         repo_map = ""
-    source = agent._intent_source(gathered)
+    est = getattr(agent.client, "estimate_tokens", None) or estimate_tokens
+    plan_budget = min(int(getattr(agent.cfg, "max_tokens_answer", 3000) or 3000), 1200)
+    ctx_tokens = int(getattr(agent.cfg, "context_tokens", 0) or 0)
+    reserve_half = max(0, int(getattr(agent.cfg, "reserve_tokens", 0) or 0)) // 2
+    tail_prompt = (f"PROJECT MAP\n\n{repo_map}\n\n"
+                   f"SOURCE YOU REQUESTED\n\n\n\n"
+                   f"TASK\n{task}\n\n"
+                   "List the symbol-sized edits this task needs. JSON array only.")
+    fixed_tok = est(INCREMENTAL_INTENT_SYSTEM) + est(tail_prompt) + 16
+    if ctx_tokens > 0:
+        avail_src = max(0, ctx_tokens - fixed_tok - min(plan_budget, 512) - reserve_half)
+        try:
+            source = agent._intent_source(gathered, max_source_tokens=avail_src)
+        except TypeError:
+            source = agent._intent_source(gathered)
+    else:
+        source = agent._intent_source(gathered)
     messages = [
         {"role": "system", "content": INCREMENTAL_INTENT_SYSTEM},
         {"role": "user", "content":
@@ -708,12 +865,17 @@ def plan_edit_intents(agent, task: str, gathered: str,
          f"TASK\n{task}\n\n"
          "List the symbol-sized edits this task needs. JSON array only."},
     ]
+    plan_budget = preflight_context_budget(
+        agent.cfg, agent.client, messages, plan_budget,
+        phase="planning", task=task,
+        min_reply_tokens=min(plan_budget, 256),
+        allow_shrink_reply=True,
+    )
     try:
         agent._set_site("answer")
         text = agent._chat_at(
             "temperature_answer", messages,
-            max_tokens=min(int(getattr(agent.cfg, "max_tokens_answer",
-                                        3000) or 3000), 1200),
+            max_tokens=plan_budget,
             stream=False, **edit_generation_thinking_off(agent))
     except CancelledError:
         raise
@@ -1352,6 +1514,12 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                 break
             hunk_tokens = full_answer if attempt == 0 else \
                 max(2048, full_answer // (2 * attempt))
+            hunk_tokens = preflight_context_budget(
+                agent.cfg, agent.client, msgs, hunk_tokens,
+                phase="answer", task=task,
+                min_reply_tokens=min(hunk_tokens, 256),
+                allow_shrink_reply=True,
+            )
             try:
                 reply = agent._chat_at(
                     "temperature_answer", msgs,
@@ -1975,16 +2143,24 @@ def model_verify(agent, task: str, reply: str, gathered: str):
     blocks = agent._failed_block_texts(
         reply, [type("F", (), {"file": e.file})() for e in _svc.parse_edits(reply)])
     client = agent._role_client("verifier")
+    verify_msgs = [
+        {"role": "system", "content": verify_mod.VERIFIER_SYSTEM},
+        {"role": "user", "content":
+         f"TASK\n{task}\n\nSOURCE\n{src}\n\nPROPOSED EDITS\n{blocks}"
+         + (_NEED_HINT if agent._rehydration_rounds_left() else "")},
+    ]
     try:
+        verify_budget = preflight_context_budget(
+            agent.cfg, client, verify_msgs, 350,
+            phase="verify", task=task,
+            min_reply_tokens=128, allow_shrink_reply=True,
+        )
         # The verifier may also ask: a `NEED file:120-168` line gets that
         # exact span appended at the tail and one bounded re-ask, so its
         # verdict judges real source instead of a trimmed summary.
         text = agent._chat_needs(
-            lambda m: client.chat(m, max_tokens=350, stream=False),
-            [{"role": "system", "content": verify_mod.VERIFIER_SYSTEM},
-             {"role": "user", "content":
-              f"TASK\n{task}\n\nSOURCE\n{src}\n\nPROPOSED EDITS\n{blocks}"
-              + (_NEED_HINT if agent._rehydration_rounds_left() else "")}])
+            lambda m: client.chat(m, max_tokens=verify_budget, stream=False),
+            verify_msgs)
     except CancelledError:
         raise
     except LLMError:
@@ -2200,14 +2376,17 @@ def can_continue(agent, task: str, brief: str, max_tokens: int | None
     msgs = agent._messages
     if len(msgs) < 2 or agent._lossy:
         return False
+    ctx_tokens = int(getattr(agent.cfg, "context_tokens", 0) or 0)
+    if ctx_tokens <= 0:
+        return True
     est = getattr(agent.client, "estimate_tokens", None) or estimate_tokens
     reply_room = min(agent._answer_max_tokens(max_tokens),
                      agent.cfg.request_max_tokens_cap
                      or agent.cfg.max_tokens_answer)
     need = (estimate_messages(msgs, est) + est(brief) + est(task)
             + 120 + reply_room)
-    window = agent.cfg.context_tokens - agent.cfg.reserve_tokens // 2
-    return need <= window if not is_hosted(agent.cfg) else True
+    window = ctx_tokens - max(0, int(getattr(agent.cfg, "reserve_tokens", 0) or 0)) // 2
+    return need <= window
 
 def answer_continue(agent, task: str, brief: str, stream: bool,
                      max_tokens: int | None) -> str | None:
@@ -2246,12 +2425,20 @@ def answer_continue(agent, task: str, brief: str, stream: bool,
           f"~{estimate_messages(msgs, est)} tokens, prefix cached]",
           file=sys.stderr)
     try:
+        reply_budget = preflight_context_budget(
+            agent.cfg, agent.client, msgs,
+            agent._answer_max_tokens(max_tokens),
+            phase="answer", task=task,
+            min_reply_tokens=256,
+            creative=bool(getattr(agent, "_creative_task", False)),
+            allow_shrink_reply=True,
+        )
         # `NEED path:120-168` rehydration (2B): fetched spans append at
         # this conversation's TAIL, so the cached gather prefix is never
         # rewritten and the extra round costs a cache hit, not a miss.
         return agent._chat_needs(
             lambda m: agent.client.chat(
-                m, max_tokens=agent._answer_max_tokens(max_tokens),
+                m, max_tokens=reply_budget,
                 stream=stream, **edit_generation_thinking_off(agent)),
             msgs)
     except CancelledError:
@@ -2330,31 +2517,49 @@ def answer_rebuild(agent, task: str, gathered: str, stream: bool,
                      agent.cfg.request_max_tokens_cap or
                      agent.cfg.max_tokens_answer)
     hosted = is_hosted(agent.cfg)
+    ctx_tokens = int(getattr(agent.cfg, "context_tokens", 0) or 0)
+    reserve_half = max(0, int(getattr(agent.cfg, "reserve_tokens", 0) or 0)) // 2
+    creative = bool(getattr(agent, "_creative_task", False))
+    base_reply = int(max_tokens or agent.cfg.max_tokens_answer or 256)
+    min_reply = (
+        min(reply_room, max(2048, base_reply))
+        if (creative and ctx_tokens >= 10000)
+        else min(reply_room, max(256, min(2048, base_reply) if creative else base_reply))
+    )
+    window_limit = (
+        ctx_tokens - reply_room - reserve_half - sys_tokens - img_tokens
+        if ctx_tokens > 0 else 0
+    )
+    degrade_window_limit = (
+        ctx_tokens - min_reply - reserve_half - sys_tokens - img_tokens
+        if ctx_tokens > 0 else 0
+    )
+    effective_window_limit = max(window_limit, degrade_window_limit)
     if hosted:
-        # Hosted APIs have a request-size limit and bill per token.
         raw_cap = int(getattr(agent.cfg, "max_prompt_tokens", 0) or 60000)
-        limit = raw_cap - sys_tokens - img_tokens
-        enforce_limit = raw_cap > 0
+        hosted_trim_limit = raw_cap - sys_tokens - img_tokens
+        trim_limit = (
+            min(hosted_trim_limit, effective_window_limit)
+            if ctx_tokens > 0 else hosted_trim_limit
+        )
+        enforce_trim = (raw_cap > 0) or (ctx_tokens > 0)
     else:
-        ctx_tokens = int(getattr(agent.cfg, "context_tokens", 0) or 0)
-        limit = (ctx_tokens - reply_room
-                 - agent.cfg.reserve_tokens // 2
-                 - sys_tokens - img_tokens)
-        enforce_limit = ctx_tokens > 0
+        trim_limit = effective_window_limit
+        enforce_trim = ctx_tokens > 0
     user = assemble(notes_prefix, repo_map, src)
     notices: list[str] = []
-    if enforce_limit and limit > 0 and est(user) > limit:
+    if ctx_tokens > 0 and est(user) > effective_window_limit:
         # 1. project notes / memory / checklist are the first to go
-        if notes_prefix and not hosted:
+        if notes_prefix:
             notes_prefix = ""
             notices.append("project notes omitted")
             user = assemble(notes_prefix, repo_map, src)
-    if enforce_limit and limit > 0 and est(user) > limit and not hosted:
+    if ctx_tokens > 0 and est(user) > effective_window_limit:
         # 2. a smaller map (the model can `outline`/`find` for the rest)
         import copy as _copy
         small = _copy.copy(agent.cfg)
         for _ in range(2):
-            if est(user) <= limit:
+            if est(user) <= effective_window_limit:
                 break
             small.flat_map_token_budget = max(
                 200, int(small.flat_map_token_budget) // 2)
@@ -2365,66 +2570,35 @@ def answer_rebuild(agent, task: str, gathered: str, stream: bool,
             user = assemble(notes_prefix, repo_map, src)
             notices.append(f"map shrunk to ~{small.flat_map_token_budget}"
                            " tokens")
-    if enforce_limit and limit > 0 and est(user) > limit:
+    if enforce_trim and est(user) > trim_limit:
         # 3. pack source by evidence utility (pinned requirement anchors,
         # diagnostics, then keyword/graph/information-per-token score)
         head = assemble(notes_prefix, repo_map, "")
         src, dropped = _trim_gathered(
-            src, lambda text: est(head) + est(text) > limit,
+            src, lambda text: est(head) + est(text) > trim_limit,
             requirements=getattr(agent, "requirements", None),
             diagnostics=getattr(agent, "active_diagnostics", None),
             index=agent.index)
         if dropped:
             notices.append(f"{dropped} older source item(s) trimmed")
         user = assemble(notes_prefix, repo_map, src)
-    effective_reply = agent._answer_max_tokens(max_tokens)
-    if enforce_limit and limit > 0 and est(user) > limit and not hosted \
-            and getattr(agent, "_creative_task", False):
-        # 4. creative mode boosts reply_room to >= 8192; on moderate-window
-        # local models (e.g. 13k context), reclaim headroom from that boost
-        # down to a 2048-token floor before failing over-budget.
-        min_reply = min(
-            reply_room, max(2048, int(max_tokens or agent.cfg.max_tokens_answer)))
-        needed = est(user) - limit
-        if reply_room - needed >= min_reply:
-            new_room = max(min_reply, reply_room - needed - 64)
-            notices.append(
-                f"creative reply budget lowered {reply_room} -> {new_room}")
-            reply_room = new_room
-            effective_reply = min(effective_reply, new_room)
-            limit = (agent.cfg.context_tokens - reply_room
-                     - agent.cfg.reserve_tokens // 2
-                     - sys_tokens - img_tokens)
-    if enforce_limit and est(user) > limit and not hosted \
-            and (limit > 0 or not getattr(agent, "_creative_task", False)):
-        usable_user = max(0, limit)
-        over = est(user) - limit
-        total_in = est(user) + sys_tokens + img_tokens
-        img_line = (f"\n  * attached images     (~{img_tokens:,} tokens -- "
-                    "remove or shrink attachments)" if img_tokens > 0 else "")
-        pin_line = (f"\n  * pinned context      (~{est(pin_section):,} tokens -- "
-                    "unpin files that are not essential)" if pin_section else "")
-        raise LLMError(
-            f"The answer prompt would be ~{total_in:,} input tokens "
-            f"(user ~{est(user):,} + system ~{sys_tokens:,}"
-            + (f" + images ~{img_tokens:,}" if img_tokens > 0 else "")
-            + f") but this model's {agent.cfg.context_tokens:,}-token window "
-            f"only leaves ~{usable_user:,} tokens for the user prompt after "
-            f"the {reply_room:,}-token reply budget and "
-            f"{agent.cfg.reserve_tokens // 2:,}-token safety reserve.\n"
-            "Even after dropping notes, shrinking the map and trimming "
-            "source, the prompt does not fit.\n"
-            "Reduce ONE OR MORE of these before retrying:\n"
-            f"  * task / prompt text  (~{est(task):,} tokens -- shorten or "
-            "split the request)"
-            f"{pin_line}{img_line}\n"
-            "  * max_tokens_answer / reserve_tokens (free reply headroom on "
-            "tight 4k-8k windows)\n"
-            "  * max_gathered_chars   (less source quoted into the answer)\n"
-            "  * flat_map_token_budget (smaller project map)\n"
-            f"  * context_tokens       (currently {agent.cfg.context_tokens:,};"
-            " raise the server's runtime context length if your GPU allows)"
-            f"\n(over-budget by ~{over:,} tokens)")
+    user_content = imagegen_mod.make_multimodal_content(user, images)
+    effective_reply = preflight_context_budget(
+        agent.cfg,
+        agent.client,
+        [{"role": "system", "content": brief},
+         {"role": "user", "content": user_content}],
+        agent._answer_max_tokens(max_tokens),
+        phase="answer",
+        images=images,
+        task=task,
+        pinned_tokens=est(pin_section) if pin_section else 0,
+        min_reply_tokens=(min(agent._answer_max_tokens(max_tokens), max(2048, base_reply))
+                          if (creative and ctx_tokens >= 10000) else 256),
+        creative=creative,
+        allow_shrink_reply=True,
+        notices=notices,
+    )
     if notices:
         print("[answer prompt over budget; degraded: "
               + "; ".join(notices) + "]", file=sys.stderr)
@@ -2494,7 +2668,6 @@ def answer_rebuild(agent, task: str, gathered: str, stream: bool,
                     "answer:reply-budget", notice)
     except Exception:
         pass
-    user_content = imagegen_mod.make_multimodal_content(user, images)
     return agent._chat_needs(
         lambda m: agent.client.chat(
             m, max_tokens=effective_reply,
@@ -2748,11 +2921,19 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                 "file is large, split it into chunks of at most ~80 lines "
                 "across successive blocks. Emit blocks only, no "
                 "explanation.")
+        cont_msgs = [{"role": "system", "content": agent._answer_sys()},
+                     {"role": "user", "content": prompt}]
+        cont_tokens = preflight_context_budget(
+            agent.cfg, agent.client, cont_msgs,
+            agent._answer_max_tokens(None),
+            phase="answer", task=task, min_reply_tokens=256,
+            creative=bool(getattr(agent, "_creative_task", False)),
+            allow_shrink_reply=True,
+        )
         more = agent._chat_at(
             "temperature_answer",
-            [{"role": "system", "content": agent._answer_sys()},
-             {"role": "user", "content": prompt}],
-            max_tokens=agent._answer_max_tokens(None),
+            cont_msgs,
+            max_tokens=cont_tokens,
             stream=True,
             **edit_generation_thinking_off(agent),
         )
@@ -2955,25 +3136,32 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
         extra = ("\n\n" + "\n\n".join(extras)) if extras else ""
         if ledger:
             extra += "\n\n" + ledger
+        repair_msgs = [
+            {"role": "system", "content": agent._answer_sys()},
+            {"role": "user", "content":
+                f"SOURCE (current contents of the files that failed)\n\n{src_slice}\n\n"
+                f"TASK\n{task}\n\n"
+                f"YOUR PREVIOUS EDIT BLOCKS THAT FAILED:\n{prev_blocks}\n\n"
+                f"These edits could not be applied:\n{fb}{extra}\n\n"
+                "Output ONLY the corrected search/replace blocks for the "
+                "failed edits -- do not repeat edits that already worked. "
+                "Except where a note above says otherwise, copy the "
+                "SEARCH text exactly from the SOURCE above, byte for "
+                "byte, keeping its real indentation (ignore the "
+                "line-number prefixes), and keep every block small. Do "
+                "not ask for more context -- the source you need is "
+                "provided."},
+        ]
+        eff_repair_tokens = preflight_context_budget(
+            agent.cfg, agent.client, repair_msgs, repair_tokens,
+            phase="repair", task=task,
+            min_reply_tokens=min(repair_tokens, 256),
+            allow_shrink_reply=True,
+        )
         reply = agent._chat_at(
             "temperature_repair",
-            [
-                {"role": "system", "content": agent._answer_sys()},
-                {"role": "user", "content":
-                    f"SOURCE (current contents of the files that failed)\n\n{src_slice}\n\n"
-                    f"TASK\n{task}\n\n"
-                    f"YOUR PREVIOUS EDIT BLOCKS THAT FAILED:\n{prev_blocks}\n\n"
-                    f"These edits could not be applied:\n{fb}{extra}\n\n"
-                    "Output ONLY the corrected search/replace blocks for the "
-                    "failed edits -- do not repeat edits that already worked. "
-                    "Except where a note above says otherwise, copy the "
-                    "SEARCH text exactly from the SOURCE above, byte for "
-                    "byte, keeping its real indentation (ignore the "
-                    "line-number prefixes), and keep every block small. Do "
-                    "not ask for more context -- the source you need is "
-                    "provided."},
-            ],
-            max_tokens=repair_tokens,
+            repair_msgs,
+            max_tokens=eff_repair_tokens,
             stream=True,
             **edit_generation_thinking_off(agent),
         )
@@ -2986,24 +3174,31 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             print("[repair reply was cut off mid-block; re-asking for "
                   "one small block]", file=sys.stderr)
             allow_whole = True
+            cut_repair_msgs = [
+                {"role": "system", "content": agent._answer_sys()},
+                {"role": "user", "content":
+                    f"SOURCE (current contents of the files that failed)\n\n{src_slice}\n\n"
+                    f"TASK\n{task}\n\n"
+                    "Your previous reply was CUT OFF by the output "
+                    "token limit before it finished one edit block, "
+                    "so nothing was saved. Emit exactly ONE "
+                    "corrected block now -- nothing else. For a "
+                    "whole-file rewrite, use an EMPTY SEARCH section "
+                    "(nothing between <<<<<<< SEARCH and =======) "
+                    "and put the new content in REPLACE; never "
+                    "re-type the old content. Blocks only, no "
+                    "explanation."},
+            ]
+            eff_cut_tokens = preflight_context_budget(
+                agent.cfg, agent.client, cut_repair_msgs, repair_tokens,
+                phase="repair", task=task,
+                min_reply_tokens=min(repair_tokens, 256),
+                allow_shrink_reply=True,
+            )
             reply = agent._chat_at(
                 "temperature_repair",
-                [
-                    {"role": "system", "content": agent._answer_sys()},
-                    {"role": "user", "content":
-                        f"SOURCE (current contents of the files that failed)\n\n{src_slice}\n\n"
-                        f"TASK\n{task}\n\n"
-                        "Your previous reply was CUT OFF by the output "
-                        "token limit before it finished one edit block, "
-                        "so nothing was saved. Emit exactly ONE "
-                        "corrected block now -- nothing else. For a "
-                        "whole-file rewrite, use an EMPTY SEARCH section "
-                        "(nothing between <<<<<<< SEARCH and =======) "
-                        "and put the new content in REPLACE; never "
-                        "re-type the old content. Blocks only, no "
-                        "explanation."},
-                ],
-                max_tokens=repair_tokens,
+                cut_repair_msgs,
+                max_tokens=eff_cut_tokens,
                 stream=True,
                 **edit_generation_thinking_off(agent),
             )
@@ -3036,24 +3231,31 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                 and not agent._task_budget_exceeded("completion"):
             rounds_done += 1
             src = (gathered or "").strip()
+            comp_msgs = [
+                {"role": "system", "content": agent._answer_sys()},
+                {"role": "user", "content":
+                    f"TASK\n{task}\n\n"
+                    + (f"SOURCE YOU REQUESTED\n\n{gathered}\n\n"
+                       if src else "")
+                    + "EDITS ALREADY DELIVERED (do NOT repeat these):\n"
+                    + "\n".join(f"- {f}" for f in sorted(delivered))
+                    + "\n\nYou indicated there is still work to do. "
+                    "Emit ONLY the remaining search/replace blocks "
+                    "now -- a few files at most, never a whole large "
+                    "file in one block. If the task is actually "
+                    "complete, reply with a single line: NOTHING "
+                    "MORE."},
+            ]
+            comp_tokens = preflight_context_budget(
+                agent.cfg, agent.client, comp_msgs,
+                agent.cfg.max_tokens_answer,
+                phase="answer", task=task, min_reply_tokens=256,
+                allow_shrink_reply=True,
+            )
             more = agent._chat_at(
                 "temperature_answer",
-                [
-                    {"role": "system", "content": agent._answer_sys()},
-                    {"role": "user", "content":
-                        f"TASK\n{task}\n\n"
-                        + (f"SOURCE YOU REQUESTED\n\n{gathered}\n\n"
-                           if src else "")
-                        + "EDITS ALREADY DELIVERED (do NOT repeat these):\n"
-                        + "\n".join(f"- {f}" for f in sorted(delivered))
-                        + "\n\nYou indicated there is still work to do. "
-                        "Emit ONLY the remaining search/replace blocks "
-                        "now -- a few files at most, never a whole large "
-                        "file in one block. If the task is actually "
-                        "complete, reply with a single line: NOTHING "
-                        "MORE."},
-                ],
-                max_tokens=agent.cfg.max_tokens_answer,
+                comp_msgs,
+                max_tokens=comp_tokens,
                 stream=True,
                 **edit_generation_thinking_off(agent),
             )
@@ -3100,29 +3302,36 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             n = sum(len(v) for v in found.values())
             print(f"\n[post-edit check: {n} new finding(s) in the changed "
                   "files; asking for a fix]", file=sys.stderr)
+            fix_msgs = [
+                {"role": "system", "content": agent._answer_sys()},
+                {"role": "user", "content":
+                    f"TASK\n{task}\n\n"
+                    "Your edits applied, but a quick lint of the "
+                    "changed files reports NEW problems they "
+                    "introduced:\n"
+                    f"{diagnostics_mod.render_findings(found)}\n\n"
+                    + (f"{ledger}\n\n" if ledger else "")
+                    + "SOURCE (current contents around each finding)\n\n"
+                    f"{agent._diagnostics_source(found)}\n\n"
+                    "Fix ONLY these problems with minimal search/"
+                    "replace blocks -- copy the SEARCH text exactly "
+                    "from the SOURCE above, byte for byte, keeping "
+                    "its real indentation (ignore the line-number "
+                    "prefixes). Do not repeat edits that already "
+                    "worked and do not refactor anything else. If a "
+                    "finding is a false positive or needs no code "
+                    "change, reply with a single line: NOTHING MORE."},
+            ]
+            fix_tokens = preflight_context_budget(
+                agent.cfg, agent.client, fix_msgs,
+                agent.cfg.max_tokens_answer,
+                phase="repair", task=task, min_reply_tokens=256,
+                allow_shrink_reply=True,
+            )
             fix = agent._chat_at(
                 "temperature_repair",
-                [
-                    {"role": "system", "content": agent._answer_sys()},
-                    {"role": "user", "content":
-                        f"TASK\n{task}\n\n"
-                        "Your edits applied, but a quick lint of the "
-                        "changed files reports NEW problems they "
-                        "introduced:\n"
-                        f"{diagnostics_mod.render_findings(found)}\n\n"
-                        + (f"{ledger}\n\n" if ledger else "")
-                        + "SOURCE (current contents around each finding)\n\n"
-                        f"{agent._diagnostics_source(found)}\n\n"
-                        "Fix ONLY these problems with minimal search/"
-                        "replace blocks -- copy the SEARCH text exactly "
-                        "from the SOURCE above, byte for byte, keeping "
-                        "its real indentation (ignore the line-number "
-                        "prefixes). Do not repeat edits that already "
-                        "worked and do not refactor anything else. If a "
-                        "finding is a false positive or needs no code "
-                        "change, reply with a single line: NOTHING MORE."},
-                ],
-                max_tokens=agent.cfg.max_tokens_answer,
+                fix_msgs,
+                max_tokens=fix_tokens,
                 stream=True,
                 **edit_generation_thinking_off(agent),
             )

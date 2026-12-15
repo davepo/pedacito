@@ -2646,8 +2646,33 @@ class _Loop:
             })
             self.emit("steer", turn=self.result.turns, chars=len(note))
 
+    def _preflight_step(self, max_tokens: int) -> int:
+        from .loop.answer import preflight_context_budget
+        schema_tokens = (
+            _estimate_tokens(json.dumps(self.schemas))
+            if self.io.mode == "native" else 0
+        )
+        images = getattr(self.cfg, "_task_images", None) or None
+        pinned_ctx = str(getattr(self.agent, "pinned_context", "") or "")
+        est = getattr(self.agent.client, "estimate_tokens", None) or _estimate_tokens
+        pinned_tok = est(pinned_ctx) if pinned_ctx else 0
+        return preflight_context_budget(
+            self.cfg,
+            self.agent.client,
+            self.messages,
+            max_tokens,
+            phase="interleaved",
+            extra_tokens=schema_tokens,
+            images=images,
+            task=self.task,
+            pinned_tokens=pinned_tok,
+            min_reply_tokens=min(max(1, max_tokens), 256),
+            allow_shrink_reply=True,
+        )
+
     # -------------------------------------------------------------- run
     def run(self) -> InterleavedResult:
+        from . import llm as llm_mod
         res = self.result
         cfg = self.cfg
         try:
@@ -2656,7 +2681,6 @@ class _Loop:
             pass
         self._user0 = build_first_user(self.agent, self.task)
         self._start_messages()
-        self._run_approved_delegation()
         ctx = int(getattr(cfg, "context_tokens", 0) or 0)
         reserve = int(getattr(cfg, "reserve_tokens", 0) or 0)
         max_tokens = max(256, int(getattr(cfg, "max_tokens_answer", 3000) or 3000))
@@ -2664,6 +2688,36 @@ class _Loop:
             headroom = (max(256, ctx - reserve) if ctx > reserve
                         else max(256, ctx // 2))
             max_tokens = min(max_tokens, headroom)
+        try:
+            self._preflight_step(max_tokens)
+        except llm_mod.LLMError as exc:
+            # Try shrinking the project map before failing on initial entry.
+            last_exc = exc
+            saved_budget = getattr(cfg, "flat_map_token_budget", 1500)
+            fit_ok = False
+            try:
+                cur_budget = int(saved_budget or 1500)
+                for _ in range(2):
+                    cur_budget = max(200, cur_budget // 2)
+                    cfg.flat_map_token_budget = cur_budget
+                    self._user0 = build_first_user(self.agent, self.task)
+                    self._start_messages()
+                    try:
+                        self._preflight_step(max_tokens)
+                        fit_ok = True
+                        break
+                    except llm_mod.LLMError as inner_exc:
+                        last_exc = inner_exc
+            finally:
+                if not fit_ok:
+                    try:
+                        cfg.flat_map_token_budget = saved_budget
+                    except Exception:
+                        pass
+            if not fit_ok:
+                res.error = str(last_exc)
+                return self._finalize(STOP_ERROR)
+        self._run_approved_delegation()
         stop = ""
         while True:
             stop = self._lease_stop()
@@ -2728,7 +2782,15 @@ class _Loop:
         retried_overflow = False
         while True:
             try:
-                return self.io.request(self.messages, self.schemas, max_tokens,
+                call_max_tokens = self._preflight_step(max_tokens)
+            except llm_mod.LLMError as exc:
+                if not retried_overflow and self._fold_if_needed(force=True):
+                    retried_overflow = True
+                    continue
+                raise _Stop(STOP_ERROR, str(exc))
+            try:
+                return self.io.request(self.messages, self.schemas,
+                                       call_max_tokens,
                                        self.cancel_event, self.valid,
                                        self.result.turns)
             except NativeUnsupported:

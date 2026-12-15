@@ -1038,7 +1038,44 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
         hybrid = None
         if ((apply or review) and not is_repair and answer_system is None
                 and not interleaved and _svc.hybrid_active(cfg)):
-            hybrid = _svc._hybrid_stage1(root, cfg, client, agent, idx, task)
+            # W057: preflight the architect planning prompt before model swap
+            # or warmup so an oversized prompt never dispatches to the architect.
+            _arch_ok = True
+            try:
+                from ... import roles as _roles_mod
+                from ..answer import preflight_context_budget as _preflight_ctx
+                from ..planner import _HYBRID_SYSTEM as _ARCH_SYS
+                _arch_cfg = _roles_mod.resolve_model_config(
+                    cfg,
+                    str(getattr(cfg, "architect_provider", "") or "").strip(),
+                    str(getattr(cfg, "architect_model", "") or "").strip(),
+                ) or cfg
+                try:
+                    _arch_map, _ = (agent._map(task) if agent is not None
+                                    else idx.map_for_prompt(_arch_cfg, task=task))
+                except Exception:
+                    _arch_map = ""
+                _arch_msgs = [
+                    {"role": "system", "content": _ARCH_SYS},
+                    {"role": "user", "content":
+                     f"TASK:\n{task}\n\nPROJECT MAP:\n{_arch_map}\n\n"
+                     "Write the HYBRID_BLUEPRINT for this task now."},
+                ]
+                _preflight_ctx(
+                    _arch_cfg, None, _arch_msgs,
+                    int(getattr(_arch_cfg, "max_tokens_plan", 2000) or 2000),
+                    phase="planning", task=task,
+                    min_reply_tokens=256, allow_shrink_reply=True,
+                )
+            except LLMError as _arch_exc:
+                _arch_ok = False
+                print(f"[hybrid] architect preflight refused "
+                      f"({str(_arch_exc).splitlines()[0][:120]}); the editor runs alone",
+                      file=sys.stderr)
+            except Exception:
+                _arch_ok = True
+            if _arch_ok:
+                hybrid = _svc._hybrid_stage1(root, cfg, client, agent, idx, task)
         saved_mode = getattr(cfg, "answer_mode", "")
         if hybrid is not None:
             # Stage 1 -> 2 handoff: give the editor's server the VRAM, then
