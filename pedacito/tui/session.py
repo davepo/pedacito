@@ -762,6 +762,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         except OSError:
             pass
 
+    def _format_checkpoints_tui(self, entries: list[dict]) -> str:
+        """Compact checkpoint cards with the root/head header kept visible."""
+        body = super()._format_checkpoints_tui(entries)
+        from .. import checkpoints as checkpoints_mod
+        try:
+            head = str(checkpoints_mod.head_id(self.root) or "none")
+        except Exception:
+            head = "none"
+        return f"Checkpoints for {self.root} (head: {head})\n{body}"
+
     def _append(self, text: str, kind: str = "system", *,
                 checkpoint_id: str = "") -> None:
         """Append a transcript row; assistant answers mirror into the durable
@@ -1696,8 +1706,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 return True, f"Allowed for this session ({label})."
         elif (key in self._session_allows
               or key in self._run_allows
-              or f"{category}:*" in self._session_allows
-              or f"{category}:*" in self._run_allows):
+              or (category != security.CAT_MODE_ESCALATION and (
+                  f"{category}:*" in self._session_allows
+                  or f"{category}:*" in self._run_allows))):
             # A cached mutating session allow (or the `f"{category}:*"` wildcard)
             # is refused while the turn is taint-quarantined: a prior shell/test
             # allow must never silently auto-approve a later quarantined action
@@ -1901,8 +1912,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             # standalone-configurable from then on (GUI parity), plus a session
             # allow so this run never re-asks.
             self._session_allows.add(key)
-            if category not in (security.CAT_EXTERNAL_READ,
-                                security.CAT_MODE_ESCALATION):
+            if category != security.CAT_EXTERNAL_READ:
+                # Keep the legacy `category:*` marker for Always Allow. For
+                # CAT_MODE_ESCALATION it is a compatibility marker only: the
+                # cache check below never matches it (grants remain scoped by
+                # escalation capability + project root, WP-9202a).
                 self._session_allows.add(f"{category}:*")
             self._apply_always_allow(category, key, setting_key)
             self._append("permission: always allowed", "receipt")

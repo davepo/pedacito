@@ -77,7 +77,9 @@
         "pedacito/rlm_exec.py::run_rlm_script": "public_api / codemode-sandboxed RLM script entrypoint (tests/test_wp9020_rlm_and_curriculum.py)",
         "pedacito/evalrun.py::run_trials": "public_api / N-trial reliability run entrypoint (WP-9018; tests/test_wp9018_eval_harness_v3.py)",
         "pedacito/net.py::pinned_request": "public_api / SSRF-pinned single request helper (tests/test_wp9001b_protocol_ssrf_secrets.py)",
-        "pedacito/workspace.py::recovery_lock": "public_api / cross-process recovery/maintenance write claim (tests/test_recovery_v041.py)"
+        "pedacito/workspace.py::recovery_lock": "public_api / cross-process recovery/maintenance write claim (tests/test_recovery_v041.py)",
+        "pedacito/workspace.py::read_only_guidance": "public_api / read-only checkout diagnosis and writable-copy/worktree guidance (workspace.py helper; tests/test_wp9206a_p2_wargames.py)",
+        "pedacito/workspace.py::create_writable_copy": "public_api / copy a read-only checkout to a writable sibling without touching source (tests/test_wp9206a_p2_wargames.py)"
       }
     },
     "dynamic_cli_entrypoint": {

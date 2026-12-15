@@ -296,6 +296,8 @@ class _StreamLoopGuard:
         self.tool_opens += len(_NATIVE_TOOL_OPEN_RE.findall(probe))
         self.probe_tail = probe[-4:]
         if self.tool_opens >= _MAX_STREAM_TOOL_OPENS:
+            client.stream_repetition = True
+            client._nudge_presence = True
             print("\n[stopped the reply: the model is repeating "
                   "tool-call syntax instead of answering; no tools "
                   "can run in this phase]", file=sys.stderr)

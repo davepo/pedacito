@@ -197,8 +197,11 @@ def reap_children() -> list[int]:
         items = list(_CHILDREN.items())
     reaped: list[int] = []
     for pid, child in items:
+        poll = getattr(child, "poll", None)
+        if not callable(poll):
+            continue
         try:
-            if child.poll() is not None:
+            if poll() is not None:
                 reaped.append(pid)
         except (OSError, ValueError):
             reaped.append(pid)

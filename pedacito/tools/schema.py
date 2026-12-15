@@ -1109,9 +1109,14 @@ def _offer_rows(cfg) -> list[tuple[str, str | None]]:
     subagents_on = allow_subagents or fork_subagents
     # R4-NEW-01: an explicit `allow_subagents` or an approved DelegationRunPlan
     # is a user grant to delegate even on tiny/small local tiers (4B/9B).
-    # Without either, the compact default remains byte-identical.
+    # Without either, the compact default remains byte-identical. A legacy
+    # active_tier="tiny" config keeps compact task pruning unless the task asks
+    # for it, a scout is active, or an explicit compact prompt pack was chosen.
+    explicit_pack = str(getattr(cfg, "prompt_pack", "") or "").strip().lower()
     explicit_delegation = bool(
-        allow_subagents or getattr(cfg, "_delegation_plan", None) is not None)
+        getattr(cfg, "_delegation_plan", None) is not None
+        or (allow_subagents and (
+            not tiny or explicit_pack in ("tiny", "small"))))
     task_ok = subagents_on and (
         not tiny
         or explicit_delegation

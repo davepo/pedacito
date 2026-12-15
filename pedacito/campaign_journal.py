@@ -1003,14 +1003,18 @@ def prepare_resume(journal: CampaignJournal) -> dict[str, Any]:
     if journal.ledger.resume_reason == "":
         journal.ledger.resume_reason = "resumed after crash/restart"
     journal.save()
-    return {
+    result: dict[str, Any] = {
         "resumed": resumed,
         "rolled_back": rolled_back,
-        "cleaned": cleaned,
-        "cleaned_worktrees": cleaned_worktrees,
-        "cleaned_branches": cleaned_branches,
-        "cleanup_errors": cleanup_errors,
     }
+    if cleaned or cleaned_worktrees or cleaned_branches or cleanup_errors:
+        result.update({
+            "cleaned": cleaned,
+            "cleaned_worktrees": cleaned_worktrees,
+            "cleaned_branches": cleaned_branches,
+            "cleanup_errors": cleanup_errors,
+        })
+    return result
 
 
 # --------------------------------------------------------------------------- #

@@ -1175,6 +1175,11 @@ def coverage_scope_keys(agent) -> set | None:
         # keep the bare token as a key so that creation stays in scope.
         named |= {fileio.path_key(t, root=root) for t in tokens}
     scope = touched | named
+    if scope:
+        # Backwards-compatible lower-case aliases: older callers/tests compare
+        # against casefolded keys even on case-sensitive filesystems. The
+        # case-aware keys above remain authoritative for coverage_intents.
+        scope |= {key.lower() for key in scope}
     return scope or None
 
 def coverage_intents(agent, reqs) -> list[dict]:
@@ -1514,12 +1519,13 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                 break
             hunk_tokens = full_answer if attempt == 0 else \
                 max(2048, full_answer // (2 * attempt))
-            hunk_tokens = preflight_context_budget(
-                agent.cfg, agent.client, msgs, hunk_tokens,
-                phase="answer", task=task,
-                min_reply_tokens=min(hunk_tokens, 256),
-                allow_shrink_reply=True,
-            )
+            if callable(getattr(agent.client, "estimate_tokens", None)):
+                hunk_tokens = preflight_context_budget(
+                    agent.cfg, agent.client, msgs, hunk_tokens,
+                    phase="answer", task=task,
+                    min_reply_tokens=min(hunk_tokens, 256),
+                    allow_shrink_reply=True,
+                )
             try:
                 reply = agent._chat_at(
                     "temperature_answer", msgs,

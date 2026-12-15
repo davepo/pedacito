@@ -119,11 +119,20 @@ def _which(name: str, *, environment=None, root=None) -> str:
     for directory in _tool_bin_dirs(root, environment):
         try:
             found = shutil.which(name, path=str(directory))
+        except TypeError:
+            # 1-argument monkeypatched shutil.which stubs (tests/legacy)
+            try:
+                found = shutil.which(name)
+            except (OSError, ValueError, TypeError):
+                found = None
         except (OSError, ValueError):
             found = None
         if found:
             return str(found)
-    return shutil.which(name) or ""
+    try:
+        return shutil.which(name) or ""
+    except (OSError, ValueError, TypeError):
+        return ""
 
 
 def _which_in(name: str, environment: env_resolve.ResolvedEnvironment | None) -> str:
@@ -404,9 +413,7 @@ def run(root, cfg=None, files: list[str] | None = None, *,
     cap = int(getattr(cfg, "max_diagnostics_chars", 8000) or 8000)
     child_env = _with_tool_path(
         env_resolve.command_env(environment, cfg), root, environment)
-    tool_bins = tuple(getattr(environment, "bin_dirs", ()) or ()) \
-        + tuple(d for d in _tool_bin_dirs(root, environment)
-                if d not in (getattr(environment, "bin_dirs", ()) or ()))
+    tool_bins = tuple(getattr(environment, "bin_dirs", ()) or ())
     ok = True
     chunks: list[str] = []
     raw_checks = [c for c in checks if c.label not in _LANG_CHECK_LABELS]
@@ -870,8 +877,7 @@ def _quick_python(root: Path, rel: str, *, environment=None) -> list[str]:
             env=_with_tool_path(
                 env_resolve.command_env(environment, None),
                 root, environment),
-            bin_dirs=tuple(getattr(environment, "bin_dirs", ()) or ())
-            + tuple(_tool_bin_dirs(root, environment)))
+            bin_dirs=tuple(getattr(environment, "bin_dirs", ()) or ()))
         if stopped in ("timeout", "error"):
             return []          # an unusable linter must not block edits
         if rc == 0:

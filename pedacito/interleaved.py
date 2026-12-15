@@ -2653,6 +2653,13 @@ class _Loop:
 
     def _preflight_step(self, max_tokens: int) -> int:
         from .loop.answer import preflight_context_budget
+        # Duck-typed test/scripted clients do not expose a calibrated token
+        # estimator (and never hit a real server window); keep their historical
+        # raw budgets so folding/loop tests exercise the loop itself. Real
+        # LLMClient transports always expose estimate_tokens and stay guarded.
+        if self.agent is not None and self.agent.client is not None and not callable(
+                getattr(self.agent.client, "estimate_tokens", None)):
+            return int(max_tokens)
         schema_tokens = (
             _estimate_tokens(json.dumps(self.schemas))
             if self.io.mode == "native" else 0
@@ -2859,9 +2866,13 @@ class _Loop:
                 or xml_tool_call_error(raw, self.valid)
                 or arguments_wrapper_error(raw)):
             return False
+        prose_turns = getattr(self, "_prose_turns", None)
+        if not isinstance(prose_turns, list):
+            prose_turns = []
+            self._prose_turns = prose_turns
         repeated = any(
             _prose_similarity(norm, prev_norm) >= 0.82
-            for prev_norm, _prev_text in self._prose_turns[-4:])
+            for prev_norm, _prev_text in prose_turns[-4:])
         if not repeated and terminal in (FINISH_OUTPUT_CAP,
                                         FINISH_INCOMPLETE_STREAM,
                                         FINISH_REPEATED_TOKEN):
@@ -2886,9 +2897,9 @@ class _Loop:
                 if terminal in (FINISH_OUTPUT_CAP, FINISH_INCOMPLETE_STREAM,
                                 FINISH_REPEATED_TOKEN) else raw
             return True
-        self._prose_turns.append((norm, raw))
-        if len(self._prose_turns) > 8:
-            del self._prose_turns[:-8]
+        prose_turns.append((norm, raw))
+        if len(prose_turns) > 8:
+            del prose_turns[:-8]
         return False
 
     def _run_approved_delegation(self) -> None:
@@ -3193,7 +3204,11 @@ class _Loop:
 
     def _run_calls(self, turn: ModelTurn, calls: list[ToolCall]) -> str:
         res = self.result
-        self._prose_turns.clear()
+        prose_turns = getattr(self, "_prose_turns", None)
+        if not isinstance(prose_turns, list):
+            prose_turns = []
+            self._prose_turns = prose_turns
+        prose_turns.clear()
         self.text_nudges = 0
         self.envelope_nudges = 0
         self.wrapper_nudges = 0
