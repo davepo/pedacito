@@ -95,15 +95,29 @@ def save_card(card: dict) -> Path:
 
 def _card_is_image(card) -> bool:
     """True when a saved card describes an image generator (not a text chat
-    model): an explicit `modality`, a measured `image_ok`, or the model id."""
+    model).
+
+    An explicit `modality = "text"` (or other non-image modality) wins and
+    vetoes the model-id heuristic; server `labels`/`recipe` recorded on the
+    card are authoritative too, so a card from a llama.cpp/vision model can
+    never keep claiming to be an image generator."""
     if not isinstance(card, dict):
         return False
-    if str(card.get("modality") or "").strip().lower() == "image":
+    mod = str(card.get("modality") or "").strip().lower()
+    if mod in ("text", "audio", "embedding"):
+        return False
+    from . import imagegen
+    meta_mod = imagegen.metadata_modality(labels=card.get("labels"),
+                                          recipe=card.get("recipe"))
+    if meta_mod == "text":
+        return False
+    if mod == "image" or meta_mod == "image":
         return True
     if (card.get("measured") or {}).get("image_ok"):
         return True
-    from . import imagegen
-    return imagegen.is_image_model(card.get("model") or "")
+    return imagegen.is_image_model(
+        card.get("model") or "", labels=card.get("labels"),
+        recipe=card.get("recipe"))
 
 
 def _card_missing_temperatures(card) -> bool:
@@ -142,6 +156,7 @@ def card_meta(card: dict | None) -> dict:
                 "card_score": 0.0, "card_choices": {},
                 "is_image_model": False, "modality": "text",
                 "image_ok": False, "image_latency_s": 0.0,
+                "image_invalidated": "",
                 "tok_per_s": 0.0, "edit_format": 0.0}
     ts = float(card.get("ts", 0) or 0)
     age_days = int((time.time() - ts) / 86400) if ts else 0
@@ -152,13 +167,34 @@ def card_meta(card: dict | None) -> dict:
     measured = card.get("measured") or {}
     score = float(measured.get("overall") or 0.0)
     is_image = _card_is_image(card)
+    # An image card is only a verified badge when it is current, carries an
+    # artifact fingerprint, and its recorded metadata still describes an image
+    # generator. A stale / legacy un-fingerprinted / mislabeled card is
+    # invalidated: it keeps the 🎨 Image classification at most, never the
+    # ✓ Verified badge or its score-10 marker.
+    invalidated = ""
+    if is_image:
+        fp = card.get("fingerprint")
+        if stale:
+            invalidated = "stale"
+        elif not (isinstance(fp, dict) and bool(fp)):
+            invalidated = "missing_fingerprint"
+    elif (str(card.get("modality") or "").strip().lower() == "image"
+          or bool(measured.get("image_ok"))):
+        invalidated = "non_image_metadata"
+    image_ok = bool(measured.get("image_ok")) if (is_image and not invalidated) else False
+    image_latency = float(measured.get("latency_s") or 0.0) \
+        if (is_image and not invalidated) else 0.0
+    if invalidated:
+        score = 0.0
     return {"calibrated": True, "calibrated_at": at,
             "calibrated_age_days": age_days, "calibrated_stale": stale,
             "card_score": score, "card_choices": card.get("choices") or {},
             "is_image_model": is_image,
             "modality": "image" if is_image else "text",
-            "image_ok": bool(measured.get("image_ok")) if is_image else False,
-            "image_latency_s": float(measured.get("latency_s") or 0.0) if is_image else 0.0,
+            "image_ok": image_ok,
+            "image_latency_s": image_latency,
+            "image_invalidated": invalidated,
             # Compact profile-card chips (WP-4203A): generation speed and the
             # edit-format cleanliness measured by `pedacito calibrate`.
             "tok_per_s": float(measured.get("tok_per_s") or 0.0),
@@ -448,14 +484,39 @@ def load(cfg, allow_stale: bool = False) -> dict | None:
     return card
 
 
+def _invalidate_profile_image_meta(meta: dict, is_image: bool) -> dict:
+    """Drop image verification from a card's badge metadata when the profile
+    itself (config modality/labels/recipe) is no longer an image generator."""
+    if is_image:
+        return meta
+    if meta.get("is_image_model") or meta.get("image_ok") \
+            or meta.get("modality") == "image":
+        meta = dict(meta)
+        meta.update({
+            "is_image_model": False, "modality": "text",
+            "image_ok": False, "image_latency_s": 0.0, "card_score": 0.0,
+            "image_invalidated": meta.get("image_invalidated")
+            or "non_image_profile",
+        })
+    return meta
+
+
 def profile_calibration(cfg) -> dict:
     """Badge metadata for the configured server+model: `card_meta` plus
     `is_hosted`. Reads the RAW card so an expired one still reports as stale
     (not uncalibrated). Hosted-ness is endpoint-based, like specialist
     routing, so a local GGUF with a hosted-sounding name stays local."""
     from . import roles
-    card = _load_all().get(card_key(cfg))
-    meta = card_meta(card if isinstance(card, dict) else None)
+    raw_card = _load_all().get(card_key(cfg))
+    if isinstance(raw_card, dict):
+        raw_card = dict(raw_card)
+        try:
+            drift = fingerprint_drift(raw_card, cfg=cfg)
+            if drift:
+                raw_card["_fingerprint_drift"] = drift
+        except Exception:
+            pass
+    meta = card_meta(raw_card if isinstance(raw_card, dict) else None)
     try:
         meta["is_hosted"] = roles.profile_is_hosted(
             cfg, getattr(cfg, "active_profile", "") or "")
@@ -466,6 +527,7 @@ def profile_calibration(cfg) -> dict:
         meta["is_image_model"] = imagegen.profile_is_image_model(cfg)
     except Exception:
         meta["is_image_model"] = meta.get("is_image_model", False)
+    meta = _invalidate_profile_image_meta(meta, bool(meta["is_image_model"]))
     meta["modality"] = "image" if meta["is_image_model"] else "text"
     return meta
 
@@ -502,6 +564,33 @@ def calibration_map(cfg) -> dict:
         base_url = body.get("base_url") or getattr(cfg, "base_url", "")
         card_key = f"{(base_url or '').rstrip('/')}|{model}"
         card = cards.get(card_key) if model else None
+        if isinstance(card, dict):
+            card = dict(card)
+            try:
+                from types import SimpleNamespace
+                probe = SimpleNamespace(
+                    base_url=str(base_url or ""),
+                    model=str(model or ""),
+                    model_size_bytes=body.get(
+                        "model_size_bytes", getattr(cfg, "model_size_bytes", 0)),
+                    model_digest=body.get(
+                        "model_digest", getattr(cfg, "model_digest", "")),
+                    model_quant=body.get(
+                        "model_quant", getattr(cfg, "model_quant", "")),
+                    server_kind=body.get(
+                        "server_kind", getattr(cfg, "server_kind", "")),
+                    tokenizer=body.get(
+                        "tokenizer", getattr(cfg, "tokenizer", "")),
+                    chat_template=body.get(
+                        "chat_template", getattr(cfg, "chat_template", "")),
+                    template=body.get(
+                        "template", getattr(cfg, "template", "")),
+                )
+                drift = fingerprint_drift(card, cfg=probe)
+                if drift:
+                    card["_fingerprint_drift"] = drift
+            except Exception:
+                pass
         meta = card_meta(card if isinstance(card, dict) else None)
         try:
             meta["is_hosted"] = roles.profile_is_hosted(cfg, name)
@@ -512,6 +601,7 @@ def calibration_map(cfg) -> dict:
             meta["is_image_model"] = imagegen.profile_is_image_model(cfg, name)
         except Exception:
             meta["is_image_model"] = meta.get("is_image_model", False)
+        meta = _invalidate_profile_image_meta(meta, bool(meta["is_image_model"]))
         meta["modality"] = "image" if meta["is_image_model"] else "text"
         out[name] = meta
     with _calibration_map_lock:
@@ -2289,6 +2379,31 @@ def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
     width = height = 0
     elapsed = 0.0
     notes: list[str] = []
+    # Best-effort server metadata: the card keeps `labels`/`recipe` so a
+    # llama.cpp/vision profile mislabeled as an image generator is invalidated
+    # instead of inheriting a verified image badge, and the endpoint identity
+    # feeds card_fingerprint().
+    metadata: dict = {}
+    try:
+        key = _api_key(cfg) or ""
+    except Exception:
+        key = ""
+    headers = {"Authorization": f"Bearer {key}"} if key else None
+    try:
+        metadata = imagegen.fetch_server_model_metadata(
+            str(getattr(cfg, "base_url", "") or ""),
+            str(getattr(cfg, "model", "") or ""),
+            headers=headers, timeout=1.0)
+    except Exception:
+        metadata = {}
+    labels = metadata.get("labels")
+    recipe = metadata.get("recipe")
+    fp_info = {k: metadata.get(k) for k in (
+        "size_bytes", "context_length", "digest", "quantization",
+        "resolved_model", "tokenizer", "template") if metadata.get(k)}
+    fp = card_fingerprint(fp_info, cfg)
+    if not fp:
+        fp = {"resolved_model": str(getattr(cfg, "model", "") or "")}
     try:
         import tempfile
         with tempfile.TemporaryDirectory(prefix="pedacito-image-") as td:
@@ -2317,7 +2432,12 @@ def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
     card = {"version": CARD_VERSION, "key": card_key(cfg), "ts": time.time(),
             "model": cfg.model, "url": cfg.base_url, "modality": "image",
             "measured": measured, "choices": {}, "notes": notes[:12],
+            "fingerprint": fp,
             "repeats": 1, "seconds": round(time.time() - t0, 1)}
+    if labels is not None:
+        card["labels"] = labels
+    if recipe:
+        card["recipe"] = recipe
     try:
         save_card(card)
     except OSError:

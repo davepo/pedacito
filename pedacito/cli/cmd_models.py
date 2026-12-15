@@ -814,10 +814,13 @@ def _scan_cfg(model: dict) -> Config:
     cfg = Config()
     cfg.base_url = model["base_url"]
     cfg.model = model["id"]
-    if imagegen.is_image_model(model["id"], labels=model.get("labels"),
-                               recipe=model.get("recipe"),
-                               modality=model.get("modality")):
+    effective = imagegen.profile_modality(
+        model["id"], labels=model.get("labels"),
+        recipe=model.get("recipe"), modality=model.get("modality"))
+    if effective == "image":
         cfg.modality = "image"
+    elif effective == "text":
+        cfg.modality = "text"
     if model.get("vram_gb"):
         cfg.vram_gb = int(model["vram_gb"])
     if model.get("tier"):
@@ -919,9 +922,14 @@ def _scan_hosted(args, urls: list[str]) -> list[dict]:
 def _to_scan_entry(m: dict) -> dict:
     """The keys `upsert_profiles` writes for one scanned model."""
     from .. import imagegen
-    is_img = imagegen.is_image_model(m["id"], labels=m.get("labels"),
-                                     recipe=m.get("recipe"),
-                                     modality=m.get("modality"))
+    labels = m.get("labels")
+    recipe = m.get("recipe")
+    effective = imagegen.profile_modality(
+        m["id"], labels=labels, recipe=recipe,
+        modality=m.get("modality"))
+    if effective is None:
+        raw_mod = str(m.get("modality") or "").strip().lower()
+        effective = raw_mod or None
     api_key_env = m.get("api_key_env")
     if not api_key_env and m.get("requires_api_key"):
         prov_low = str(m.get("provider") or m.get("server_label") or "").lower()
@@ -930,7 +938,9 @@ def _to_scan_entry(m: dict) -> dict:
         elif prov_low == "avalon":
             api_key_env = "AVALON_API_KEY"
     entry: dict = {"model": m["id"], "base_url": m["base_url"],
-                   "modality": "image" if is_img else None,
+                   "modality": effective,
+                   "labels": labels,
+                   "recipe": recipe,
                    "server_label": m.get("server_label", ""),
                    "provider": m.get("provider"),
                    "tier": m.get("tier") or "",

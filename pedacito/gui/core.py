@@ -1236,11 +1236,6 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
             )
             or (cal.get("is_image_model") and modality not in ("text", "audio", "embedding"))
         )
-        if not is_img and modality not in ("text", "audio", "embedding"):
-            low_model = model_id.lower()
-            is_vl = any(vl in low_model for vl in imagegen_mod._VISION_LANG_MARKERS)
-            if not is_vl and any(tok in low_model for tok in ("image", "flux", "sd-cpp", "sdcpp")):
-                is_img = True
         out.append({
             "name": name,
             "model": model_id,

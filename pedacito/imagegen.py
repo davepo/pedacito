@@ -61,8 +61,61 @@ _IMAGE_RECIPES = frozenset({
     "sd-cpp", "sdcpp", "stable-diffusion", "thenoise", "diffusers", "flux",
 })
 
+# Recipe spellings reported by known text/chat backends. These veto the
+# model-id heuristics just like a non-image `labels` list: a llama.cpp model
+# whose name contains "flux" or "image" is still a text/vision chat model.
+_TEXT_RECIPES = frozenset({
+    "llamacpp", "llama.cpp", "llama-cpp", "llama_cpp", "llama", "ollama",
+    "mlx", "mlx-lm", "mlx_lm", "vllm", "lmstudio", "lm-studio", "lm_studio",
+    "openai", "openai-compatible", "custom", "hosted", "transformers",
+    "tgi", "text-generation-inference", "exllama", "exllamav2",
+    "koboldcpp", "sglang", "tabbyapi",
+})
+
 # Non-image modalities that close the question even without server metadata.
 _NON_IMAGE_MODALITIES = frozenset({"text", "audio", "embedding"})
+
+
+def _clean_labels(labels) -> list[str]:
+    """Normalise a server `labels` value to a list of non-empty lowercase tags."""
+    if labels is None:
+        return []
+    if isinstance(labels, str):
+        labels = [labels]
+    if not isinstance(labels, (list, tuple, set, frozenset)):
+        return []
+    out: list[str] = []
+    for label in labels:
+        text = str(label or "").strip().lower()
+        if text:
+            out.append(text)
+    return out
+
+
+def metadata_modality(*, labels=None, recipe=None) -> str | None:
+    """The modality implied by authoritative server metadata, or None when the
+    endpoint supplied no metadata at all.
+
+    Non-empty labels are decisive: any `"image"` label is an image generator,
+    any other label set is a non-image model. A recipe is decisive too: known
+    image recipes are image generators, every other recipe is a text/non-image
+    backend. The name heuristics must never override either answer."""
+    labs = _clean_labels(labels)
+    if labs:
+        return "image" if "image" in labs else "text"
+    rec = str(recipe or "").strip().lower()
+    if rec:
+        return "image" if rec in _IMAGE_RECIPES else "text"
+    return None
+
+
+def name_suggests_image_model(model_id: str) -> bool:
+    """Name-only image-generator heuristic, used strictly when no server
+    metadata exists. Vision-language chat families are always refused."""
+    name = str(model_id or "").lower()
+    if any(vl in name for vl in _VISION_LANG_MARKERS):
+        return False
+    return any(m in name for m in _IMAGE_MODEL_MARKERS)
 
 
 def is_image_model(model_id: str, *, labels=None, recipe=None,
@@ -70,9 +123,11 @@ def is_image_model(model_id: str, *, labels=None, recipe=None,
     """Whether `model_id` is an image GENERATOR (not a vision chat model).
 
     Decided in order: an explicit `modality` wins outright ("image" -> True,
-    a known non-image modality -> False); then server metadata (a lowercase
-    `labels` entry of "image", or a `recipe` in the known image set); then the
-    model-id heuristics, which first refuse the vision-language chat families.
+    a known non-image modality -> False); non-empty server `labels` are
+    authoritative (an `"image"` label -> True, any other label set -> False);
+    server `recipe` is authoritative (known image recipe -> True, any other
+    recipe -> False); only metadata-free endpoints fall through to the
+    model-id heuristics, which first refuse vision-language chat families.
     """
     if modality is not None:
         mod = str(modality).strip().lower()
@@ -81,27 +136,199 @@ def is_image_model(model_id: str, *, labels=None, recipe=None,
         if mod in _NON_IMAGE_MODALITIES:
             return False
 
-    if labels is not None:
-        if isinstance(labels, str):
-            labels = [labels]
-        for label in labels or ():
-            if str(label).strip().lower() == "image":
-                return True
+    labs = _clean_labels(labels)
+    if labs:
+        return "image" in labs
 
-    if recipe is not None:
-        if str(recipe).strip().lower() in _IMAGE_RECIPES:
+    rec = str(recipe or "").strip().lower()
+    if rec:
+        if rec in _IMAGE_RECIPES:
             return True
-
-    name = str(model_id or "").lower()
-    # Vision-language chat models understand images, they do not generate them.
-    if any(vl in name for vl in _VISION_LANG_MARKERS):
         return False
-    return any(m in name for m in _IMAGE_MODEL_MARKERS)
+
+    return name_suggests_image_model(model_id)
+
+
+def profile_modality(model_id: str, *, labels=None, recipe=None,
+                     modality=None) -> str | None:
+    """The profile `modality` value to persist for a scanned/imported model.
+
+    Returns "image" for an image generator, explicit `"text"` when
+    authoritative metadata contradicts image-looking name markers (or an
+    explicit image claim), and None when no modality annotation is needed.
+    A plain text model (e.g. `qwen2.5-coder` with `labels=["text"]`) keeps the
+    empty/default modality rather than gaining a redundant `modality = "text"`
+    line; a model whose name looks like a generator (`flux`, `qwen-image`, …)
+    gets explicit `"text"` so offline config readers cannot re-claim it.
+    """
+    mod = str(modality or "").strip().lower()
+    meta = metadata_modality(labels=labels, recipe=recipe)
+    if meta == "image":
+        return "image"
+    if meta == "text":
+        if mod == "image" or name_suggests_image_model(model_id):
+            return "text"
+        return None
+    # No server metadata: honour an explicit modality, then the name heuristic.
+    if mod == "image":
+        return "image"
+    if mod in _NON_IMAGE_MODALITIES:
+        if mod == "text" and name_suggests_image_model(model_id):
+            return "text"
+        return None
+    if name_suggests_image_model(model_id):
+        return "image"
+    return None
+
+
+def metadata_from_entry(entry) -> dict:
+    """Extract the classification and fingerprint fields from one `/v1/models`
+    entry (Lemonade-style `labels`/`recipe`, plus size/context/digest)."""
+    if not isinstance(entry, dict):
+        return {}
+    meta: dict = {}
+    labels = entry.get("labels")
+    if isinstance(labels, (list, tuple)):
+        clean = [str(x).strip() for x in labels if str(x or "").strip()]
+        if clean:
+            meta["labels"] = clean
+    elif labels:
+        text = str(labels).strip()
+        if text:
+            meta["labels"] = text
+    recipe = entry.get("recipe")
+    if recipe:
+        meta["recipe"] = str(recipe).strip()
+    modality = entry.get("modality")
+    if modality:
+        meta["modality"] = str(modality).strip().lower()
+
+    def _int(value) -> int:
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    size = entry.get("size_bytes")
+    if size is not None:
+        n = _int(size)
+        if n > 0:
+            meta["size_bytes"] = n
+    elif entry.get("size") is not None:
+        try:
+            n = int(float(entry["size"]) * (1024 ** 3))
+        except (TypeError, ValueError):
+            n = 0
+        if n > 0:
+            meta["size_bytes"] = n
+    ctx = (entry.get("context_length") or entry.get("max_context_length")
+           or entry.get("max_context_window"))
+    n_ctx = _int(ctx)
+    if n_ctx > 0:
+        meta["context_length"] = n_ctx
+    digest = (entry.get("digest") or entry.get("model_digest")
+              or entry.get("sha256") or "")
+    if digest:
+        meta["digest"] = str(digest).strip()
+    quant = entry.get("quantization") or entry.get("quant") or ""
+    if quant:
+        meta["quantization"] = str(quant).strip().lower()
+    resolved = entry.get("resolved_model") or entry.get("canonical_model")
+    if resolved:
+        meta["resolved_model"] = str(resolved).strip()
+    return meta
+
+
+def metadata_from_payload(payload) -> dict[str, dict]:
+    """`{model_id: metadata}` from a `/v1/models`-shaped JSON payload."""
+    if isinstance(payload, list):
+        entries = [e for e in payload if isinstance(e, dict)]
+    elif isinstance(payload, dict):
+        raw = payload.get("data")
+        if raw is None:
+            raw = payload.get("models")
+        if isinstance(raw, dict):
+            raw = [raw]
+        entries = [e for e in raw if isinstance(e, dict)] if isinstance(
+            raw, list) else []
+        if not entries:
+            entries = [payload]
+    else:
+        return {}
+    out: dict[str, dict] = {}
+    for entry in entries:
+        mid = str(entry.get("id") or entry.get("model")
+                  or entry.get("name") or "").strip()
+        if not mid:
+            continue
+        meta = metadata_from_entry(entry)
+        if meta:
+            out.setdefault(mid, {}).update(meta)
+        else:
+            out.setdefault(mid, {})
+    return out
+
+
+def fetch_server_models_metadata(base_url: str, *, headers=None,
+                                 timeout: float = 2.0) -> dict[str, dict]:
+    """Best-effort GET of a server's model listing with its metadata intact.
+
+    Reads `/v1/models` (or `/api/v1/models` for a root URL) and returns
+    `{model_id: {labels, recipe, modality, size_bytes, ...}}`. Never raises:
+    an unreachable endpoint or non-JSON reply yields `{}`."""
+    base = str(base_url or "").strip().rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        return {}
+    if base.endswith("/v1") or base.endswith("/api/v1"):
+        urls = [base + "/models"]
+    else:
+        urls = [base + "/v1/models", base + "/api/v1/models", base + "/models"]
+    seen: set[str] = set()
+    for url in urls:
+        if url in seen:
+            continue
+        seen.add(url)
+        try:
+            resp = requests.get(url, headers=headers or None,
+                                timeout=max(0.05, float(timeout or 2.0)))
+        except Exception:
+            continue
+        try:
+            if getattr(resp, "status_code", 0) != 200:
+                continue
+            try:
+                payload = resp.json()
+            except Exception:
+                continue
+            parsed = metadata_from_payload(payload)
+            if parsed:
+                return parsed
+        finally:
+            _close_quietly(resp)
+    return {}
+
+
+def fetch_server_model_metadata(base_url: str, model_id: str, *,
+                                headers=None, timeout: float = 2.0) -> dict:
+    """Best-effort metadata for one model id on `base_url` ({} when absent)."""
+    mid = str(model_id or "").strip()
+    if not mid:
+        return {}
+    found = fetch_server_models_metadata(base_url, headers=headers,
+                                         timeout=timeout)
+    if mid in found:
+        return dict(found[mid])
+    low = mid.lower()
+    for key, value in found.items():
+        if str(key).lower() == low:
+            return dict(value)
+    return {}
 
 
 def profile_is_image_model(cfg, name: str | None = None) -> bool:
     """True when profile `name` (the active profile when None) is an image
-    generator, from its `modality` and `model` (or the top-level config)."""
+    generator, from its `modality`, server labels/recipe, and `model` (or the
+    top-level config)."""
     if name is None:
         name = str(getattr(cfg, "active_profile", "") or "")
     profiles = getattr(cfg, "profiles", None) or {}
@@ -110,10 +337,14 @@ def profile_is_image_model(cfg, name: str | None = None) -> bool:
         modality = str(body.get("modality", "") or "").strip()
         model = str(body.get("model", "") or "")
         if modality or model:
-            return is_image_model(model, modality=modality or None)
+            return is_image_model(
+                model, labels=body.get("labels"), recipe=body.get("recipe"),
+                modality=modality or None)
     modality = str(getattr(cfg, "modality", "") or "").strip()
     model = str(getattr(cfg, "model", "") or "")
-    return is_image_model(model, modality=modality or None)
+    return is_image_model(model, labels=getattr(cfg, "labels", None),
+                          recipe=getattr(cfg, "recipe", None),
+                          modality=modality or None)
 
 
 def _profile_cfg(cfg, name: str):

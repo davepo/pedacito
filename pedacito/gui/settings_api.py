@@ -1831,8 +1831,11 @@ def scan_models(urls=(), vram_gb=0, budget=20.0) -> dict:
             seen_models.add((skey, mid))
             already = (skey, mid) in imported
             name = _suggest_profile_name(mid, taken, label)
+            labels = rec.get("labels")
+            recipe = rec.get("recipe")
             is_img = imagegen.is_image_model(
-                mid, labels=rec.get("labels"), recipe=rec.get("recipe"))
+                mid, labels=labels, recipe=recipe,
+                modality=rec.get("modality"))
             row = {"server_url": base_url, "provider": label, "model_id": mid,
                    "base_url": base_url, "loaded": rec.get("loaded"),
                    "context_length": int(rec.get("context_length") or 0),
@@ -1840,6 +1843,8 @@ def scan_models(urls=(), vram_gb=0, budget=20.0) -> dict:
                    "quant": str(rec.get("quant") or ""),
                    "modality": "image" if is_img else "text",
                    "is_image_model": bool(is_img),
+                   "labels": labels,
+                   "recipe": recipe,
                    "requires_api_key": bool(rec.get("requires_api_key")),
                    "suggested_profile_name": name,
                    "already_imported": bool(already)}
@@ -1906,9 +1911,17 @@ def import_models(models) -> dict:
                 "'_' (starting with a letter or digit, max "
                 f"{_MAX_PROFILE_NAME} characters)")
         name = fixed
-        is_img = bool(sel.get("is_image_model")) \
-            or str(sel.get("modality") or "").strip() == "image" \
-            or imagegen.is_image_model(mid)
+        labels = sel.get("labels")
+        recipe = sel.get("recipe")
+        sel_modality = str(sel.get("modality") or "").strip().lower()
+        if labels or recipe or sel_modality:
+            effective_modality = imagegen.profile_modality(
+                mid, labels=labels, recipe=recipe,
+                modality=sel_modality or None)
+            is_img = effective_modality == "image"
+        else:
+            is_img = bool(sel.get("is_image_model"))
+            effective_modality = "image" if is_img else None
         if name in config_editor.profile_names(text):
             skipped.append(name)
             if sel.get("set_default"):
@@ -1919,6 +1932,8 @@ def import_models(models) -> dict:
             values["modality"] = "image"
         else:
             imported_text = True
+            if effective_modality == "text":
+                values["modality"] = "text"
         # The scan's provider label (Strata/Avalon/Lemonade) becomes the
         # profile's provider, normalized BEFORE the tier guess so a Strata
         # import lands on provider="strata" and tier="local-moe".

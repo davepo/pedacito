@@ -688,6 +688,9 @@ function doImport(ctx) {
       base_url: r.server_url, model: r.model_id,
       context_length: r.context_length || 0, vram_gb: rowVram,
       is_image_model: !!r.is_image_model,
+      modality: r.modality || '',
+      labels: r.labels || null,
+      recipe: r.recipe || '',
       set_default: SCAN.def === k,
     };
     const key = (SCAN.apiKey[normUrl(r.server_url)] || '').trim();
