@@ -1292,15 +1292,69 @@ class LLMClient(
             return False
         return time.monotonic() + float(retry_after_s) <= float(deadline)
 
+    def _resolve_rate_limit_pause_hook(self):
+        """Return the surface-provided in-place pause/resume hook, or None.
+
+        Surfaces (daemon, GUI/TUI/CLI) may install a callable at
+        ``cfg._rate_limit_pause_hook`` (or on the client) with signature
+        ``(provider, credential_id, reset_at, retry_after_s, hard_quota) ->
+        bool``. It parks the pending call until the surface approves the
+        in-place resume (True) or cancels/refuses it (False)."""
+        for owner in (self.cfg, self):
+            hook = getattr(owner, "_rate_limit_pause_hook", None)
+            if callable(hook):
+                return hook
+        return None
+
     def _rate_limit_paused(self, cause, provider: str, cred_id: str,
                            reset_at: float, retry_after_s: float,
-                           hard_quota: bool) -> RateLimitPausedError:
+                           hard_quota: bool, *, reason: str = "cooldown"
+                           ) -> RateLimitPausedError:
         """A ``RateLimitPausedError`` carrying the full cooldown context the
-        surface needs (provider, credential_id, hard_quota, exact reset time)."""
+        surface needs (provider, credential_id, hard_quota, exact reset time)
+        plus an honest terminal message that never promises automatic resume
+        when auto-resume is disabled or no in-place resume path exists."""
+        who = str(provider or "provider")
+        try:
+            reset_label = (time.strftime("%H:%M:%S", time.localtime(reset_at))
+                           if reset_at > 0 else "soon")
+        except (OSError, OverflowError, ValueError):
+            reset_label = "soon"
+        auto_resume = bool(getattr(
+            self.cfg, "auto_resume_rate_limits", False))
+        if hard_quota:
+            msg = (
+                f"Rate limit hard quota exhausted for {who}; cooldown is "
+                f"{retry_after_s:.0f}s (reset at {reset_label}). Auto-resume "
+                "will not retry a hard quota; top up or switch credentials/"
+                "providers before retrying."
+            )
+        elif not auto_resume:
+            msg = (
+                f"Rate limit cooldown is {retry_after_s:.0f}s for {who}; "
+                "auto-resume is off (auto_resume_rate_limits = false), so the "
+                f"task is paused until {reset_label}. Re-run after the "
+                "cooldown or set auto_resume_rate_limits = true to resume "
+                "automatically."
+            )
+        elif reason == "retry_cap":
+            msg = (
+                f"Rate limit cooldown is {retry_after_s:.0f}s for {who}; the "
+                f"server kept rate-limiting requests "
+                f"({_MAX_RATE_LIMIT_RETRIES} retries), so the task is paused "
+                f"until {reset_label}. Wait for the cooldown or switch "
+                "providers before retrying."
+            )
+        else:
+            msg = (
+                f"Rate limit cooldown is {retry_after_s:.0f}s for {who}; "
+                "auto-resume is on but no in-place resume path is available, "
+                f"so the task is paused until {reset_label}. Re-run after the "
+                "cooldown or attach a pause/resume hook."
+            )
         err = RateLimitPausedError(
-            f"Rate limit cooldown is {retry_after_s:.0f}s; task paused for "
-            "automatic resume.",
-            provider=provider, retry_after_s=retry_after_s, reset_at=reset_at)
+            msg, provider=provider, retry_after_s=retry_after_s,
+            reset_at=reset_at)
         err.credential_id = str(cred_id or "")
         err.hard_quota = bool(hard_quota)
         err.__cause__ = cause
@@ -1386,7 +1440,7 @@ class LLMClient(
                         if auto_resume:
                             raise self._rate_limit_paused(
                                 e, provider, cred_id, reset_at, retry_after_s,
-                                hard_quota)
+                                hard_quota, reason="retry_cap")
                         raise LLMError(
                             f"The server kept rate-limiting requests "
                             f"({_MAX_RATE_LIMIT_RETRIES} retries). Last "
@@ -1411,22 +1465,37 @@ class LLMClient(
                                     remaining_s=max(0.0, reset_at - time.time()))
                             self._wait_until(reset_at, cancel_event=cancel_event,
                                              emit=_countdown)
+                            if self._cancel_requested(cancel_event):
+                                raise RunCancelledError(
+                                    "Stopped by user during the rate-limit "
+                                    "wait.")
                             self._emit_event("rate_limit_resume",
                                              provider=provider,
                                              credential_id=cred_id)
                             continue
                         # A surface-provided pause hook owns the in-place
                         # resume (the daemon parks the session, journals the
-                        # pause and waits for its cooldown watcher). Keeping the
-                        # long wait INSIDE the pending call means the caller's
-                        # runner is never re-run from the top (no edit replay).
-                        pause_hook = getattr(
-                            self.cfg, "_rate_limit_pause_hook", None)
+                        # pause and waits for its cooldown watcher; GUI/TUI/CLI
+                        # attach their own hook with the same contract). Keeping
+                        # the long wait INSIDE the pending call means the
+                        # caller's runner is never re-run from the top (no edit
+                        # replay).
+                        pause_hook = self._resolve_rate_limit_pause_hook()
                         if auto_resume and callable(pause_hook):
+                            if self._cancel_requested(cancel_event):
+                                raise RunCancelledError(
+                                    "Stopped by user during the rate-limit "
+                                    "wait.")
                             if is_429:
                                 _cooldowns.register(provider, cred_id, reset_at)
-                            if not pause_hook(provider, cred_id, reset_at,
-                                              retry_after_s, hard_quota):
+                            resumed = pause_hook(
+                                provider, cred_id, reset_at,
+                                retry_after_s, hard_quota)
+                            # A Stop may land while the surface hook is parked
+                            # or in the same wakeup slice as its resume. Never
+                            # retry the pending request in that case.
+                            if not resumed or self._cancel_requested(
+                                    cancel_event):
                                 raise RunCancelledError(
                                     "Stopped by user during the rate-limit "
                                     "wait.")

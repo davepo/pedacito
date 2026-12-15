@@ -1235,11 +1235,16 @@ class _ModelIO:
             data = client.chat_turn(
                 messages, tools=tools, max_tokens=max_tokens,
                 cancel_event=external, stream=stream)
+        except llm_mod.errors.RateLimitPausedError:
+            # Rate-limit pauses belong to the caller/surface (W041); never
+            # reinterpret them as a tool-protocol rejection.
+            raise
         except llm_mod.LLMError as exc:
             if not isinstance(exc, (llm_mod.ContextOverflowError,
                                     llm_mod.CancelledError,
                                     llm_mod.RunCancelledError,
-                                    llm_mod.BudgetExceeded)) \
+                                    llm_mod.BudgetExceeded,
+                                    llm_mod.errors.RateLimitPausedError)) \
                     and client._tools_rejected(exc):
                 client._native_ok = False
                 raise NativeUnsupported(str(exc)) from exc
@@ -2690,6 +2695,8 @@ class _Loop:
             max_tokens = min(max_tokens, headroom)
         try:
             self._preflight_step(max_tokens)
+        except llm_mod.errors.RateLimitPausedError:
+            raise
         except llm_mod.LLMError as exc:
             # Try shrinking the project map before failing on initial entry.
             last_exc = exc
@@ -2706,6 +2713,8 @@ class _Loop:
                         self._preflight_step(max_tokens)
                         fit_ok = True
                         break
+                    except llm_mod.errors.RateLimitPausedError:
+                        raise
                     except llm_mod.LLMError as inner_exc:
                         last_exc = inner_exc
             finally:
@@ -2783,6 +2792,8 @@ class _Loop:
         while True:
             try:
                 call_max_tokens = self._preflight_step(max_tokens)
+            except llm_mod.errors.RateLimitPausedError:
+                raise
             except llm_mod.LLMError as exc:
                 if not retried_overflow and self._fold_if_needed(force=True):
                     retried_overflow = True
@@ -2800,6 +2811,11 @@ class _Loop:
                           note="server rejected native tools; using the JSON "
                                "text protocol")
                 continue
+            except llm_mod.errors.RateLimitPausedError:
+                # W041: propagate the pause to the surface (daemon/GUI/TUI/CLI)
+                # so it can park/resume in place instead of finishing the turn
+                # as a fake error reply.
+                raise
             except llm_mod.ContextOverflowError as exc:
                 if retried_overflow or not self._fold_if_needed(force=True):
                     raise _Stop(STOP_ERROR, f"context window exceeded: {exc}")
@@ -3546,6 +3562,11 @@ def run_interleaved(agent, task: str, *, apply: bool = True,
                            checkpoint_id=loop.result.checkpoint_id)
         return loop.run()
     except Exception as exc:                      # the loop never raises
+        from .llm.errors import RateLimitPausedError
+        if isinstance(exc, RateLimitPausedError):
+            # W041: a rate-limit pause must escape to the caller/surface; never
+            # turn it into a completed/failed InterleavedResult turn.
+            raise
         loop.result.error = f"{type(exc).__name__}: {exc}"
         return loop._finalize(STOP_ERROR)
     finally:
