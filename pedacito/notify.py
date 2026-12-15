@@ -15,7 +15,11 @@ Four channels, each opt-in through `Config`:
 
 Every channel sees the same redacted payload: `safety.redact` and
 `security.redact_secrets_in_text` run before any text leaves this module, and
-a webhook body is re-scanned before it is sent. `dispatch` never raises.
+a webhook body is re-scanned before it is sent. By default (W020) the payload
+is privacy-safe: private filesystem paths, project names, session IDs, raw
+error/detail text and secrets never leave the process; only generic status
+text is sent. Set `notify_detailed = true` (or `PEDACITO_NOTIFY_DETAILED=1`)
+to opt in to redacted detail text. `dispatch` never raises.
 Argv only: no shell, and no untrusted text is interpolated into a command line.
 """
 
@@ -48,6 +52,26 @@ _SUBPROCESS_TIMEOUT_S = 5.0
 _MAX_TITLE = 120
 _MAX_BODY = 400
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_PRIVATE_PATH_RE = re.compile(
+    r"(?<![\w:/])/(?:[A-Za-z0-9._-]+/)+[^\s\"'<>]*"
+    r"|\b[A-Za-z]:\\(?:[^\\\s\"'<>]+\\)+[^\s\"'<>]*"
+    r"|\\\\[A-Za-z0-9._$-]+\\")
+_SECRETISH_RE = re.compile(
+    r"\b(?:sk-(?:proj-|ant-|live-|or-v1-|svcacct-)?[A-Za-z0-9_-]{6,}"
+    r"|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}"
+    r"|AIza[0-9A-Za-z_-]{6,}|xox[baprs]-[A-Za-z0-9-]{6,}"
+    r"|AKIA[0-9A-Z]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"
+    r"|-----BEGIN[^-]*PRIVATE KEY-----"
+    r"|\b[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL)"
+    r"[A-Z0-9_]*\s*[:=]\s*\S+"
+    r"|\b(?:token|secret|password|passwd|api[_-]?key|credential)"
+    r"\s*[:=]\s*\S+", re.IGNORECASE)
+_ERRORISH_RE = re.compile(
+    r"\b(?:error|errors|failed|failure|exception|traceback|stack\s+trace"
+    r"|denied|unauthorized|forbidden|refused|timed?\s*out|timeout|fatal"
+    r"|panic|cannot|could\s+not|couldn't|token|secret|password|passwd"
+    r"|api[_ -]?key|credential|authentication|authorization|auth)\b",
+    re.IGNORECASE)
 
 # Windows: the balloon text travels in environment variables, never in the
 # command line, so no notification text is ever parsed as PowerShell code.
@@ -93,13 +117,78 @@ def _clean(text: Any, limit: int) -> str:
     return " ".join(out.split())[:limit]
 
 
-def _payload(note: Notification) -> dict[str, Any]:
+def notifications_detailed(cfg: Any) -> bool:
+    """True only when the user explicitly opted in to detailed notifications."""
+    if cfg is not None:
+        for name in ("notify_detailed", "notify_include_details",
+                     "notify_show_details", "notify_private_details",
+                     "notify_include_private", "notify_desktop_detailed"):
+            try:
+                if bool(getattr(cfg, name, False)):
+                    return True
+            except Exception:
+                continue
+    env = str(os.environ.get("PEDACITO_NOTIFY_DETAILED", "") or "").strip().lower()
+    return env in ("1", "true", "yes", "on")
+
+
+def _generic_title(event: str) -> str:
+    key = f"notify.{event}"
+    text = i18n.t(key) if str(event) in NOTIFY_EVENTS else "Pedacito"
+    return _clean(text or "Pedacito", _MAX_TITLE)
+
+
+def _generic_body() -> str:
+    lang = i18n.get_current_lang()
+    if lang == "es":
+        return "Abre Pedacito para ver los detalles."
+    return "Open Pedacito for details."
+
+
+def _looks_private(raw: str, cleaned: str, project: str = "") -> bool:
+    combined = f"{raw}\n{cleaned}"
+    if _PRIVATE_PATH_RE.search(combined):
+        return True
+    if _SECRETISH_RE.search(raw) or "[REDACTED]" in cleaned:
+        return True
+    if _ERRORISH_RE.search(cleaned):
+        return True
+    name = str(project or "").strip()
+    if len(name) >= 2 and name.lower() in combined.lower():
+        return True
+    return False
+
+
+def _safe_title(note: Notification, detailed: bool) -> str:
+    cleaned = _clean(note.title, _MAX_TITLE)
+    if detailed:
+        return cleaned
+    fallback = _generic_title(note.event)
+    if not cleaned:
+        return fallback
+    if _looks_private(str(note.title or ""), cleaned):
+        return fallback
+    return cleaned
+
+
+def _safe_body(note: Notification, detailed: bool) -> str:
+    cleaned = _clean(note.body, _MAX_BODY)
+    if detailed:
+        return cleaned
+    if not cleaned:
+        return _generic_body()
+    if _looks_private(str(note.body or ""), cleaned, note.project):
+        return _generic_body()
+    return cleaned
+
+
+def _payload(note: Notification, *, detailed: bool = False) -> dict[str, Any]:
     return {
         "event": str(note.event),
-        "title": _clean(note.title, _MAX_TITLE),
-        "body": _clean(note.body, _MAX_BODY),
-        "session_id": _clean(note.session_id, 80),
-        "project": _clean(note.project, 120),
+        "title": _safe_title(note, detailed),
+        "body": _safe_body(note, detailed),
+        "session_id": _clean(note.session_id, 80) if detailed else "",
+        "project": _clean(note.project, 120) if detailed else "",
         "cost_usd": round(float(note.cost_usd or 0.0), 6),
         "timestamp": float(note.timestamp or 0.0),
     }
@@ -242,7 +331,7 @@ def dispatch(cfg: Any, note: Notification, *, gui_sink: Callable[[dict], Any] | 
             return result
         if not note.timestamp:
             note = dataclasses.replace(note, timestamp=time.time())
-        payload = _payload(note)
+        payload = _payload(note, detailed=notifications_detailed(cfg))
         if getattr(cfg, "notify_desktop", False):
             result["desktop"] = _guard(_desktop, payload)
         if getattr(cfg, "notify_bell", False):

@@ -31,8 +31,10 @@ function redactCommandForHandoff(cmd) {
   return s;
 }
 
-function historyStorageKey() {
-  const root = (S && S.status && S.status.root) ? String(S.status.root) : '';
+function historyStorageKey(rootArg) {
+  const root = rootArg !== undefined
+    ? String(rootArg || '')
+    : ((S && S.status && S.status.root) ? String(S.status.root) : '');
   return root ? HISTORY_KEY + ':' + root : HISTORY_KEY;
 }
 
@@ -57,105 +59,147 @@ function scrubLegacyHistory() {
   return scrubHistoryKey(HISTORY_KEY);
 }
 
-function readHistory() {
-  const key = historyStorageKey();
+function readHistory(rootArg) {
+  const key = historyStorageKey(rootArg);
   if (key !== HISTORY_KEY) scrubLegacyHistory();
   return scrubHistoryKey(key);
 }
 
 scrubLegacyHistory();
 
-function pushHistory(cmd) {
+function pushHistory(cmd, rootArg) {
   const c = String(cmd || '').trim();
-  if (!c || isSensitiveCommand(c)) return readHistory();
-  const list = readHistory().filter((x) => x !== c);
+  if (!c || isSensitiveCommand(c)) return readHistory(rootArg);
+  const list = readHistory(rootArg).filter((x) => x !== c);
   list.push(c);
   if (list.length > MAX_HISTORY) list.splice(0, list.length - MAX_HISTORY);
-  try { localStorage.setItem(historyStorageKey(), JSON.stringify(list)); } catch (e) {}
+  try { localStorage.setItem(historyStorageKey(rootArg), JSON.stringify(list)); } catch (e) {}
   return list;
 }
 
-const RUNNER = {
-  id: '',
-  root: '',
-  running: false,
-  command: '',
-  timeout: 60,
-  output: '',
-  truncatedChars: 0,
-  offset: 0,
-  exitCode: null,
-  timedOut: false,
-  cancelled: false,
-  durationMs: 0,
-  error: '',
-  procs: [],
-  timer: 0,
-  subs: new Set(),
+const RUNNERS = new Map(); // workspace root -> { activeId, pending, runs, subs, procs }
+
+const EMPTY_RUN = {
+  id: '', root: '', running: false, command: '', timeout: 60, output: '',
+  truncatedChars: 0, offset: 0, exitCode: null, timedOut: false,
+  cancelled: false, durationMs: 0, error: '', procs: [],
 };
 
-function notifyRunner() {
-  RUNNER.subs.forEach((fn) => fn());
+function workspaceState(rootArg) {
+  const root = String(rootArg || '');
+  let ws = RUNNERS.get(root);
+  if (!ws) {
+    ws = {
+      root: root,
+      activeId: '',
+      pending: null,
+      runs: new Map(),
+      subs: new Set(),
+      procs: [],
+    };
+    RUNNERS.set(root, ws);
+  }
+  return ws;
 }
 
-function stopPolling() {
-  if (RUNNER.timer) {
-    clearTimeout(RUNNER.timer);
-    RUNNER.timer = 0;
+function activeRun(rootArg) {
+  const root = String(rootArg || '');
+  const ws = workspaceState(root);
+  if (ws.pending) return ws.pending;
+  if (ws.activeId && ws.runs.has(ws.activeId)) return ws.runs.get(ws.activeId);
+  return null;
+}
+
+function runById(runId, rootArg) {
+  const id = String(runId || '');
+  if (!id) return null;
+  if (rootArg !== undefined && rootArg !== null) {
+    return workspaceState(rootArg).runs.get(id) || null;
+  }
+  for (const ws of RUNNERS.values()) {
+    if (ws.runs.has(id)) return ws.runs.get(id);
+  }
+  return null;
+}
+
+function notifyWorkspace(rootArg) {
+  const ws = RUNNERS.get(String(rootArg || ''));
+  if (ws) ws.subs.forEach((fn) => fn());
+}
+
+function stopPolling(run) {
+  if (run && run.timer) {
+    clearTimeout(run.timer);
+    run.timer = 0;
   }
 }
 
-function pollStream() {
-  if (!RUNNER.id) return;
-  const runId = RUNNER.id;
-  const runRoot = RUNNER.root;
-  PDC.api('/api/runner/stream?id=' + encodeURIComponent(runId) + '&offset=' + RUNNER.offset).then((j) => {
-    if (RUNNER.id !== runId || RUNNER.root !== runRoot || (S.status.root && S.status.root !== runRoot)) return;
+function pollStream(run) {
+  if (!run || !run.id) return;
+  stopPolling(run);
+  const runId = run.id;
+  const ws = workspaceState(run.root);
+  const owns = () => ws.runs.get(runId) === run;
+  PDC.api('/api/runner/stream?id=' + encodeURIComponent(runId) + '&offset=' + run.offset).then((j) => {
+    if (run.id !== runId || !owns()) return;
     if (!j || j._status === 404) {
-      RUNNER.running = false;
-      stopPolling();
-      notifyRunner();
+      run.running = false;
+      stopPolling(run);
+      notifyWorkspace(run.root);
       return;
     }
+    if (!run.command && j.command) run.command = j.command;
     if (j.chunk) {
-      const combined = RUNNER.output + j.chunk;
+      const combined = run.output + j.chunk;
       if (combined.length > MAX_OUT_CHARS) {
-        RUNNER.truncatedChars += combined.length - MAX_OUT_CHARS;
-        RUNNER.output = combined.slice(-MAX_OUT_CHARS);
+        run.truncatedChars += combined.length - MAX_OUT_CHARS;
+        run.output = combined.slice(-MAX_OUT_CHARS);
       } else {
-        RUNNER.output = combined;
+        run.output = combined;
       }
     }
-    if (typeof j.next_offset === 'number') RUNNER.offset = j.next_offset;
-    RUNNER.running = !!j.running;
-    RUNNER.exitCode = j.exit_code;
-    RUNNER.timedOut = !!j.timed_out;
-    RUNNER.cancelled = !!j.cancelled;
-    RUNNER.durationMs = Number(j.duration_ms || 0);
-    if (Array.isArray(j.processes)) RUNNER.procs = j.processes;
-    notifyRunner();
-    if (RUNNER.running) {
-      RUNNER.timer = setTimeout(pollStream, 180);
+    if (typeof j.next_offset === 'number') run.offset = j.next_offset;
+    run.running = !!j.running;
+    run.exitCode = j.exit_code;
+    run.timedOut = !!j.timed_out;
+    run.cancelled = !!j.cancelled;
+    run.durationMs = Number(j.duration_ms || 0);
+    if (Array.isArray(j.processes)) {
+      run.procs = j.processes;
+      ws.procs = j.processes;
+    }
+    notifyWorkspace(run.root);
+    if (run.running && run.id === runId) {
+      run.timer = setTimeout(() => pollStream(run), 180);
     } else {
-      stopPolling();
+      stopPolling(run);
     }
   }, () => {
-    if (RUNNER.running) RUNNER.timer = setTimeout(pollStream, 500);
+    if (run.id === runId && owns() && run.running) {
+      run.timer = setTimeout(() => pollStream(run), 500);
+    }
   });
 }
 
-function refreshProcs() {
-  if (!S.status.root) return Promise.resolve();
+function refreshProcs(rootArg) {
+  const root = rootArg !== undefined
+    ? String(rootArg || '')
+    : String((S.status && S.status.root) || '');
+  if (!root) return Promise.resolve();
   return PDC.api('/api/procs').then((j) => {
     if (j && j.ok && Array.isArray(j.processes)) {
-      RUNNER.procs = j.processes;
-      notifyRunner();
+      const ws = workspaceState(root);
+      ws.procs = j.processes;
+      const run = activeRun(root);
+      if (run) run.procs = j.processes;
+      notifyWorkspace(root);
     }
   }, () => {});
 }
 
 function startRunnerCommand(cmd, timeoutSec) {
-  if (!S.status.root) {
+  const startRoot = String((S.status && S.status.root) || '');
+  if (!startRoot) {
     PDC.toast(PDC.t('gui.runner.no_project', null, 'Open a project first.'), true);
     return;
   }
@@ -166,66 +210,146 @@ function startRunnerCommand(cmd, timeoutSec) {
     PDC.toast(PDC.t('gui.runner.need_cmd', null, 'Type a command or pick a target first.'), true);
     return;
   }
-  const startRoot = S.status.root || '';
   const timeout = Math.max(1, Math.min(600, Number(timeoutSec || 60) || 60));
-  stopPolling();
-  RUNNER.id = '';
-  RUNNER.root = startRoot;
-  RUNNER.running = true;
-  RUNNER.command = effective;
-  RUNNER.timeout = timeout;
-  RUNNER.output = '';
-  RUNNER.truncatedChars = 0;
-  RUNNER.offset = 0;
-  RUNNER.exitCode = null;
-  RUNNER.timedOut = false;
-  RUNNER.cancelled = false;
-  RUNNER.durationMs = 0;
-  RUNNER.error = '';
-  notifyRunner();
+  const ws = workspaceState(startRoot);
+  const previous = activeRun(startRoot);
+  if (previous) stopPolling(previous);
+  const run = {
+    id: '',
+    root: startRoot,
+    running: true,
+    command: effective,
+    timeout: timeout,
+    output: '',
+    truncatedChars: 0,
+    offset: 0,
+    exitCode: null,
+    timedOut: false,
+    cancelled: false,
+    durationMs: 0,
+    error: '',
+    procs: (ws.procs || []).slice(),
+    timer: 0,
+  };
+  ws.pending = run;
+  ws.activeId = '';
+  notifyWorkspace(startRoot);
 
   PDC.api('/api/runner/start', { command: effective, timeout: timeout }).then((j) => {
-    if (S.status.root !== startRoot || RUNNER.root !== startRoot) return;
+    if (ws.pending !== run) return;
     if (!j || !j.ok) {
-      RUNNER.running = false;
-      RUNNER.error = (j && j.detail) || PDC.t('gui.runner.start_failed', null, 'Could not start command.');
-      PDC.toast(RUNNER.error, true);
-      notifyRunner();
+      run.running = false;
+      run.error = (j && j.detail) || PDC.t('gui.runner.start_failed', null, 'Could not start command.');
+      PDC.toast(run.error, true);
+      notifyWorkspace(startRoot);
       return;
     }
-    pushHistory(effective);
-    RUNNER.id = j.id;
-    RUNNER.command = j.command || effective;
-    notifyRunner();
-    pollStream();
+    pushHistory(effective, startRoot);
+    run.id = j.id;
+    run.command = j.command || effective;
+    ws.runs.set(run.id, run);
+    ws.activeId = run.id;
+    ws.pending = null;
+    notifyWorkspace(startRoot);
+    if (run.cancelled) {
+      PDC.api('/api/runner/stop', { id: run.id }).then((stopRes) => {
+        run.running = false;
+        if (stopRes && Array.isArray(stopRes.processes)) {
+          run.procs = stopRes.processes;
+          ws.procs = stopRes.processes;
+        }
+        notifyWorkspace(startRoot);
+        pollStream(run);
+      }, () => {});
+      return;
+    }
+    pollStream(run);
   }, () => {
-    RUNNER.running = false;
-    RUNNER.error = PDC.t('gui.runner.start_failed', null, 'Could not start command.');
-    notifyRunner();
+    if (ws.pending !== run) return;
+    run.running = false;
+    run.error = PDC.t('gui.runner.start_failed', null, 'Could not start command.');
+    notifyWorkspace(startRoot);
   });
 }
 
 function stopRunnerCommand() {
-  if (!RUNNER.id && !RUNNER.running) return;
-  const runId = RUNNER.id;
-  const runRoot = RUNNER.root;
-  if (runRoot && S.status.root && runRoot !== S.status.root) return;
+  const root = String((S.status && S.status.root) || '');
+  const run = activeRun(root);
+  if (!run || (!run.id && !run.running)) return;
+  if (run.root !== root) return;
+  const runId = run.id;
+  if (!runId) {
+    run.running = false;
+    run.cancelled = true;
+    notifyWorkspace(root);
+    PDC.api('/api/runner/stop', { id: '' }).then((j) => {
+      if (j && Array.isArray(j.processes)) {
+        run.procs = j.processes;
+        workspaceState(run.root).procs = j.processes;
+      }
+      notifyWorkspace(run.root);
+    }, () => {});
+    return;
+  }
   PDC.api('/api/runner/stop', { id: runId }).then((j) => {
-    if (RUNNER.id !== runId || RUNNER.root !== runRoot) return;
-    RUNNER.running = false;
-    RUNNER.cancelled = true;
-    if (j && Array.isArray(j.processes)) RUNNER.procs = j.processes;
-    stopPolling();
-    pollStream();
-    notifyRunner();
+    if (run.id !== runId) return;
+    run.running = false;
+    run.cancelled = true;
+    if (j && Array.isArray(j.processes)) {
+      run.procs = j.processes;
+      workspaceState(run.root).procs = j.processes;
+    }
+    stopPolling(run);
+    notifyWorkspace(run.root);
+    pollStream(run);
   }, () => {});
 }
 
+function reattachRunnerRun(runId, rootArg) {
+  const id = String(runId || '').trim();
+  const root = rootArg !== undefined
+    ? String(rootArg || '')
+    : String((S.status && S.status.root) || '');
+  if (!id || !root) return null;
+  const ws = workspaceState(root);
+  let run = ws.runs.get(id);
+  if (!run) {
+    run = {
+      id: id,
+      root: root,
+      running: true,
+      command: '',
+      timeout: 60,
+      output: '',
+      truncatedChars: 0,
+      offset: 0,
+      exitCode: null,
+      timedOut: false,
+      cancelled: false,
+      durationMs: 0,
+      error: '',
+      procs: (ws.procs || []).slice(),
+      timer: 0,
+    };
+    ws.runs.set(id, run);
+  }
+  ws.pending = null;
+  ws.activeId = id;
+  notifyWorkspace(root);
+  pollStream(run);
+  return run;
+}
+
 function killBgProc(name) {
+  const root = String((S.status && S.status.root) || '');
   PDC.api('/api/procs', { action: 'stop', name: name }).then((j) => {
-    if (j && Array.isArray(j.processes)) RUNNER.procs = j.processes;
+    if (j && Array.isArray(j.processes)) {
+      workspaceState(root).procs = j.processes;
+      const run = activeRun(root);
+      if (run) run.procs = j.processes;
+      notifyWorkspace(root);
+    }
     PDC.toast((j && j.detail) || ('Stopped ' + name), !(j && j.ok));
-    notifyRunner();
   }, () => {});
 }
 
@@ -264,19 +388,21 @@ function selectedRunnerCommand() {
 }
 
 function fixRunnerCrash() {
-  if (!RUNNER.command) return;
-  if (RUNNER.root && S.status.root && RUNNER.root !== S.status.root) return;
-  const safeCommand = redactCommandForHandoff(RUNNER.command);
+  const root = String((S.status && S.status.root) || '');
+  const run = activeRun(root);
+  if (!run || !run.command) return;
+  if (run.root !== root) return;
+  const safeCommand = redactCommandForHandoff(run.command);
   const parts = [
     'Fix this crash.', '',
     'Command: ' + safeCommand,
-    'Exit code: ' + (RUNNER.exitCode == null ? '?' : RUNNER.exitCode),
+    'Exit code: ' + (run.exitCode == null ? '?' : run.exitCode),
   ];
-  if (RUNNER.timedOut) parts.push('The command timed out.');
-  if (RUNNER.truncatedChars > 0) {
-    parts.push('Note: Output was truncated (' + RUNNER.truncatedChars + ' earlier characters discarded; showing tail).');
+  if (run.timedOut) parts.push('The command timed out.');
+  if (run.truncatedChars > 0) {
+    parts.push('Note: Output was truncated (' + run.truncatedChars + ' earlier characters discarded; showing tail).');
   }
-  if (RUNNER.output) parts.push('', 'Output:', RUNNER.output.slice(-6000));
+  if (run.output) parts.push('', 'Output:', run.output.slice(-6000));
   parts.push('', 'Reproduce the failing command, find the cause, and fix it. Re-run the command afterwards and report the result.');
   setPromptDraft(parts.join('\n'), 'task');
   PDC.toast('Crash context put in the Task composer.');
@@ -284,41 +410,30 @@ function fixRunnerCrash() {
 
 function RunnerConsole({ compact }) {
   const [, force] = useState(0);
+  const root = String((S.status && S.status.root) || '');
+  const ws = workspaceState(root);
+  const current = activeRun(root);
+  const run = current || EMPTY_RUN;
   const [cmdInput, setCmdInput] = useState(() => S.ws.runCustom || '');
-  const [timeoutInput, setTimeoutInput] = useState(() => String(RUNNER.timeout || 60));
+  const [timeoutInput, setTimeoutInput] = useState(() => String((current && current.timeout) || 60));
   const [copied, setCopied] = useState(false);
   const histRef = useRef({ index: -1, saved: '' });
   const preRef = useRef(null);
   const stickRef = useRef(true);
 
-  if (RUNNER.root && S.status.root && RUNNER.root !== S.status.root) {
-    stopPolling();
-    RUNNER.id = '';
-    RUNNER.root = S.status.root;
-    RUNNER.running = false;
-    RUNNER.command = '';
-    RUNNER.output = '';
-    RUNNER.truncatedChars = 0;
-    RUNNER.offset = 0;
-    RUNNER.exitCode = null;
-    RUNNER.timedOut = false;
-    RUNNER.cancelled = false;
-    RUNNER.durationMs = 0;
-    RUNNER.error = '';
-  }
-
   useEffect(() => {
     scrubLegacyHistory();
     const fn = () => force((x) => x + 1);
-    RUNNER.subs.add(fn);
-    refreshProcs();
-    return () => { RUNNER.subs.delete(fn); };
-  }, []);
+    const own = workspaceState(root);
+    own.subs.add(fn);
+    refreshProcs(root);
+    return () => { own.subs.delete(fn); };
+  }, [root]);
 
   useEffect(() => {
     const el = preRef.current;
     if (el && stickRef.current) el.scrollTop = el.scrollHeight;
-  }, [RUNNER.output, RUNNER.running]);
+  }, [run.output, run.running, run.id]);
 
   const targets = S.ws.targets || { web: [], commands: [] };
   const cmds = targets.commands || [];
@@ -331,7 +446,7 @@ function RunnerConsole({ compact }) {
       return;
     }
     if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-      const list = readHistory();
+      const list = readHistory(root);
       if (!list.length) return;
       e.preventDefault();
       const hs = histRef.current;
@@ -348,9 +463,9 @@ function RunnerConsole({ compact }) {
     }
   };
 
-  const hasResult = !!(RUNNER.command || RUNNER.output || RUNNER.error);
-  const statusOk = !RUNNER.running && RUNNER.exitCode === 0 && !RUNNER.timedOut && !RUNNER.cancelled && !RUNNER.error;
-  const activeProcs = (RUNNER.procs || []).filter((p) => p.status === 'running' || !compact);
+  const hasResult = !!(current && (current.command || current.output || current.error));
+  const statusOk = !run.running && run.exitCode === 0 && !run.timedOut && !run.cancelled && !run.error;
+  const activeProcs = ((current && current.procs) || ws.procs || []).filter((p) => p.status === 'running' || !compact);
 
   return html`
     <div class="runner-drawer-body">
@@ -375,56 +490,58 @@ function RunnerConsole({ compact }) {
           <input type="number" min="1" max="600" value=${timeoutInput}
                  oninput=${(e) => setTimeoutInput(e.target.value)} />
         </label>
-        ${RUNNER.running
+        ${run.running
           ? html`<button type="button" class="small danger" id="runnerStopBtn" onClick=${stopRunnerCommand}>\u25A0 ${PDC.t('gui.stop', null, 'Stop')}</button>`
           : html`<button type="button" class="small primary" id="runnerRunBtn" onClick=${() => startRunnerCommand(cmdInput, timeoutInput)}>\u25B6 ${PDC.t('gui.run', null, 'Run')}</button>`}
         ${compact ? html`<button type="button" class="small" title=${PDC.t('gui.runner.open_drawer', null, 'Open full terminal drawer')}
                 onClick=${openRunnerDrawer}>\u2922</button>` : null}
       </div>
       ${hasResult ? html`
-        <div class=${'runner-out' + (RUNNER.running ? ' running' : (statusOk ? '' : ' failed'))}>
+        <div class=${'runner-out' + (run.running ? ' running' : (statusOk ? '' : ' failed'))}>
           <div class="runner-out-head">
-            <b class=${RUNNER.running ? '' : (statusOk ? 'ok' : 'bad')}>
-              ${RUNNER.running ? PDC.t('gui.runner.running', null, 'RUNNING')
-                : RUNNER.cancelled ? PDC.t('gui.runner.stopped', null, 'STOPPED')
-                : RUNNER.timedOut ? PDC.t('gui.runner.timed_out', null, 'TIMED OUT')
+            <b class=${run.running ? '' : (statusOk ? 'ok' : 'bad')}>
+              ${run.running ? PDC.t('gui.runner.running', null, 'RUNNING')
+                : run.cancelled ? PDC.t('gui.runner.stopped', null, 'STOPPED')
+                : run.timedOut ? PDC.t('gui.runner.timed_out', null, 'TIMED OUT')
                 : statusOk ? 'OK \u00B7 exit 0'
-                : ('FAILED' + (RUNNER.exitCode != null ? ' \u00B7 exit ' + RUNNER.exitCode : ''))}
+                : ('FAILED' + (run.exitCode != null ? ' \u00B7 exit ' + run.exitCode : ''))}
             </b>
-            <span class="muted small-text ellip">${RUNNER.command}${RUNNER.durationMs ? ' \u00B7 ' + PDC.fmtInt(RUNNER.durationMs) + ' ms' : ''}</span>
+            <span class="muted small-text ellip">${run.command}${run.durationMs ? ' \u00B7 ' + PDC.fmtInt(run.durationMs) + ' ms' : ''}</span>
             <span class="grow"></span>
-            ${RUNNER.output ? html`
+            ${run.output ? html`
               <button type="button" class="ghost small" onClick=${() => {
-                const prefix = RUNNER.truncatedChars > 0
-                  ? '[Output truncated: ' + RUNNER.truncatedChars + ' earlier characters discarded]\n'
+                const prefix = run.truncatedChars > 0
+                  ? '[Output truncated: ' + run.truncatedChars + ' earlier characters discarded]\n'
                   : '';
-                copyText(prefix + RUNNER.output);
+                copyText(prefix + run.output);
                 setCopied(true);
                 setTimeout(() => setCopied(false), 1400);
               }}>${copied ? '\u2713 ' + PDC.t('gui.msg.copied', null, 'Copied') : PDC.t('gui.msg.copy', null, 'Copy')}</button>
               <button type="button" class="ghost small" onClick=${() => {
-                RUNNER.output = ''; RUNNER.truncatedChars = 0; RUNNER.error = ''; notifyRunner();
+                if (!current) return;
+                current.output = ''; current.truncatedChars = 0; current.error = '';
+                notifyWorkspace(root);
               }}>${PDC.t('gui.clear', null, 'Clear')}</button>` : null}
-            ${!RUNNER.running && !statusOk && RUNNER.exitCode !== null ? html`
+            ${!run.running && !statusOk && run.exitCode !== null ? html`
               <button type="button" class="small danger" onClick=${fixRunnerCrash}>\u2691 ${PDC.t('gui.runner.fix', null, 'Fix This Crash')}</button>` : null}
           </div>
-          ${RUNNER.truncatedChars > 0 ? html`
+          ${run.truncatedChars > 0 ? html`
             <div class="note-box warn runner-trunc-banner" style="margin:6px">
-              ${PDC.t('gui.runner.truncated', { chars: PDC.fmtInt(RUNNER.truncatedChars) },
-                'Output truncated: ' + PDC.fmtInt(RUNNER.truncatedChars) + ' earlier characters discarded (showing last ' + PDC.fmtInt(MAX_OUT_CHARS) + ').')}
+              ${PDC.t('gui.runner.truncated', { chars: PDC.fmtInt(run.truncatedChars) },
+                'Output truncated: ' + PDC.fmtInt(run.truncatedChars) + ' earlier characters discarded (showing last ' + PDC.fmtInt(MAX_OUT_CHARS) + ').')}
             </div>` : null}
-          ${RUNNER.error ? html`<div class="note-box err" style="margin:6px">${RUNNER.error}</div>` : null}
+          ${run.error ? html`<div class="note-box err" style="margin:6px">${run.error}</div>` : null}
           <pre class="runner-pre" ref=${preRef} onScroll=${() => {
             const el = preRef.current;
             if (el) stickRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) < 40;
-          }}>${RUNNER.output || (RUNNER.running ? PDC.t('gui.runner.waiting', null, 'Waiting for output\u2026') : '')}</pre>
+          }}>${run.output || (run.running ? PDC.t('gui.runner.waiting', null, 'Waiting for output\u2026') : '')}</pre>
         </div>` : null}
       ${activeProcs.length ? html`
         <div class="runner-procs">
           <div class="runner-procs-head">
             <b>${PDC.t('gui.runner.bg_procs', null, 'Active Background Processes')}</b>
             <span class="muted small-text grow">(${activeProcs.length})</span>
-            <button type="button" class="ghost small" onClick=${refreshProcs}>\u27F3</button>
+            <button type="button" class="ghost small" onClick=${() => refreshProcs(root)}>\u27F3</button>
           </div>
           <div class="runner-procs-table">
             ${activeProcs.slice(0, 12).map((p) => html`
@@ -503,4 +620,4 @@ function openRunnerDrawer() {
   }, 30);
 }
 
-export { RunnerTabView, openRunnerDrawer, loadRunnerTargets, runnerSrc, fixRunnerCrash, isSensitiveCommand, redactCommandForHandoff };
+export { RunnerTabView, openRunnerDrawer, loadRunnerTargets, runnerSrc, fixRunnerCrash, reattachRunnerRun, isSensitiveCommand, redactCommandForHandoff };

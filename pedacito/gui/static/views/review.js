@@ -869,6 +869,8 @@ function openGitDialog() {
   let previewBranch = null;
   let driftWarning = '';
   let busy = false;
+  let notGit = false;
+  let initBusy = false;
 
   const showBanner = (findings) => {
     const list = Array.isArray(findings) ? findings : [];
@@ -889,6 +891,7 @@ function openGitDialog() {
       PDC.toast((j && j.detail) || 'Git command failed.', true);
       return false;
     }
+    notGit = false;
     status = j;
     if (j.staged_tree) previewTree = j.staged_tree;
     if (typeof j.branch === 'string') previewBranch = j.branch;
@@ -897,8 +900,23 @@ function openGitDialog() {
     return true;
   };
 
-  const reload = (opts) => PDC.api('/api/git/status').then((j) => {
+  const statusUrl = () => '/api/git/status' + (stageAll.checked ? '?stage_all=1' : '');
+
+  const reload = (opts) => PDC.api(statusUrl()).then((j) => {
+    if (j && !j.ok) {
+      const detail = String(j.detail || '');
+      if (j.not_git || /not a git repository|not a git work tree/i.test(detail)) {
+        notGit = true;
+        status = null;
+        previewTree = null;
+        previewBranch = null;
+        driftWarning = '';
+        render();
+        return false;
+      }
+    }
     if (j && j.ok) {
+      notGit = false;
       if (!(opts && opts.keepDrift)) driftWarning = '';
       if (opts && Object.prototype.hasOwnProperty.call(opts, 'tree')) previewTree = opts.tree;
       else previewTree = j.staged_tree || null;
@@ -916,7 +934,10 @@ function openGitDialog() {
   const post = (path, payload, clearMessage) => {
     if (busy) return;
     busy = true;
-    PDC.api(path, payload).then((j) => {
+    const bodyPayload = Object.assign({}, payload, {
+      stage_all: !!stageAll.checked,
+    });
+    PDC.api(path, bodyPayload).then((j) => {
       busy = false;
       if (j && j.ok) {
         driftWarning = '';
@@ -931,22 +952,25 @@ function openGitDialog() {
     });
   };
 
+  stageAll.addEventListener('change', () => {
+    if (notGit) return;
+    if (busy) return;
+    driftWarning = '';
+    reload();
+  });
+
   const doCommit = (allowSecrets) => {
     if (busy) return;
     const message = String(msg.value || '').trim();
+    // W030: bind approval to canonical (branch, staged_tree); the dead
+    // expected_staged_tree / expected_branch duplicate fields are removed.
     const payload = {
       message: message,
       allow_secrets: !!allowSecrets,
       stage_all: !!stageAll.checked,
+      staged_tree: previewTree,
+      branch: previewBranch,
     };
-    if (!stageAll.checked && previewTree !== null) {
-      payload.staged_tree = previewTree;
-      payload.expected_staged_tree = previewTree;
-    }
-    if (previewBranch !== null) {
-      payload.branch = previewBranch;
-      payload.expected_branch = previewBranch;
-    }
     busy = true;
     PDC.api('/api/git/commit', payload).then((j) => {
       busy = false;
@@ -965,7 +989,7 @@ function openGitDialog() {
           ? 'Los archivos preparados cambiaron desde la vista previa. Revisa los archivos preparados y hallazgos actualizados abajo y vuelve a confirmar Commit.'
           : 'Staged files changed since preview. Review the refreshed staged files and findings below, then confirm Commit again.';
         driftWarning = (j.detail ? j.detail + ' ' : '') + fallbackDrift;
-        const nextTree = j.staged_tree || null;
+        const nextTree = (stageAll.checked ? (j.projected_tree || j.staged_tree) : j.staged_tree) || null;
         const nextBranch = typeof j.branch === 'string' ? j.branch : previewBranch;
         previewTree = nextTree;
         previewBranch = nextBranch;
@@ -998,7 +1022,7 @@ function openGitDialog() {
   const draft = () => {
     if (busy) return;
     busy = true;
-    PDC.api('/api/git/commit', { draft_only: true }).then((j) => {
+    PDC.api('/api/git/commit', { draft_only: true, stage_all: !!stageAll.checked }).then((j) => {
       busy = false;
       if (!j || !j.ok) {
         PDC.toast((j && j.detail) || 'Could not draft a commit message.', true);
@@ -1037,6 +1061,42 @@ function openGitDialog() {
 
   function render() {
     clear(body);
+    if (notGit) {
+      const es = PDC.lang === 'es';
+      body.appendChild(h('div', { class: 'note-box', id: 'gitNotRepoState' },
+        h('b', { text: es ? 'No es un repositorio Git' : 'Not a Git repository' }),
+        h('div', { class: 'muted small-text', style: 'margin-top:4px',
+          text: es
+            ? 'Esta carpeta todavía no tiene Git. Inicialízalo para preparar archivos, revisar secretos y hacer commits locales.'
+            : 'This folder is not under Git yet. Initialize a local repository to stage files, scan for secrets and commit locally.' })));
+      body.appendChild(h('div', { class: 'row', style: 'margin-top:8px' },
+        h('button', { class: 'small primary', id: 'gitInitBtn',
+          disabled: initBusy,
+          text: initBusy
+            ? (es ? 'Inicializando\u2026' : 'Initializing\u2026')
+            : (es ? 'Inicializar Git' : 'Initialize Git repository'),
+          onclick: () => {
+            if (initBusy) return;
+            initBusy = true;
+            render();
+            PDC.api('/api/git/init', {}).then((j) => {
+              initBusy = false;
+              if (!j || !j.ok) {
+                PDC.toast((j && j.detail) || 'Could not initialize Git repository.', true);
+                render();
+                return;
+              }
+              if (!(typeof j.branch === 'string')) previewBranch = null;
+              apply(j);
+              PDC.toast(es ? 'Repositorio Git inicializado.' : 'Git repository initialized.');
+            }, () => {
+              initBusy = false;
+              PDC.toast('Could not initialize Git repository.', true);
+              render();
+            });
+          } })));
+      return;
+    }
     if (!status) {
       body.appendChild(h('div', { class: 'tip', text: 'Loading git status\u2026' }));
       return;

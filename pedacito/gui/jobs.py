@@ -1043,7 +1043,11 @@ def _escalation_blocked(cfg, root, opts: dict, to_route: str) -> str:
 
 def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
     """Finished, failed or budget-stopped run: every notification channel.
-    A run the user stopped is not news; the dispatch never raises."""
+    A run the user stopped is not news; the dispatch never raises.
+
+    Privacy (W020): by default only the generic localized status heading is
+    sent — never raw error text, the task title, project name or session ID.
+    Explicit `notify_detailed` opt-in restores redacted details."""
     if job.kind not in RUN_KINDS or job.cancelled:
         return
     try:
@@ -1052,9 +1056,12 @@ def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
         event = ("budget" if "budget exceeded" in err
                  else "failed" if err or status in ("failed", "blocked", "partial")
                  else "done")
-        detail = err or job.title
+        detailed = notify_mod.notifications_detailed(cfg)
+        detail = (err or job.title) if detailed else ""
         note = notify_mod.make_notification(
-            event, detail, session_id=sid, project=project)
+            event, detail,
+            session_id=(sid if detailed else ""),
+            project=(project if detailed else ""))
         notify_mod.dispatch_async(cfg, note, gui_sink=STATE.notify_gui)
     except _GUI_JOB_ERRORS as exc:
         logger.debug("Could not dispatch job notification: %s", exc)

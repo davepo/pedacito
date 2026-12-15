@@ -7,7 +7,37 @@ from __future__ import annotations
 from . import get, post
 from ._context import *  # noqa: F403
 
-def _git_status_payload(root: Path) -> dict:
+_git_preview_lock = threading.Lock()
+_git_preview_index: dict[tuple[str, str, str], str] = {}
+_GIT_PREVIEW_MAX = 64
+
+
+def _git_preview_key(root, branch: str, tree: str) -> tuple[str, str, str]:
+    try:
+        resolved = str(Path(root).expanduser().resolve())
+    except OSError:
+        resolved = str(root)
+    return (resolved, str(branch), str(tree))
+
+
+def _remember_git_preview(root, branch: str, tree: str,
+                          index_tree: str) -> None:
+    if not tree or not index_tree:
+        return
+    key = _git_preview_key(root, branch, tree)
+    with _git_preview_lock:
+        _git_preview_index.pop(key, None)
+        _git_preview_index[key] = str(index_tree)
+        while len(_git_preview_index) > _GIT_PREVIEW_MAX:
+            _git_preview_index.pop(next(iter(_git_preview_index)), None)
+
+
+def _remembered_git_index(root, branch: str, tree: str) -> str | None:
+    with _git_preview_lock:
+        return _git_preview_index.get(_git_preview_key(root, branch, tree))
+
+
+def _git_status_payload(root: Path, *, stage_all: bool = False) -> dict:
     resolved = gitops._require_repo(root)
     proc = gitops._git(resolved, "status", "--porcelain=v1", "-b")
     if proc.returncode != 0:
@@ -15,22 +45,43 @@ def _git_status_payload(root: Path) -> dict:
     parsed = gitops._parse_status(proc.stdout or "")
     dirty = bool(parsed["staged"] or parsed["unstaged"]
                  or parsed["untracked"] or parsed["conflicts"])
-    findings = gitops.scan_staged_secrets(root)
-    staged_tree = ""
+    index_tree = ""
+    projected_tree = ""
     if not parsed["conflicts"]:
         try:
-            staged_tree = _git_write_tree(resolved)
+            index_tree = _git_write_tree(resolved)
         except (gitops.GitOpsError, OSError):
-            staged_tree = ""
+            index_tree = ""
+        if stage_all:
+            try:
+                projected_tree = gitops.projected_stage_all_tree(resolved)
+            except (gitops.GitOpsError, OSError):
+                projected_tree = ""
+    if stage_all and not parsed["conflicts"]:
+        try:
+            findings = gitops.scan_staged_secrets(resolved, stage_all=True)
+        except (gitops.GitOpsError, OSError):
+            findings = []
+    else:
+        findings = gitops.scan_staged_secrets(root)
+    staged_tree = projected_tree if stage_all else index_tree
+    if stage_all and not projected_tree:
+        staged_tree = index_tree
+    branch = parsed.get("branch", "")
+    if staged_tree:
+        _remember_git_preview(resolved, branch, staged_tree, index_tree)
     return {
         "ok": True,
         "root": str(resolved),
         **parsed,
         "dirty": dirty,
         "staged_tree": staged_tree,
+        "index_tree": index_tree,
+        "projected_tree": projected_tree,
         "findings": [finding.to_dict() for finding in findings],
         "has_secrets": bool(findings),
     }
+
 
 def _git_draft_client():
     """(client, cfg) for drafting; (None, cfg) when no model is configured."""
@@ -71,15 +122,38 @@ def _git_current_branch(root: Path) -> str:
         return (proc.stdout or "").strip()
     return ""
 
+def _is_not_git_error(exc: Exception) -> bool:
+    return "not a git repository" in str(exc).lower()
+
+
 @get("/api/git/status")
 def _git_status(q, body=None):
-    """Branch, dirty state, per-file diffs and the staged secret scan."""
+    """Branch, dirty state and the staged secret scan."""
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    q = q or {}
+    stage_all = str((q.get("stage_all") or [""])[0]).lower() in (
+        "1", "true", "yes", "on")
+    try:
+        return 200, _git_status_payload(root, stage_all=stage_all)
+    except (gitops.GitOpsError, OSError) as e:
+        payload = {"ok": False, "detail": str(e)}
+        if _is_not_git_error(e):
+            payload["not_git"] = True
+        return 400, payload
+
+@post("/api/git/init")
+@post("/api/git/initialize")
+def _git_init(q, body):
     root = _project_root()
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
     try:
-        return 200, _git_status_payload(root)
-    except (gitops.GitOpsError, OSError) as e:
+        result = gitops.init_repo(root)
+        payload = _git_status_payload(root)
+        return 200, {**result, **payload}
+    except (gitops.GitOpsError, security.SecurityError, OSError) as e:
         return 400, {"ok": False, "detail": str(e)}
 
 @post("/api/git/stage")
@@ -88,9 +162,10 @@ def _git_stage(q, body):
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
     paths = body.get("paths", body.get("path"))
+    stage_all = bool(body.get("stage_all"))
     try:
         result = gitops.stage_files(root, paths)
-        return 200, {**_git_status_payload(root), **result}
+        return 200, {**result, **_git_status_payload(root, stage_all=stage_all)}
     except (gitops.GitOpsError, security.SecurityError, OSError) as e:
         return 400, {"ok": False, "detail": str(e)}
 
@@ -100,37 +175,88 @@ def _git_unstage(q, body):
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
     paths = body.get("paths", body.get("path"))
+    stage_all = bool(body.get("stage_all"))
     try:
         result = gitops.unstage_files(root, paths)
-        return 200, {**_git_status_payload(root), **result}
+        return 200, {**result, **_git_status_payload(root, stage_all=stage_all)}
     except (gitops.GitOpsError, security.SecurityError, OSError) as e:
         return 400, {"ok": False, "detail": str(e)}
+
+def _git_commit_stale(root: Path, stage_all: bool, detail: str):
+    try:
+        resolved = gitops._require_repo(root)
+        index_tree = _git_write_tree(resolved)
+    except (gitops.GitOpsError, OSError):
+        resolved = root
+        index_tree = ""
+    projected_tree = ""
+    effective = index_tree
+    findings: list = []
+    try:
+        if stage_all:
+            preview = gitops.stage_all_preview(resolved)
+            projected_tree = preview["tree"]
+            effective = projected_tree or index_tree
+            findings = gitops.scan_diff_for_secrets(preview["diff"])
+        else:
+            findings = gitops.scan_staged_secrets(resolved)
+    except (gitops.GitOpsError, OSError):
+        pass
+    try:
+        branch = _git_current_branch(resolved)
+    except (gitops.GitOpsError, OSError):
+        branch = ""
+    return 409, {
+        "ok": False,
+        "stale": True,
+        "detail": detail,
+        "staged_tree": effective,
+        "index_tree": index_tree,
+        "projected_tree": projected_tree if stage_all else "",
+        "branch": branch,
+        "findings": [f.to_dict() for f in findings],
+        "has_secrets": bool(findings),
+    }
+
 
 @post("/api/git/commit")
 def _git_commit(q, body):
     """Draft a message (`draft_only`) or commit the staged change.
 
-    The draft preview returns the exact staged tree hash (`git write-tree`)
-    and branch. The commit revalidates the exact staged tree + branch under a
-    lock and refuses a stale preview (a collaborator staged more files since)
-    with a 409, refreshing findings instead of committing unreviewed staged
-    files (W030)."""
+    Approval is always bound to the canonical `(branch, staged_tree)` pair.
+    Under `stage_all`, `staged_tree` is the projected post-stage tree; the
+    commit revalidates both the working-tree projection and the current index
+    under a lock and refuses stale previews with 409 (W030)."""
     root = _project_root()
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
+    stage_all = bool(body.get("stage_all"))
     if body.get("draft_only"):
         client, cfg = _git_draft_client()
         try:
-            message = gitops.draft_commit_message(root, client=client, cfg=cfg)
-            findings = gitops.scan_staged_secrets(root)
-            staged_tree = _git_write_tree(root)
+            resolved = gitops._require_repo(root)
+            message = gitops.draft_commit_message(
+                root, client=client, cfg=cfg, stage_all=stage_all)
             branch = _git_current_branch(root)
+            index_tree = _git_write_tree(root)
+            if stage_all:
+                preview = gitops.stage_all_preview(root)
+                staged_tree = preview["tree"]
+                findings = gitops.scan_diff_for_secrets(preview["diff"])
+                projected_tree = staged_tree
+            else:
+                staged_tree = index_tree
+                projected_tree = ""
+                findings = gitops.scan_staged_secrets(root)
+            _remember_git_preview(resolved, branch, staged_tree, index_tree)
         except (gitops.GitOpsError, OSError) as e:
             return 400, {"ok": False, "detail": str(e)}
         return 200, {
             "ok": True,
             "message": message,
             "staged_tree": staged_tree,
+            "index_tree": index_tree,
+            "projected_tree": projected_tree,
             "branch": branch,
             "findings": [finding.to_dict() for finding in findings],
             "has_secrets": bool(findings),
@@ -140,38 +266,54 @@ def _git_commit(q, body):
         try:
             expected_tree = body.get("staged_tree")
             expected_branch = body.get("branch")
-            if expected_tree is not None or expected_branch is not None:
-                current_tree = _git_write_tree(root)
+            has_binding = ("staged_tree" in body) or ("branch" in body)
+            require_binding = stage_all or has_binding
+            if require_binding and (
+                    expected_tree is None or expected_branch is None):
+                return _git_commit_stale(
+                    root, stage_all,
+                    "A fresh commit preview (branch and staged_tree) is "
+                    "required; re-review before committing.")
+            if require_binding:
+                current_index = _git_write_tree(root)
                 current_branch = _git_current_branch(root)
+                if stage_all:
+                    preview = gitops.stage_all_preview(root)
+                    current_tree = preview["tree"]
+                else:
+                    current_tree = current_index
                 drifted = (
-                    (expected_tree is not None
-                     and str(expected_tree) != current_tree)
-                    or (expected_branch is not None
-                        and str(expected_branch) != current_branch))
+                    str(expected_tree) != current_tree
+                    or str(expected_branch) != current_branch)
+                if stage_all and not drifted:
+                    remembered = _remembered_git_index(
+                        root, current_branch, current_tree)
+                    if remembered is not None and remembered != current_index:
+                        drifted = True
                 if drifted:
-                    findings = gitops.scan_staged_secrets(root)
-                    return 409, {
-                        "ok": False,
-                        "stale": True,
-                        "detail": ("The staged change drifted since the "
-                                   "preview; re-review before committing."),
-                        "staged_tree": current_tree,
-                        "branch": current_branch,
-                        "findings": [f.to_dict() for f in findings],
-                        "has_secrets": bool(findings),
-                    }
+                    return _git_commit_stale(
+                        root, stage_all,
+                        "The staged change drifted since the preview; "
+                        "re-review before committing.")
             if not message:
                 client, cfg = _git_draft_client()
                 message = gitops.draft_commit_message(
-                    root, client=client, cfg=cfg)
+                    root, client=client, cfg=cfg, stage_all=stage_all)
             result = gitops.create_commit(
                 root, message,
-                stage_all=bool(body.get("stage_all")),
-                allow_secrets=bool(body.get("allow_secrets")))
-            status = _git_status_payload(root)
+                stage_all=stage_all,
+                allow_secrets=bool(body.get("allow_secrets")),
+                expected_tree=(expected_tree if require_binding else None),
+                expected_branch=(expected_branch if require_binding else None))
+            status = _git_status_payload(root, stage_all=stage_all)
             return 200, {**status, **result,
                          "findings": status["findings"],
                          "has_secrets": status["has_secrets"]}
+        except gitops.CommitStaleError as e:
+            return _git_commit_stale(
+                root, stage_all,
+                str(e) or ("The staged change drifted since the preview; "
+                           "re-review before committing."))
         except (gitops.GitOpsError, security.SecurityError, OSError) as e:
             return 400, {"ok": False, "detail": str(e)}
 
@@ -181,10 +323,11 @@ def _git_branch(q, body):
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
     try:
+        stage_all = bool(body.get("stage_all"))
         result = gitops.create_branch(
             root, str(body.get("name") or ""),
             checkout=bool(body.get("checkout", True)))
-        return 200, {**_git_status_payload(root), **result}
+        return 200, {**result, **_git_status_payload(root, stage_all=stage_all)}
     except (gitops.GitOpsError, OSError) as e:
         return 400, {"ok": False, "detail": str(e)}
 
