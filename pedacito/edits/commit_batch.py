@@ -32,7 +32,9 @@ from .validate_targets import (
     fragment_refusal,
     generated_asset_text_skip,
     is_external_edit_target,
+    malformed_write_path_refusal,
     resolve_inside,
+    syntax_check,
 )
 
 
@@ -188,6 +190,15 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
     root_resolved = Path(root).resolve()
     task_text = str(getattr(cfg, "_task_text", "") or "")
     policy = getattr(cfg, "policy", None)
+
+    # ---- malformed prose/placeholder paths (R1-NEW-D) ----------------------
+    # Reject an explanatory label in the file field BEFORE policy/staging or
+    # any mkdir/write, so it can never create `N/A (applies to ...)` on disk.
+    for rel in list(groups):
+        refusal = malformed_write_path_refusal(rel, verb="write")
+        if refusal:
+            results.append(Result(False, rel, refusal))
+            del groups[rel]
 
     # ---- unified policy engine (WP-4005) -----------------------------------
     try:
@@ -395,7 +406,10 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                 note += f" [{len(text.splitlines())} line(s) in the final file]"
 
         # Validate the FINAL text, after the moved bytes are folded in.
-        err = _validate(path, text)
+        err, ts_unavailable = syntax_check(path, text)
+        if ts_unavailable:
+            note += (" [syntax gate skipped: tree-sitter grammar unavailable "
+                     "offline]")
         if err and original is not None and _validate(path, original):
             # The file did not parse before this edit either; refusing would
             # lock a broken file in that state forever. Apply with a warning.

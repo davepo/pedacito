@@ -38,6 +38,7 @@ from ..llm import (
 )
 from ..tools import TOOL_HELP, dispatch, mcp_injection, schema_for
 from ..tools.write import trim_to_complete_lines
+from ..edits.validate_targets import malformed_write_path_refusal
 from .context import (
     _OSCILLATION_WINDOW,
     _TAIL_PRIORITY_ACTIONS,
@@ -396,6 +397,21 @@ def _execute_approved_delegation(agent, messages, gathered) -> bool:
         return False
     try:
         cfg._delegation_plan_executed = True
+    except Exception:
+        pass
+    # R4-NEW-09: approved-plan roster labels ("Delegated general stage for
+    # <profile>", "Independent review by <profile>") are placeholders, not
+    # worker briefs. Replace them with the real user task prompt, target files
+    # and scoped context before dispatch (explicit briefs stay untouched).
+    try:
+        from ..subagent import materialize_delegation_step
+        targets = ()
+        try:
+            targets = tuple(agent._task_file_targets(
+                getattr(agent, "_targets_text", "") or ""))
+        except Exception:
+            targets = ()
+        step = materialize_delegation_step(cfg, step, targets=targets)
     except Exception:
         pass
     action = str(step.get("action") or "task")
@@ -2441,6 +2457,19 @@ def run_gather(agent, task: str, verbose: bool = True,
         stepjson = {k: v for k, v in stepjson.items() if v is not None}
         action = str(stepjson.get("action") or "").strip()
         why = str(stepjson.get("reasoning") or "").strip()
+        # R1-NEW-02: a small model sometimes emits a stray `symbol` alongside
+        # an explicit file+start/end range (e.g. symbol "END" or the filename
+        # itself). The explicit range is the actual request: drop the stray
+        # symbol so the ranged read succeeds and credits the file ledger.
+        if action == "read":
+            raw_file = str(stepjson.get("file") or "").strip()
+            raw_symbol = str(stepjson.get("symbol") or "").strip()
+            if raw_file and raw_symbol:
+                _rs = _as_step_int(stepjson.get("start", 0), 0)
+                _re = _as_step_int(stepjson.get("end", 0), 0)
+                if _rs > 0 and _re > 0 and _rs <= _re \
+                        and (_rs > 1 or _re > 1):
+                    stepjson.pop("symbol", None)
         # B9: clamp a plain-file read to the real EOF (and to one deliverable
         # page) before its signature is computed, so `L1-100` on a 57-line
         # file is the same successful `1-57` read every time and its range is
@@ -2649,18 +2678,37 @@ def run_gather(agent, task: str, verbose: bool = True,
             reject = ("ERROR: `read` needs a `file` (or a `symbol`) to read. "
                       "Pick an exact path from the PROJECT MAP, or use "
                       "`find`/`outline` to locate one first." + example)
+        # R1-NEW-D: reject malformed prose/placeholder write paths BEFORE
+        # dispatch so a label like "N/A (applies to a.txt, b.txt)" can never
+        # be resolved as a nested path and create bogus directories/files.
+        _WRITE_PATH_ACTIONS = {
+            "write", "append", "move", "delete", "create", "write_file",
+            "create_file", "rename",
+        }
+        malformed_write = ""
+        if not reject and action in _WRITE_PATH_ACTIONS:
+            malformed_write = malformed_write_path_refusal(
+                stepjson.get("file"), verb=action) or ""
+            if not malformed_write and action in ("move", "rename"):
+                malformed_write = malformed_write_path_refusal(
+                    stepjson.get("to"), verb=action) or ""
+        if malformed_write:
+            reject = malformed_write
         if reject:
             obs = reject
             inverted = reject.startswith("ERROR: inverted line")
+            missing_file = reject.startswith("ERROR: `read` needs")
             rejected_why = ("inverted range" if inverted
-                            else "no file or symbol given")
+                            else "no file or symbol given" if missing_file
+                            else "malformed path")
             rejected_label = ("(inverted range)" if inverted
-                              else "(no file)")
+                              else "(no file)" if missing_file
+                              else "(malformed path)")
             seen_failures.setdefault(
                 sig, (step, agent.index.generation, agent.fold_count,
                       mutations))
             agent.steps_log.append(
-                f"{step}. read (rejected: {rejected_why})")
+                f"{step}. {action} (rejected: {rejected_why})")
             agent._emit("step", n=step, action=action,
                        detail=rejected_label, obs_chars=len(obs),
                        preview=_step_preview(obs), error=True,
@@ -2674,7 +2722,7 @@ def run_gather(agent, task: str, verbose: bool = True,
             malformed_streak += 1
             agent._emit("step_rejected", n=step, reason="malformed")
             if verbose:
-                print(f"  [step rejected: `read` {rejected_label} -- "
+                print(f"  [step rejected: `{action}` {rejected_label} -- "
                       f"{rejected_why} ({malformed_streak}/"
                       f"{_MAX_MALFORMED_STEPS})]", file=sys.stderr)
             # This path never dispatches, so the ERROR streak below
@@ -2731,6 +2779,10 @@ def run_gather(agent, task: str, verbose: bool = True,
             print(f"  step {step}: {action} {detail}  ({why[:80]})", file=sys.stderr)
 
         if action == "done":
+            # R1-NEW-02: derive the unread list from the current read ledger
+            # at done time (a successful ranged read of a target must satisfy
+            # the file-read requirement exactly like a full read).
+            agent._unread_files = agent._compute_unread(agent._targets_text)
             missing = list(agent._unread_files)
             at_limit = (not unlimited and step >= step_cap)
             # A `done` salvaged from a reply cut off at the token limit may
@@ -2908,7 +2960,8 @@ def run_gather(agent, task: str, verbose: bool = True,
         # unchanged action space re-picks it until the lease dies
         # (BUG-208's five identical reads). Mutating steps stay
         # dispatchable -- a re-run after a change is legitimate work.
-        dedup_step = is_repeat and action not in _MUTATING
+        dedup_step = (is_repeat and action not in _MUTATING
+                      and sig not in seen_failures)
         earlier = ran.get(sig) if action in _CACHEABLE_ACTIONS else None
         if earlier is not None and (earlier[1] != agent.index.generation
                                     or earlier[2] != agent.fold_count
@@ -3104,6 +3157,28 @@ def run_gather(agent, task: str, verbose: bool = True,
                         if agent.requirements:
                             agent.requirements.observe_read(
                                 rel, s_, e_, obs, agent.index)
+            if action == "read" and m is None \
+                    and not skeleton_read_range(obs):
+                # R1-NEW-02 fallback: a successful ranged read whose
+                # observation shape did not match the numbered-header regex
+                # (e.g. wrapper/context prefix) still counts as real source
+                # evidence for its requested file/range; never leave the
+                # target "unread" or force a repeated read loop.
+                raw = str(stepjson.get("file") or "").strip()
+                if raw and not obs.startswith(("[This exact", "[already read")):
+                    rel = (agent.index.resolve_file(raw)
+                           or fileio.normalise_rel(raw))
+                    if rel:
+                        key = _norm_key(rel)
+                        s_ = max(1, _as_step_int(stepjson.get("start", 1), 1))
+                        e_ = _as_step_int(stepjson.get("end", 0), 0) \
+                            or _step_file_line_count(agent, rel) or s_
+                        if e_ >= s_:
+                            spans.setdefault(key, []).append((s_, e_))
+                            step_progress = True
+                            if agent.requirements:
+                                agent.requirements.observe_read(
+                                    rel, s_, e_, obs, agent.index)
             if not duplicate_read:
                 did_read = True
                 # Path-scoped rules ride the OBSERVATION TAIL only, never

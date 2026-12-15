@@ -1073,6 +1073,50 @@ def ensure_baseline(root, label: str = "baseline",
         return None
 
 
+def _probe_checkpoint_storage_writable(root) -> None:
+    """Fail closed when the checkpoint store cannot be written (W059).
+
+    The unchanged-head fast path normally reuses an existing checkpoint
+    without writing anything, so a read-only ``.pedacito/checkpoints``
+    directory used to pass the pre-run guard and let a mutating command
+    (e.g. ``pdc rename --apply``) rewrite workspace files with no writable
+    recovery store.  Create and unlink a tiny probe file in the checkpoint
+    directory so the fast path still proves storage is writable before
+    returning an existing head.
+    """
+    d = checkpoint_root(root)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise CheckpointError(
+            f"checkpoint storage is not writable: {d} ({exc})") from exc
+    probe = d / f".write-probe-{os.getpid()}-{time.time_ns()}.tmp"
+    fd = None
+    try:
+        fd = os.open(str(probe), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.write(fd, b"pedacito checkpoint writability probe\n")
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        probe.unlink()
+    except PermissionError as exc:
+        raise PermissionError(
+            f"checkpoint storage is not writable: {d} ({exc})") from exc
+    except OSError as exc:
+        raise CheckpointError(
+            f"checkpoint storage is not writable: {d} ({exc})") from exc
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+
+
 def _ensure_pre_run_checkpoint_strict(root, label: str, mode: str,
                                       wal_id: str) -> dict:
     """The failing body of `ensure_pre_run_checkpoint` (raises on error)."""
@@ -1094,6 +1138,7 @@ def _ensure_pre_run_checkpoint_strict(root, label: str, mode: str,
                 if head_map is not None:
                     live = dict(iter_workspace_files(root))
                     if not _changed_paths(head_map, live):
+                        _probe_checkpoint_storage_writable(root)
                         return dict(head)
         entry = create_checkpoint(root, label, mode=mode, wal_id=wal_id,
                                   require_complete=True)

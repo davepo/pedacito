@@ -62,6 +62,7 @@ from . import events as events_mod
 from . import fileio, safety, security
 from . import tools as tools_mod
 from .edits import Result, locate
+from .edits.validate_targets import malformed_write_path_refusal
 from .workspace_overlay import (PathRefused, VirtualWorkspace, WorkspaceError)
 
 # Reasons a run can stop (InterleavedResult.stop_reason).
@@ -1812,6 +1813,9 @@ class _ToolRunner:
         end = _arg(args, "end_line", "end", default=None)
         if not file:
             return ToolOutcome("ERROR: edit_file needs a `file`.", ok=False)
+        malformed = malformed_write_path_refusal(file, verb="edit_file")
+        if malformed:
+            return ToolOutcome(malformed, ok=False)
         if not any(k in args for k in ("replace", "new", "new_string")):
             return ToolOutcome(
                 "ERROR: edit_file needs `replace` (the new text; an empty "
@@ -1850,6 +1854,9 @@ class _ToolRunner:
         file = _as_text(_arg(args, "file", "path", "filename")).strip()
         if not file:
             return ToolOutcome("ERROR: write_file needs a `file`.", ok=False)
+        malformed = malformed_write_path_refusal(file, verb="write_file")
+        if malformed:
+            return ToolOutcome(malformed, ok=False)
         if "content" not in args:
             return ToolOutcome("ERROR: write_file needs `content`.", ok=False)
         # External-path support (v0.8.5): an ABSOLUTE path routes through the
@@ -1884,6 +1891,9 @@ class _ToolRunner:
         file = _as_text(_arg(args, "file", "path", "filename")).strip()
         if not file:
             return ToolOutcome("ERROR: delete_file needs a `file`.", ok=False)
+        malformed = malformed_write_path_refusal(file, verb="delete_file")
+        if malformed:
+            return ToolOutcome(malformed, ok=False)
         blocked = self._allowlist_error(file)
         if blocked:
             return ToolOutcome(blocked, ok=False)
@@ -1901,6 +1911,10 @@ class _ToolRunner:
             return ToolOutcome(
                 "ERROR: move needs `file` (the old path) and `to` (the new "
                 "path).", ok=False)
+        malformed = (malformed_write_path_refusal(src_name, verb="move")
+                     or malformed_write_path_refusal(dst_name, verb="move"))
+        if malformed:
+            return ToolOutcome(malformed, ok=False)
         blocked = self._allowlist_error(src_name)
         if blocked:
             return ToolOutcome(blocked, ok=False)
@@ -2922,6 +2936,17 @@ class _Loop:
         except Exception:
             pass
         args = {k: v for k, v in step.items() if k != "action"}
+        # R4-NEW-09: replace placeholder roster labels with the real user
+        # task prompt, target files, and scoped context (explicit briefs stay
+        # unchanged). Without this the worker asked for clarification and
+        # produced no edits/patch-back.
+        try:
+            from .subagent import materialize_delegation_step
+            targets = tuple(getattr(self.cfg, "_task_allowlist", None) or ())
+            args = materialize_delegation_step(
+                self.cfg, args, targets=targets)
+        except Exception:
+            pass
         call = ToolCall("approved_roster_1", "task", args)
         self.emit("tool_call", name=call.name, id=call.id,
                   args=_brief(call.arguments))

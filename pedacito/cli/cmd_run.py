@@ -1058,10 +1058,46 @@ def _cmd_auto_body(args, cfg, client, idx, root: Path, *,
 
     workspace.log_event(root, "command: " + " ".join(sys.argv))
 
-    if getattr(args, "worktree", ""):
+    wt_name = str(getattr(args, "worktree", "") or "")
+    wt_orig_root = Path(root)
+    wt_created_here = False
+    wt_branch_existed = False
+
+    def _cleanup_startup_worktree() -> None:
+        """R8-NEW-08: remove a worktree/branch created by THIS invocation when
+        startup fails (e.g. untracked PLAN.md is absent inside the new
+        worktree), preserving pre-existing worktrees and the dirty root."""
+        if not wt_created_here or not wt_name:
+            return
         from .. import worktree
         try:
-            root = worktree.create(root, args.worktree)
+            worktree.remove(wt_orig_root, wt_name, force=True,
+                            delete_branch=not wt_branch_existed)
+        except Exception:
+            try:
+                worktree.remove(wt_orig_root, wt_name, force=True,
+                                delete_branch=False)
+            except Exception:
+                pass
+
+    if wt_name:
+        from .. import worktree
+        try:
+            try:
+                existing_paths = {
+                    Path(p).resolve()
+                    for p, _branch in worktree.list_paths(wt_orig_root)
+                }
+            except Exception:
+                existing_paths = set()
+            try:
+                wt_branch_existed = bool(
+                    worktree.branch_exists(wt_orig_root, wt_name))
+            except Exception:
+                wt_branch_existed = False
+            new_root = worktree.create(wt_orig_root, wt_name)
+            wt_created_here = Path(new_root).resolve() not in existing_paths
+            root = new_root
         except worktree.WorktreeError as e:
             print(f"worktree error: {e}", file=sys.stderr)
             return 2
@@ -1148,6 +1184,7 @@ def _cmd_auto_body(args, cfg, client, idx, root: Path, *,
                   "  Give -t \"goal\" or --spec FILE to generate one, or\n"
                   "  --plan FILE to point at an existing task checklist.",
                   file=sys.stderr)
+            _cleanup_startup_worktree()
             return 2
         # Resume of an existing plan with no fresh -t/--spec: the workers must
         # still see the ORIGINAL goal, or every constraint that was never
@@ -1183,6 +1220,7 @@ def _cmd_auto_body(args, cfg, client, idx, root: Path, *,
         from .. import plan as plan_mod
         gate_code = plan_mod.gate_plan(root, plan_path, idx, cfg=cfg)
         if gate_code is not None:
+            _cleanup_startup_worktree()
             return gate_code
 
     # BUG-5106/5107: record each completed task the moment the plan advances,
