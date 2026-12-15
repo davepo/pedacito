@@ -18,6 +18,7 @@ import base64
 import dataclasses
 import hashlib
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -54,6 +55,8 @@ from .core import (REGISTRY, STATE, QueueFullError,
                    install_permission_broker, install_runner,
                    install_tee, uninstall_permission_broker,
                    uninstall_runner, uninstall_tee)
+
+_LOG = logging.getLogger(__name__)
 
 STATIC = Path(__file__).parent / "static"
 MAX_BODY = 60 * 1024 * 1024
@@ -1020,15 +1023,20 @@ def shutdown_server() -> None:
     """Stop serve_forever() from a thread other than the one running it.
 
     When the native PySide6 desktop shell is active, also close its windows so
-    pressing Exit closes the whole desktop app cleanly."""
-    STATE.bus.close()
+    pressing Exit closes the whole desktop app cleanly. A failure in the event
+    bus or desktop bridge is logged and never prevents the remaining teardown
+    steps (desktop window close and ``serve_forever`` shutdown) from running."""
+    try:
+        STATE.bus.close()
+    except Exception:
+        _LOG.exception("shutdown_server: closing the GUI event bus failed")
     if DESKTOP_ACTIVE:
         time.sleep(0.08)
         try:
             from . import desktop as desktop_mod
             desktop_mod.close_windows()
         except Exception:
-            pass
+            _LOG.exception("shutdown_server: closing desktop windows failed")
     if _SERVER is not None:
         _SERVER.shutdown()
 

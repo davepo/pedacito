@@ -255,14 +255,64 @@ PDC.modal = (title, body, buttons, opts) => {
 
 PDC.confirm = (text, okLabel, danger) => new Promise((resolve) => {
   let done = false;
+  let opts = {};
+  if (danger && typeof danger === 'object') {
+    opts = danger;
+    danger = !!opts.danger;
+  } else if (okLabel && typeof okLabel === 'object') {
+    opts = okLabel;
+    okLabel = opts.okLabel;
+    danger = opts.danger;
+  }
+  const isDanger = danger === true;
+  const noPersona = !!opts.noPersona;
   const semLabel = okLabel || 'OK';
-  const useConfirmPersona = !danger || GENERIC_PERSONA_LABELS.has(String(semLabel).trim().toLowerCase());
-  const okText = useConfirmPersona ? (PDC.personaLabel('confirm', '') || PDC.picardText(semLabel)) : semLabel;
-  PDC.modal('Please confirm', h('p', { text: text, style: 'white-space:pre-wrap;margin:0' }), [
-    { label: PDC.personaLabel('cancel', 'Cancel'), title: PDC.picardTitle('Cancel') || null, onclick: () => { done = true; resolve(false); } },
-    { label: okText, title: PDC.picardTitle(semLabel) || null, primary: !danger, danger: !!danger, noPersona: true, onclick: () => { done = true; resolve(true); } }
+  const useConfirmPersona = !isDanger || GENERIC_PERSONA_LABELS.has(String(semLabel).trim().toLowerCase());
+  const okText = noPersona ? semLabel : (useConfirmPersona ? (PDC.personaLabel('confirm', '') || PDC.picardText(semLabel)) : semLabel);
+  const cancelLabel = PDC.t('common.cancel', null, 'Cancel');
+  const cancelText = (isDanger || noPersona) ? cancelLabel : PDC.personaLabel('cancel', cancelLabel);
+  PDC.modal(PDC.t('gui.confirm_title', null, 'Please confirm'), h('p', { text: text, style: 'white-space:pre-wrap;margin:0' }), [
+    { label: cancelText, title: PDC.picardTitle(cancelLabel) || null, noPersona: true, onclick: () => { done = true; resolve(false); } },
+    { label: okText, title: PDC.picardTitle(semLabel) || null, primary: !isDanger, danger: !!isDanger, noPersona: true, onclick: () => { done = true; resolve(true); } }
   ], { narrow: true, onClose: () => { if (!done) resolve(false); } });
 });
+
+function showExitError(detail) {
+  const body = h('div', {},
+    h('div', {
+      id: 'exitError', class: 'note-box err', role: 'alert',
+      text: PDC.t('gui.exit_failed', { detail: detail }, 'Could not stop the GUI server: ' + detail),
+    }),
+    h('p', {
+      class: 'muted small-text', style: 'margin:8px 0 0',
+      text: PDC.t('gui.exit_failed_hint', null,
+        'Try again. If it still fails, close the terminal window running pedacito gui.'),
+    }));
+  PDC.modal(PDC.t('gui.exit_failed_title', null, 'Could not stop the server'), body, [
+    { label: PDC.t('common.close', null, 'Close'), noPersona: true },
+    { label: PDC.t('common.retry', null, 'Retry'), primary: true, noPersona: true,
+      onclick: () => { stopGuiServer(); } },
+  ], { narrow: true });
+}
+
+function stopGuiServer() {
+  return PDC.api('/api/shutdown', {}).then((j) => {
+    const statusOk = !j || j._status === undefined || (j._status >= 200 && j._status < 300);
+    if (!j || j.ok === false || !statusOk) {
+      const detail = (j && (j.detail || j.error)) || PDC.t('errors.unknown', null, 'Something went wrong.');
+      const err = new Error(detail);
+      err.detail = detail;
+      throw err;
+    }
+    document.body.innerHTML = '<div style="padding:80px 20px;text-align:center;font:16px sans-serif;color:#8b91a0">'
+      + PDC.t('gui.exit_stopped', null, 'pedacito gui has stopped. You can close this tab.') + '</div>';
+  }).catch((err) => {
+    const detail = (err && err.detail)
+      ? err.detail
+      : PDC.t('errors.connection_failed', null, 'Could not reach the server.');
+    showExitError(detail);
+  });
+}
 
 PDC.prompt = (title, initial, okLabel, placeholder, opts) => new Promise((resolve) => {
   if (typeof okLabel === 'object' && okLabel !== null) {
@@ -2872,10 +2922,7 @@ function TopBar() {
           </label>
           <button class="danger" id="exitBtn" title=${PDC.t('gui.exit_title', null, 'stop the pedacito gui server')}
                   onClick=${() => PDC.confirm(PDC.t('gui.exit_confirm', null, 'Stop the pedacito gui server? Run "pedacito gui" again to reopen it.'), PDC.t('gui.exit_stop', null, 'Stop server'), true).then((ok) => {
-                    if (!ok) return;
-                    PDC.api('/api/shutdown', {}).catch(() => {}).then(() => {
-                      document.body.innerHTML = '<div style="padding:80px 20px;text-align:center;font:16px sans-serif;color:#8b91a0">' + PDC.t('gui.exit_stopped', null, 'pedacito gui has stopped. You can close this tab.') + '</div>';
-                    });
+                    if (ok) stopGuiServer();
                   })}>${PDC.t('gui.exit', null, 'Exit')}</button>
         </div>
       </div>
@@ -3316,12 +3363,48 @@ const IS_OPAQUE_PREVIEW_SANDBOX = (
 );
 
 let settingsReady = false;
-const settingsPromise = IS_OPAQUE_PREVIEW_SANDBOX
-  ? Promise.resolve()
-  : import('./settings.js').then(() => { settingsReady = true; }, () => {});
+let settingsPromise = null;
+let settingsLoadError = null;
+function loadSettingsModule() {
+  if (settingsReady) return Promise.resolve(true);
+  if (!settingsPromise) {
+    settingsPromise = import('./settings.js').then(() => {
+      settingsReady = true;
+      settingsLoadError = null;
+      return true;
+    }, (err) => {
+      settingsLoadError = err;
+      settingsPromise = null;
+      return false;
+    });
+  }
+  return settingsPromise;
+}
+if (!IS_OPAQUE_PREVIEW_SANDBOX) settingsPromise = loadSettingsModule();
+function showSettingsOpenError(err) {
+  const detail = (err && (err.message || String(err)))
+    || PDC.t('errors.unknown', null, 'Something went wrong.');
+  const msg = PDC.t('gui.settings_load_failed', { detail: detail },
+    'Could not open Settings: ' + detail);
+  if (PDC.toast) PDC.toast(msg, true);
+  if (PDC.modal) {
+    PDC.modal(PDC.t('gui.settings', null, 'Settings'),
+      h('div', { id: 'settingsLoadError', class: 'note-box err', role: 'alert', text: msg }),
+      [{ label: PDC.t('common.close', null, 'Close') }], { narrow: true });
+  }
+}
 function callSettings(opts) {
-  if (settingsReady) { if (PDC.openSettings) PDC.openSettings(opts); }
-  else settingsPromise.then(() => { if (PDC.openSettings) PDC.openSettings(opts); });
+  if (settingsReady && PDC.openSettings) { PDC.openSettings(opts); return; }
+  if (IS_OPAQUE_PREVIEW_SANDBOX) {
+    showSettingsOpenError(new Error('Settings are unavailable in this preview sandbox.'));
+    return;
+  }
+  loadSettingsModule().then((loaded) => {
+    if (loaded && PDC.openSettings) { PDC.openSettings(opts); return; }
+    showSettingsOpenError(loaded
+      ? new Error('PDC.openSettings is unavailable.')
+      : (settingsLoadError || new Error('Settings module failed to load.')));
+  });
 }
 
 // ------------------------------------------------------------------- boot ----

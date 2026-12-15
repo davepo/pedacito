@@ -53,6 +53,14 @@ class RawConfigConflictError(Exception):
         self.submitted_text = submitted_text
 
 
+class ConfigRevisionConflictError(RawConfigConflictError, ConfigError):
+    """Raised when a structured TOML edit targets a stale file revision.
+
+    It is both a RawConfigConflictError (so the settings write route answers
+    409 with revision comparison fields) and a ConfigError (so callers that
+    only handle configuration errors still report the conflict cleanly)."""
+
+
 def _config_revision(text: str, exists: bool) -> str:
     """Stable revision token over the exact on-disk TOML contents."""
     prefix = "1:" if exists else "0:"
@@ -99,21 +107,50 @@ def _harden_user_paths() -> None:
             pass
 
 
-def write_config(path: Path, text: str) -> None:
-    """Validate, back up the old file as `<name>.bak`, and write atomically."""
+def _write_config_locked(path: Path, text: str) -> None:
+    """Write one validated config file while the caller holds
+    ``_CONFIG_WRITE_LOCK`` (backup + atomic replace + permission floor)."""
     if text.startswith(fileio.BOM):
         text = text[1:]
     settings.validate_text(text, str(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        try:
+            Path(str(path) + ".bak").write_bytes(path.read_bytes())
+        except OSError:
+            pass
+    fileio.write_bytes(path, text.encode("utf-8"))
+    if path.resolve() == USER_CONFIG.resolve():
+        _harden_user_paths()
+
+
+def write_config(path: Path, text: str) -> None:
+    """Validate, back up the old file as `<name>.bak`, and write atomically."""
     with _CONFIG_WRITE_LOCK:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists():
-            try:
-                Path(str(path) + ".bak").write_bytes(path.read_bytes())
-            except OSError:
-                pass
-        fileio.write_bytes(path, text.encode("utf-8"))
-        if path.resolve() == USER_CONFIG.resolve():
-            _harden_user_paths()
+        _write_config_locked(path, text)
+
+
+def _check_config_revision(
+    path: Path,
+    current_text: str,
+    expected_revision: str | None,
+) -> None:
+    """Raise ConfigRevisionConflictError when a supplied revision is stale.
+
+    Must be called while holding ``_CONFIG_WRITE_LOCK`` so the comparison and
+    the subsequent read-modify-write are one atomic step."""
+    if expected_revision is None:
+        return
+    current_rev = _config_revision(current_text, path.exists())
+    if str(expected_revision) != current_rev:
+        raise ConfigRevisionConflictError(
+            "The config file changed since you loaded it. Reload before "
+            "saving.",
+            expected_revision=str(expected_revision),
+            current_revision=current_rev,
+            current_text=settings.redact_secrets(current_text),
+            submitted_text="",
+        )
 
 
 def _mask(body: dict) -> dict:
@@ -365,14 +402,11 @@ def _changes_clean(changes: dict) -> dict:
 
 
 def apply_changes(which: str, profile: str | None, changes: dict,
-                  removes: list[str]) -> dict:
+                  removes: list[str],
+                  expected_revision: str | None = None) -> dict:
     from .. import personas as personas_mod
 
     path = config_path(which)
-    text = _read_text(path)
-    if not text and not path.exists() and which == "user":
-        raise ConfigError("No user config file yet. Use \u201cCreate config\u201d "
-                          "first.")
     cleaned = _changes_clean(changes)
     if not profile:
         if "persona_pack" in cleaned:
@@ -390,9 +424,15 @@ def apply_changes(which: str, profile: str | None, changes: dict,
             cleaned["persona_pack"] = (
                 "the_captain" if bool(cleaned["picard_mode"]) else "default"
             )
-    new = settings.set_values(text, cleaned, removes,
-                              profile=profile or None)
-    write_config(path, new)
+    with _CONFIG_WRITE_LOCK:
+        text = _read_text(path)
+        if not text and not path.exists() and which == "user":
+            raise ConfigError("No user config file yet. Use \u201cCreate config\u201d "
+                              "first.")
+        _check_config_revision(path, text, expected_revision)
+        new = settings.set_values(text, cleaned, removes,
+                                  profile=profile or None)
+        _write_config_locked(path, new)
     if which == "user" and not profile and "gui_high_contrast" in cleaned:
         themes_mod.set_high_contrast(bool(cleaned["gui_high_contrast"]))
     with STATE.lock:
@@ -419,21 +459,24 @@ def apply_changes(which: str, profile: str | None, changes: dict,
 
 
 def profile_action(which: str, action: str, name: str, values: dict,
-                   source: str = "") -> dict:
+                   source: str = "",
+                   expected_revision: str | None = None) -> dict:
     path = config_path(which)
-    text = _read_text(path)
-    if action == "create":
-        new = settings.add_profile(text, name, _changes_clean(values))
-    elif action == "delete":
-        new = settings.remove_profile(text, name)
-    elif action == "duplicate":
-        body = settings.profile_body(text, source)
-        if not body and source not in settings.profile_names(text):
-            raise ConfigError(f"no profile named '{source}'")
-        new = settings.add_profile(text, name, body)
-    else:
-        raise ConfigError(f"unknown profile action {action!r}")
-    write_config(path, new)
+    with _CONFIG_WRITE_LOCK:
+        text = _read_text(path)
+        _check_config_revision(path, text, expected_revision)
+        if action == "create":
+            new = settings.add_profile(text, name, _changes_clean(values))
+        elif action == "delete":
+            new = settings.remove_profile(text, name)
+        elif action == "duplicate":
+            body = settings.profile_body(text, source)
+            if not body and source not in settings.profile_names(text):
+                raise ConfigError(f"no profile named '{source}'")
+            new = settings.add_profile(text, name, body)
+        else:
+            raise ConfigError(f"unknown profile action {action!r}")
+        _write_config_locked(path, new)
     if action == "delete":
         with STATE.lock:
             was_selected = (
@@ -451,7 +494,8 @@ def profile_action(which: str, action: str, name: str, values: dict,
     return payload()
 
 
-def rename_profile(which: str, old_name: str, new_name: str) -> dict:
+def rename_profile(which: str, old_name: str, new_name: str,
+                   expected_revision: str | None = None) -> dict:
     """Rename `[profiles.OLD]` to `[profiles.NEW]` in place (comments and
     every other key survive), retarget `default_profile` and `roles`
     references, and reload STATE so the header dropdown and the settings
@@ -467,15 +511,18 @@ def rename_profile(which: str, old_name: str, new_name: str) -> dict:
             "'_' (starting with a letter or digit, max "
             f"{_MAX_PROFILE_NAME} characters)")
     path = config_path(which)
-    text = _read_text(path)
-    known = config_editor.profile_names(text)
-    if old_name not in known:
-        raise ConfigError(f"no profile named '{old_name}' in this file")
-    if new_name == old_name:
-        raise ConfigError(f"the profile is already named '{old_name}'")
-    if new_name in known:
-        raise ConfigError(f"a profile named '{new_name}' already exists")
-    write_config(path, config_editor.rename_profile(text, old_name, new_name))
+    with _CONFIG_WRITE_LOCK:
+        text = _read_text(path)
+        _check_config_revision(path, text, expected_revision)
+        known = config_editor.profile_names(text)
+        if old_name not in known:
+            raise ConfigError(f"no profile named '{old_name}' in this file")
+        if new_name == old_name:
+            raise ConfigError(f"the profile is already named '{old_name}'")
+        if new_name in known:
+            raise ConfigError(f"a profile named '{new_name}' already exists")
+        _write_config_locked(
+            path, config_editor.rename_profile(text, old_name, new_name))
     # Keep the selection following the renamed profile: an explicit
     # user-chosen profile (STATE.profile_request) or the active one.
     with STATE.lock:
@@ -1022,7 +1069,8 @@ def reset_to_baseline() -> dict:
 
 # --- GUI theme ------------------------------------------------------------------
 
-def save_theme(name: str) -> dict:
+def save_theme(name: str,
+               expected_revision: str | None = None) -> dict:
     """Persist `gui_theme` in the user config and reflect it in the live
     theme state only. Purely cosmetic, so nothing is reloaded or restarted and
     live `STATE.client`/`STATE.agent` are never swapped (safe mid-job). When no
@@ -1033,9 +1081,13 @@ def save_theme(name: str) -> dict:
     if name not in themes:
         raise ConfigError(f"unknown theme {name!r}. Use one of: "
                           + ", ".join(themes))
-    created = not USER_CONFIG.exists()
-    text = _read_text(USER_CONFIG) if not created else config_mod.TEMPLATE
-    write_config(USER_CONFIG, settings.set_values(text, {"gui_theme": name}))
+    with _CONFIG_WRITE_LOCK:
+        created = not USER_CONFIG.exists()
+        current_text = _read_text(USER_CONFIG)
+        _check_config_revision(USER_CONFIG, current_text, expected_revision)
+        text = current_text if not created else config_mod.TEMPLATE
+        _write_config_locked(
+            USER_CONFIG, settings.set_values(text, {"gui_theme": name}))
     with STATE.lock:
         if STATE.cfg is not None:
             STATE.cfg.gui_theme = name
