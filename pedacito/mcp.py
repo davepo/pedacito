@@ -39,6 +39,7 @@ javascript: or data:), and every tool name/description is screened
 from __future__ import annotations
 
 import atexit
+import hashlib
 import ipaddress
 import json
 import logging
@@ -140,9 +141,37 @@ def _spec_key() -> str:
         return ""
 
 
-def _named_cache_key(name: str) -> tuple[str, str]:
-    """The ``(root, name)`` key for the named-tool listing caches."""
-    return (_spec_key(), str(name))
+def _named_spec_fingerprint(spec: dict | None) -> str:
+    """Stable fingerprint of one normalized named-server spec. Cached
+    sessions/tool catalogs are tied to it so editing command/args/url/env/
+    oauth invalidates the old transport even before an explicit forget."""
+    try:
+        blob = json.dumps(spec or {}, sort_keys=True, default=str,
+                          separators=(",", ":"))
+    except (TypeError, ValueError):
+        blob = repr(sorted((spec or {}).items()))
+    return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
+
+
+def _named_cache_key(name: str, spec: dict | None = None) -> tuple[str, str, str]:
+    """The ``(root, name, fingerprint)`` key for the named-tool listing
+    caches (fingerprint is '' when no spec is supplied)."""
+    fingerprint = _named_spec_fingerprint(spec) if spec is not None else ""
+    return (_spec_key(), str(name), fingerprint)
+
+
+def _keys_named_server(keys, name: str) -> list:
+    """Cache keys belonging to server ``name`` across every session/tab/root."""
+    target = str(name)
+    matches = []
+    for key in list(keys):
+        if isinstance(key, tuple):
+            if len(key) >= 2 and str(key[1]) == target:
+                matches.append(key)
+        elif isinstance(key, str):
+            if key == target or key.rsplit("\x00", 1)[-1] == target:
+                matches.append(key)
+    return matches
 
 
 def _register_mcp_cleanup(sid: str) -> None:
@@ -934,8 +963,8 @@ def call(cfg, target: str, args: dict | None = None) -> str:
 # tokens so one verbose server cannot flood the gather context.
 
 _NAMED_SESSIONS: dict[str, "_Session | _HttpSession"] = {}
-_NAMED_TOOLS: dict[tuple[str, str], list[dict]] = {}
-_NAMED_TOOLS_TIME: dict[tuple[str, str], float] = {}
+_NAMED_TOOLS: dict[tuple[str, str, str], list[dict]] = {}
+_NAMED_TOOLS_TIME: dict[tuple[str, str, str], float] = {}
 _NAMED_LIST_TIMEOUT = 5.0      # seconds per server for a tools/list listing
 
 
@@ -1392,14 +1421,22 @@ def _parse_named_tools(result: dict) -> list[dict]:
 
 def _named_session(name: str, spec: dict, timeout: int, cfg: Any = None):
     """The cached initialised session for one named server (stdio process or
-    HTTP endpoint), restarted when the cached process has exited."""
+    HTTP endpoint), restarted when the cached process has exited or its spec
+    fingerprint/root changed."""
     sid = _sid()
     key = _key(sid, name)
+    fingerprint = _named_spec_fingerprint(spec)
+    root = _spec_key()
     stale = None
     with _SESSIONS_LOCK:
         s = _NAMED_SESSIONS.get(key)
         if s is not None:
-            if isinstance(s, _Session) and s.proc.poll() is not None:
+            dead = isinstance(s, _Session) and s.proc.poll() is not None
+            changed = (
+                getattr(s, "_spec_fingerprint", None) != fingerprint
+                or getattr(s, "_root", None) != root
+            )
+            if dead or changed:
                 stale = _NAMED_SESSIONS.pop(key, None)
             else:
                 # The cached session was built for the 5s listing budget; a tool
@@ -1426,6 +1463,8 @@ def _named_session(name: str, spec: dict, timeout: int, cfg: Any = None):
     # server's OAuth token refresh sees `fetch_allowed_hosts`/the live cfg.
     if cfg is not None:
         s._cfg = cfg
+    s._spec_fingerprint = fingerprint
+    s._root = root
     try:
         s.initialize()
     except Exception:
@@ -1484,8 +1523,16 @@ def _named_tools(cfg, name: str, spec: dict) -> list[dict]:
     """One server's tool listing [{name, description, input_schema}], cached
     per project root for the session; a down or slow server contributes nothing
     and is retried after the same cool-down window as the legacy catalog."""
-    key = _named_cache_key(name)
+    key = _named_cache_key(name, spec)
     with _CATALOG_LOCK:
+        stale_keys = [
+            k for k in _NAMED_TOOLS
+            if isinstance(k, tuple) and len(k) >= 2
+            and k != key and k[0] == key[0] and k[1] == key[1]
+        ]
+        for stale_key in stale_keys:
+            _NAMED_TOOLS.pop(stale_key, None)
+            _NAMED_TOOLS_TIME.pop(stale_key, None)
         cached = _NAMED_TOOLS.get(key)
         if cached is not None:
             if cached or time.time() - _NAMED_TOOLS_TIME.get(key, 0.0) \
@@ -1578,13 +1625,56 @@ def active_tool_cap(cfg) -> int:
 
 
 def forget_server(name: str) -> None:
-    """Drop one named server's cached session and tool listing. Settings edits
-    and deletes call this so the next listing reflects the saved file."""
-    _drop_named_session(name)
-    key = _named_cache_key(name)
+    """Drop one named server's cached sessions and tool listings across ALL
+    sessions/tabs/roots, reaping stale child processes. Settings edits and
+    deletes call this so the next listing reflects the saved file."""
+    to_close: list[Any] = []
+    with _SESSIONS_LOCK:
+        for key in _keys_named_server(_NAMED_SESSIONS, name):
+            session = _NAMED_SESSIONS.pop(key, None)
+            if session is not None:
+                to_close.append(session)
     with _CATALOG_LOCK:
-        _NAMED_TOOLS.pop(key, None)
-        _NAMED_TOOLS_TIME.pop(key, None)
+        for key in _keys_named_server(_NAMED_TOOLS, name):
+            _NAMED_TOOLS.pop(key, None)
+        for key in _keys_named_server(_NAMED_TOOLS_TIME, name):
+            _NAMED_TOOLS_TIME.pop(key, None)
+    for session in to_close:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+def _install_optional_keyring_logout_guard() -> None:
+    """WP-9202: `pdc mcp logout` must not require the optional keyring extra
+    (or a live OS keyring backend) when no OAuth token can be stored (for
+    example on a non-OAuth stdio server). Wrap the default TokenStore delete so
+    a missing keyring means "nothing to delete" while injected test backends
+    still surface their own errors."""
+    try:
+        from . import mcp_oauth, secrets_store
+    except Exception:
+        return
+    store_cls = getattr(mcp_oauth, "TokenStore", None)
+    original = getattr(store_cls, "delete", None)
+    if (store_cls is None or not callable(original)
+            or getattr(store_cls, "_pedacito_optional_keyring_guard", False)):
+        return
+
+    def _delete(self, account: str) -> None:
+        try:
+            return original(self, account)
+        except secrets_store.SecretStoreError:
+            if getattr(self, "_store", None) is not None:
+                raise
+            return
+
+    store_cls.delete = _delete
+    store_cls._pedacito_optional_keyring_guard = True
+
+
+_install_optional_keyring_logout_guard()
 
 
 def probe_named_server(name: str, body: dict,

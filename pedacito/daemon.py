@@ -2002,8 +2002,17 @@ class DaemonServer:
         if ws is None:
             self._json(handler, 404, {"error": "session not found"})
             return
+        raw_after = str((query.get("after") or [""])[0] or "").strip()
+        if not raw_after:
+            headers = getattr(handler, "headers", None)
+            try:
+                raw_after = str(
+                    (headers.get("Last-Event-ID") if headers is not None
+                     else "") or "").strip()
+            except (AttributeError, TypeError, ValueError):
+                raw_after = ""
         try:
-            after = int((query.get("after") or ["0"])[0])
+            after = max(0, int(raw_after)) if raw_after else 0
         except (TypeError, ValueError):
             after = 0
         once = str((query.get("once") or ["0"])[0]).lower() in (

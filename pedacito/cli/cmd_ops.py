@@ -776,12 +776,14 @@ def _cmd_pr_watch(args) -> int:
 
 
 def _cmd_daemon(args) -> int:
-    """`pedacito daemon [start|stop|status|sessions]` (loopback-only)."""
+    """`pedacito daemon [start|stop|restart|status|sessions]` (loopback-only)."""
     from .. import daemon as daemon_mod
 
     action = str(getattr(args, "action", "status") or "status").lower()
     json_out = bool(getattr(args, "json", False))
     state_dir = getattr(args, "state_dir", None)
+    restart_requested = action == "restart"
+    previous_pid = None
     if action == "status":
         status = daemon_mod.daemon_status(state_dir)
         status.pop("token", None)
@@ -856,6 +858,46 @@ def _cmd_daemon(args) -> int:
                   f"{ws.get('root')}{extra}")
         return 0
 
+    if action == "restart":
+        info = daemon_mod.read_daemon_info(state_dir)
+        if info is not None:
+            previous_pid = info.get("pid")
+            code, body = daemon_mod.daemon_request(
+                "POST", "/v1/shutdown", {}, state_dir=state_dir, timeout=3.0)
+            acknowledged = code in (200, 202) and bool(
+                body.get("stopping") or body.get("ok"))
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                if daemon_mod.read_daemon_info(state_dir) is None:
+                    break
+                time.sleep(0.05)
+            stopped = daemon_mod.read_daemon_info(state_dir) is None
+            if not stopped and not acknowledged:
+                if json_out:
+                    print(json.dumps({
+                        "ok": False, "running": True, "restarted": False,
+                        "error": body.get("error") or "daemon did not stop",
+                        "response": body,
+                    }))
+                else:
+                    print(
+                        "daemon restart failed: could not stop the running "
+                        "daemon", file=sys.stderr)
+                return 1
+            if not stopped:
+                # Acknowledged but the process/socket is still present: refuse
+                # to start a second daemon or claim a clean restart.
+                if json_out:
+                    print(json.dumps({
+                        "ok": False, "running": True, "restarted": False,
+                        "error": "daemon did not stop in time",
+                        "response": body,
+                    }))
+                else:
+                    print("daemon restart failed: stop timed out",
+                          file=sys.stderr)
+                return 1
+        action = "start"
     if action != "start":
         print(f"unknown daemon action: {action}", file=sys.stderr)
         return 2
@@ -869,6 +911,11 @@ def _cmd_daemon(args) -> int:
         else:
             print(f"daemon already running at {info.get('url')}")
         return 0
+    restart_prefix = {}
+    if restart_requested:
+        restart_prefix = {"restarted": True}
+        if previous_pid is not None:
+            restart_prefix["previous_pid"] = previous_pid
     port = int(getattr(args, "port", 0) or 0)
     channels_arg = getattr(args, "channels", None)
     cfg = (_light_config(args)
@@ -919,10 +966,13 @@ def _cmd_daemon(args) -> int:
                 info = dict(info)
                 info.pop("token", "")   # the discovery file is the token carrier
                 if json_out:
-                    print(json.dumps({"ok": True, "running": True, **info},
+                    print(json.dumps({"ok": True, "running": True,
+                                      **restart_prefix, **info},
                                      default=str))
                 else:
-                    print(f"daemon started at {info.get('url')} "
+                    verb = ("daemon restarted" if restart_requested
+                            else "daemon started")
+                    print(f"{verb} at {info.get('url')} "
                           f"(pid {info.get('pid')})")
                 return 0
             time.sleep(0.1)
@@ -940,9 +990,12 @@ def _cmd_daemon(args) -> int:
     if json_out:
         payload = dict(info)
         payload.pop("token", None)
+        if restart_requested:
+            payload.update(restart_prefix)
         print(json.dumps(payload, default=str))
     else:
-        print(f"daemon listening at {info['url']} (pid {info['pid']})")
+        verb = "daemon restarted" if restart_requested else "daemon listening"
+        print(f"{verb} at {info['url']} (pid {info['pid']})")
         print("the bearer token is in the discovery file (daemon.json)")
         print("Ctrl-C stops it.")
     try:

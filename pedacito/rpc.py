@@ -927,6 +927,7 @@ class RpcServer:
             "always_allow_block_reason": always_allow_block_reason,
             "service_ports": list(service_ports),
             "service_cli": service_cli,
+            "decision_vocabulary": list(_DECISIONS),
             "timeout_seconds": self._perm_timeout,
         })
         deadline = time.monotonic() + self._perm_timeout

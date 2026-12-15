@@ -100,15 +100,14 @@ def test_compare_frames_is_a_subset_match():
     assert not conformance.compare_frames([1], [1, 2])
 
 
-def test_check_protocol_accepts_older_minors_and_rejects_newer_or_other_major():
-    check_protocol("0.5.2")
-    check_protocol("0.4.0")
-    with pytest.raises(ProtocolMismatchError):
-        check_protocol("0.6.0")
-    with pytest.raises(ProtocolMismatchError):
-        check_protocol("1.0.0")
-    with pytest.raises(ProtocolMismatchError):
-        check_protocol("nonsense")
+def test_check_protocol_accepts_same_major_minors_and_rejects_major_or_malformed():
+    # W043: additive same-major minors are accepted in both directions.
+    for version in ("0.5.2", "0.4.0", "0.6.0"):
+        check_protocol(version)
+    for version in ("1.0.0", "0.5.2-beta", "0.5.foo", "0.5.2.1",
+                    "0x.5", "0.6.0-extra", "v0.5.2", "", "nonsense"):
+        with pytest.raises(ProtocolMismatchError):
+            check_protocol(version)
 
 
 def test_build_argv_is_argv_only_and_targets_pedacito_rpc():

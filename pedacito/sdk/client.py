@@ -18,6 +18,7 @@ import inspect
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -47,40 +48,68 @@ __all__ = [
     "check_protocol",
 ]
 
-#: The SDK targets this protocol generation. The server may be older within
-#: the same major generation (all 0.x methods are additive); a newer minor is
-#: refused because its extra frames could be misread.
+#: The SDK targets this protocol generation. Within the same major version
+#: every additive minor is accepted in both directions (newer servers may add
+#: methods/frames/capabilities that older clients ignore); only a major
+#: generation mismatch or a malformed version string is refused.
 PROTOCOL_VERSION = rpc_mod.PROTOCOL_VERSION
 DEFAULT_TIMEOUT = 300.0
 MAX_LINE = rpc_mod.MAX_LINE
 _STDERR_TAIL = 40
+_VERSION_RE = re.compile(r"^([0-9]+)\.([0-9]+)(?:\.([0-9]+))?$")
 
 
 def _split_version(value: str) -> tuple[int, int]:
-    parts = str(value or "").strip().split(".")
-    try:
-        return int(parts[0]), int(parts[1] if len(parts) > 1 else 0)
-    except (TypeError, ValueError) as exc:
+    text = str(value if value is not None else "").strip()
+    match = _VERSION_RE.match(text)
+    if match is None:
         raise ProtocolMismatchError(
             f"server reported an unparseable protocol version {value!r}"
-        ) from exc
+        )
+    return int(match.group(1)), int(match.group(2))
 
 
 def check_protocol(server_version: str,
                    expected: str = PROTOCOL_VERSION) -> None:
     """Raise :class:`ProtocolMismatchError` unless ``server_version`` is usable.
 
-    Compatibility rule: the major generation must match and the server minor
-    must not be newer than the client's (a newer server may emit frames this
-    client does not know). Older 0.x servers remain accepted because the
-    server keeps every 0.4.0 method and frame unchanged.
+    W043 compatibility rule (identical in the JS SDK): accept older and newer
+    additive minors within the same major generation, and reject a major
+    mismatch or any malformed version string (for example ``0.5.2-beta`` or
+    ``0.5.foo``).
     """
-    s_major, s_minor = _split_version(server_version)
-    e_major, e_minor = _split_version(expected)
-    if s_major != e_major or s_minor > e_minor:
+    s_major, _s_minor = _split_version(server_version)
+    e_major, _e_minor = _split_version(expected)
+    if s_major != e_major:
         raise ProtocolMismatchError(
             f"server speaks protocol {server_version!r}; this SDK speaks "
-            f"{expected!r} (major must match and the server must not be newer)")
+            f"{expected!r} (major version must match)")
+
+
+def _normalise_permission_frame(frame: dict[str, Any]) -> dict[str, Any]:
+    """Default a permission event with no vocabulary to the server's full
+    decision set (including ``allow_session``), matching the JS SDK."""
+    if frame.get("decision_vocabulary"):
+        return frame
+    out = dict(frame)
+    out["decision_vocabulary"] = list(rpc_mod._DECISIONS)
+    return out
+
+
+def _merge_ask_payload(frame: dict[str, Any],
+                       summary: dict[str, Any] | None) -> dict[str, Any]:
+    """Combine the streamed ``kind:"result"`` summary with the terminal
+    ``rpc_response.result``. The streamed engine frame can omit/null fields
+    (notably ``changed``) that only the terminal response carries."""
+    terminal = frame.get("result")
+    base = dict(summary) if isinstance(summary, dict) else {}
+    if isinstance(terminal, dict):
+        if not base:
+            return dict(terminal)
+        for key, value in terminal.items():
+            if value is not None or key not in base or key == "changed":
+                base[key] = value
+    return base
 
 
 def build_argv(
@@ -146,6 +175,7 @@ class PedacitoClient:
         self._next_request = 1
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
+        self._worker_eof = threading.Event()
         self._stderr_tail: deque[str] = deque(maxlen=_STDERR_TAIL)
         self._started = False
         self._closed = False
@@ -179,14 +209,72 @@ class PedacitoClient:
         except OSError:
             return None
 
+    def _worker_alive(self) -> bool:
+        proc = self._proc
+        if not self._started or proc is None:
+            return False
+        if self._worker_eof.is_set():
+            return False
+        return proc.poll() is None
+
+    def _teardown_worker(self) -> None:
+        """Reap the current child and its reader threads without marking the
+        client closed, so a crashed worker can be respawned cleanly."""
+        proc = self._proc
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.terminate()
+                    except (OSError, ValueError):
+                        pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                        except (OSError, ValueError):
+                            pass
+                        try:
+                            proc.wait(timeout=2.0)
+                        except (OSError, ValueError, subprocess.TimeoutExpired):
+                            pass
+            else:
+                try:
+                    proc.wait(timeout=0)
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    pass
+        current = threading.current_thread()
+        for thread in (self._stdout_thread, self._stderr_thread):
+            if (thread is not None and thread.is_alive()
+                    and thread is not current):
+                thread.join(timeout=2.0)
+        self._proc = None
+        self._stdout_thread = None
+        self._stderr_thread = None
+        self._started = False
+        self.hello_result = {}
+        self._queue = queue.Queue()
+
     def start(self) -> dict[str, Any]:
-        """Spawn the server (once) and verify its protocol version."""
+        """Spawn the server (once) and verify its protocol version. A cached
+        worker that died is reaped and replaced instead of returning a stale
+        hello or writing to a broken pipe."""
         if self._closed:
             raise RpcClosedError("this client was closed; create a new one")
         if self._started:
-            return self.hello_result
+            if self._worker_alive():
+                return self.hello_result
+            self._teardown_worker()
         try:
-            self._proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 self._command(),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -201,11 +289,18 @@ class PedacitoClient:
             )
         except (OSError, ValueError) as exc:
             raise RpcClosedError(f"could not start pedacito rpc: {exc}") from exc
+        self._proc = proc
         self._started = True
+        out_queue: "queue.Queue[Any]" = queue.Queue()
+        self._queue = out_queue
+        eof_event = threading.Event()
+        self._worker_eof = eof_event
         self._stdout_thread = threading.Thread(
-            target=self._read_stdout, name="pedacito-sdk-out", daemon=True)
+            target=self._read_stdout, args=(proc, out_queue, eof_event),
+            name="pedacito-sdk-out", daemon=True)
         self._stderr_thread = threading.Thread(
-            target=self._read_stderr, name="pedacito-sdk-err", daemon=True)
+            target=self._read_stderr, args=(proc,),
+            name="pedacito-sdk-err", daemon=True)
         self._stdout_thread.start()
         self._stderr_thread.start()
         atexit.register(self.close)
@@ -224,36 +319,11 @@ class PedacitoClient:
         if self._closed:
             return
         self._closed = True
-        proc = self._proc
-        if proc is None:
-            return
-        try:
-            if proc.stdin is not None:
-                proc.stdin.close()
-        except (OSError, ValueError):
-            pass
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.terminate()
-            except (OSError, ValueError):
-                pass
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                try:
-                    proc.kill()
-                except (OSError, ValueError):
-                    pass
-        for thread in (self._stdout_thread, self._stderr_thread):
-            if thread is not None and thread.is_alive():
-                thread.join(timeout=2.0)
-        self._proc = None
+        self._teardown_worker()
 
     # -- streams -------------------------------------------------------- #
-    def _read_stderr(self) -> None:
-        proc = self._proc
+    def _read_stderr(self, proc: subprocess.Popen[str] | None = None) -> None:
+        proc = proc if proc is not None else self._proc
         if proc is None or proc.stderr is None:
             return
         try:
@@ -264,8 +334,14 @@ class PedacitoClient:
         except (OSError, ValueError):
             pass
 
-    def _read_stdout(self) -> None:
-        proc = self._proc
+    def _read_stdout(
+        self,
+        proc: subprocess.Popen[str] | None = None,
+        out_queue: "queue.Queue[Any] | None" = None,
+        eof_event: threading.Event | None = None,
+    ) -> None:
+        proc = proc if proc is not None else self._proc
+        out_queue = out_queue if out_queue is not None else self._queue
         if proc is None or proc.stdout is None:
             return
         try:
@@ -274,7 +350,7 @@ class PedacitoClient:
                 if not line:
                     break
                 if len(line) > MAX_LINE:
-                    self._queue.put(RpcError(
+                    out_queue.put(RpcError(
                         f"server line exceeds {MAX_LINE} characters"))
                     break
                 text = line.strip()
@@ -292,7 +368,9 @@ class PedacitoClient:
         except (OSError, ValueError):
             pass
         finally:
-            self._queue.put(_EOF)
+            if eof_event is not None:
+                eof_event.set()
+            out_queue.put(_EOF)
 
     def _dispatch_event(self, frame: dict[str, Any]) -> None:
         if self.on_event is not None:
@@ -303,7 +381,8 @@ class PedacitoClient:
         self._queue.put(frame)
 
     def _answer_permission(self, frame: dict[str, Any]) -> None:
-        request = PermissionRequest.from_frame(frame)
+        request = PermissionRequest.from_frame(
+            _normalise_permission_frame(frame))
         decision = "deny"
         if self.on_permission is not None:
             try:
@@ -374,7 +453,7 @@ class PedacitoClient:
     def _request(self, method: str, params: dict[str, Any] | None = None,
                  *, timeout_s: float | None = None) -> tuple[dict[str, Any],
                                                               dict[str, Any] | None]:
-        if not self._started:
+        if not self._started or not self._worker_alive():
             self.start()
         req_id = self._new_id()
         self._write({"id": req_id, "method": method,
@@ -416,7 +495,7 @@ class PedacitoClient:
         frame, summary = self._request("ask", params)
         if not frame.get("ok") and summary is None:
             raise RpcError(str(frame.get("error") or "ask failed"), frame)
-        payload = summary if summary is not None else frame.get("result")
+        payload = _merge_ask_payload(frame, summary)
         return AskResult.from_payload(
             payload if isinstance(payload, dict) else {},
             raw={"response": frame, "result": summary})
@@ -483,6 +562,7 @@ class AsyncPedacitoClient:
         self._id_lock: asyncio.Lock | None = None
         self._next_request = 1
         self._tasks: list[asyncio.Task] = []
+        self._eof_event: asyncio.Event | None = None
         self._stderr_tail: deque[str] = deque(maxlen=_STDERR_TAIL)
         self._started = False
         self._closed = False
@@ -515,13 +595,72 @@ class AsyncPedacitoClient:
         except OSError:
             return None
 
+    def _worker_alive(self) -> bool:
+        proc = self._proc
+        if not self._started or proc is None:
+            return False
+        if proc.returncode is not None:
+            return False
+        if self._eof_event is not None and self._eof_event.is_set():
+            return False
+        return True
+
+    async def _teardown_worker(self) -> None:
+        proc = self._proc
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+            if proc.returncode is None:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    try:
+                        proc.terminate()
+                    except (OSError, ValueError):
+                        pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        try:
+                            proc.kill()
+                        except (OSError, ValueError):
+                            pass
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=1.0)
+                        except (asyncio.TimeoutError, OSError, ValueError):
+                            pass
+            else:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=0.5)
+                except (asyncio.TimeoutError, OSError, ValueError):
+                    pass
+        tasks = list(self._tasks)
+        self._tasks = []
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._proc = None
+        self._queue = None
+        self._write_lock = None
+        self._id_lock = None
+        self._eof_event = None
+        self._started = False
+        self.hello_result = {}
+
     async def start(self) -> dict[str, Any]:
         if self._closed:
             raise RpcClosedError("this client was closed; create a new one")
         if self._started:
-            return self.hello_result
+            if self._worker_alive():
+                return self.hello_result
+            await self._teardown_worker()
         try:
-            self._proc = await asyncio.create_subprocess_exec(
+            proc = await asyncio.create_subprocess_exec(
                 *self._command(),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
@@ -532,15 +671,20 @@ class AsyncPedacitoClient:
             )
         except (OSError, ValueError) as exc:
             raise RpcClosedError(f"could not start pedacito rpc: {exc}") from exc
+        self._proc = proc
         self._started = True
-        self._queue = asyncio.Queue()
+        out_queue: asyncio.Queue[Any] = asyncio.Queue()
+        self._queue = out_queue
         self._write_lock = asyncio.Lock()
         self._id_lock = asyncio.Lock()
+        eof_event = asyncio.Event()
+        self._eof_event = eof_event
         self._tasks = [
-            asyncio.create_task(self._read_stdout(),
-                                name="pedacito-sdk-out"),
-            asyncio.create_task(self._read_stderr(),
-                                name="pedacito-sdk-err"),
+            asyncio.create_task(
+                self._read_stdout(proc, out_queue, eof_event),
+                name="pedacito-sdk-out"),
+            asyncio.create_task(
+                self._read_stderr(proc), name="pedacito-sdk-err"),
         ]
         try:
             hello = await self.hello()
@@ -555,38 +699,12 @@ class AsyncPedacitoClient:
         if self._closed:
             return
         self._closed = True
-        proc = self._proc
-        if proc is None:
-            return
-        try:
-            if proc.stdin is not None:
-                proc.stdin.close()
-        except (OSError, ValueError):
-            pass
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
-        except asyncio.TimeoutError:
-            try:
-                proc.terminate()
-            except (OSError, ValueError):
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
-                try:
-                    proc.kill()
-                except (OSError, ValueError):
-                    pass
-        for task in self._tasks:
-            if not task.done():
-                task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
-        self._tasks = []
-        self._proc = None
+        await self._teardown_worker()
 
-    async def _read_stderr(self) -> None:
-        proc = self._proc
+    async def _read_stderr(
+        self, proc: asyncio.subprocess.Process | None = None,
+    ) -> None:
+        proc = proc if proc is not None else self._proc
         if proc is None or proc.stderr is None:
             return
         while True:
@@ -600,8 +718,14 @@ class AsyncPedacitoClient:
             if text:
                 self._stderr_tail.append(text[:2000])
 
-    async def _read_stdout(self) -> None:
-        proc = self._proc
+    async def _read_stdout(
+        self,
+        proc: asyncio.subprocess.Process | None = None,
+        out_queue: asyncio.Queue[Any] | None = None,
+        eof_event: asyncio.Event | None = None,
+    ) -> None:
+        proc = proc if proc is not None else self._proc
+        out_queue = out_queue if out_queue is not None else self._queue
         if proc is None or proc.stdout is None:
             return
         try:
@@ -610,8 +734,10 @@ class AsyncPedacitoClient:
                 if not line:
                     break
                 if len(line) > MAX_LINE:
-                    self._queue.put_nowait(
-                        RpcError(f"server line exceeds {MAX_LINE} characters"))
+                    if out_queue is not None:
+                        out_queue.put_nowait(
+                            RpcError(
+                                f"server line exceeds {MAX_LINE} characters"))
                     break
                 text = line.decode("utf-8", "replace").strip()
                 if not text:
@@ -624,14 +750,19 @@ class AsyncPedacitoClient:
                     continue
                 if frame.get("kind") == "permission_request":
                     await self._answer_permission(frame)
-                await self._dispatch_event(frame)
+                await self._dispatch_event(frame, out_queue)
         except (OSError, ValueError, asyncio.CancelledError):
             pass
         finally:
-            if self._queue is not None:
-                self._queue.put_nowait(_EOF)
+            if eof_event is not None:
+                eof_event.set()
+            if out_queue is not None:
+                out_queue.put_nowait(_EOF)
 
-    async def _dispatch_event(self, frame: dict[str, Any]) -> None:
+    async def _dispatch_event(
+        self, frame: dict[str, Any],
+        out_queue: asyncio.Queue[Any] | None = None,
+    ) -> None:
         if self.on_event is not None:
             try:
                 result = self.on_event(RpcEvent.from_frame(frame))
@@ -639,11 +770,13 @@ class AsyncPedacitoClient:
                     await result
             except Exception:
                 pass
-        if self._queue is not None:
-            self._queue.put_nowait(frame)
+        target = out_queue if out_queue is not None else self._queue
+        if target is not None:
+            target.put_nowait(frame)
 
     async def _answer_permission(self, frame: dict[str, Any]) -> None:
-        request = PermissionRequest.from_frame(frame)
+        request = PermissionRequest.from_frame(
+            _normalise_permission_frame(frame))
         decision = "deny"
         if self.on_permission is not None:
             try:
@@ -711,7 +844,7 @@ class AsyncPedacitoClient:
         self, method: str, params: dict[str, Any] | None = None,
         *, timeout_s: float | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        if not self._started:
+        if not self._started or not self._worker_alive():
             await self.start()
         req_id = await self._new_id()
         await self._write({"id": req_id, "method": method,
@@ -753,7 +886,7 @@ class AsyncPedacitoClient:
         frame, summary = await self._request("ask", params)
         if not frame.get("ok") and summary is None:
             raise RpcError(str(frame.get("error") or "ask failed"), frame)
-        payload = summary if summary is not None else frame.get("result")
+        payload = _merge_ask_payload(frame, summary)
         return AskResult.from_payload(
             payload if isinstance(payload, dict) else {},
             raw={"response": frame, "result": summary})
@@ -762,7 +895,7 @@ class AsyncPedacitoClient:
         self, task: str, *, apply: bool = False, refine: bool = False,
         plan: bool | None = None,
     ) -> AsyncIterator[RpcEvent]:
-        if not self._started:
+        if not self._started or not self._worker_alive():
             await self.start()
         req_id = await self._new_id()
         params: dict[str, Any] = {

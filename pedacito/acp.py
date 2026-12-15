@@ -916,10 +916,35 @@ class AcpServer:
             self._session(params)                # validate the session id
         elif not (self._active is not None or self._last_session):
             raise AcpError(-32001, "session not found: no active session")
-        frame = self.server.dispatch({
-            "id": f"acp-cancel-{uuid.uuid4().hex[:6]}", "method": "cancel"})
+        requested = str(
+            params.get("requestId") or params.get("request_id")
+            or params.get("turnId") or params.get("turn_id") or "").strip()
+        frame = None
+        active_present = False
+        with self._lock:
+            active = self._active
+            active_present = active is not None
+            # WP-9202: the RPC cancel is global to the one warm server. Only
+            # dispatch it when the active prompt actually belongs to the
+            # requesting ACP session (and optional request/turn id), so a
+            # cancel addressed to an idle sibling session is a no-op rather
+            # than killing another session's run.
+            owns_active = False
+            if active is not None:
+                owns_active = (not sid
+                               or str(sid) == str(active.session_id))
+                if owns_active and requested:
+                    owned = {str(active.jsonrpc_id), str(active.rpc_id)}
+                    owns_active = requested in owned
+            if owns_active:
+                frame = self.server.dispatch({
+                    "id": f"acp-cancel-{uuid.uuid4().hex[:6]}",
+                    "method": "cancel"})
         if not notify:
-            result = (frame or {}).get("result") or {"cancelled": True}
+            if frame is None:
+                result = {"cancelled": False, "active": active_present}
+            else:
+                result = (frame or {}).get("result") or {"cancelled": True}
             self._respond(req_id, result)
 
     # ------------------------------------------------------------------ #

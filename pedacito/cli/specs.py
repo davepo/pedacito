@@ -969,8 +969,8 @@ COMMAND_SPECS = [
     ], "defaults": _defaults()},
     {"name": "daemon", "help": t_("cli.cmd.daemon"), "args": [
         arg(("action",), nargs="?", default="status",
-            choices=("start", "stop", "status", "sessions"),
-            help="start, stop, status (default) or sessions"),
+            choices=("start", "stop", "restart", "status", "sessions"),
+            help="start, stop, restart, status (default) or sessions"),
         arg(("--port",), type=int, default=0,
             help="loopback port (0 = let the OS choose)"),
         arg(("--foreground",), action="store_true",
