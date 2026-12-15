@@ -333,7 +333,7 @@ function scheduleSseReconnect(epoch, sid) {
 function ensureSseHealthCheck(forceOnLost) {
   if (typeof document !== 'undefined' && document.hidden) return;
   const es = RT.es;
-  if (!es || es.readyState === 2 || ((S.connLost || forceOnLost) && es.readyState !== 1)) {
+  if (!es || es.readyState === 2 || forceOnLost || (S.connLost && es.readyState !== 1)) {
     if (es) { try { es.close(); } catch (e) {} RT.es = null; }
     sseReconnectAttempt = 0;
     snapshotRetryAttempt = 0;
@@ -423,7 +423,6 @@ function loadSnapshot() {
       return;
     }
     snapshotRetryAttempt = 0;
-    if (S.connLost) S.connLost = false;
     S.msgs = (snap.messages || []).map((m) => ({ ...m, rev: 0 }));
     S.msgTick++;
     const status = snap.status || {};
@@ -456,6 +455,7 @@ function connect(seq) {
   const sid = S.activeSessionId;
   const url = eventsUrl(seq);
   if (RT.es && RT.es.readyState !== 2 && RT.es._pdcUrl === url) {
+    if (RT.es.readyState === 1 && S.connLost) { S.connLost = false; emit(); }
     return;
   }
   _closeAllSseStreams();

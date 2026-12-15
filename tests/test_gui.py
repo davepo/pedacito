@@ -459,12 +459,15 @@ def test_parse_plan_statuses():
 # --- job control -----------------------------------------------------------------
 
 def test_only_one_job_runs_at_a_time_and_stop_interrupts_it(gui):
+    from pedacito.llm import CancelledError
+
     started = threading.Event()
 
     def spin(job):
         started.set()
-        while True:
-            time.sleep(0.02)
+        while not job.cancel_event.wait(0.02):
+            pass
+        raise CancelledError("stopped")
 
     job = jobs.spawn("task", "spinning", spin)
     assert job is not None and started.wait(5)

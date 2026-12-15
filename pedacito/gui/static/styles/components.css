@@ -446,11 +446,31 @@ body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; 
 /* ------------------------------------------- mobile & narrow viewport (R3-NEW-02, W050) -- */
 @media (max-width: 720px) {
   #mobileTopbarToggle { display: inline-flex; align-items: center; justify-content: center; margin-left: auto; min-height: 28px; padding: 2px 8px; }
-  #topbar[data-tb-expanded="0"] #projectBar,
-  #topbar[data-tb-expanded="0"] #tbRow2,
-  #topbar[data-tb-expanded="0"] #topRight > :not(#settingsBtn):not(#exitBtn) { display: none; }
-  #topbar[data-tb-expanded="0"] #tbRow1 { flex-wrap: nowrap; padding-bottom: 4px; }
-  #topbar[data-tb-expanded="0"] #topRight { flex: 0 0 auto; margin-left: 4px; width: auto; }
+  #topbar[data-tb-expanded="0"] #tbRow1 { flex-wrap: wrap; row-gap: 2px; gap: 4px; padding-bottom: 2px; }
+  #topbar[data-tb-expanded="0"] #tbRow1 button,
+  #topbar[data-tb-expanded="0"] #tbRow1 input,
+  #topbar[data-tb-expanded="0"] #tbRow1 select {
+    height: 28px; min-height: 0; padding-top: 2px; padding-bottom: 2px;
+  }
+  #topbar[data-tb-expanded="0"] #tbRow2 { display: none; }
+  #topbar[data-tb-expanded="0"] #projectBar {
+    display: flex; flex: 1 1 100%; flex-wrap: nowrap; gap: 4px; min-width: 0;
+    max-width: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+  }
+  #topbar[data-tb-expanded="0"] #projectBar::-webkit-scrollbar,
+  #topbar[data-tb-expanded="0"] #topRight::-webkit-scrollbar { display: none; }
+  #topbar[data-tb-expanded="0"] #projectBar > * { flex: none; }
+  #topbar[data-tb-expanded="0"] #projectBar > .menuwrap:has(#projMenuBtn),
+  #topbar[data-tb-expanded="0"] #projMenuBtn { order: -1; }
+  #topbar[data-tb-expanded="0"] #path { flex: 0 0 150px; min-width: 80px; }
+  #topbar[data-tb-expanded="0"] #topRight {
+    display: flex; flex: 1 1 100%; flex-wrap: nowrap; gap: 4px;
+    margin-left: 0; width: 100%; max-width: 100%; min-width: 0;
+    justify-content: flex-start; overflow-x: auto; overflow-y: hidden;
+    scrollbar-width: none;
+  }
+  #topbar[data-tb-expanded="0"] #topRight > * { flex: none; }
+  #topbar[data-tb-expanded="0"] #topRight > :is(#settingsBtn, #themeBtn, #langSwitch, #exitBtn) { order: -1; }
   #topbar[data-tb-expanded="1"] #topRight { flex-wrap: wrap; }
   #chatPanel { min-height: 0; overflow: hidden; }
   #messages { flex: 1 1 0; min-height: 0; }

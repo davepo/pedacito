@@ -1898,53 +1898,20 @@ def scan_models(urls=(), vram_gb=0, budget=20.0) -> dict:
     # (Strata/Avalon) is listed instead of answering 401 and disappearing.
     profile_urls = _scan_profile_urls(flat, existing)
     auth = _endpoint_auth(flat, existing)
-    # Probe candidate roots concurrently with a strict per-URL deadline so one
-    # hanging TCP listener (e.g. localhost:9000) cannot consume the entire
-    # discovery budget and starve healthy local servers.
-    candidate_roots = discovery._candidate_roots(
-        explicit, profile_urls, discovery.DEFAULT_PORTS)
-    dedup_roots: list[str] = []
-    seen_cand: set[str] = set()
-    for root_url in candidate_roots:
-        rkey = discovery.normalize_url(root_url)
-        if rkey and rkey not in seen_cand:
-            seen_cand.add(rkey)
-            dedup_roots.append(root_url)
-
-    per_url_cap = min(2.0, max(0.8, budget * 0.25))
-
-    def _probe_one(cand_url: str):
-        rem = discovery_deadline - time.monotonic()
-        if rem <= 0:
-            return []
-        url_deadline = time.monotonic() + min(per_url_cap, rem)
-        try:
-            return discovery.discover_servers(
-                timeout=min(1.5, per_url_cap),
-                urls=[cand_url],
-                ports=(),
-                deadline=url_deadline,
-                auth=auth,
-            )
-        except Exception:
-            return []
-
-    found = []
-    if dedup_roots:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        with ThreadPoolExecutor(max_workers=min(4, len(dedup_roots))) as pool:
-            futs = [pool.submit(_probe_one, u) for u in dedup_roots]
-            wait_left = max(0.0, discovery_deadline - time.monotonic())
-            try:
-                for fut in as_completed(futs, timeout=wait_left + 0.25):
-                    try:
-                        res = fut.result()
-                        if res:
-                            found.extend(res)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+    # One discovery call keeps the configured profile URLs/auth together so
+    # the GUI scan and the CLI see the same candidate list. Bound each request
+    # tightly against the shared discovery deadline so a hanging TCP listener
+    # (e.g. localhost:9000) cannot consume the whole budget and starve healthy
+    # local servers listed after it.
+    discovery_span = max(0.05, discovery_deadline - time.monotonic())
+    request_timeout = min(1.5, max(0.15, discovery_span / 20.0))
+    found = discovery.discover_servers(
+        timeout=request_timeout,
+        urls=explicit,
+        profile_urls=profile_urls,
+        deadline=discovery_deadline,
+        auth=auth,
+    )
     imported = {(_norm_url(b.get("base_url", flat.get("base_url", ""))),
                  str(b.get("model") or "")) for b in existing.values()}
     taken = set(existing)

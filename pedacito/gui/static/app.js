@@ -214,6 +214,7 @@ PDC.FALLBACK_PROVIDER_CATALOG = [
 // ----------------------------------------------------- modal stack manager ---
 const GENERIC_PERSONA_LABELS = new Set(['ok', 'submit', 'confirm']);
 let modalSeq = 0;
+let pendingAutoSetupModal = false;
 const modalStack = [];
 const MODAL_FOCUSABLE = 'button:not(:disabled),[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex="-1"])';
 
@@ -228,11 +229,12 @@ function _modalFocusables(box) {
 
 function _syncModalChrome() {
   const hasModal = modalStack.length > 0;
+  const blocking = modalStack.some((m) => !m.autoSetup);
   const top = hasModal ? modalStack[modalStack.length - 1] : null;
   const shell = $('shell');
   if (shell) {
-    shell.inert = hasModal;
-    if (hasModal) shell.setAttribute('aria-hidden', 'true');
+    shell.inert = blocking;
+    if (blocking) shell.setAttribute('aria-hidden', 'true');
     else shell.removeAttribute('aria-hidden');
   }
   if (document.body) document.body.classList.toggle('modal-open', hasModal);
@@ -252,7 +254,9 @@ function _onModalKeyDown(e) {
     if (top && !top.opts.locked) {
       e.preventDefault();
       e.stopPropagation();
+      const wasAutoSetup = !!top.autoSetup;
       top.close();
+      if (wasAutoSetup && S && S.howDrawer && S.howDrawer.open) helpClose();
     }
     return;
   }
@@ -283,6 +287,13 @@ PDC.topModal = () => (modalStack.length ? modalStack[modalStack.length - 1] : nu
 
 PDC.modal = (title, body, buttons, opts) => {
   opts = opts || {};
+  const isAutoSetup = pendingAutoSetupModal;
+  pendingAutoSetupModal = false;
+  for (const old of modalStack.slice()) {
+    if (!old.overlay.isConnected || (!isAutoSetup && old.autoSetup)) {
+      try { old.close(); } catch (e) {}
+    }
+  }
   const id = ++modalSeq;
   const prevFocus = document.activeElement;
   const overlay = h('div', { class: 'overlay', 'data-modal-id': String(id) });
@@ -339,7 +350,7 @@ PDC.modal = (title, body, buttons, opts) => {
     if (!opts.locked && top && top.id === id) close();
   });
   if (!modalStack.length) document.addEventListener('keydown', _onModalKeyDown, true);
-  const entry = { id, overlay, box, opts, close, prevFocus };
+  const entry = { id, overlay, box, opts, close, prevFocus, autoSetup: isAutoSetup };
   modalStack.push(entry);
   document.body.appendChild(overlay);
   _syncModalChrome();
@@ -1265,7 +1276,7 @@ function applyStatus(s) {
   }
   if (s.needs_setup && !ssGet('pedacito_setup_shown', '')) {
     ssSet('pedacito_setup_shown', '1');
-    callSettings();
+    callSettings({ _autoSetup: true });
   }
   if (needFullForHash && !RT.catalogRefreshPending) {
     RT.catalogRefreshPending = true;
@@ -1802,7 +1813,7 @@ PDC.popout = (view, title) => {
       return;
     } catch (e) {}
   }
-  window.open('/?view=' + encodeURIComponent(v) + '&popout=1', '_blank', 'noopener');
+  window.open('/?view=' + encodeURIComponent(v) + '&popout=1', '_blank', 'noopener,noreferrer');
 };
 
 
@@ -3266,13 +3277,19 @@ function showSettingsOpenError(err) {
   }
 }
 function callSettings(opts) {
-  if (settingsReady && PDC.openSettings) { PDC.openSettings(opts); return; }
+  const openWith = (o) => {
+    const auto = !!(o && o._autoSetup);
+    const prev = pendingAutoSetupModal;
+    pendingAutoSetupModal = auto;
+    try { PDC.openSettings(o); } finally { pendingAutoSetupModal = prev; }
+  };
+  if (settingsReady && PDC.openSettings) { openWith(opts); return; }
   if (IS_OPAQUE_PREVIEW_SANDBOX) {
     showSettingsOpenError(new Error('Settings are unavailable in this preview sandbox.'));
     return;
   }
   loadSettingsModule().then((loaded) => {
-    if (loaded && PDC.openSettings) { PDC.openSettings(opts); return; }
+    if (loaded && PDC.openSettings) { openWith(opts); return; }
     showSettingsOpenError(loaded
       ? new Error('PDC.openSettings is unavailable.')
       : (settingsLoadError || new Error('Settings module failed to load.')));

@@ -500,7 +500,8 @@ def _project_prune(q, body):
 def _pending_ext_backups(root: Path) -> list[dict]:
     try:
         from pedacito import external_backups
-        return list(external_backups.list_pending_external_writes(root) or [])
+        return [e for e in external_backups.list_external_backups(root)
+                if not e.get("restored")]
     except Exception:
         return []
 
