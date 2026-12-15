@@ -328,6 +328,8 @@ def test_rename_offline_missing_grammar_falls_back_with_no_network(
         raise AssertionError(
             "optional grammar must not be fetched or loaded offline")
 
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
     monkeypatch.setattr(chunker_ts, "_TS_INITIALIZED", True)
     monkeypatch.setattr(chunker_ts, "get_parser", trap)
     monkeypatch.setattr(chunker_ts, "_PACK_GET_PARSER", trap)

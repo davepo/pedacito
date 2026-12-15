@@ -22,11 +22,13 @@ Needs `tree-sitter` + `tree-sitter-language-pack`. If they are not importable,
 from __future__ import annotations
 
 import functools
+import os
 import re
 import threading
 import time
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version as _dist_version
+from urllib.parse import urlparse
 
 from .chunker import (
     Chunk, _attach_lex_and_lineage, _part_signature, _sha, _split_statements,
@@ -260,6 +262,26 @@ def _clear_parsers() -> None:
         parsers.clear()
 
 
+def _offline_grammar_only() -> bool:
+    """Return True when the environment forbids downloading optional grammars."""
+    for key in ("PEDACITO_OFFLINE", "HF_HUB_OFFLINE", "NO_NETWORK"):
+        val = (os.environ.get(key) or "").strip().lower()
+        if val in ("1", "true", "yes", "on"):
+            return True
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+                "ALL_PROXY", "all_proxy"):
+        raw = (os.environ.get(key) or "").strip()
+        if not raw:
+            continue
+        try:
+            parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+            if parsed.hostname in ("127.0.0.1", "localhost", "::1") and parsed.port == 9:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def _get_parser(language: str):
     """Return a thread-local cached tree-sitter Parser for `language`,
     building it once per thread so two threads never share a mutable Parser.
@@ -281,13 +303,13 @@ def _get_parser(language: str):
             # Another thread may have built the parser while we waited.
             p = parsers.get(language)
             if p is None:
-                # Offline/air-gapped guard (R11-NEW-03): the real
-                # tree-sitter-language-pack fetch downloads a remote manifest
-                # from GitHub when a grammar is absent. Only call it for
-                # grammars already downloaded locally; a missing optional
-                # grammar fails fast with no network attempt and callers
-                # degrade to the deterministic fallback chunker/word matcher.
-                if gp is globals().get("_PACK_GET_PARSER"):
+                # Offline/air-gapped guard (R11-NEW-03): when offline mode or
+                # a loopback discard proxy (e.g. http://127.0.0.1:9) is active,
+                # refuse to invoke tree-sitter-language-pack's GitHub fetch for
+                # grammars that are not already downloaded locally. Online runs
+                # (including fresh CI runners) can still fetch missing grammars
+                # on demand and degrade gracefully if the download fails.
+                if gp is globals().get("_PACK_GET_PARSER") and _offline_grammar_only():
                     dl = globals().get("_PACK_DOWNLOADED_LANGUAGES")
                     if dl is not None:
                         try:
