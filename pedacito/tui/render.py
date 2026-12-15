@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-import textwrap
 import threading
 import time
 from pathlib import Path
@@ -12,7 +11,7 @@ from .. import modelcard
 from .. import personas as personas_mod
 from .. import roles as roles_mod
 from .. import servers as servers_mod
-from .common import MAX_PROMPT_ROWS, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _compact_tokens, _fit, _headless_rows, _meter, _truncate_visible, _untrusted_text, _wrap_ansi_text, sr_encode, sr_rows, sr_tag
+from .common import MAX_PROMPT_ROWS, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _compact_tokens, _display_width, _ellipsis_visible, _fit, _headless_rows, _meter, _truncate_visible, _untrusted_text, _wrap_ansi_text, sr_encode, sr_rows, sr_tag
 from .diff import style_unified_diff_line
 
 # Scripted (--headless) rows wrap at --width when one is given, else at this
@@ -20,6 +19,54 @@ from .diff import style_unified_diff_line
 _HEADLESS_WIDTH = 120
 _RENDER_LOCK_INIT = threading.Lock()
 _EMPTY_GIT_STATE = {"branch": "", "dirty": [], "untracked": [], "conflicts": []}
+
+_HINT_PRIORITY_TOKENS = (
+    ("/quit", 100), ("/exit", 100), ("/salir", 100),
+    ("/help", 95), ("/ayuda", 95),
+    ("f3", 90), ("[en|es]", 90), ("[en|es]", 90),
+    ("s+tab", 85), ("shift+tab", 85), ("s/a+enter", 20),
+    ("tab", 70), ("complet", 70), ("vervoll", 70),
+    ("pgup", 40), ("pgdn", 40), ("wheel", 40), ("scroll", 40),
+    ("rueda", 40), ("desplaz", 40), ("molette", 40), ("défiler", 40),
+    ("滚轮", 40), ("rular", 40), ("rolar", 40), ("défilar", 40),
+    ("alt+enter", 30), ("nova linha", 30), ("newline", 30),
+    ("nl", 30), ("改行", 30), ("saut", 30),
+)
+
+
+def _hint_segment_priority(segment: str) -> int:
+    low = str(segment or "").lower()
+    for token, rank in _HINT_PRIORITY_TOKENS:
+        if token in low:
+            return rank
+    if low.startswith(("enter", "entrée", "hágalo", "hagalo", "make it so")):
+        return 80
+    return 60
+
+
+def _responsive_hint_bar(hint: str, width: int) -> str:
+    """Fit the localized key-hint bar by dropping low-priority hints first so
+    F3 / S+Tab / /help / /quit are never silently clipped."""
+    width = max(1, int(width))
+    parts = [p.strip() for p in str(hint or "").split(" | ") if p.strip()]
+    if not parts:
+        return _ellipsis_visible(str(hint or ""), width)
+    selected = list(parts)
+    sep = " | "
+
+    def joined(items):
+        return sep.join(items)
+
+    while selected and _display_width(joined(selected)) > width:
+        # Drop the lowest-priority optional hint, keeping the highest one.
+        drop_i = min(
+            range(len(selected)),
+            key=lambda i: (_hint_segment_priority(selected[i]),
+                           -len(selected[i])))
+        if len(selected) == 1:
+            break
+        selected.pop(drop_i)
+    return _ellipsis_visible(joined(selected), width)
 
 
 class RenderMixin:
@@ -309,7 +356,10 @@ class RenderMixin:
         if width >= 120:
             return (f"{label(self._tt('tui.footer.hw', 'HW:'))} {hw} | "
                     f"{label(self._tt('tui.footer.perf', 'Perf:'))} {perf}")
-        return f"{label(self._tt('tui.footer.hw', 'HW:'))} {hw} {perf}"
+        compact = (f"TTFT {t['ttft_s']:.2f}s \u00b7 "
+                   f"decode {t['decode_tok_per_sec']:.0f} tok/s")
+        return (f"{label(self._tt('tui.footer.hw', 'HW:'))} {hw} \u00b7 "
+                f"{compact}")
 
     # --- header ------------------------------------------------------------
     def _git_state(self) -> dict:
@@ -411,6 +461,50 @@ class RenderMixin:
             return "\u26a0 Recalibrate"
         return "\u2713 Calibrated"
 
+    def _compose_header_line(self, segments: list[dict], width: int) -> str:
+        """Join styled header segments within `width`.
+
+        Flexible segments shrink first with an ellipsis; optional segments are
+        dropped lowest-priority-first; pinned segments (brand/mode badge) stay.
+        """
+        sep = self._style(" \u2502 ", "muted")
+        sep_w = _display_width(sep)
+        segs = [dict(seg) for seg in segments if str(seg.get("text", "")) != ""]
+        width = max(1, int(width))
+
+        def total_width(items):
+            if not items:
+                return 0
+            return sum(_display_width(item["text"]) for item in items) \
+                + sep_w * (len(items) - 1)
+
+        while segs and total_width(segs) > width:
+            excess = total_width(segs) - width
+            flex = [item for item in segs
+                    if item.get("flex") and _display_width(item["text"])
+                    > int(item.get("min_width", 0))]
+            if flex:
+                item = min(flex, key=lambda x: (int(x.get("priority", 50)),
+                                                -_display_width(x["text"])))
+                cur_w = _display_width(item["text"])
+                target = max(int(item.get("min_width", 0)),
+                             cur_w - max(1, excess))
+                new_text = _ellipsis_visible(item["text"], target)
+                if _display_width(new_text) >= cur_w:
+                    target = max(1, cur_w - 1)
+                    new_text = _ellipsis_visible(item["text"], target)
+                item["text"] = new_text
+                continue
+            droppable = [item for item in segs if not item.get("fixed")]
+            if not droppable:
+                break
+            victim = min(droppable,
+                         key=lambda x: int(x.get("priority", 50)))
+            segs.remove(victim)
+
+        line = sep.join(item["text"] for item in segs)
+        return _ellipsis_visible(line, width)
+
     def header_lines(self, width: int | None = None) -> list[str]:
         width = width or self._size()[0]
         profile = self.profile
@@ -429,8 +523,7 @@ class RenderMixin:
             routing = "OFF"
         sidebar = "on" if (self.sidebar and width >= 100) else "off"
         project = self.root.name or str(self.root)
-        sep = self._style("\u2502", "muted")
-        brand = self._style(" pdc tui ", "accent", bold=True)
+        brand = self._style(" pdc tui", "accent", bold=True)
         profile_text = self._style(profile, "accent")
         model_text = self._style(model, "text")
         badge_tone = (
@@ -454,41 +547,84 @@ class RenderMixin:
         line2_sidebar = i18n.t("tui.header.sidebar", lang=self.lang)
         lang_label = i18n.t("tui.header.lang", lang=self.lang)
         lang_pill = "[en|ES]" if self.lang == "es" else "[EN|es]"
-        line1 = (f"{brand}{sep} {self._style(project, 'text')} "
-                 f"{sep} {line1_profile}: {profile_text} {sep} {line1_model}: {model_text} "
-                 f"{sep} {badge_text} {sep} "
-                 f"{self._style(mode_label, 'warning' if permission_mode == 'plan' else 'muted', bold=permission_mode == 'plan')}")
-        img_badge = ""
+        project_text = self._style(project, "text")
+        profile_seg = (f"{self._style(line1_profile + ':', 'muted')} "
+                       f"{profile_text}")
+        model_seg = (f"{self._style(line1_model + ':', 'muted')} "
+                     f"{model_text}")
+        mode_seg = self._style(
+            mode_label,
+            "warning" if permission_mode == "plan" else "muted",
+            bold=permission_mode == "plan")
+        line1 = self._compose_header_line([
+            {"id": "brand", "text": brand, "priority": 100, "fixed": True},
+            {"id": "project", "text": project_text, "priority": 35,
+             "flex": True, "min_width": 4},
+            {"id": "profile", "text": profile_seg, "priority": 55,
+             "flex": True,
+             "min_width": max(10, _display_width(line1_profile + ":") + 3)},
+            {"id": "model", "text": model_seg, "priority": 65,
+             "flex": True,
+             "min_width": max(12, _display_width(line1_model + ":") + 4)},
+            {"id": "badge", "text": badge_text, "priority": 40},
+            {"id": "mode", "text": mode_seg, "priority": 100, "fixed": True},
+        ], width)
+
+        line2_parts = [
+            {"id": "auto", "text": (f"{self._style(line2_auto_route + ':', 'muted')} "
+                                    f"{self._style(routing, 'success' if routing.startswith('ON') else 'muted')}"),
+             "priority": 60},
+            {"id": "scout", "text": (f"{self._style(line2_scout + ':', 'muted')} "
+                                     f"{self._style(scout, 'text')}"),
+             "priority": 30},
+            {"id": "git", "text": (f"{self._style('git:', 'muted')} "
+                                   f"{self._style(branch + ('*' if dirty else ''), 'warning' if dirty else 'text')}"),
+             "priority": 80},
+            {"id": "sidebar", "text": (f"{self._style(line2_sidebar + ':', 'muted')} "
+                                       f"{self._style(sidebar, 'text')}"),
+             "priority": 75},
+            {"id": "chat", "text": (f"{self._style('chat:', 'muted')} "
+                                    f"{self._style('[' + str(getattr(self, 'chat_mode', 'auto-route')) + ']', 'accent')}"),
+             "priority": 58},
+            {"id": "lang", "text": (f"{self._style(lang_label + ':', 'muted')} "
+                                    f"{self._style(lang_pill, 'accent')}"),
+             "priority": 70},
+        ]
         if self.pending_images:
             img_label = i18n.t("tui.header.images",
                                lang=self.lang,
                                n=len(self.pending_images))
-            img_badge = f" {sep} {self._style(img_label, 'accent')}"
-        persona_badge = ""
+            line2_parts.append({
+                "id": "images",
+                "text": self._style(img_label, 'accent'),
+                "priority": 85,
+            })
         badge_label = personas_mod.persona_label(
             self.cfg, "badge", "", lang=self.lang)
         if badge_label:
-            persona_badge = f" {sep} {self._style('[' + badge_label + ']', 'accent', bold=True)}"
+            line2_parts.append({
+                "id": "persona",
+                "text": self._style('[' + badge_label + ']', 'accent', bold=True),
+                "priority": 85,
+            })
         lease_badge = self._lease_wait_badge()
         queue_badge = self._queue_badge()
         btw_badge = ""
         if self.btw_unread and not self.btw_open:
             btw_tag = "[btw \u2022]"
-            btw_badge = f" {sep} {self._style(btw_tag, 'accent', bold=True)}"
-        line2 = (f" {self._style(line2_auto_route + ':', 'muted')} "
-                 f"{self._style(routing, 'success' if routing.startswith('ON') else 'muted')} "
-                 f"{sep} {self._style(line2_scout + ':', 'muted')} "
-                 f"{self._style(scout, 'text')} "
-                 f"{sep} {self._style('git:', 'muted')} "
-                 f"{self._style(branch + ('*' if dirty else ''), 'warning' if dirty else 'text')} "
-                 f"{sep} {self._style(line2_sidebar + ':', 'muted')} "
-                 f"{self._style(sidebar, 'text')} "
-                 f"{sep} {self._style('chat:', 'muted')} "
-                 f"{self._style('[' + str(getattr(self, 'chat_mode', 'auto-route')) + ']', 'accent')} "
-                 f"{sep} {self._style(lang_label + ':', 'muted')} "
-                 f"{self._style(lang_pill, 'accent')}"
-                 f"{img_badge}{persona_badge}{lease_badge}{queue_badge}"
-                 f"{btw_badge}")
+            btw_badge = f" {self._style(btw_tag, 'accent', bold=True)}"
+        if lease_badge:
+            line2_parts.append({"id": "lease", "text": lease_badge.strip(),
+                                "priority": 88})
+        if queue_badge:
+            line2_parts.append({"id": "queue", "text": queue_badge.strip(),
+                                "priority": 88})
+        if btw_badge:
+            line2_parts.append({"id": "btw", "text": btw_badge.strip(),
+                                "priority": 88})
+        composed2 = self._compose_header_line(
+            line2_parts, max(1, width - 1))
+        line2 = (" " + composed2) if composed2 else ""
         return [line1, line2]
 
     def _lease_wait_badge(self) -> str:
@@ -732,7 +868,8 @@ class RenderMixin:
                 lines = rendered.splitlines() or [rendered]
                 chunks: list[str] = []
                 for idx_l, raw_ln in enumerate(lines):
-                    wrapped = _wrap_ansi_text("  " + raw_ln, max(1, width))
+                    wrapped = _wrap_ansi_text("  " + raw_ln, max(1, width),
+                                              subsequent_indent="    ")
                     if idx_l == 0:
                         chunks.extend(self._style(w, tone) for w in wrapped)
                     else:
@@ -749,7 +886,8 @@ class RenderMixin:
                     in_fence = not in_fence
                     continue
                 styled = style_unified_diff_line("  " + raw, color=colors_on)
-                chunks.extend(_wrap_ansi_text(styled, w_lim))
+                chunks.extend(_wrap_ansi_text(
+                    styled, w_lim, subsequent_indent="    "))
             return chunks
 
         prefixes = {
@@ -771,23 +909,47 @@ class RenderMixin:
             "receipt": "success", "success": "success",
             "warn": "warning", "error": "danger",
         }
-        prefix = prefixes.get(kind, "  ")
-        styled_prefix = self._style(prefix, tokens.get(kind), bold=True) \
-            if kind in tokens else prefix
+        role_prefix = prefixes.get(kind, "  ")
+        gutter = "  "
+        token = tokens.get(kind)
+        styled_role = self._style(role_prefix, token, bold=True) \
+            if token else role_prefix
         whole_line = kind in ("receipt", "success", "warn", "error")
         body = str(text)
-        chunks = []
+        chunks: list[str] = []
         in_diff_fence = False
-        first = True
+        in_code_fence = False
+        role_used = False
         for raw in body.splitlines() or [""]:
             stripped_raw = raw.strip()
-            if stripped_raw.startswith("```diff") or stripped_raw.startswith("```patch"):
-                in_diff_fence = True
+            if stripped_raw.startswith("```"):
+                if in_diff_fence:
+                    in_diff_fence = False
+                    continue
+                if stripped_raw.startswith(("```diff", "```patch")):
+                    in_diff_fence = True
+                    continue
+                # A normal code fence: style the delimiter, never stamp the
+                # role glyph on it (or on the rest of the fenced block).
+                in_code_fence = not in_code_fence
+                styled = self._markdown_inline(raw)
+                chunks.extend(_wrap_ansi_text(
+                    gutter + styled, max(1, width),
+                    subsequent_indent=gutter + "  "))
                 continue
-            if in_diff_fence and stripped_raw.startswith("```"):
-                in_diff_fence = False
+            if in_diff_fence:
+                styled = style_unified_diff_line(
+                    gutter + raw, color=self._colors_on())
+                chunks.extend(_wrap_ansi_text(
+                    styled, max(1, width),
+                    subsequent_indent=gutter + "  "))
                 continue
-            is_inline_diff = in_diff_fence or (
+            if not stripped_raw:
+                # Blank paragraph separators stay blank — no role glyph and
+                # no dangling gutter marker.
+                chunks.append("")
+                continue
+            is_inline_diff = (
                 kind in ("assistant", "system")
                 and (raw.startswith("diff --git ")
                      or raw.startswith("--- a/")
@@ -796,28 +958,38 @@ class RenderMixin:
             )
             if is_inline_diff:
                 styled = style_unified_diff_line(
-                    "  " + raw, color=self._colors_on())
-                chunks.extend(_wrap_ansi_text(styled, max(1, width)))
-                prefix = "  "
-                first = False
+                    gutter + raw, color=self._colors_on())
+                chunks.extend(_wrap_ansi_text(
+                    styled, max(1, width),
+                    subsequent_indent=gutter + "  "))
                 continue
-            # TUI-06: a `» ` chevron is already part of the user text — do not
-            # double it with the role prefix.
-            if kind == "user" and first:
-                raw = raw[2:] if raw.startswith("\u00bb ") else (
-                    raw[1:] if raw.startswith("\u00bb") else raw)
-            start = len(chunks)
-            chunks.extend(_wrap_ansi_text(
-                prefix + self._markdown_inline(raw), max(1, width)))
-            if whole_line:
-                chunks[start:] = [self._style(chunk, tokens.get(kind))
-                                  for chunk in chunks[start:]]
-            elif styled_prefix != prefix and len(chunks) > start:
-                lead = chunks[start]
-                if lead.startswith(prefix):
-                    chunks[start] = styled_prefix + lead[len(prefix):]
-            prefix = "  "
-            first = False
+            # A chevron already carried by user text must not be doubled.
+            if kind == "user" and not role_used:
+                if raw.startswith("\u00bb "):
+                    raw = raw[2:]
+                elif raw.startswith("\u00bb"):
+                    raw = raw[1:]
+            use_role = (not role_used and not in_code_fence)
+            prefix_raw = role_prefix if use_role else gutter
+            if use_role:
+                role_used = True
+            lead = len(raw) - len(raw.lstrip(" "))
+            rest = raw[lead:]
+            marker = re.match(r"(?:[-*+]\s+|\d+[.)]\s+|>\s+)", rest)
+            extra = len(marker.group(0)) if marker else 0
+            cont_indent = gutter + " " * (lead + extra)
+            styled_raw = self._markdown_inline(raw)
+            start_idx = len(chunks)
+            wrapped = _wrap_ansi_text(
+                prefix_raw + styled_raw, max(1, width),
+                subsequent_indent=cont_indent)
+            chunks.extend(wrapped)
+            if whole_line and token:
+                chunks[start_idx:] = [self._style(chunk, token)
+                                      for chunk in chunks[start_idx:]]
+            elif use_role and token and chunks[start_idx].startswith(prefix_raw):
+                chunks[start_idx] = (styled_role
+                                     + chunks[start_idx][len(prefix_raw):])
         return chunks
 
     def _markdown_inline(self, text: str) -> str:
@@ -852,8 +1024,19 @@ class RenderMixin:
         else:
             source = transcript
         rows: list[str] = []
+        prev_kind: str | None = None
         for kind, text in source:
-            rows.extend(self._wrap_transcript_line(kind, text, width))
+            block = self._wrap_transcript_line(kind, text, width)
+            if not block:
+                continue
+            need_sep = bool(rows) and (
+                kind in ("user", "assistant", "banner", "tool_card")
+                or prev_kind in ("user", "assistant", "banner", "tool_card")
+            )
+            if need_sep and rows and rows[-1].strip():
+                rows.append("")
+            rows.extend(block)
+            prev_kind = kind
         # TUI-03: live streaming — delta_content renders into the active
         # assistant entry and delta_reasoning into a collapsible block.
         if (getattr(self, "_live_active", False)
@@ -861,6 +1044,8 @@ class RenderMixin:
                      or getattr(self, "_live_reasoning", ""))):
             reasoning = getattr(self, "_live_reasoning", "")
             content = getattr(self, "_live_content", "")
+            if rows and rows[-1].strip():
+                rows.append("")
             if reasoning:
                 if getattr(self, "_live_reasoning_expanded", False):
                     rows.extend(self._wrap_transcript_line(
@@ -1129,12 +1314,16 @@ class RenderMixin:
         show_diff = bool(self.diff_pane_open) and width >= 100
         show_sidebar = show_sidebar and not show_diff
 
-        header = self.header_lines(width)
-        footer = self.telemetry_lines(width)
+        header = [self._compose_header_line(
+            [{"text": ln, "priority": 100, "fixed": True}], width)
+            for ln in self.header_lines(width)]
+        footer = [_ellipsis_visible(row, width)
+                  for row in self.telemetry_lines(width)]
         hint = personas_mod.persona_label(
             self.cfg, "hint_bar", "", lang=self.lang)
         if not hint:
             hint = i18n.t("tui.hint_bar", lang=self.lang)
+        hint = _responsive_hint_bar(hint, width)
         transcript_heading = i18n.t("tui.transcript", lang=self.lang)
         if self.diff_pane_open and not show_diff:
             transcript_heading += "  [/diff pane needs width >= 100]"
@@ -1363,9 +1552,9 @@ class RenderMixin:
         if getattr(self, "slash_popup_open", False):
             return self._slash_popup_lines(width, max_rows=max_rows)
         if self.btw_open:
-            return self._btw_popup_lines(width)
+            return self._btw_popup_lines(width, max_rows=max_rows)
         if self.how_open:
-            return self._how_popup_lines(width)
+            return self._how_popup_lines(width, max_rows=max_rows)
         return []
 
     def _slash_popup_lines(self, width: int,
@@ -1405,41 +1594,99 @@ class RenderMixin:
         return lines
 
     # --- /btw overlay and live /diff pane -----------------------------------
-    def _btw_popup_lines(self, width: int) -> list[str]:
-        """The ephemeral /btw answer: a header, the question and up to six
-        wrapped answer rows. Nothing here is part of the coding transcript."""
+    def _overlay_markdown_line(self, raw: str) -> str:
+        """Inline Markdown for the ephemeral overlays: strip heading markers,
+        bold/code delimiters even with colour off, and style when colour is on."""
+        text = str(raw or "")
+        heading = False
+        m = re.match(r"^(\s{0,3})#{1,6}\s+(.*)$", text)
+        if m:
+            text = m.group(1) + m.group(2)
+            heading = True
+        text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", text)
+        if self._colors_on():
+            text = re.sub(r"\*\*([^*\n]+)\*\*", "\x1b[1m\\1\x1b[0m", text)
+            text = re.sub(r"`([^`\n]+)`", "\x1b[36m\\1\x1b[0m", text)
+            if heading:
+                text = "\x1b[1m" + text + "\x1b[0m"
+        else:
+            text = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", text)
+            text = re.sub(r"`([^`\n]+)`", r"\1", text)
+            if heading:
+                text = text
+        return text
+
+    def _side_popup_lines(self, width: int, max_rows: int | None,
+                          *, head: str, question: str, answer: str,
+                          scroll_attr: str) -> list[str]:
         cap = max(10, width - 1)
+        limit_rows = 12 if max_rows is None else max(3, int(max_rows))
+        lines = [self._style(_ellipsis_visible(head, cap),
+                             "accent", bold=True)]
+        q_text = _untrusted_text(question)
+        q_line = f"  Q: {q_text}"
+        lines.append(self._style(_ellipsis_visible(q_line, cap), "muted"))
+        ans_text = _untrusted_text(answer)
+        answer_rows: list[str] = []
+        if ans_text:
+            for raw in ans_text.splitlines() or [""]:
+                if not raw.strip():
+                    answer_rows.append("")
+                    continue
+                styled = self._overlay_markdown_line(raw)
+                lead = len(raw) - len(raw.lstrip(" "))
+                rest = raw[lead:]
+                marker = re.match(r"(?:[-*+]\s+|\d+[.)]\s+|>\s+)", rest)
+                extra = len(marker.group(0)) if marker else 0
+                cont = "  " + " " * (lead + extra)
+                answer_rows.extend(_wrap_ansi_text(
+                    "  " + styled, max(10, cap),
+                    subsequent_indent=cont))
+        if not answer_rows and not question and not answer:
+            answer_rows = []
+        available = max(1, limit_rows - len(lines))
+        if len(answer_rows) <= available:
+            lines.extend(answer_rows)
+            return lines[:limit_rows]
+        # Scrollable: reserve the final row for the more/position marker.
+        view = max(1, available - 1)
+        total = len(answer_rows)
+        max_scroll = max(0, total - view)
+        scroll = max(0, min(int(getattr(self, scroll_attr, 0) or 0),
+                            max_scroll))
+        setattr(self, scroll_attr, scroll)
+        lines.extend(answer_rows[scroll:scroll + view])
+        below = total - (scroll + view)
+        if below > 0 and scroll > 0:
+            foot = (f"  \u2191 {scroll} above / \u2193 {below} more below"
+                    " \u00b7 PgUp/PgDn scroll")
+        elif below > 0:
+            foot = (f"  \u2193 {below} more line(s) below"
+                    " \u00b7 PgDn scroll")
+        else:
+            foot = (f"  \u2191 {scroll} more line(s) above"
+                    " \u00b7 PgUp scroll")
+        lines.append(self._style(_ellipsis_visible(foot, cap), "muted"))
+        return lines[:limit_rows]
+
+    def _btw_popup_lines(self, width: int,
+                         max_rows: int | None = None) -> list[str]:
+        """The ephemeral /btw answer: a header, the question and a scrolling
+        wrapped Markdown viewport with a more/position marker."""
         busy = "  thinking..." if self.btw_busy else ""
         head = f"  /btw{busy}  Esc close \u00b7 /btw clear"
-        lines = [self._style(_truncate_visible(head, cap), "accent", bold=True)]
-        question = _untrusted_text(self.btw_question)
-        lines.append(self._style(
-            _truncate_visible(f"  Q: {question}", cap), "muted"))
-        answer = _untrusted_text(self.btw_answer)
-        rows: list[str] = []
-        for para in (answer or "").splitlines() or [""]:
-            rows.extend(textwrap.wrap(para, max(10, cap - 4)) or [""])
-        for row in rows[:6]:
-            lines.append(self._style(
-                _truncate_visible(f"  {row}", cap), "text"))
-        return lines
+        return self._side_popup_lines(
+            width, max_rows, head=head, question=self.btw_question,
+            answer=self.btw_answer, scroll_attr="btw_scroll")
 
-    def _how_popup_lines(self, width: int) -> list[str]:
+    def _how_popup_lines(self, width: int,
+                         max_rows: int | None = None) -> list[str]:
         """The ephemeral /how help answer, never part of the transcript."""
-        cap = max(10, width - 1)
         busy = "  thinking..." if self.how_busy else ""
         head = f"  /how{busy}  Esc close \u00b7 /how clear"
-        lines = [self._style(_truncate_visible(head, cap), "accent", bold=True)]
-        question = _untrusted_text(self.how_question)
-        lines.append(self._style(
-            _truncate_visible(f"  Q: {question}", cap), "muted"))
-        rows: list[str] = []
-        for para in (_untrusted_text(self.how_answer) or "").splitlines() or [""]:
-            rows.extend(textwrap.wrap(para, max(10, cap - 4)) or [""])
-        for row in rows[:8]:
-            lines.append(self._style(
-                _truncate_visible(f"  {row}", cap), "text"))
-        return lines
+        return self._side_popup_lines(
+            width, max_rows, head=head, question=self.how_question,
+            answer=self.how_answer, scroll_attr="how_scroll")
 
     def _diff_pane_rows(self, width: int, height: int) -> list[str]:
         """The live /diff pane for the right split column."""
