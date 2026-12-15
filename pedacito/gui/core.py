@@ -204,6 +204,19 @@ def thinking_status_fields(cfg: Any) -> dict[str, Any]:
     }
 
 
+def _budget_mode_for_cfg(cfg) -> str:
+    """Canonical GUI budget mode: strict vs advisory (or uncapped)."""
+    if cfg is None:
+        return "uncapped"
+    if bool(getattr(cfg, "strict_cost_budget", False)):
+        return "strict"
+    try:
+        cap = float(getattr(cfg, "max_cost", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        cap = 0.0
+    return "advisory" if cap > 0.0 else "uncapped"
+
+
 def cost_state_fields(client) -> dict:
     """Pure in-memory cache-TTL and dollar telemetry for ``/api/state``.
 
@@ -1489,6 +1502,9 @@ class State:
         # after `job_payload` empties so /api/state, the tab badge and the
         # hidden-tab notification still see "failed"/"cancelled"/"success".
         self.last_job_terminal_status = ""
+        # WP-9208-B2: last active run's billing mode + exported receipt path.
+        self.last_budget_mode = ""
+        self.last_receipt_path = ""
         # Active rate-limit countdown metadata (WP-9105 5C): the single source
         # of truth the page hydrates RateLimitCard from on reload/tab switch.
         # None while no hosted call is parked; set by `gui.jobs` when a call
@@ -3068,6 +3084,11 @@ class State:
                 not error and not job.cancelled
                 and job.terminal_status not in ("failed", "blocked", "partial"))
             self.last_job_terminal_status = job.terminal_status
+            job_budget_mode = str(getattr(job, "budget_mode", "") or "")
+            if job_budget_mode:
+                self.last_budget_mode = job_budget_mode
+                self.last_receipt_path = str(
+                    getattr(job, "receipt_path", "") or "")
             self.updated_at = time.time()
             if job.kind in RUN_KINDS:
                 self.phase = "done"    # the panel keeps the finished run's feed
@@ -3135,6 +3156,11 @@ class State:
             self.last_job_done = False
             job.terminal_status = "cancelled"
             self.last_job_terminal_status = job.terminal_status
+            job_budget_mode = str(getattr(job, "budget_mode", "") or "")
+            if job_budget_mode:
+                self.last_budget_mode = job_budget_mode
+                self.last_receipt_path = str(
+                    getattr(job, "receipt_path", "") or "")
             self.updated_at = time.time()
             if job.kind in RUN_KINDS:
                 self.phase = "done"
@@ -5015,6 +5041,7 @@ class State:
             # indexing): the topbar, settings, and image dialog still need global
             # profiles, calibration, and active model instead of empty defaults.
             cfg = self.global_config()
+        status_budget_mode = _budget_mode_for_cfg(cfg)
         extras_key = (str(root) if root else "",
                       (cfg.active_profile or "") if cfg else "",
                       (getattr(cfg, "model", "") or "") if cfg else "")
@@ -5203,6 +5230,10 @@ class State:
                         "reasoning_ms": job.reasoning_elapsed_ms,
                         "tool_timeline": tl_out,
                         "subagents": [dict(x) for x in job.subagents[-16:]],
+                        "budget_mode": str(
+                            getattr(job, "budget_mode", "") or status_budget_mode),
+                        "receipt_path": str(
+                            getattr(job, "receipt_path", "") or ""),
                     }
                 else:
                     job_payload = {
@@ -5223,6 +5254,10 @@ class State:
                         "reasoning_ms": job.reasoning_elapsed_ms,
                         "tool_timeline": [dict(x) for x in job.tool_timeline[-80:]],
                         "subagents": [dict(x) for x in job.subagents[-32:]],
+                        "budget_mode": str(
+                            getattr(job, "budget_mode", "") or status_budget_mode),
+                        "receipt_path": str(
+                            getattr(job, "receipt_path", "") or ""),
                     }
             else:
                 job_payload = None
@@ -5276,6 +5311,10 @@ class State:
                 # notification read these on every /api/state poll (full + lite).
                 "terminal_status": self.last_job_terminal_status,
                 "last_job_done": self.last_job_done,
+                # WP-9208-B2: strict vs advisory budget mode + last receipt.
+                "budget_mode": status_budget_mode,
+                "last_receipt_path": str(
+                    getattr(self, "last_receipt_path", "") or ""),
                 # Live LLM heartbeat ({provider, model, phase, started} while
                 # a request is in flight, else {}): the pulsing indicator.
                 "llm_call": dict(self.llm_call),

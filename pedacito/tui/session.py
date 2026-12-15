@@ -127,6 +127,245 @@ def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
     return session.run()
 
 
+_TUI_BUDGET_REFUSAL_MARKERS = (
+    "strict cost cap",
+    "cost budget exhausted",
+    "cost budget spent",
+    "token budget spent",
+    "strict budget",
+    "budget ceiling",
+    "budget refused",
+    "worst-case bound cannot be reserved",
+    "output token bound",
+)
+
+
+def _tui_budget_active(cfg) -> bool:
+    if bool(getattr(cfg, "strict_cost_budget", False)):
+        return True
+    try:
+        return float(getattr(cfg, "max_cost", 0.0) or 0.0) > 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _tui_is_budget_refusal(text) -> bool:
+    low = str(text or "").lower()
+    return any(marker in low for marker in _TUI_BUDGET_REFUSAL_MARKERS)
+
+
+class _TuiBudgetScope:
+    """Bind a durable ``BillingLedger`` around one TUI worker run + receipt."""
+
+    def __init__(self, session, holder: dict):
+        self.session = session
+        self.holder = holder
+        self.cfg = session.cfg
+        self.root = (Path(session.root).expanduser()
+                     if session.root is not None else None)
+        self.billing = None
+        self.ledger = None
+        self.active = False
+        self.strict = False
+        self.max_cost = 0.0
+        self.mode = "uncapped"
+        self.receipt_path: Path | None = None
+        self.root_task_id = ""
+        self.preflight_error = ""
+        self._ctx = None
+        self._closed = False
+        self._refused = False
+
+    def __enter__(self):
+        from .. import billing
+        self.billing = billing
+        self.strict = bool(getattr(self.cfg, "strict_cost_budget", False))
+        try:
+            self.max_cost = max(
+                0.0, float(getattr(self.cfg, "max_cost", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            self.max_cost = 0.0
+        if self.strict:
+            self.mode = billing.BUDGET_MODE_STRICT
+        elif self.max_cost > 0.0:
+            self.mode = billing.BUDGET_MODE_ADVISORY
+        else:
+            self.mode = "uncapped"
+        self.active = bool(self.strict or self.max_cost > 0.0)
+        if not self.active:
+            return self
+        try:
+            self.ledger = billing.create_task_ledger(
+                None,
+                strict=self.strict,
+                max_cost_usd=self.max_cost,
+                workspace_root=self.root,
+            )
+        except OSError:
+            if self.strict:
+                raise
+            self.ledger = None
+        if self.ledger is not None:
+            self._ctx = billing.use_ledger(self.ledger, self.cfg)
+            self._ctx.__enter__()
+            self.root_task_id = str(
+                getattr(self.ledger, "root_task_id", "") or "")
+            if self.root is not None and self.root_task_id:
+                self.receipt_path = (
+                    self.root / ".pedacito" / "receipts"
+                    / f"{self.root_task_id}.json")
+            self.preflight_error = self._preflight_strict_unknown_pricing()
+        return self
+
+    def _preflight_strict_unknown_pricing(self) -> str:
+        billing = self.billing
+        if not self.strict or self.max_cost > 0.0:
+            return ""
+        try:
+            rates = billing.resolve_rates(
+                self.cfg,
+                wire_model=str(getattr(self.cfg, "model", "") or ""),
+            )
+        except Exception:
+            return ""
+        if (rates.billing_mode == billing.BILLING_METERED_API
+                and rates.price_status == billing.PRICE_STATUS_UNKNOWN):
+            return (
+                f"Strict cost cap: pricing for model '{rates.model}' at "
+                f"{rates.endpoint or 'endpoint'} is unknown, so a worst-case "
+                "bound cannot be reserved. Set explicit price_* fields for "
+                "this model or switch to advisory mode."
+            )
+        return ""
+
+    def guard(self) -> None:
+        if self.preflight_error:
+            self._refused = True
+            raise llm_mod.BudgetExceeded(self.preflight_error)
+
+    def _export(self) -> dict:
+        if self.ledger is None:
+            return {}
+        try:
+            return self.billing.export_receipt(
+                self.ledger, output_path=self.receipt_path)
+        except Exception:
+            return {}
+
+    def _receipt(self) -> dict:
+        if self.ledger is None:
+            return {}
+        try:
+            return self.billing.export_receipt(self.ledger) or {}
+        except Exception:
+            return {}
+
+    def refused_attempts(self) -> int:
+        try:
+            return int((self._receipt().get("totals") or {}).get(
+                "refused_attempts") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _text_from_result(self, result) -> str:
+        if isinstance(result, str):
+            return result
+        if isinstance(result, dict):
+            for key in ("reply", "error", "budget_reason", "summary"):
+                if result.get(key):
+                    return str(result.get(key))
+            return ""
+        if result is not None:
+            for attr in ("reply", "error", "budget_reason", "summary"):
+                value = getattr(result, attr, None)
+                if value:
+                    return str(value)
+        return ""
+
+    def refusal_detail(self, result=None) -> str:
+        text = self._text_from_result(result)
+        if _tui_is_budget_refusal(text):
+            for segment in text.split("\n\n"):
+                seg = segment.strip().strip("[]").strip()
+                if seg and _tui_is_budget_refusal(seg):
+                    return seg[:800]
+            return text.strip()[:800]
+        if self.preflight_error:
+            return self.preflight_error
+        receipt = self._receipt()
+        refused = [e for e in (receipt.get("entries") or [])
+                   if isinstance(e, dict) and e.get("status") == "refused"]
+        if refused:
+            entry = refused[-1]
+            reason = str(entry.get("reason") or "")
+            model = str(entry.get("model") or "")
+            endpoint = str(entry.get("endpoint") or "")
+            if reason == "unknown_pricing":
+                return (
+                    f"Strict cost cap: pricing for model '{model}' at "
+                    f"{endpoint or 'endpoint'} is unknown, so a worst-case "
+                    "bound cannot be reserved. Set explicit price_* fields "
+                    "for this model or switch to advisory mode.")
+            if reason == "unbounded_output":
+                return (
+                    "Strict cost cap: output token bound is unknown or "
+                    "non-positive, so worst-case cost cannot be reserved.")
+            if reason == "cap_exceeded":
+                return (
+                    "Strict cost cap: reserving this call would exceed the "
+                    f"${float(self.max_cost or 0.0):.4f} cap.")
+            if reason == "poisoned":
+                return (
+                    "Strict cost cap poisoned (prior call had unknown pricing "
+                    "or usage); refusing to continue on estimates.")
+        if self.strict:
+            return "Strict cost cap refused the run."
+        return "Cost budget refused the run (advisory estimate)."
+
+    def check_refusal(self, result=None) -> str:
+        if not self.active:
+            return ""
+        if self._refused:
+            return self.refusal_detail(result)
+        text = self._text_from_result(result)
+        if _tui_is_budget_refusal(text) or self.refused_attempts() > 0:
+            self._refused = True
+            return self.refusal_detail(result)
+        return ""
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._closed:
+            return False
+        self._closed = True
+        receipt = self._export()
+        totals = (receipt.get("totals") or {}) if isinstance(receipt, dict) else {}
+        refused = bool(self._refused or int(
+            totals.get("refused_attempts") or 0) > 0)
+        info = {
+            "mode": self.mode,
+            "cap": float(self.max_cost),
+            "strict": bool(self.strict),
+            "receipt_path": (str(self.receipt_path)
+                             if self.receipt_path else ""),
+            "root_task_id": self.root_task_id,
+            "refused": refused,
+            "preflight_error": self.preflight_error,
+            "totals": dict(totals),
+        }
+        self.holder["budget"] = info
+        try:
+            self.session.last_budget = dict(info)
+        except Exception:
+            pass
+        if self._ctx is not None:
+            try:
+                self._ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._ctx = None
+        return False
+
+
 class TuiSession(InputMixin, RenderMixin, CommandsMixin):
     """One split-screen session.
 
@@ -256,6 +495,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # are {"id", "text", "mode", "created_at"} (mode: "task" | "auto").
         self._prompt_queue: list[dict] = []
         self.last_telemetry: dict = {}
+        self.last_budget: dict = {}
         self._event_prompt = 0
         self._event_completion = 0
         self._event_speed = 0.0
@@ -1905,7 +2145,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         ev = self._worker_cancel_events.get(threading.get_ident())
         return bool(ev is not None and ev.is_set())
 
+    def _evict_servers(self) -> None:
+        # WP-9208-B2: budgeted runs must not emit pre-budget server probes;
+        # the ledger-bound model call starts directly.
+        if _tui_budget_active(self.cfg):
+            return
+        return super()._evict_servers()
+
     def _refresh_warmup(self, client) -> None:
+        if _tui_budget_active(self.cfg):
+            return
         check = getattr(client, "check", None)
         warmup = getattr(client, "warmup", None)
         try:
@@ -2009,8 +2258,14 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 self._worker_cancel_events[worker_tid] = run_cancel
             events_mod.begin_run()
             try:
-                with self._run_session_context():
-                    holder["result"] = work()
+                with _TuiBudgetScope(self, holder) as budget:
+                    budget.guard()
+                    with self._run_session_context():
+                        result = work()
+                    detail = budget.check_refusal(result)
+                    if detail:
+                        raise llm_mod.BudgetExceeded(detail)
+                    holder["result"] = result
             except KeyboardInterrupt:
                 holder["cancelled"] = True
                 holder["error"] = KeyboardInterrupt()
@@ -2580,10 +2835,48 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         line = events_mod.run_line(holder.get("telemetry") or {})
         if line:
             self._append(line, "receipt")
+        self._report_budget_telemetry(holder)
         # F-12: ring the terminal attention bell when a run finishes.
         ring = getattr(self, "_ring_bell", None)
         if callable(ring):
             ring()
+
+    def _report_budget_telemetry(self, holder: dict) -> None:
+        """WP-9208-B2: explicit strict-ceiling vs advisory-estimate summary."""
+        info = (holder or {}).get("budget") or {}
+        if not isinstance(info, dict) or not info:
+            return
+        mode = str(info.get("mode") or "")
+        try:
+            cap = float(info.get("cap") or 0.0)
+        except (TypeError, ValueError):
+            cap = 0.0
+        cap_text = f"{cap:g}"
+        if mode == "strict":
+            label_key = "cli.budget.label.strict"
+        elif mode == "advisory":
+            label_key = "cli.budget.label.advisory"
+        else:
+            label_key = "cli.budget.label.uncapped"
+        label = i18n.t(label_key, lang=self.lang, cap=cap_text)
+        if label:
+            self._append(label, "receipt")
+        err = (holder or {}).get("error")
+        refused = (bool(info.get("refused"))
+                   or _tui_is_budget_refusal(str(err or "")))
+        if refused:
+            detail = str(info.get("preflight_error") or err or
+                         "cost budget refused the run")
+            key = ("cli.budget.refusal.strict" if mode == "strict"
+                   else "cli.budget.refusal.advisory")
+            banner = i18n.t(key, lang=self.lang, message=detail)
+            if banner:
+                self._append(banner, "error")
+        receipt = str(info.get("receipt_path") or "")
+        if receipt:
+            self._append(
+                i18n.t("cli.budget.receipt", lang=self.lang, path=receipt),
+                "receipt")
 
     # --- prompt queue (WP-5403) --------------------------------------------
     def _queue_new_id(self) -> str:

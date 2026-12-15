@@ -35,7 +35,7 @@ from .. import session_ctx
 from .. import update as update_mod
 from ..agent import Agent
 from ..config import ConfigError
-from ..llm import CancelledError, LLMClient, LLMError
+from ..llm import BudgetExceeded, CancelledError, LLMClient, LLMError
 from ..llm.errors import RateLimitPausedError
 from .core import (REGISTRY, RUN_KINDS, STATE, Job, apply_thinking_override,
                    args_for, remember_recent, saved_thread_profile,
@@ -56,6 +56,282 @@ _EDIT_BLOCK_RE = re.compile(
 # how to populate it instead of being left on a dead "no index" banner.
 EMPTY_INDEX_MESSAGE = ("Index ready (0 files in workspace — run a Task or Auto "
                        "prompt to create files).")
+
+# WP-9208-B2: strict/advisory cost budget binding + receipt export for GUI runs.
+_BUDGET_REFUSAL_MARKERS = (
+    "strict cost cap",
+    "cost budget exhausted",
+    "cost budget spent",
+    "token budget spent",
+    "strict budget",
+    "budget ceiling",
+    "budget refused",
+    "worst-case bound cannot be reserved",
+    "output token bound",
+)
+
+
+def _budget_settings(cfg) -> tuple[bool, float, str]:
+    from .. import billing
+    strict = bool(getattr(cfg, "strict_cost_budget", False))
+    try:
+        cap = max(0.0, float(getattr(cfg, "max_cost", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        cap = 0.0
+    if strict:
+        mode = billing.BUDGET_MODE_STRICT
+    elif cap > 0.0:
+        mode = billing.BUDGET_MODE_ADVISORY
+    else:
+        mode = "uncapped"
+    return strict, cap, mode
+
+
+def _budget_active(cfg) -> bool:
+    strict, cap, _mode = _budget_settings(cfg)
+    return bool(strict or cap > 0.0)
+
+
+def _is_budget_refusal_text(text) -> bool:
+    low = str(text or "").lower()
+    return any(marker in low for marker in _BUDGET_REFUSAL_MARKERS)
+
+
+class _JobBudgetScope:
+    """Bind a durable ``BillingLedger`` around one GUI run and export its receipt."""
+
+    def __init__(self, job: Job | None, cfg, root=None):
+        self.job = job
+        self.cfg = cfg
+        self.root = Path(root).expanduser() if root is not None else None
+        self.billing = None
+        self.ledger = None
+        self.active = False
+        self.strict = False
+        self.max_cost = 0.0
+        self.mode = "uncapped"
+        self.receipt_path: Path | None = None
+        self.root_task_id = ""
+        self.preflight_error = ""
+        self._ctx = None
+        self._closed = False
+        self._refused = False
+        self._exported = None
+
+    def __enter__(self):
+        from .. import billing
+        self.billing = billing
+        self.strict, self.max_cost, self.mode = _budget_settings(self.cfg)
+        self.active = bool(self.strict or self.max_cost > 0.0)
+        if not self.active:
+            return self
+        try:
+            self.ledger = billing.create_task_ledger(
+                None,
+                strict=self.strict,
+                max_cost_usd=self.max_cost,
+                workspace_root=self.root,
+            )
+        except OSError:
+            if self.strict:
+                raise
+            self.ledger = None
+        if self.ledger is not None:
+            self._ctx = billing.use_ledger(self.ledger, self.cfg)
+            self._ctx.__enter__()
+            self.root_task_id = str(
+                getattr(self.ledger, "root_task_id", "") or "")
+            if self.root is not None and self.root_task_id:
+                self.receipt_path = (
+                    self.root / ".pedacito" / "receipts"
+                    / f"{self.root_task_id}.json")
+            self.preflight_error = self._preflight_strict_unknown_pricing()
+        if self.job is not None:
+            try:
+                self.job._budget_scope = self
+                self.job.budget_mode = self.mode
+                self.job.budget_cap_usd = float(self.max_cost)
+                self.job.receipt_path = (
+                    str(self.receipt_path) if self.receipt_path else "")
+                self.job.budget_root_task_id = self.root_task_id
+            except (AttributeError, TypeError, ValueError):
+                pass
+        return self
+
+    def _preflight_strict_unknown_pricing(self) -> str:
+        billing = self.billing
+        if not self.strict or self.max_cost > 0.0:
+            return ""
+        try:
+            rates = billing.resolve_rates(
+                self.cfg,
+                wire_model=str(getattr(self.cfg, "model", "") or ""),
+            )
+        except Exception:
+            return ""
+        if (rates.billing_mode == billing.BILLING_METERED_API
+                and rates.price_status == billing.PRICE_STATUS_UNKNOWN):
+            return (
+                f"Strict cost cap: pricing for model '{rates.model}' at "
+                f"{rates.endpoint or 'endpoint'} is unknown, so a worst-case "
+                "bound cannot be reserved. Set explicit price_* fields for "
+                "this model or switch to advisory mode."
+            )
+        return ""
+
+    def guard(self) -> None:
+        if self.preflight_error:
+            from ..llm import BudgetExceeded
+            self._refused = True
+            raise BudgetExceeded(self.preflight_error)
+
+    def is_refusal(self, text=None) -> bool:
+        if self._refused:
+            return True
+        return text is not None and _is_budget_refusal_text(text)
+
+    def refusal_banner(self, detail: str) -> str:
+        from .. import i18n
+        lang = str(getattr(self.cfg, "language", "") or "") or None
+        key = ("cli.budget.refusal.strict" if self.mode == "strict"
+               else "cli.budget.refusal.advisory")
+        return i18n.t(key, lang=lang, message=str(detail or ""))
+
+    def export(self) -> dict:
+        if self.ledger is None:
+            return {}
+        try:
+            receipt = self.billing.export_receipt(
+                self.ledger, output_path=self.receipt_path)
+            self._exported = receipt
+            return receipt
+        except Exception as exc:
+            logger.debug("Could not export GUI cost receipt: %s", exc)
+            return {}
+
+    def _receipt(self) -> dict:
+        if self.ledger is None:
+            return {}
+        try:
+            return self.billing.export_receipt(self.ledger) or {}
+        except Exception:
+            return {}
+
+    def refused_attempts(self) -> int:
+        try:
+            return int((self._receipt().get("totals") or {}).get(
+                "refused_attempts") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def refusal_detail(self, result=None) -> str:
+        texts: list[str] = []
+        if isinstance(result, str):
+            texts.append(result)
+        elif result is not None:
+            for attr in ("reply", "error", "budget_reason", "summary"):
+                value = getattr(result, attr, None)
+                if value:
+                    texts.append(str(value))
+        for text in texts:
+            if not _is_budget_refusal_text(text):
+                continue
+            for segment in text.split("\n\n"):
+                seg = segment.strip().strip("[]").strip()
+                if seg and _is_budget_refusal_text(seg):
+                    return seg[:800]
+            return text.strip()[:800]
+        if self.preflight_error:
+            return self.preflight_error
+        receipt = self._receipt()
+        refused = [e for e in (receipt.get("entries") or [])
+                   if isinstance(e, dict) and e.get("status") == "refused"]
+        if refused:
+            entry = refused[-1]
+            reason = str(entry.get("reason") or "")
+            model = str(entry.get("model") or "")
+            endpoint = str(entry.get("endpoint") or "")
+            if reason == "unknown_pricing":
+                return (
+                    f"Strict cost cap: pricing for model '{model}' at "
+                    f"{endpoint or 'endpoint'} is unknown, so a worst-case "
+                    "bound cannot be reserved. Set explicit price_* fields "
+                    "for this model or switch to advisory mode.")
+            if reason == "unbounded_output":
+                return (
+                    "Strict cost cap: output token bound is unknown or "
+                    "non-positive, so worst-case cost cannot be reserved.")
+            if reason == "cap_exceeded":
+                return (
+                    "Strict cost cap: reserving this call would exceed the "
+                    f"${float(self.max_cost or 0.0):.4f} cap.")
+            if reason == "poisoned":
+                return (
+                    "Strict cost cap poisoned (prior call had unknown pricing "
+                    "or usage); refusing to continue on estimates.")
+        if self.strict:
+            return "Strict cost cap refused the run."
+        return "Cost budget refused the run (advisory estimate)."
+
+    def check_refusal(self, result=None) -> str:
+        if not self.active:
+            return ""
+        if self._refused:
+            return self.refusal_detail(result)
+        text_refused = False
+        texts: list[str] = []
+        if isinstance(result, str):
+            texts.append(result)
+        elif result is not None:
+            for attr in ("reply", "error", "budget_reason", "summary"):
+                value = getattr(result, attr, None)
+                if value:
+                    texts.append(str(value))
+        if any(_is_budget_refusal_text(t) for t in texts):
+            text_refused = True
+        if text_refused or self.refused_attempts() > 0:
+            self._refused = True
+            return self.refusal_detail(result)
+        return ""
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._closed:
+            return False
+        self._closed = True
+        try:
+            self.export()
+        finally:
+            if self._ctx is not None:
+                try:
+                    self._ctx.__exit__(None, None, None)
+                except Exception:
+                    pass
+                self._ctx = None
+            if self.job is not None:
+                try:
+                    self.job.receipt_path = (
+                        str(self.receipt_path) if self.receipt_path else "")
+                except (AttributeError, TypeError, ValueError):
+                    pass
+        return False
+
+
+def _job_budget_meta(job: Job | None) -> dict:
+    if job is None:
+        return {}
+    mode = str(getattr(job, "budget_mode", "") or "")
+    cap = getattr(job, "budget_cap_usd", 0.0)
+    receipt = str(getattr(job, "receipt_path", "") or "")
+    if not mode or mode == "uncapped":
+        return {}
+    out: dict = {
+        "budget_mode": mode,
+        "budget_cap_usd": float(cap or 0.0),
+    }
+    if receipt:
+        out["receipt_path"] = receipt
+    return out
+
 
 _PARKED_RATE_LIMITS: dict[str, dict] = {}
 _PARKED_RATE_LIMITS_LOCK = threading.RLock()
@@ -719,10 +995,16 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                         logger.debug("Could not publish rate-limit pause event: %s", exc)
                         pass
             except (ConfigError, LLMError) as e:
-                err = str(e)
+                detail = str(e)
+                scope = getattr(job, "_budget_scope", None)
+                if scope is not None and scope.is_refusal(detail):
+                    err = scope.refusal_banner(detail)
+                else:
+                    err = detail
                 job.terminal_status = "failed"
                 if _owns_state(target_state, job):
-                    target_state.add_message("error", err)
+                    target_state.add_message(
+                        "error", err, **_job_budget_meta(job))
                     record_turn_failure(error=err)
             except SystemExit as e:
                 # index.build signals a fatal condition (e.g. the model cannot
@@ -1432,6 +1714,7 @@ def _job_inline_meta(job: Job | None) -> dict:
         out["tool_timeline"] = tl
     if subs:
         out["subagents"] = subs
+    out.update(_job_budget_meta(job))
     return out
 
 
@@ -2261,6 +2544,10 @@ def _evict_other_servers(cfg) -> None:
     The handshake is a no-op with one server, with `auto_evict_servers` off,
     or when every other server is asleep. It runs in the job's worker thread,
     so a slow unload never blocks the page."""
+    if _budget_active(cfg):
+        # WP-9208-B2: a budgeted/strict run must not make pre-budget server
+        # probes before its own ledger-bound calls; skip eviction handshake.
+        return
     try:
         from .. import servers
         result = servers.evict_other_local_servers(
@@ -4088,7 +4375,9 @@ def run_task(job: Job, opts: dict) -> None:
     if "creative" in opts:
         cfg.creative_mode = bool(opts.get("creative"))
     try:
-        with session(p, job, interactive=True, lock=apply) as feed:
+        with session(p, job, interactive=True, lock=apply) as feed, \
+                _JobBudgetScope(job, cfg, root) as budget:
+            budget.guard()
             # WP-8102: session() installed a per-job client on `p`; use it (not
             # the shared client captured above) so streaming/cancel/stats are
             # this job's alone.
@@ -4096,7 +4385,8 @@ def run_task(job: Job, opts: dict) -> None:
             if opts.get("reindex"):
                 _refresh_index(p)
                 p.agent.index = STATE.idx
-            client.warmup()
+            if not _budget_active(cfg):
+                client.warmup()
             idx = STATE.idx
             want_plan = plan_pref == "always" or (
                 plan_pref == "auto" and plan_mod.should_plan(task, idx, cfg))
@@ -4115,6 +4405,9 @@ def run_task(job: Job, opts: dict) -> None:
                     if images and hasattr(cfg, "_task_images"):
                         delattr(cfg, "_task_images")
                 _note_plan_dir(root, started)
+                detail = budget.check_refusal()
+                if detail:
+                    raise BudgetExceeded(detail)
                 if apply:
                     _refresh_index(p)
                 feed.end_stream()
@@ -4129,6 +4422,9 @@ def run_task(job: Job, opts: dict) -> None:
             tr = loop.run_task(root, cfg, client, p.agent, idx, task,
                                apply=apply, review=reviewing,
                                images=images or None)
+            detail = budget.check_refusal(tr)
+            if detail:
+                raise BudgetExceeded(detail)
             _swap_index(tr.idx)
             if apply:
                 # Pick up anything the run created beyond its edit results
@@ -4270,8 +4566,11 @@ def run_explain(job: Job, opts: dict) -> None:
         priority=leases_mod.LeasePriority.NORMAL,
         cancel_event=job.cancel_event)
     _evict_other_servers(p.cfg)
-    with session(p, job, interactive=False, lock=False) as feed, lease:
-        p.client.warmup()
+    with session(p, job, interactive=False, lock=False) as feed, lease, \
+            _JobBudgetScope(job, p.cfg, p.root) as budget:
+        budget.guard()
+        if not _budget_active(p.cfg):
+            p.client.warmup()
         if p.agent is not None:
             answer = explain_mod.answer(
                 p.agent, question, verbose=True, stream=True,
@@ -4317,6 +4616,9 @@ def run_explain(job: Job, opts: dict) -> None:
             answer = p.client.chat(
                 messages,
                 max_tokens=p.cfg.max_tokens_answer, stream=True)
+        detail = budget.check_refusal(answer)
+        if detail:
+            raise BudgetExceeded(detail)
     text = (answer or "").strip()
     if not text and feed.stream_mid:
         text = STATE.message_text(feed.stream_mid).strip()
@@ -4543,10 +4845,16 @@ def run_auto(job: Job, opts: dict) -> None:
     if images:
         cfg._task_images = list(images)
     try:
-        with session(p, job, interactive=False, lock=apply) as feed:
+        with session(p, job, interactive=False, lock=apply) as feed, \
+                _JobBudgetScope(job, cfg, root) as budget:
+            budget.guard()
             client = p.client      # per-job client installed by session()
-            client.warmup()
+            if not _budget_active(cfg):
+                client.warmup()
             code = cli_mod._cmd_auto(ns, cfg, client, STATE.idx, root)
+            detail = budget.check_refusal()
+            if detail:
+                raise BudgetExceeded(detail)
             feed.end_stream()
     finally:
         if images and hasattr(cfg, "_task_images"):

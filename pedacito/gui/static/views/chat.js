@@ -1057,6 +1057,37 @@ function stripToolProtocolJson(text) {
   return out.replace(/\n{3,}/g, '\n\n').trim();
 }
 
+function budgetModeLabel(mode, cap) {
+  const capText = String(Number(cap || 0));
+  if (mode === 'strict') {
+    return PDC.t('cli.budget.label.strict', { cap: capText },
+      'Budget mode: strict ceiling (hard cap $' + capText + '; reserved before each call)');
+  }
+  if (mode === 'advisory') {
+    return PDC.t('cli.budget.label.advisory', { cap: capText },
+      'Budget mode: advisory estimate (soft cap $' + capText + '; legacy estimate-only \u2014 pass --strict-cost for a hard ceiling)');
+  }
+  return PDC.t('cli.budget.label.uncapped', null,
+    'Budget mode: uncapped (no cost limit configured)');
+}
+
+function BudgetSummary(props) {
+  const m = props.m || {};
+  const s = props.s || {};
+  const mode = String(m.budget_mode || m.stats && m.stats.budget_mode || '').trim();
+  const receipt = String(m.receipt_path || m.stats && m.stats.receipt_path
+    || (mode ? (s.last_receipt_path || '') : '') || '');
+  if (!mode && !receipt) return null;
+  const cap = Number(m.budget_cap_usd != null ? m.budget_cap_usd
+    : (m.stats && m.stats.budget_cap_usd != null ? m.stats.budget_cap_usd : 0));
+  const tone = mode === 'strict' ? 'strict' : (mode === 'advisory' ? 'advisory' : 'uncapped');
+  return html`
+    <div class=${'budget-summary budget-' + tone} data-budget-mode=${mode || 'uncapped'}>
+      ${mode ? html`<span class=${'tag budget-label ' + tone}>${budgetModeLabel(mode, cap)}</span>` : null}
+      ${receipt ? html`<span class="muted small-text budget-receipt">${PDC.t('cli.budget.receipt', { path: receipt }, 'Cost receipt: ' + receipt)}</span>` : null}
+    </div>`;
+}
+
 function AssistantMsg(props) {
   const m = props.m;
   const visibleText = useMemo(() => stripToolProtocolJson(m.text), [m.text, m.rev]);
@@ -1103,6 +1134,7 @@ function AssistantMsg(props) {
           <div class="footer">${m.stats.calls + ' calls \u00B7 ' + PDC.fmtTokens(m.stats.tokens_in) + ' in / ' + PDC.fmtTokens(m.stats.tokens_out) + ' out'
             + (m.stats.cost ? ' \u00B7 $' + Number(m.stats.cost).toFixed(4) : '')
             + (m.stats.seconds ? ' \u00B7 ' + Math.round(m.stats.seconds) + 's' : '')}</div>` : null}
+        <${BudgetSummary} m=${m} s=${s} />
       </div>
     </div>`;
 }
@@ -1163,6 +1195,7 @@ function SystemMsg(props) {
       <span class="grow">${m.text}</span>
       <${MsgCopyButton} text=${m.text} />
     </div>
+    <${BudgetSummary} m=${m} s=${S.status || {}} />
     ${m.kind === 'opened' && m.needs_index && !S.status.has_index ? html`
       <div class="row" style="justify-content:center;margin-top:6px">
         <button class="small primary" disabled=${!!j} onClick=${() => buildIndex(false)}>${PDC.t('gui.menu.quick_index', null, 'Quick index (no summaries)')}</button>
