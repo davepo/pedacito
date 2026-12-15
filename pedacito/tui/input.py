@@ -384,7 +384,7 @@ class InputMixin:
         try:
             import termios
             fd = self.stdin.fileno()
-            termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
         except (AttributeError, ImportError, OSError, ValueError):
             pass
 

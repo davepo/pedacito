@@ -225,7 +225,6 @@ class _PtyHarness:
         return not self._run_thread.is_alive()
 
     def close(self):
-        self._stop.set()
         if self._run_thread.is_alive():
             try:
                 self.session._quit = True
@@ -237,6 +236,7 @@ class _PtyHarness:
             self.session.close()
         except Exception:
             pass
+        self._stop.set()
         self._drain_thread.join(1.0)
         for stream in (self.stdin, self.stdout):
             try:

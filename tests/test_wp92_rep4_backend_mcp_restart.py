@@ -60,19 +60,9 @@ def _post_tab(gui, path: str, sid: str, body: dict):
 
 
 def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    # A zombie child still answers kill(0); treat it as reaped only when it
-    # is not a zombie.
-    try:
-        status = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        if ") Z " in status:
-            return False
-    except OSError:
-        pass
-    return True
+    from pedacito import workspace as workspace_mod
+
+    return workspace_mod._pid_alive(pid)
 
 
 # ---------------------------------------------------------------------------
