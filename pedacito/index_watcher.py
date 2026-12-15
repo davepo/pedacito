@@ -104,12 +104,20 @@ class IndexWatcher:
     """Debounced incremental AST watcher updating an ``Index`` / ``IndexStore``."""
 
     def __init__(self, index: "index_mod.Index", cfg: Any, *,
-                 debounce_ms: int = 500) -> None:
+                 debounce_ms: int = 500,
+                 retry_backoff_s: float = 0.5,
+                 max_retry_backoff_s: float = 30.0) -> None:
         self.index = index
         self.cfg = cfg
         self.debounce_ms = max(0, int(debounce_ms))
+        self._retry_backoff_s = max(0.0, float(retry_backoff_s))
+        self._max_retry_backoff_s = max(self._retry_backoff_s,
+                                        float(max_retry_backoff_s))
         self.patterns = _indexable_patterns(cfg)
         self._before: dict[str, tuple[int, int]] | None = None
+        # rel -> (attempts, next_retry_at, stat_at_failure)
+        self._retry_queue: dict[
+            str, tuple[int, float, tuple[int, int] | None]] = {}
         self._matcher_cache: tuple[tuple, object] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -154,6 +162,28 @@ class IndexWatcher:
                          exc)
             return snap
 
+    def _is_retry_due(self, rel: str, after_stat: tuple[int, int] | None,
+                      now: float) -> bool:
+        entry = self._retry_queue.get(rel)
+        if entry is None:
+            return True
+        _attempts, next_retry_at, last_stat = entry
+        if after_stat != last_stat:
+            return True
+        return now >= next_retry_at
+
+    def _record_retry_failure(self, rel: str,
+                              after_stat: tuple[int, int] | None,
+                              now: float) -> None:
+        prev = self._retry_queue.get(rel)
+        attempts = (prev[0] if prev is not None else 0) + 1
+        if attempts <= 1 or self._retry_backoff_s <= 0.0:
+            delay = 0.0
+        else:
+            delay = min(self._max_retry_backoff_s,
+                        self._retry_backoff_s * (2 ** (attempts - 2)))
+        self._retry_queue[rel] = (attempts, now + delay, after_stat)
+
     def poll_once(self, *, _snapshot=watcher.snapshot,
                   _sleep: Callable[[float], None] = time.sleep,
                   _clock: Callable[[], float] = time.monotonic,
@@ -170,47 +200,81 @@ class IndexWatcher:
         # exclusions) so ignored files are never re-indexed or persisted.
         after = self._filter_ignored(root, after)
         before = self._before
-        self._before = after
         if before is None:
+            self._before = dict(after)
             return WatchBatchResult((), (), (),
                                     (_clock() - t0) * 1000.0)
 
         added, modified, removed = _classify(before, after)
+        active = set(added) | set(modified) | set(removed)
+        for stale_rel in list(self._retry_queue):
+            if stale_rel not in active:
+                self._retry_queue.pop(stale_rel, None)
+
+        now = _clock()
+        due_upserts = [
+            rel for rel in (added + modified)
+            if self._is_retry_due(rel, after.get(rel), now)
+        ]
+        due_removed = tuple(
+            rel for rel in removed
+            if self._is_retry_due(rel, None, now)
+        )
+
         files_set = set(self.index.files)
-        for rel in removed:
+        for rel in due_removed:
             if rel in files_set:
                 self.index.forget(rel)
+
         # WP-8102: track per-file reindex success so a file that failed to
         # re-chunk (locked, unreadable, undecodable) is never upserted into the
         # SQLite store with fresh stat bytes -- its stale chunks would then look
         # current until the next full build.
         reindexed: set[str] = set()
-        for rel in added + modified:
+        failed_reindex: set[str] = set()
+        for rel in due_upserts:
             try:
                 if index_mod._reindex_file_into(self.index, rel, self.cfg):
                     reindexed.add(rel)
+                else:
+                    failed_reindex.add(rel)
             except _WATCH_ERRORS as exc:
                 # A transient read/parse failure leaves the index stale but
                 # must never take down the host process.
                 logger.debug("Could not reindex watched file %s: %s", rel, exc)
+                failed_reindex.add(rel)
                 continue
 
         # Persist the changes incrementally into the SQLite backing store.
-        # WP-9004: the per-file metadata is read under the index lock (a
-        # concurrent mutation must not tear a record); WP-9101: deletes and
-        # upserts are then written as ONE batched transaction instead of N
-        # separate per-file commits.
-        if added or modified or removed:
+        # Only advance _before[rel] after BOTH reindex and _flush_batch succeed.
+        flush_ok = True
+        if reindexed or due_removed:
             try:
                 with self.index._lock:
                     present = set(self.index.files)
                     records = [self.index._record_for(rel)
                                for rel in sorted(reindexed) if rel in present]
                 with _store_factory(root) as store:
-                    _flush_batch(store, removed, records)
+                    _flush_batch(store, due_removed, records)
             except _WATCH_ERRORS as exc:
                 logger.debug("Could not persist watched index changes: %s", exc)
-                pass  # persistence is best-effort; the in-memory Index is updated
+                flush_ok = False
+
+        if flush_ok:
+            for rel in reindexed:
+                self._before[rel] = after[rel]
+                self._retry_queue.pop(rel, None)
+            for rel in due_removed:
+                self._before.pop(rel, None)
+                self._retry_queue.pop(rel, None)
+        else:
+            for rel in reindexed:
+                self._record_retry_failure(rel, after.get(rel), now)
+            for rel in due_removed:
+                self._record_retry_failure(rel, None, now)
+
+        for rel in failed_reindex:
+            self._record_retry_failure(rel, after.get(rel), now)
 
         return WatchBatchResult(added, modified, removed,
                                 (_clock() - t0) * 1000.0)

@@ -274,7 +274,10 @@ class Index:
                  file_summaries: dict[str, str] | None = None,
                  file_hashes: dict[str, str] | None = None,
                  file_stats: dict[str, list] | None = None,
-                 file_imports: dict[str, list[str]] | None = None):
+                 file_imports: dict[str, list[str]] | None = None,
+                 *,
+                 _lazy_store: bool = False,
+                 _file_is_ref: dict[str, bool] | None = None):
         """Build an Index in memory from a flat list of chunks. Prefer
         `build()` or `Index.load()`."""
         # WP-8102: one reentrant lock guards every mutation, derived-cache
@@ -284,7 +287,8 @@ class Index:
         # never the reverse, so it cannot deadlock against the store.
         self._lock = threading.RLock()
         self.root = root
-        self.chunks = chunks
+        self._all_chunks_loaded = not _lazy_store
+        self._chunks: list[Chunk] = list(chunks) if not _lazy_store else []
         self.file_summaries = file_summaries or {}
         # content hash per file at index time: line ranges are only valid
         # against the bytes they were computed from
@@ -307,10 +311,22 @@ class Index:
         # (file::qualname) of units whose summary predates their last edit
         self.stale_summaries: set[str] = set()
         self._by_file: dict[str, list[Chunk]] = defaultdict(list)
-        for c in chunks:
-            self._by_file[c.file].append(c)
-        for v in self._by_file.values():
-            v.sort(key=lambda c: c.start)
+        if not _lazy_store:
+            for c in self._chunks:
+                self._by_file[c.file].append(c)
+            for v in self._by_file.values():
+                v.sort(key=lambda c: c.start)
+            self._known_files: set[str] = {
+                f for f, v in self._by_file.items() if v}
+            self._loaded_files: set[str] = set(self._known_files)
+            self._file_is_ref: dict[str, bool] = {
+                f: all(c.kind == "reference" for c in v)
+                for f, v in self._by_file.items() if v
+            }
+        else:
+            self._file_is_ref = dict(_file_is_ref or {})
+            self._known_files = set(self._file_is_ref.keys())
+            self._loaded_files = set()
         self._files_sorted: "list[str] | None" = None
         self._bm25 = None
         self._graph = None
@@ -325,13 +341,80 @@ class Index:
         self.cancel_event = None
         self._build_symbol_caches()
 
+    @property
+    def chunks(self) -> list[Chunk]:
+        """All indexed chunks, hydrated lazily from SQLite on first access
+        when loaded via ``Index.load``."""
+        with self._lock:
+            if not self._all_chunks_loaded:
+                self._ensure_all_chunks_loaded()
+            return self._chunks
+
+    @chunks.setter
+    def chunks(self, value: list[Chunk]) -> None:
+        with self._lock:
+            self._chunks = list(value)
+            self._all_chunks_loaded = True
+
+    def _ensure_all_chunks_loaded(self) -> None:
+        """Load any not-yet-loaded file chunks from ``.pedacito/index.db``."""
+        if self._all_chunks_loaded:
+            return
+        db_path = self.root / INDEX_DIR / index_store.INDEX_DB_FILE
+        unloaded = self._known_files - self._loaded_files
+        if unloaded and db_path.exists():
+            try:
+                with index_store.IndexStore(self.root, read_only=True) as store:
+                    db_chunks = store.get_all_chunks()
+            except _BEST_EFFORT_ERRORS as exc:
+                logger.debug("Could not lazy-load chunks from %s: %s",
+                             self.root, exc)
+                return
+            by_file: dict[str, list[Chunk]] = defaultdict(list)
+            for c in db_chunks:
+                if c.file in unloaded:
+                    by_file[c.file].append(c)
+            for rel in unloaded:
+                file_chunks = sorted(by_file.get(rel, []),
+                                     key=lambda c: c.start)
+                if file_chunks:
+                    self._by_file[rel] = file_chunks
+                    self._cache_chunks(file_chunks)
+                self._loaded_files.add(rel)
+        self._chunks = [
+            c for rel in sorted(self._by_file) for c in self._by_file[rel]
+        ]
+        self._all_chunks_loaded = True
+
+    def _ensure_file_loaded(self, rel: str) -> None:
+        """Load one file's chunks from ``.pedacito/index.db`` on demand."""
+        if (self._all_chunks_loaded or rel in self._loaded_files
+                or rel not in self._known_files):
+            return
+        db_path = self.root / INDEX_DIR / index_store.INDEX_DB_FILE
+        if not db_path.exists():
+            self._loaded_files.add(rel)
+            return
+        try:
+            with index_store.IndexStore(self.root, read_only=True) as store:
+                file_chunks = store.get_chunks_for_file(rel)
+        except _BEST_EFFORT_ERRORS as exc:
+            logger.debug("Could not lazy-load chunks for %s: %s", rel, exc)
+            return
+        file_chunks.sort(key=lambda c: c.start)
+        if file_chunks:
+            self._by_file[rel] = file_chunks
+            self._cache_chunks(file_chunks)
+        self._loaded_files.add(rel)
+
     # ------------------------------------------------------------- lookups
     def _build_symbol_caches(self) -> None:
         """Lookup dicts that keep find_symbol/callers_of off a linear scan."""
         self._by_qualname: dict[str, list[Chunk]] = {}
         self._by_suffix: dict[str, list[Chunk]] = {}
         self._by_call: dict[str, list[Chunk]] = {}
-        self._cache_chunks(self.chunks)
+        if self._chunks:
+            self._cache_chunks(self._chunks)
 
     def _cache_chunks(self, chunks) -> None:
         for c in chunks:
@@ -374,19 +457,24 @@ class Index:
         is shared: callers must not mutate it."""
         with self._lock:
             if self._files_sorted is None:
-                self._files_sorted = sorted(
-                    f for f, v in self._by_file.items() if v)
+                self._files_sorted = sorted(self._known_files)
             return self._files_sorted
 
     def in_file(self, rel: str) -> list[Chunk]:
         """All chunks belonging to one file, in line order."""
         with self._lock:
+            self._ensure_file_loaded(rel)
             return self._by_file.get(rel, [])
+
+    def chunks_for(self, rel: str) -> list[Chunk]:
+        """Alias of :meth:`in_file`."""
+        return self.in_file(rel)
 
     def top_level(self, rel: str) -> list[Chunk]:
         """A file's top-level definitions (never methods), as named on a file
         card."""
         with self._lock:
+            self._ensure_file_loaded(rel)
             return [c for c in self._by_file.get(rel, [])
                     if c.kind in ("function", "class", "classheader")]
 
@@ -400,16 +488,27 @@ class Index:
             old = self._by_file.pop(rel, [])
             if old:
                 self._uncache_chunks(old)
-                dead = {id(c) for c in old}
-                self.chunks[:] = [c for c in self.chunks if id(c) not in dead]
+                if self._all_chunks_loaded:
+                    dead = {id(c) for c in old}
+                    self._chunks[:] = [c for c in self._chunks
+                                       if id(c) not in dead]
             if self._bm25 is not None:
                 self._bm25.remove_file(rel)
             if new_chunks:
-                self.chunks.extend(new_chunks)
+                if self._all_chunks_loaded:
+                    self._chunks.extend(new_chunks)
                 self._by_file[rel] = sorted(new_chunks, key=lambda c: c.start)
                 self._cache_chunks(new_chunks)
+                self._known_files.add(rel)
+                self._loaded_files.add(rel)
+                self._file_is_ref[rel] = all(
+                    c.kind == "reference" for c in new_chunks)
                 if self._bm25 is not None:
                     self._bm25.add(new_chunks)
+            else:
+                self._known_files.discard(rel)
+                self._loaded_files.add(rel)
+                self._file_is_ref.pop(rel, None)
             if imports is not None:
                 self.file_imports[rel] = imports
             elif not new_chunks:
@@ -475,7 +574,11 @@ class Index:
         """Whether a file was indexed structurally (reference file) rather
         than as parsed code."""
         with self._lock:
-            return all(c.kind == "reference" for c in self._by_file.get(rel, []))
+            if rel in self._file_is_ref:
+                return self._file_is_ref[rel]
+            if rel in self._by_file:
+                return all(c.kind == "reference" for c in self._by_file[rel])
+            return False
 
     @property
     def code_files(self) -> list[str]:
@@ -497,7 +600,7 @@ class Index:
             n = fileio.normalise_rel(name)
             if not n:
                 return None
-            if n in self._by_file and self._by_file[n]:
+            if n in self._known_files:
                 return n
             for f in self.files:
                 if f.endswith("/" + n) or Path(f).name == n:
@@ -508,20 +611,47 @@ class Index:
         """Find chunk(s) matching a symbol name: exact qualname match first,
         then case-insensitive qualname/suffix match, then (for methods of a
         class that was indexed whole) the owning class. Lookups hit the
-        prebuilt dicts from _build_symbol_caches."""
+        prebuilt dicts from _build_symbol_caches, or SQLite when lazy."""
         s = symbol.strip()
+        if not s:
+            return []
         with self._lock:
-            hits = self._by_qualname.get(s)
-            if hits:
-                return list(hits)
-            # suffix map: every dotted suffix of every lower-cased qualname.
-            # Small classes are indexed whole, so a bare method name won't match
-            # a qualname; fall back to the class that declares it.
-            hits = self._by_suffix.get(s.lower())
-            if hits:
-                return list(hits)
-            base = s.split(".")[-1]
-            return [c for c in self.chunks if base in c.members]
+            if self._all_chunks_loaded:
+                hits = self._by_qualname.get(s)
+                if hits:
+                    return list(hits)
+                # suffix map: every dotted suffix of every lower-cased qualname.
+                # Small classes are indexed whole, so a bare method name won't match
+                # a qualname; fall back to the class that declares it.
+                hits = self._by_suffix.get(s.lower())
+                if hits:
+                    return list(hits)
+                base = s.split(".")[-1]
+                return [c for c in self._chunks if base in c.members]
+
+            unloaded = self._known_files - self._loaded_files
+            db_hits: list[Chunk] = []
+            if unloaded and (self.root / INDEX_DIR / index_store.INDEX_DB_FILE).exists():
+                try:
+                    with index_store.IndexStore(self.root, read_only=True) as store:
+                        db_hits = [
+                            c for c in store.find_by_qualname(s)
+                            if c.file in unloaded
+                        ]
+                except _BEST_EFFORT_ERRORS as exc:
+                    logger.debug("SQLite find_symbol failed: %s", exc)
+            mem_hits = (
+                list(self._by_qualname.get(s) or ())
+                or list(self._by_suffix.get(s.lower()) or ())
+            )
+            if not mem_hits and self._loaded_files:
+                base = s.split(".")[-1]
+                mem_hits = [
+                    c for rel in self._loaded_files
+                    for c in self._by_file.get(rel, [])
+                    if base in c.members
+                ]
+            return mem_hits + db_hits
 
     def callers_of(self, symbol: str) -> list[Chunk]:
         """Chunks whose call list contains this symbol's bare name. An
@@ -536,14 +666,60 @@ class Index:
         `d.load()` stays findable); `tools.callers` drops the different-class
         ones after reading the actual call line."""
         s = symbol.strip()
+        if not s:
+            return []
         base = s.split(".")[-1]
         with self._lock:
-            bare = list(self._by_call.get(base, []))
+            if self._all_chunks_loaded:
+                bare = list(self._by_call.get(base, []))
+                if "." not in s:
+                    return bare
+                exact = list(self._by_call.get(s, []))
+                seen = {id(c) for c in exact}
+                return exact + [c for c in bare if id(c) not in seen]
+
+            unloaded = self._known_files - self._loaded_files
+            db_hits: list[Chunk] = []
+            if unloaded and (self.root / INDEX_DIR / index_store.INDEX_DB_FILE).exists():
+                try:
+                    with index_store.IndexStore(self.root, read_only=True) as store:
+                        db_hits = [
+                            c for c in store.find_by_call(s)
+                            if c.file in unloaded
+                        ]
+                except _BEST_EFFORT_ERRORS as exc:
+                    logger.debug("SQLite callers_of failed: %s", exc)
+            bare_mem = list(self._by_call.get(base, []))
             if "." not in s:
-                return bare
-            exact = list(self._by_call.get(s, []))
-            seen = {id(c) for c in exact}
-            return exact + [c for c in bare if id(c) not in seen]
+                return bare_mem + db_hits
+            exact_mem = list(self._by_call.get(s, []))
+            seen_mem = {id(c) for c in exact_mem}
+            mem_hits = exact_mem + [c for c in bare_mem if id(c) not in seen_mem]
+            return mem_hits + db_hits
+
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int = 20,
+        kinds: set[str] | None = None,
+        files: set[str] | None = None,
+    ) -> list[tuple[float, Chunk]]:
+        """Search indexed units via SQLite FTS5 when unmodified and lazy, or
+        via the in-memory BM25 index otherwise."""
+        with self._lock:
+            if (
+                not self._all_chunks_loaded
+                and self.generation == 0
+                and (self.root / INDEX_DIR / index_store.INDEX_DB_FILE).exists()
+            ):
+                try:
+                    with index_store.IndexStore(self.root, read_only=True) as store:
+                        return store.search_fts(
+                            query, limit=limit, kinds=kinds, files=files)
+                except _BEST_EFFORT_ERRORS as exc:
+                    logger.debug("SQLite search_fts failed: %s", exc)
+            return self.bm25.query(query, limit=limit, kinds=kinds, files=files)
 
     # ------------------------------------------------- derived structures
     def imports_of(self, rel: str) -> list[str]:
@@ -973,6 +1149,7 @@ class Index:
 
     def _record_for(self, rel: str) -> dict:
         """One ``IndexStore.upsert_files_batch`` record (call under lock)."""
+        self._ensure_file_loaded(rel)
         st = self.file_stats.get(rel) or [0, 0]
         return {
             "rel": rel,
@@ -988,6 +1165,8 @@ class Index:
     def _store_records(self) -> "list[dict]":
         """One ``IndexStore.upsert_files_batch`` record per indexed file."""
         with self._lock:
+            if not self._all_chunks_loaded:
+                self._ensure_all_chunks_loaded()
             return [self._record_for(rel) for rel in self.files]
 
     def save(self) -> Path:
@@ -1066,7 +1245,7 @@ class Index:
 
     @classmethod
     def _load_store(cls, root: Path) -> "Index | None":
-        """Reconstruct an Index from .pedacito/index.db (lazy source).
+        """Reconstruct an Index from .pedacito/index.db (lazy chunks).
 
         WP-9004 / ARCH-11: the store opens READ-ONLY -- loading the index
         runs no DDL, no FTS backfill and no meta/user_version writes, so a
@@ -1074,17 +1253,19 @@ class Index:
         try:
             with index_store.IndexStore(root, read_only=True) as store:
                 meta = store.get_all_file_meta()
-                chunks = store.get_all_chunks()
         except _BEST_EFFORT_ERRORS as exc:
             logger.debug("Could not load index from %s: %s", root, exc)
             return None
         return cls(
             root,
-            chunks,
+            [],
             {rel: m["summary"] for rel, m in meta.items()},
             {rel: m["hash"] for rel, m in meta.items()},
             {rel: [m["mtime_ns"], m["size"]] for rel, m in meta.items()},
             {rel: list(m["imports"]) for rel, m in meta.items()},
+            _lazy_store=True,
+            _file_is_ref={rel: bool(m.get("is_reference"))
+                          for rel, m in meta.items()},
         )
 
 

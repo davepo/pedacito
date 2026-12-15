@@ -637,10 +637,23 @@ class IndexStore(SQLiteStore):
 
     # -- full-text search -------------------------------------------------
     @staticmethod
-    def _fts5_match(query: str) -> str:
+    def _sanitize_query(query: str) -> str:
+        """Strip embedded NUL bytes and ASCII control characters so SQLite's
+        C API never truncates a query into an unterminated string."""
+        if not query:
+            return ""
+        return "".join(
+            " " if (ord(ch) < 32 or ord(ch) == 127) else ch
+            for ch in query
+        ).strip()
+
+    @classmethod
+    def _fts5_match(cls, query: str) -> str:
         """Quote every whitespace token so operator characters in user input
         can never raise ``OperationalError``."""
-        parts = ['"' + tok.replace('"', '""') + '"' for tok in query.split()]
+        clean = cls._sanitize_query(query)
+        parts = ['"' + tok.replace('"', '""') + '"'
+                 for tok in clean.split() if tok]
         return " ".join(parts)
 
     def _filters(self, kinds: set[str] | None, files: set[str] | None
@@ -664,7 +677,7 @@ class IndexStore(SQLiteStore):
         kinds: set[str] | None = None,
         files: set[str] | None = None,
     ) -> list[tuple[float, Chunk]]:
-        q = (query or "").strip()
+        q = self._sanitize_query(query or "")
         if not q:
             return []
         limit = max(1, int(limit or 20))
@@ -695,13 +708,19 @@ class IndexStore(SQLiteStore):
                      files: set[str] | None) -> list[tuple[float, Chunk]]:
         clause, params = self._filters(kinds, files)
         match = self._fts5_match(q)
+        if not match:
+            return []
         weights = ",".join(str(w) for w in _FTS_WEIGHTS)
         sql = (
             f"SELECT c.*, bm25(chunks_fts, {weights}) AS rank"
             " FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid"
             f" WHERE chunks_fts MATCH ?{clause}"
             " ORDER BY rank ASC, c.id ASC LIMIT ?")
-        rows = self._conn.execute(sql, [match, *params, limit]).fetchall()
+        try:
+            rows = self._conn.execute(sql, [match, *params, limit]).fetchall()
+        except sqlite3.Error as exc:
+            logger.debug("FTS5 search failed safely for query %r: %s", q, exc)
+            return []
         out: list[tuple[float, Chunk]] = []
         for r in rows:
             c = self._chunk_from_row(r)

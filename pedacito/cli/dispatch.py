@@ -1502,6 +1502,7 @@ def _main(argv=None) -> int:
 
         if args.cmd == "files":
             root = _root(args)
+            root_r = root.resolve()
             # `files` is the documented first command; bootstrap the workspace
             # so there is a .pedacitoignore to edit.
             workspace.ensure(root, cfg.manage_gitignore, cfg.create_ignore_file)
@@ -1511,19 +1512,68 @@ def _main(argv=None) -> int:
                 exts |= set(REFERENCE_EXTS)
             exts |= {e if e.startswith(".") else "." + e for e in cfg.extra_extensions}
             chosen = {f.resolve() for f in select(args.paths, root, m, exts)}
+            idx = index_mod.Index.load(root)
+            indexed_files = (
+                {rel for rel in idx.files if (root / rel).is_file()}
+                if idx is not None else None
+            )
+            seen_resolved: set[Path] = set()
             code = ref = skip = 0
             pruned: dict[str, int] = {}
             for p in args.paths:
                 pp = Path(p)
                 for f in sorted(pp.rglob("*")) if pp.is_dir() else [pp]:
+                    try:
+                        rel_raw = f.relative_to(root).as_posix()
+                    except ValueError:
+                        rel_raw = f.name
+                    if f.is_symlink():
+                        skip += 1
+                        try:
+                            resolved = f.resolve()
+                            exists = resolved.exists()
+                        except OSError:
+                            exists = False
+                            resolved = None
+                        if not exists or resolved is None:
+                            print(f"  skip  {rel_raw}   [broken symlink]",
+                                  file=sys.stderr)
+                            continue
+                        try:
+                            target_rel = resolved.relative_to(root_r).as_posix()
+                        except ValueError:
+                            print(f"  skip  {rel_raw}   [symlink outside root]",
+                                  file=sys.stderr)
+                            continue
+                        print(f"  skip  {rel_raw}   [symlink -> {target_rel}]",
+                              file=sys.stderr)
+                        continue
                     if not f.is_file():
                         continue
                     try:
-                        rel = f.resolve().relative_to(root).as_posix()
+                        resolved = f.resolve()
+                    except OSError:
+                        continue
+                    try:
+                        rel = f.relative_to(root).as_posix()
                     except ValueError:
-                        rel = f.name
-                    if f.resolve() in chosen:
-                        kind = "code " if f.suffix.lower() in CODE_EXTS else "ref  "
+                        try:
+                            rel = resolved.relative_to(root_r).as_posix()
+                        except ValueError:
+                            rel = f.name
+                    if resolved in chosen:
+                        if resolved in seen_resolved:
+                            continue
+                        seen_resolved.add(resolved)
+                        if indexed_files is not None and rel not in indexed_files:
+                            skip += 1
+                            print(f"  skip  {rel}   [not in index]",
+                                  file=sys.stderr)
+                            continue
+                        is_ref = (idx.is_reference(rel)
+                                  if indexed_files is not None and idx is not None
+                                  else f.suffix.lower() not in CODE_EXTS)
+                        kind = "ref  " if is_ref else "code "
                         code, ref = code + (kind == "code "), ref + (kind == "ref  ")
                         print(f"  {kind} {rel}")
                         continue
