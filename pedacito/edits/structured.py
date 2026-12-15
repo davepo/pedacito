@@ -267,13 +267,20 @@ def _covered(a: int, b: int, read: list[tuple[int, int]]) -> bool:
     return any(s <= a and b <= t for s, t in _merge_spans(read))
 
 
-def _lookup_read(read_spans, key: str):
+def _lookup_read(read_spans, key: str, *, case_sensitive: bool = True):
     """The read ledger for `key`, or None when no ledger was supplied, or []
     when the file was never read."""
     if read_spans is None:
         return None
     if key in read_spans:
         return list(read_spans[key])
+    if not case_sensitive:
+        key_low = key.lower()
+        for k, v in read_spans.items():
+            kl = k.lower()
+            if kl == key_low or kl.endswith("/" + key_low) or key_low.endswith("/" + kl):
+                return list(v)
+        return []
     for k, v in read_spans.items():
         if k.endswith("/" + key) or key.endswith("/" + k):
             return list(v)
@@ -444,24 +451,31 @@ def materialize_structured_edits(root, intents: list[StructuredIntent],
         # No partial application: a malformed edit rejects the whole reply.
         return _empty_materialization(errors)
 
-    intent_keys = {(fileio.path_key(i.file), i.symbol) for i in intents}
-
     try:
         root_resolved = Path(root).resolve()
     except OSError as exc:
         errors.append(f"project root could not be resolved: {exc}")
         return _empty_materialization(errors)
 
+    case_sensitive = fileio.is_path_case_sensitive(root_resolved)
+    intent_keys = {
+        (fileio.path_key(i.file, case_sensitive=case_sensitive), i.symbol)
+        for i in intents
+    }
+
     allowed = None
     if allowed_files is not None:
-        allowed = {fileio.path_key(p) for p in allowed_files}
+        allowed = {
+            fileio.path_key(p, case_sensitive=case_sensitive)
+            for p in allowed_files
+        }
 
     ordered: list[str] = []
     by_file: dict[str, list[StructuredEdit]] = {}
     rel_of: dict[str, str] = {}
     for e in edits:
         rel = fileio.normalise_rel(e.file)
-        key = fileio.path_key(rel)
+        key = fileio.path_key(rel, case_sensitive=case_sensitive)
         if key not in by_file:
             by_file[key] = []
             ordered.append(key)
@@ -552,7 +566,7 @@ def materialize_structured_edits(root, intents: list[StructuredIntent],
             errors.append(f"{rel}: {conflict_refusal}")
             continue
 
-        read = _lookup_read(read_spans, key)
+        read = _lookup_read(read_spans, key, case_sensitive=case_sensitive)
 
         exists = path.is_file()
         if exists:

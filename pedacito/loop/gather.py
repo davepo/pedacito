@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
 import time
+from pathlib import Path
 
 from .. import autopsy as autopsy_mod
 from .. import events as events_mod
@@ -1188,6 +1190,250 @@ def scoped_rules(agent, rel: str) -> str:
         out.append(f"\n[project rule from {src} -- applies to this "
                    f"file; a hint, verify against source]\n{text}")
     return "".join(out)
+
+def _stage_review_or_dry_run_mutation(agent, action: str,
+                                        stepjson: dict) -> str | None:
+    """Guard mutating gather tools in Diff Review and dry-run modes.
+
+    In Diff Review mode (`cfg._review_mode`), `write`/`append` NEVER mutate
+    disk directly: they validate and stage a `Result` into
+    `cfg._review_staged_edits` so Reject leaves disk untouched and Accept
+    applies the diff once without duplication (R1-NEW-01, R4-NEW-04).
+
+    In dry-run mode (`cfg._dry_run_mode`), mutating tools never touch disk and
+    external writes return an honest `NOT WRITTEN` preview (R5-NEW-03).
+    """
+    review_mode = bool(getattr(agent.cfg, "_review_mode", False))
+    dry_run_mode = bool(getattr(agent.cfg, "_dry_run_mode", False))
+    if not (review_mode or dry_run_mode):
+        return None
+    if action not in ("write", "append", "move", "delete", "undo",
+                      "rename", "rename_symbol", "codemod"):
+        return None
+    if action not in ("write", "append"):
+        mode_label = "Diff Review" if review_mode else "dry-run"
+        return (f"ERROR: `{action}` cannot modify disk directly in "
+                f"{mode_label} mode. Emit search/replace (or DELETE_FILE) "
+                "edit blocks in your final reply instead.")
+
+    if not getattr(agent.cfg, "allow_write", False):
+        from ..tools import execution as _exec_mod
+        target_desc = str(stepjson.get("file") or "").strip()
+        err = _exec_mod._broker_approve_capability(
+            agent.cfg, agent.index, action,
+            setting_key="allow_write",
+            disabled_msg=(
+                f"ERROR: `{action}` is disabled (config allow_write = false). "
+                "Answer the task with search/replace edit blocks instead -- "
+                "`read` the lines you want to change, then emit them in your "
+                "final reply."),
+            detail=target_desc or action,
+        )
+        if err:
+            return err
+
+    raw_file = str(stepjson.get("file") or "").strip()
+    if not raw_file:
+        return f"ERROR: {action} needs a `file` path."
+    raw_content = stepjson.get("content", "")
+    if not isinstance(raw_content, str):
+        return (f"ERROR: {action} needs `content` to be a string of file "
+                f"text, not {type(raw_content).__name__}.")
+
+    from ..tools import write as _write_mod
+    from ..tools._common import _root_rel
+    from ..edits._common import Result, _unified_diff
+    from ..edits.guards import (
+        forbidden_target_refusal,
+        merge_conflict_refusal,
+        negative_file_scope,
+    )
+    from ..edits.validate_targets import fragment_refusal
+
+    root = Path(agent.index.root).resolve()
+    staged_map = getattr(agent.cfg, "_review_staged_edits", None)
+    if review_mode and not isinstance(staged_map, dict):
+        staged_map = {}
+        agent.cfg._review_staged_edits = staged_map
+
+    is_ext = False
+    if tools_mod._is_external_write_candidate(raw_file):
+        try:
+            security.resolve_safe_path(root, raw_file)
+        except security.SecurityError:
+            is_ext = True
+
+    if is_ext:
+        key = fileio.path_key(raw_file, root=root)
+        prev = staged_map.get(key) if isinstance(staged_map, dict) else None
+        if review_mode and prev is not None and action == "append":
+            new_part = raw_content.replace("\r\n", "\n").replace("\r", "\n")
+            base = prev.after
+            if base and not base.endswith("\n"):
+                base += "\n"
+            combined = base + new_part
+            info = _write_mod._external_write_run(
+                agent.index, agent.cfg, raw_file, combined,
+                append=False, verb="write", dry_run=True)
+            if not info.get("ok"):
+                return str(info.get("message")
+                           or f"ERROR: external {action} failed")
+            before_text = prev.before
+            after_text = str(info.get("after") or combined)
+            sha = prev.sha
+            diff = security.scrub(
+                _unified_diff(before_text, after_text,
+                              f"a/{raw_file}", f"b/{raw_file}"))
+        else:
+            info = _write_mod._external_write_run(
+                agent.index, agent.cfg, raw_file, raw_content,
+                append=(action == "append"), verb=action, dry_run=True)
+            if not info.get("ok"):
+                return str(info.get("message")
+                           or f"ERROR: external {action} failed")
+            before_text = str(info.get("before") or "")
+            after_text = str(info.get("after") or "")
+            sha = str(info.get("sha") or "")
+            diff = str(info.get("diff") or "")
+        if not review_mode:
+            return ("NOT WRITTEN (dry-run preview only — external file on "
+                    "disk was NOT modified). The proposed content passed the "
+                    "external-write checks; re-run with --apply to actually "
+                    "write it.")
+        staged_map[key] = Result(
+            True, raw_file,
+            str(info.get("message") or f"staged via {action} (dry run)"),
+            diff, before_text, after_text, sha,
+            whole_file=bool(before_text),
+        )
+        return (f"STAGED for Diff Review (external file {raw_file} NOT "
+                "modified on disk yet). Do NOT repeat this edit in your final "
+                "reply; choose `done` and the staged change will be presented "
+                "for Diff Review approval.")
+
+    rel = _root_rel(agent.index, raw_file)
+    if rel is None:
+        return f"ERROR: refusing to write outside the project root: {raw_file}"
+    content = _write_mod._strip_leading_self_path(rel, raw_content)
+    if not content.strip():
+        if action == "append":
+            return ("ERROR: append needs non-empty `content` (the next lines "
+                    "to add to the end of the file).")
+        return ("ERROR: write needs non-empty `content` (the complete new "
+                "file text). To change part of a file, use search/replace "
+                "edit blocks in your answer instead.")
+    suffix = Path(rel).suffix.lower()
+    if suffix in _write_mod.BINARY_ASSET_EXTS:
+        return (f"ERROR: binary asset protected: cannot overwrite {rel} with "
+                f"text. It is a binary {suffix} asset, which text "
+                "`write`/`append`/`create` cannot produce.")
+    path = (root / rel).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return f"ERROR: refusing to write outside the project root: {raw_file}"
+    if path.is_dir():
+        return f"ERROR: {rel} is a directory, not a file."
+    policy_err = _write_mod._policy_denied(
+        agent.cfg, "write", rel, root=root)
+    if policy_err:
+        return policy_err
+    allowed, sensitive_error = security.check_sensitive_write(
+        root, rel, action=action, policy=getattr(agent.cfg, "policy", None))
+    if not allowed:
+        _write_mod._note_refusal(agent.cfg, rel)
+        return f"ERROR: {sensitive_error}"
+    err = (_write_mod._protected_error(agent.cfg, rel, action)
+           or _write_mod._task_allowlist_error(
+               agent.index, agent.cfg, rel, action))
+    if err:
+        return err
+
+    task_text = str(getattr(agent.cfg, "_task_text", "") or "")
+    deny_paths, forbids_existing, exempt_paths = negative_file_scope(task_text)
+    if deny_paths or forbids_existing:
+        created_keys = set(getattr(agent.cfg, "_task_created_keys", None) or ())
+        refusal = forbidden_target_refusal(
+            root, rel, deny_paths, forbids_existing, created_keys, exempt_paths)
+        if refusal:
+            return f"ERROR: {refusal}"
+    conflict = merge_conflict_refusal(root, rel)
+    if conflict:
+        return f"ERROR: {conflict}"
+
+    existed = path.is_file()
+    original = ""
+    if existed:
+        if fileio.is_git_lfs_pointer(path):
+            return f"ERROR: {fileio.git_lfs_pointer_refusal(rel)}"
+        try:
+            original, _style = fileio.read(path, errors="strict")
+        except UnicodeDecodeError:
+            return (f"ERROR: {rel} is not valid UTF-8. Refusing to rewrite it "
+                    "as UTF-8; edit it with another tool instead.")
+        except OSError as e:
+            return f"ERROR: could not read {rel} before writing: {e}"
+
+    if not review_mode:
+        return (f"NOT WRITTEN (dry-run preview only — {rel} on disk was NOT "
+                "modified). Re-run with --apply or --review to write or stage "
+                "changes.")
+
+    key = fileio.path_key(rel, root=root)
+    prev = staged_map.get(key)
+    if prev is not None:
+        baseline_before = prev.before
+        baseline_sha = prev.sha
+        cur_text = prev.after
+        cur_existed = bool(prev.sha) or existed
+    else:
+        baseline_before = original if existed else ""
+        baseline_sha = (hashlib.sha256(original.encode("utf-8")).hexdigest()
+                        if existed else "")
+        cur_text = original if existed else ""
+        cur_existed = existed
+
+    new_text = content.replace("\r\n", "\n").replace("\r", "\n")
+    if not new_text.endswith("\n"):
+        new_text += "\n"
+    if action == "append" and cur_existed:
+        base = cur_text
+        if base and not base.endswith("\n"):
+            base += "\n"
+        final = base + new_text
+    else:
+        final = new_text
+
+    max_chars = max(1, _as_step_int(getattr(agent.cfg, "max_write_chars", 200_000),
+                                    200_000))
+    if len(final) > max_chars:
+        return (f"ERROR: the resulting file is {len(final):,} chars, over the "
+                f"{max_chars:,} limit. Write a smaller file, or use edit "
+                "blocks.")
+    if existed and action != "append" and prev is None:
+        refusal = fragment_refusal(rel, original, new_text, task=task_text)
+        if refusal:
+            return refusal
+        if not _write_mod._parse_error(path, original):
+            syntax_err = _write_mod._parse_error(path, final)
+            if syntax_err:
+                return (f"ERROR: refusing to overwrite {rel}: the new content "
+                        f"has {syntax_err} while the file parses now. Fix the "
+                        "syntax, or use targeted search/replace edit blocks; "
+                        "the file was left untouched.")
+
+    diff = _unified_diff(baseline_before, final, f"a/{rel}", f"b/{rel}")
+    staged_map[key] = Result(
+        True, rel, f"staged via {action} (dry run)",
+        diff, baseline_before, final, baseline_sha,
+        whole_file=existed,
+    )
+    n = len(final.splitlines())
+    return (f"STAGED for Diff Review ({action} {rel}, {n} lines): disk was NOT "
+            "modified yet. Do NOT repeat this edit as a search/replace block "
+            "in your final reply; choose `done` and the staged change will be "
+            "presented for Diff Review approval.")
+
 
 def run_gather(agent, task: str, verbose: bool = True,
            on_step=None, base: str | None = None,
@@ -2546,13 +2792,18 @@ def run_gather(agent, task: str, verbose: bool = True,
                     obs = (f"ERROR: `{action}` was blocked by a pre_tool "
                            f"hook: {hk.message}")
                 else:
-                    obs = _svc.dispatch(agent.index, agent.cfg, stepjson,
-                                   client=agent.client)
+                    staged_obs = _stage_review_or_dry_run_mutation(
+                        agent, action, stepjson)
+                    if staged_obs is not None:
+                        obs = staged_obs
+                    else:
+                        obs = _svc.dispatch(agent.index, agent.cfg, stepjson,
+                                       client=agent.client)
                     post = agent._hook("post_run"
                                        if action in ("run", "run_test")
                                        else "post_tool", action=action,
-                                       ok=not obs.startswith("ERROR"))
-                    if post.context and not obs.startswith("ERROR"):
+                                       ok=not obs.startswith(("ERROR", "NOT WRITTEN")))
+                    if post.context and not obs.startswith(("ERROR", "NOT WRITTEN")):
                         obs += f"\n[hook output: {post.context}]"
                 if (action in ("run", "run_test", "screenshot", "browser")
                         and not obs.startswith("ERROR")):
@@ -2584,7 +2835,8 @@ def run_gather(agent, task: str, verbose: bool = True,
                 seen_failures.setdefault(
                     sig, (step, agent.index.generation, agent.fold_count,
                           mutations))
-            if action in _MUTATING:
+            if action in _MUTATING and not obs.startswith((
+                    "ERROR", "NOT WRITTEN", "STAGED for Diff Review")):
                 mutations += 1
         # The cut almost always lands inside 'reasoning'; tell the model
         # so it stops writing essays.
@@ -2687,20 +2939,25 @@ def run_gather(agent, task: str, verbose: bool = True,
             # Exact public signatures are new evidence even though no
             # project file/line range was read.
             step_progress = True
-        # An ERROR is navigation feedback, not source: record it compactly
-        # so the SOURCE section does not look populated without code.
-        if obs.startswith("ERROR"):
+        if obs.startswith("STAGED for Diff Review"):
+            step_progress = True
+        # An ERROR or unwritten dry-run external write is navigation/dry-run
+        # feedback, not source or an applied mutation.
+        if obs.startswith("ERROR") or obs.startswith("NOT WRITTEN"):
+            is_unwritten_dry = obs.startswith("NOT WRITTEN")
             error_streak += 1
             duplicate_reads = 0      # an error is not a read
             arg = (stepjson.get("file") or stepjson.get("pattern")
                    or stepjson.get("symbol") or stepjson.get("command") or "")
             arg = arg if isinstance(arg, str) else str(arg)
-            agent._record_failed_hypothesis(
-                f"{action} {arg}".strip(), obs)
-            item = f"--- {action} {arg} failed: {obs[:160]}"
+            if not is_unwritten_dry:
+                agent._record_failed_hypothesis(
+                    f"{action} {arg}".strip(), obs)
+            item = f"--- {action} {arg} {'not written' if is_unwritten_dry else 'failed'}: {obs[:160]}"
             gathered.append(item)
+            extra_step = {"dry_run": True} if is_unwritten_dry else {}
             agent._emit("step", n=step, action=action, detail=arg[:120],
-                       obs_chars=len(obs), error=True,
+                       obs_chars=len(obs), error=True, **extra_step,
                        **_obs_code_fields(obs))
             messages.append({"role": "assistant", "content": _compact(stepjson)})
             messages.append({"role": "user",
@@ -2820,9 +3077,11 @@ def run_gather(agent, task: str, verbose: bool = True,
             # any scoped-rule note, so the span records the delivered
             # lines, not the requested ones.
             agent._record_evidence(obs, step)
+        step_extra = ({"staged": True, "dry_run": True}
+                      if obs.startswith("STAGED for Diff Review") else {})
         agent._emit("step", n=step, action=action, detail=str(detail)[:120],
                    obs_chars=len(obs), duplicate=duplicate_read,
-                   **_obs_code_fields(obs))
+                   **step_extra, **_obs_code_fields(obs))
         messages.append({"role": "assistant", "content": _compact(stepjson)})
         messages.append({"role": "user",
                          "content": f"RESULT:\n{obs}\n\n{nudge(step + 1)}"})

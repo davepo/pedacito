@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -501,11 +502,169 @@ def normalise_rel(name: str) -> str:
     return p
 
 
-def path_key(name: str) -> str:
-    """Comparison key for a project path: lower-case, forward slashes, and any
-    leading `./` segments removed. (`str.lstrip("./")` strips CHARACTERS, so
-    it turned `.hidden/x` into `hidden/x` and `../x` into `x`.)"""
-    p = normalise_rel(name).lower()
+_CASE_CACHE_LOCK = threading.Lock()
+_CASE_SENSITIVE_CACHE: dict[tuple, bool] = {}
+_CASE_CACHE_MAX = 256
+
+
+def _default_case_sensitive() -> bool:
+    """Platform default when no existing directory can be probed."""
+    return os.name != "nt" and sys.platform != "darwin"
+
+
+def _same_dir_entry(p1: Path, p2: Path, st1, st2) -> bool:
+    if os.name == "nt" or (st1.st_ino == 0 and st2.st_ino == 0):
+        return os.path.samefile(p1, p2)
+    return os.path.samestat(st1, st2)
+
+
+def _probe_dir_case_sensitive(d: Path) -> bool:
+    """Probe `d` using existing directory entries (read-only, zero writes)."""
+    try:
+        with os.scandir(d) as it:
+            checked = 0
+            for entry in it:
+                name = entry.name
+                if not any(("A" <= c <= "Z" or "a" <= c <= "z") for c in name):
+                    continue
+                swapped = name.swapcase()
+                if swapped == name:
+                    continue
+                p1 = d / name
+                p2 = d / swapped
+                try:
+                    st1 = os.lstat(p1)
+                except OSError:
+                    continue
+                try:
+                    st2 = os.lstat(p2)
+                except FileNotFoundError:
+                    return True
+                except OSError:
+                    continue
+                try:
+                    return not _same_dir_entry(p1, p2, st1, st2)
+                except OSError:
+                    pass
+                checked += 1
+                if checked >= 8:
+                    break
+    except OSError:
+        pass
+
+    parent = d.parent
+    if parent != d and any(("A" <= c <= "Z" or "a" <= c <= "z") for c in d.name):
+        swapped = d.name.swapcase()
+        if swapped != d.name:
+            p2 = parent / swapped
+            try:
+                st1 = os.lstat(d)
+            except OSError:
+                return _default_case_sensitive()
+            try:
+                st2 = os.lstat(p2)
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return _default_case_sensitive()
+            try:
+                return not _same_dir_entry(d, p2, st1, st2)
+            except OSError:
+                pass
+    return _default_case_sensitive()
+
+
+def is_path_case_sensitive(path: Path | str | None = None) -> bool:
+    """True when `path`'s filesystem distinguishes case (e.g. Linux ext4,
+    case-sensitive APFS); False on case-insensitive volumes (Windows NTFS,
+    default macOS APFS, FAT/SMB mounts).
+
+    Probes an existing directory entry without creating any files on disk."""
+    if path is None:
+        return _default_case_sensitive()
+    try:
+        p = Path(path)
+    except (TypeError, ValueError):
+        return _default_case_sensitive()
+
+    probe_dir: Path | None = None
+    cur = p
+    for _ in range(32):
+        try:
+            if cur.is_dir():
+                probe_dir = cur
+                break
+        except OSError:
+            pass
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    if probe_dir is None:
+        return _default_case_sensitive()
+
+    try:
+        st = probe_dir.stat()
+        cache_key: tuple = (
+            ("dev_ino", st.st_dev, st.st_ino) if st.st_ino
+            else ("path", os.path.normcase(str(probe_dir)))
+        )
+    except OSError:
+        cache_key = ("path", os.path.normcase(str(probe_dir)))
+
+    with _CASE_CACHE_LOCK:
+        hit = _CASE_SENSITIVE_CACHE.get(cache_key)
+        if hit is not None:
+            return hit
+
+    result = _probe_dir_case_sensitive(probe_dir)
+    with _CASE_CACHE_LOCK:
+        if len(_CASE_SENSITIVE_CACHE) >= _CASE_CACHE_MAX:
+            try:
+                _CASE_SENSITIVE_CACHE.pop(next(iter(_CASE_SENSITIVE_CACHE)))
+            except (StopIteration, KeyError):
+                _CASE_SENSITIVE_CACHE.clear()
+        _CASE_SENSITIVE_CACHE[cache_key] = result
+    return result
+
+
+def path_key(name: str, *, root: Path | str | None = None,
+             case_sensitive: bool | None = None) -> str:
+    """Filesystem-aware comparison key for a project path (W052).
+
+    Normalises backslashes to forward slashes and strips leading `./` segments
+    (without mangling `.hidden/` or `../`). Preserves case on case-sensitive
+    filesystems and case-folds on case-insensitive filesystems."""
+    p = normalise_rel(name)
     while p.startswith("./"):
         p = p[2:]
+    if case_sensitive is None:
+        case_sensitive = is_path_case_sensitive(root)
+    if not case_sensitive:
+        p = p.lower()
     return p
+
+
+def norm_abs_path_key(path: Path | str, *,
+                      case_sensitive: bool | None = None) -> str:
+    """Stable, filesystem-aware identity key for an OS path.
+
+    Resolves the path, strips the Windows ``\\\\?\\`` extended-length prefix,
+    applies ``os.path.normcase``, and folds case when the enclosing directory
+    is on a case-insensitive filesystem (e.g. Windows NTFS or default macOS
+    APFS)."""
+    p = path if hasattr(path, "resolve") else Path(path)
+    try:
+        resolved = str(p.resolve())
+    except OSError:
+        resolved = str(p)
+    if resolved.startswith("\\\\?\\"):
+        resolved = resolved[4:]
+    if case_sensitive is None:
+        try:
+            probe = Path(resolved).parent
+        except (TypeError, ValueError):
+            probe = None
+        case_sensitive = is_path_case_sensitive(probe)
+    normed = os.path.normcase(resolved)
+    return normed if case_sensitive else normed.lower()

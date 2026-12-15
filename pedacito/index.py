@@ -1381,12 +1381,12 @@ def _ts_available_for(suffix: str) -> bool:
 
 
 def _decode_bytes(raw: bytes) -> str:
-    """LF-normalised UTF-8 text from raw file bytes (matches `fileio.read`)."""
-    style = fileio.detect(raw)
-    text = raw.decode("utf-8", "replace")
+    """LF-normalised text from raw file bytes (matches `fileio.read`)."""
+    enc, _bom, payload = fileio._detect_bom_encoding(raw)
+    text = payload.decode(enc, "replace")
     if text.startswith(fileio.BOM):
         text = text[1:]
-    if style.newline != "\n":
+    if "\r" in text:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
     return text
 
@@ -1408,7 +1408,7 @@ def _oversized_code_chunks(rel: str, path: Path, size: int, suffix: str) -> list
     preview = ""
     try:
         with path.open("rb") as fh:
-            head = fh.read(1024).decode("utf-8", "replace")
+            head = _decode_bytes(fh.read(1024))
         lines = head.splitlines()
         if lines:
             preview = lines[0][:160]

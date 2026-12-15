@@ -240,9 +240,10 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
     # paths are refused here, before rename pairing, so a blocked source can
     # never be moved away by its pair.
     if allowlist is not None:
-        allowed = {fileio.path_key(p) for p in allowlist}
+        case_sensitive = fileio.is_path_case_sensitive(root_resolved)
+        allowed = {fileio.path_key(p, case_sensitive=case_sensitive) for p in allowlist}
         for rel in list(groups):
-            key = fileio.path_key(rel)
+            key = fileio.path_key(rel, case_sensitive=case_sensitive)
             if key in allowed:
                 continue
             path = resolve_inside(root_resolved, rel)
@@ -733,15 +734,16 @@ def _backup_one(src: Path, rel: str, backup_dir: Path | None) -> None:
 
 
 def _sha256_text(data: bytes) -> str:
-    """The SHA-256 of ``data`` as LF-normalised, BOM-stripped UTF-8 text.
+    """The SHA-256 of ``data`` as LF-normalised, BOM-stripped text.
 
     This is the exact normalisation ``apply_edits`` records in ``Result.sha``
-    (``sha256(moved_original.encode())``), so an on-disk CRLF/BOM file hashes to
-    the same digest its preview carried. Used to verify a preview/preimage
-    against raw bytes without ever mistaking a Windows CRLF/BOM file for a
-    stale one (ARCH-02).
+    (``sha256(moved_original.encode())``), so an on-disk CRLF/BOM/UTF-16 file
+    hashes to the same digest its preview carried. Used to verify a
+    preview/preimage against raw bytes without ever mistaking a Windows
+    CRLF/BOM/UTF-16LE file for a stale one (ARCH-02, R6-NEW-03).
     """
-    text = data.decode("utf-8", "replace")
+    enc, _bom, payload = fileio._detect_bom_encoding(data)
+    text = payload.decode(enc, "replace")
     if text.startswith(fileio.BOM):
         text = text[1:]
     if "\r" in text:
@@ -832,6 +834,8 @@ def _apply_edits_atomic_locked(
                 for r in dry if r.ok]
         return bad + held
 
+    case_sensitive = fileio.is_path_case_sensitive(root_resolved)
+
     # Build the in-root commit plan from the clean dry run, EXCLUDING external
     # targets (they are applied through the external pipeline below). A no-op
     # result (empty sha) changes nothing; a rename folds its sources into the
@@ -841,7 +845,7 @@ def _apply_edits_atomic_locked(
     external_dry: dict[str, Result] = {}
     for r in dry:
         if is_external_edit_target(root_resolved, r.file):
-            external_dry[fileio.path_key(r.file)] = r
+            external_dry[fileio.path_key(r.file, case_sensitive=case_sensitive)] = r
             continue
         if not r.sha:
             continue
@@ -874,7 +878,7 @@ def _apply_edits_atomic_locked(
         elif rel in write_rels:
             created.append(rel)
 
-    dry_by_key = {fileio.path_key(r.file): r for r in dry}
+    dry_by_key = {fileio.path_key(r.file, case_sensitive=case_sensitive): r for r in dry}
 
     # A caller that previewed bytes can pin them: refuse a stale apply before
     # the durable transaction record is even created.  Accept a match against
@@ -883,8 +887,15 @@ def _apply_edits_atomic_locked(
     # Windows CRLF/BOM file never deterministically aborts as "stale"
     # (ARCH-02).
     if expected_sha256:
+        preimages_by_key = {
+            fileio.path_key(k, case_sensitive=case_sensitive): v
+            for k, v in preimages.items()
+        }
         for rel, wanted in expected_sha256.items():
             data = preimages.get(rel)
+            if data is None:
+                data = preimages_by_key.get(
+                    fileio.path_key(rel, case_sensitive=case_sensitive))
             wanted = str(wanted)
             if data is None:
                 return [Result(False, rel,
@@ -902,7 +913,7 @@ def _apply_edits_atomic_locked(
     # into `Result.before`, so their target's raw preimage never matches the
     # preview and is skipped here.
     for rel in sorted(set(write_rels) | delete_rels):
-        dr = dry_by_key.get(fileio.path_key(rel))
+        dr = dry_by_key.get(fileio.path_key(rel, case_sensitive=case_sensitive))
         if dr is None or (getattr(dr, "renames_from", None) or ()):
             continue
         data = preimages.get(rel)
@@ -939,7 +950,67 @@ def _apply_edits_atomic_locked(
                                "disk after it was validated; resend the edit "
                                "blocks")
 
-    # Commit, with an in-process rollback ledger.
+    # Apply external edit targets BEFORE committing any in-root writes and
+    # BEFORE finalizing/removing the in-root WAL (P1-1): if an external edit is
+    # denied or fails, no in-root file is touched, earlier external writes in
+    # the batch are rolled back via external_backups, and the WAL is cleanly
+    # rolled back and removed.
+    ext_real: dict[str, Result] = {}
+    ext_written = 0
+
+    def _rollback_ext(count: int) -> None:
+        if count <= 0:
+            return
+        try:
+            from .. import external_backups
+        except ImportError:
+            return
+        for _ in range(count):
+            try:
+                external_backups.undo_last_external_write(root_resolved)
+            except Exception:
+                break
+
+    if external_edits:
+        try:
+            from .. import external_backups
+            ext_before = len(external_backups.list_external_backups(root_resolved))
+        except Exception:
+            ext_before = 0
+        ext_results = apply_edits(
+            root, external_edits, backup=backup, dry_run=False,
+            backup_dir=backup_dir, cfg=cfg, allowlist=allowlist,
+            allow_whole_file=allow_whole_file)
+        try:
+            from .. import external_backups
+            ext_after = len(external_backups.list_external_backups(root_resolved))
+            ext_written = max(0, ext_after - ext_before)
+        except Exception:
+            ext_written = 0
+        ext_failed = [r for r in ext_results if not r.ok]
+        if ext_failed:
+            _rollback_ext(ext_written)
+            journal_mod.finish_atomic(root_resolved, txn.tx_id, "rolled_back")
+            journal_mod.remove_atomic(root_resolved, txn.tx_id)
+            failed_keys = {
+                fileio.path_key(r.file, case_sensitive=case_sensitive)
+                for r in ext_failed
+            }
+            held = [
+                Result(
+                    False, r.file,
+                    "not written: atomic_edits is on and another file's "
+                    "edit failed; fix that one and resend ALL the blocks",
+                )
+                for r in dry
+                if fileio.path_key(r.file, case_sensitive=case_sensitive)
+                not in failed_keys
+            ]
+            return ext_failed + held
+        for r in ext_results:
+            ext_real[fileio.path_key(r.file, case_sensitive=case_sensitive)] = r
+
+    # Commit in-root writes/deletes, with an in-process rollback ledger.
     undo: list[tuple[str, bytes | None]] = []
     try:
         for rel in write_rels:
@@ -980,6 +1051,7 @@ def _apply_edits_atomic_locked(
                 undone += 1
             except (OSError, security.SecurityError):
                 pass
+        _rollback_ext(ext_written)
         if undone == len(undo):
             journal_mod.finish_atomic(root_resolved, txn.tx_id, "rolled_back")
             journal_mod.remove_atomic(root_resolved, txn.tx_id)
@@ -999,27 +1071,12 @@ def _apply_edits_atomic_locked(
     journal_mod.finish_atomic(root_resolved, txn.tx_id, "committed")
     journal_mod.remove_atomic(root_resolved, txn.tx_id)
 
-    # Apply the external edit targets through their own CAT_EXTERNAL_WRITE
-    # pipeline (preimage backup + diff-gated approval + atomic write), then
-    # fold the real (non-dry) results back into the result set. Each external
-    # file is written independently of the in-root batch, exactly as
-    # `apply_edits` documents for the non-atomic path.
-    ext_real: dict[str, Result] = {}
-    if external_edits:
-        ext_results = apply_edits(
-            root, external_edits, backup=backup, dry_run=False,
-            backup_dir=backup_dir, cfg=cfg, allowlist=allowlist,
-            allow_whole_file=allow_whole_file)
-        for r in ext_results:
-            ext_real[fileio.path_key(r.file)] = r
-
     # The dry-run already computed each in-root diff/before/after/sha; strip
     # the dry-run marker and return it as the applied result set. External
-    # targets keep their real apply result (a refused/denied external edit is
-    # surfaced as a failure, never the optimistic dry-run preview).
+    # targets keep their real apply result.
     out: list[Result] = []
     for r in dry:
-        key = fileio.path_key(r.file)
+        key = fileio.path_key(r.file, case_sensitive=case_sensitive)
         if key in external_dry:
             real = ext_real.get(key)
             out.append(real if real is not None else r)

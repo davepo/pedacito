@@ -278,7 +278,7 @@ def parse_edit_intents(text: str) -> list[dict]:
                      or item.get("why") or "").strip()
         if not file and not symbol:
             continue
-        key = (fileio.path_key(file), fileio.path_key(symbol))
+        key = (fileio.path_key(file), symbol.strip().lower())
         if key in seen:
             continue
         seen.add(key)
@@ -802,9 +802,9 @@ def resolve_edit_intent(agent, intent: dict):
 
     same = [c for c in agent.index.find_symbol(symbol)
             if _same_rel(c.file, rel)]
-    want = fileio.path_key(symbol)
-    exact = [c for c in same if fileio.path_key(c.qualname) == want
-             or fileio.path_key(c.qualname).endswith("." + want)]
+    want = symbol.strip().lower()
+    exact = [c for c in same if c.qualname.strip().lower() == want
+             or c.qualname.strip().lower().endswith("." + want)]
     if len(exact) == 1:
         c = exact[0]
     elif len(same) == 1:
@@ -921,7 +921,7 @@ def check_incremental_hunk(agent, task: str, gathered: str, rel: str,
             f"current symbol is in {rel}")], []
     for block in mine:
         if symbol and block.symbol:
-            bw, tw = fileio.path_key(block.symbol), fileio.path_key(symbol)
+            bw, tw = block.symbol.strip().lower(), symbol.strip().lower()
             if not (bw == tw or bw.endswith("." + tw) or tw.endswith("." + bw)):
                 return [Result(
                     False, rel,
@@ -988,7 +988,8 @@ def coverage_scope_keys(agent) -> set | None:
     Returns None when there is no signal at all (no task text and nothing
     touched), which disables the gate so a bare agent (some callers and tests
     construct one without a task) keeps the old behaviour."""
-    touched = {fileio.path_key(r)
+    root = getattr(getattr(agent, "index", None), "root", None)
+    touched = {fileio.path_key(r, root=root)
                for r in (getattr(agent, "_coverage_edit_targets", None) or ())
                if r}
     text = (getattr(agent, "_coverage_task", "")
@@ -1003,14 +1004,14 @@ def coverage_scope_keys(agent) -> set | None:
             tokens = set()
         files = list(getattr(getattr(agent, "index", None), "files", None) or ())
         for f in files:
-            fk = fileio.path_key(f)
+            fk = fileio.path_key(f, root=root)
             for tok in tokens:
                 if fk == tok or fk.endswith("/" + tok):
                     named.add(fk)
                     break
         # A task may name a file the batch will create (not yet indexed);
         # keep the bare token as a key so that creation stays in scope.
-        named |= {fileio.path_key(t) for t in tokens}
+        named |= {fileio.path_key(t, root=root) for t in tokens}
     scope = touched | named
     return scope or None
 
@@ -1026,11 +1027,12 @@ def coverage_intents(agent, reqs) -> list[dict]:
     # to modify (its title, its reads, its own creations) minus hard-deny
     # paths. An out-of-scope follow-up (a clause that resolved to a foreign
     # file) is dropped, not chased.
+    root = getattr(getattr(agent, "index", None), "root", None)
     try:
         allowlist = agent._write_allowlist()
     except Exception:
         allowlist = None
-    allowed_keys = ({fileio.path_key(p) for p in allowlist}
+    allowed_keys = ({fileio.path_key(p, root=root) for p in allowlist}
                     if allowlist is not None else None)
     # C4-M5: an optional coverage follow-up may only target a file the task
     # named or the primary batch touched/created. A clause that resolves to a
@@ -1053,23 +1055,24 @@ def coverage_intents(agent, reqs) -> list[dict]:
             return
         # C4-M5: an out-of-scope file (not named by the task, not touched by
         # the batch) must not be edited by a coverage follow-up.
-        if in_scope is not None and fileio.path_key(rel) not in in_scope:
+        rel_key = fileio.path_key(rel, root=root)
+        if in_scope is not None and rel_key not in in_scope:
             return
         # Out-of-scope: a file outside the task write allowlist must not be
         # edited by a coverage follow-up (a new file is still allowed: the
         # allowlist only gates existing files).
-        if allowed_keys is not None and fileio.path_key(rel) not in allowed_keys \
+        if allowed_keys is not None and rel_key not in allowed_keys \
                 and (agent.index.root / rel).is_file():
             return
-        key = (fileio.path_key(rel), fileio.path_key(symbol))
+        key = (rel_key, symbol.strip().lower())
         if key in seen:
             # Several clauses can owe edits to the SAME whole page (a
             # remove + two inserts on index.html). Merge them into one
             # follow-up intent instead of asking the same file twice.
             if not symbol:
                 for it in intents:
-                    same = (fileio.path_key(it["file"]),
-                            fileio.path_key(it.get("symbol") or ""))
+                    same = (fileio.path_key(it["file"], root=root),
+                            str(it.get("symbol") or "").strip().lower())
                     if same == key:
                         if change and change not in it["intended_change"]:
                             it["intended_change"] += "; " + change
@@ -1162,7 +1165,7 @@ def noop_edit_signature(reply: str, root=None) -> str:
         fname = fileio.normalise_rel(raw_file)
         anchored = bool(_ANCHOR_RE.match(raw_file))
         if search == replace and search.strip():
-            sigs.append(f"{fileio.path_key(fname)}:{search.strip()!r}")
+            sigs.append(f"{fileio.path_key(fname, root=root)}:{search.strip()!r}")
             continue
         if anchored or not search.strip():
             # An anchored or whole-file block is a real edit shape, not this
@@ -1181,7 +1184,7 @@ def noop_edit_signature(reply: str, root=None) -> str:
         span = locate(current, search, None)
         if span is not None and _replace_already_present(current, replace,
                                                          span.start):
-            sigs.append(f"{fileio.path_key(fname)}:{search.strip()!r}")
+            sigs.append(f"{fileio.path_key(fname, root=root)}:{search.strip()!r}")
             continue
         any_real = True
     if any_real or not sigs:
@@ -1296,7 +1299,8 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                       f"{symbol or '(file)'} refused -- {refusal[:120]}]",
                       file=sys.stderr)
             continue
-        target_key = (fileio.path_key(rel), fileio.path_key(symbol))
+        target_key = (fileio.path_key(rel, root=agent.index.root),
+                      symbol.strip().lower())
         if target_key in applied_targets:
             receipt = agent._incremental_receipt(rel, symbol, True)
             receipts.append(receipt)
@@ -1387,7 +1391,7 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                 # append is rejected and re-asked instead of silently
                 # landing a file that lost the appended symbol.
                 from .. import index as index_mod
-                rel_key = fileio.path_key(rel)
+                rel_key = fileio.path_key(rel, root=agent.index.root)
                 pre_names = agent._top_level_names(rel)
                 try:
                     pre_bytes = (agent.index.root / rel).read_bytes()
@@ -1478,7 +1482,7 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                 # This hunk CREATED a new file: register it so a later
                 # micro-step in the same task may still edit it under a
                 # "do not modify any existing file" blanket rule.
-                created_keys.add(fileio.path_key(rel))
+                created_keys.add(fileio.path_key(rel, root=agent.index.root))
             try:
                 from .. import index as index_mod
                 index_mod.reindex_file(agent.index, rel, agent.cfg,
@@ -3147,8 +3151,13 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             # index now so later ranges, receipts and checks name the
             # bytes actually on disk, not the pre-heal offsets.
             from .. import index as index_mod
-            for rel in sorted({r.file for r in results
-                               if getattr(r, "ok", False) and r.file}):
+            from ..edits.validate_targets import is_external_edit_target
+            root_resolved = Path(agent.index.root).resolve()
+            for rel in sorted({
+                    r.file for r in results
+                    if getattr(r, "ok", False) and r.file
+                    and not str(getattr(r, "message", "") or "").startswith("not written")
+                    and not is_external_edit_target(root_resolved, r.file)}):
                 try:
                     index_mod.reindex_file(agent.index, rel, agent.cfg,
                                            save=False)
@@ -3267,16 +3276,17 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
     # Dry runs filter too, so a preflight sees exactly what will write.
     if edits:
         from .. import verify as verify_mod
+        root = getattr(getattr(agent, "index", None), "root", None)
         preexisting = getattr(agent.cfg, "_task_preexisting", None)
         if preexisting is None:
-            preexisting = {fileio.path_key(f) for f in agent.index.files}
+            preexisting = {fileio.path_key(f, root=root) for f in agent.index.files}
         refused = verify_mod.unrequested_build_creations(
             preexisting, str(getattr(agent.cfg, "_task_text", "") or ""),
             [e.file for e in edits])
         if refused:
-            bad_files = {fileio.path_key(f) for f in refused}
+            bad_files = {fileio.path_key(f, root=root) for f in refused}
             edits = [e for e in edits
-                     if fileio.path_key(e.file) not in bad_files]
+                     if fileio.path_key(e.file, root=root) not in bad_files]
             for f in refused:
                 failed.append(Result(
                     False, f,
@@ -3393,10 +3403,11 @@ def write_allowlist(agent):
                 if m}
     # Hard-deny paths outrank everything: a task that says "do not modify X"
     # must never write X, even if it read X.
-    deny = {fileio.path_key(p)
+    root = getattr(getattr(agent, "index", None), "root", None)
+    deny = {fileio.path_key(p, root=root)
             for p in (getattr(agent.cfg, "_task_deny", None) or ())}
     if deny:
-        allowed = {p for p in allowed if fileio.path_key(p) not in deny}
+        allowed = {p for p in allowed if fileio.path_key(p, root=root) not in deny}
     return allowed
 
 def resolve_symbol_anchors(agent, edits: list) -> tuple[list, list]:
@@ -3414,8 +3425,9 @@ def resolve_symbol_anchors(agent, edits: list) -> tuple[list, list]:
     results: list = []
     bad: set[str] = set()
     seen_files: set[str] = set()
+    root = getattr(getattr(agent, "index", None), "root", None)
     for e in edits:
-        fkey = _norm_key(e.file)
+        fkey = fileio.path_key(e.file, root=root)
         prior_edit = fkey in seen_files
         seen_files.add(fkey)
         sym = e.symbol or e.insert_after
@@ -3433,14 +3445,14 @@ def resolve_symbol_anchors(agent, edits: list) -> tuple[list, list]:
             if e.symbol and not e.insert_after:
                 e.lines = (disk[0], disk[1])
             continue
-        want = _norm_key(sym)
+        want = sym.strip().lower()
         same = [c for c in agent.index.find_symbol(sym)
-                if _norm_key(c.file) == fkey]
+                if fileio.path_key(c.file, root=root) == fkey]
         # find_symbol also matches via class members; only a name that
         # really ends with the symbol may be replaced.
         exact = [c for c in same
-                 if _norm_key(c.qualname) == want
-                 or _norm_key(c.qualname).endswith("." + want)]
+                 if str(c.qualname or "").strip().lower() == want
+                 or str(c.qualname or "").strip().lower().endswith("." + want)]
         if len(exact) == 1:
             c = exact[0]
             if e.symbol and not e.insert_after:
@@ -3465,7 +3477,7 @@ def resolve_symbol_anchors(agent, edits: list) -> tuple[list, list]:
             False, e.file,
             f"{label} anchor '{sym}': {why}"))
     if bad:
-        edits = [e for e in edits if _norm_key(e.file) not in bad]
+        edits = [e for e in edits if fileio.path_key(e.file, root=root) not in bad]
     return results, edits
 
 

@@ -877,18 +877,9 @@ def _safe_float(value, default: float = 0.0) -> float:
 
 
 def _norm_path_key(path: Path) -> str:
-    """A stable, normalized identity for a path, safe under concurrency.
-
-    Windows `Path.resolve()` intermittently returns the ``\\\\?\\`` extended-
-    length prefix (only once the target exists), which would split the same
-    file into two lock keys and race; strip it before normalizing case."""
-    try:
-        resolved = str(path.resolve())
-    except OSError:
-        resolved = str(path)
-    if resolved.startswith("\\\\?\\"):
-        resolved = resolved[4:]
-    return os.path.normcase(resolved)
+    """A stable, filesystem-aware normalized identity for a path, safe under
+    concurrency (delegates to ``fileio.norm_abs_path_key``)."""
+    return fileio.norm_abs_path_key(path)
 
 
 def _lock_key(path: Path) -> str:
