@@ -57,7 +57,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import fileio, workspace
 from .session_ctx import SessionContext, spawn_thread_with_context, use_session
-from .llm.errors import RateLimitPausedError
+from .llm.errors import CancelledError, RateLimitPausedError
 
 logger = logging.getLogger(__name__)
 _DAEMON_BEST_EFFORT_ERRORS = (
@@ -72,6 +72,7 @@ DISCOVERY_FILENAME = "daemon.json"
 DAEMON_SESSION_STATES = (
     "idle", "running", "waiting_permission", "done", "failed",
     "draining", "closed", "paused_rate_limit", "paused_budget",
+    "cancelled",
 )
 # States that count as "busy" for the max_parallel_sessions ceiling.
 _ACTIVE_STATES = ("running", "waiting_permission")
@@ -1537,10 +1538,14 @@ class DaemonServer:
         except (AttributeError, TypeError) as exc:
             logger.debug("Could not clear session cancel event: %s", exc)
             pass
-        worker = spawn_thread_with_context(
-            self._prompt_worker, args=(ws.session_id, task, apply_, ws.pinned),
-            name=f"pedacito-daemon-{ws.session_id[-6:]}", daemon=True)
-        ws.workers.append(worker)
+        with self._lock:
+            # Spawn and append atomically with respect to the worker's own
+            # finally-prune (which takes self._lock), so a fast finishing
+            # worker can never be appended after it already pruned itself.
+            worker = spawn_thread_with_context(
+                self._prompt_worker, args=(ws.session_id, task, apply_, ws.pinned),
+                name=f"pedacito-daemon-{ws.session_id[-6:]}", daemon=True)
+            ws.workers.append(worker)
 
     def _auto_resume(self, ws: WorkspaceSession,
                      body: dict[str, Any]) -> tuple[int, Any]:
@@ -1843,9 +1848,12 @@ class DaemonServer:
                 # Cancelled during the wakeup race: park cleanly and abort.
                 ws.error = "cancelled during the rate-limit wait"
                 with self._lock:
-                    ws.state = "idle"
+                    ws.state = "cancelled" if ws.background else "idle"
                 ws.progress = {"phase": "cancelled", "step": 0, "max_steps": 0}
                 return False
+            # W041: the paused call resumed -- clear the stale pause error so a
+            # clean completion metadata never carries a rate-limit failure.
+            ws.error = ""
             self._clear_run_grants(ws)
             self._revalidate_session_policy_and_grants(ws)
             with self._lock:
@@ -1919,35 +1927,83 @@ class DaemonServer:
                          "completion": int(tokens.get("completion") or 0),
                          "total": int(tokens.get("total") or 0)}
             ws.cost_usd = cost_usd
-            # Background sessions keep a rich terminal state; attached
-            # (foreground) sessions return to `idle` so an editor can prompt
-            # them again -- the pre-WP-4202A contract tests rely on that.
-            ws.state = "done" if ws.background else "idle"
-            ws.progress = {"phase": "done", "step": 1, "max_steps": 1}
-            if bus is not None:
-                bus.emit("prompt_finished", ok=True, reply=reply[:8000])
-            if ws.background and not ctx.cancel_event.is_set():
-                why = _exhausted_budget(ctx)
-                self._notify(ws, "budget" if why else "done", why or task)
-            drained_cleanly = not ctx.cancel_event.is_set()
+            if ctx.cancel_event.is_set():
+                # W041: /cancel during an active run is a cancellation, never
+                # `done`/success with an empty error.
+                existing = str(getattr(ws, "error", "") or "")
+                ws.error = (existing if "cancel" in existing.lower()
+                            else "cancelled")
+                ws.state = "cancelled" if ws.background else "idle"
+                ws.progress = {"phase": "cancelled", "step": 0,
+                               "max_steps": 0}
+                if bus is not None:
+                    bus.emit("prompt_finished", ok=False,
+                             reply=reply[:8000], cancelled=True)
+                drained_cleanly = False
+            else:
+                # Background sessions keep a rich terminal state; attached
+                # (foreground) sessions return to `idle` so an editor can
+                # prompt them again -- the pre-WP-4202A contract tests rely on
+                # that. W041: a successful completion clears any stale pause
+                # error (e.g. after an in-place rate-limit resume).
+                ws.error = ""
+                ws.state = "done" if ws.background else "idle"
+                ws.progress = {"phase": "done", "step": 1, "max_steps": 1}
+                if bus is not None:
+                    bus.emit("prompt_finished", ok=True, reply=reply[:8000])
+                if ws.background:
+                    why = _exhausted_budget(ctx)
+                    self._notify(ws, "budget" if why else "done", why or task)
+                drained_cleanly = True
         except RateLimitPausedError as exc:
-            # W041: park and STOP -- the in-place resume lives inside
-            # _execute_with_retry (5A). A pause surfacing here means
-            # auto_resume is off / hard quota / no pause hook, so NEVER re-run
-            # self._runner on an already-mutated task (no edit replay).
+            # W041: if the cancel landed around the pause, report cancelled
+            # rather than a parked/done state; otherwise park and STOP -- the
+            # in-place resume lives inside _execute_with_retry (5A). NEVER
+            # re-run self._runner on an already-mutated task (no edit replay).
+            if ctx.cancel_event.is_set():
+                existing = str(getattr(ws, "error", "") or "")
+                ws.error = (existing if "cancel" in existing.lower()
+                            else "cancelled")
+                ws.state = "cancelled" if ws.background else "idle"
+                ws.progress = {"phase": "cancelled", "step": 0,
+                               "max_steps": 0}
+                return
             self._park_for_rate_limit(ws, exc, task, apply_,
                                       parked_worker=False)
             ws.progress = {"phase": "paused", "step": 0, "max_steps": 0}
             if bus is not None:
                 bus.emit("prompt_error", ok=False, error=ws.error[:1000])
             return
+        except CancelledError as exc:
+            existing = str(getattr(ws, "error", "") or "")
+            if "cancel" in existing.lower():
+                ws.error = existing
+            else:
+                ws.error = str(exc) or "cancelled"
+            ws.state = "cancelled" if ws.background else "idle"
+            ws.progress = {"phase": "cancelled", "step": 0, "max_steps": 0}
+            if bus is not None:
+                bus.emit("prompt_finished", ok=False, reply="",
+                         cancelled=True)
+            return
         except Exception as exc:
+            if ctx.cancel_event.is_set():
+                existing = str(getattr(ws, "error", "") or "")
+                ws.error = (existing if "cancel" in existing.lower()
+                            else "cancelled")
+                ws.state = "cancelled" if ws.background else "idle"
+                ws.progress = {"phase": "cancelled", "step": 0,
+                               "max_steps": 0}
+                if bus is not None:
+                    bus.emit("prompt_finished", ok=False, reply="",
+                             cancelled=True)
+                return
             ws.error = f"{type(exc).__name__}: {exc}"
             ws.state = "failed" if ws.background else "idle"
             ws.progress = {"phase": "failed", "step": 0, "max_steps": 0}
             if bus is not None:
                 bus.emit("prompt_error", ok=False, error=ws.error[:1000])
-            if ws.background and not ctx.cancel_event.is_set():
+            if ws.background:
                 self._notify(ws, "failed", ws.error)
         finally:
             self._clear_run_grants(ws)
@@ -1997,11 +2053,29 @@ class DaemonServer:
         except (AttributeError, OSError, RuntimeError, ValueError) as exc:
             logger.debug("Could not cancel session context: %s", exc)
             pass
-        # WP-9009: publish the idle transition under the same lock the worker
-        # and admission paths use, so a cancel can never race a queue drain or a
-        # fresh `_prompt` into an incoherent state.
+        # W041: wake a parked rate-limit hook immediately; it checks
+        # cancel_event and aborts with zero further provider requests. Mark an
+        # honest cancelled outcome (never `done` with an empty error).
+        prior_paused = (
+            ws.state == "paused_rate_limit"
+            or bool(getattr(ws, "_rate_limit_worker_parked", False)))
+        was_running = bool(
+            ws.state in _ACTIVE_STATES
+            or getattr(ws, "workers", None)
+            or prior_paused)
+        try:
+            ws._rate_limit_resume.set()
+        except (AttributeError, RuntimeError, ValueError):
+            pass
         with self._lock:
-            ws.state = "idle"
+            if was_running or prior_paused:
+                ws.error = ("cancelled during the rate-limit wait"
+                            if prior_paused else "cancelled")
+                ws.progress = {"phase": "cancelled", "step": 0,
+                               "max_steps": 0}
+                ws.state = "cancelled" if ws.background else "idle"
+            else:
+                ws.state = "idle"
         ws.last_activity = time.time()
         return 200, {"ok": True, "session_id": ws.session_id,
                      "cancelled": True}

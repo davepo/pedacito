@@ -727,10 +727,15 @@ function ToolTimelineCard({ item }) {
   const [copied, setCopied] = useState(false);
   const st = String(item.status || (item.ok === false ? 'error' : item.ok === true ? 'ok' : 'running'));
   const dur = fmtDurationMs(item.duration_ms);
-  const hasOut = !!(item.output_preview || item.exit_code != null);
+  // R1-NEW-03: render the persisted observation text (gather emits `preview`,
+  // core normalizes it to `output_preview`). Older/raw rows may still carry
+  // `preview`/`error`, so accept both instead of a silent collapsed "✗ error".
+  const outText = String(item.output_preview || item.preview || item.error || '');
+  const chars = Number(item.chars || item.obs_chars || 0);
+  const hasOut = !!(outText || item.exit_code != null || chars > 0);
   const onCopy = (e) => {
     e.stopPropagation();
-    const text = [item.tool, item.args_preview, item.output_preview].filter(Boolean).join('\n');
+    const text = [item.tool, item.args_preview, outText].filter(Boolean).join('\n');
     Promise.resolve(copyText(text)).then((ok) => {
       if (!ok) { setCopied(false); return; }
       setCopied(true);
@@ -750,8 +755,10 @@ function ToolTimelineCard({ item }) {
           title=${PDC.t('gui.tool.copy', null, 'Copy tool output')}
           onClick=${onCopy}>${copied ? '\u2713' : PDC.t('gui.msg.copy', null, 'Copy')}</button>` : null}
       </summary>
-      ${item.output_preview ? html`<pre class="itc-out">${item.output_preview}</pre>`
-        : (st === 'running' ? html`<div class="muted small-text itc-empty">${PDC.t('gui.tool.running', null, 'Running\u2026')}</div>` : null)}
+      ${outText ? html`<pre class="itc-out">${outText}</pre>`
+        : (item.exit_code != null ? html`<pre class="itc-out">exit ${item.exit_code}</pre>`
+        : (chars > 0 ? html`<div class="muted small-text itc-empty">${PDC.lang === 'es' ? '(' + PDC.fmtInt(chars) + ' caracteres observados)' : '(' + PDC.fmtInt(chars) + ' chars observed)'}</div>`
+        : (st === 'running' ? html`<div class="muted small-text itc-empty">${PDC.t('gui.tool.running', null, 'Running\u2026')}</div>` : null)))}
     </details>`;
 }
 
@@ -1787,10 +1794,11 @@ function BtwOverlay() {
 
 // Hosted rate-limit pause card: a live countdown to reset_at plus the opt-in
 // auto-continue toggle (POST /api/rate-limit/auto-resume). S.rateLimit is set
-// by the rate_limit_pause SSE event and cleared by app.js on a new run or a
-// session switch. Once reset_at has passed the countdown clamps at 00:00: with
-// auto-continue on the card clears itself (the resume path publishes
-// rate_limit_resume); with it off the card stays so the toggle can still resume.
+// by the rate_limit_pause SSE event and cleared ONLY by a real backend clear
+// (rate_limit_resume / state.rate_limit === null) or a new run/session switch.
+// The countdown clamps at 00:00 but never locally hides the card: the backend
+// pause hook owns resume/clear, so the card stays truthful even if a cooldown
+// elapsed while auto-resume was off.
 function fmtRemaining(sec) {
   const t = Math.max(0, Math.ceil(sec));
   const hh = Math.floor(t / 3600), mm = Math.floor((t % 3600) / 60), ss = t % 60;
@@ -1802,21 +1810,44 @@ function RateLimitCard() {
   const rl = S.rateLimit;
   const [, setTick] = useState(0);
   const [busy, setBusy] = useState(false);
-  const autoResume = !!(rl && rl.auto_resume);
+  const sawBackendRateLimit = useRef(false);
+  const seenRateLimitRef = useRef(null);
+  const backendRateLimit = S.status && Object.prototype.hasOwnProperty.call(S.status, 'rate_limit')
+    ? S.status.rate_limit : undefined;
   useEffect(() => {
     if (!rl) return undefined;
-    const tick = setInterval(() => {
-      if (Date.now() / 1000 >= rl.reset_at) {
-        if (rl.auto_resume) {
+    if (seenRateLimitRef.current !== rl) {
+      seenRateLimitRef.current = rl;
+      sawBackendRateLimit.current = false;
+    }
+    // The backend is authoritative: once /api/state has confirmed this job's
+    // rate_limit, a later backend null (Stop, resume, completion) drops any
+    // stale local card. Never clear from an older status snapshot that simply
+    // predates the SSE rate_limit event that created the card.
+    const backendJobId = backendRateLimit && backendRateLimit.job_id != null
+      ? Number(backendRateLimit.job_id) : 0;
+    const matchesJob = !!backendRateLimit
+      && (!rl.jobId || !backendJobId || backendJobId === Number(rl.jobId));
+    if (matchesJob) {
+      sawBackendRateLimit.current = true;
+    } else if (backendRateLimit === null && sawBackendRateLimit.current) {
+      sawBackendRateLimit.current = false;
+      // Confirm against the current backend snapshot before dropping the card:
+      // an out-of-order /api/state response from before the 429 can still
+      // carry rate_limit=null after the SSE event already created the card.
+      PDC.api('/api/state?lite=1').then((st) => {
+        if (!st || st._status === 404) return;
+        if (st.rate_limit == null) {
           if (S.rateLimit === rl) { S.rateLimit = null; emit(); }
-          return;
+        } else if (S.rateLimit === rl) {
+          sawBackendRateLimit.current = true;
         }
-        clearInterval(tick);
-        setTick((n) => n + 1);
-      } else setTick((n) => n + 1);
-    }, 1000);
+      }, () => {});
+      return undefined;
+    }
+    const tick = setInterval(() => setTick((n) => n + 1), 1000);
     return () => clearInterval(tick);
-  }, [rl, autoResume]);
+  }, [rl, backendRateLimit]);
   if (!rl) return null;
   const toggle = (e) => {
     const box = e.currentTarget;
@@ -1833,6 +1864,8 @@ function RateLimitCard() {
     }).finally(() => { setBusy(false); emit(); });
   };
   const provider = rl.provider || PDC.t('gui.rate_limit.provider_fallback', null, 'hosted provider');
+  const terminal = !!(S.status && !S.status.job
+    && (S.status.terminal_status === 'blocked' || S.status.terminal_status === 'paused_rate_limit'));
   return html`
     <div id="rateLimitCard" role="status">
       <div class="rl-main">
@@ -1840,10 +1873,13 @@ function RateLimitCard() {
         <span class="muted">${provider}</span>
         <span class="rl-countdown">${PDC.t('gui.rate_limit.resets_in', null, 'Limits reset in')} ${fmtRemaining(rl.reset_at - Date.now() / 1000)}</span>
       </div>
-      <label class="chip composer-toggle" title=${PDC.t('gui.rate_limit.auto_resume_title', null, 'Resume this task automatically when the provider cooldown expires. Off = the task stays paused until you run it again.')}>
+      ${terminal ? html`<div class="muted small-text rl-terminal-hint">${PDC.lang === 'es'
+        ? 'La tarea se detuvo; vuelve a ejecutarla cuando pase el l\u00edmite.'
+        : 'The task stopped. Re-run it after the cooldown.'}</div>`
+      : html`<label class="chip composer-toggle" title=${PDC.t('gui.rate_limit.auto_resume_title', null, 'Resume this task automatically when the provider cooldown expires. Off = the task stays paused until you run it again.')}>
         <input type="checkbox" checked=${!!rl.auto_resume} disabled=${busy} onChange=${toggle} />
         <b>${PDC.t('gui.rate_limit.auto_resume', null, 'Auto-continue when limits reset')}</b>
-      </label>
+      </label>`}
     </div>`;
 }
 

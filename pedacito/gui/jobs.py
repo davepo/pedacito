@@ -12,7 +12,6 @@ answered in the chat, and reviews are signed off in the page.
 from __future__ import annotations
 
 import copy
-import ctypes
 import json
 import logging
 import re
@@ -79,13 +78,73 @@ def _clear_state_run_grants(state) -> None:
                 run_allow.clear()
 
 
+def _rate_limit_provider(state) -> str:
+    """The provider named by the active rate-limit metadata, or ''."""
+    try:
+        rl = getattr(state, "rate_limit", None)
+    except Exception:
+        rl = None
+    if isinstance(rl, dict):
+        return str(rl.get("provider") or "")
+    return ""
+
+
+def _publish_rate_limit_resume(state, provider: str = "") -> None:
+    """Tell the page the backend rate-limit state cleared (card removal)."""
+    if state is None:
+        return
+    bus = getattr(state, "bus", None)
+    if bus is None:
+        return
+    try:
+        bus.publish("rate_limit_resume", provider=str(provider or ""))
+    except (OSError, ValueError, RuntimeError, AttributeError):
+        pass
+
+
+def _clear_state_rate_limit(state, provider: str = "") -> bool:
+    """Clear ``state.rate_limit`` and notify the page only when it was set."""
+    if state is None:
+        return False
+    try:
+        had = getattr(state, "rate_limit", None) is not None
+    except Exception:
+        had = False
+    clear = getattr(state, "clear_rate_limit", None)
+    if callable(clear):
+        try:
+            clear()
+        except Exception:
+            pass
+    if had:
+        _publish_rate_limit_resume(state, provider)
+    return had
+
+
+def _rate_limit_auto_enabled(target_state, job, fallback_cfg=None) -> bool:
+    """The user's live auto-resume preference (not the GUI-forced client flag)."""
+    if target_state is not None:
+        try:
+            with target_state.lock:
+                cfg = getattr(target_state, "cfg", None)
+                if cfg is not None:
+                    return bool(getattr(cfg, "auto_resume_rate_limits", False))
+        except Exception:
+            pass
+    if job is not None and hasattr(job, "_rate_limit_user_auto"):
+        try:
+            return bool(job._rate_limit_user_auto)
+        except Exception:
+            pass
+    return bool(getattr(fallback_cfg, "auto_resume_rate_limits", False))
+
+
 def cancel_parked_rate_limit(session_id: str) -> None:
     """Drop a parked prompt and clear its visible rate-limit countdown.
 
-    WP-9105 5C: the cooldown is NEVER replayed by re-running ``fn(job)``. This
-    hook only forgets the parked record (kept for callers that still invoke it
-    on Stop / session close) and clears the active countdown metadata so the
-    card disappears once the call is cancelled."""
+    W041: the cooldown is NEVER replayed by re-running ``fn(job)``. This hook
+    forgets any legacy parked record and clears the active countdown metadata
+    so the card disappears once the call is cancelled/closed."""
     with _PARKED_RATE_LIMITS_LOCK:
         record = _PARKED_RATE_LIMITS.pop(str(session_id), None)
     if record and record.get("timer") is not None:
@@ -98,25 +157,28 @@ def cancel_parked_rate_limit(session_id: str) -> None:
             state = None
     if state is not None:
         _clear_state_run_grants(state)
-        clear = getattr(state, "clear_rate_limit", None)
-        if callable(clear):
-            try:
-                clear()
-            except Exception:
-                pass
+        _clear_state_rate_limit(state)
 
 
 def set_auto_resume_rate_limits(target_state, enabled: bool) -> None:
-    """Update the active GUI config (no top-level replay) and mirror the
-    opt-in into the live countdown metadata so the card's toggle stays honest
-    across a reload. The actual in-place wait lives in
-    ``LLMClient._execute_with_retry`` (5A); this surface never re-runs the
-    task."""
+    """Update the active GUI auto-resume preference and wake a parked job.
+
+    W041: ``ctx.cfg.auto_resume_rate_limits`` keeps the configured user
+    preference, while the per-job pause hook parks the pending LLM call and
+    resumes it in place at the reset time (or immediately if the cooldown has
+    already elapsed). Toggling this on wakes the waiter; no top-level replay."""
     with target_state.lock:
         cfg = target_state.cfg
         if cfg is not None:
             cfg.auto_resume_rate_limits = bool(enabled)
         rl = target_state.rate_limit
+        job = target_state.job
+        if job is not None:
+            try:
+                job._rate_limit_user_auto = bool(enabled)
+            except Exception:
+                pass
+        wake = getattr(job, "_rate_limit_wake", None) if job is not None else None
     if isinstance(rl, dict):
         rl = dict(rl)
         rl["auto_resume"] = bool(enabled)
@@ -126,10 +188,110 @@ def set_auto_resume_rate_limits(target_state, enabled: bool) -> None:
                 setter(rl)
             except Exception:
                 pass
+    if enabled and wake is not None:
+        try:
+            wake.set()
+        except (RuntimeError, ValueError, AttributeError):
+            pass
+
+
+def _make_rate_limit_pause_hook(target_state, job, cfg):
+    """In-place GUI rate-limit pause/resume hook (W041, daemon parity).
+
+    The hook parks the pending LLM call (not the top-level job) on a
+    cooperative event/timer, mirrors the countdown into ``state.rate_limit`` so
+    the RateLimitCard stays honest across a reload, and resumes the same call
+    once the cooldown has elapsed and auto-resume is enabled. Stop/cancel sets
+    ``job.cancel_event`` and wakes the event; the hook returns False and the
+    client raises a cancelled error without retrying."""
+    def hook(provider: str, cred_id: str, reset_at: float,
+             retry_after_s: float, hard_quota: bool) -> bool:
+        provider = str(provider or "")
+        try:
+            reset_at = float(reset_at or 0.0)
+        except (TypeError, ValueError):
+            reset_at = 0.0
+        if reset_at <= 0.0:
+            reset_at = time.time() + max(0.0, float(retry_after_s or 0.0))
+        wake = getattr(job, "_rate_limit_wake", None)
+        if wake is None:
+            wake = threading.Event()
+            try:
+                job._rate_limit_wake = wake
+            except Exception:
+                pass
+        wake.clear()
+        _clear_state_run_grants(target_state)
+        auto_now = _rate_limit_auto_enabled(target_state, job, cfg)
+        fields = {
+            "provider": provider,
+            "retry_after_s": float(retry_after_s or 0.0),
+            "reset_at": reset_at,
+            "auto_resume": auto_now,
+            "credential_id": str(cred_id or ""),
+            "hard_quota": bool(hard_quota),
+            "job_id": job.id,
+        }
+        setter = getattr(target_state, "set_rate_limit", None)
+        if callable(setter):
+            try:
+                setter(fields)
+            except (OSError, ValueError, RuntimeError, AttributeError):
+                pass
+        reset_label = time.strftime("%H:%M:%S", time.localtime(reset_at))
+        if _owns_state(target_state, job):
+            try:
+                target_state.add_message(
+                    "system",
+                    f"Rate limited by {provider or 'provider'}; waiting until "
+                    f"{reset_label} for the provider cooldown to expire."
+                    + ("" if auto_now else
+                       " Auto-resume is off; enable it to continue "
+                       "automatically or press Stop."),
+                    kind="rate_limit_pause")
+            except (OSError, ValueError, RuntimeError, AttributeError):
+                pass
+            try:
+                target_state.bus.publish("rate_limit_pause", **fields)
+            except (OSError, ValueError, RuntimeError, AttributeError):
+                pass
+        while True:
+            if job.cancelled or job.cancel_event.is_set():
+                _clear_state_rate_limit(target_state, provider)
+                return False
+            with target_state.lock:
+                rl = target_state.rate_limit
+                live_reset = reset_at
+                if isinstance(rl, dict):
+                    try:
+                        candidate = float(rl.get("reset_at") or 0.0)
+                    except (TypeError, ValueError):
+                        candidate = 0.0
+                    if candidate > 0.0:
+                        live_reset = candidate
+                auto_now = _rate_limit_auto_enabled(
+                    target_state, job, cfg)
+            if auto_now and time.time() >= live_reset:
+                _clear_state_run_grants(target_state)
+                reval = getattr(target_state, "revalidate_policy_grants", None)
+                if callable(reval):
+                    try:
+                        reval()
+                    except Exception:
+                        pass
+                _clear_state_rate_limit(target_state, provider)
+                return True
+            wake.clear()
+            if auto_now and live_reset > 0.0:
+                timeout = min(0.25, max(0.01, live_reset - time.time()))
+            else:
+                timeout = 0.25
+            wake.wait(timeout)
+    return hook
 
 
 def _uninterruptible(fn, *args, **kwargs):
-    """Run a cleanup step to completion even if Stop injects KeyboardInterrupt."""
+    """Run a cleanup step to completion (Stop is cooperative, never injected)."""
     while True:
         try:
             return fn(*args, **kwargs)
@@ -204,6 +366,8 @@ def _is_llm_wait_phase(job: Job | None, target_state) -> bool:
     if job is None or not job.active:
         return False
     if job.kind not in RUN_KINDS or job.kind in _NON_LLM_KINDS:
+        return False
+    if getattr(target_state, "rate_limit", None) is not None:
         return False
     phase = str(getattr(target_state, "phase", "") or "").strip()
     if phase in _LOCAL_TOOL_PHASES:
@@ -437,6 +601,11 @@ def spawn(kind: str, title: str, fn, *, echo=None,
     job = target_state.begin_job(kind, title)
     if job is None:
         return None
+    try:
+        job._state = target_state
+        job._rate_limit_wake = threading.Event()
+    except Exception:
+        pass
     if echo is not None:
         try:
             echo()
@@ -519,20 +688,17 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                     "provider": e.provider,
                     "retry_after_s": e.retry_after_s,
                     "reset_at": reset_at,
-                    "auto_resume": bool(getattr(run_cfg,
-                                                "auto_resume_rate_limits",
-                                                False)),
+                    "auto_resume": _rate_limit_auto_enabled(
+                        target_state, job, run_cfg),
                     "credential_id": str(getattr(e, "credential_id", "") or ""),
                     "hard_quota": bool(getattr(e, "hard_quota", False)),
                     "job_id": job.id,
                 }
-                # WP-9105 5C: NEVER replay fn(job) from the top. Authorized
-                # auto-resume already waits in-place inside
-                # LLMClient._execute_with_retry() (5A); reaching this handler
-                # means auto_resume is off / hard quota / budget exceeded, so
-                # the surface only parks: store the countdown metadata for
-                # /api/state & /api/snapshot (RateLimitCard survives reload /
-                # tab switch) and stop. No timer re-runs the task.
+                # W041: NEVER replay fn(job) from the top. Authorized waits
+                # park/resume in-place inside the surface pause hook; reaching
+                # this handler means the call terminated (hard quota / retry
+                # cap / no resumable wait), so keep the countdown metadata for
+                # /api/state & /api/snapshot and show an honest terminal hint.
                 setter = getattr(target_state, "set_rate_limit", None)
                 if callable(setter):
                     try:
@@ -544,9 +710,8 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                     target_state.add_message(
                         "system",
                         f"Rate limited by {e.provider or 'provider'}; task "
-                        f"paused until {reset_label}."
-                        + (" Auto-resume is enabled." if fields["auto_resume"]
-                           else " Enable auto-resume to continue automatically."),
+                        f"paused until {reset_label}. Re-run after the "
+                        "cooldown to continue.",
                         kind="rate_limit_pause")
                     try:
                         target_state.bus.publish("rate_limit_pause", **fields)
@@ -602,14 +767,13 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 _uninterruptible(_merge_client_usage, STATE.client, job.client)
                 _uninterruptible(STATE.end_job, job, err)
             _uninterruptible(_clear_state_run_grants, target_state)
-            # WP-9105 5C: clear the rate-limit countdown on any non-parked
-            # settle (resume / complete / cancel). A blocked run keeps it so
-            # the card stays visible for a manual re-run or an auto-resume
-            # toggle.
+            # W041: clear the rate-limit countdown on any non-parked settle
+            # (resume / complete / cancel) and tell the page immediately. A
+            # terminal blocked run keeps it visible until Stop/new run.
             if job.terminal_status != "blocked":
-                clear = getattr(target_state, "clear_rate_limit", None)
-                if callable(clear):
-                    _uninterruptible(clear)
+                provider = _rate_limit_provider(target_state)
+                _uninterruptible(_clear_state_rate_limit,
+                                 target_state, provider)
             # Auto-fire the next queued prompt ONLY when this run settled as a
             # clean success (WP-9103 item 7). A Stop (cancelled), a failed Auto,
             # a blocked or a partial run never auto-drains: the queued items stay
@@ -1126,54 +1290,83 @@ def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
 
 
 def stop_job(force: bool = False) -> bool:
-    """Ask the running job to stop. The model client is told to drop an
-    in-flight stream, all blocked wait events (_perm_slots, _answers, review)
-    are woken immediately, and a KeyboardInterrupt is raised in the worker.
+    """Ask the running job to stop cooperatively.
 
-    If a cancelled job stays wedged past `_MANUAL_FORCE_CANCEL_S` (or `force`
-    is True), a subsequent Stop detaches the job slot so Stop and the
-    composer never remain permanently disabled.
+    Stop only sets ``cancel_event`` (which aborts cancellable HTTP/stream I/O
+    and any rate-limit pause wait), tells the model client to close its live
+    socket, clears the visible rate-limit card, and wakes agent waiters
+    (_perm_slots, _answers, review). It NEVER injects an asynchronous
+    KeyboardInterrupt into the worker thread, so a multi-file edit, checkpoint
+    or WAL write is never interrupted mid-transaction. If a cancelled job stays
+    wedged past ``_MANUAL_FORCE_CANCEL_S`` (or ``force`` is True), a subsequent
+    Stop detaches the job slot so Stop and the composer never remain disabled.
     """
     now = time.time()
+    job = None
+    force_target = None
+    client = None
+    rate_provider = ""
+    clear_rate = False
     with STATE.lock:
         job = STATE.job
+        rl = getattr(STATE, "rate_limit", None)
+        if isinstance(rl, dict):
+            rate_provider = str(rl.get("provider") or "")
+        clear_rate = rl is not None
         if job is None or not job.active:
-            # WP-9105 5C: a parked/blocked job is no longer active, but Stop
-            # must still clear the visible rate-limit countdown card.
-            clear = getattr(STATE, "clear_rate_limit", None)
-            if callable(clear):
-                try:
-                    clear()
-                except Exception:
-                    pass
-            return False
-        if job.cancelled:
-            cancelled_at = float(getattr(job, "cancelled_at", 0.0) or 0.0)
-            if not force and (not cancelled_at or (now - cancelled_at) < _MANUAL_FORCE_CANCEL_S):
-                return False
-            force_target = job
+            if clear_rate:
+                clear = getattr(STATE, "clear_rate_limit", None)
+                if callable(clear):
+                    try:
+                        clear()
+                    except Exception:
+                        pass
+            job = None
         else:
-            force_target = None
-            job.cancelled = True
-            job.cancelled_at = now
-            job.stop_reason = "Stopped by user"
-            job.stream_phase = "stopped"
-            event = getattr(job, "cancel_event", None)
-            if event is not None:
-                try:
-                    event.set()
-                except (RuntimeError, ValueError, AttributeError) as exc:
-                    logger.debug("Could not signal job cancellation event: %s", exc)
-            client = getattr(job, "client", None)
-            if client is not None and hasattr(client, "cancel_event"):
-                try:
-                    client.cancel_event = event
-                except (AttributeError, TypeError, ValueError) as exc:
-                    logger.debug("Could not attach cancellation event to client: %s", exc)
-            thread = job.thread
-            if thread is not None and thread.is_alive() and thread.ident:
-                ctypes.pythonapi.PyThreadState_SetAsyncExc(
-                    ctypes.c_ulong(thread.ident), ctypes.py_object(KeyboardInterrupt))
+            if job.cancelled:
+                cancelled_at = float(getattr(job, "cancelled_at", 0.0) or 0.0)
+                if not force and (not cancelled_at or (now - cancelled_at) < _MANUAL_FORCE_CANCEL_S):
+                    return False
+                force_target = job
+            else:
+                force_target = None
+                job.cancelled = True
+                job.cancelled_at = now
+                job.stop_reason = "Stopped by user"
+                job.stream_phase = "stopped"
+                event = getattr(job, "cancel_event", None)
+                if event is not None:
+                    try:
+                        event.set()
+                    except (RuntimeError, ValueError, AttributeError) as exc:
+                        logger.debug("Could not signal job cancellation event: %s", exc)
+                # W041: wake a parked rate-limit hook immediately; it observes
+                # cancel_event and returns False without sending another call.
+                wake = getattr(job, "_rate_limit_wake", None)
+                if wake is not None:
+                    try:
+                        wake.set()
+                    except (RuntimeError, ValueError, AttributeError):
+                        pass
+                client = getattr(job, "client", None)
+                if client is not None and hasattr(client, "cancel_event"):
+                    try:
+                        client.cancel_event = event
+                    except (AttributeError, TypeError, ValueError) as exc:
+                        logger.debug("Could not attach cancellation event to client: %s", exc)
+            if clear_rate:
+                clear = getattr(STATE, "clear_rate_limit", None)
+                if callable(clear):
+                    try:
+                        clear()
+                    except Exception:
+                        pass
+    if job is None:
+        if clear_rate:
+            _publish_rate_limit_resume(STATE, rate_provider)
+        return False
+    if clear_rate:
+        _publish_rate_limit_resume(STATE, rate_provider)
     if force_target is not None:
         return STATE.force_end_cancelled_job(force_target)
     try:
@@ -1716,7 +1909,13 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
     unwinds after a newer job claimed the slot never releases the newer job's
     workspace lock nor restores the shared client/agent/cfg it no longer owns.
     """
-    target_state = target_state if target_state is not None else STATE
+    target_state = (target_state if target_state is not None
+                    else getattr(job, "_state", STATE))
+    if target_state is not None and hasattr(target_state, "_resolve"):
+        try:
+            target_state = target_state._resolve()
+        except Exception:
+            pass
     cfg, client, root = p.cfg, p.client, p.root
     if cfg is not None and cfg is STATE.cfg:
         cfg = session_ctx.clone_config(cfg)
@@ -1800,6 +1999,47 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
     had = {k: cfg.__dict__.get(k, _MISSING)
            for k in ("_steer", "_interactive", "_ask_user", "_cancel_event")}
     cfg._cancel_event = job.cancel_event
+    saved_gui_pause_hook = _MISSING
+    saved_auto_resume = _MISSING
+    saved_client_pause_hook = _MISSING
+    saved_inline_auth = _MISSING
+    gui_pause_hook = None
+    if cfg is not None:
+        user_auto = _rate_limit_auto_enabled(target_state, job, cfg)
+        try:
+            job._rate_limit_user_auto = user_auto
+        except Exception:
+            pass
+        saved_gui_pause_hook = cfg.__dict__.get(
+            "_rate_limit_pause_hook", _MISSING)
+        saved_auto_resume = getattr(
+            cfg, "auto_resume_rate_limits", _MISSING)
+        gui_pause_hook = _make_rate_limit_pause_hook(target_state, job, cfg)
+        try:
+            cfg._rate_limit_pause_hook = gui_pause_hook
+            # W041: the GUI hook parks/resumes long cooldowns cooperatively and
+            # reads the live user preference itself, so the client must always
+            # reach the hook (auto-resume off still parks until toggled on/Stop).
+            cfg.auto_resume_rate_limits = True
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.debug("Could not install GUI rate-limit pause hook: %s", exc)
+            pass
+    if client is not None and gui_pause_hook is not None:
+        saved_client_pause_hook = getattr(
+            client, "_rate_limit_pause_hook", _MISSING)
+        try:
+            client._rate_limit_pause_hook = gui_pause_hook
+        except (AttributeError, TypeError, ValueError):
+            pass
+        saved_inline_auth = getattr(
+            client, "_in_place_wait_authorized", _MISSING)
+        if callable(saved_inline_auth):
+            def _gui_no_inline_rate_wait(_retry_after_s):
+                return False
+            try:
+                client._in_place_wait_authorized = _gui_no_inline_rate_wait
+            except (AttributeError, TypeError, ValueError):
+                saved_inline_auth = _MISSING
     if interactive:
         cfg._interactive = True
         cfg._ask_user = STATE.ask_user
@@ -1858,6 +2098,34 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
                     cfg.__dict__.pop(k, None)
                 else:
                     cfg.__dict__[k] = v
+            if saved_gui_pause_hook is _MISSING:
+                cfg.__dict__.pop("_rate_limit_pause_hook", None)
+            else:
+                try:
+                    cfg._rate_limit_pause_hook = saved_gui_pause_hook
+                except (AttributeError, TypeError, ValueError):
+                    pass
+            if saved_auto_resume is not _MISSING:
+                try:
+                    cfg.auto_resume_rate_limits = saved_auto_resume
+                except (AttributeError, TypeError, ValueError):
+                    pass
+            if client is not None:
+                if saved_client_pause_hook is _MISSING:
+                    try:
+                        delattr(client, "_rate_limit_pause_hook")
+                    except (AttributeError, TypeError):
+                        pass
+                else:
+                    try:
+                        client._rate_limit_pause_hook = saved_client_pause_hook
+                    except (AttributeError, TypeError, ValueError):
+                        pass
+                if saved_inline_auth is not _MISSING:
+                    try:
+                        client._in_place_wait_authorized = saved_inline_auth
+                    except (AttributeError, TypeError, ValueError):
+                        pass
 
         owns = _owns_state(target_state, job)
         if owns:

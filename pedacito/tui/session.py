@@ -23,6 +23,7 @@ from .. import workspace
 from .. import agent as agent_mod
 from .. import config as config_mod
 from .. import llm as llm_mod
+from ..llm.diagnostics import _MAX_INLINE_RATE_WAIT
 from ..llm.errors import RateLimitPausedError
 from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _SWAP_ARROW, _as_float, _as_int, _isatty, _safe_glyph, _screen_size, _untrusted_text, enable_vt_mode, screen_reader_requested
 from .commands import CommandsMixin
@@ -949,8 +950,14 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             tail = f" ({phase})" if phase else ""
             self.activity.append(f"[llm] Waiting for {label}...{tail}")
         elif kind == "rate_limit":
+            cancel_ev = getattr(self, "_cancel_event", None)
+            if cancel_ev is not None and cancel_ev.is_set():
+                self._stream_status = "cancelling..."
+                self._dirty = True
+                return
             provider = str(fields.get("provider") or "provider")
             phase = str(fields.get("phase") or "")
+            hard_quota = bool(fields.get("hard_quota"))
             try:
                 reset_at = float(fields.get("reset_at") or 0.0)
             except (TypeError, ValueError):
@@ -968,15 +975,40 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             if reset_at:
                 reset_txt = (", resets " +
                              time.strftime("%H:%M:%S", time.localtime(reset_at)))
-            self._stream_status = (
-                f"[rate limited by {provider} \u2014 resuming in "
-                f"{remaining:.0f}s; press Esc/Ctrl+C to cancel{reset_txt}]")
+            auto_resume = bool(getattr(
+                self.cfg, "auto_resume_rate_limits", False))
+            try:
+                retry_after = float(fields.get("retry_after_s") or remaining)
+            except (TypeError, ValueError):
+                retry_after = remaining
+            # Short cooldowns wait inline inside LLMClient even with
+            # auto_resume off; long cooldowns only wait in place when
+            # auto-resume is on (hook/authorized wait). Otherwise "resuming"
+            # would promise a continuation that already terminated.
+            will_resume = bool(
+                not hard_quota
+                and (auto_resume or retry_after <= _MAX_INLINE_RATE_WAIT))
+            if will_resume:
+                self._stream_status = (
+                    f"[rate limited by {provider} \u2014 resuming in "
+                    f"{remaining:.0f}s; press Esc/Ctrl+C to cancel{reset_txt}]")
+            else:
+                why = ("hard quota exhausted" if hard_quota
+                       else "auto-resume is off")
+                self._stream_status = (
+                    f"[rate limited by {provider} \u2014 paused ({why})"
+                    f"{reset_txt}; press Esc/Ctrl+C to cancel]")
             if phase != "waiting":
                 self.activity.append(self._stream_status)
                 self.clear_run_grants()
             self._dirty = True
             return
         elif kind == "rate_limit_resume":
+            cancel_ev = getattr(self, "_cancel_event", None)
+            if cancel_ev is not None and cancel_ev.is_set():
+                self._stream_status = "cancelling..."
+                self._dirty = True
+                return
             self.clear_run_grants()
             self.revalidate_policy_grants()
             self._stream_status = "[rate limit reset; resuming]"
@@ -1908,6 +1940,17 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self.cfg._cancel_event = cancel_event
         except Exception:
             pass
+        try:
+            # W041: only auto-resume-enabled TUI runs get the in-place pause
+            # hook; without it a long cooldown parks the pending call instead
+            # of ending the task with a misleading "resuming" message.
+            if bool(getattr(self.cfg, "auto_resume_rate_limits", False)):
+                self.cfg._rate_limit_pause_hook = (
+                    self._make_rate_limit_pause_hook(cancel_event))
+            else:
+                self.cfg.__dict__.pop("_rate_limit_pause_hook", None)
+        except Exception:
+            pass
         if self.client is not None:
             # Never echo streamed tokens to the real stdout while the
             # split-screen alt-buffer is active (the transcript renders them).
@@ -2039,14 +2082,70 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._run_ctx = ctx
         return session_ctx.use_session(ctx)
 
+    def _make_rate_limit_pause_hook(self, cancel_event):
+        """In-place TUI rate-limit pause/resume hook (W041, daemon parity).
+
+        Installed only when ``auto_resume_rate_limits`` is enabled. The pending
+        LLM call parks cooperatively until ``reset_at`` (or Ctrl-C/Esc wakes
+        ``cancel_event`` and returns False, so the client aborts with zero
+        further requests)."""
+        def hook(provider: str, cred_id: str, reset_at: float,
+                 retry_after_s: float, hard_quota: bool) -> bool:
+            provider = str(provider or "provider")
+            try:
+                reset_at = float(reset_at or 0.0)
+            except (TypeError, ValueError):
+                reset_at = 0.0
+            if reset_at <= 0.0:
+                reset_at = time.time() + max(0.0, float(retry_after_s or 0.0))
+            reset_txt = (", resets " + time.strftime(
+                "%H:%M:%S", time.localtime(reset_at))) if reset_at else ""
+            self.clear_run_grants()
+            while True:
+                if cancel_event.is_set():
+                    self._stream_status = "cancelling..."
+                    self._dirty = True
+                    return False
+                now = time.time()
+                remaining = max(0.0, reset_at - now)
+                auto_resume = bool(getattr(
+                    self.cfg, "auto_resume_rate_limits", False))
+                if auto_resume and not hard_quota:
+                    if remaining <= 0.0:
+                        self.clear_run_grants()
+                        self.revalidate_policy_grants()
+                        self._on_event("rate_limit_resume",
+                                       {"provider": provider})
+                        return True
+                    self._stream_status = (
+                        f"[rate limited by {provider} \u2014 resuming in "
+                        f"{remaining:.0f}s; press Esc/Ctrl+C to cancel"
+                        f"{reset_txt}]")
+                    wait_s = min(0.25, remaining)
+                else:
+                    why = ("hard quota exhausted" if hard_quota
+                           else "auto-resume is off")
+                    self._stream_status = (
+                        f"[rate limited by {provider} \u2014 paused ({why})"
+                        f"{reset_txt}; press Esc/Ctrl+C to cancel]")
+                    wait_s = 0.25
+                self._dirty = True
+                cancel_event.wait(wait_s)
+        return hook
+
     def _show_rate_limit_pause(self, exc) -> None:
-        """Surface a clear, actionable rate-limit pause (WP-9105 5C).
+        """Surface a clear, actionable rate-limit pause (W041).
 
         Called from the worker thread when ``RateLimitPausedError`` escapes the
-        run (auto_resume off / hard quota / budget). Appends the true reset
-        time + a hint to the activity pane (the same list the ``rate_limit``
-        event handler already writes from the worker), never raises."""
+        run (auto_resume off / hard quota / budget / retry cap). Appends the
+        true reset time + an honest hint to the activity pane, never falsely
+        promising an in-place continuation that already terminated."""
         try:
+            cancel_ev = getattr(self, "_cancel_event", None)
+            if cancel_ev is not None and cancel_ev.is_set():
+                self._stream_status = "cancelling..."
+                self._dirty = True
+                return
             self.clear_run_grants()
             self.revalidate_policy_grants()
             provider = str(getattr(exc, "provider", "") or "provider")
@@ -2057,12 +2156,17 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             label = (time.strftime("%H:%M:%S", time.localtime(reset_at))
                      if reset_at else "unknown")
             auto_resume = bool(getattr(self.cfg, "auto_resume_rate_limits", False))
-            hint = (
-                "auto-resume is on; the task will continue once the provider "
-                "cooldown expires"
-                if auto_resume
-                else "enable auto-resume (auto_resume_rate_limits = true) or "
-                     "re-run the task to continue")
+            hard_quota = bool(getattr(exc, "hard_quota", False))
+            if hard_quota:
+                hint = ("hard quota exhausted; top up or switch credentials/"
+                        "providers before retrying")
+            elif auto_resume:
+                hint = ("auto-resume is on but the task stopped before it could "
+                        "resume; re-run the task after the cooldown")
+            else:
+                hint = ("auto-resume is off; enable "
+                        "auto_resume_rate_limits = true or re-run the task to "
+                        "continue")
             msg = (f"Rate limited by {provider}: limits reset at {label}; the "
                    f"task is paused. {hint}.")
             self.activity.append(msg)
@@ -2178,11 +2282,13 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._reset_client_cancel_state()
         self._cancel_started_at = 0.0
         self._worker_cancel_events: dict[int, threading.Event] = {}
-        self._stream_status = ""
-        self._stream_phase = ""
         self._poll_events(force=True)
         self._stop_watcher()
         self._restore_stream_capture()
+        # Clear the transient status AFTER the final event poll so a late
+        # rate-limit countdown record cannot repopulate stale status text.
+        self._stream_status = ""
+        self._stream_phase = ""
         self._sync_telemetry()
         on_done = self._task_on_done
         self._task_thread = None
@@ -2198,6 +2304,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 self.cfg.__dict__.pop("_steer", None)
                 self.cfg.__dict__.pop("_ask_user", None)
                 self.cfg.__dict__.pop("_cancel_event", None)
+                self.cfg.__dict__.pop("_rate_limit_pause_hook", None)
         except Exception:
             pass
         if on_done is not None and not bool(getattr(self, "_quitting", False)):
