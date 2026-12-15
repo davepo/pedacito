@@ -994,12 +994,65 @@ def run_evolution(root, *, cfg: EvolutionConfig | None = None,
 def promote_candidate(root, run_id, candidate_id, *, dry_run: bool = True) -> dict:
     """Preview (default) or apply a promoted candidate's patch to ``root``.
 
+    R12-NEW-03: enforces the promotion gate before any write -- the candidate
+    must have ``meta.promoted is True`` / ``status == "promoted"`` and a
+    comparison that cleared ``min_delta`` with no hallucination block or
+    negative delta. A rejected/evaluated candidate, a missing candidate id,
+    or a malformed archive returns ``ok=False`` with an actionable reason
+    instead of raising a traceback.
+
     Re-verifies ``is_evolution_allowed_path`` on every cumulative changed file
     before writing, and writes only through atomic ``fileio.write_bytes``.
     """
     from . import fileio
     archive = EvolutionArchive(root, run_id=run_id)
-    snapshots = archive.cumulative_snapshots(candidate_id)
+    try:
+        cand = archive.load_candidate(candidate_id, run_id)
+        snapshots = archive.cumulative_snapshots(candidate_id, run_id)
+    except EvolutionError as exc:
+        return {"ok": False, "candidate_id": candidate_id,
+                "dry_run": dry_run,
+                "reason": (f"candidate {candidate_id!r} not found or "
+                           f"unreadable in run {run_id!r}: {exc}")}
+    meta = cand.get("meta") or {}
+    status = str(meta.get("status") or "")
+    comparison = meta.get("comparison")
+    comparison = comparison if isinstance(comparison, dict) else {}
+    reason = ""
+    if meta.get("promoted") is not True:
+        detail = str(comparison.get("reason") or "").strip()
+        reason = (f"candidate {candidate_id!r} was not promoted "
+                  f"(status={status or 'unknown'})")
+        if detail:
+            reason += f": {detail}"
+    elif status and status != "promoted":
+        reason = (f"candidate {candidate_id!r} has status {status!r}, not "
+                  "'promoted'")
+    elif comparison.get("hallucination_blocked"):
+        reason = ("candidate was blocked by the hallucination-gated "
+                  "all-pass regression gate")
+    elif comparison.get("promoted") is False:
+        reason = (f"candidate comparison did not clear the promotion gate: "
+                  f"{comparison.get('reason') or 'promoted=false'}")
+    else:
+        delta = comparison.get("delta")
+        min_delta = comparison.get("min_delta")
+        if isinstance(delta, (int, float)) and not isinstance(delta, bool) \
+                and delta < 0:
+            reason = (f"candidate has negative metric delta {delta:.4f} "
+                      "(refusing promotion)")
+        elif isinstance(delta, (int, float)) \
+                and not isinstance(delta, bool) \
+                and isinstance(min_delta, (int, float)) \
+                and not isinstance(min_delta, bool) \
+                and delta + 1e-9 < min_delta:
+            reason = (f"candidate delta {delta:.4f} is below min_delta "
+                      f"{min_delta:.4f} (refusing promotion)")
+    if reason:
+        return {"ok": False, "candidate_id": candidate_id,
+                "dry_run": dry_run, "status": status,
+                "reason": reason,
+                "changed_files": sorted(snapshots)}
     diff = _unified_diff({}, snapshots)
 
     for rel in snapshots:

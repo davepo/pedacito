@@ -359,6 +359,71 @@ def _obs_code_fields(obs: str) -> dict:
     code = autopsy_mod.classify_observation(obs)
     return {"obs_code": code} if code else {}
 
+
+def _step_preview(obs: str, limit: int = 2000) -> str:
+    """Bounded actual observation text persisted on a `step` event.
+
+    R1-NEW-03: error cards used to carry only `obs_chars` (e.g. a silent
+    `✗ error` / `(33 chars observed)`) so the GUI/TUI could not show WHY a
+    tool failed. Persisting the real observation text makes the expandable
+    lookup card honest without unbounded event growth.
+    """
+    text = str(obs or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "\n...[observation truncated for event]"
+
+
+def _execute_approved_delegation(agent, messages, gathered) -> bool:
+    """Execute an approved DelegationRunPlan worker roster once (R4-NEW-01).
+
+    On 4B/9B tiers a model often never emits a `task` call even when the user
+    approved a preflight roster. The approved roster is authoritative, so the
+    harness dispatches each planned worker (role/profile/scope, dependency
+    order preserved) through the normal `task` tool and feeds the findings
+    into the gather conversation. Returns True when a roster ran.
+    """
+    cfg = getattr(agent, "cfg", None)
+    if cfg is None or getattr(cfg, "_delegation_plan_executed", False):
+        return False
+    if getattr(cfg, "_subagent_role", None) or \
+            getattr(agent, "_subagent_role", None):
+        return False
+    try:
+        from ..tools.schema import approved_delegation_step
+        step = approved_delegation_step(cfg)
+    except Exception:
+        step = None
+    if not step:
+        return False
+    try:
+        cfg._delegation_plan_executed = True
+    except Exception:
+        pass
+    action = str(step.get("action") or "task")
+    try:
+        obs = dispatch(agent.index, cfg, step, client=agent.client,
+                       agent=agent)
+    except Exception as exc:  # a delegation failure is an observation
+        obs = (f"ERROR: approved delegation failed "
+               f"({type(exc).__name__}: {str(exc)[:200]}).")
+    obs = safety.frame("task", obs, cfg)
+    obs = agent._cap_observation("task", obs)
+    gathered.append(f"--- task approved-roster\n{obs}")
+    agent.steps_log.append("0. task approved-roster (delegation plan)")
+    if messages:
+        messages.append({"role": "assistant", "content": _compact(step)})
+        messages.append({"role": "user",
+                         "content": f"RESULT:\n{obs}\n\n[Approved delegation "
+                                    "roster executed. Use these worker findings "
+                                    "to finish the task.]"})
+    agent._emit("step", n=0, action=action,
+               detail="approved-delegation-roster",
+               obs_chars=len(obs), preview=_step_preview(obs),
+               auto=True, delegated=True,
+               **_obs_code_fields(obs))
+    return True
+
 # Consecutive malformed steps (rejected before dispatch, so they never reach
 # the dispatched-error streak) before gather gives up and answers with what
 # it has (BUG-209).
@@ -1915,6 +1980,19 @@ def run_gather(agent, task: str, verbose: bool = True,
     # Files the task text names but no `read` has covered yet, refreshed
     # after every successful read for the `done` nudge.
     agent._targets_text = getattr(agent, "task_targets", None) or task
+    # R1-NEW-02: remember the task's concrete target files on the requirement
+    # tracker so a successful read of a named target satisfies file-read
+    # requirements even when a clause's mined terms are generic.
+    try:
+        _wanted = agent._task_file_targets(agent._targets_text)
+        _target_keys = {
+            _norm_key(rel) for rel in agent.index.files
+            if any(file_token_match(_norm_key(rel), w) for w in _wanted)
+        }
+        if _target_keys:
+            agent.requirements.task_files = set(_target_keys)
+    except Exception:
+        pass
     agent._unread_files: list[str] = agent._compute_unread(agent._targets_text)
     # Inputs for the opt-in write allowlist (cfg.auto_allowlist): the live
     # read ledger (same dict object, so it grows as gather reads) and the
@@ -1960,6 +2038,10 @@ def run_gather(agent, task: str, verbose: bool = True,
         budget = agent._prefetch_step0(task, messages, gathered, spans,
                                       budget, nudge, verbose, gclient)
 
+    # R4-NEW-01: an approved preflight worker roster is executable even on
+    # 4B/9B tiers; dispatch it once before the model's first lookup turn.
+    if not is_repair:
+        _execute_approved_delegation(agent, messages, gathered)
     step = 0
     step_schema = _svc.schema_for(agent.cfg)
     done_confirmed = False   # one-shot "are you really done?" after a truncated reply
@@ -2140,8 +2222,10 @@ def run_gather(agent, task: str, verbose: bool = True,
                              "content": _compact(payload)})
             messages.append({"role": "user",
                              "content": f"RESULT:\n{obs}\n\n{nudge(step + 1)}"})
-        agent._emit("step", n=step, action=act, detail=detail[:120],
-                   obs_chars=len(obs), auto=True)
+        agent._emit("step", n=step, action=act,
+                   detail=detail[:120], obs_chars=len(obs),
+                   preview=_step_preview(obs), auto=True,
+                   **_obs_code_fields(obs))
         return changed or True
 
     def _requirement_assist(tail: bool = False) -> bool:
@@ -2481,8 +2565,9 @@ def run_gather(agent, task: str, verbose: bool = True,
             agent.steps_log.append(
                 f"{step}. read (rejected: {rejected_why})")
             agent._emit("step", n=step, action=action,
-                       detail=rejected_label,
-                       obs_chars=len(obs), error=True)
+                       detail=rejected_label, obs_chars=len(obs),
+                       preview=_step_preview(obs), error=True,
+                       **_obs_code_fields(obs))
             messages.append({"role": "assistant",
                              "content": _compact(stepjson)})
             messages.append({"role": "user",
@@ -2874,7 +2959,10 @@ def run_gather(agent, task: str, verbose: bool = True,
             # so the model does not lock onto one range.
             m = _READ_HEAD_RX.match(obs)
             if m:
-                key = _norm_key(m.group(1))
+                header_rel = m.group(1).strip()
+                canonical_rel = (agent.index.resolve_file(header_rel)
+                                 or header_rel)
+                key = _norm_key(canonical_rel)
                 s_, e_ = int(m.group(2)), int(m.group(3))
                 prior = list(spans.get(key, []))
                 new_lines = _read_has_new_lines(obs, prior)
@@ -2882,11 +2970,20 @@ def run_gather(agent, task: str, verbose: bool = True,
                 read_delta = _delta_len(obs, prior)
                 duplicate_read = (action == "read" and not new_lines)
                 spans.setdefault(key, []).append((s_, e_))
+                # Also credit the requested path alias so `_compute_unread`
+                # and requirement matching agree on ./ or resolved spellings.
+                raw_req = str(stepjson.get("file") or "").strip()
+                if raw_req and not str(stepjson.get("symbol") or "").strip():
+                    req_rel = (agent.index.resolve_file(raw_req)
+                               or fileio.normalise_rel(raw_req))
+                    req_key = _norm_key(req_rel) if req_rel else ""
+                    if req_key and req_key != key:
+                        spans.setdefault(req_key, []).append((s_, e_))
                 if agent.requirements:
                     agent.requirements.observe_read(
-                        m.group(1).strip(), s_, e_, obs, agent.index)
+                        canonical_rel, s_, e_, obs, agent.index)
                 if duplicate_read:
-                    obs = (f"{m.group(1).strip()} lines {s_}-{e_}: "
+                    obs = (f"{header_rel} lines {s_}-{e_}: "
                            "[already read; this range contains no new "
                            "source. Do not repeat it -- choose `done` or "
                            "a different file/range.]")
@@ -2912,12 +3009,11 @@ def run_gather(agent, task: str, verbose: bool = True,
                                 rel, s_, e_, obs, agent.index)
             if not duplicate_read:
                 did_read = True
-                read_nudged = False     # progress re-arms the coverage nudge
                 # Path-scoped rules ride the OBSERVATION TAIL only, never
                 # the system prompt: mid-gather prompt edits would break
                 # the byte-stable prefix the server cache pins.
                 if m:
-                    obs += agent._scoped_rules(m.group(1).strip())
+                    obs += agent._scoped_rules(header_rel)
                 elif action == "context":
                     rel = str(stepjson.get("file") or "").strip()
                     if not rel:
@@ -2925,7 +3021,15 @@ def run_gather(agent, task: str, verbose: bool = True,
                         rel = fm.group(1) if fm else ""
                     if rel:
                         obs += agent._scoped_rules(rel)
+            _before_unread = set(agent._unread_files or ())
             agent._unread_files = agent._compute_unread(agent._targets_text)
+            # Re-arm the one-shot "read your targets" nudge only when this
+            # read actually cleared an unread target (not on duplicate /
+            # unrelated reads, which caused repeated read loops).
+            if _before_unread and len(agent._unread_files) < len(_before_unread):
+                read_nudged = False
+            elif not _before_unread:
+                read_nudged = False
         # Progress also means a lookup step RESOLVED a symbol the ledger
         # has never seen: naming a definition is information the answer
         # phase could not derive from an earlier turn.
@@ -2956,8 +3060,9 @@ def run_gather(agent, task: str, verbose: bool = True,
             item = f"--- {action} {arg} {'not written' if is_unwritten_dry else 'failed'}: {obs[:160]}"
             gathered.append(item)
             extra_step = {"dry_run": True} if is_unwritten_dry else {}
-            agent._emit("step", n=step, action=action, detail=arg[:120],
-                       obs_chars=len(obs), error=True, **extra_step,
+            agent._emit("step", n=step, action=action,
+                       detail=arg[:120], obs_chars=len(obs),
+                       preview=_step_preview(obs), error=True, **extra_step,
                        **_obs_code_fields(obs))
             messages.append({"role": "assistant", "content": _compact(stepjson)})
             messages.append({"role": "user",
@@ -3079,8 +3184,9 @@ def run_gather(agent, task: str, verbose: bool = True,
             agent._record_evidence(obs, step)
         step_extra = ({"staged": True, "dry_run": True}
                       if obs.startswith("STAGED for Diff Review") else {})
-        agent._emit("step", n=step, action=action, detail=str(detail)[:120],
-                   obs_chars=len(obs), duplicate=duplicate_read,
+        agent._emit("step", n=step, action=action,
+                   detail=str(detail)[:120], obs_chars=len(obs),
+                   preview=_step_preview(obs), duplicate=duplicate_read,
                    **step_extra, **_obs_code_fields(obs))
         messages.append({"role": "assistant", "content": _compact(stepjson)})
         messages.append({"role": "user",

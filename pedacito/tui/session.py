@@ -993,7 +993,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 dur_ms = 0
             self._last_step_t = now_t
             ok = not bool(fields.get("error", False))
-            output = str(fields.get("output") or fields.get("preview")
+            output = str(fields.get("output_preview")
+                         or fields.get("output") or fields.get("preview")
                          or fields.get("obs") or "")
             if not output and fields.get("obs_chars"):
                 output = f"({int(fields['obs_chars'])} chars observed)"
@@ -1007,10 +1008,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     self._tool_call_targets, target_key)
             if existing is not None:
                 # The same invocation was already recorded (as a tool_call or
-                # an earlier step). Keep one line/card; refresh its timing.
+                # an earlier step). Keep one line/card; refresh its timing and
+                # attach the persisted observation/error text when it arrives.
                 card = self.get_tool_card(existing)
-                if card is not None and dur_ms:
-                    card["duration_ms"] = dur_ms
+                if card is not None:
+                    if dur_ms:
+                        card["duration_ms"] = dur_ms
+                    if output and not card.get("output"):
+                        card["output"] = _untrusted_text(output)
+                    if not ok:
+                        card["ok"] = False
                 self._tool_dedupe_keys[key] = existing
                 self._dirty = True
                 return
@@ -1060,7 +1067,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             call_id = str(fields.get("id") or "")
             name = str(fields.get("name") or "tool")
             ok = bool(fields.get("ok", True))
-            preview = str(fields.get("preview") or fields.get("output") or "")
+            preview = str(fields.get("output_preview")
+                          or fields.get("preview")
+                          or fields.get("output") or "")
             dur_ms = _as_int(fields.get("duration_ms"), 0)
             started = self._tool_call_starts.pop(call_id, None)
             if started is not None:

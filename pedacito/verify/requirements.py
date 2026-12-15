@@ -1329,6 +1329,69 @@ def _nested_markdown_clauses(text: str) -> list[str]:
     return leaves
 
 
+# R1-NEW-05: harness-injected scaffolding that is never a user requirement.
+# 1) `CREATE-NEW-FILE GUIDANCE` appended by the Auto coordinator when a step
+#    creates a new file; its "EMPTY SEARCH" / "write tool" prose was mined as
+#    phantom clauses ("required literal text is missing: 'write'").
+_CREATE_GUIDANCE_RE = re.compile(
+    r"(?ms)^[ \t]*CREATE-NEW-FILE GUIDANCE[ \t]*\n"
+    r"(?:"
+    r".*?Never fabricate SEARCH text for a path that does not exist yet\."
+    r"|.*?(?=\n[ \t]*\n|\n[ \t]*#{1,6}[ \t]|\Z)"
+    r")")
+# 2) The GUI/TUI "Fix This Crash" prompt pastes the whole pytest traceback
+#    (`Command: ...`, `Exit code: ...`, `Output: ...`). Its failure body is a
+#    tool transcript, not user-authored requirement prose.
+_CRASH_COMMAND_RE = re.compile(r"^[ \t]*Command[ \t]*:", re.IGNORECASE)
+_CRASH_HEADER_RE = re.compile(
+    r"^[ \t]*(?:Exit code[ \t]*:|Output[ \t]*:|Note: Output (?:was )?truncated)",
+    re.IGNORECASE)
+_CRASH_TAIL_RE = re.compile(
+    r"^[ \t]*(?:Reproduce\b|Please reproduce\b|Re-run\b)", re.IGNORECASE)
+
+
+def _strip_crash_transcripts(text: str) -> str:
+    """Remove pasted `Fix This Crash` command/exit/output blocks (R1-NEW-05).
+
+    The block starts at a ``Command:`` line whose next few lines carry an
+    ``Exit code:``/``Output:`` header and runs to the trailing ``Reproduce...``
+    boilerplate (or next task marker/end). Everything the user wrote before
+    the block and the repair instruction after it are preserved."""
+    lines = (text or "").splitlines(keepends=True)
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        if _CRASH_COMMAND_RE.match(lines[i]):
+            header = any(_CRASH_HEADER_RE.match(lines[j])
+                         for j in range(i + 1, min(len(lines), i + 8)))
+            if header:
+                k = i + 1
+                while k < len(lines):
+                    if _CRASH_TAIL_RE.match(lines[k]) or _TASK_MARKER_RE.match(
+                            "\n" + lines[k]):
+                        break
+                    k += 1
+                # Preserve a separating blank line around the removed block.
+                if out and out[-1].strip() and k < len(lines) and lines[k].strip():
+                    out.append("\n")
+                i = k
+                continue
+        out.append(lines[i])
+        i += 1
+    return "".join(out)
+
+
+def strip_injected_task_scaffolding(text: str) -> str:
+    """Remove Pedacito's injected creation guidance and crash transcripts.
+
+    Applied before coverage-clause extraction in both ``_requirements_from_task``
+    and ``clean_task_for_coverage`` (R1-NEW-05). A clean user task comes back
+    byte-identical (modulo no match)."""
+    t = _CREATE_GUIDANCE_RE.sub("", text or "")
+    t = _strip_crash_transcripts(t)
+    return t
+
+
 def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
     # Only the CURRENT task is mined. An injected handoff/checkpoint carries
     # earlier session notes above a `NEW TASK` / `CURRENT TASK` / `TASK`
@@ -1340,6 +1403,9 @@ def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
     # R-102 / F-03c / F-11: gate / review-packet / autopsy prose is verification
     # failure output, never a requirement of the current task.
     task = strip_review_packet_context(task)
+    # R1-NEW-05: injected creation guidance and pasted crash tracebacks are
+    # scaffolding/tool transcripts, not user-authored requirement clauses.
+    task = strip_injected_task_scaffolding(task)
     text = re.split(r"\n(?:NEW TASK|CURRENT TASK|TASK)\n", task or "")[-1].strip()
     if not text:
         return []
@@ -1500,6 +1566,10 @@ class RequirementTracker:
     def __init__(self, task: str = "", limit: int = 16):
         self.task = task or ""
         self.items = _requirements_from_task(self.task, limit)
+        # Normalised file tokens named by the task (used to satisfy generic
+        # file-read requirements on a successful read, R1-NEW-02).
+        self.task_files = {fileio.path_key(t)
+                           for t in _FILE_TOKEN_RE.findall(self.task)}
 
     # ---- container conveniences
     def __iter__(self):
@@ -1599,7 +1669,15 @@ class RequirementTracker:
             overlap = any(
                 _same_file(rel, a_rel) and _spans_overlap(start, end, a, b)
                 for a_rel, a, b in req.anchors)
-            if not (hit or overlap):
+            # R1-NEW-02: a successful read of the file the clause names (or of
+            # a task-named target for a generic edit clause) is real read
+            # evidence even when the mined terms missed the filename.
+            names_file = _clause_names_file(req.text, rel)
+            task_target = bool(
+                req.is_edit and not _FILE_TOKEN_RE.search(req.text or "")
+                and getattr(self, "task_files", None)
+                and fileio.path_key(rel) in self.task_files)
+            if not (hit or overlap or names_file or task_target):
                 continue
             req.add_read(rel, start, end)
             if req.state != REQ_READ and self._advance(req, REQ_READ):
@@ -1864,6 +1942,7 @@ def clean_task_for_coverage(task: str) -> str:
     marker = "\nCURRENT TASK\n"
     if marker in text:
         text = text.split(marker, 1)[1]
+    text = strip_injected_task_scaffolding(text)
     cut = len(text)
     for m in _HARNESS_MARKERS:
         i = text.find(m)

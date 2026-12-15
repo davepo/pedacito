@@ -1107,8 +1107,14 @@ def _offer_rows(cfg) -> list[tuple[str, str | None]]:
     # off. `safe_mode` forces both False.
     fork_subagents = bool(getattr(cfg, "fork_subagents", True))
     subagents_on = allow_subagents or fork_subagents
+    # R4-NEW-01: an explicit `allow_subagents` or an approved DelegationRunPlan
+    # is a user grant to delegate even on tiny/small local tiers (4B/9B).
+    # Without either, the compact default remains byte-identical.
+    explicit_delegation = bool(
+        allow_subagents or getattr(cfg, "_delegation_plan", None) is not None)
     task_ok = subagents_on and (
         not tiny
+        or explicit_delegation
         or bool(str(getattr(cfg, "scout_profile", "") or "").strip())
         or bool(_PRUNE_TRIGGERS["task"].search(
             str(getattr(cfg, "_task_text", "") or ""))))
@@ -1240,22 +1246,69 @@ def _resolve_actions(cfg, task: str | None, force: tuple[str, ...] = ()):
 def _extended_task_enabled(cfg) -> bool:
     """True when the extended multi-role `task` fields should be exposed.
 
-    Kept strictly False on lean, tiny/small (4B-14B compact) tiers and on
-    default configs without `allow_subagents` or an active `_delegation_plan`
-    so Gate 4 prompt-token caps remain unchanged from v0.9.0.
+    R4-NEW-01: an explicit ``allow_subagents`` grant or an approved
+    ``_delegation_plan`` unlocks the delegation controls on EVERY non-lean
+    tier, including the tiny/small 4B-9B defaults. Default configs (no grant,
+    no plan) still return False so Gate 4 prompt-token caps stay byte-identical
+    to v0.9.0.
     """
     if cfg is None:
         return False
-    from ..prompts import is_lean_profile, pack_for
+    from ..prompts import is_lean_profile
     if is_lean_profile(cfg):
         return False
+    if getattr(cfg, "_delegation_plan", None) is not None:
+        return True
+    if bool(getattr(cfg, "allow_subagents", False)):
+        return True
+    from ..prompts import pack_for
     pack = pack_for(cfg)
     tiny, compact_tier = _tier_gate(cfg, pack)
     if tiny or compact_tier:
         return False
-    if getattr(cfg, "_delegation_plan", None) is not None:
-        return True
-    return bool(getattr(cfg, "allow_subagents", False))
+    return False
+
+
+def approved_delegation_roster(cfg) -> list[dict]:
+    """The immutable approved ``DelegationRunPlan`` workers as task specs.
+
+    Returns an ordered list of ``{role, content, profile, evidence_scope}``
+    dicts for the `task` tool. Empty when no plan (or no workers) is attached.
+    The order preserves the plan's dependency order so executing the list
+    sequentially satisfies every ``depends_on`` edge.
+    """
+    plan = getattr(cfg, "_delegation_plan", None) if cfg is not None else None
+    if plan is None:
+        return []
+    if getattr(plan, "valid", True) is False:
+        return []
+    workers = list(getattr(plan, "workers", ()) or ())
+    out: list[dict] = []
+    for worker in workers:
+        brief = str(getattr(worker, "brief", "") or "").strip()
+        if not brief:
+            continue
+        profile_obj = getattr(worker, "profile", None)
+        profile = str(getattr(profile_obj, "profile_name", "") or
+                      (profile_obj if isinstance(profile_obj, str) else "") or "")
+        out.append({
+            "role": str(getattr(worker, "role", "explore") or "explore"),
+            "content": brief,
+            "profile": profile,
+            "evidence_scope": tuple(getattr(worker, "evidence_scope", ()) or ()),
+        })
+    return out
+
+
+def approved_delegation_step(cfg) -> dict | None:
+    """A ready-to-dispatch `task` step for the approved worker roster, or None."""
+    roster = approved_delegation_roster(cfg)
+    if not roster:
+        return None
+    if len(roster) == 1:
+        item = roster[0]
+        return {"action": "task", **item}
+    return {"action": "task", "tasks": roster}
 
 
 TASK_ROLES = ("explore", "general", "verifier")
@@ -1292,14 +1345,26 @@ def task_tool_schema(cfg=None, *, extended: bool | None = None) -> dict:
                 },
             },
         }
+    roster = approved_delegation_roster(cfg) if cfg is not None else []
+    description = (
+        "Delegate a bounded task (or batched tasks) to a subagent "
+        "with optional role, profile, evidence_scope, and session_id."
+    )
+    if roster:
+        description += (
+            " Approved worker roster (all workers are authorized and will be "
+            "executed): "
+            + "; ".join(
+                f"{i + 1}. {w['role']}"
+                + (f" ({w['profile']})" if w.get("profile") else "")
+                + f": {w['content'][:120]}"
+                for i, w in enumerate(roster))
+        )
     return {
         "type": "function",
         "function": {
             "name": "task",
-            "description": (
-                "Delegate a bounded task (or batched tasks) to a subagent "
-                "with optional role, profile, evidence_scope, and session_id."
-            ),
+            "description": description,
             "parameters": {
                 "type": "object",
                 "properties": {

@@ -794,10 +794,14 @@ class RenderMixin:
 
     def _render_tool_card_text(self, card: dict) -> str:
         summary = self._format_tool_card_summary(card)
-        output = str(card.get("output") or "").strip()
+        output = str(card.get("output") or "").replace(
+            "\r\n", "\n").replace("\r", "\n").strip()
         if not card.get("expanded", False) or not output:
             return summary
-        body_lines = [f"    \u2502 {ln}" for ln in output.splitlines()]
+        body_lines = [
+            f"    \u2502 {ln}" if ln else "    \u2502"
+            for ln in output.splitlines()
+        ]
         return "\n".join([summary] + body_lines)
 
     def add_tool_card(self, action: str, detail: str = "", *,

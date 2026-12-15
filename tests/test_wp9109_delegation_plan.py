@@ -496,13 +496,28 @@ def test_task_schema_backwards_compatible_and_extended_only_when_active():
     for field in ("role", "profile", "evidence_scope", "tasks", "session_id"):
         assert field not in default_schema["properties"]
 
-    # Compact / tiny 4B-14B tier with allow_subagents=True: still compact
+    # Compact / tiny 4B-14B tier WITHOUT a delegation grant stays compact
+    tiny_default = Config()
+    tiny_default.prompt_pack = "tiny"
+    tiny_default_schema = tools.schema_for(tiny_default)
+    for field in ("role", "profile", "evidence_scope", "tasks", "session_id"):
+        assert field not in tiny_default_schema["properties"]
+
+    # R4-NEW-01: explicit allow_subagents (or an approved _delegation_plan)
+    # must unlock the extended delegation controls on 4B/9B tiers too.
     tiny_cfg = Config()
     tiny_cfg.prompt_pack = "tiny"
     tiny_cfg.allow_subagents = True
     tiny_schema = tools.schema_for(tiny_cfg)
     for field in ("role", "profile", "evidence_scope", "tasks", "session_id"):
-        assert field not in tiny_schema["properties"]
+        assert field in tiny_schema["properties"]
+
+    tiny_plan = Config()
+    tiny_plan.prompt_pack = "small"
+    tiny_plan._delegation_plan = object()
+    tiny_plan_schema = tools.schema_for(tiny_plan)
+    for field in ("role", "profile", "evidence_scope", "tasks", "session_id"):
+        assert field in tiny_plan_schema["properties"]
 
     # Non-compact orchestrator with allow_subagents=True: extended fields present & optional
     orch_cfg = Config()

@@ -229,11 +229,26 @@ def _cmd_evolve(args) -> int:
             return 1
         candidate_id = getattr(args, "candidate_id", None)
         if not candidate_id:
-            print("evolve promote needs a candidate id", file=sys.stderr)
+            detail = ("evolve promote requires a candidate id "
+                      "(usage: pdc evolve promote <candidate-id> [--apply] "
+                      "[--root PATH])")
+            if as_json:
+                print(json.dumps({"ok": False, "detail": detail}))
+            else:
+                print(detail, file=sys.stderr)
             return 2
-        result = evolve_mod.promote_candidate(
-            root, archive.run_id, candidate_id,
-            dry_run=not bool(getattr(args, "apply", False)))
+        try:
+            result = evolve_mod.promote_candidate(
+                root, archive.run_id, candidate_id,
+                dry_run=not bool(getattr(args, "apply", False)))
+        except evolve_mod.EvolutionError as exc:
+            detail = f"evolve promote failed: {exc}"
+            if as_json:
+                print(json.dumps({"ok": False, "candidate_id": candidate_id,
+                                  "detail": str(exc)}))
+            else:
+                print(detail, file=sys.stderr)
+            return 1
         if as_json:
             print(json.dumps(result, ensure_ascii=False, indent=2,
                              default=str))

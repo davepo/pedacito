@@ -46,6 +46,7 @@ import ast
 import contextlib
 import contextvars
 import concurrent.futures
+import difflib
 import fnmatch
 import inspect
 import io
@@ -195,6 +196,41 @@ def _code_shaped_prose(text: str) -> bool:
         return False
     code = sum(1 for ln in lines if _CODE_LINE_RE.match(ln))
     return code >= 2 and code / max(1, len(lines)) >= 0.35
+
+
+_TOOL_PROSE_RE = re.compile(
+    r"(?i)\b(?:tool[_ ]?calls?|json|write_file|edit_file|read\b|run_test|"
+    r"i should (?:provide|call|write|create|respond)|"
+    r"let me (?:now )?(?:create|write|call|provide)|"
+    r"i(?:'ll| will) (?:call|write|create|use) (?:the )?\w+)\b")
+
+
+def _normalize_prose_loop(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+
+def _prose_similarity(left: str, right: str) -> float:
+    if not left or not right:
+        return 0.0
+    if left == right:
+        return 1.0
+    if len(left) < 80 or len(right) < 80:
+        return 0.0
+    a, b = left[:4000], right[:4000]
+    matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    if matcher.real_quick_ratio() < 0.78 or matcher.quick_ratio() < 0.78:
+        return 0.0
+    return matcher.ratio()
+
+
+def _intra_turn_prose_repetition(text: str) -> bool:
+    """True when one reply repeats the same long paragraph several times."""
+    paras = [_normalize_prose_loop(p) for p in re.split(r"\n\s*\n", text or "")]
+    paras = [p for p in paras if len(p) >= 60]
+    if len(paras) < 3:
+        return False
+    unique = set(paras)
+    return len(unique) <= max(1, len(paras) // 2)
 
 
 # Names a model sometimes uses for a tool we do offer under another name.
@@ -1756,7 +1792,11 @@ class _ToolRunner:
             return ToolOutcome(message, ok=False, file=raw)
         if not self.ws.apply:
             message = ("NOT WRITTEN (dry-run preview only — external file on "
-                       "disk was NOT modified).")
+                       "disk was NOT modified). Re-run with --apply to "
+                       "actually write it.")
+            # R5-NEW-03: an unwritten dry-run external write is NOT a green
+            # success card (matches the gather.py honesty fix).
+            return ToolOutcome(message, ok=False, file=raw)
         return ToolOutcome(message, ok=True, file=raw)
 
     def _t_edit_file(self, args: dict) -> ToolOutcome:
@@ -1816,12 +1856,13 @@ class _ToolRunner:
                 self.index, self.cfg, file, _as_text(args.get("content")),
                 verb="write", dry_run=not self.ws.apply)
             if not self.ws.apply and not obs.startswith("ERROR"):
-                # B-36: a dry-run external write must never read as a success.
-                # The full validation ran, but the disk was NOT touched.
+                # B-36 / R5-NEW-03: a dry-run external write must never read as
+                # a success (no green ok=True card when disk was untouched).
                 obs = ("NOT WRITTEN (dry-run preview only — external file on "
                        "disk was NOT modified). The proposed content passed "
                        "the external-write checks; re-run with --apply to "
                        "actually write it.")
+                return ToolOutcome(obs, ok=False)
             return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
         blocked = self._allowlist_error(file)
         if blocked:
@@ -2370,6 +2411,7 @@ class _Loop:
         self.seen: set[str] = set()
         self.no_progress = 0
         self.finish_refused = False
+        self._prose_turns: list[tuple[str, str]] = []
         self.pre_stop_intercepts = 0       # bounded (max 2) pre-stop gate
         self.text_nudges = 0
         self.envelope_nudges = 0           # consecutive BUG-010 nudges (max 1)
@@ -2614,6 +2656,7 @@ class _Loop:
             pass
         self._user0 = build_first_user(self.agent, self.task)
         self._start_messages()
+        self._run_approved_delegation()
         ctx = int(getattr(cfg, "context_tokens", 0) or 0)
         reserve = int(getattr(cfg, "reserve_tokens", 0) or 0)
         max_tokens = max(256, int(getattr(cfg, "max_tokens_answer", 3000) or 3000))
@@ -2656,6 +2699,10 @@ class _Loop:
                 stop = STOP_CANCELLED
                 break
             if not calls:
+                if turn.content.strip() and self._check_prose_repetition(
+                        turn.content, terminal):
+                    stop = STOP_ERROR
+                    break
                 if terminal in (FINISH_OUTPUT_CAP, FINISH_INCOMPLETE_STREAM,
                                 FINISH_REPEATED_TOKEN, FINISH_REASONING_ONLY):
                     stop = self._handle_truncated_text(turn, terminal)
@@ -2714,6 +2761,89 @@ class _Loop:
                 json.dumps(c.arguments, default=str) for c in turn.tool_calls)
             used = _estimate_tokens(body)
         self.completion_tokens += used
+
+    def _check_prose_repetition(self, text: str, terminal: str) -> bool:
+        """Stop repeated prose tool-description loops (R5-NEW-04).
+
+        Small local models in JSON mode sometimes narrate "The user wants me
+        to continue with tool calls..." without a code fence or JSON call,
+        repeating the same paragraph until every turn hits output_cap. Detect
+        a near-duplicate consecutive prose turn (or an internally repeated
+        paragraph) before spending more calls. Returns True when it aborted.
+        """
+        raw = str(text or "").strip()
+        norm = _normalize_prose_loop(raw)
+        if not norm:
+            return False
+        # Leave malformed protocol envelopes to the dedicated schema-error
+        # paths in _text_only (they own the precise corrective message).
+        if (text_tool_calls_error(raw, self.valid)
+                or xml_tool_call_error(raw, self.valid)
+                or arguments_wrapper_error(raw)):
+            return False
+        repeated = any(
+            _prose_similarity(norm, prev_norm) >= 0.82
+            for prev_norm, _prev_text in self._prose_turns[-4:])
+        if not repeated and terminal in (FINISH_OUTPUT_CAP,
+                                        FINISH_INCOMPLETE_STREAM,
+                                        FINISH_REPEATED_TOKEN):
+            repeated = _intra_turn_prose_repetition(raw)
+        tool_prose = bool(_TOOL_PROSE_RE.search(raw))
+        edit_without_change = bool(
+            self._is_edit_task() and not self.ws.changed_files())
+        if repeated and (tool_prose or edit_without_change):
+            msg = (
+                "the model repeated the same prose tool-description across "
+                "turns without emitting a tool call; no edit landed. Emit ONE "
+                "valid JSON tool call (or call `finish`) directly instead of "
+                "describing the call in prose. Valid tool names: "
+                + ", ".join(sorted(self.valid))
+            )
+            self.emit("schema_error", protocol="prose_repetition", message=msg)
+            self.result.error = msg
+            if terminal in (FINISH_OUTPUT_CAP, FINISH_INCOMPLETE_STREAM,
+                            FINISH_REPEATED_TOKEN):
+                self.result.incomplete = True
+            self.result.summary = _mark_incomplete_prose(raw, terminal) \
+                if terminal in (FINISH_OUTPUT_CAP, FINISH_INCOMPLETE_STREAM,
+                                FINISH_REPEATED_TOKEN) else raw
+            return True
+        self._prose_turns.append((norm, raw))
+        if len(self._prose_turns) > 8:
+            del self._prose_turns[:-8]
+        return False
+
+    def _run_approved_delegation(self) -> None:
+        """Execute an approved DelegationRunPlan roster before the first model
+        turn on 4B/9B tiers (R4-NEW-01), so approved workers actually run."""
+        if getattr(self.cfg, "_delegation_plan_executed", False):
+            return
+        if getattr(self.cfg, "_subagent_role", None) or \
+                getattr(self.agent, "_subagent_role", None):
+            return
+        try:
+            from .tools.schema import approved_delegation_step
+            step = approved_delegation_step(self.cfg)
+        except Exception:
+            step = None
+        if not step:
+            return
+        try:
+            self.cfg._delegation_plan_executed = True
+        except Exception:
+            pass
+        args = {k: v for k, v in step.items() if k != "action"}
+        call = ToolCall("approved_roster_1", "task", args)
+        self.emit("tool_call", name=call.name, id=call.id,
+                  args=_brief(call.arguments))
+        outcome = self.runner.run(call)
+        self.result.tool_calls += 1
+        self.emit("tool_result", name=call.name, id=call.id, ok=outcome.ok,
+                  chars=len(outcome.text), preview=outcome.text[:1000],
+                  novel=True, gate_errors=len(outcome.gate_errors),
+                  obs_code=autopsy_mod.classify_observation(outcome.text))
+        self._append({"turn": ModelTurn(), "calls": [call],
+                      "results": [outcome.text], "content": ""})
 
     def _text_only(self, turn: ModelTurn) -> str:
         """A reply with no tool call. Nudge once (it may be a plan); a second
@@ -2985,6 +3115,7 @@ class _Loop:
 
     def _run_calls(self, turn: ModelTurn, calls: list[ToolCall]) -> str:
         res = self.result
+        self._prose_turns.clear()
         self.text_nudges = 0
         self.envelope_nudges = 0
         self.wrapper_nudges = 0
@@ -3024,7 +3155,7 @@ class _Loop:
                 progressed = True
             results[index] = outcome.text
             self.emit("tool_result", name=call.name, id=call.id, ok=outcome.ok,
-                      chars=len(outcome.text), preview=outcome.text[:300],
+                      chars=len(outcome.text), preview=outcome.text[:1000],
                       novel=novel, gate_errors=len(outcome.gate_errors),
                       obs_code=autopsy_mod.classify_observation(outcome.text))
             if outcome.finish:
