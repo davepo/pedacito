@@ -2,6 +2,20 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.9.2 — 2026-12-15
+
+Release delivering **v0.9.2** — stabilization, real-surface reliability, strict cost accounting, and self-hosting hardening across six work packages.
+
+### Stabilization & Real-Surface Reliability
+- **WP-9200 — GUI/TUI, ImageGen, Settings, Git & Exit**: authoritative image-model classification and metadata-driven vision/profile resolution, deterministic ImageGen errors with cancellable cold loads, project-open/SSE-leak/checkpoint-freeze/mobile-layout fixes, settings load and write-lock resilience, honest destructive confirmations and Exit handling, Git commit-preview binding, per-workspace runner ownership, notification privacy, and TUI transcript/streaming/Ctrl-C reliability.
+- **WP-9201 — Edit, Review, Checkpoints, Recovery, W041 & Lazy Index**: honest review/write staging and atomic edit safety, fail-closed pre-run checkpoints with branch-checkpoint GC retention, filesystem-aware path identity and the Git-LFS pointer guard, durable crash-resume plus campaign/watch parity, background-server zombie fixes under `bwrap`, cooperative Stop with cross-surface rate-limit pause/resume, lazy SQLite-backed indexing with a retry-safe watcher, and a centralized modal stack manager.
+- **WP-9202 — Security, W074, MCP, PWA, SDK & Restart**: MCP `Authorization` bearer-token redaction, mid-session managed-policy and grant revalidation (`W074`), remote PWA static-rate-limit and CSRF rehydration fixes, ACP session-targeted cancel, spec-aware MCP cache invalidation, Python/JS SDK protocol parity, and post-upgrade GUI restart safety.
+
+### Budgets, Local-GPU Loop & Release Gate
+- **WP-9208 — Strict Cost Accounting & Durable Liability Ledger**: immutable per-attempt quotes, hard strict cost caps with atomic reservations across retries and concurrent jobs, crash-durable liability and reconciliation, stable task/attempt receipts, a redacted local ledger, and strict-mode refusal to dispatch unknown or unbounded pricing.
+- **WP-9207 — Local-GPU Loop, W057 & W060**: multi-role 4B/9B delegation, read-evidence tracking and opaque-error rendering, requirement-coverage hygiene, interleaved prose-loop detection, universal context-budget preflight, suspend/resume-safe GPU leases with monotonic deadlines, and eval/lang-gate/evolve fixes.
+- **WP-9206 — P2 Wargames, CLI, i18n & Node 24 CI**: remote-permission decision receipts, read-only checkout diagnosis, full CSV/TSV references, CommonMark `/copy code`, trace incompleteness banners, scheduler/auto consistency, mobile composer viewport handling, unified session history/export and migration/config/CLI/i18n polish, Node.js 24 GitHub Actions, and the built-wheel golden-path release gate.
+
 ## v0.9.1 — 2026-12-13
 
 Release delivering **v0.9.1** across three hardening, parity, and delegation waves.

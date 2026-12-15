@@ -5,7 +5,7 @@
  * or the /events stream: those are sensitive and volatile, and must always
  * come from the network.
  */
-const PED_VERSION = '0.9.1';
+const PED_VERSION = '0.9.2';
 const CACHE_PREFIX = 'pedacito-shell-';
 const CACHE = `${CACHE_PREFIX}${PED_VERSION}`;
 const SHELL = [
