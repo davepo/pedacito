@@ -388,6 +388,12 @@ function refreshLiveAgents() {
   }, () => {});
 }
 
+// Incremented on every rate-limit SSE transition. A `/api/state` snapshot
+// requested before such an event may still carry the old rate_limit value
+// (usually null right before the 429 pause); never let that stale response
+// overwrite the newer event state.
+let rateLimitEventEpoch = 0;
+
 function hydrateRateLimit(rl) {
   if (!rl) { S.rateLimit = null; return; }
   const resetAt = Number(rl.reset_at)
@@ -569,15 +575,28 @@ function connect(seq) {
   ['step', 'call', 'fold', 'verify', 'gate_error', 'rate_limit', 'rate_limit_pause', 'finish'].forEach((t) => on(t, (e) => {
     if (PDC.traceEvent) PDC.traceEvent(t, e);
   }));
-  on('rate_limit', (e) => { hydrateRateLimit(e); emit(); });
-  on('rate_limit_pause', (e) => {
+  on('rate_limit', (e) => {
+    rateLimitEventEpoch++;
     hydrateRateLimit(e);
     emit();
   });
-  on('rate_limit_resume', () => { S.rateLimit = null; emit(); });
+  on('rate_limit_pause', (e) => {
+    rateLimitEventEpoch++;
+    hydrateRateLimit(e);
+    emit();
+  });
+  on('rate_limit_resume', () => {
+    rateLimitEventEpoch++;
+    S.rateLimit = null;
+    emit();
+  });
   on('status', () => {
+    const epoch = rateLimitEventEpoch;
     const p = refreshState();
-    if (p && p.then) p.then(() => { if (S.status) hydrateRateLimit(S.status.rate_limit || null); });
+    if (p && p.then) p.then(() => {
+      if (epoch !== rateLimitEventEpoch) return;
+      if (S.status) hydrateRateLimit(S.status.rate_limit || null);
+    });
   });
   ['review', 'review_done'].forEach((t) => on(t, () => refreshState()));
   stream.addEventListener('resync', () => {

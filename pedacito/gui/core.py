@@ -1502,6 +1502,11 @@ class State:
         # after `job_payload` empties so /api/state, the tab badge and the
         # hidden-tab notification still see "failed"/"cancelled"/"success".
         self.last_job_terminal_status = ""
+        # Last resolved unified-chat route (WP-8007); cleared on project open
+        # and reset with the rest of State so a reused State never inherits a
+        # stale ask->task escalation guard.
+        self.last_resolved_route = ""
+        self._last_echoed_turn_id = ""
         # WP-9208-B2: last active run's billing mode + exported receipt path.
         self.last_budget_mode = ""
         self.last_receipt_path = ""
