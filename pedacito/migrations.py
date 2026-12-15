@@ -230,14 +230,26 @@ class MigrationResult:
 # ---------------------------------------------------------------------------
 
 def _ensure_restricted_dir(path: Path) -> Path:
-    """Create ``path`` (and missing parents) and restrict it to ``0o700`` on POSIX."""
+    """Create ``path`` (and missing parents) and restrict it to ``0o700`` on POSIX.
+
+    Intermediate migration directories (``migrations/``, ``backups/``,
+    ``staging/``) are restricted too, not only the leaf directory, so a
+    ``mkdir(parents=True)`` can never leave a world-traversable parent behind.
+    """
     p = Path(path)
     p.mkdir(parents=True, exist_ok=True)
     if os.name == "posix":
-        try:
-            os.chmod(p, 0o700)
-        except OSError:
-            pass
+        cur = p
+        for _ in range(4):
+            try:
+                if cur == p or cur.name in (
+                        MIGRATION_DIR, BACKUPS_SUBDIR, STAGING_SUBDIR):
+                    os.chmod(cur, 0o700)
+            except OSError:
+                pass
+            if cur.name == MIGRATION_DIR or cur.parent == cur:
+                break
+            cur = cur.parent
     return p
 
 

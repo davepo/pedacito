@@ -973,7 +973,13 @@ def _cmd_deps(args) -> int:
 
 
 def _cmd_lsp(args) -> int:
-    """`pedacito lsp`: definition/references/hover/diagnostics via a server."""
+    """`pedacito lsp`: definition/references/hover/diagnostics via a server.
+
+    Returns nonzero for operational failures (missing file/server, crash,
+    timeout) and unverified/stale diagnostics so scripts and CI can tell a
+    real answer from an error. A normal empty result (for example no
+    definition at that position) still exits 0.
+    """
     from .. import lsp
     root = _root(args)
     cfg = _light_config(args)
@@ -982,8 +988,13 @@ def _cmd_lsp(args) -> int:
         rel = Path(rel).resolve().relative_to(root).as_posix()
     except (ValueError, OSError):
         pass
-    print(lsp.result(root, cfg, args.op, rel,
-                     line=args.line, column=args.column))
+    out = lsp.result(root, cfg, args.op, rel,
+                     line=args.line, column=args.column)
+    print(out)
+    low = str(out or "").strip().lower()
+    if (low.startswith("error:") or "timed out" in low
+            or "(unverified:" in low):
+        return 1
     return 0
 
 

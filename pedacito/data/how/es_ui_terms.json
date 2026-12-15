@@ -1,5 +1,101 @@
 [
   [
+    "Verification and tests",
+    "Verificación y pruebas"
+  ],
+  [
+    "Updates",
+    "Actualizaciones"
+  ],
+  [
+    "Transport, cost, and budgets",
+    "Transporte, coste y presupuestos"
+  ],
+  [
+    "Telemetry and retention",
+    "Telemetría y retención"
+  ],
+  [
+    "Server connection",
+    "Conexión al servidor"
+  ],
+  [
+    "Secure remote workspace & mobile PWA",
+    "Espacio de trabajo remoto seguro y PWA móvil"
+  ],
+  [
+    "Retrieval",
+    "Recuperación"
+  ],
+  [
+    "Reasoning models",
+    "Modelos de razonamiento"
+  ],
+  [
+    "Project scaffolding",
+    "Andamiaje del proyecto"
+  ],
+  [
+    "Profiling and auto-tuning",
+    "Perfilado y autoajuste"
+  ],
+  [
+    "Permission relay",
+    "Retransmisión de permisos"
+  ],
+  [
+    "Notifications",
+    "Notificaciones"
+  ],
+  [
+    "Multi-repo / monorepo workspace",
+    "Espacio de trabajo multi-repositorio / monorepo"
+  ],
+  [
+    "Map tiering",
+    "Niveles del mapa"
+  ],
+  [
+    "Graphical interface",
+    "Interfaz gráfica"
+  ],
+  [
+    "Generation",
+    "Generación"
+  ],
+  [
+    "File selection",
+    "Selección de archivos"
+  ],
+  [
+    "Editing",
+    "Edición"
+  ],
+  [
+    "Context window",
+    "Ventana de contexto"
+  ],
+  [
+    "Context management",
+    "Gestión del contexto"
+  ],
+  [
+    "Autonomous loop",
+    "Bucle autónomo"
+  ],
+  [
+    "All settings →",
+    "Todos los ajustes →"
+  ],
+  [
+    "Apply to: Profile:",
+    "Aplicar a: Perfil:"
+  ],
+  [
+    "[Select Profile]",
+    "[Seleccionar perfil]"
+  ],
+  [
     "⚙ Settings",
     "⚙ Ajustes"
   ],
@@ -38,5 +134,29 @@
   [
     "Safety",
     "Seguridad"
+  ],
+  [
+    "Settings",
+    "Ajustes"
+  ],
+  [
+    "Workspace",
+    "Espacio de trabajo"
+  ],
+  [
+    "Indexing",
+    "Indexación"
+  ],
+  [
+    "Hardware",
+    "Hardware"
+  ],
+  [
+    "General",
+    "General"
+  ],
+  [
+    "Reasoning & Execution Overrides",
+    "Anulaciones de razonamiento y ejecución"
   ]
 ]

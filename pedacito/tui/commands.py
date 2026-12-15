@@ -914,28 +914,74 @@ class CommandsMixin:
                 "Artifact was written but not reloaded (offline evaluation "
                 "did not pass, or auto-reload was disabled).", "system")
 
+    @staticmethod
+    def _strip_command_frontmatter(text: str) -> str:
+        """Remove a `.pedacito/commands/*.md` YAML frontmatter block."""
+        raw = str(text or "").replace("\r\n", "\n")
+        lines = raw.split("\n")
+        if lines and lines[0].strip() == "---":
+            for i in range(1, min(len(lines), 40)):
+                if lines[i].strip() == "---":
+                    return "\n".join(lines[i + 1:]).lstrip("\n").strip()
+        return raw.strip()
+
+    def _direct_command_files(self, base_dir: Path) -> list[Path]:
+        """Safe `*.md` files in a project/user commands directory."""
+        if not base_dir.is_dir():
+            return []
+        out: list[Path] = []
+        try:
+            resolved_base = base_dir.resolve()
+            candidates = sorted(resolved_base.rglob("*.md"))
+        except OSError:
+            return []
+        for path in candidates:
+            try:
+                resolved = security.resolve_safe_path(resolved_base, path)
+                rel = resolved.relative_to(resolved_base)
+            except (security.SecurityError, OSError, ValueError):
+                continue
+            if not resolved.is_file() or security.is_sensitive_path(rel):
+                continue
+            out.append(resolved)
+        return out
+
     def _custom_command(self, name: str, arguments: str) -> bool:
-        """Run a command asset as a prompt template, never as executable code."""
+        """Run a direct `.pedacito/commands/*.md` or package command template
+        as a prompt, never as executable code.
+
+        Project `.pedacito/commands/*.md` overrides user commands and package
+        assets with the same name, matching the GUI `/api/commands` scan.
+        """
+        from .. import config as config_mod
         from .. import packages as packages_mod
         try:
+            command_files: list[Path] = []
+            # Project direct commands (highest precedence).
+            command_files.extend(self._direct_command_files(
+                Path(self.root) / ".pedacito" / "commands"))
+            # User direct commands (`~/.config/pedacito/commands`).
+            command_files.extend(self._direct_command_files(
+                Path(config_mod.USER_CONFIG).parent / "commands"))
+            # Trusted package command assets (project then user).
             paths = packages_mod.package_asset_paths(
-                "commands", cfg=self.cfg)
-            paths += packages_mod.package_asset_paths(
                 "commands",
                 root=packages_mod._packages_root("project", self.root),
                 cfg=self.cfg)
-            command_files = []
+            paths += packages_mod.package_asset_paths(
+                "commands", cfg=self.cfg)
             for asset in paths:
                 if asset.is_file():
                     command_files.append(asset)
                 elif asset.is_dir():
                     command_files.extend(
-                        p for p in asset.rglob("*.md") if p.is_file())
+                        p for p in sorted(asset.rglob("*.md")) if p.is_file())
             match = next((p for p in command_files
                           if p.stem.casefold() == name.casefold()), None)
             if match is None:
                 return False
-            template = match.read_text(encoding="utf-8")
+            template = self._strip_command_frontmatter(
+                match.read_text(encoding="utf-8"))
             prompt = packages_mod.expand_command(template, arguments, self.root)
         except (OSError, ValueError, security.SecurityError) as exc:
             self._append(f"Custom command failed: {exc}", "error")

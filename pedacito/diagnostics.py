@@ -35,6 +35,8 @@ import json
 import os
 import re
 import shutil
+import sys
+import sysconfig
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,21 +53,113 @@ def _has(root: Path, name: str) -> bool:
     return (root / name).exists()
 
 
-def _which(name: str, *, environment=None) -> str:
+def _tool_bin_dirs(root=None, environment=None) -> tuple[Path, ...]:
+    """Directories where a linter/type-checker may live for this invocation.
+
+    Includes the resolved project environment bin dirs, the project's own
+    ``.venv``/``venv`` bin directories, and the sibling bin directory of the
+    Python interpreter running ``pdc``. That last one is what makes
+    ``pdc diagnose`` find ``ruff``/``pyright`` installed in the same virtualenv
+    as ``pdc`` even when the venv's ``bin`` is not on the caller's PATH.
+    """
+    dirs: list[Path] = []
+    bin_name = "Scripts" if os.name == "nt" else "bin"
+
+    def add(path) -> None:
+        if path is None:
+            return
+        try:
+            p = Path(path)
+            if p.is_dir() and p not in dirs:
+                dirs.append(p)
+        except (OSError, ValueError, TypeError):
+            pass
+
     if environment is not None:
-        found = env_resolve.find_executable(environment, name)
+        for d in getattr(environment, "bin_dirs", ()) or ():
+            add(d)
+        python = getattr(environment, "python", None)
+        if python is not None:
+            add(Path(python).parent)
+        env_root = getattr(environment, "root", None)
+        if env_root is not None:
+            add(Path(env_root) / ".venv" / bin_name)
+            add(Path(env_root) / "venv" / bin_name)
+    if root is not None:
+        try:
+            rp = Path(root)
+            add(rp / ".venv" / bin_name)
+            add(rp / "venv" / bin_name)
+        except (OSError, ValueError, TypeError):
+            pass
+    add(Path(sys.executable).parent)
+    try:
+        add(Path(sys.executable).resolve().parent)
+    except OSError:
+        pass
+    try:
+        add(sysconfig.get_path("scripts"))
+    except Exception:
+        pass
+    try:
+        add(Path(sys.prefix) / bin_name)
+    except Exception:
+        pass
+    return tuple(dirs)
+
+
+def _which(name: str, *, environment=None, root=None) -> str:
+    if environment is not None:
+        try:
+            found = env_resolve.find_executable(environment, name)
+        except Exception:
+            found = None
         if found is not None:
+            return str(found)
+    for directory in _tool_bin_dirs(root, environment):
+        try:
+            found = shutil.which(name, path=str(directory))
+        except (OSError, ValueError):
+            found = None
+        if found:
             return str(found)
     return shutil.which(name) or ""
 
 
 def _which_in(name: str, environment: env_resolve.ResolvedEnvironment | None) -> str:
-    """Call `_which(name, environment=...)`, falling back to `_which(name)`
-    when a test monkeypatches `_which` with a 1-argument stub."""
+    """Call `_which(name, environment=..., root=...)`, falling back to a
+    1-argument `_which` stub when a test monkeypatches it."""
+    root = getattr(environment, "root", None)
     try:
-        return _which(name, environment=environment)
+        return _which(name, environment=environment, root=root)
     except TypeError:
-        return _which(name)
+        try:
+            return _which(name, environment=environment)
+        except TypeError:
+            return _which(name)
+
+
+
+def _with_tool_path(env: dict, root, environment) -> dict:
+    """Return a copy of `env` whose PATH starts with the resolved tool dirs.
+
+    `proc.run` only prepends bin dirs that are not already on PATH, so a
+    sibling-interpreter dir added later could otherwise jump ahead of the
+    project's own `.venv/bin`. Prepending here keeps project-first order.
+    """
+    out = dict(env or {})
+    key = "PATH" if "PATH" in out else next(
+        (k for k in out if str(k).upper() == "PATH"), "PATH")
+    existing = [p for p in str(out.get(key) or "").split(os.pathsep) if p]
+    dirs = [str(d) for d in
+            (tuple(getattr(environment, "bin_dirs", ()) or ())
+             + tuple(_tool_bin_dirs(root, environment)))]
+    merged: list[str] = []
+    for item in dirs + existing:
+        if item not in merged:
+            merged.append(item)
+    out[key] = os.pathsep.join(merged)
+    return out
 
 
 def _py_typechecker_configured(root: Path, name: str) -> bool:
@@ -308,7 +402,11 @@ def run(root, cfg=None, files: list[str] | None = None, *,
                       "rubocop).")
     timeout = int(getattr(cfg, "diagnostics_timeout", 90) or 90)
     cap = int(getattr(cfg, "max_diagnostics_chars", 8000) or 8000)
-    child_env = env_resolve.command_env(environment, cfg)
+    child_env = _with_tool_path(
+        env_resolve.command_env(environment, cfg), root, environment)
+    tool_bins = tuple(getattr(environment, "bin_dirs", ()) or ()) \
+        + tuple(d for d in _tool_bin_dirs(root, environment)
+                if d not in (getattr(environment, "bin_dirs", ()) or ()))
     ok = True
     chunks: list[str] = []
     raw_checks = [c for c in checks if c.label not in _LANG_CHECK_LABELS]
@@ -317,7 +415,7 @@ def run(root, cfg=None, files: list[str] | None = None, *,
         rc, out, stopped, secs = proc.run(
             check.argv, cwd=root, timeout=timeout, idle_timeout=0,
             max_output=cap, env=child_env,
-            bin_dirs=environment.bin_dirs)
+            bin_dirs=tool_bins)
         bad = stopped in ("timeout", "error") or (rc not in (0, None))
         if bad and check.label == "npm lint":
             missing_tool = _missing_lint_tool(out)
@@ -764,13 +862,16 @@ def _quick_python(root: Path, rel: str, *, environment=None) -> list[str]:
     for name, argv in (("ruff", _ruff_check_argv([rel], quiet=True)),
                        ("pyflakes", ["pyflakes", rel]),
                        ("flake8", ["flake8", rel])):
-        if not _which(name, environment=environment):
+        if not _which_in(name, environment):
             continue
         rc, out, stopped, _secs = proc.run(
             argv, cwd=root, timeout=_QUICK_TIMEOUT,
             idle_timeout=0, max_output=20000,
-            env=env_resolve.command_env(environment, None),
-            bin_dirs=environment.bin_dirs)
+            env=_with_tool_path(
+                env_resolve.command_env(environment, None),
+                root, environment),
+            bin_dirs=tuple(getattr(environment, "bin_dirs", ()) or ())
+            + tuple(_tool_bin_dirs(root, environment)))
         if stopped in ("timeout", "error"):
             return []          # an unusable linter must not block edits
         if rc == 0:

@@ -49,11 +49,16 @@ def _live_config():
     return _cfg_pkg
 
 
-def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
-    """Accept flat keys and named sections; reject anything unrecognised.
+def _flatten(data: dict, path: Path, *,
+             strict_unknown: bool = False) -> tuple[dict, dict]:
+    """Accept flat keys and named sections; keep unknown user data intact.
 
     Returns (settings, profiles), where profiles are named override sets
-    (`[profiles.qwen]` tables).
+    (`[profiles.qwen]` tables). Unknown keys are never applied to `Config`,
+    but custom/plugin keys in user-authored configs are tolerated (the file is
+    read-only here, so they stay preserved on disk through `--upgrade` too).
+    Near-miss typos of real settings are still reported with a suggestion, and
+    `strict_unknown=True` keeps project-config validation strict.
     """
     from .. import migrations as _migrations
     try:
@@ -63,6 +68,12 @@ def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
     flat: dict = {}
     profiles: dict = {}
     unknown: list[str] = []
+    profile_unknown: list[tuple[str, list[str]]] = []
+
+    def _is_typo(name: str) -> bool:
+        bare = name.strip("[]").split(".")[-1]
+        return bool(difflib.get_close_matches(bare, _FIELDS, n=1, cutoff=0.7))
+
     data = dict(data)
     for name, body in (data.pop(PROFILE_SECTION, None) or {}).items():
         if not isinstance(body, dict):
@@ -76,9 +87,20 @@ def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
                and _canonical(k) not in PROFILE_EXTRA_FIELDS
                and k != "tier"]
         if bad:
-            raise ConfigError(f"{path}: [profiles.{name}] unknown setting(s): "
-                              f"{', '.join(bad)}")
-        profiles[name] = {_canonical(k): v for k, v in body.items()}
+            if strict_unknown:
+                raise ConfigError(f"{path}: [profiles.{name}] unknown setting(s): "
+                                  f"{', '.join(bad)}")
+            typos = [k for k in bad if _is_typo(k)]
+            if typos:
+                profile_unknown.append((name, typos))
+            # Custom profile keys are tolerated but not applied; the TOML
+            # text itself is never rewritten by config loading.
+        profiles[name] = {
+            _canonical(k): v for k, v in body.items()
+            if _canonical(k) in _FIELDS
+            or _canonical(k) in PROFILE_EXTRA_FIELDS
+            or k == "tier"
+        }
     for key, value in data.items():
         if _canonical(key) in _RUNTIME_ONLY_FIELDS:
             # Accepted but never applied: `safe_mode` is CLI/runtime only.
@@ -103,14 +125,25 @@ def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
             flat[_canonical(key)] = value
         else:
             unknown.append(key)
+    if profile_unknown:
+        name, bad = profile_unknown[0]
+        raise ConfigError(f"{path}: [profiles.{name}] unknown setting(s): "
+                          f"{', '.join(bad)}")
     if unknown:
-        lines = [f"{path}: unknown setting(s):"]
-        for u in unknown:
-            bare = u.strip("[]").split(".")[-1]
-            near = difflib.get_close_matches(bare, _FIELDS, n=1, cutoff=0.7)
-            lines.append(f"  {u}" + (f"   did you mean '{near[0]}'?" if near else ""))
-        lines.append("Run `pedacito config` to see every valid setting.")
-        raise ConfigError("\n".join(lines))
+        if strict_unknown:
+            to_report = unknown
+        else:
+            # Tolerate genuine custom/plugin keys; still catch near-miss
+            # typos of known settings so a misspelled option is not silent.
+            to_report = [u for u in unknown if _is_typo(u)]
+        if to_report:
+            lines = [f"{path}: unknown setting(s):"]
+            for u in to_report:
+                bare = u.strip("[]").split(".")[-1]
+                near = difflib.get_close_matches(bare, _FIELDS, n=1, cutoff=0.7)
+                lines.append(f"  {u}" + (f"   did you mean '{near[0]}'?" if near else ""))
+            lines.append("Run `pedacito config` to see every valid setting.")
+            raise ConfigError("\n".join(lines))
     return flat, profiles
 
 
@@ -406,9 +439,9 @@ def validate_utf8_toml(path: Path) -> str | None:
     return None
 
 
-def _read(path: Path) -> tuple[dict, dict]:
+def _read(path: Path, *, strict_unknown: bool = False) -> tuple[dict, dict]:
     """Parse one TOML config file into (settings, profiles)."""
-    return _flatten(_read_utf8_toml(path), path)
+    return _flatten(_read_utf8_toml(path), path, strict_unknown=strict_unknown)
 
 
 TRUST_FILE = "trusted_projects.json"
@@ -713,7 +746,8 @@ def load(root: Path | None = None, explicit: Path | None = None,
         layers.append(("--config", p))
 
     for label, path in layers:
-        settings, found = _read(path)
+        settings, found = _read(
+            path, strict_unknown=(label == "project config"))
         if label == "project config":
             settings = _drop_untrusted(path, settings, root)
             found = {n: _drop_untrusted(path, b, root, quiet=True)

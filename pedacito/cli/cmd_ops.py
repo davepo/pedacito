@@ -544,6 +544,8 @@ def _cmd_pr(args) -> int:
     from .. import gitops
     if getattr(args, "watch", False):
         return _cmd_pr_watch(args)
+    json_out = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
     root = _root(args)
     client, cfg = _gitops_client(args)
     title = str(getattr(args, "title", None) or "").strip()
@@ -554,21 +556,62 @@ def _cmd_pr(args) -> int:
                                     base=args.base)
             title = title or draft["title"]
             body = body or draft["body"]
-        print(f"Base: {args.base}")
-        print(f"Title: {title}")
-        print("Body:")
-        print(body)
-        if getattr(args, "dry_run", False):
-            print("Dry run only: no pull request was created.", file=sys.stderr)
+        if not dry_run:
+            if not getattr(args, "yes", False) \
+                    and not _confirm_git_action(
+                        "Open this pull request? [y/N] "):
+                if json_out:
+                    print(json.dumps({
+                        "ok": False, "action": "pr", "cancelled": True,
+                        "base": args.base, "title": title, "body": body,
+                        "dry_run": False,
+                    }, ensure_ascii=False))
+                else:
+                    print("Pull request cancelled.", file=sys.stderr)
+                return 1
+        if dry_run:
+            payload = {
+                "ok": True,
+                "action": "pr",
+                "base": args.base,
+                "title": title,
+                "body": body,
+                "dry_run": True,
+                "created": False,
+            }
+            if json_out:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"Base: {args.base}")
+                print(f"Title: {title}")
+                print("Body:")
+                print(body)
+                print("Dry run only: no pull request was created.",
+                      file=sys.stderr)
             return 0
-        if not getattr(args, "yes", False) \
-                and not _confirm_git_action("Open this pull request? [y/N] "):
-            print("Pull request cancelled.", file=sys.stderr)
-            return 1
         result = gitops.create_pr(root, title, body, base=args.base,
                                   draft=getattr(args, "draft", False))
+        if json_out:
+            payload = {
+                "ok": True,
+                "action": "pr",
+                "base": args.base,
+                "title": title,
+                "body": body,
+                "dry_run": False,
+                "created": True,
+                "url": result.get("url") or "",
+                "output": result.get("output") or "",
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
     except gitops.GitOpsError as e:
-        print(f"pr: {e}", file=sys.stderr)
+        if json_out:
+            print(json.dumps({"ok": False, "action": "pr",
+                              "error": str(e), "dry_run": dry_run},
+                             ensure_ascii=False))
+        else:
+            print(f"pr: {e}", file=sys.stderr)
         return 1
     print(result.get("url") or result.get("output") or "Pull request created.")
     print("Pedacito did not push the branch; gh opened the PR from the "

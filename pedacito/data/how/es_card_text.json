@@ -27,5 +27,14 @@
   "discovery file: the per-user state folder's daemon.json (0o600 where the platform honours it), removed on stop when its pid matches": "archivo de descubrimiento: daemon.json en la carpeta de estado del usuario (0o600 donde la plataforma lo respete), se elimina al detener si coincide su pid",
   "HTTP/SSE control surface: /v1/health, /v1/sessions, /v1/sessions/<id>/events, /v1/quiesce and /v1/shutdown": "superficie de control HTTP/SSE: /v1/health, /v1/sessions, /v1/sessions/<id>/events, /v1/quiesce y /v1/shutdown",
   "every request needs X-Pedacito-Token or Authorization: Bearer": "cada solicitud necesita X-Pedacito-Token o Authorization: Bearer",
-  "remote/WAN binding is refused by construction (loopback only)": "la vinculación remota o WAN se rechaza por diseño (solo bucle local)"
+  "remote/WAN binding is refused by construction (loopback only)": "la vinculación remota o WAN se rechaza por diseño (solo bucle local)",
+  "Choose what gets indexed (.pedacitoignore)": "Elige qué se indexa (.pedacitoignore)",
+  "Open Project ▾ → Index scope (.pedacitoignore)…, the Scope button beside Index, or the palette action": "Proyecto ▾ → Ámbito del índice (.pedacitoignore)…, el botón Ámbito junto a Indexar o la acción de la paleta",
+  "Built-in defaults always exclude .git, .github, .gitlab, .venv, venv, node_modules, __pycache__, dist, build and .pedacito": "Los ajustes integrados siempre excluyen .git, .github, .gitlab, .venv, venv, node_modules, __pycache__, dist, build y .pedacito",
+  "Tick a folder to opt it back in; a `!` negation is appended to .pedacitoignore": "Marca una carpeta para volver a incluirla; se añade una negación `!` a .pedacitoignore",
+  "Use the presets Default Exclusions, Ignore .github/CI, Ignore tests or Sync with .gitignore": "Usa los preajustes Exclusiones predeterminadas, Ignorar .github/CI, Ignorar pruebas o Sincronizar con .gitignore",
+  "Press Apply & Reindex to save the file and rebuild the structural index (no model calls)": "Pulsa Aplicar y reindexar para guardar el archivo y reconstruir el índice estructural (sin llamar al modelo)",
+  "From a terminal: pdc index scope list|add|remove|init-defaults, with --depth N or --json": "Desde una terminal: pdc index scope list|add|remove|init-defaults, con --depth N o --json",
+  "Pedacito artifacts are hidden from git through .git/info/exclude; that is separate from .pedacitoignore": "Los artefactos de Pedacito se ocultan de git mediante .git/info/exclude; eso es independiente de .pedacitoignore",
+  "Built-in defaults always exclude .git, .github, .gitlab, .venv, venv, node_modules, __pycache__, dist, build and .pedacito; prefix a rule with ! to opt a folder back in. Pedacito's own artifacts are hidden from git through .git/info/exclude (never .gitignore).": "Los ajustes integrados siempre excluyen .git, .github, .gitlab, .venv, venv, node_modules, __pycache__, dist, build y .pedacito; prefija una regla con ! para volver a incluir una carpeta. Los artefactos propios de Pedacito se ocultan de git mediante .git/info/exclude (nunca .gitignore)."
 }

@@ -1490,16 +1490,72 @@ function requestSlashSuggest(text, caret) {
   });
 }
 
+function splitCommandArguments(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return [];
+  const out = [];
+  let cur = '';
+  let quote = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === quote) { quote = ''; continue; }
+      if (ch === '\\' && quote === '"' && i + 1 < text.length) { cur += text[i + 1]; i += 1; continue; }
+      cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (/\s/.test(ch)) {
+      if (cur) { out.push(cur); cur = ''; }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function expandSlashTemplate(template, args) {
+  const list = Array.isArray(args) ? args.map((x) => String(x)) : [];
+  const joined = list.join(' ');
+  return String(template || '').replace(/\$(ARGUMENTS|[1-9])\b/g, (match, token) => {
+    if (token === 'ARGUMENTS') return joined;
+    const idx = Number(token) - 1;
+    return idx >= 0 && idx < list.length ? list[idx] : '';
+  });
+}
+
+async function expandCustomSlashCommand(text) {
+  const raw = String(text || '').trim();
+  const m = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(raw);
+  if (!m) return text;
+  const name = String(m[1] || '').replace(/^\/+/, '').toLowerCase();
+  if (!name) return text;
+  let cmds = [];
+  try { cmds = await loadSlashCommands(false); } catch (e) { cmds = []; }
+  const cmd = (cmds || []).find((c) => {
+    const cname = String(c.name || '').replace(/^\/+/, '').toLowerCase();
+    const cslash = String(c.slash || '').replace(/^\/+/, '').toLowerCase();
+    return cname === name || cslash === name;
+  });
+  if (!cmd) return text;
+  const args = splitCommandArguments(m[2] || '');
+  const expanded = expandSlashTemplate(cmd.body || '', args).trim();
+  return expanded || text;
+}
+
 function insertSlashCommand(cmd) {
   const ta = inputEl || $('input');
   const st = S.ui.slashSuggest;
   if (!ta || !st || !cmd) return;
   const text = ta.value || '';
-  const body = String(cmd.body || cmd.slash || '').trim();
+  const cleanName = String(cmd.name || cmd.slash || '').replace(/^\/+/, '');
+  if (!cleanName) return;
+  const insert = '/' + cleanName + ' ';
   const after = text.slice(st.end);
-  const next = body + (after ? (after.startsWith(' ') ? after : ' ' + after) : ' ');
+  const next = insert + (after ? after.replace(/^\s+/, '') : '');
   ta.value = next;
-  const pos = body.length + 1;
+  const pos = insert.length;
   try { ta.setSelectionRange(Math.min(pos, next.length), Math.min(pos, next.length)); } catch (e) {}
   ta.focus();
   S.drafts[S.mode] = ta.value;
@@ -2059,8 +2115,15 @@ async function launchApprovedDelegation(pfState) {
 async function submitComposer() {
   const s = S.status || {};
   const j = job();
-  const text = (S.drafts[S.mode] || '').trim();
+  let text = (S.drafts[S.mode] || '').trim();
   if (handleSideCommand(text)) return;
+  const expandedSlash = await expandCustomSlashCommand(text);
+  if (expandedSlash !== text) {
+    text = expandedSlash;
+    S.drafts[S.mode] = text;
+    writeDraft(text);
+    if (inputEl) inputEl.value = text;
+  }
   if (j) {
     const steerable = j.kind === 'task' && s.allow_steering;
     if (steerable) await send();
@@ -2883,4 +2946,4 @@ function OptField(props) {
 }
 
 
-export { inputEl, stick, MAX_COMPOSE_TEXT_CHARS, MAX_GUI_BODY_BYTES, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, inferImageMime, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, confirmAiSummaries, QuestionCard, ReviewCard, HandoffButtons, SubagentTree, RunPreflightCard, submitComposer, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, clearPinned, openRulesDialog, Composer, OptField, looksLikeScratchpadEdit, askScratchpadProjectChoice, composeTextPreview, askTruncatedInputDecision, profileSupportsVision, wireAttachmentItem, estimateJsonBytes, hasRedactedPlaceholder, restoreRedactedQueueText };
+export { inputEl, stick, MAX_COMPOSE_TEXT_CHARS, MAX_GUI_BODY_BYTES, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, inferImageMime, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, confirmAiSummaries, QuestionCard, ReviewCard, HandoffButtons, SubagentTree, RunPreflightCard, submitComposer, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, clearPinned, openRulesDialog, Composer, OptField, looksLikeScratchpadEdit, askScratchpadProjectChoice, composeTextPreview, askTruncatedInputDecision, profileSupportsVision, wireAttachmentItem, estimateJsonBytes, hasRedactedPlaceholder, restoreRedactedQueueText, splitCommandArguments, expandSlashTemplate, expandCustomSlashCommand };

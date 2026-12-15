@@ -13,6 +13,33 @@ from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 
+
+class _TelemetrySuppressingStream:
+    """Drop scripted `telemetry:` writes for a bare non-TTY `pdc` launch.
+
+    A bare `pdc` injects the `tui` subcommand; on a pipe/EOF there are no
+    commands to run, so the single headless telemetry row was noise. Real
+    explicit `pdc tui --headless` output is left untouched.
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def write(self, text):
+        raw = str(text)
+        if raw.lstrip().startswith("telemetry:"):
+            return len(raw)
+        return self._inner.write(text)
+
+    def flush(self):
+        try:
+            self._inner.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
 from .. import i18n
 from . import registry as _registry
 
@@ -912,12 +939,16 @@ def _main(argv=None) -> int:
     _configure_stdio_light()
     active_lang = _preparse_lang_light(argv)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    from .parser import _normalize_package_alias, build_parser
+    from .parser import (_HELP_FLAGS, _command_position,
+                         _normalize_package_alias, build_parser)
     raw_argv = _normalize_package_alias(raw_argv)
     raw_argv, wait_lock_timeout, wait_lock_err = _extract_wait_lock_flag(raw_argv)
     if wait_lock_err and not any(t in ("-h", "--help", "--version") for t in raw_argv):
         print(wait_lock_err, file=sys.stderr)
         return 2
+    bare_invocation = (
+        _command_position(raw_argv) >= len(raw_argv)
+        and not any(t in _HELP_FLAGS for t in raw_argv))
     args = build_parser(lang=active_lang).parse_args(
         _default_codemod_action_light(raw_argv))
     if wait_lock_timeout is not None:
@@ -1364,13 +1395,16 @@ def _main(argv=None) -> int:
             headless = bool(getattr(args, "headless", False)) \
                 or sys.stdin is None or getattr(sys.stdin, "closed", False) \
                 or not sys.stdin.isatty()
+            tui_stdout = sys.stdout
+            if bare_invocation and headless:
+                tui_stdout = _TelemetrySuppressingStream(tui_stdout)
             width = getattr(args, "width", None)
             height = getattr(args, "height", None)
             screen_reader = True if getattr(args, "screen_reader", False) else None
             if width or height or resume_context:
                 session = tui_mod.TuiSession(
                     root, cfg, headless=headless, stdin=sys.stdin,
-                    stdout=sys.stdout, apply=bool(getattr(args, "apply", True)),
+                    stdout=tui_stdout, apply=bool(getattr(args, "apply", True)),
                     initial_task=str(getattr(args, "task", "") or ""),
                     initial_images=cli_images,
                     width=width, height=height,
@@ -1384,7 +1418,7 @@ def _main(argv=None) -> int:
                 root, cfg, initial_task=str(getattr(args, "task", "") or ""),
                 initial_images=cli_images,
                 apply=bool(getattr(args, "apply", True)),
-                headless=headless, stdin=sys.stdin, stdout=sys.stdout,
+                headless=headless, stdin=sys.stdin, stdout=tui_stdout,
                 lang=getattr(args, "lang", None),
                 screen_reader=screen_reader)
 
