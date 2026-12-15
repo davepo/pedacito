@@ -218,6 +218,7 @@ def test_two_tab_gui_mcp_edit_delete_refreshes_every_tab_and_reaps_children(
 # 2. W095 POSIX failed os.execv reports 500 and keeps old GUI serving
 # ---------------------------------------------------------------------------
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX os.execv restart path")
 def test_posix_execv_failure_route_returns_500_and_old_gui_still_serves(
         gui, monkeypatch):
     from pedacito.gui.routes import jobs as gui_jobs
