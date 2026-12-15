@@ -188,8 +188,9 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 .toast.err { background: var(--danger); color: var(--danger-fg); }
 
 /* ----------------------------------------------------------------- modal -- */
-.overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, .55); z-index: 100;
+.overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, .62); backdrop-filter: blur(2px); z-index: 100;
   display: flex; align-items: center; justify-content: center; padding: 16px; }
+body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; }
 .modal { background: var(--surface); border: 1px solid var(--line2); border-radius: 12px;
   width: min(780px, 96vw); max-height: 92vh; display: flex; flex-direction: column;
   box-shadow: var(--shadow); }
@@ -441,3 +442,22 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 .sess-snippet { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
 .sess-pill { flex: none; font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 999px; background: var(--surface-alt); color: var(--muted); white-space: nowrap; }
 .sess-row-actions { display: flex; flex: none; gap: 4px; }
+
+/* ------------------------------------------- mobile & narrow viewport (R3-NEW-02, W050) -- */
+@media (max-width: 720px) {
+  #mobileTopbarToggle { display: inline-flex; align-items: center; justify-content: center; margin-left: auto; min-height: 28px; padding: 2px 8px; }
+  #topbar[data-tb-expanded="0"] #projectBar,
+  #topbar[data-tb-expanded="0"] #tbRow2,
+  #topbar[data-tb-expanded="0"] #topRight > :not(#settingsBtn):not(#exitBtn) { display: none; }
+  #topbar[data-tb-expanded="0"] #tbRow1 { flex-wrap: nowrap; padding-bottom: 4px; }
+  #topbar[data-tb-expanded="0"] #topRight { flex: 0 0 auto; margin-left: 4px; width: auto; }
+  #topbar[data-tb-expanded="1"] #topRight { flex-wrap: wrap; }
+  #chatPanel { min-height: 0; overflow: hidden; }
+  #messages { flex: 1 1 0; min-height: 0; }
+  #composer { flex: none; padding: 6px 8px; }
+  #composer textarea, #input { max-height: 22vh; }
+  .modal.settings-modal { width: 96vw; min-width: 0; max-width: 96vw; resize: none; }
+  .set-layout { grid-template-columns: 1fr; min-width: 0; max-width: 100%; }
+  .set-nav { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 4px; border-right: 0; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+  .set-main, .set-body, .modal-body { min-width: 0; max-width: 100%; overflow-x: auto; }
+}

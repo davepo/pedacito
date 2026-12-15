@@ -4890,8 +4890,16 @@ class State:
     def files_signature(self) -> str:
         with self.lock:
             idx = self._idx
+            root = self.root
             n = len(idx.files) if idx is not None else int((self.index_meta or {}).get("files") or 0)
-            return f"{self.index_gen}:{n}"
+            gen = self.index_gen
+        dir_mtime = 0
+        if root is not None:
+            try:
+                dir_mtime = Path(root).stat().st_mtime_ns
+            except OSError:
+                dir_mtime = 0
+        return f"{gen}:{n}:{dir_mtime}"
 
     def usage_snapshot(self) -> dict:
         """Fast in-memory usage snapshot for SSE `usage` events (no disk I/O)."""
@@ -4927,9 +4935,11 @@ class State:
             cfg, client, idx = self.cfg, self.client, self._idx
             root = self.root
             rate_limit = self.rate_limit
-        if cfg is None and root is None:
-            # No project open: the topbar still offers every global profile,
-            # the selected model, and the auto-route/thinking toggles.
+        project_opening = bool(root is not None and cfg is None)
+        if cfg is None:
+            # No project open yet (either scratchpad or `open_project` is still
+            # indexing): the topbar, settings, and image dialog still need global
+            # profiles, calibration, and active model instead of empty defaults.
             cfg = self.global_config()
         extras_key = (str(root) if root else "",
                       (cfg.active_profile or "") if cfg else "",
@@ -5145,6 +5155,7 @@ class State:
             out = {
                 "session_id": self.session_id,
                 "root": str(self.root) if self.root else "",
+                "project_opening": project_opening,
                 "profile": cfg.active_profile if cfg else "",
                 "profiles": sorted(cfg.profiles) if cfg else [],
                 "profile_models": profile_models,

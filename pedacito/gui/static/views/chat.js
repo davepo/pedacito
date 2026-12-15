@@ -2713,7 +2713,7 @@ function Composer() {
           const sendLabel = usePicard ? PDC.picardText(sendSem) : sendSem;
           const sendTitle = j ? stopButtonTitle(j, forceStopReady) : (usePicard ? PDC.picardTitle(sendSem) : '');
           const sendClass = (j ? 'danger' : 'primary') + (preflightBusy ? ' busy' : '');
-          return html`<button id="sendBtn" class=${sendClass}
+          return html`<button id="sendBtn" key=${j ? 'stop-' + j.id : 'send'} class=${sendClass}
                   title=${sendTitle || null}
                   aria-busy=${preflightBusy ? 'true' : null}
                   disabled=${preflightBusy || !!(j && j.cancelled && !forceStopReady)}
@@ -2738,15 +2738,19 @@ function OptField(props) {
   const set = useCallback((v) => { S.opts[mode][o.k] = v; saveOpts(); emit(); }, [o.k, mode]);
   let el;
   if (o.k === 'architect_provider') {
-    // Hybrid Stage-1 planner: the choices are the live profile list (the
-    // static OPTS table cannot know them), each labeled with its model.
+    // Hybrid Stage-1 planner: exclude image-only models and badge hosted ones.
     const s = S.status || {};
-    const names = s.profiles || [];
+    const cal = s.calibration || {};
+    const names = (s.profiles || []).filter((n) => !(cal[n] && cal[n].is_image_model));
     const models = s.profile_models || {};
     const cur = val || s.architect_provider || '';
     el = html`<select value=${cur} onchange=${(e) => set(e.target.value)}>
       <option value="">None (single-model runs)</option>
-      ${names.map((n) => html`<option key=${n} value=${n}>${n + (models[n] ? ' \u00b7 ' + models[n] : '')}</option>`)}
+      ${names.map((n) => {
+        const hosted = !!(cal[n] && cal[n].is_hosted);
+        const tag = hosted ? ' [hosted]' : '';
+        return html`<option key=${n} value=${n}>${n + (models[n] ? ' \u00b7 ' + models[n] : '') + tag}</option>`;
+      })}
     </select>`;
   } else if (o.type === 'select') {
     el = html`<select value=${val} onchange=${(e) => set(e.target.value)}>

@@ -517,6 +517,7 @@ function loadReview(force) {
     const isNew = !!meta && (!S.review || meta.id !== S.review.id);
     const changed = meta ? (!!force || isNew || meta.outcome !== S.review.outcome)
                          : !!S.review;
+    const wasEditing = !!S.editing;
     S.review = meta;
     if (!meta) {
       S.diff = null;
@@ -526,6 +527,13 @@ function loadReview(force) {
       S.ui.reviewConflict = '';
       emit();
       return;
+    }
+    if (!meta.pending && wasEditing) {
+      S.editing = false;
+      S.editAfterLoad = false;
+      S.ui.editDraft = null;
+      S.ui.editError = '';
+      PDC.toast('Review already resolved (' + (meta.outcome || 'done') + '); editor closed.');
     }
     if (!changed) { emit(); return; }
     if (isNew || !meta.pending) {
@@ -1197,7 +1205,7 @@ function openCheckpointsDialog() {
     diff = null;
     renderBody();
     PDC.api('/api/checkpoints/diff?id=' + encodeURIComponent(selected)
-      + '&against=' + against).then((j) => {
+      + '&against=' + against + '&summary=1').then((j) => {
       if (j._status !== 200) {
         diff = null;
         renderBody();
@@ -1306,11 +1314,30 @@ function openCheckpointsDialog() {
     }
     const files = h('div', { class: 'cp-files' });
     const pre = h('pre', { class: 'cp-diff' });
+    const emptyDiffMsg = diff.summary_only
+      ? ('Select a file above to load its diff (' + (diff.total_files || diff.count || (diff.files || []).length) + ' files changed).')
+      : (diff.diff || 'No differences against ' + against + '.');
     const showFile = (f) => {
       Array.from(files.children).forEach((row) => row.classList.remove('on'));
       if (f && f.row) f.row.classList.add('on');
-      pre.textContent = f ? (f.diff || '(binary file or no textual diff)')
-        : (diff.diff || 'No differences against ' + against + '.');
+      if (!f) { pre.textContent = emptyDiffMsg; return; }
+      if (f.lazy && !f.diff) {
+        pre.textContent = 'Loading diff for ' + f.path + '\u2026';
+        PDC.api('/api/checkpoints/diff?id=' + encodeURIComponent(cp.id)
+          + '&against=' + against + '&file=' + encodeURIComponent(f.path)).then((j) => {
+          if (j && j.ok) {
+            f.diff = j.diff || '';
+            f.added = j.added || 0;
+            f.removed = j.removed || 0;
+            f.lazy = false;
+            pre.textContent = f.diff || '(binary file or no textual diff)';
+          } else {
+            pre.textContent = (j && j.detail) || 'Could not load file diff.';
+          }
+        });
+        return;
+      }
+      pre.textContent = f.diff || '(binary file or no textual diff)';
     };
     files.appendChild(h('button', { class: 'cp-file-all small', text: 'All files ('
       + (diff.changed_files || []).length + ')', onclick: () => showFile(null) }));
@@ -1332,7 +1359,7 @@ function openCheckpointsDialog() {
         } }));
       files.appendChild(row);
     });
-    pre.textContent = diff.diff || 'No differences against ' + against + '.';
+    pre.textContent = emptyDiffMsg;
     body.appendChild(files);
     body.appendChild(pre);
   }
@@ -1360,15 +1387,22 @@ function openArena() {
 
   const fillProfiles = () => {
     const s = S.status || {};
-    const names = s.profiles || [];
+    const cal = s.calibration || {};
+    const allNames = (s.profiles || []).filter((n) => !(cal[n] && cal[n].is_image_model));
+    const localNames = allNames.filter((n) => !(cal[n] && cal[n].is_hosted));
+    const ordered = localNames.concat(allNames.filter((n) => !!(cal[n] && cal[n].is_hosted)));
     const models = s.profile_models || {};
     [selA, selB].forEach((sel, i) => {
       clear(sel);
       sel.appendChild(h('option', { value: '',
         text: '(active' + (s.profile ? ': ' + s.profile : '') + ')' }));
-      names.forEach((n) => sel.appendChild(h('option', { value: n,
-        text: n + (models[n] ? ' \u00b7 ' + models[n] : '') })));
-      if (names.length > i) sel.value = names[i];
+      ordered.forEach((n) => {
+        const tag = (cal[n] && cal[n].is_hosted) ? ' [hosted]' : '';
+        sel.appendChild(h('option', { value: n,
+          text: n + (models[n] ? ' \u00b7 ' + models[n] : '') + tag }));
+      });
+      if (localNames.length > i) sel.value = localNames[i];
+      else if (ordered.length > i) sel.value = ordered[i];
     });
   };
   const spec = (sel) => sel.value || (S.status.profile || S.status.model || '');
@@ -1891,6 +1925,9 @@ function DiffPane() {
             <button class=${'small' + (unified ? '' : ' on')} onClick=${() => setDiffMode('split')}>${PDC.t('gui.diff.side_by_side', null, 'Side by side')}</button>
             <button class=${'small' + (unified ? ' on' : '')} onClick=${() => setDiffMode('unified')}>${PDC.t('gui.diff.unified', null, 'Unified')}</button>
           </span>
+          <button type="button" class="small ghost" id="diffPopoutBtn"
+                  title=${PDC.t('gui.popout.diff', null, 'Pop out Diff Review')}
+                  onClick=${() => PDC.popout('diff', 'Diff Review')}>\u2B08</button>
           ${pending ? html`
             <button class="small" id="editBtn" hidden=${!R.partial_ok} disabled=${!!S.ui.reviewBusy || !!S.ui.editSaving}
                     title=${PDC.t('gui.diff.edit_title', null, 'edit the proposed code for the selected file by hand before accepting')}
@@ -2018,8 +2055,8 @@ function DiffPane() {
                         onClick=${copyTargetText}>${PDC.t('gui.msg.copy', null, 'Copy')}</button>
               </span>
             </div>
-            <div class="code" hidden=${S.editing}>${uniRows}</div>
-            <textarea id="editBox" dir="auto" spellcheck="false" hidden=${!S.editing} disabled=${!!S.ui.editSaving}
+            <div class="code" hidden=${!!(pending && S.editing)}>${uniRows}</div>
+            <textarea id="editBox" dir="auto" spellcheck="false" hidden=${!(pending && S.editing)} disabled=${!!S.ui.editSaving}
                       value=${activeDraft}
                       onInput=${(e) => {
                         const v = e.target.value;
@@ -2049,8 +2086,8 @@ function DiffPane() {
                         onClick=${copyTargetText}>${PDC.t('gui.msg.copy', null, 'Copy')}</button>
               </span>
             </div>
-            <div class="code" ref=${newRef} hidden=${S.editing}>${newRows}</div>
-            <textarea id="editBox" dir="auto" spellcheck="false" hidden=${!S.editing} disabled=${!!S.ui.editSaving}
+            <div class="code" ref=${newRef} hidden=${!!(pending && S.editing)}>${newRows}</div>
+            <textarea id="editBox" dir="auto" spellcheck="false" hidden=${!(pending && S.editing)} disabled=${!!S.ui.editSaving}
                       value=${activeDraft}
                       onInput=${(e) => {
                         const v = e.target.value;

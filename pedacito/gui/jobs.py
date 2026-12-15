@@ -476,7 +476,7 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 fn(job)
             except KeyboardInterrupt:
                 job.terminal_status = "cancelled"
-                if _owns_state(target_state, job):
+                if _owns_state(target_state, job) and job.kind not in ("check", "check_model"):
                     target_state.add_message(
                         "system", "Stopped. Anything already written can be "
                         "undone with Restore (project menu).", kind="cancelled")
@@ -487,7 +487,7 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 job.stop_reason = job.stop_reason or "Stopped by user"
                 job.stream_phase = "stopped"
                 job.terminal_status = "cancelled"
-                if _owns_state(target_state, job):
+                if _owns_state(target_state, job) and job.kind not in ("check", "check_model"):
                     target_state.add_message(
                         "system", "Stopped by user. Anything already written can "
                         "be undone with Restore (project menu).",
@@ -986,6 +986,37 @@ def _attach_prior_turn_failure(cfg) -> str:
         logger.debug("Could not attach prior turn failure: %s", exc)
         pass
     return note
+
+
+def _align_default_thinking(cfg, task_text: str = "", route: str = "") -> None:
+    """Resolve GUI ``default`` thinking to the canonical level the orchestrator
+    / trace reports so outbound wire payloads never emit legacy union keys."""
+    if cfg is None:
+        return
+    tl = str(getattr(cfg, "thinking_level", "default") or "default").strip().lower()
+    if tl != "default":
+        return
+    try:
+        from .. import thinking as thinking_mod
+        dec = thinking_mod.resolve_orchestrator_thinking(
+            cfg, task_text or "", route=route or "")
+        eff = str(getattr(dec, "effective_level", "") or "").strip().lower()
+        if eff in ("off", "on", "low", "medium", "high", "xhigh"):
+            cfg.thinking_level = eff
+            cfg.disable_thinking = (eff == "off")
+            cfg.reasoning_effort = (
+                "max" if eff == "xhigh" else ("default" if eff == "on" else eff)
+            )
+            sources = getattr(cfg, "sources", None)
+            if isinstance(sources, dict):
+                sources["thinking_level"] = "GUI Thinking default"
+                sources["disable_thinking"] = "GUI Thinking default"
+                sources["reasoning_effort"] = "GUI Thinking default"
+        elif bool(getattr(cfg, "disable_thinking", False)):
+            cfg.thinking_level = "off"
+            cfg.reasoning_effort = "none"
+    except Exception:
+        pass
 
 
 def _begin_turn(cfg) -> str:
@@ -2347,14 +2378,21 @@ def open_project(path: str, profile: str, announce: bool = True,
     if active_job is not None and active_job.cancel_event.is_set():
         raise CancelledError("Stopped by user")
     if announce and owns:
-        bits = [f"model {cfg.model}"]
-        if cfg.active_profile:
-            bits.insert(0, f"profile {cfg.active_profile}")
-        state = (f"index: {len(idx.files)} files" if idx is not None
-                 else "no index yet")
-        STATE.add_message("system", f"Opened {root} \u2014 {', '.join(bits)}; "
-                          f"{state}.", kind="opened",
-                          needs_index=idx is None)
+        root_str = str(root)
+        already_opened = any(
+            str((m or {}).get("kind") or "") == "opened"
+            and root_str in str((m or {}).get("text") or "")
+            for m in STATE.messages_snapshot()
+        )
+        if not already_opened:
+            bits = [f"model {cfg.model}"]
+            if cfg.active_profile:
+                bits.insert(0, f"profile {cfg.active_profile}")
+            state = (f"index: {len(idx.files)} files" if idx is not None
+                     else "no index yet")
+            STATE.add_message("system", f"Opened {root} \u2014 {', '.join(bits)}; "
+                              f"{state}.", kind="opened",
+                              needs_index=idx is None)
         if migration_note:
             STATE.add_message("system", migration_note, kind="system")
 
@@ -3673,6 +3711,8 @@ def run_arena(job: Job, opts: dict) -> None:
 
 def _security_post_run(root, cfg, files=None) -> None:
     """Refresh and announce the non-blocking workspace security banner."""
+    with STATE.lock:
+        STATE.index_gen += 1
     try:
         status = security_mod.security_status(
             root, cfg, files=files, use_cache=False)
@@ -3710,6 +3750,7 @@ def run_task(job: Job, opts: dict) -> None:
     _set_pinned_refs(cfg, opts)
     _report_pin_preflight(task, p.idx or root, cfg)
     _apply_execution_mode(cfg, opts)
+    _align_default_thinking(cfg, task, route="task")
     # E-03 + LH1: carry prior failure ledger AND bounded active-branch history.
     _begin_turn(cfg)
     _attach_conversation_context(
@@ -3908,6 +3949,7 @@ def run_explain(job: Job, opts: dict) -> None:
     if p.agent is not None:
         _report_pin_preflight(question, p.idx or p.root, p.cfg)
     _record_resolved_route(p.cfg, "ask")
+    _align_default_thinking(p.cfg, question, route="ask")
     # E-03: a follow-up question in the same thread sees the prior failure.
     prior_note = _begin_turn(p.cfg)
     if prior_note:
@@ -4122,6 +4164,7 @@ def run_auto(job: Job, opts: dict) -> None:
     if goal:
         _report_pin_preflight(goal, p.idx or root, cfg)
     _apply_execution_mode(cfg, opts)
+    _align_default_thinking(cfg, goal or plan_file, route="auto" if apply else "plan")
     # E-03 + LH1: carry prior failure ledger AND bounded active-branch history.
     _begin_turn(cfg)
     _attach_conversation_context(
@@ -4352,7 +4395,7 @@ def run_new(job: Job, opts: dict) -> None:
         # session log opens on the very conversation that builds it.
         target.mkdir(parents=True, exist_ok=True)
         transcript = STATE.messages_snapshot()
-        open_project(str(target), profile, announce=False)
+        open_project(str(target), profile, announce=False, job=job)
         STATE.carry_transcript(transcript, title=spec_text)
         job.project_root = str(target)
         with STATE.lock:

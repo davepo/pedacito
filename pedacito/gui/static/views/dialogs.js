@@ -183,10 +183,10 @@ async function securityPreflight(body) {
 function restoreDialog() {
   const snaps = S.status.snapshots || [];
   const sel = h('select', {}, snaps.map((n, i) => h('option', { value: n, text: n + (i === 0 ? '  (newest)' : '') })));
-  PDC.modal('Restore a backup', h('div', {}, h('p', { text: 'Copies the chosen snapshot back over the working tree. Files changed since then are overwritten; files created since stay on disk.' }), sel), [
-    { label: 'Cancel' },
+  PDC.modal(PDC.t('gui.menu.restore_backup', null, 'Restore a backup'), h('div', {}, h('p', { text: 'Copies the chosen snapshot back over the working tree. Files changed since then are overwritten; files created since stay on disk.' }), sel), [
+    { label: PDC.t('common.cancel', null, 'Cancel') },
     {
-      label: 'Restore', danger: true,
+      label: PDC.t('common.restore', null, 'Restore'), danger: true,
       onclick: () => {
         PDC.api('/api/restore', { snapshot: sel.value }).then((j) => { PDC.toast(j.detail || (j.ok ? 'restored' : 'failed'), !j.ok); refreshState(); });
       },
@@ -468,8 +468,8 @@ function openResetDialog() {
     }
     if (j.reindex_started) out.appendChild(h('div', { class: 'small-text', text: 'Index rebuild started.' }));
   };
-  PDC.modal('Reset project state', body, [
-    { label: 'Cancel' },
+  PDC.modal(PDC.t('gui.menu.reset', null, 'Reset project state'), body, [
+    { label: PDC.t('common.cancel', null, 'Cancel') },
     {
       label: 'Preview (Dry Run)',
       onclick: () => {
@@ -478,7 +478,7 @@ function openResetDialog() {
       },
     },
     {
-      label: 'Reset State', danger: true,
+      label: PDC.t('settings.reset.confirm_ok', null, 'Reset State'), danger: true,
       onclick: () => {
         if (!confirm.checked) { PDC.toast('Tick the confirmation first.', true); return false; }
         PDC.api('/api/project/reset', options()).then((j) => {

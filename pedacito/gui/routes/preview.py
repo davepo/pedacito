@@ -295,6 +295,11 @@ def _preview_list(q, body=None):
             "notices": {},
             "sandbox_storage_notice": storage_notice,
         }
+    if str((q or {}).get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes"):
+        try:
+            _PROJECT_FILES_CACHE.clear()
+        except Exception:
+            pass
     try:
         listing = project_files()
     except Exception:

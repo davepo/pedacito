@@ -327,10 +327,11 @@ def _thinking_specs(cfg, out: dict) -> dict:
 
 def payload() -> dict:
     cfg = STATE.cfg
-    if cfg is None and STATE.root is None:
-        # A GUI session can start with no project open. The Settings dialog
-        # still needs the user's global profiles and the active model, so read
-        # the global config instead of falling back to bare Config defaults.
+    project_opening = STATE.root is not None and cfg is None
+    if cfg is None:
+        # A GUI session can start with no project open, or `open_project` may
+        # still be loading/indexing. Fall back to global config instead of
+        # returning bare Config() defaults.
         try:
             cfg = STATE.global_config()
         except Exception:
@@ -362,6 +363,7 @@ def payload() -> dict:
         "project": file_info("project"),
         "user_config_path": str(USER_CONFIG),
         "project_open": STATE.root is not None,
+        "project_opening": project_opening,
         "specialty_tags": [{"tag": t, "label": m["label"]}
                            for t, m in config_mod.SPECIALTIES.items()],
         "semantic_router": _semantic_router_status(cfg),
@@ -587,6 +589,47 @@ def save_raw(
     return payload()
 
 
+def _finalize_first_run_workspace() -> None:
+    """Ensure workspace scaffolding (.git/info/exclude, .pedacitoignore) and
+    clear stale first-run `vram_gb` bootstrap errors once config is valid."""
+    from .. import workspace as workspace_mod
+    with STATE.lock:
+        root = STATE.root
+        if "vram_gb" in str(STATE.error or "").lower():
+            STATE.error = ""
+        if isinstance(STATE.last_job_done, dict) and "vram_gb" in str(STATE.last_job_done.get("error") or "").lower():
+            STATE.last_job_done = None
+            STATE.last_job_terminal_status = ""
+        if isinstance(getattr(STATE, "messages", None), list):
+            kept_live = [
+                m for m in STATE.messages
+                if not ("vram_gb" in str((m or {}).get("text") or "").lower()
+                        and str((m or {}).get("role") or "") in ("system", "error"))
+            ]
+            if len(kept_live) != len(STATE.messages):
+                STATE.messages[:] = kept_live
+        rec = STATE.threads.get(STATE.thread_id) if isinstance(STATE.threads, dict) else None
+        if isinstance(rec, dict) and isinstance(rec.get("messages"), list):
+            kept = [
+                m for m in rec["messages"]
+                if not ("vram_gb" in str((m or {}).get("text") or "").lower()
+                        and str((m or {}).get("role") or "") in ("system", "error"))
+            ]
+            if len(kept) != len(rec["messages"]):
+                rec["messages"] = kept
+                STATE.save_active_thread(force=True)
+    if root is not None:
+        try:
+            cfg = STATE.global_config()
+            workspace_mod.ensure(
+                Path(root),
+                bool(getattr(cfg, "manage_gitignore", True)),
+                bool(getattr(cfg, "create_ignore_file", True)),
+            )
+        except Exception:
+            pass
+
+
 def create_user_config(base_url: str, model: str, vram_gb) -> dict:
     if USER_CONFIG.exists():
         raise ConfigError(f"{USER_CONFIG} already exists.")
@@ -603,6 +646,7 @@ def create_user_config(base_url: str, model: str, vram_gb) -> dict:
         STATE._global_cfg_stamp = None
         STATE._global_cfg = None
         STATE._user_cfg = None
+    _finalize_first_run_workspace()
     return payload()
 
 
@@ -732,6 +776,7 @@ def create_hosted_config(
         STATE._global_cfg_stamp = None
         STATE._global_cfg = None
         STATE._user_cfg = None
+    _finalize_first_run_workspace()
     return payload()
 
 
@@ -1853,10 +1898,53 @@ def scan_models(urls=(), vram_gb=0, budget=20.0) -> dict:
     # (Strata/Avalon) is listed instead of answering 401 and disappearing.
     profile_urls = _scan_profile_urls(flat, existing)
     auth = _endpoint_auth(flat, existing)
-    found = discovery.discover_servers(timeout=2.0, urls=explicit,
-                                       profile_urls=profile_urls,
-                                       deadline=discovery_deadline,
-                                       auth=auth)
+    # Probe candidate roots concurrently with a strict per-URL deadline so one
+    # hanging TCP listener (e.g. localhost:9000) cannot consume the entire
+    # discovery budget and starve healthy local servers.
+    candidate_roots = discovery._candidate_roots(
+        explicit, profile_urls, discovery.DEFAULT_PORTS)
+    dedup_roots: list[str] = []
+    seen_cand: set[str] = set()
+    for root_url in candidate_roots:
+        rkey = discovery.normalize_url(root_url)
+        if rkey and rkey not in seen_cand:
+            seen_cand.add(rkey)
+            dedup_roots.append(root_url)
+
+    per_url_cap = min(2.0, max(0.8, budget * 0.25))
+
+    def _probe_one(cand_url: str):
+        rem = discovery_deadline - time.monotonic()
+        if rem <= 0:
+            return []
+        url_deadline = time.monotonic() + min(per_url_cap, rem)
+        try:
+            return discovery.discover_servers(
+                timeout=min(1.5, per_url_cap),
+                urls=[cand_url],
+                ports=(),
+                deadline=url_deadline,
+                auth=auth,
+            )
+        except Exception:
+            return []
+
+    found = []
+    if dedup_roots:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        with ThreadPoolExecutor(max_workers=min(4, len(dedup_roots))) as pool:
+            futs = [pool.submit(_probe_one, u) for u in dedup_roots]
+            wait_left = max(0.0, discovery_deadline - time.monotonic())
+            try:
+                for fut in as_completed(futs, timeout=wait_left + 0.25):
+                    try:
+                        res = fut.result()
+                        if res:
+                            found.extend(res)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
     imported = {(_norm_url(b.get("base_url", flat.get("base_url", ""))),
                  str(b.get("model") or "")) for b in existing.values()}
     taken = set(existing)
@@ -2213,6 +2301,14 @@ def add_provider_preset(body: dict) -> dict:
 # Dropping them keeps a coding agent's model picker honest about its size.
 _NON_CHAT_HINTS = ("embedding", "whisper", "tts", "dall-e", "moderation",
                    "audio", "speech", "transcribe", "imagen", "image")
+_EMBED_TOKEN_RE = re.compile(r"(?:^|[-_./:])embed(?:$|[-_./:])")
+
+
+def _is_non_chat_model_id(mid: str) -> bool:
+    low = str(mid or "").lower()
+    if any(tok in low for tok in _NON_CHAT_HINTS):
+        return True
+    return bool(_EMBED_TOKEN_RE.search(low))
 
 # Anthropic's OpenAI-compatible surface (and its native /v1/messages) take the
 # key as `x-api-key` with a version stamp; sending both spellings costs nothing
@@ -2386,7 +2482,7 @@ def _provider_rows(items, base_url: str, taken: set, imported: set,
         mid = _clean_model_id(raw)
         if not mid or mid in seen:
             continue
-        if any(tok in mid.lower() for tok in _NON_CHAT_HINTS):
+        if _is_non_chat_model_id(mid):
             continue        # embeddings/audio/moderation never lead a picker
         seen.add(mid)
 

@@ -211,14 +211,99 @@ PDC.FALLBACK_PROVIDER_CATALOG = [
     suggest: 'strata', context_tokens: 131072, models: [] },
 ];
 
-// ------------------------------------------------------------------- modal ---
+// ----------------------------------------------------- modal stack manager ---
 const GENERIC_PERSONA_LABELS = new Set(['ok', 'submit', 'confirm']);
 let modalSeq = 0;
+const modalStack = [];
+const MODAL_FOCUSABLE = 'button:not(:disabled),[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex="-1"])';
+
+function _modalFocusables(box) {
+  if (!box) return [];
+  return Array.from(box.querySelectorAll(MODAL_FOCUSABLE)).filter((el) => {
+    if (el.hidden || el.closest('[hidden]')) return false;
+    const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+    return !cs || (cs.display !== 'none' && cs.visibility !== 'hidden');
+  });
+}
+
+function _syncModalChrome() {
+  const hasModal = modalStack.length > 0;
+  const top = hasModal ? modalStack[modalStack.length - 1] : null;
+  const shell = $('shell');
+  if (shell) {
+    shell.inert = hasModal;
+    if (hasModal) shell.setAttribute('aria-hidden', 'true');
+    else shell.removeAttribute('aria-hidden');
+  }
+  if (document.body) document.body.classList.toggle('modal-open', hasModal);
+  modalStack.forEach((entry, idx) => {
+    const isTop = entry === top;
+    entry.overlay.inert = !isTop;
+    if (isTop) entry.overlay.removeAttribute('aria-hidden');
+    else entry.overlay.setAttribute('aria-hidden', 'true');
+    entry.overlay.style.zIndex = String(100 + idx * 10);
+  });
+}
+
+function _onModalKeyDown(e) {
+  if (!modalStack.length) return;
+  const top = modalStack[modalStack.length - 1];
+  if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (top && !top.opts.locked) {
+      e.preventDefault();
+      e.stopPropagation();
+      top.close();
+    }
+    return;
+  }
+  if (e.key === 'Tab' && top && top.box) {
+    const focusables = _modalFocusables(top.box);
+    if (!focusables.length) {
+      e.preventDefault();
+      top.box.focus({ preventScroll: true });
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey) {
+      if (active === first || active === top.box || !top.box.contains(active)) {
+        e.preventDefault();
+        last.focus({ preventScroll: true });
+      }
+    } else if (active === last || !top.box.contains(active)) {
+      e.preventDefault();
+      first.focus({ preventScroll: true });
+    }
+  }
+}
+
+PDC.modalStack = modalStack;
+PDC.topModal = () => (modalStack.length ? modalStack[modalStack.length - 1] : null);
+
 PDC.modal = (title, body, buttons, opts) => {
   opts = opts || {};
-  const overlay = h('div', { class: 'overlay' });
-  const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey); if (opts.onClose) opts.onClose(); };
-  const onKey = (e) => { if (e.key === 'Escape' && !opts.locked) close(); };
+  const id = ++modalSeq;
+  const prevFocus = document.activeElement;
+  const overlay = h('div', { class: 'overlay', 'data-modal-id': String(id) });
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    const idx = modalStack.findIndex((m) => m.id === id);
+    if (idx >= 0) modalStack.splice(idx, 1);
+    overlay.remove();
+    if (!modalStack.length) document.removeEventListener('keydown', _onModalKeyDown, true);
+    _syncModalChrome();
+    const nextTop = modalStack.length ? modalStack[modalStack.length - 1] : null;
+    if (nextTop && nextTop.box && nextTop.box.isConnected) {
+      const f = _modalFocusables(nextTop.box)[0] || nextTop.box;
+      try { f.focus({ preventScroll: true }); } catch (e) {}
+    } else if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
+      try { prevFocus.focus({ preventScroll: true }); } catch (e) {}
+    }
+    if (opts.onClose) opts.onClose();
+  };
   const foot = h('div', { class: 'modal-foot' });
   (buttons || []).forEach((b) => {
     const rawLabel = String(b.label || '').trim().toLowerCase();
@@ -233,23 +318,33 @@ PDC.modal = (title, body, buttons, opts) => {
       onclick: () => { if (b.disabled) return; const keep = b.onclick && b.onclick(close); if (keep !== false && !b.stay) close(); }
     }));
   });
-  const titleId = 'modalTitle-' + (++modalSeq);
+  const titleId = 'modalTitle-' + id;
   const box = h('div', {
     class: 'modal' + (opts.narrow ? ' narrow' : '') + (opts.wide ? ' wide' : ''),
     role: 'dialog',
     'aria-modal': 'true',
     'aria-labelledby': titleId,
+    tabIndex: -1,
   },
     h('div', { class: 'modal-head' }, h('h3', { id: titleId, text: title }),
-      opts.locked ? null : h('button', { class: 'ghost', text: '\u2715', onclick: close })),
+      opts.locked ? null : h('button', { class: 'ghost', text: '\u2715', 'aria-label': PDC.t('common.close', null, 'Close'), onclick: close })),
     h('div', { class: 'modal-body' }, body),
     (buttons && buttons.length) ? foot : null);
   overlay.appendChild(box);
-  if (!opts.locked) {
-    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) close(); });
-  }
-  document.addEventListener('keydown', onKey);
+  overlay.addEventListener('mousedown', (e) => {
+    if (e.target !== overlay) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const top = modalStack[modalStack.length - 1];
+    if (!opts.locked && top && top.id === id) close();
+  });
+  if (!modalStack.length) document.addEventListener('keydown', _onModalKeyDown, true);
+  const entry = { id, overlay, box, opts, close, prevFocus };
+  modalStack.push(entry);
   document.body.appendChild(overlay);
+  _syncModalChrome();
+  const initialFocus = _modalFocusables(box).find((el) => !el.classList.contains('ghost')) || _modalFocusables(box)[0] || box;
+  try { initialFocus.focus({ preventScroll: true }); } catch (e) {}
   return { close: close, box: box, body: box.querySelector('.modal-body') };
 };
 
@@ -1259,6 +1354,12 @@ function applyStatus(s) {
   if (s.error && s.error !== RT.lastErr && !s.job) PDC.toast(s.error.split('\n')[0], true);
   RT.lastErr = s.error || '';
   const rkey = s.review ? s.review.id + ':' + s.review.outcome : '';
+  if (!s.review || !s.review.pending) {
+    S.editing = false;
+    S.editAfterLoad = false;
+    S.ui.editDraft = null;
+    S.ui.editError = '';
+  }
   if (rkey !== RT.lastReviewKey) { RT.lastReviewKey = rkey; loadReview(); }
   const j = s.job;
   if (j && j.id) {
@@ -1389,7 +1490,12 @@ function switchGuiSession(sid, opts) {
     _saveScopeState(prevId);
   }
   cancelPendingAttachments(threadScopeKey(prevId));
-  if (RT.es) { RT.es.close(); RT.es = null; }
+  if (RT.snapshotAbort) { try { RT.snapshotAbort.abort(); } catch (e) {} RT.snapshotAbort = null; }
+  if (RT.es) { try { RT.es.close(); } catch (e) {} RT.es = null; }
+  if (RT._openStreams && RT._openStreams.size) {
+    RT._openStreams.forEach((es) => { try { es.close(); } catch (e) {} });
+    RT._openStreams.clear();
+  }
   RT.sessionEpoch++;
   RT.composerRev++;
   pendingSubmit = null;
@@ -1952,7 +2058,26 @@ PDC.runPlan = function () {
 };
 
 // ---- menu actions ----
-function checkModel() { PDC.api('/api/check_model', {}).then(refreshState); }
+function checkModel() {
+  PDC.api('/api/check_model', {}).then((j) => {
+    if (j && j.ok === false) PDC.toast(j.detail || 'Could not check model.', true);
+    else PDC.toast(PDC.t('gui.check_model.started', null, 'Checking model readiness\u2026'));
+    refreshState();
+  });
+}
+
+PDC.popout = (view, title) => {
+  const v = String(view || '').trim().toLowerCase();
+  if (!v) return;
+  const label = title || ('Pedacito \u00b7 ' + v);
+  if (window.DesktopBridge && typeof window.DesktopBridge.popout_window === 'function') {
+    try {
+      window.DesktopBridge.popout_window(v, label);
+      return;
+    } catch (e) {}
+  }
+  window.open('/?view=' + encodeURIComponent(v) + '&popout=1', '_blank', 'noopener');
+};
 
 function calibrateProfile(name) {
   if (!name) { PDC.toast('No active profile to calibrate.', true); return; }
@@ -2311,10 +2436,16 @@ function imageGenDialog() {
   const field = (label, el) => h('label', { class: 'img-gen-field' },
     h('span', { class: 'muted small-text', text: label }), el);
 
-  const setupNote = h('div', {
-    class: 'note-box',
+  const setupNoteText = h('span', {
     text: PDC.t('gui.image.setup_hint', null, 'No image profile detected yet. Scan a local image server (e.g. Lemonade sd-cpp) or add a profile with modality = "image" in Settings.'),
   });
+  const setupNote = h('div', { class: 'note-box row', style: 'align-items:center;gap:8px;flex-wrap:wrap' },
+    setupNoteText,
+    h('button', {
+      type: 'button', class: 'small',
+      text: PDC.t('gui.image.open_settings', null, 'Open Settings'),
+      onclick: () => { if (typeof callSettings === 'function') callSettings(); },
+    }));
 
   let modalClosed = false;
   let busy = false;
@@ -2997,9 +3128,15 @@ function TopBar() {
     blocked: PDC.t('gui.phase.blocked', null, PDC.lang === 'es' ? 'Bloqueado' : 'Blocked'),
   }[phase] || PDC.t('gui.phase.idle', null, 'Idle');
   return html`
-    <header id="topbar">
+    <header id="topbar" data-tb-expanded=${S.ui.mobileTopbarExpanded ? '1' : '0'}>
       <div class="tb-row" id="tbRow1">
         <div class="brand"><img class="brand-icon" src="/static/icons/pedacito.svg" alt="" width="20" height="20" /><span class="brand-word">pe<span>da</span>cito</span></div>
+        <button id="mobileTopbarToggle" type="button" class="ghost small"
+                aria-expanded=${S.ui.mobileTopbarExpanded ? 'true' : 'false'}
+                title=${PDC.t('gui.topbar.toggle', null, 'Show/hide toolbar controls')}
+                onClick=${() => { S.ui.mobileTopbarExpanded = !S.ui.mobileTopbarExpanded; emit(); }}>
+          ${S.ui.mobileTopbarExpanded ? '\u25B4' : '\u25BE'}
+        </button>
         <div id="projectBar">
           <input type="text" id="path" ref=${pathRef} placeholder=${PDC.t('gui.project.path_ph', null, '/path/to/your/project')}
                  spellcheck="false" autocomplete="off"
@@ -3602,6 +3739,16 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
 
   render(html`<${App}/>`, $('root'));
   initViewState();
+  if (typeof window !== 'undefined' && window.visualViewport) {
+    const syncVvh = () => {
+      try {
+        document.documentElement.style.setProperty('--vvh', window.visualViewport.height + 'px');
+      } catch (e) {}
+    };
+    syncVvh();
+    window.visualViewport.addEventListener('resize', syncVvh);
+    window.visualViewport.addEventListener('scroll', syncVvh);
+  }
   loadI18n();
   loadActiveTheme();
   loadSnapshot();

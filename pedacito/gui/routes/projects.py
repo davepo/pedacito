@@ -496,3 +496,140 @@ def _project_prune(q, body):
                     f"{removed['log_bytes']:,} byte(s) of log.txt"),
     }
 
+
+def _pending_ext_backups(root: Path) -> list[dict]:
+    try:
+        from .. import external_backups
+        return list(external_backups.list_pending_external_writes(root) or [])
+    except Exception:
+        return []
+
+
+@get("/api/checkpoints/diff")
+def _checkpoints_diff_paginated(q, body=None):
+    """Paginated / lazy unified diff for one checkpoint (R4-NEW-02)."""
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    checkpoint_id = str(q.get("id", [""])[0] or "")
+    against = str(q.get("against", ["workspace"])[0] or "workspace").lower()
+    if not checkpoint_id:
+        return 400, {"ok": False, "detail": "An id is required."}
+    if against not in ("parent", "workspace"):
+        return 400, {"ok": False,
+                     "detail": "against must be 'parent' or 'workspace'."}
+    ext_pending = _pending_ext_backups(root)
+    if checkpoint_id == "__external__":
+        return 200, {
+            "ok": True,
+            "checkpoint": "__external__",
+            "against": against,
+            "files": [],
+            "changed_files": [],
+            "diff": "",
+            "external_pending": ext_pending,
+        }
+
+    file_rel = str(q.get("file", [""])[0] or "").strip().replace("\\", "/")
+    summary_req = str(q.get("summary", ["0"])[0] or "0").lower() in ("1", "true", "yes")
+    try:
+        offset = max(0, int(q.get("offset", ["0"])[0] or 0))
+    except (TypeError, ValueError):
+        offset = 0
+    raw_limit = q.get("limit", [None])[0]
+    try:
+        limit = max(1, min(500, int(raw_limit))) if raw_limit not in (None, "") else 200
+    except (TypeError, ValueError):
+        limit = 200
+
+    root_path = Path(root).resolve()
+    try:
+        _data, entry = checkpoints_mod._checkpoint_entry(root_path, checkpoint_id)
+        cp_id = str(entry["id"])
+        snap = checkpoints_mod._checkpoint_snapshot_map(root_path, cp_id)
+        parent_id = str(entry.get("parent_id") or "")
+        if against == "parent":
+            before = (checkpoints_mod._checkpoint_snapshot_map(root_path, parent_id)
+                      if parent_id else {})
+            after = snap
+        else:
+            before = snap
+            after = dict(checkpoints_mod.iter_workspace_files(root_path))
+    except checkpoints_mod.CheckpointError as e:
+        return 404, {"ok": False, "detail": str(e)}
+    except OSError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+    if file_rel:
+        if file_rel not in before and file_rel not in after:
+            return 404, {"ok": False, "detail": f"File not in checkpoint diff: {file_rel}"}
+        rec = checkpoints_mod._diff_pair(file_rel, before.get(file_rel), after.get(file_rel))
+        return 200, {
+            "ok": True,
+            "id": cp_id,
+            "against": against,
+            "file": rec,
+            "path": file_rel,
+            "diff": rec.get("diff") or "",
+            "added": int(rec.get("added") or 0),
+            "removed": int(rec.get("removed") or 0),
+            "external_pending": ext_pending,
+        }
+
+    changed = checkpoints_mod._changed_paths(before, after)
+    is_large_root = (against == "parent" and not parent_id and len(changed) > 25)
+    if summary_req or is_large_root or len(changed) > 50 or raw_limit not in (None, ""):
+        page_paths = changed[offset:offset + limit]
+        files_out = []
+        for rel in page_paths:
+            b_ent = before.get(rel)
+            a_ent = after.get(rel)
+            if b_ent is None and a_ent is not None:
+                status = "added"
+            elif b_ent is not None and a_ent is None:
+                status = "deleted"
+            else:
+                status = "modified"
+            files_out.append({
+                "path": rel,
+                "status": status,
+                "added": 0,
+                "removed": 0,
+                "diff": "",
+                "lazy": True,
+            })
+        return 200, {
+            "ok": True,
+            "id": cp_id,
+            "label": entry.get("label", ""),
+            "against": against,
+            "base_id": parent_id if against == "parent" else cp_id,
+            "files": files_out,
+            "changed_files": page_paths,
+            "changed": page_paths,
+            "paths": page_paths,
+            "diff": "",
+            "added": 0,
+            "removed": 0,
+            "count": len(changed),
+            "total_files": len(changed),
+            "offset": offset,
+            "limit": limit,
+            "has_more": (offset + len(files_out)) < len(changed),
+            "summary_only": True,
+            "truncated": True,
+            "external_pending": ext_pending,
+        }
+
+    try:
+        out = checkpoints_mod.diff_checkpoint(root_path, checkpoint_id, against=against)
+    except checkpoints_mod.CheckpointError as e:
+        return 404, {"ok": False, "detail": str(e)}
+    except OSError as e:
+        return 400, {"ok": False, "detail": str(e)}
+    out["ok"] = True
+    out["summary_only"] = False
+    out["total_files"] = len(out.get("files") or [])
+    out["external_pending"] = ext_pending
+    return 200, out
+

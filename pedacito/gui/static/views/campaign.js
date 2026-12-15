@@ -73,7 +73,7 @@ export function CampaignCockpit(container) {
     PDC.h('div', { class: 'ws-tools' },
       picker,
       PDC.h('button', { class: 'small', title: tt('refresh', null, 'Refresh'), text: '\u27F3',
-        'aria-label': tt('refresh', null, 'Refresh'), onclick: () => load(true) })),
+        'aria-label': tt('refresh', null, 'Refresh'), onclick: () => load(true, true) })),
     body, planBox);
   container.appendChild(root);
   buildPlanForm();
@@ -93,7 +93,7 @@ export function CampaignCockpit(container) {
     });
   }
 
-  function load(force) {
+  function load(force, notify) {
     if (stopped) return;
     if (!root.isConnected) { stop(); return; }
     if (!force && (inFlight || (typeof document !== 'undefined' && document.hidden))) return;
@@ -130,7 +130,7 @@ export function CampaignCockpit(container) {
     }).finally(() => {
       if (seq === loadSeq) inFlight = false;
     });
-    if (force) PDC.toast(tt('refreshed', null, 'Refreshed.'));
+    if (force && notify) PDC.toast(tt('refreshed', null, 'Refreshed.'));
   }
 
   const onVisibility = () => {

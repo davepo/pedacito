@@ -12,7 +12,7 @@ html, body { height: 100%; }
 body {
   margin: 0; background: var(--bg); color: var(--text);
   font: 13px/1.5 var(--font); overflow: hidden;
-  height: 100vh; display: flex; flex-direction: column;
+  height: 100vh; height: var(--vvh, 100dvh); display: flex; flex-direction: column;
 }
 #root { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
 #shell { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; }
@@ -189,10 +189,11 @@ textarea { resize: none; background: var(--surface); }
 .brand-icon { width: 20px; height: 20px; flex: none; display: block; }
 .brand-word { display: inline; }
 .brand-word span { color: var(--accent); font-weight: 800; }
-#projectBar { display: flex; align-items: center; gap: 8px; flex: 1 1 320px; min-width: 0; flex-wrap: wrap; max-width: 100%; }
+#mobileTopbarToggle { display: none; }
+#projectBar { display: flex; align-items: center; gap: 6px; flex: 1 1 200px; min-width: 0; flex-wrap: wrap; max-width: 100%; }
 #projectBar input, #projectBar select { border-color: var(--border); background: var(--surface-alt); }
-#path { flex: 0 1 280px; min-width: 140px; max-width: 360px; font-family: var(--mono); font-size: 12px; }
-#topRight { display: flex; align-items: center; gap: 8px; flex: none; margin-left: auto; flex-wrap: wrap; max-width: 100%; min-width: 0; }
+#path { flex: 1 1 120px; min-width: 90px; max-width: 340px; font-family: var(--mono); font-size: 12px; }
+#topRight { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; margin-left: auto; flex-wrap: nowrap; max-width: 100%; min-width: 0; }
 #tbRow2 .tb-right { display: flex; align-items: center; gap: 6px; flex: none; margin-left: auto; flex-wrap: wrap; max-width: 100%; min-width: 0; }
 #tbRow2 .chip { flex: none; max-width: 100%; }
 .tb-label { flex: none; font-size: 10.5px; font-weight: 700; letter-spacing: .5px;
@@ -672,7 +673,7 @@ button.chip:hover:not(:disabled), label.chip:hover,
 
 #telemetryBar { flex: none; border-top: 1px solid var(--border);
   background: var(--surface); font-size: 11.5px; position: relative; z-index: 4; }
-.tele-row { display: flex; align-items: center; gap: 12px; flex-wrap: nowrap; overflow-x: auto;
+.tele-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; row-gap: 2px;
   padding: 4px 12px; cursor: pointer; user-select: none; }
 .tele-row > * { flex: none; }
 .tele-row:hover { background: var(--surface-alt); }
@@ -736,7 +737,7 @@ body[data-popout="1"] #updateNotice,
 body[data-popout="1"] #app,
 body[data-popout="1"] #telemetryBar,
 body[data-popout="1"] #mobileTabs { display: none !important; }
-body[data-popout="1"] #topbar { flex: none; }
+body[data-popout="1"] #topbar { display: none; }
 body[data-popout="1"] #popout { display: flex; flex: 1 1 0; min-height: 0;
   flex-direction: column; overflow: hidden; background: var(--bg); }
 #popout .popout-head { flex: none; display: flex; align-items: center; gap: 8px;

@@ -188,12 +188,19 @@ function openBenchmarks() {
     clear(benchSel);
     st.catalog.forEach((b) => benchSel.appendChild(h('option', { value: b.id, text: b.title })));
     clear(profSel);
+    const cal = S.status.calibration || {};
     const active = S.status.profile || '';
-    const names = st.profiles;
+    const allNames = (st.profiles || []).filter((p) => !(cal[p] && cal[p].is_image_model));
+    const localNames = allNames.filter((p) => !(cal[p] && cal[p].is_hosted));
+    const names = localNames.concat(allNames.filter((p) => !!(cal[p] && cal[p].is_hosted)));
     profSel.appendChild(h('option', { value: '', text: '(default' + (S.status.default_profile ? ': ' + S.status.default_profile : '') + ')' }));
-    names.forEach((p) => profSel.appendChild(h('option', { value: p,
-      text: p + (st.profileModels[p] ? ' \u00b7 ' + st.profileModels[p] : '') })));
+    names.forEach((p) => {
+      const tag = (cal[p] && cal[p].is_hosted) ? ' [hosted]' : '';
+      profSel.appendChild(h('option', { value: p,
+        text: p + (st.profileModels[p] ? ' \u00b7 ' + st.profileModels[p] : '') + tag }));
+    });
     if (active && names.includes(active)) profSel.value = active;
+    else if (localNames.length) profSel.value = localNames[0];
     if (!st.catalog.length) { statusLine.textContent = 'No benchmarks are available.'; return; }
     benchSel.value = st.catalog[0].id;
     refreshDesc();

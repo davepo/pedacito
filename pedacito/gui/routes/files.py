@@ -10,6 +10,14 @@ from ... import select as select_mod  # noqa: F401  (WP-9013 index scope)
 
 @get("/api/files")
 def _files(q, body=None):
+    refresh = str((q or {}).get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes")
+    if refresh:
+        try:
+            _PROJECT_FILES_CACHE.clear()
+        except Exception:
+            pass
+        with STATE.lock:
+            STATE.index_gen += 1
     return 200, project_files()
 
 def _active_context():

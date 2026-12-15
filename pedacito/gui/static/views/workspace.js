@@ -173,10 +173,13 @@ function markPlanGenerating(payload) {
 }
 function startRun(payload, path) {
   markPlanGenerating(payload);
+  RT._lastStartAt = Date.now();
   return PDC.api(path || '/api/run', payload).then((j) => {
     if (!j.ok) {
       PDC.toast(j.detail || 'could not start', true);
       if (!job()) { S.ui.planGenerating = false; S.ui.planGenFrom = null; }
+    } else {
+      RT._lastStartAt = Date.now();
     }
     refreshState();
     return j;
@@ -187,6 +190,9 @@ function startRun(payload, path) {
 }
 function stop(force) {
   const j = S.status && S.status.job;
+  if (force !== true && RT._lastStartAt && (Date.now() - RT._lastStartAt) < 400) {
+    return Promise.resolve({ ok: false, ignored: 'debounce' });
+  }
   const nowSec = Date.now() / 1000;
   const forceReady = isForceStopReady(j, nowSec);
   const shouldForce = force === true || (force !== false && forceReady);
@@ -339,6 +345,19 @@ function ensureSseHealthCheck(forceOnLost) {
   }
 }
 
+function _closeAllSseStreams() {
+  if (RT.es) {
+    try { RT.es.onopen = null; RT.es.onerror = null; RT.es.close(); } catch (e) {}
+    RT.es = null;
+  }
+  if (RT._openStreams && RT._openStreams.size) {
+    RT._openStreams.forEach((s) => {
+      try { s.onopen = null; s.onerror = null; s.close(); } catch (e) {}
+    });
+    RT._openStreams.clear();
+  }
+}
+
 function installSseHealthListeners() {
   if (sseHealthInstalled || typeof document === 'undefined' || typeof window === 'undefined') return;
   sseHealthInstalled = true;
@@ -353,6 +372,8 @@ function installSseHealthListeners() {
   window.addEventListener('pageshow', () => {
     ensureSseHealthCheck(false);
   });
+  window.addEventListener('pagehide', _closeAllSseStreams);
+  window.addEventListener('beforeunload', _closeAllSseStreams);
 }
 
 function refreshLiveAgents() {
@@ -430,11 +451,18 @@ function loadSnapshot() {
 function connect(seq) {
   installTabEpochApiGuard();
   installSseHealthListeners();
-  if (RT.es) { RT.es.close(); RT.es = null; }
   if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = 0; }
   const epoch = RT.sessionEpoch;
   const sid = S.activeSessionId;
-  const stream = new EventSource(eventsUrl(seq));
+  const url = eventsUrl(seq);
+  if (RT.es && RT.es.readyState !== 2 && RT.es._pdcUrl === url) {
+    return;
+  }
+  _closeAllSseStreams();
+  if (!RT._openStreams) RT._openStreams = new Set();
+  const stream = new EventSource(url);
+  stream._pdcUrl = url;
+  RT._openStreams.add(stream);
   RT.es = stream;
   const on = (type, fn) => stream.addEventListener(type, (e) => {
     if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
@@ -554,6 +582,7 @@ function connect(seq) {
   ['review', 'review_done'].forEach((t) => on(t, () => refreshState()));
   stream.addEventListener('resync', () => {
     if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    if (RT._openStreams) RT._openStreams.delete(stream);
     stream.close();
     if (RT.es === stream) RT.es = null;
     snapshotRetryAttempt = 0;
@@ -571,6 +600,7 @@ function connect(seq) {
     if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     if (!S.connLost) { S.connLost = true; emit(); }
     if (stream.readyState === 2) {
+      if (RT._openStreams) RT._openStreams.delete(stream);
       try { stream.close(); } catch (e) {}
       if (RT.es === stream) RT.es = null;
       scheduleSseReconnect(epoch, sid);
@@ -780,7 +810,7 @@ function loadFiles(force) {
   if (!S.status.root) { S.ws.files = []; S.ws.indexed = []; return Promise.resolve(); }
   if (!force && S.ws.sig === (S.status.files_sig || '')) { emit(); return Promise.resolve(); }
   S.ws.loading = true; emit();
-  return PDC.api('/api/files').then((j) => {
+  return PDC.api(force ? '/api/files?refresh=1' : '/api/files').then((j) => {
     if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     S.ws.loading = false;
     if (j._status !== 200 || !Array.isArray(j.files)) { emit(); return; }
@@ -819,7 +849,7 @@ function loadPreview(force) {
     if (S.ws.pages.length || S.ws.page) { S.ws.pages = []; S.ws.page = ''; emit(); }
     return Promise.resolve();
   }
-  return PDC.api('/api/preview').then((j) => {
+  return PDC.api(force ? '/api/preview?refresh=1' : '/api/preview').then((j) => {
     if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     if (j._status !== 200 || !Array.isArray(j.files)) return;
     S.ws.pages = j.files;
