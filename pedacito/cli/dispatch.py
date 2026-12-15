@@ -575,6 +575,7 @@ _WAIT_LOCK_VALUE_FLAGS = frozenset({
     "--project", "--port", "--message", "-m", "--condition", "-c",
     "--max-iterations", "--mode", "--permission-timeout", "--events",
     "--effort", "--think", "--permission-mode", "--approval-policy",
+    "--receipt",
 })
 
 
@@ -1010,6 +1011,8 @@ def _main(argv=None) -> int:
     # start, reusing the same redirect the --jsonl path uses further down.
     json_stdout = sys.stdout
     ask_json_emitted = False
+    budget_scope = None
+    _budget_owned = False
 
     def _emit_ask_json_early_error(error_msg: str, code: int, cfg_obj=None) -> int:
         nonlocal ask_json_emitted
@@ -1028,6 +1031,13 @@ def _main(argv=None) -> int:
                 verify_passed=None, tests_status="not_run")
             if clean_err:
                 payload["error"] = clean_err
+            try:
+                from .cmd_run import _attach_budget_json_fields
+                payload = _attach_budget_json_fields(
+                    payload, budget_scope,
+                    cfg_obj or getattr(budget_scope, "cfg", None), args)
+            except Exception:
+                pass
             json_stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
             json_stdout.flush()
         except BrokenPipeError:
@@ -1344,6 +1354,12 @@ def _main(argv=None) -> int:
 
     locals_ref = None
     try:
+        if args.cmd in ("ask", "explain", "auto", "goal"):
+            from .cmd_run import _begin_budget_scope
+            budget_scope, _budget_owned = _begin_budget_scope(
+                args, cfg, _root(args), args.cmd)
+            if getattr(budget_scope, "preflight_error", ""):
+                raise LLMError(budget_scope.preflight_error)
         if args.cmd == "config":
             return _resolve_handler("config")(args, cfg)
 
@@ -1674,7 +1690,13 @@ def _main(argv=None) -> int:
                     or args.cmd in _OFFLINE_INDEX_COMMANDS
                     or (args.cmd == "index"
                         and getattr(args, "no_summaries", False))):
-                client.check()
+                # A budgeted run avoids even the non-billable /models probe
+                # before the durable ledger is enforcing the ceiling.
+                _budget_active = bool(
+                    budget_scope is not None
+                    and getattr(budget_scope, "active", False))
+                if not _budget_active:
+                    client.check()
             if getattr(args, "record", False):
                 from .. import replay as replay_mod
                 rpath = replay_mod.record_path(_root(args))
@@ -2020,14 +2042,26 @@ def _main(argv=None) -> int:
 
         if args.cmd == "acp":
             # Agent Client Protocol bridge over the exact same warm engine.
-            return _resolve_handler("acp")(args, cfg, client, idx, root,
-                                           locals_ref, run, save_checkpoint,
-                                           elog)
+            from .. import rpc as _rpc_mod
+            _rpc_tok = _rpc_mod.bind_run_context(
+                cfg=cfg, root=root, args=args)
+            try:
+                return _resolve_handler("acp")(args, cfg, client, idx, root,
+                                               locals_ref, run,
+                                               save_checkpoint, elog)
+            finally:
+                _rpc_mod.reset_run_context(_rpc_tok)
         if args.cmd == "rpc" or getattr(args, "rpc", False):
             # machine-client transport instead of the terminal REPL
-            return _resolve_handler("rpc")(args, cfg, client, idx, root,
-                                           locals_ref, run, save_checkpoint,
-                                           elog)
+            from .. import rpc as _rpc_mod
+            _rpc_tok = _rpc_mod.bind_run_context(
+                cfg=cfg, root=root, args=args)
+            try:
+                return _resolve_handler("rpc")(args, cfg, client, idx, root,
+                                               locals_ref, run,
+                                               save_checkpoint, elog)
+            finally:
+                _rpc_mod.reset_run_context(_rpc_tok)
 
         if args.cmd == "auto" and _auto_mode_nudge(args, root):
             # The user accepted the nudge: run the very same prompt as a
@@ -2140,6 +2174,12 @@ def _main(argv=None) -> int:
                             if reply_text:
                                 payload["reply"] = loop.safe_text(
                                     _ask_reply_for_stdout(reply_text, False), cfg)
+                        try:
+                            from .cmd_run import _attach_budget_json_fields
+                            payload = _attach_budget_json_fields(
+                                payload, budget_scope, cfg, args)
+                        except Exception:
+                            pass
                         json_stdout.write(
                             json.dumps(payload, ensure_ascii=False) + "\n")
                         json_stdout.flush()
@@ -2218,6 +2258,15 @@ def _main(argv=None) -> int:
             from .. import replay as replay_mod
             replay_mod.report(client)
             tr = locals_ref.get("last_result")
+            from .cmd_run import (_is_budget_refusal_result,
+                                  _budget_refusal_detail,
+                                  _budget_refusal_banner)
+            if _is_budget_refusal_result(tr):
+                msg = _budget_refusal_banner(
+                    cfg, _budget_refusal_detail(tr, budget_scope))
+                print(f"\nERROR: {msg}", file=sys.stderr)
+                elog.emit("exit", code=1)
+                return _finish(1, ok=False, error=msg)
             if _safe_mode_policy_refusal(cfg, tr):
                 msg = ("SAFE MODE REFUSAL: the requested edit/apply was blocked "
                        "by policy; no changes were applied.")
@@ -2455,6 +2504,15 @@ def _main(argv=None) -> int:
         return _emit_ask_json_early_error(banner, 1, cfg)
     except LLMError as e:
         err_msg = _redact_cli_text(str(e), cfg)
+        try:
+            from .cmd_run import (_budget_refusal_banner,
+                                  _is_budget_refusal_text)
+            if _is_budget_refusal_text(err_msg) or (
+                    budget_scope is not None
+                    and getattr(budget_scope, "preflight_error", "")):
+                err_msg = _budget_refusal_banner(cfg, err_msg)
+        except Exception:
+            pass
         print(f"\nERROR: {err_msg}", file=sys.stderr)
         try:
             workspace.log_event(_root(args), f"ERROR: {err_msg}", "ERROR")
@@ -2462,5 +2520,11 @@ def _main(argv=None) -> int:
             pass                       # no project root yet; nothing to log to
         return _emit_ask_json_early_error(err_msg, 1, cfg)
     finally:
+        try:
+            if budget_scope is not None and _budget_owned:
+                from .cmd_run import _end_budget_scope
+                _end_budget_scope(budget_scope, True)
+        except Exception:
+            pass
         _restore_tty_broker()
 

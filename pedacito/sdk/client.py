@@ -118,6 +118,9 @@ def build_argv(
     profile: str | None = None,
     config_path: str | Path | None = None,
     python_exe: str | None = None,
+    strict_cost: bool | None = None,
+    max_cost: float | None = None,
+    receipt: str | Path | None = None,
 ) -> list[str]:
     """The argv-only command that starts a warm RPC session.
 
@@ -133,7 +136,66 @@ def build_argv(
     if config_path:
         argv.extend(["--config",
                      Path(config_path).expanduser().as_posix()])
+    if strict_cost:
+        argv.append("--strict-cost")
+    if max_cost is not None:
+        argv.extend(["--max-cost", str(float(max_cost))])
+    if receipt:
+        argv.extend(["--receipt", str(Path(receipt).expanduser())])
     return argv
+
+
+def _add_budget_ask_params(params: dict[str, Any], *,
+                           strict_cost: bool | None,
+                           max_cost: float | None,
+                           receipt: str | Path | None) -> None:
+    if strict_cost is not None:
+        params["strict_cost"] = bool(strict_cost)
+    if max_cost is not None:
+        params["max_cost"] = float(max_cost)
+    if receipt:
+        params["receipt"] = str(Path(receipt).expanduser())
+
+
+def _enrich_ask_result(result: AskResult, payload: dict[str, Any]) -> AskResult:
+    """Surface receipt/budget metadata on AskResult.cost and direct attrs."""
+    if not isinstance(payload, dict) or not isinstance(result, AskResult):
+        return result
+    try:
+        cost = dict(result.cost or {})
+    except Exception:
+        cost = {}
+    totals = payload.get("cost_totals")
+    if isinstance(totals, dict):
+        for key, value in totals.items():
+            cost.setdefault(key, value)
+    for key in (
+        "receipt_path", "receipt", "budget_mode", "budget_label",
+        "metered_api_usd", "flat_rate_quota_calls", "flat_rate_quota_tokens",
+        "local_gpu_calls", "local_gpu_seconds", "electricity_usd_est",
+        "budget_refused",
+    ):
+        if key in payload and key not in cost:
+            cost[key] = payload[key]
+    if "budget" in payload and "budget" not in cost:
+        cost["budget"] = payload["budget"]
+    try:
+        result.cost.update(cost)
+    except Exception:
+        pass
+    for attr in ("receipt_path", "receipt", "budget_mode", "budget_label",
+                 "cost_totals", "budget", "budget_refused"):
+        if attr in payload:
+            try:
+                object.__setattr__(result, attr, payload[attr])
+            except Exception:
+                pass
+    if "receipt_path" in cost and not hasattr(result, "receipt_path"):
+        try:
+            object.__setattr__(result, "receipt_path", cost["receipt_path"])
+        except Exception:
+            pass
+    return result
 
 
 class PedacitoClient:
@@ -158,11 +220,17 @@ class PedacitoClient:
         on_event: Callable[[RpcEvent], None] | None = None,
         argv: list[str] | None = None,
         env: dict[str, str] | None = None,
+        strict_cost: bool | None = None,
+        max_cost: float | None = None,
+        receipt: str | Path | None = None,
     ) -> None:
         self.project = Path(project).expanduser()
         self.profile = profile
         self.config_path = config_path
         self.python_exe = python_exe
+        self.strict_cost = strict_cost
+        self.max_cost = max_cost
+        self.receipt = receipt
         self.timeout_s = max(0.1, float(timeout_s))
         self.on_permission = on_permission
         self.on_event = on_event
@@ -194,7 +262,10 @@ class PedacitoClient:
             return list(self.argv)
         return build_argv(self.project, profile=self.profile,
                           config_path=self.config_path,
-                          python_exe=self.python_exe)
+                          python_exe=self.python_exe,
+                          strict_cost=self.strict_cost,
+                          max_cost=self.max_cost,
+                          receipt=self.receipt)
 
     def _spawn_env(self) -> dict[str, str]:
         env = dict(os.environ if self.env is None else self.env)
@@ -485,23 +556,36 @@ class PedacitoClient:
         return self._result("status")
 
     def ask(self, task: str, *, apply: bool = False, refine: bool = False,
-            plan: bool | None = None, events: bool = True) -> AskResult:
+            plan: bool | None = None, events: bool = True,
+            strict_cost: bool | None = None, max_cost: float | None = None,
+            receipt: str | Path | None = None) -> AskResult:
         params: dict[str, Any] = {
             "task": str(task), "apply": bool(apply), "events": bool(events)}
         if refine:
             params["refine"] = True
         if plan is not None:
             params["plan"] = bool(plan)
+        _add_budget_ask_params(
+            params, strict_cost=strict_cost, max_cost=max_cost,
+            receipt=receipt)
         frame, summary = self._request("ask", params)
         if not frame.get("ok") and summary is None:
             raise RpcError(str(frame.get("error") or "ask failed"), frame)
         payload = _merge_ask_payload(frame, summary)
-        return AskResult.from_payload(
+        result = AskResult.from_payload(
             payload if isinstance(payload, dict) else {},
             raw={"response": frame, "result": summary})
+        return _enrich_ask_result(
+            result, payload if isinstance(payload, dict) else {})
 
-    def explain(self, question: str) -> str:
-        result = self._result("explain", {"question": str(question)})
+    def explain(self, question: str, *, strict_cost: bool | None = None,
+                max_cost: float | None = None,
+                receipt: str | Path | None = None) -> str:
+        params: dict[str, Any] = {"question": str(question)}
+        _add_budget_ask_params(
+            params, strict_cost=strict_cost, max_cost=max_cost,
+            receipt=receipt)
+        result = self._result("explain", params)
         return str(result.get("reply") or "")
 
     def steer(self, text: str) -> dict[str, Any]:
@@ -546,11 +630,17 @@ class AsyncPedacitoClient:
         on_event: Callable[[RpcEvent], Any] | None = None,
         argv: list[str] | None = None,
         env: dict[str, str] | None = None,
+        strict_cost: bool | None = None,
+        max_cost: float | None = None,
+        receipt: str | Path | None = None,
     ) -> None:
         self.project = Path(project).expanduser()
         self.profile = profile
         self.config_path = config_path
         self.python_exe = python_exe
+        self.strict_cost = strict_cost
+        self.max_cost = max_cost
+        self.receipt = receipt
         self.timeout_s = max(0.1, float(timeout_s))
         self.on_permission = on_permission
         self.on_event = on_event
@@ -580,7 +670,10 @@ class AsyncPedacitoClient:
             return list(self.argv)
         return build_argv(self.project, profile=self.profile,
                           config_path=self.config_path,
-                          python_exe=self.python_exe)
+                          python_exe=self.python_exe,
+                          strict_cost=self.strict_cost,
+                          max_cost=self.max_cost,
+                          receipt=self.receipt)
 
     def _spawn_env(self) -> dict[str, str]:
         env = dict(os.environ if self.env is None else self.env)
@@ -876,24 +969,35 @@ class AsyncPedacitoClient:
         return await self._result("status")
 
     async def ask(self, task: str, *, apply: bool = False, refine: bool = False,
-                  plan: bool | None = None, events: bool = True) -> AskResult:
+                  plan: bool | None = None, events: bool = True,
+                  strict_cost: bool | None = None,
+                  max_cost: float | None = None,
+                  receipt: str | Path | None = None) -> AskResult:
         params: dict[str, Any] = {
             "task": str(task), "apply": bool(apply), "events": bool(events)}
         if refine:
             params["refine"] = True
         if plan is not None:
             params["plan"] = bool(plan)
+        _add_budget_ask_params(
+            params, strict_cost=strict_cost, max_cost=max_cost,
+            receipt=receipt)
         frame, summary = await self._request("ask", params)
         if not frame.get("ok") and summary is None:
             raise RpcError(str(frame.get("error") or "ask failed"), frame)
         payload = _merge_ask_payload(frame, summary)
-        return AskResult.from_payload(
+        result = AskResult.from_payload(
             payload if isinstance(payload, dict) else {},
             raw={"response": frame, "result": summary})
+        return _enrich_ask_result(
+            result, payload if isinstance(payload, dict) else {})
 
     async def ask_stream(
         self, task: str, *, apply: bool = False, refine: bool = False,
         plan: bool | None = None,
+        strict_cost: bool | None = None,
+        max_cost: float | None = None,
+        receipt: str | Path | None = None,
     ) -> AsyncIterator[RpcEvent]:
         if not self._started or not self._worker_alive():
             await self.start()
@@ -904,6 +1008,9 @@ class AsyncPedacitoClient:
             params["refine"] = True
         if plan is not None:
             params["plan"] = bool(plan)
+        _add_budget_ask_params(
+            params, strict_cost=strict_cost, max_cost=max_cost,
+            receipt=receipt)
         await self._write({"id": req_id, "method": "ask", "params": params})
         deadline = _monotonic() + self.timeout_s
         while True:
@@ -913,8 +1020,14 @@ class AsyncPedacitoClient:
                     and frame.get("id") == req_id):
                 return
 
-    async def explain(self, question: str) -> str:
-        result = await self._result("explain", {"question": str(question)})
+    async def explain(self, question: str, *, strict_cost: bool | None = None,
+                      max_cost: float | None = None,
+                      receipt: str | Path | None = None) -> str:
+        params: dict[str, Any] = {"question": str(question)}
+        _add_budget_ask_params(
+            params, strict_cost=strict_cost, max_cost=max_cost,
+            receipt=receipt)
+        result = await self._result("explain", params)
         return str(result.get("reply") or "")
 
     async def steer(self, text: str) -> dict[str, Any]:

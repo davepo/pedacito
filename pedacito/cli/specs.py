@@ -621,6 +621,10 @@ COMMAND_SPECS = [
             help="per-task wall-clock cap: stop the task once this "
                  "many minutes have elapsed (0 = no limit; default "
                  "comes from max_task_seconds)"),
+        arg(("--receipt",), metavar="PATH", default=SUPPRESS,
+            help=ot_("cli.opt.receipt",
+                     "write the run's machine-readable cost receipt JSON "
+                     "to PATH (default: .pedacito/receipts/<task>.json)")),
         arg(("--verify-dom",), dest="verify_dom", action="store_true",
             help="after applied web edits, run the headless DOM "
                  "smoke check (needs allow_shell and Playwright); "
@@ -661,6 +665,10 @@ COMMAND_SPECS = [
         grp("common"),
         arg(("-q", "--question"), dest="question_opt", metavar="TEXT",
             help="your question; omit for an interactive prompt"),
+        arg(("--receipt",), metavar="PATH", default=SUPPRESS,
+            help=ot_("cli.opt.receipt",
+                     "write the run's machine-readable cost receipt JSON "
+                     "to PATH (default: .pedacito/receipts/<task>.json)")),
         _AGENT_ROLE_FLAG,
         _PERSONA_PACK_FLAG,
     ]},
@@ -785,6 +793,10 @@ COMMAND_SPECS = [
             help="stop before starting a task once this many "
                  "minutes have elapsed (fractional floats like 0.5 "
                  "are accepted; 0 = no limit, the default)"),
+        arg(("--receipt",), metavar="PATH", default=SUPPRESS,
+            help=ot_("cli.opt.receipt",
+                     "write the run's machine-readable cost receipt JSON "
+                     "to PATH (default: .pedacito/receipts/<task>.json)")),
         arg(("--keep-going",), action="store_true",
             help="continue past failed tasks instead of stopping"),
         arg(("--auto-install",), dest="auto_install", action="store_true",
@@ -816,6 +828,10 @@ COMMAND_SPECS = [
             help=t_("cli.opt.goal_max_iterations")),
         arg(("--max-minutes",), type=float, default=None, metavar="M",
             help=t_("cli.opt.goal_max_minutes")),
+        arg(("--receipt",), metavar="PATH", default=SUPPRESS,
+            help=ot_("cli.opt.receipt",
+                     "write the run's machine-readable cost receipt JSON "
+                     "to PATH (default: .pedacito/receipts/<task>.json)")),
         arg(("--no-verifier",), dest="no_verifier", action="store_true",
             help=t_("cli.opt.goal_no_verifier")),
         arg(("--json",), action="store_true", help=t_("cli.opt.goal_json")),
@@ -955,6 +971,10 @@ COMMAND_SPECS = [
         arg(("--events",), choices=("on", "off"), default="on",
             help="stream the engine's incremental events (default "
                  "on); 'off' keeps only the terminal frames"),
+        arg(("--receipt",), metavar="PATH", default=SUPPRESS,
+            help=ot_("cli.opt.receipt",
+                     "write each run's machine-readable cost receipt JSON "
+                     "to PATH (default: .pedacito/receipts/<task>.json)")),
         arg(("--describe",), action="store_true",
             help="print the JSON protocol description (methods and "
                  "envelope) and exit 0"),

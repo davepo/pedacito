@@ -60,6 +60,7 @@ able to reach a busy task, exactly like the GUI's socket client.
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import queue
 import sys
@@ -101,6 +102,257 @@ EOF_JOIN_GRACE = 120.0
 EOF_CANCEL_GRACE = 10.0
 
 _TASK_METHODS = ("ask", "explain")
+
+# WP-9208: the CLI dispatch binds one context for its warm RPC process so each
+# request can open a durable BillingLedger + export its own receipt without
+# touching the shared warm cfg after the request finishes.
+_RPC_RUN_CONTEXT: contextvars.ContextVar[Optional[dict]] = (
+    contextvars.ContextVar("pedacito_rpc_run_context", default=None))
+_MISSING = object()
+
+
+def bind_run_context(*, cfg=None, root=None, args=None):
+    """Publish the live cfg/root/args for RPC request-scoped billing."""
+    return _RPC_RUN_CONTEXT.set({"cfg": cfg, "root": root, "args": args})
+
+
+def reset_run_context(token) -> None:
+    try:
+        _RPC_RUN_CONTEXT.reset(token)
+    except Exception:
+        pass
+
+
+def _rpc_budget_settings(cfg, params: dict, args=None):
+    """Resolve per-request strict/cap mode, never weakening a strict cfg."""
+    from . import billing
+    strict_raw = params.get("strict_cost",
+                            params.get("strict_cost_budget"))
+    cfg_strict = bool(getattr(cfg, "strict_cost_budget", False))
+    req_strict = (_flag(strict_raw, default=False)
+                  if strict_raw is not None else False)
+    strict = bool(cfg_strict or req_strict)
+    raw_max = params.get("max_cost", params.get("max_cost_usd"))
+    if raw_max is None:
+        try:
+            max_cost = float(getattr(cfg, "max_cost", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            max_cost = 0.0
+    else:
+        try:
+            max_cost = max(0.0, float(raw_max))
+        except (TypeError, ValueError):
+            raise ValueError(f"invalid max_cost: {raw_max!r}") from None
+    try:
+        max_cost = max(0.0, max_cost)
+    except (TypeError, ValueError):
+        max_cost = 0.0
+    if strict:
+        mode = billing.BUDGET_MODE_STRICT
+    elif max_cost > 0.0:
+        mode = billing.BUDGET_MODE_ADVISORY
+    else:
+        mode = "uncapped"
+    return strict, max_cost, mode
+
+
+def _rpc_budget_label(mode: str, max_cost: float) -> str:
+    from . import i18n
+    cap = f"{float(max_cost or 0.0):g}"
+    if mode == "strict":
+        return i18n.t("cli.budget.label.strict", cap=cap)
+    if mode == "advisory":
+        return i18n.t("cli.budget.label.advisory", cap=cap)
+    return i18n.t("cli.budget.label.uncapped")
+
+
+class _RpcRunBudget:
+    """Per-request durable BillingLedger + receipt export for RPC runs."""
+
+    def __init__(self, context: Optional[dict], params: dict,
+                 req_id: Any = None):
+        self.enabled = False
+        self.cfg = None
+        self.ledger = None
+        self.receipt_path: Optional[Path] = None
+        self.root_task_id = ""
+        self.strict = False
+        self.max_cost = 0.0
+        self.mode = "uncapped"
+        self._ctx = None
+        self._old: dict[str, Any] = {}
+        self._context = context or {}
+        self._params = dict(params or {})
+        self.req_id = req_id
+        self._exported = False
+
+    def start(self):
+        cfg = self._context.get("cfg")
+        root = self._context.get("root")
+        args = self._context.get("args")
+        params = dict(self._params)
+        if cfg is None or root is None:
+            return self
+        from . import billing
+        self.cfg = cfg
+        self.strict, self.max_cost, self.mode = _rpc_budget_settings(
+            cfg, params, args)
+        for name in ("strict_cost_budget", "max_cost"):
+            self._old[name] = getattr(cfg, name, _MISSING)
+        try:
+            cfg.strict_cost_budget = bool(self.strict)
+            cfg.max_cost = float(self.max_cost)
+        except Exception:
+            pass
+        task_id = params.get("root_task_id") or params.get("task_id") or None
+        try:
+            self.ledger = billing.create_task_ledger(
+                task_id,
+                strict=bool(self.strict),
+                max_cost_usd=float(self.max_cost),
+                workspace_root=root,
+            )
+        except OSError:
+            if self.strict:
+                raise
+            self.ledger = None
+        if self.ledger is not None:
+            self._ctx = billing.use_ledger(self.ledger, cfg)
+            self._ctx.__enter__()
+            self.root_task_id = str(
+                getattr(self.ledger, "root_task_id", "") or "")
+        explicit = params.get("receipt")
+        if not explicit and args is not None:
+            explicit = getattr(args, "receipt", None)
+        if explicit:
+            rp = Path(str(explicit)).expanduser()
+            if not rp.is_absolute():
+                rp = (Path.cwd() / rp).resolve()
+            self.receipt_path = rp
+        elif self.root_task_id:
+            self.receipt_path = (
+                Path(root) / ".pedacito" / "receipts"
+                / f"{self.root_task_id}.json")
+        self.enabled = True
+        return self
+
+    def meta(self) -> dict:
+        if not self.enabled or self.ledger is None:
+            return {}
+        from . import billing
+        try:
+            receipt = billing.export_receipt(
+                self.ledger, output_path=self.receipt_path)
+            self._exported = True
+        except Exception:
+            receipt = {"totals": {}, "root_task_id": self.root_task_id}
+        try:
+            snapshot = self.ledger.snapshot()
+        except Exception:
+            snapshot = {}
+        return {
+            "budget_mode": self.mode,
+            "budget_label": _rpc_budget_label(self.mode, self.max_cost),
+            "receipt_path": (str(self.receipt_path)
+                             if self.receipt_path else ""),
+            "totals": receipt.get("totals") or {},
+            "snapshot": snapshot,
+            "root_task_id": self.root_task_id,
+        }
+
+    def close(self) -> None:
+        if self.ledger is not None and not self._exported:
+            try:
+                from . import billing
+                billing.export_receipt(
+                    self.ledger, output_path=self.receipt_path)
+                self._exported = True
+            except Exception:
+                pass
+        if self._ctx is not None:
+            try:
+                self._ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._ctx = None
+        if self.cfg is not None:
+            for name, old in self._old.items():
+                try:
+                    if old is _MISSING:
+                        self.cfg.__dict__.pop(name, None)
+                    else:
+                        setattr(self.cfg, name, old)
+                except Exception:
+                    pass
+            self._old = {}
+
+    def refusal_raised(self) -> bool:
+        if self.ledger is None:
+            return False
+        try:
+            receipt = self.ledger.export_receipt()
+            return int((receipt.get("totals") or {}).get(
+                "refused_attempts") or 0) > 0
+        except Exception:
+            return False
+
+
+def _attach_rpc_budget(payload: dict, meta: dict) -> dict:
+    if not isinstance(payload, dict) or not isinstance(meta, dict) or not meta:
+        return payload
+    totals = dict(meta.get("totals") or {})
+    snapshot = dict(meta.get("snapshot") or {})
+    payload["budget_mode"] = meta.get("budget_mode", "uncapped")
+    payload["budget_label"] = meta.get("budget_label", "")
+    payload["receipt_path"] = meta.get("receipt_path", "")
+    payload["receipt"] = meta.get("receipt_path", "")
+    payload["cost_totals"] = totals
+    payload["budget"] = {
+        "strict": bool(snapshot.get("strict")),
+        "budget_mode": str(snapshot.get("budget_mode")
+                           or meta.get("budget_mode", "uncapped")),
+        "max_cost_usd": float(snapshot.get("max_cost_usd") or 0.0),
+        "spent_usd": float(snapshot.get("spent_usd") or 0.0),
+        "reserved_usd": float(snapshot.get("reserved_usd") or 0.0),
+        "committed_usd": float(snapshot.get("committed_usd") or 0.0),
+        "remaining_usd": snapshot.get("remaining_usd"),
+        "poisoned": bool(snapshot.get("poisoned")),
+        "refused_attempts": int(totals.get("refused_attempts") or 0),
+    }
+    cost = dict(payload.get("cost") or {})
+    for key in (
+        "metered_api_usd", "flat_rate_quota_calls",
+        "flat_rate_quota_tokens", "local_gpu_calls", "local_gpu_seconds",
+        "electricity_kwh_est", "electricity_usd_est",
+        "ambiguous_liability_usd", "total_committed_usd",
+        "refused_attempts",
+    ):
+        if key in totals:
+            cost[key] = totals[key]
+    cost["budget_mode"] = meta.get("budget_mode", "uncapped")
+    cost["receipt_path"] = meta.get("receipt_path", "")
+    cost["receipt"] = meta.get("receipt_path", "")
+    cost["strict"] = bool(snapshot.get("strict"))
+    cost["max_cost_usd"] = float(snapshot.get("max_cost_usd") or 0.0)
+    cost["committed_usd"] = float(snapshot.get("committed_usd") or 0.0)
+    cost["remaining_usd"] = snapshot.get("remaining_usd")
+    payload["cost"] = cost
+    payload["metered_api_usd"] = float(totals.get("metered_api_usd") or 0.0)
+    payload["flat_rate_quota_calls"] = int(
+        totals.get("flat_rate_quota_calls") or 0)
+    payload["local_gpu_calls"] = int(totals.get("local_gpu_calls") or 0)
+    return payload
+
+
+def _result_budget_refused(res: Any) -> bool:
+    if res is None:
+        return False
+    low = str(getattr(res, "reply", "") or "").lower()
+    return any(marker in low for marker in (
+        "strict cost cap", "cost budget exhausted", "cost budget spent",
+        "token budget spent", "strict budget", "budget ceiling",
+        "budget refused",
+    ))
 
 # The decision vocabulary, identical to the GUI's modal except `always_allow`
 # accepted as an alias of `allow_always` (both spellings feel natural to
@@ -149,9 +401,13 @@ _METHOD_DOCS: dict[str, dict] = {
                    "apply": "bool (default false)",
                    "refine": "bool",
                    "plan": "bool (null = engine decides)",
-                   "events": "bool (default true; false = terminal frames only)"},
+                   "events": "bool (default true; false = terminal frames only)",
+                   "strict_cost": "bool (bind a strict reservation ceiling)",
+                   "max_cost": "number (USD cap for this run)",
+                   "receipt": "string (write this run's receipt JSON here)"},
         "result": "reply, applied, changed, edits, clauses, blockers, steps, "
-                  "tests_ok, cost, session",
+                  "tests_ok, cost, budget_mode, receipt_path, cost_totals, "
+                  "session",
     },
     "explain": {
         "params": {"question": "string (required; aliases: task, symbol, "
@@ -174,8 +430,9 @@ _METHOD_DOCS: dict[str, dict] = {
     },
     "status": {"params": {}, "result": "profile, model, tier, scout, steps, "
                                        "writes, index, session, cache_hit, "
-                                       "context_utilization_pct, busy, "
-                                       "protocol_version, capabilities"},
+                                       "context_utilization_pct, budget_mode, "
+                                       "max_cost, busy, protocol_version, "
+                                       "capabilities"},
     "hello": {"params": {}, "result": "protocol_version, capabilities"},
 }
 
@@ -577,6 +834,17 @@ class RpcServer:
                 payload = dict(self._status())
             except (ValueError, KeyError, OSError) as exc:
                 return self._frame(req_id, method, error=str(exc))
+            ctx = _RPC_RUN_CONTEXT.get() or {}
+            cfg = ctx.get("cfg")
+            if cfg is not None:
+                try:
+                    strict, max_cost, mode = _rpc_budget_settings(cfg, {})
+                    payload.setdefault("budget_mode", mode)
+                    payload["strict_cost_budget"] = bool(strict)
+                    payload["max_cost"] = float(max_cost)
+                    payload["budget_label"] = _rpc_budget_label(mode, max_cost)
+                except Exception:
+                    pass
             payload["busy"] = self._busy.is_set()
             payload["protocol_version"] = PROTOCOL_VERSION
             payload["capabilities"] = dict(CAPABILITIES)
@@ -699,27 +967,51 @@ class RpcServer:
         # and left `set_mode`/policy/taint scoping a no-op.
         worker = session_ctx.spawn_thread_with_context(
             self._task_worker,
-            args=(req_id, method, str(task), apply_, refine, plan),
+            args=(req_id, method, str(task), apply_, refine, plan, params),
             name="pedacito-rpc")
         self._worker = worker
         return None
 
     def _task_worker(self, req_id: Any, method: str, task: str,
-                     apply_: bool, refine: Any, plan: Any) -> None:
+                     apply_: bool, refine: Any, plan: Any,
+                     params: Any = None) -> None:
         terminal_frames: list[dict] = []
+        budget = _RpcRunBudget(
+            _RPC_RUN_CONTEXT.get(),
+            params if isinstance(params, dict) else {},
+            req_id)
         try:
+            budget.start()
             if method == "explain":
                 reply = self._explain(task)
+                result_payload = _attach_rpc_budget(
+                    {"reply": reply}, budget.meta())
                 terminal_frames.append({"kind": "reply", "id": req_id,
                                         "req_id": str(req_id),
                                         "reply": reply})
                 terminal_frames.append(
-                    self._frame(req_id, method, result={"reply": reply}))
+                    self._frame(req_id, method, result=result_payload))
                 return
             before = self.out.results
             res = self._run(task, apply=apply_, refine=refine, plan=plan)
             cancelled = self._cancel.is_set()
             payload = self._summary(res)
+            meta = budget.meta()
+            payload = _attach_rpc_budget(payload, meta)
+            if meta:
+                payload["budget_refused"] = bool(
+                    budget.refusal_raised()
+                    or _result_budget_refused(res))
+                if payload["budget_refused"] and not payload.get("error"):
+                    reply = str(getattr(res, "reply", "") or "").strip()
+                    detail = ""
+                    for segment in reply.split("\n\n"):
+                        seg = segment.strip()
+                        if seg and _result_budget_refused(
+                                type("R", (), {"reply": seg})()):
+                            detail = seg.strip("[]").strip()
+                            break
+                    payload["error"] = detail or "cost budget refused the run"
             if not cancelled and payload["applied"] and self._save_checkpoint:
                 self._save_checkpoint(task)
             # the engine's own `result` event already streamed through the
@@ -738,13 +1030,21 @@ class RpcServer:
                 return
             terminal_frames.append(self._frame(req_id, method, result=payload))
         except (llm.LLMError, llm.CancelledError, llm.BudgetExceeded) as exc:
-            terminal_frames.append(self._frame(req_id, method, error=str(exc)))
+            frame = self._frame(req_id, method, error=str(exc))
+            meta = budget.meta()
+            if meta:
+                frame["budget"] = _attach_rpc_budget({}, meta).get("budget")
+                frame["receipt_path"] = meta.get("receipt_path", "")
+                frame["receipt"] = meta.get("receipt_path", "")
+                frame["budget_mode"] = meta.get("budget_mode", "uncapped")
+            terminal_frames.append(frame)
         except OSError as exc:
             terminal_frames.append(self._frame(req_id, method, error=str(exc)))
         except Exception as exc:  # a crashed worker must not kill the session
             terminal_frames.append(
                 self._frame(req_id, method, error=f"internal error: {exc!r}"))
         finally:
+            budget.close()
             self._set_active(None, expected=str(req_id))
             with self._mu:
                 for slot in self._perm.values():

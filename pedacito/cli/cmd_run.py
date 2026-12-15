@@ -3,10 +3,431 @@
 
 from __future__ import annotations
 
+import contextlib
+
 from . import common as _common  # noqa: F401
 from .common import *  # noqa: F401, F403
 globals().update({key: value for key, value in vars(_common).items()
                   if not (key.startswith("__") and key.endswith("__"))})
+
+
+# ---------------------------------------------------------------------------
+# WP-9208: per-run durable billing ledger, strict-budget guard, receipt export
+# ---------------------------------------------------------------------------
+
+_BUDGET_REFUSAL_MARKERS = (
+    "strict cost cap",
+    "cost budget exhausted",
+    "cost budget spent",
+    "token budget spent",
+    "strict budget",
+    "budget ceiling",
+    "budget refused",
+    "worst-case bound cannot be reserved",
+    "output token bound",
+)
+
+
+class _BudgetScope:
+    """A per-run billing ledger + receipt path bound to ``cfg``."""
+
+    def __init__(self, args, cfg, root, label: str = "run"):
+        from .. import billing
+        self.billing = billing
+        self.args = args
+        self.cfg = cfg
+        self.label = str(label or "run")
+        self.root = Path(root).expanduser() if root is not None else Path.cwd()
+        self.ledger = None
+        self.receipt_path: Path | None = None
+        self.receipt_explicit = False
+        self.root_task_id = ""
+        self.preflight_error = ""
+        self._ctx = None
+        self._bound = False
+        self._closed = False
+        self._exported = None
+
+    @property
+    def active(self) -> bool:
+        try:
+            cap = float(getattr(self.cfg, "max_cost", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            cap = 0.0
+        return bool(
+            getattr(self.cfg, "strict_cost_budget", False)
+            or cap > 0.0
+            or getattr(self.args, "receipt", None)
+        )
+
+    @property
+    def mode(self) -> str:
+        from .. import billing
+        if bool(getattr(self.cfg, "strict_cost_budget", False)):
+            return billing.BUDGET_MODE_STRICT
+        try:
+            cap = float(getattr(self.cfg, "max_cost", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            cap = 0.0
+        if cap > 0.0:
+            return billing.BUDGET_MODE_ADVISORY
+        return "uncapped"
+
+    @property
+    def label_text(self) -> str:
+        try:
+            cap = float(getattr(self.cfg, "max_cost", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            cap = 0.0
+        cap_text = f"{cap:g}"
+        if self.mode == "strict":
+            return i18n.t("cli.budget.label.strict", cap=cap_text)
+        if self.mode == "advisory":
+            return i18n.t("cli.budget.label.advisory", cap=cap_text)
+        return i18n.t("cli.budget.label.uncapped")
+
+    def _preflight_strict_unknown_pricing(self) -> str:
+        """Strict mode without a numeric cap still refuses unknown pricing."""
+        from .. import billing
+        if not bool(getattr(self.cfg, "strict_cost_budget", False)):
+            return ""
+        try:
+            cap = float(getattr(self.cfg, "max_cost", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            cap = 0.0
+        if cap > 0.0:
+            return ""
+        try:
+            rates = billing.resolve_rates(
+                self.cfg,
+                wire_model=str(getattr(self.cfg, "model", "") or ""),
+            )
+        except Exception:
+            return ""
+        if (rates.billing_mode == billing.BILLING_METERED_API
+                and rates.price_status == billing.PRICE_STATUS_UNKNOWN):
+            return (
+                f"Strict cost cap: pricing for model '{rates.model}' at "
+                f"{rates.endpoint or 'endpoint'} is unknown, so a worst-case "
+                "bound cannot be reserved. Set explicit price_* fields for "
+                "this model or switch to advisory mode."
+            )
+        return ""
+
+    def enter(self):
+        from .. import billing
+        self.ledger = billing.current_ledger(self.cfg)
+        existed = self.ledger is not None
+        if self.ledger is None:
+            strict = bool(getattr(self.cfg, "strict_cost_budget", False))
+            try:
+                max_cost = float(getattr(self.cfg, "max_cost", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                max_cost = 0.0
+            try:
+                self.ledger = billing.create_task_ledger(
+                    None,
+                    strict=strict,
+                    max_cost_usd=max_cost,
+                    workspace_root=self.root,
+                )
+            except OSError:
+                if strict:
+                    raise
+                self.ledger = None
+        if self.ledger is not None and not existed:
+            self._ctx = billing.use_ledger(self.ledger, self.cfg)
+            self._ctx.__enter__()
+            self._bound = True
+        try:
+            setattr(self.cfg, "_pedacito_budget_scope", self)
+        except Exception:
+            pass
+        self.root_task_id = str(
+            getattr(self.ledger, "root_task_id", "") or "")
+        explicit = getattr(self.args, "receipt", None)
+        if explicit:
+            rp = Path(str(explicit)).expanduser()
+            if not rp.is_absolute():
+                rp = (Path.cwd() / rp).resolve()
+            self.receipt_path = rp
+            self.receipt_explicit = True
+        elif self.root_task_id:
+            self.receipt_path = (
+                self.root / ".pedacito" / "receipts"
+                / f"{self.root_task_id}.json")
+        self.preflight_error = self._preflight_strict_unknown_pricing()
+        return self
+
+    def export(self) -> dict:
+        if self.ledger is None:
+            return {}
+        receipt = self.billing.export_receipt(
+            self.ledger, output_path=self.receipt_path)
+        self._exported = receipt
+        return receipt
+
+    def meta(self) -> dict:
+        try:
+            receipt = self.export()
+        except Exception as exc:
+            receipt = {"totals": {}, "root_task_id": self.root_task_id}
+            self._export_error = str(exc)
+        try:
+            snapshot = self.ledger.snapshot() if self.ledger is not None else {}
+        except Exception:
+            snapshot = {}
+        return {
+            "receipt": receipt,
+            "totals": receipt.get("totals") or {},
+            "snapshot": snapshot,
+            "budget_mode": self.mode,
+            "receipt_path": str(self.receipt_path) if self.receipt_path else "",
+            "root_task_id": self.root_task_id,
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        receipt = None
+        export_err = ""
+        try:
+            if self.ledger is not None:
+                receipt = self.export()
+        except Exception as exc:
+            export_err = str(exc)
+        if self._bound and self._ctx is not None:
+            try:
+                self._ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._bound = False
+        try:
+            if getattr(self.cfg, "_pedacito_budget_scope", None) is self:
+                delattr(self.cfg, "_pedacito_budget_scope")
+        except Exception:
+            pass
+        if not self.active:
+            return
+        try:
+            print(self.label_text, file=sys.stderr)
+            if receipt is not None:
+                totals = receipt.get("totals") or {}
+                print(i18n.t(
+                    "cli.budget.totals",
+                    metered_api=float(totals.get("metered_api_usd") or 0.0),
+                    flat_calls=int(totals.get("flat_rate_quota_calls") or 0),
+                    flat_tokens=int(totals.get("flat_rate_quota_tokens") or 0),
+                    local_calls=int(totals.get("local_gpu_calls") or 0),
+                    local_seconds=float(totals.get("local_gpu_seconds") or 0.0),
+                    electricity=float(totals.get("electricity_usd_est") or 0.0),
+                ), file=sys.stderr)
+            if self.receipt_path is not None:
+                print(i18n.t("cli.budget.receipt",
+                             path=str(self.receipt_path)), file=sys.stderr)
+            if export_err:
+                print(i18n.t(
+                    "cli.budget.receipt_export_failed",
+                    path=str(self.receipt_path), error=export_err),
+                    file=sys.stderr)
+        except Exception:
+            pass
+
+
+def _ledger_refused_attempts(scope) -> int:
+    if not isinstance(scope, _BudgetScope) or scope.ledger is None:
+        return 0
+    try:
+        receipt = scope.billing.export_receipt(scope.ledger)
+        return int((receipt.get("totals") or {}).get("refused_attempts") or 0)
+    except Exception:
+        return 0
+
+
+def _is_budget_refusal_text(text) -> bool:
+    low = str(text or "").lower()
+    return any(marker in low for marker in _BUDGET_REFUSAL_MARKERS)
+
+
+def _is_budget_refusal_result(result, *, refused_delta: bool = False) -> bool:
+    if refused_delta:
+        return True
+    if result is None:
+        return False
+    for attr in ("reply", "error", "budget_reason"):
+        if _is_budget_refusal_text(getattr(result, attr, "") or ""):
+            return True
+    return False
+
+
+def _budget_refusal_detail(result=None, scope=None) -> str:
+    if result is not None:
+        reply = str(getattr(result, "reply", "") or "").strip()
+        if reply:
+            for segment in reply.split("\n\n"):
+                seg = segment.strip()
+                if seg and _is_budget_refusal_text(seg):
+                    return seg.strip("[]").strip()
+            return reply[:800]
+        for attr in ("error", "budget_reason"):
+            text = str(getattr(result, attr, "") or "").strip()
+            if text:
+                return text[:800]
+    if isinstance(scope, _BudgetScope) and scope.preflight_error:
+        return scope.preflight_error
+    return "cost budget refused the run"
+
+
+def _budget_refusal_banner(cfg, detail: str) -> str:
+    strict = bool(getattr(cfg, "strict_cost_budget", False))
+    key = ("cli.budget.refusal.strict" if strict
+           else "cli.budget.refusal.advisory")
+    return i18n.t(key, message=str(detail or ""))
+
+
+def _attach_budget_json_fields(payload: dict, scope, cfg=None,
+                               args=None) -> dict:
+    if not isinstance(scope, _BudgetScope) or not isinstance(payload, dict):
+        return payload
+    if not scope.active:
+        return payload
+    meta = scope.meta()
+    totals = meta.get("totals") or {}
+    snapshot = meta.get("snapshot") or {}
+    totals_out = {
+        "metered_api_usd": float(totals.get("metered_api_usd") or 0.0),
+        "flat_rate_quota_calls": int(totals.get("flat_rate_quota_calls") or 0),
+        "flat_rate_quota_tokens": int(totals.get("flat_rate_quota_tokens") or 0),
+        "local_gpu_calls": int(totals.get("local_gpu_calls") or 0),
+        "local_gpu_seconds": float(totals.get("local_gpu_seconds") or 0.0),
+        "electricity_kwh_est": float(totals.get("electricity_kwh_est") or 0.0),
+        "electricity_usd_est": float(totals.get("electricity_usd_est") or 0.0),
+        "ambiguous_liability_usd": float(
+            totals.get("ambiguous_liability_usd") or 0.0),
+        "total_committed_usd": float(totals.get("total_committed_usd") or 0.0),
+        "refused_attempts": int(totals.get("refused_attempts") or 0),
+    }
+    mode = meta.get("budget_mode") or scope.mode
+    payload["budget_mode"] = mode
+    payload["budget_label"] = scope.label_text
+    payload["receipt_path"] = meta.get("receipt_path", "")
+    payload["receipt"] = meta.get("receipt_path", "")
+    payload["cost_totals"] = totals_out
+    payload["budget"] = {
+        "strict": bool(snapshot.get("strict")),
+        "budget_mode": str(snapshot.get("budget_mode") or mode),
+        "max_cost_usd": float(snapshot.get("max_cost_usd") or 0.0),
+        "spent_usd": float(snapshot.get("spent_usd") or 0.0),
+        "reserved_usd": float(snapshot.get("reserved_usd") or 0.0),
+        "committed_usd": float(snapshot.get("committed_usd") or 0.0),
+        "remaining_usd": snapshot.get("remaining_usd"),
+        "refused_attempts": totals_out["refused_attempts"],
+        "poisoned": bool(snapshot.get("poisoned")),
+    }
+    payload["metered_api_usd"] = totals_out["metered_api_usd"]
+    payload["flat_rate_quota_calls"] = totals_out["flat_rate_quota_calls"]
+    payload["flat_rate_quota_tokens"] = totals_out["flat_rate_quota_tokens"]
+    payload["local_gpu_calls"] = totals_out["local_gpu_calls"]
+    payload["local_gpu_seconds"] = totals_out["local_gpu_seconds"]
+    payload["electricity_usd_est"] = totals_out["electricity_usd_est"]
+    return payload
+
+
+def _begin_budget_scope(args, cfg, root, label: str = "run"):
+    existing = getattr(cfg, "_pedacito_budget_scope", None)
+    if isinstance(existing, _BudgetScope):
+        return existing, False
+    scope = _BudgetScope(args, cfg, root, label=label).enter()
+    return scope, True
+
+
+def _end_budget_scope(scope, owned: bool) -> None:
+    if owned and isinstance(scope, _BudgetScope):
+        scope.close()
+
+
+@contextlib.contextmanager
+def _task_budget_scope(args, cfg, root, label: str = "run"):
+    existing = getattr(cfg, "_pedacito_budget_scope", None)
+    if isinstance(existing, _BudgetScope):
+        yield existing
+        return
+    scope = _BudgetScope(args, cfg, root, label=label).enter()
+    try:
+        yield scope
+    finally:
+        scope.close()
+
+
+class _AutoBudgetStop(RuntimeError):
+    """Raised when a strict/cost budget refusal must abort the auto loop."""
+
+    def __init__(self, detail: str):
+        super().__init__(detail)
+        self.detail = str(detail or "cost budget refused the run")
+
+
+@contextlib.contextmanager
+def _auto_strict_budget_guard(cfg, scope):
+    """Turn a budget-refused task result into a terminal loop abort.
+
+    The interleaved engine adapts ``BudgetExceeded`` into a normal TaskResult
+    whose reply contains the refusal text. That text includes "already" and
+    can be mistaken for a model "nothing to change" no-op, marking the plan
+    task ``[x]``. Wrapping the loop's ``run_task`` boundary lets strict/cost
+    refusals abort BEFORE the coordinator ticks any box or prints completion.
+    """
+    from .. import billing
+    from .. import loop as loop_mod
+    from ..llm import BudgetExceeded
+    import functools
+
+    orig_run = getattr(loop_mod, "run_task", None)
+    orig_inv = getattr(loop_mod, "run_investigation_task", None)
+
+    def _wrap(orig):
+        @functools.wraps(orig)
+        def _wrapped(*a, **kw):
+            before = _ledger_refused_attempts(scope)
+            try:
+                result = orig(*a, **kw)
+            except (BudgetExceeded, billing.StrictBudgetRefusal) as exc:
+                detail = str(exc)
+                if isinstance(exc, billing.StrictBudgetRefusal) \
+                        or _is_budget_refusal_text(detail):
+                    raise _AutoBudgetStop(detail) from exc
+                raise
+            after = _ledger_refused_attempts(scope)
+            if _is_budget_refusal_result(result, refused_delta=after > before):
+                raise _AutoBudgetStop(_budget_refusal_detail(result, scope))
+            return result
+        return _wrapped
+
+    installed = []
+    try:
+        if callable(orig_run):
+            setattr(loop_mod, "run_task", _wrap(orig_run))
+            installed.append(("run_task", orig_run))
+        if callable(orig_inv):
+            setattr(loop_mod, "run_investigation_task", _wrap(orig_inv))
+            installed.append(("run_investigation_task", orig_inv))
+        yield
+    finally:
+        for name, orig in installed:
+            try:
+                setattr(loop_mod, name, orig)
+            except Exception:
+                pass
+
+
+def _auto_budget_guard_active(cfg) -> bool:
+    try:
+        cap = float(getattr(cfg, "max_cost", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        cap = 0.0
+    return bool(getattr(cfg, "strict_cost_budget", False) or cap > 0.0)
+
 
 def _switch_profile(args, ref, arg: str, kind: str = "profile") -> str:
     """Switch the live session to another profile/model WITHOUT rebuilding the
@@ -612,6 +1033,23 @@ def _plan_previously_blocked(root: Path, plan_path: Path, idx, cfg) -> bool:
 
 def _cmd_auto(args, cfg, client, idx, root: Path, *,
               mirror=None) -> int:
+    """`pedacito auto` with a bound durable billing ledger + strict guard."""
+    root_path = Path(root)
+    with _task_budget_scope(args, cfg, root_path, "auto") as scope:
+        if scope.preflight_error:
+            msg = _budget_refusal_banner(cfg, scope.preflight_error)
+            print(f"\nERROR: {msg}", file=sys.stderr)
+            try:
+                workspace.log_event(root_path, msg, "ERROR")
+            except Exception:
+                pass
+            return 1
+        return _cmd_auto_body(args, cfg, client, idx, root, mirror=mirror,
+                              budget_scope=scope)
+
+
+def _cmd_auto_body(args, cfg, client, idx, root: Path, *,
+                   mirror=None, budget_scope=None) -> int:
     """`pedacito auto`: generate a task list from a goal (or reuse a plan
     file), then implement every unchecked task in a fresh context window,
     optionally verifying each with --verify. Without --apply it only
@@ -760,18 +1198,43 @@ def _cmd_auto(args, cfg, client, idx, root: Path, *,
             cp = ""
         mirror.task_done(str(task_title or ""), cp)
 
+    budget_stop = None
     try:
-        code = loop.run_loop(root, cfg, client, idx, plan_path,
-                             apply=args.apply, verify=verify, repair_rounds=repair,
-                             max_tasks=max_tasks, max_minutes=max_minutes,
-                             stop_on_fail=not args.keep_going,
-                             auto_install=auto_install, goal=spec_text,
-                             strict=bool(getattr(args, "strict", False)),
-                             verify_final=verify_final, validate_plan=False,
-                             on_task=_on_task_done if mirror is not None else None)
+        if _auto_budget_guard_active(cfg):
+            with _auto_strict_budget_guard(cfg, budget_scope):
+                code = loop.run_loop(
+                    root, cfg, client, idx, plan_path,
+                    apply=args.apply, verify=verify, repair_rounds=repair,
+                    max_tasks=max_tasks, max_minutes=max_minutes,
+                    stop_on_fail=not args.keep_going,
+                    auto_install=auto_install, goal=spec_text,
+                    strict=bool(getattr(args, "strict", False)),
+                    verify_final=verify_final, validate_plan=False,
+                    on_task=_on_task_done if mirror is not None else None)
+        else:
+            code = loop.run_loop(
+                root, cfg, client, idx, plan_path,
+                apply=args.apply, verify=verify, repair_rounds=repair,
+                max_tasks=max_tasks, max_minutes=max_minutes,
+                stop_on_fail=not args.keep_going,
+                auto_install=auto_install, goal=spec_text,
+                strict=bool(getattr(args, "strict", False)),
+                verify_final=verify_final, validate_plan=False,
+                on_task=_on_task_done if mirror is not None else None)
+    except _AutoBudgetStop as exc:
+        budget_stop = exc
+        code = 1
     finally:
         _flush_redacting_stdout()
         _clear_cli_grants(cfg, clear_session=False)
+    if budget_stop is not None:
+        msg = _budget_refusal_banner(cfg, budget_stop.detail)
+        print(f"\nERROR: {msg}", file=sys.stderr)
+        try:
+            workspace.log_event(root, f"auto stopped: {msg}", "ERROR")
+        except Exception:
+            pass
+        return 1
 
     # Post-run verification: exercise the project once (--verify and/or a smoke
     # run of main.py) and feed a failure back for repair. With --verify-final
@@ -833,6 +1296,19 @@ def _cmd_auto(args, cfg, client, idx, root: Path, *,
 
 
 def _cmd_goal(args, cfg, client, idx, root: Path, *, mirror=None) -> int:
+    """`pedacito goal` with a bound durable billing ledger + receipt export."""
+    root_path = Path(root)
+    with _task_budget_scope(args, cfg, root_path, "goal") as scope:
+        if scope.preflight_error:
+            msg = _budget_refusal_banner(cfg, scope.preflight_error)
+            print(f"\nERROR: {msg}", file=sys.stderr)
+            return 1
+        return _cmd_goal_body(args, cfg, client, idx, root, mirror=mirror,
+                              budget_scope=scope)
+
+
+def _cmd_goal_body(args, cfg, client, idx, root: Path, *,
+                   mirror=None, budget_scope=None) -> int:
     """`pedacito goal`: continuous `/goal` loop with deterministic gates and an
     optional fast scout/verifier check, bounded by iterations/cost/minutes."""
     from .. import goal_loop
@@ -862,6 +1338,10 @@ def _cmd_goal(args, cfg, client, idx, root: Path, *, mirror=None) -> int:
             session_store=(mirror.store if mirror is not None else None),
             session_id=(mirror.session_id if mirror is not None else ""))
     except Exception as exc:  # SandboxRefused and other fail-closed errors
+        if _is_budget_refusal_text(str(exc)):
+            msg = _budget_refusal_banner(cfg, str(exc))
+            print(f"\nERROR: {msg}", file=sys.stderr)
+            return 1
         print(f"goal error: {exc}", file=sys.stderr)
         return 2
     finally:
@@ -895,6 +1375,8 @@ def _cmd_goal(args, cfg, client, idx, root: Path, *, mirror=None) -> int:
             "total_elapsed_s": result.total_elapsed_s,
             "final_checkpoint_id": result.final_checkpoint_id,
         }
+        payload = _attach_budget_json_fields(
+            payload, budget_scope, cfg, args)
         out = getattr(args, "_json_stdout", None) or sys.stdout
         out.write(_json.dumps(payload, ensure_ascii=False) + "\n")
         out.flush()
@@ -1132,6 +1614,31 @@ def _cmd_plan(args) -> int:
 
 
 def _cmd_explain(args, client, agent, images: list[dict] | None = None) -> int:
+    """`pedacito explain` with a bound durable billing ledger + receipt."""
+    cfg = getattr(agent, "cfg", None) or getattr(client, "cfg", None)
+    if cfg is None:
+        return _cmd_explain_body(args, client, agent, images=images,
+                                 budget_scope=None)
+    idx = getattr(agent, "index", None)
+    root = getattr(idx, "root", None) or _root(args)
+    with _task_budget_scope(args, cfg, Path(root), "explain") as scope:
+        if scope.preflight_error:
+            msg = _budget_refusal_banner(cfg, scope.preflight_error)
+            print(f"\nERROR: {msg}", file=sys.stderr)
+            return 1
+        try:
+            return _cmd_explain_body(args, client, agent, images=images,
+                                     budget_scope=scope)
+        except LLMError as exc:
+            if _is_budget_refusal_text(str(exc)):
+                msg = _budget_refusal_banner(cfg, str(exc))
+                print(f"\nERROR: {msg}", file=sys.stderr)
+                return 1
+            raise
+
+
+def _cmd_explain_body(args, client, agent, images: list[dict] | None = None,
+                      budget_scope=None) -> int:
     """`pedacito explain`: answer questions about the indexed project in prose
     (no edits). `main()` has already checked that an index exists."""
     from .. import explain
