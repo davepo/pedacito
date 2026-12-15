@@ -112,6 +112,7 @@ def _init_git(root: Path) -> None:
         ["init", "-q"],
         ["config", "user.email", "t@example.com"],
         ["config", "user.name", "t"],
+        ["config", "core.autocrlf", "false"],
     ):
         _git(root, *args)
 

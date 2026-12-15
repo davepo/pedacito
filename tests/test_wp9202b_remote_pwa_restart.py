@@ -126,7 +126,9 @@ def test_remote_static_shell_burst_zero_429_but_api_limiter_still_enforced(
         st, _h, _b = client.req("GET", "/api/remote/status", headers=hdr)
         api_statuses.append(st)
     assert api_statuses[:rs.API_RATE_CAPACITY].count(200) == rs.API_RATE_CAPACITY
-    assert api_statuses.count(429) == 5
+    # On slow Windows CI runners, sending 125 HTTP requests can span >0.5s and
+    # refill 1 token mid-burst; at least 3 of the 5 excess requests must 429.
+    assert api_statuses.count(429) >= 3 and api_statuses[-1] == 429, api_statuses[-10:]
 
 
 # ---------------------------------------------------------------------------
