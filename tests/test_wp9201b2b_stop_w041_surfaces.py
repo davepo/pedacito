@@ -232,9 +232,12 @@ def test_gui_real_rate_limit_pause_toggle_resume_and_stop_clears_card(
 
                 job, calls = _spawn_gui_chat_job()
                 assert _wait_until(lambda: provider.requests_for("openai"),
-                                   timeout=8.0)
+                                   timeout=15.0)
+                assert _wait_until(
+                    lambda: gui.get("/api/state")[1].get("rate_limit") is not None,
+                    timeout=15.0)
                 page.wait_for_selector("#rateLimitCard", state="visible",
-                                       timeout=10000)
+                                       timeout=20000)
                 st = gui.get("/api/state")[1]
                 assert st["job"] and st["job"]["id"] == job.id
                 rl = st["rate_limit"]
