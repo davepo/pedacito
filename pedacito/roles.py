@@ -208,6 +208,8 @@ def derive_config(cfg, profile: str):
     new.sources = dict(cfg.sources or {})
     merged, tier = config_mod._apply_preset(profile, body, "role")
     for key, value in merged.items():
+        if key not in config_mod._FIELDS and key not in config_mod.PROFILE_EXTRA_FIELDS:
+            continue
         setattr(new, key, config_mod._coerce(key, value))
         new.sources[key] = f"role profile '{profile}'"
     if inline_thinking:

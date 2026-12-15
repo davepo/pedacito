@@ -831,6 +831,8 @@ def load(root: Path | None = None, explicit: Path | None = None,
         explicit = set(profiles[profile])
         body, tier = _apply_preset(profile, profiles[profile], origin)
         for key, value in body.items():
+            if key not in _FIELDS and key not in PROFILE_EXTRA_FIELDS:
+                continue
             # BUG-1001: a tier preset is an adaptive default, not a setting --
             # the same rule as the top-level `tier` preset above and §7's
             # "anything you set explicitly still wins". Keys the user wrote in

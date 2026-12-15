@@ -338,6 +338,38 @@ def test_r4_new_09_real_briefs_patchback_dirty_preserve_and_branch_cleanup(
     assert list((root / ".pedacito" / "worktrees").glob("sub-*")) == []
 
 
+def test_roles_derive_config_ignores_live_server_metadata_keys():
+    from pedacito import roles as roles_mod
+    cfg = _cfg(
+        active_profile="w9b",
+        model="Qwopus3.5-9B",
+        base_url="http://127.0.0.1:11434/v1",
+        provider="openai",
+    )
+    cfg.profiles = {
+        "w9b": {
+            "model": "Qwopus3.5-9B",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "labels": ["chat", "tool-calling"],
+            "recipe": "llamacpp",
+            "vision": False,
+            "is_image_model": False,
+        },
+        "w4b": {
+            "model": "Qwen3.5-4B-3D-Coder-Q8_0",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "labels": ["chat", "vision", "tool-calling"],
+            "recipe": "llamacpp",
+            "vision": True,
+            "is_image_model": False,
+        },
+    }
+    derived = roles_mod.derive_config(cfg, "w4b")
+    assert derived is not None
+    assert derived.model == "Qwen3.5-4B-3D-Coder-Q8_0"
+    assert derived.active_profile == "w4b"
+
+
 def test_r4_new_09_gather_roster_passes_real_prompt_targets_and_scope(
         tmp_path, monkeypatch):
     root = tmp_path / "proj"
