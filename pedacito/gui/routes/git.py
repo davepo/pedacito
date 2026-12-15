@@ -72,6 +72,7 @@ def _git_status_payload(root: Path, *, stage_all: bool = False) -> dict:
         _remember_git_preview(resolved, branch, staged_tree, index_tree)
     return {
         "ok": True,
+        "is_git": True,
         "root": str(resolved),
         **parsed,
         "dirty": dirty,
@@ -138,10 +139,29 @@ def _git_status(q, body=None):
     try:
         return 200, _git_status_payload(root, stage_all=stage_all)
     except (gitops.GitOpsError, OSError) as e:
-        payload = {"ok": False, "detail": str(e)}
         if _is_not_git_error(e):
-            payload["not_git"] = True
-        return 400, payload
+            # An expected non-git folder is a normal state, not a failed
+            # request: HTTP 200 keeps the browser console free of 400 errors
+            # while explicit fields let the Git dialog render its Init state.
+            return 200, {
+                "ok": True,
+                "not_git": True,
+                "is_git": False,
+                "root": str(root),
+                "detail": str(e),
+                "branch": "",
+                "staged": [],
+                "unstaged": [],
+                "untracked": [],
+                "conflicts": [],
+                "dirty": False,
+                "staged_tree": "",
+                "index_tree": "",
+                "projected_tree": "",
+                "findings": [],
+                "has_secrets": False,
+            }
+        return 400, {"ok": False, "detail": str(e)}
 
 @post("/api/git/init")
 @post("/api/git/initialize")

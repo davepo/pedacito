@@ -627,6 +627,29 @@ def _cmd_context(args) -> int:
     return 0
 
 
+def _history_norm(text) -> str:
+    return " ".join(str(text or "").split()).lower()
+
+
+def _history_prompts_match(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    return len(short) >= 8 and long.startswith(short)
+
+
+def _history_stamp_epoch(text) -> float | None:
+    m = re.search(r"(\d{8})-(\d{6})", str(text or ""))
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(0), "%Y%m%d-%H%M%S").timestamp()
+    except ValueError:
+        return None
+
+
 def _cmd_history(args) -> int:
     """`pedacito history`: SessionStore sessions, legacy logs, checkpoints and
     redacted usage totals as one newest-first timeline."""
@@ -638,16 +661,20 @@ def _cmd_history(args) -> int:
         print(f"history: no such project directory: {root}", file=sys.stderr)
         return 2
     query = str(getattr(args, "search", "") or "")
-    rows = sessions_mod.timeline(root, limit=0, query=query)
+    rows = sessions_mod.timeline(root, limit=0, query="")
     totals = sessions_mod.usage_totals(root)
     store_calls = 0
     store_prompt = 0
     store_completion = 0
     store_cost = 0.0
     store_models: set[str] = set()
+    store_rows: list[dict] = []
+    # Fingerprints for deduping legacy markdown logs that mirror a SessionStore
+    # session written by the same ask/chat run.
+    store_sigs: list[dict] = []
+    hit_ids: set[str] = set()
     try:
         with session_store.SessionStore(root, read_only=True) as store:
-            hit_ids: set[str] = set()
             if query.strip():
                 try:
                     hit_ids = {
@@ -681,6 +708,23 @@ def _cmd_history(args) -> int:
                     "archived": bool(rec.archived),
                     "pinned": bool(rec.pinned),
                 }
+                prompts = {
+                    _history_norm(export_mod.scrub(str(x)))
+                    for x in (rec.title, first_user, title) if str(x or "").strip()
+                }
+                stamps = []
+                for raw_ts in (rec.created_at, rec.updated_at):
+                    try:
+                        ts = float(raw_ts or 0)
+                    except (TypeError, ValueError):
+                        ts = 0.0
+                    if ts > 0:
+                        stamps.append(ts)
+                store_sigs.append({
+                    "id": str(rec.session_id),
+                    "prompts": prompts,
+                    "stamps": stamps,
+                })
                 for t in turns:
                     store_prompt += int(t.tokens_in or 0)
                     store_completion += int(t.tokens_out or 0)
@@ -689,15 +733,60 @@ def _cmd_history(args) -> int:
                         store_calls += 1
                     if t.model:
                         store_models.add(export_mod.scrub(str(t.model)))
-                if query.strip():
-                    q = query.strip().lower()
-                    hay = " ".join((row["kind"], row["id"],
-                                    row["title"], row["detail"])).lower()
-                    if q not in hay and rec.session_id not in hit_ids:
-                        continue
-                rows.append(row)
+                store_rows.append(row)
     except Exception:
         pass
+
+    def _legacy_is_dup(row: dict) -> bool:
+        if row.get("kind") != "session":
+            return False
+        rid = str(row.get("id") or "")
+        if not rid.endswith(".md"):
+            return False
+        text = ""
+        try:
+            p = sessions_mod._resolve(root, rid)
+            if p is not None:
+                text = sessions_mod._read_text(p)
+        except (OSError, ValueError, AttributeError):
+            text = ""
+        seen_ids = set(re.findall(r"ses_[0-9a-fA-F]{6,}", rid + " " + text))
+        if any(sig["id"] in seen_ids for sig in store_sigs):
+            return True
+        legacy_prompt = _history_norm(row.get("title"))
+        if not legacy_prompt:
+            legacy_prompt = _history_norm(
+                export_mod.scrub(sessions_mod._task(text)))
+        legacy_stamp = _history_stamp_epoch(
+            f"{row.get('time') or ''} {rid}")
+        for sig in store_sigs:
+            if sig["id"] and sig["id"] in rid:
+                return True
+            prompt_ok = any(_history_prompts_match(legacy_prompt, p)
+                            for p in sig["prompts"])
+            if not prompt_ok:
+                continue
+            if legacy_stamp is None or not sig["stamps"]:
+                # Same prompt with no usable timestamps on either side is a
+                # mirror only when the id itself carried the session id above.
+                continue
+            if any(abs(legacy_stamp - ts) <= 300.0 for ts in sig["stamps"]):
+                return True
+        return False
+
+    rows = [r for r in rows if not _legacy_is_dup(r)]
+    rows.extend(store_rows)
+    if query.strip():
+        q = query.strip().lower()
+
+        def _matches(row: dict) -> bool:
+            hay = " ".join((str(row.get("kind") or ""),
+                            str(row.get("id") or ""),
+                            str(row.get("title") or ""),
+                            str(row.get("detail") or ""))).lower()
+            return q in hay or str(row.get("id") or "") in hit_ids
+
+        rows = [r for r in rows if _matches(r)]
     rows.sort(
         key=lambda r: re.sub(r"\D", "", str(r.get("time") or ""))[:14]
         .ljust(14, "0"),

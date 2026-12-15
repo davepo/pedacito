@@ -606,15 +606,18 @@ def _close_for_restart() -> None:
         except Exception:
             pass
 
-def _restart_process(argv: list[str], ready=None, outcome=None) -> dict:
+def _restart_process(argv: list[str], ready=None, outcome=None, *,
+                     close_before_exec: bool = True) -> dict:
     """Replace this GUI with the freshly upgraded one. Windows has no execv
     semantics (the call returns and the old interpreter keeps running), so
     spawn the replacement and hard-exit; POSIX replaces the process in place.
 
     On Windows the replacement is spawned BEFORE closing the old socket; a
     preflight or Popen failure reports through `outcome` and leaves the old
-    GUI serving. On POSIX the executable/argv are validated before closing
-    the socket and an actual execv failure is reported in `outcome`."""
+    GUI serving. On POSIX the executable/argv are validated before exec; the
+    HTTP restart route passes ``close_before_exec=False`` so a failing
+    ``os.execv`` leaves the old listener and process serving intact (the
+    kernel closes CLOSEXEC descriptors on a successful exec anyway)."""
     result = outcome if outcome is not None else {}
     with STATE.lock:
         busy = STATE.job is not None and STATE.job.active
@@ -659,7 +662,8 @@ def _restart_process(argv: list[str], ready=None, outcome=None) -> dict:
         return result
     if ready is not None:
         ready.set()
-    _close_for_restart()
+    if close_before_exec:
+        _close_for_restart()
     try:
         os.execv(sys.executable, argv)
     except OSError as exc:
@@ -667,6 +671,7 @@ def _restart_process(argv: list[str], ready=None, outcome=None) -> dict:
                       detail="Could not restart Pedacito: "
                              f"{type(exc).__name__}: {str(exc)[:200]}")
         return result
+    result.update(ok=True, detail="")
     return result
 
 @post("/api/update/restart")
@@ -702,8 +707,15 @@ def _update_restart(q, body=None):
                          "detail": outcome.get("detail")
                                    or "Could not restart Pedacito."}
         return 200, {"ok": True, "detail": "Restarting Pedacito…"}
-    threading.Thread(target=_restart_process, args=(argv,),
-                     name="pedacito-gui-restart", daemon=True).start()
+    # POSIX: execv replaces this process only on success. Attempt it in the
+    # request path WITHOUT tearing down the old listener first, so an OSError
+    # (bad interpreter, restricted exec, simulated failure) is reported as an
+    # honest HTTP 500 with the old GUI still serving on the same port.
+    outcome = _restart_process(argv, close_before_exec=False)
+    if isinstance(outcome, dict) and outcome.get("ok") is False:
+        return 500, {"ok": False,
+                     "detail": outcome.get("detail")
+                               or "Could not restart Pedacito."}
     return 200, {"ok": True, "detail": "Restarting Pedacito…"}
 
 def _split_attachments(body: dict) -> tuple[list[dict], list[dict]]:

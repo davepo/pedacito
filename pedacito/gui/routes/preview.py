@@ -295,11 +295,17 @@ def _preview_list(q, body=None):
             "notices": {},
             "sandbox_storage_notice": storage_notice,
         }
-    if str((q or {}).get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes"):
-        try:
-            _PROJECT_FILES_CACHE.clear()
-        except Exception:
-            pass
+    refresh = str((q or {}).get("refresh", ["0"])[0] or "0").lower() in (
+        "1", "true", "yes")
+    # Preview always re-reads the files cache so a newly created index.html /
+    # web entry page (possibly inside a subdirectory) appears immediately.
+    try:
+        _PROJECT_FILES_CACHE.clear()
+    except Exception:
+        pass
+    if refresh:
+        with STATE.lock:
+            STATE.index_gen += 1
     try:
         listing = project_files()
     except Exception:

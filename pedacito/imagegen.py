@@ -92,6 +92,20 @@ def _clean_labels(labels) -> list[str]:
     return out
 
 
+def labels_support_vision(labels) -> bool | None:
+    """Whether authoritative server labels mark a vision-language chat model.
+
+    Returns None when no labels are supplied (unknown), otherwise a bool: any
+    ``vision``/``multimodal`` tag (case-insensitive, including compound tags
+    like ``vision-language``) marks the model vision-capable; any other label
+    set is a known non-vision answer.
+    """
+    labs = _clean_labels(labels)
+    if not labs:
+        return None
+    return any(("vision" in lab) or lab == "multimodal" for lab in labs)
+
+
 def metadata_modality(*, labels=None, recipe=None) -> str | None:
     """The modality implied by authoritative server metadata, or None when the
     endpoint supplied no metadata at all.
@@ -325,10 +339,41 @@ def fetch_server_model_metadata(base_url: str, model_id: str, *,
     return {}
 
 
+def _reconcile_legacy_modality(model: str, modality: str, labels, recipe,
+                                base_url: str = "") -> tuple[str, object, object]:
+    """Reconcile a legacy contradictory ``modality="image"`` badge when
+    authoritative server metadata proves the model is a text/vision chat model.
+
+    The explicit modality is still honoured whenever no contradicting metadata
+    exists, so deliberate user image classifications are never overridden.
+    Cached model-card metadata is consulted when the profile body carries no
+    labels/recipe (e.g. pre-v0.9.2 configs and scan/import cards)."""
+    mod = str(modality or "").strip()
+    labs, rec = labels, recipe
+    meta_mod = metadata_modality(labels=labs, recipe=rec)
+    if mod.lower() == "image" and meta_mod is None:
+        try:
+            from . import modelcard
+            cached = modelcard.server_metadata_for(base_url, model)
+        except Exception:
+            cached = {}
+        if isinstance(cached, dict):
+            if labs is None and cached.get("labels") is not None:
+                labs = cached.get("labels")
+            if not rec and cached.get("recipe"):
+                rec = cached.get("recipe")
+            meta_mod = metadata_modality(labels=labs, recipe=rec)
+    if mod.lower() == "image" and meta_mod == "text":
+        mod = "text"
+    return mod, labs, rec
+
+
 def profile_is_image_model(cfg, name: str | None = None) -> bool:
     """True when profile `name` (the active profile when None) is an image
     generator, from its `modality`, server labels/recipe, and `model` (or the
-    top-level config)."""
+    top-level config). A legacy explicit ``modality="image"`` contradicted by
+    authoritative server metadata (labels/recipe or a cached metadata card) is
+    reconciled to text; with no contradicting metadata it is preserved."""
     if name is None:
         name = str(getattr(cfg, "active_profile", "") or "")
     profiles = getattr(cfg, "profiles", None) or {}
@@ -337,13 +382,21 @@ def profile_is_image_model(cfg, name: str | None = None) -> bool:
         modality = str(body.get("modality", "") or "").strip()
         model = str(body.get("model", "") or "")
         if modality or model:
+            base_url = str(
+                body.get("base_url") or getattr(cfg, "base_url", "") or "")
+            modality, labels, recipe = _reconcile_legacy_modality(
+                model, modality, body.get("labels"), body.get("recipe"),
+                base_url)
             return is_image_model(
-                model, labels=body.get("labels"), recipe=body.get("recipe"),
+                model, labels=labels, recipe=recipe,
                 modality=modality or None)
     modality = str(getattr(cfg, "modality", "") or "").strip()
     model = str(getattr(cfg, "model", "") or "")
-    return is_image_model(model, labels=getattr(cfg, "labels", None),
-                          recipe=getattr(cfg, "recipe", None),
+    base_url = str(getattr(cfg, "base_url", "") or "")
+    modality, labels, recipe = _reconcile_legacy_modality(
+        model, modality, getattr(cfg, "labels", None),
+        getattr(cfg, "recipe", None), base_url)
+    return is_image_model(model, labels=labels, recipe=recipe,
                           modality=modality or None)
 
 

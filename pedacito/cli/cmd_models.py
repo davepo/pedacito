@@ -1008,6 +1008,16 @@ def _cmd_models_scan(args) -> int:
 
     target = Path(args.config) if getattr(args, "config", None) else USER_CONFIG
     text = _read_config_text(target)
+    for m in selected:
+        labels = m.get("labels")
+        recipe = m.get("recipe")
+        if labels is not None or recipe:
+            modelcard.save_server_metadata(
+                str(m.get("base_url") or ""), str(m.get("id") or ""),
+                labels=labels, recipe=recipe,
+                vision=(m.get("vision")
+                        if isinstance(m.get("vision"), bool)
+                        else modelcard.vision_from_labels(labels)))
     entries = [_to_scan_entry(m) for m in selected]
     new = config_editor.upsert_profiles(text, entries)
     if new == text:

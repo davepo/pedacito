@@ -76,6 +76,28 @@ def card_key(cfg) -> str:
     return f"{cfg.base_url.rstrip('/')}|{cfg.model}"
 
 
+def _metadata_key(base_url: str, model: str) -> str:
+    return f"{str(base_url or '').rstrip('/')}|{str(model or '')}"
+
+
+def _clean_labels(labels) -> list[str] | None:
+    if labels is None:
+        return None
+    if isinstance(labels, str):
+        parts = labels.split(",") if "," in labels else [labels]
+    elif isinstance(labels, (list, tuple, set, frozenset)):
+        parts = list(labels)
+    else:
+        return None
+    out = [str(x).strip() for x in parts if str(x or "").strip()]
+    return out or None
+
+
+def vision_from_labels(labels) -> bool | None:
+    from . import imagegen
+    return imagegen.labels_support_vision(labels)
+
+
 def _load_all() -> dict:
     try:
         data = json.loads(_path().read_text(encoding="utf-8"))
@@ -91,6 +113,75 @@ def save_card(card: dict) -> Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     fileio.write_bytes(p, json.dumps(data, indent=1).encode("utf-8"))
     return p
+
+
+def save_server_metadata(base_url: str, model: str, *, labels=None,
+                         recipe=None, vision=None) -> dict | None:
+    """Persist authoritative server labels/recipe/vision metadata for a model.
+
+    Updates an existing calibration card in place (keeping its measurements)
+    or stores a lightweight metadata-only entry when the model has not been
+    calibrated yet. Metadata-only entries are never reported as calibrated and
+    never satisfy ``load()`` as a fresh card. Returns the stored entry, or None
+    when there is no metadata to persist.
+    """
+    mid = str(model or "").strip()
+    base = str(base_url or "").strip()
+    clean_labels = _clean_labels(labels)
+    clean_recipe = str(recipe or "").strip() or None
+    vision_flag = vision if isinstance(vision, bool) else None
+    if clean_labels is not None and vision_flag is None:
+        vision_flag = vision_from_labels(clean_labels)
+    if clean_labels is None and not clean_recipe and vision_flag is None:
+        return None
+    data = _load_all()
+    key = _metadata_key(base, mid)
+    existing = data.get(key)
+    card = dict(existing) if isinstance(existing, dict) else {
+        "version": CARD_VERSION,
+        "key": key,
+        "url": base,
+        "model": mid,
+        "metadata_only": True,
+    }
+    if clean_labels is not None:
+        card["labels"] = clean_labels
+    if clean_recipe is not None:
+        card["recipe"] = clean_recipe
+    if vision_flag is not None:
+        card["vision"] = vision_flag
+    card["metadata_updated_at"] = time.time()
+    data[key] = card
+    try:
+        p = _path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fileio.write_bytes(p, json.dumps(data, indent=1).encode("utf-8"))
+    except OSError:
+        return card
+    return card
+
+
+def server_metadata_for(base_url: str, model: str) -> dict:
+    """The cached authoritative metadata (labels/recipe/vision) for a model."""
+    mid = str(model or "").strip()
+    if not mid:
+        return {}
+    card = _load_all().get(_metadata_key(base_url, mid))
+    if not isinstance(card, dict):
+        return {}
+    out: dict = {}
+    labels = _clean_labels(card.get("labels"))
+    if labels is not None:
+        out["labels"] = labels
+    recipe = str(card.get("recipe") or "").strip()
+    if recipe:
+        out["recipe"] = recipe
+    vision = card.get("vision") if isinstance(card.get("vision"), bool) else None
+    if vision is None and labels is not None:
+        vision = vision_from_labels(labels)
+    if isinstance(vision, bool):
+        out["vision"] = vision
+    return out
 
 
 def _card_is_image(card) -> bool:
@@ -158,6 +249,28 @@ def card_meta(card: dict | None) -> dict:
                 "image_ok": False, "image_latency_s": 0.0,
                 "image_invalidated": "",
                 "tok_per_s": 0.0, "edit_format": 0.0}
+    if card.get("metadata_only"):
+        labels = _clean_labels(card.get("labels"))
+        recipe = str(card.get("recipe") or "").strip() or None
+        has_meta = bool(labels or recipe)
+        is_image = bool(has_meta and _card_is_image(card))
+        meta = {"calibrated": False, "calibrated_at": "",
+                "calibrated_age_days": 0, "calibrated_stale": False,
+                "card_score": 0.0, "card_choices": {},
+                "is_image_model": is_image,
+                "modality": "image" if is_image else "text",
+                "image_ok": False, "image_latency_s": 0.0,
+                "image_invalidated": "",
+                "tok_per_s": 0.0, "edit_format": 0.0}
+        if labels is not None:
+            meta["labels"] = labels
+        if recipe:
+            meta["recipe"] = recipe
+        vision = card.get("vision") if isinstance(card.get("vision"), bool) \
+            else (vision_from_labels(labels) if labels is not None else None)
+        if isinstance(vision, bool):
+            meta["vision"] = vision
+        return meta
     ts = float(card.get("ts", 0) or 0)
     age_days = int((time.time() - ts) / 86400) if ts else 0
     at = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""
@@ -187,7 +300,7 @@ def card_meta(card: dict | None) -> dict:
         if (is_image and not invalidated) else 0.0
     if invalidated:
         score = 0.0
-    return {"calibrated": True, "calibrated_at": at,
+    meta = {"calibrated": True, "calibrated_at": at,
             "calibrated_age_days": age_days, "calibrated_stale": stale,
             "card_score": score, "card_choices": card.get("choices") or {},
             "is_image_model": is_image,
@@ -199,6 +312,17 @@ def card_meta(card: dict | None) -> dict:
             # edit-format cleanliness measured by `pedacito calibrate`.
             "tok_per_s": float(measured.get("tok_per_s") or 0.0),
             "edit_format": float(measured.get("edit_format") or 0.0)}
+    labels = _clean_labels(card.get("labels"))
+    if labels is not None:
+        meta["labels"] = labels
+    recipe = str(card.get("recipe") or "").strip()
+    if recipe:
+        meta["recipe"] = recipe
+    vision = card.get("vision") if isinstance(card.get("vision"), bool) \
+        else (vision_from_labels(labels) if labels is not None else None)
+    if isinstance(vision, bool):
+        meta["vision"] = vision
+    return meta
 
 
 def _refilter_saved_cards() -> dict:
@@ -460,7 +584,8 @@ def load(cfg, allow_stale: bool = False) -> dict | None:
     returned for display but marked `_needs_recalibrate`: its measurements are
     single-run, so `apply` does not use it and the render says so."""
     card = _refilter_saved_cards().get(card_key(cfg))
-    if not isinstance(card, dict) or card.get("version") not in (1, CARD_VERSION):
+    if not isinstance(card, dict) or card.get("metadata_only") \
+            or card.get("version") not in (1, CARD_VERSION):
         return None
     card["_needs_recalibrate"] = card.get("version") != CARD_VERSION
     # ARCH-25 / A3: fingerprint stale invalidation -- a card whose served artifact
@@ -2358,6 +2483,66 @@ def _store(measured: dict, name: str, values: list) -> None:
     measured[f"{name}_sd"] = round(sd, 2)
 
 
+def _calibration_server_metadata(cfg, info: dict | None = None, *,
+                                 fetch: bool = True,
+                                 timeout: float = 0.5) -> dict:
+    """Best-effort labels/recipe/vision metadata for a calibration card.
+
+    Combines live server metadata (the client's model_info when present, else
+    one short /v1/models fetch) with the configured profile body so a
+    calibrated card carries the authoritative vision labels needed by the GUI.
+    Returns a dict with only known keys."""
+    from . import imagegen
+    info = info if isinstance(info, dict) else {}
+    body = {}
+    try:
+        profiles = getattr(cfg, "profiles", None) or {}
+        active = str(getattr(cfg, "active_profile", "") or "")
+        if isinstance(profiles, dict) and isinstance(profiles.get(active), dict):
+            body = profiles.get(active) or {}
+    except Exception:
+        body = {}
+    labels = info.get("labels")
+    if labels is None:
+        labels = body.get("labels") if body.get("labels") is not None \
+            else getattr(cfg, "labels", None)
+    recipe = info.get("recipe") or body.get("recipe") \
+        or getattr(cfg, "recipe", None)
+    if fetch and (labels is None or not recipe):
+        try:
+            key = _api_key(cfg) or ""
+        except Exception:
+            key = ""
+        headers = {"Authorization": f"Bearer {key}"} if key else None
+        try:
+            meta = imagegen.fetch_server_model_metadata(
+                str(getattr(cfg, "base_url", "") or ""),
+                str(getattr(cfg, "model", "") or ""),
+                headers=headers, timeout=timeout)
+        except Exception:
+            meta = {}
+        if isinstance(meta, dict):
+            if labels is None and meta.get("labels") is not None:
+                labels = meta.get("labels")
+            if not recipe and meta.get("recipe"):
+                recipe = meta.get("recipe")
+    clean_labels = _clean_labels(labels)
+    clean_recipe = str(recipe or "").strip() or None
+    vision = info.get("vision") if isinstance(info.get("vision"), bool) else None
+    if vision is None and isinstance(body.get("vision"), bool):
+        vision = body.get("vision")
+    if vision is None and clean_labels is not None:
+        vision = vision_from_labels(clean_labels)
+    out: dict = {}
+    if clean_labels is not None:
+        out["labels"] = clean_labels
+    if clean_recipe:
+        out["recipe"] = clean_recipe
+    if isinstance(vision, bool):
+        out["vision"] = vision
+    return out
+
+
 def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
     """Calibrate an image-generator profile with ONE lightweight probe.
 
@@ -2398,6 +2583,26 @@ def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
         metadata = {}
     labels = metadata.get("labels")
     recipe = metadata.get("recipe")
+    try:
+        profiles = getattr(cfg, "profiles", None) or {}
+        active = str(getattr(cfg, "active_profile", "") or "")
+        pbody = profiles.get(active) if isinstance(profiles, dict) else None
+    except Exception:
+        pbody = None
+    if not isinstance(pbody, dict):
+        pbody = {}
+    if labels is None and pbody.get("labels") is not None:
+        labels = pbody.get("labels")
+    if not recipe and pbody.get("recipe"):
+        recipe = pbody.get("recipe")
+    labels = _clean_labels(labels)
+    recipe = str(recipe or "").strip() or None
+    vision = metadata.get("vision") if isinstance(metadata.get("vision"), bool) \
+        else None
+    if vision is None and isinstance(pbody.get("vision"), bool):
+        vision = pbody.get("vision")
+    if vision is None and labels is not None:
+        vision = vision_from_labels(labels)
     fp_info = {k: metadata.get(k) for k in (
         "size_bytes", "context_length", "digest", "quantization",
         "resolved_model", "tokenizer", "template") if metadata.get(k)}
@@ -2438,6 +2643,8 @@ def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
         card["labels"] = labels
     if recipe:
         card["recipe"] = recipe
+    if isinstance(vision, bool):
+        card["vision"] = vision
     try:
         save_card(card)
     except OSError:
@@ -2502,6 +2709,8 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
     hosted = is_hosted(cfg) and not _endpoint_is_local(
         str(getattr(cfg, "base_url", "") or ""),
         str(getattr(cfg, "provider", "") or ""))
+    calibration_meta = _calibration_server_metadata(
+        cfg, info, fetch=not hosted, timeout=0.5)
     # The base-architecture recommendation applies to LOCAL models only; a
     # hosted API keeps its provider-table defaults. The HuggingFace fallback
     # obeys the catalog opt-out (env PEDACITO_AUTO_REFRESH_MODEL_CATALOG +
@@ -2887,6 +3096,7 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
             "choices": choices, "notes": combined_notes[:12], "repeats": repeats,
             "seconds": round(time.time() - t0, 1),
             "fingerprint": card_fingerprint(info, cfg)}
+    card.update(calibration_meta or {})
     # ARCH-25: the full suite does not re-measure prefill/decode split or KV
     # prefix reuse; keep a previous Tier-0 micro card's speeds when it
     # fingerprinted the SAME artifact (a drifted one measured another model).

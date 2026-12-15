@@ -1179,6 +1179,11 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
     from .. import providers as providers_mod
 
     calibration = calibration or {}
+    try:
+        from .. import modelcard as modelcard_mod
+        raw_cards = modelcard_mod._load_all()
+    except Exception:
+        raw_cards = {}
     out: list[dict] = []
     for name in sorted((cfg.profiles or {}) if cfg is not None else {}):
         body = (cfg.profiles or {}).get(name) or {}
@@ -1231,14 +1236,23 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
             else:
                 is_hosted = bool(cal.get("is_hosted"))
 
+        # Cached authoritative metadata (from scan/import/calibration cards)
+        # is a fallback when the profile body and calibration view carry no
+        # labels/recipe (the loader keeps only known profile settings).
+        card = raw_cards.get(f"{base_url.rstrip('/')}|{model_id}") \
+            if isinstance(raw_cards, dict) and model_id else None
+        card = card if isinstance(card, dict) else {}
         modality = str(
             body.get("modality")
             or (getattr(cfg, "modality", "")
                 if cfg is not None and name == cfg.active_profile else "")
             or ""
         ).strip().lower()
-        recipe = str(body.get("recipe") or cal.get("recipe") or "").strip().lower()
-        labels_raw = body.get("labels") or cal.get("labels")
+        recipe_raw = (body.get("recipe") or cal.get("recipe")
+                      or card.get("recipe") or "")
+        recipe = str(recipe_raw).strip().lower()
+        labels_raw = (body.get("labels") or cal.get("labels")
+                      or card.get("labels"))
         if isinstance(labels_raw, str):
             labels_list = [p.strip() for p in labels_raw.split(",")
                            if p.strip()]
@@ -1248,15 +1262,25 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
         else:
             labels_list = []
         labels = labels_list or None
+        meta_mod = imagegen_mod.metadata_modality(
+            labels=labels, recipe=recipe or None)
+        # Reconcile a legacy contradictory modality="image" badge only when
+        # authoritative server metadata proves the model is a text/vision chat
+        # model. With no contradicting metadata the explicit setting stands.
+        effective_modality = modality
+        if modality == "image" and meta_mod == "text":
+            effective_modality = "text"
         is_img = bool(
-            modality == "image"
+            effective_modality == "image"
             or imagegen_mod.is_image_model(
                 model_id,
                 labels=labels,
                 recipe=recipe or None,
-                modality=modality or None,
+                modality=effective_modality or None,
             )
-            or (cal.get("is_image_model") and modality not in ("text", "audio", "embedding"))
+            or (cal.get("is_image_model")
+                and effective_modality not in ("text", "audio", "embedding")
+                and meta_mod != "text")
         )
         entry = {
             "name": name,
@@ -1301,10 +1325,12 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
             entry["recipe"] = recipe
         vision_flag = cal.get("vision") if isinstance(
             cal.get("vision"), bool) else None
+        if vision_flag is None and isinstance(body.get("vision"), bool):
+            vision_flag = bool(body.get("vision"))
+        if vision_flag is None and isinstance(card.get("vision"), bool):
+            vision_flag = bool(card.get("vision"))
         if labels_list:
-            vision_flag = any(
-                ("vision" in lab.lower()) or lab.lower() == "multimodal"
-                for lab in labels_list)
+            vision_flag = bool(imagegen_mod.labels_support_vision(labels_list))
         if isinstance(vision_flag, bool):
             entry["vision"] = vision_flag
         out.append(entry)
@@ -5106,6 +5132,8 @@ class State:
                             cal[pname].setdefault("labels", labels)
                         if recipe:
                             cal[pname].setdefault("recipe", recipe)
+                        if isinstance(card.get("vision"), bool):
+                            cal[pname].setdefault("vision", card["vision"])
             det = profile_catalog(cfg, cal)
             for item in det:
                 pname = item.get("name")

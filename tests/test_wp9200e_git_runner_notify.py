@@ -73,8 +73,9 @@ def test_non_git_status_explicit_and_initialize_real_http(gui, tmp_path):
     _set_root(proj)
 
     code, body = gui.get("/api/git/status")
-    assert code == 400 and body.get("ok") is False
+    assert code == 200 and body.get("ok") is True
     assert body.get("not_git") is True
+    assert body.get("is_git") is False
     assert "not a git repository" in str(body.get("detail", "")).lower()
 
     code, body = gui.post("/api/git/init", {})

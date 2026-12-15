@@ -111,6 +111,74 @@ def _profile_availability(config, states) -> dict:
                 out[str(name)] = "unavailable"
     return out
 
+def _reconcile_server_metadata(config, payload: dict) -> None:
+    """Propagate authoritative live server labels/recipe/vision metadata into
+    cached model cards and the live profile rows.
+
+    Reconciles a legacy contradictory ``modality="image"`` badge only when the
+    server metadata proves the model is a text/vision chat model; profiles on
+    endpoints without contradicting metadata keep their explicit setting."""
+    from .. import imagegen, modelcard
+    from .. import servers as servers_mod
+    profiles = getattr(config, "profiles", None)
+    if not isinstance(profiles, dict):
+        return
+    by_url: dict[str, dict[str, dict]] = {}
+    for state in payload.get("servers") or []:
+        if not isinstance(state, dict):
+            continue
+        base = str(state.get("base_url") or "").strip()
+        if not base:
+            continue
+        mapping = state.get("model_metadata")
+        if not isinstance(mapping, dict):
+            continue
+        bucket = by_url.setdefault(servers_mod.normalize_url(base), {})
+        for mid, meta in mapping.items():
+            if not isinstance(meta, dict):
+                continue
+            if meta.get("labels") is None and not meta.get("recipe"):
+                continue
+            bucket[str(mid)] = meta
+    for body in profiles.values():
+        if not isinstance(body, dict):
+            continue
+        base = str(body.get("base_url")
+                   or getattr(config, "base_url", "") or "").strip()
+        model = str(body.get("model")
+                    or getattr(config, "model", "") or "").strip()
+        if not base or not model:
+            continue
+        bucket = by_url.get(servers_mod.normalize_url(base))
+        if not bucket:
+            continue
+        meta = bucket.get(model)
+        if meta is None:
+            low = model.lower()
+            meta = next((v for k, v in bucket.items()
+                         if str(k).lower() == low), None)
+        if not isinstance(meta, dict):
+            continue
+        labels = meta.get("labels")
+        recipe = meta.get("recipe")
+        if labels is None and not recipe:
+            continue
+        vision = imagegen.labels_support_vision(labels) \
+            if labels is not None else None
+        modelcard.save_server_metadata(
+            base, model, labels=labels, recipe=recipe, vision=vision)
+        if labels is not None:
+            body["labels"] = labels
+        if recipe:
+            body["recipe"] = recipe
+        if vision is not None:
+            body["vision"] = bool(vision)
+        meta_mod = imagegen.metadata_modality(labels=labels, recipe=recipe)
+        if str(body.get("modality") or "").strip().lower() == "image" \
+                and meta_mod == "text":
+            body["modality"] = "text"
+
+
 def _server_payload(config, memory=None, fresh_memory=False) -> dict:
     from .. import profiler
     from .. import servers
@@ -124,6 +192,10 @@ def _server_payload(config, memory=None, fresh_memory=False) -> dict:
     snap = (memory if memory is not None
             else profiler.snapshot(use_cache=not fresh_memory))
     out = servers.server_summary(config, memory=snap)
+    try:
+        _reconcile_server_metadata(config, out)
+    except Exception:
+        pass
     out["memory"] = snap
     out["hardware"] = snap
     out["vram"] = snap["vram"]

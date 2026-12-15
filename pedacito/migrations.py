@@ -2632,6 +2632,12 @@ def detect_and_migrate_workspace(
                     artifact=cfg_status.path,
                     phase=label_key,
                 ) from exc
+        if cfg_status.path:
+            cfg_file = Path(cfg_status.path)
+            for backup in [cfg_file.with_name(cfg_file.name + ".bak"),
+                           *cfg_file.parent.glob(cfg_file.name + ".reset.*.bak")]:
+                if backup.is_file():
+                    _ensure_restricted_file(backup)
 
     # 3. Project index & sessions DB (when root is given)
     if root is not None:

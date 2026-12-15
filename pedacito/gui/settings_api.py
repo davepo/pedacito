@@ -20,6 +20,7 @@ from .. import config_editor
 from .. import fileio
 from .. import i18n
 from .. import imagegen
+from .. import modelcard
 from .. import providers
 from .. import themes as themes_mod
 from .._lazy import LazyModule
@@ -116,7 +117,8 @@ def _write_config_locked(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         try:
-            Path(str(path) + ".bak").write_bytes(path.read_bytes())
+            config_editor.write_config_backup(
+                Path(str(path) + ".bak"), path.read_bytes())
         except OSError:
             pass
     fileio.write_bytes(path, text.encode("utf-8"))
@@ -574,7 +576,8 @@ def save_raw(
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
             try:
-                Path(str(path) + ".bak").write_bytes(path.read_bytes())
+                config_editor.write_config_backup(
+                    Path(str(path) + ".bak"), path.read_bytes())
             except OSError:
                 pass
         fileio.write_bytes(path, restored.encode("utf-8"))
@@ -1103,10 +1106,12 @@ def reset_to_baseline() -> dict:
         if path.exists():
             stamp = time.strftime("%Y%m%d-%H%M%S")
             bp = Path(f"{path}.reset.{stamp}.bak")
-            bp.write_bytes(path.read_bytes())
+            config_editor.write_config_backup(bp, path.read_bytes())
             backup = str(bp)
         path.parent.mkdir(parents=True, exist_ok=True)
         fileio.write_bytes(path, text.encode("utf-8"))
+        if path.resolve() == USER_CONFIG.resolve():
+            _harden_user_paths()
     out = reload_state_config()
     out["backup"] = backup
     return out
@@ -1292,6 +1297,78 @@ def _mcp_config():
         return config_mod.Config()
 
 
+def _reload_mcp_config_all_tabs() -> None:
+    """Refresh ``cfg.mcp_servers`` on every registered GUI tab State.
+
+    MCP edits are global/project config changes, but each GUI tab owns a
+    cloned ``State.cfg``. Reloading only the initiating tab left sibling tabs
+    with the old server table, so their next listing respawned the edited or
+    deleted child process. Update every tab's MCP fields in place (keeping its
+    profile/client wiring intact) and invalidate its cached global/user config.
+    """
+    import copy
+    from .core import REGISTRY
+    with REGISTRY._lock:
+        states = list(REGISTRY._states.values())
+    for st in states:
+        with st.lock:
+            root = st.root
+            old_cfg = st.cfg
+            requested = str(getattr(st, "profile_request", "") or "").strip()
+            st._user_cfg_stamp = None
+            st._user_raw_prefs = None
+            st._global_cfg_stamp = None
+            st._global_cfg = None
+        if old_cfg is None:
+            if root is None:
+                continue
+            fresh = None
+            for candidate in (requested or None, None):
+                try:
+                    fresh = config_mod.load(
+                        root=root, profile=candidate,
+                        require_hardware=False, warn_budgets=False,
+                        upgrade_user_config=False)
+                    break
+                except (ConfigError, OSError):
+                    fresh = None
+            if fresh is not None:
+                with st.lock:
+                    if st.cfg is None:
+                        st.cfg = fresh
+            continue
+        profile = requested or str(
+            getattr(old_cfg, "active_profile", "") or "").strip()
+        fresh = None
+        for candidate in (profile or None, None):
+            try:
+                fresh = config_mod.load(
+                    root=root,
+                    profile=candidate,
+                    require_hardware=False,
+                    warn_budgets=False,
+                    upgrade_user_config=False,
+                )
+                break
+            except (ConfigError, OSError):
+                fresh = None
+        if fresh is None:
+            continue
+        with st.lock:
+            if st.cfg is old_cfg:
+                try:
+                    old_cfg.mcp_servers = copy.deepcopy(
+                        getattr(fresh, "mcp_servers", {}) or {})
+                    old_cfg.enable_mcp = bool(
+                        getattr(fresh, "enable_mcp", True))
+                    if hasattr(old_cfg, "allow_mcp"):
+                        old_cfg.allow_mcp = bool(
+                            getattr(fresh, "allow_mcp",
+                                    getattr(old_cfg, "allow_mcp", False)))
+                except (AttributeError, TypeError, ValueError):
+                    pass
+
+
 def mcp_servers_payload() -> dict:
     """Every named MCP server plus the tools each enabled one exposes.
 
@@ -1434,10 +1511,8 @@ def save_mcp_server(body: dict) -> dict:
         # The user just approved this exact edit; re-mark it so the server is
         # live immediately instead of lapsed by the write's own hash change.
         config_mod.trust_project(path)
+    _reload_mcp_config_all_tabs()
     mcp.forget_server(name)
-    with STATE.lock:
-        keep = STATE.profile_request or None
-    reload_state_config(profile=keep)
     out = mcp_servers_payload()
     out["saved"] = name
     out["path"] = str(path)
@@ -1457,10 +1532,8 @@ def delete_mcp_server(body: dict) -> dict:
     write_config(path, new)
     if which == "project":
         config_mod.trust_project(path)
+    _reload_mcp_config_all_tabs()
     mcp.forget_server(name)
-    with STATE.lock:
-        keep = STATE.profile_request or None
-    reload_state_config(profile=keep)
     out = mcp_servers_payload()
     out["deleted"] = name
     out["path"] = str(path)
@@ -1572,10 +1645,8 @@ def add_mcp_recipe(body: dict) -> dict:
     write_config(path, new)
     if which == "project":
         config_mod.trust_project(path)
+    _reload_mcp_config_all_tabs()
     mcp.forget_server(name)
-    with STATE.lock:
-        keep = STATE.profile_request or None
-    reload_state_config(profile=keep)
     out = mcp_servers_payload()
     out["added"] = name
     out["path"] = str(path)
@@ -1943,6 +2014,11 @@ def scan_models(urls=(), vram_gb=0, budget=20.0) -> dict:
             is_img = imagegen.is_image_model(
                 mid, labels=labels, recipe=recipe,
                 modality=rec.get("modality"))
+            vision = modelcard.vision_from_labels(labels)
+            if labels is not None or recipe:
+                modelcard.save_server_metadata(
+                    base_url, mid, labels=labels, recipe=recipe,
+                    vision=vision)
             row = {"server_url": base_url, "provider": label, "model_id": mid,
                    "base_url": base_url, "loaded": rec.get("loaded"),
                    "context_length": int(rec.get("context_length") or 0),
@@ -1952,6 +2028,7 @@ def scan_models(urls=(), vram_gb=0, budget=20.0) -> dict:
                    "is_image_model": bool(is_img),
                    "labels": labels,
                    "recipe": recipe,
+                   "vision": vision,
                    "requires_api_key": bool(rec.get("requires_api_key")),
                    "suggested_profile_name": name,
                    "already_imported": bool(already)}
@@ -2020,6 +2097,12 @@ def import_models(models) -> dict:
         name = fixed
         labels = sel.get("labels")
         recipe = sel.get("recipe")
+        if labels is not None or recipe:
+            modelcard.save_server_metadata(
+                base, mid, labels=labels, recipe=recipe,
+                vision=(sel.get("vision")
+                        if isinstance(sel.get("vision"), bool)
+                        else modelcard.vision_from_labels(labels)))
         sel_modality = str(sel.get("modality") or "").strip().lower()
         if labels or recipe or sel_modality:
             effective_modality = imagegen.profile_modality(
@@ -2041,6 +2124,10 @@ def import_models(models) -> dict:
             imported_text = True
             if effective_modality == "text":
                 values["modality"] = "text"
+        if labels:
+            values["labels"] = labels
+        if recipe:
+            values["recipe"] = recipe
         # The scan's provider label (Strata/Avalon/Lemonade) becomes the
         # profile's provider, normalized BEFORE the tier guess so a Strata
         # import lands on provider="strata" and tier="local-moe".

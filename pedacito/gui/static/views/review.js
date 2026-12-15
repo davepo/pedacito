@@ -911,9 +911,10 @@ function openGitDialog() {
   const statusUrl = () => '/api/git/status' + (stageAll.checked ? '?stage_all=1' : '');
 
   const reload = (opts) => PDC.api(statusUrl()).then((j) => {
-    if (j && !j.ok) {
+    if (j) {
       const detail = String(j.detail || '');
-      if (j.not_git || /not a git repository|not a git work tree/i.test(detail)) {
+      if (j.not_git || j.is_git === false
+          || (!j.ok && /not a git repository|not a git work tree/i.test(detail))) {
         notGit = true;
         status = null;
         previewTree = null;
@@ -922,6 +923,11 @@ function openGitDialog() {
         render();
         return false;
       }
+    }
+    if (j && !j.ok) {
+      const detail = String(j.detail || '');
+      PDC.toast(detail || 'Git command failed.', true);
+      return false;
     }
     if (j && j.ok) {
       notGit = false;
