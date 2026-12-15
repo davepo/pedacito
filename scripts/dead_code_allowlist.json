@@ -79,7 +79,10 @@
         "pedacito/net.py::pinned_request": "public_api / SSRF-pinned single request helper (tests/test_wp9001b_protocol_ssrf_secrets.py)",
         "pedacito/workspace.py::recovery_lock": "public_api / cross-process recovery/maintenance write claim (tests/test_recovery_v041.py)",
         "pedacito/workspace.py::read_only_guidance": "public_api / read-only checkout diagnosis and writable-copy/worktree guidance (workspace.py helper; tests/test_wp9206a_p2_wargames.py)",
-        "pedacito/workspace.py::create_writable_copy": "public_api / copy a read-only checkout to a writable sibling without touching source (tests/test_wp9206a_p2_wargames.py)"
+        "pedacito/workspace.py::create_writable_copy": "public_api / copy a read-only checkout to a writable sibling without touching source (tests/test_wp9206a_p2_wargames.py)",
+        "pedacito/config_editor.py::backup_config_file": "public_api / 0o600-enforced config backup helper (tests/test_wp92_rep4_backend_mcp_restart.py)",
+        "pedacito/llm/cooldowns.py::register": "public_api / per-ticket shared cooldown registration (tests/test_wp92_rep2_runtime_billing_tui.py)",
+        "pedacito/llm/cooldowns.py::join": "public_api / join active shared cooldown slot with pause-hook awareness (tests/test_wp92_rep2_runtime_billing_tui.py)"
       }
     },
     "dynamic_cli_entrypoint": {
