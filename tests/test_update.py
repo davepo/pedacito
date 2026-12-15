@@ -872,7 +872,8 @@ def test_restart_on_windows_spawns_replacement_and_exits(monkeypatch):
     monkeypatch.setattr(gui_server.time, "sleep", lambda _s: None)
     monkeypatch.setattr(gui_server, "shutdown_server", lambda: None)
     monkeypatch.setattr(gui_server, "_RUN_ARGS", SimpleNamespace(
-        port=8765, open_browser=False, project="/tmp/proj", profile="small"))
+        port=8765, open_browser=False, project="/tmp/proj", profile="small",
+        browser_only=True))
     monkeypatch.setattr(gui_server.subprocess, "Popen",
                         lambda argv, **kw: calls["popen"].append(argv))
 
@@ -886,23 +887,22 @@ def test_restart_on_windows_spawns_replacement_and_exits(monkeypatch):
     monkeypatch.setattr(gui_server.os, "execv", no_exec)
     gui_server._restart_process(gui_server._restart_argv())
     assert calls["popen"] == [[sys.executable, "-m", "pedacito", "gui",
-                               "--port", "8765", "--no-open", "--profile",
-                               "small", "/tmp/proj"]]
+                               "--port", "8765", "--no-open", "--browser",
+                               "--profile", "small", "/tmp/proj"]]
     assert calls["exit"] == 0 and calls["execv"] is False
 
 
 def test_gui_restart_reports_a_windows_spawn_failure_and_stays_alive(
         gui, monkeypatch):  # noqa: F811
-    """A missing/blocked interpreter must not hard-exit the old GUI; the
-    restart endpoint returns the failure detail so the page can show it.
-    W095 closes the socket before spawning (so the replacement can bind the
-    same port), so the server is already shut down by the time the spawn
-    fails; only the process stays alive to report."""
+    """A missing/blocked interpreter must not hard-exit or shut down the old
+    GUI; the restart endpoint returns the failure detail while the old server
+    keeps serving (W095 spawn-before-close ordering)."""
     calls = {"shutdown": False, "exit": None}
     monkeypatch.setattr(gui_server.os, "name", "nt")
     monkeypatch.setattr(gui_server.time, "sleep", lambda _s: None)
     monkeypatch.setattr(gui_server, "_RUN_ARGS", SimpleNamespace(
-        port=8765, open_browser=False, project="", profile=""))
+        port=8765, open_browser=False, project="", profile="",
+        browser_only=False))
     monkeypatch.setattr(gui_server, "shutdown_server",
                         lambda: calls.update(shutdown=True))
     monkeypatch.setattr(gui_server.os, "_exit",
@@ -921,7 +921,7 @@ def test_gui_restart_reports_a_windows_spawn_failure_and_stays_alive(
     assert status == 500 and j["ok"] is False
     assert "Could not start the restarted Pedacito" in j["detail"]
     assert "blocked by policy" in j["detail"]
-    assert calls == {"shutdown": True, "exit": None}
+    assert calls == {"shutdown": False, "exit": None}
 
 
 def test_gui_restart_refuses_while_job_active_and_closes_subsystems(

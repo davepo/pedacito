@@ -76,10 +76,29 @@ const SHELL = [
   '/static/views/workspace.js',
 ];
 
+// Populate the shell cache incrementally (two attempts per entry) so one
+// failing fetch can never leave the whole cache empty the way a single
+// atomic addAll() rejection did.
+async function precacheShell() {
+  const cache = await caches.open(CACHE);
+  let pending = SHELL.slice();
+  for (let attempt = 0; attempt < 2 && pending.length; attempt += 1) {
+    const failed = [];
+    await Promise.all(pending.map(async (path) => {
+      try {
+        const response = await fetch(path, { cache: 'reload' });
+        if (!response || !response.ok) throw new Error('HTTP ' + (response ? response.status : 'error'));
+        await cache.put(path, response);
+      } catch (_err) {
+        failed.push(path);
+      }
+    }));
+    pending = failed;
+  }
+}
+
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE).then((cache) => cache.addAll(SHELL)).catch(() => {})
-  );
+  event.waitUntil(precacheShell().catch(() => {}));
   self.skipWaiting();
 });
 

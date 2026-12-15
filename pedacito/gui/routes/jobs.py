@@ -554,18 +554,41 @@ def _update_cancel(q, body=None):
     return 200, {"ok": True, "cancelling": True}
 
 def _restart_argv() -> list[str]:
-    """The same GUI on the same port, project, profile and browser."""
+    """The same GUI on the same port, project, profile and launch surface."""
     args = _RUN_ARGS
     argv = [sys.executable, "-m", "pedacito", "gui", "--port", str(args.port)]
     if not getattr(args, "open_browser", True):
         argv.append("--no-open")
-    if getattr(args, "browser", None):
-        argv += ["--browser", str(args.browser)]
+    if getattr(args, "browser_only", False):
+        argv.append("--browser")
     if getattr(args, "profile", None):
         argv += ["--profile", str(args.profile)]
     if getattr(args, "project", None):
         argv.append(str(args.project))
     return argv
+
+def _restart_preflight(argv: list[str]) -> str:
+    """Check that `argv[0]` is a real executable and the argv is well-formed
+    before tearing down the running GUI. Returns an error detail or ""."""
+    import shutil
+    if not argv:
+        return "empty restart command"
+    exe = str(argv[0] or "")
+    if not exe:
+        return "empty restart executable"
+    for part in argv:
+        if "\x00" in str(part):
+            return "restart arguments contain a NUL byte"
+    candidate = exe if (os.path.isabs(exe) or os.path.sep in exe) else shutil.which(exe)
+    if not candidate:
+        return f"executable not found: {exe}"
+    if not os.path.exists(candidate):
+        return f"executable not found: {candidate}"
+    if os.path.isdir(candidate):
+        return f"executable is a directory: {candidate}"
+    if not os.access(candidate, os.X_OK):
+        return f"executable is not executable: {candidate}"
+    return ""
 
 def _close_for_restart() -> None:
     """Tear down MCP/LSP subprocesses and close the listening HTTP socket
@@ -588,10 +611,10 @@ def _restart_process(argv: list[str], ready=None, outcome=None) -> dict:
     semantics (the call returns and the old interpreter keeps running), so
     spawn the replacement and hard-exit; POSIX replaces the process in place.
 
-    On Windows the spawn can fail (missing interpreter, blocked exec). In that
-    case report it through `outcome` and return without shutting the current
-    server down, so the old GUI keeps serving. `ready` is set once the spawn
-    has succeeded or failed, letting the route answer with the real result."""
+    On Windows the replacement is spawned BEFORE closing the old socket; a
+    preflight or Popen failure reports through `outcome` and leaves the old
+    GUI serving. On POSIX the executable/argv are validated before closing
+    the socket and an actual execv failure is reported in `outcome`."""
     result = outcome if outcome is not None else {}
     with STATE.lock:
         busy = STATE.job is not None and STATE.job.active
@@ -603,7 +626,14 @@ def _restart_process(argv: list[str], ready=None, outcome=None) -> dict:
         return result
     time.sleep(0.5)          # let the HTTP answer reach the page first
     if os.name == "nt":
-        _close_for_restart()
+        problem = _restart_preflight(argv)
+        if problem:
+            result.update(ok=False,
+                          detail="Could not start the restarted Pedacito: "
+                                 + problem)
+            if ready is not None:
+                ready.set()
+            return result
         try:
             subprocess.Popen(argv)
         except OSError as exc:
@@ -614,10 +644,18 @@ def _restart_process(argv: list[str], ready=None, outcome=None) -> dict:
                 ready.set()
             return result
         result.update(ok=True, detail="")
+        _close_for_restart()
         if ready is not None:
             ready.set()
             time.sleep(0.2)      # let the route's answer flush first
         os._exit(0)
+        return result
+    problem = _restart_preflight(argv)
+    if problem:
+        result.update(ok=False,
+                      detail="Could not restart Pedacito: " + problem)
+        if ready is not None:
+            ready.set()
         return result
     if ready is not None:
         ready.set()
@@ -635,9 +673,8 @@ def _restart_process(argv: list[str], ready=None, outcome=None) -> dict:
 def _update_restart(q, body=None):
     """After a successful upgrade, re-exec this GUI on the SAME port so the
     open page reconnects to the new version. Only offered when the run's
-    exit code was 0. On Windows the replacement is spawned before this route
-    answers, so a Popen failure returns its detail and leaves the old GUI
-    running."""
+    exit code was 0. Executable/argv preflight failures and Windows Popen
+    failures return the detail while the old GUI keeps serving."""
     with STATE.lock:
         ok = bool(STATE.update_run.get("ok"))
         busy = STATE.job is not None and STATE.job.active
@@ -648,6 +685,9 @@ def _update_restart(q, body=None):
         return 409, {"ok": False,
                      "detail": "No successful upgrade to restart into."}
     argv = _restart_argv()
+    problem = _restart_preflight(argv)
+    if problem:
+        return 500, {"ok": False, "detail": "Could not restart Pedacito: " + problem}
     if os.name == "nt":
         ready = threading.Event()
         outcome: dict = {}

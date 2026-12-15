@@ -85,6 +85,12 @@ PAIRING_RATE_CAPACITY = 5
 PAIRING_RATE_WINDOW_S = 300.0
 API_RATE_CAPACITY = 120
 API_RATE_WINDOW_S = 60.0
+# Static shell assets and Service-Worker precache fetches are public and
+# bursty (one paired PWA load fetches ~55 modules/CSS plus the whole SHELL
+# precache list). They get a separate, much wider bucket so they never drain
+# the 120/min API budget (R9-NEW-01).
+STATIC_RATE_CAPACITY = 1200
+STATIC_RATE_WINDOW_S = 60.0
 
 # Unambiguous pairing alphabet: no 0/O, 1/I/L.
 _PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -312,6 +318,13 @@ class RemoteTokenStore:
                 self._revoked.pop(token_id, None)
         return True
 
+    def csrf_for(self, token: str) -> str:
+        """The CSRF value bound to a valid token (empty when malformed)."""
+        parsed = self._parse(token)
+        if parsed is None or not self.validate(token):
+            return ""
+        return self._csrf_for(parsed[0])
+
     def validate_csrf(self, token: str, csrf: str | None) -> bool:
         if not self.validate(token):
             return False
@@ -437,6 +450,8 @@ class RemoteManager:
             PAIRING_RATE_CAPACITY, PAIRING_RATE_CAPACITY / PAIRING_RATE_WINDOW_S)
         self.api_limiter = RateLimiter(
             API_RATE_CAPACITY, API_RATE_CAPACITY / API_RATE_WINDOW_S)
+        self.static_limiter = RateLimiter(
+            STATIC_RATE_CAPACITY, STATIC_RATE_CAPACITY / STATIC_RATE_WINDOW_S)
         self.read_only = bool(read_only)
         self.secure = bool(secure)
         self.relay: Any = None            # channels.PermissionRelay, if configured
@@ -491,8 +506,9 @@ class RemoteManager:
             return None
         is_remote_control = path.startswith("/api/remote/")
         if not self._is_api_path(path):
-            # Public static shell: rate-limited only, never requires a token.
-            if not self.api_limiter.allow(ip):
+            # Public static shell + SW precache: own generous bucket, never
+            # charged to (or blocked by) the 120/min API quota.
+            if not self.static_limiter.allow(ip):
                 return 429, {"ok": False, "detail": "rate limit exceeded"}
             return None
         if not self.api_limiter.allow(ip):
@@ -575,8 +591,14 @@ class RemoteManager:
             (409, {"ok": ok, "detail": detail})
 
     def handle_status(self) -> tuple[int, dict]:
-        return 200, {"ok": True, "read_only": self.read_only,
-                     "paired_devices": 1}
+        token = getattr(self._local, "token", "") or ""
+        payload = {"ok": True, "read_only": self.read_only,
+                   "paired_devices": 1, "authenticated": bool(token)}
+        if token:
+            csrf = self.token_store.csrf_for(token)
+            if csrf:
+                payload["csrf"] = csrf
+        return 200, payload
 
 
 # -----------------------------------------------------------------------------

@@ -160,7 +160,7 @@ _SERVER: LocalHTTPServer | None = None
 # The args `run()` was started with, so the post-upgrade Restart button can
 # re-exec the same GUI (same port, project and profile) in place.
 _RUN_ARGS = SimpleNamespace(port=0, open_browser=True, project=None,
-                            profile=None)
+                            profile=None, browser_only=False)
 
 
 # --- helpers ------------------------------------------------------------------
@@ -1063,7 +1063,8 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
     srv = create_server(port)
     _RUN_ARGS = SimpleNamespace(port=srv.server_address[1],
                                 open_browser=open_browser,
-                                project=project, profile=profile)
+                                project=project, profile=profile,
+                                browser_only=browser_only)
     url = f"http://127.0.0.1:{srv.server_address[1]}/"
     print(f"pedacito gui running at {url}  (Ctrl-C to stop)", file=sys.stderr)
     originals = install_tee()
