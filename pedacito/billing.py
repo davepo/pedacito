@@ -1311,6 +1311,7 @@ class BillingLedger:
     def reserve(self, quote: Quote) -> str:
         """Atomically reserve ``quote.upper_bound_usd`` across processes before sending."""
         res_id = f"res_{uuid.uuid4().hex[:16]}"
+        refusal: tuple[str, str] | None = None
         with self._locked_state(mutate=True) as state:
             is_strict = (
                 str(state.get("budget_mode")) == BUDGET_MODE_STRICT
@@ -1319,6 +1320,7 @@ class BillingLedger:
             cap = float(state.get("max_cost_usd") or 0.0)
 
             def _record_refusal(reason_code: str, msg: str) -> None:
+                nonlocal refusal
                 state["entries"].append({
                     "entry_id": f"ent_{uuid.uuid4().hex[:16]}",
                     "root_task_id": quote.root_task_id or state["root_task_id"],
@@ -1346,7 +1348,7 @@ class BillingLedger:
                     "reasoning_tokens": 0,
                     "timestamp": time.time(),
                 })
-                raise StrictBudgetRefusal(msg, reason_code=reason_code)
+                refusal = (str(reason_code), str(msg))
 
             if is_strict:
                 if state.get("poisoned"):
@@ -1355,7 +1357,7 @@ class BillingLedger:
                         "poisoned",
                         f"Strict cost cap poisoned ({reason}); refusing to dispatch.",
                     )
-                if quote.billing_mode == BILLING_METERED_API:
+                elif quote.billing_mode == BILLING_METERED_API:
                     if quote.price_status == PRICE_STATUS_UNKNOWN or quote.input_per_mtok is None or quote.output_per_mtok is None:
                         _record_refusal(
                             "unknown_pricing",
@@ -1364,37 +1366,42 @@ class BillingLedger:
                             "worst-case bound cannot be reserved. Set explicit "
                             "price_* fields for this model or switch to advisory mode.",
                         )
-                    if quote.max_output_tokens <= 0 or quote.upper_bound_usd is None:
+                    elif quote.max_output_tokens <= 0 or quote.upper_bound_usd is None:
                         _record_refusal(
                             "unbounded_output",
                             "Strict cost cap: output token bound is unknown or "
                             "non-positive, so worst-case cost cannot be reserved.",
                         )
-                    totals = self._compute_totals(state)
-                    if totals["total_committed_usd"] + quote.upper_bound_usd > cap + 1e-12:
-                        _record_refusal(
-                            "cap_exceeded",
-                            f"Strict cost cap: reserving this call "
-                            f"(~${quote.upper_bound_usd:.6f}) would exceed the "
-                            f"${cap:.4f} cap (${totals['total_committed_usd']:.4f} "
-                            "already spent, reserved, or retained).",
-                        )
+                    else:
+                        totals = self._compute_totals(state)
+                        if totals["total_committed_usd"] + quote.upper_bound_usd > cap + 1e-12:
+                            _record_refusal(
+                                "cap_exceeded",
+                                f"Strict cost cap: reserving this call "
+                                f"(~${quote.upper_bound_usd:.6f}) would exceed the "
+                                f"${cap:.4f} cap (${totals['total_committed_usd']:.4f} "
+                                "already spent, reserved, or retained).",
+                            )
 
-            bound = float(quote.upper_bound_usd or 0.0) if quote.billing_mode == BILLING_METERED_API else 0.0
-            state["active_reservations"][res_id] = {
-                "reservation_id": res_id,
-                "attempt_id": quote.attempt_id,
-                "request_id": quote.request_id,
-                "root_task_id": quote.root_task_id or state["root_task_id"],
-                "child_id": quote.child_id,
-                "pid": os.getpid(),
-                "upper_bound_usd": round(bound, 9),
-                "state": "reserved",
-                "reserved_at": time.time(),
-                "dispatched_at": None,
-                "quote": quote.to_dict(),
-            }
-            return res_id
+            if refusal is None:
+                bound = float(quote.upper_bound_usd or 0.0) if quote.billing_mode == BILLING_METERED_API else 0.0
+                state["active_reservations"][res_id] = {
+                    "reservation_id": res_id,
+                    "attempt_id": quote.attempt_id,
+                    "request_id": quote.request_id,
+                    "root_task_id": quote.root_task_id or state["root_task_id"],
+                    "child_id": quote.child_id,
+                    "pid": os.getpid(),
+                    "upper_bound_usd": round(bound, 9),
+                    "state": "reserved",
+                    "reserved_at": time.time(),
+                    "dispatched_at": None,
+                    "quote": quote.to_dict(),
+                }
+                return res_id
+        # Raise only AFTER the locked state has been atomically persisted.
+        assert refusal is not None
+        raise StrictBudgetRefusal(refusal[1], reason_code=refusal[0])
 
     def mark_dispatched(self, reservation_id: str) -> None:
         """Persist that request bytes are leaving the process."""
@@ -1563,6 +1570,7 @@ class BillingLedger:
         finish_reason: str = "",
     ) -> dict[str, Any]:
         """Settle a completed attempt, enforcing strict fail-closed on missing usage."""
+        pending_refusal: tuple[str, str] | None = None
         with self._locked_state(mutate=True) as state:
             is_strict = (
                 str(state.get("budget_mode")) == BUDGET_MODE_STRICT
@@ -1573,106 +1581,110 @@ class BillingLedger:
                 if is_strict:
                     state["poisoned"] = True
                     state["poison_reason"] = f"unknown reservation token {reservation_id}"
-                    raise StrictBudgetRefusal(
+                    pending_refusal = (
+                        "poisoned",
                         "Strict cost cap: cannot settle unknown reservation token.",
-                        reason_code="poisoned",
                     )
-                return {}
+                else:
+                    return {}
+            else:
+                q = res.get("quote") or {}
+                bound = max(0.0, float(res.get("upper_bound_usd") or 0.0))
 
-            q = res.get("quote") or {}
-            bound = max(0.0, float(res.get("upper_bound_usd") or 0.0))
-
-            if (
-                is_strict
-                and cost.billing_mode == BILLING_METERED_API
-                and (not cost.usage_reported or cost.actual_usd is None)
-            ):
-                # Retain worst-case bound and poison strict ledger so no
-                # further call runs on estimates.
-                entry = {
-                    "entry_id": f"ent_{uuid.uuid4().hex[:16]}",
-                    "reservation_id": str(reservation_id),
-                    "root_task_id": res.get("root_task_id") or state["root_task_id"],
-                    "child_id": str(res.get("child_id") or ""),
-                    "attempt_id": str(res.get("attempt_id") or ""),
-                    "request_id": str(res.get("request_id") or ""),
-                    "site": str(site or "call"),
-                    "model": str(q.get("model") or ""),
-                    "endpoint": str(q.get("endpoint") or ""),
-                    "provider": str(q.get("provider") or ""),
-                    "billing_mode": cost.billing_mode,
-                    "status": "ambiguous_retained",
-                    "reason": "missing_usage_strict",
-                    "reserved_usd": bound,
-                    "actual_usd": None,
-                    "retained_liability_usd": bound,
-                    "estimated_usd": cost.estimated_usd,
-                    "usage_reported": False,
-                    "price_status": cost.price_status,
-                    "rate_source": str(q.get("rate_source") or ""),
-                    "prompt_tokens": cost.prompt_tokens,
-                    "completion_tokens": cost.completion_tokens,
-                    "cached_tokens": cost.cached_tokens,
-                    "cache_write_tokens": cost.cache_write_tokens,
-                    "reasoning_tokens": cost.reasoning_tokens,
-                    "finish_reason": str(finish_reason or ""),
-                    "timestamp": time.time(),
-                }
-                state["entries"].append(entry)
-                state["poisoned"] = True
-                state["poison_reason"] = "provider reported no usage under strict cap"
-                raise StrictBudgetRefusal(
-                    "Strict cost cap: the provider reported no usage, so actual "
-                    "cost is unknown; retaining upper-bound liability and "
-                    "refusing further dispatches.",
-                    reason_code="unknown_usage",
-                )
-
-            kwh, elec_usd = (
-                estimate_local_electricity(seconds)
-                if cost.billing_mode == BILLING_LOCAL_GPU
-                else (0.0, 0.0)
-            )
-            entry = {
-                "entry_id": f"ent_{uuid.uuid4().hex[:16]}",
-                "reservation_id": str(reservation_id),
-                "root_task_id": res.get("root_task_id") or state["root_task_id"],
-                "child_id": str(res.get("child_id") or ""),
-                "attempt_id": str(res.get("attempt_id") or ""),
-                "request_id": str(res.get("request_id") or ""),
-                "site": str(site or "call"),
-                "model": str(q.get("model") or ""),
-                "endpoint": str(q.get("endpoint") or ""),
-                "provider": str(q.get("provider") or ""),
-                "billing_mode": cost.billing_mode,
-                "status": "settled",
-                "reserved_usd": bound,
-                "actual_usd": cost.actual_usd,
-                "retained_liability_usd": 0.0,
-                "estimated_usd": cost.estimated_usd,
-                "usage_reported": cost.usage_reported,
-                "is_estimated": cost.is_estimated,
-                "price_status": cost.price_status,
-                "rate_source": str(q.get("rate_source") or ""),
-                "currency": str(q.get("currency") or "USD"),
-                "rate_version": str(q.get("rate_version") or RATE_VERSION),
-                "context_tier": str(q.get("context_tier") or "standard"),
-                "prompt_tokens": cost.prompt_tokens,
-                "completion_tokens": cost.completion_tokens,
-                "fresh_input_tokens": cost.fresh_input_tokens,
-                "cached_tokens": cost.cached_tokens,
-                "cache_write_tokens": cost.cache_write_tokens,
-                "reasoning_tokens": cost.reasoning_tokens,
-                "provider_tool_usd": cost.provider_tool_usd,
-                "local_gpu_seconds": round(float(seconds or 0.0), 3) if cost.billing_mode == BILLING_LOCAL_GPU else 0.0,
-                "electricity_kwh_est": kwh,
-                "electricity_usd_est": elec_usd,
-                "flat_rate_quota_units": (cost.prompt_tokens + cost.completion_tokens) if cost.billing_mode == BILLING_FLAT_RATE_QUOTA else 0,
-                "finish_reason": str(finish_reason or ""),
-                "timestamp": time.time(),
-            }
-            state["entries"].append(entry)
-            return entry
+                if (
+                    is_strict
+                    and cost.billing_mode == BILLING_METERED_API
+                    and (not cost.usage_reported or cost.actual_usd is None)
+                ):
+                    # Retain worst-case bound and poison strict ledger so no
+                    # further call runs on estimates.
+                    entry = {
+                        "entry_id": f"ent_{uuid.uuid4().hex[:16]}",
+                        "reservation_id": str(reservation_id),
+                        "root_task_id": res.get("root_task_id") or state["root_task_id"],
+                        "child_id": str(res.get("child_id") or ""),
+                        "attempt_id": str(res.get("attempt_id") or ""),
+                        "request_id": str(res.get("request_id") or ""),
+                        "site": str(site or "call"),
+                        "model": str(q.get("model") or ""),
+                        "endpoint": str(q.get("endpoint") or ""),
+                        "provider": str(q.get("provider") or ""),
+                        "billing_mode": cost.billing_mode,
+                        "status": "ambiguous_retained",
+                        "reason": "missing_usage_strict",
+                        "reserved_usd": bound,
+                        "actual_usd": None,
+                        "retained_liability_usd": bound,
+                        "estimated_usd": cost.estimated_usd,
+                        "usage_reported": False,
+                        "price_status": cost.price_status,
+                        "rate_source": str(q.get("rate_source") or ""),
+                        "prompt_tokens": cost.prompt_tokens,
+                        "completion_tokens": cost.completion_tokens,
+                        "cached_tokens": cost.cached_tokens,
+                        "cache_write_tokens": cost.cache_write_tokens,
+                        "reasoning_tokens": cost.reasoning_tokens,
+                        "finish_reason": str(finish_reason or ""),
+                        "timestamp": time.time(),
+                    }
+                    state["entries"].append(entry)
+                    state["poisoned"] = True
+                    state["poison_reason"] = "provider reported no usage under strict cap"
+                    pending_refusal = (
+                        "unknown_usage",
+                        "Strict cost cap: the provider reported no usage, so actual "
+                        "cost is unknown; retaining upper-bound liability and "
+                        "refusing further dispatches.",
+                    )
+                else:
+                    kwh, elec_usd = (
+                        estimate_local_electricity(seconds)
+                        if cost.billing_mode == BILLING_LOCAL_GPU
+                        else (0.0, 0.0)
+                    )
+                    entry = {
+                        "entry_id": f"ent_{uuid.uuid4().hex[:16]}",
+                        "reservation_id": str(reservation_id),
+                        "root_task_id": res.get("root_task_id") or state["root_task_id"],
+                        "child_id": str(res.get("child_id") or ""),
+                        "attempt_id": str(res.get("attempt_id") or ""),
+                        "request_id": str(res.get("request_id") or ""),
+                        "site": str(site or "call"),
+                        "model": str(q.get("model") or ""),
+                        "endpoint": str(q.get("endpoint") or ""),
+                        "provider": str(q.get("provider") or ""),
+                        "billing_mode": cost.billing_mode,
+                        "status": "settled",
+                        "reserved_usd": bound,
+                        "actual_usd": cost.actual_usd,
+                        "retained_liability_usd": 0.0,
+                        "estimated_usd": cost.estimated_usd,
+                        "usage_reported": cost.usage_reported,
+                        "is_estimated": cost.is_estimated,
+                        "price_status": cost.price_status,
+                        "rate_source": str(q.get("rate_source") or ""),
+                        "currency": str(q.get("currency") or "USD"),
+                        "rate_version": str(q.get("rate_version") or RATE_VERSION),
+                        "context_tier": str(q.get("context_tier") or "standard"),
+                        "prompt_tokens": cost.prompt_tokens,
+                        "completion_tokens": cost.completion_tokens,
+                        "fresh_input_tokens": cost.fresh_input_tokens,
+                        "cached_tokens": cost.cached_tokens,
+                        "cache_write_tokens": cost.cache_write_tokens,
+                        "reasoning_tokens": cost.reasoning_tokens,
+                        "provider_tool_usd": cost.provider_tool_usd,
+                        "local_gpu_seconds": round(float(seconds or 0.0), 3) if cost.billing_mode == BILLING_LOCAL_GPU else 0.0,
+                        "electricity_kwh_est": kwh,
+                        "electricity_usd_est": elec_usd,
+                        "flat_rate_quota_units": (cost.prompt_tokens + cost.completion_tokens) if cost.billing_mode == BILLING_FLAT_RATE_QUOTA else 0,
+                        "finish_reason": str(finish_reason or ""),
+                        "timestamp": time.time(),
+                    }
+                    state["entries"].append(entry)
+                    return entry
+        # Raise only AFTER the locked state has been atomically persisted.
+        assert pending_refusal is not None
+        raise StrictBudgetRefusal(pending_refusal[1], reason_code=pending_refusal[0])
 
     def snapshot(self) -> dict[str, Any]:
         """Return a JSON-safe live summary reloaded from disk under lock."""
