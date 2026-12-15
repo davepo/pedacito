@@ -1556,13 +1556,14 @@ class State:
         self.pending_permission: dict | None = None
         self._perm_slots: dict[tuple[str, str], dict] = {}
         self._perm_seq = 0
-        # "Allow for Run" grants, cleared when a new job claims the slot.
+        # "Allow for Run" grants, cleared at run end and pause/resume boundaries.
         self.run_allow: set[tuple[str, str]] = set()
-        # "Always Allow" for categories without a config knob (sensitive
-        # file paths): remembered for the life of this GUI process.
+        # "Allow for Session" / "Always Allow" grants for this GUI session;
+        # expired automatically whenever managed or project policy changes.
         self.session_allow: set[tuple[str, str]] = set()
         # Loopback ports approved for `CAT_LOCAL_SERVICE` commands this session.
         self.local_service_ports: set[int] = set()
+        self._policy_fingerprint: str | None = None
 
         self.steer_queue: queue.Queue[str] = queue.Queue()
         self._qid = 0
@@ -1765,6 +1766,7 @@ class State:
             self.session_allow.clear()
             self.run_allow.clear()
             self.local_service_ports.clear()
+            self._policy_fingerprint = None
             self.threads = {r["id"]: r for r in records}
             if records:
                 self._attach_thread(records[0])
@@ -3069,6 +3071,7 @@ class State:
             self.updated_at = time.time()
             if job.kind in RUN_KINDS:
                 self.phase = "done"    # the panel keeps the finished run's feed
+                self.run_allow.clear()
             if job.kind == "new" and job.project_root:
                 self.new_project_root = job.project_root
             if self.rate_limit and job.terminal_status == "blocked":
@@ -4042,16 +4045,64 @@ class State:
             self.plan_issues = []
 
 
+    def clear_run_grants(self) -> None:
+        """W074: clear run-scoped (`allow_run`) grants at run end / pause / resume."""
+        with self.lock:
+            self.run_allow.clear()
+
+    def clear_session_grants(self) -> None:
+        """W074: expire all run- and session-scoped grants when policy changes."""
+        with self.lock:
+            self.run_allow.clear()
+            self.session_allow.clear()
+            self.local_service_ports.clear()
+
+    def revalidate_policy_grants(self, cfg=None, root=None) -> bool:
+        """W074: recompute policy fingerprint and expire session grants on change.
+
+        Returns True when the policy fingerprint changed and grants were cleared.
+        """
+        from .. import policy as policy_mod
+        with self.lock:
+            eff_cfg = cfg if cfg is not None else self.cfg
+            eff_root = root if root is not None else self.root
+        if eff_cfg is None:
+            try:
+                eff_cfg = self.global_config()
+            except Exception:
+                eff_cfg = None
+        fp = policy_mod.policy_fingerprint(eff_cfg, eff_root)
+        changed = False
+        with self.lock:
+            if self._policy_fingerprint is None:
+                self._policy_fingerprint = fp
+            elif fp != self._policy_fingerprint:
+                self._policy_fingerprint = fp
+                self.run_allow.clear()
+                self.session_allow.clear()
+                self.local_service_ports.clear()
+                changed = True
+        return changed
+
     def request_permission(self, info: dict) -> tuple[bool, str]:
         """The broker hook (installed into `pedacito.security`). Blocks the
         calling worker thread until the user answers the GUI modal.
 
-        Order of checks: the "Allow for Run" cache, then the live request to
-        the browser (timeout `PERMISSION_TIMEOUT`, interruptible by Stop).
+        Order of checks: policy revalidation, "Allow for Run"/"Allow for
+        Session" cache, then the live request to the browser (timeout
+        `PERMISSION_TIMEOUT`, interruptible by Stop).
         Returns `(allowed, message for the model)`."""
         category = str(info.get("category") or "")
-        key = str(info.get("key") or info.get("detail") or "")
+        raw_key = str(info.get("key") or info.get("detail") or "")
         setting_key = str(info.get("setting_key") or "")
+        project_root = str(info.get("project_root") or "")
+        if category == security.CAT_MODE_ESCALATION:
+            with self.lock:
+                fallback_root = str(self.root or "")
+            key = security._broker_key(security.mode_escalation_scope_key(
+                raw_key, setting_key, project_root or fallback_root))
+        else:
+            key = raw_key
         # GUI-05: raise the silent 4,000-char diff clip so the modal's
         # expandable line-numbered toggle has the full diff to show.
         diff_preview = str(info.get("diff_preview") or "")[:40_000]
@@ -4068,6 +4119,26 @@ class State:
             if isinstance(p, int) and not isinstance(p, bool)
             and 1 <= int(p) <= 65535
         )
+        # W074: revalidate policy & expire session grants before checking cache.
+        self.revalidate_policy_grants(root=project_root or None)
+        with self.lock:
+            eff_cfg = self.cfg
+            eff_root = project_root or self.root
+        if eff_cfg is None:
+            try:
+                eff_cfg = self.global_config()
+            except Exception:
+                eff_cfg = None
+        try:
+            from .. import policy as policy_mod
+            if policy_mod.policy_active(eff_cfg, eff_root):
+                pol = policy_mod.PolicyEngine(eff_cfg, root=eff_root)
+                if pol.approval_policy == "never" or pol.schema_errors:
+                    self.bus.publish("status")
+                    return False, security.DENIED_MESSAGE
+        except Exception:
+            return False, security.DENIED_MESSAGE
+
         with self.lock:
             if category == security.CAT_EXTERNAL_WRITE:
                 check_target = target_path or key
@@ -4086,9 +4157,12 @@ class State:
                         self._record_local_service_ports(service_ports)
                         return True, ""
             else:
-                if (category, key) in self.run_allow \
-                        or (category, key) in self.session_allow:
-                    return True, ""
+                if ((category, key) in self.run_allow
+                        or (category, key) in self.session_allow):
+                    cap = security._CATEGORY_CAPABILITY.get(category)
+                    if cap is None or not _taint_quarantined(
+                            cap, target_path or raw_key or key):
+                        return True, ""
                 if category == security.CAT_EXTERNAL_READ and _external_read_covered(
                         self.run_allow, self.session_allow, key):
                     return True, ""

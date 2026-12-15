@@ -629,6 +629,8 @@ class DaemonServer:
             event_bus=bus,
             interactive=approval != "never",
             timeout_s=relay_timeout,
+            cfg=cfg,
+            root=root_path,
         )
         # The policy engine is bound AFTER any worktree re-root below: it must
         # resolve paths against the session's FINAL `ctx.root`, never the
@@ -666,6 +668,9 @@ class DaemonServer:
         ctx.policy = policy_mod.PolicyEngine(
             cfg, root=ctx.root, event_bus=bus,
             budget_ledger=ctx.budget_ledger)
+        if ctx.permission_broker is not None:
+            ctx.permission_broker._root = ctx.root
+            ctx.permission_broker.revalidate_policy(cfg, ctx.root)
         with self._lock:
             self._sessions[ctx.session_id] = ws
         bus.emit("session_created", root=str(ctx.root),
@@ -1695,18 +1700,53 @@ class DaemonServer:
             pass
 
     def _clear_run_grants(self, ws: WorkspaceSession) -> None:
-        """W074: revalidate permissions after a long pause (never raises).
+        """W074: clear run-scoped grants at run end and pause/resume boundaries.
 
         Clears run-scoped (`allow_run`) grants and run-scoped external-write
-        grants so an admin-revoked permission is never revived from a stale
-        grant when the paused call resumes."""
+        grants so an admin-revoked permission or expired run grant is never
+        revived for the next run or after a pause."""
         broker = getattr(ws.ctx, "permission_broker", None)
         clear = getattr(broker, "clear_run_grants", None)
         if callable(clear):
             try:
                 clear()
             except Exception as exc:
-                logger.debug("Could not clear run grants after pause: %s", exc)
+                logger.debug("Could not clear run grants: %s", exc)
+
+    def _revalidate_session_policy_and_grants(self, ws: WorkspaceSession) -> None:
+        """W074: reload managed/project policy and expire session grants on change."""
+        from . import policy as policy_mod
+        ctx = ws.ctx
+        pol = getattr(ctx, "policy", None)
+        changed = False
+        if pol is not None and hasattr(pol, "revalidate"):
+            try:
+                changed = bool(pol.revalidate())
+            except Exception as exc:
+                logger.debug("Policy revalidation failed: %s", exc)
+        elif getattr(ctx, "cfg", None) is not None:
+            try:
+                ctx.policy = policy_mod.PolicyEngine(
+                    ctx.cfg, root=ctx.root,
+                    event_bus=getattr(ctx, "event_bus", None),
+                    budget_ledger=getattr(ctx, "budget_ledger", None))
+            except Exception as exc:
+                logger.debug("Policy creation failed: %s", exc)
+        broker = getattr(ctx, "permission_broker", None)
+        if broker is not None:
+            reval = getattr(broker, "revalidate_policy", None)
+            if callable(reval):
+                try:
+                    reval(getattr(ctx, "cfg", None), getattr(ctx, "root", None))
+                except Exception as exc:
+                    logger.debug("Broker policy revalidation failed: %s", exc)
+            if changed:
+                clear_sess = getattr(broker, "clear_session_grants", None)
+                if callable(clear_sess):
+                    try:
+                        clear_sess("policy_changed")
+                    except Exception as exc:
+                        logger.debug("Could not expire session grants: %s", exc)
 
     def _wait_rate_limit_resume(self, ws: WorkspaceSession, ctx: Any) -> bool:
         """W041: park the worker in-place until the cooldown watcher wakes it.
@@ -1806,6 +1846,8 @@ class DaemonServer:
                     ws.state = "idle"
                 ws.progress = {"phase": "cancelled", "step": 0, "max_steps": 0}
                 return False
+            self._clear_run_grants(ws)
+            self._revalidate_session_policy_and_grants(ws)
             with self._lock:
                 ws.state = "running"
             return True
@@ -1845,6 +1887,7 @@ class DaemonServer:
             except (AttributeError, TypeError, ValueError) as exc:
                 logger.debug("Could not install rate-limit pause hook: %s", exc)
                 pass
+            self._revalidate_session_policy_and_grants(ws)
             with use_session(ctx):
                 if self._runner is not None:
                     try:
@@ -1907,6 +1950,7 @@ class DaemonServer:
             if ws.background and not ctx.cancel_event.is_set():
                 self._notify(ws, "failed", ws.error)
         finally:
+            self._clear_run_grants(ws)
             ws.last_activity = time.time()
             try:
                 cfg.__dict__.pop("_steer", None)

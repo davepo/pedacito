@@ -314,6 +314,7 @@ class AcpServer:
                     ctx.cfg.execution_mode = mode
             except Exception:
                 pass
+        from . import policy as policy_mod
         with self._lock:
             self._sessions[sid] = {
                 "id": sid,
@@ -324,6 +325,8 @@ class AcpServer:
                 "session_ctx": ctx,
                 "cfg": ctx.cfg,
                 "policy": ctx.policy,
+                "policy_fingerprint": policy_mod.policy_fingerprint(
+                    ctx.cfg, root),
                 "permission_broker": ctx.permission_broker,
                 "event_bus": ctx.event_bus,
             }
@@ -771,12 +774,77 @@ class AcpServer:
         except (ValueError, TypeError) as exc:
             raise AcpError(-32602, f"invalid image block: {exc}") from exc
 
+    def _clear_grants(self, session: dict | None = None, *,
+                      include_session: bool = False) -> None:
+        """W074: clear run-scoped (or session-scoped on policy narrowing) grants."""
+        srv = self.server
+        mu = getattr(srv, "_mu", None)
+        if mu is not None:
+            with mu:
+                if hasattr(srv, "_run_allowed"):
+                    srv._run_allowed.clear()
+                if include_session:
+                    if hasattr(srv, "_allowed"):
+                        srv._allowed.clear()
+                    if hasattr(srv, "_local_service_ports"):
+                        srv._local_service_ports.clear()
+        if session is not None:
+            ctx = session.get("ctx") or session.get("session_ctx")
+            broker = getattr(ctx, "permission_broker", None) if ctx else None
+            if broker is not None:
+                fn = getattr(
+                    broker,
+                    "clear_session_grants" if include_session
+                    else "clear_run_grants",
+                    None,
+                )
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+
+    def _revalidate_session_policy_and_grants(self, session: dict | None) -> None:
+        """W074: reload managed/project policy and expire session grants on change."""
+        if session is None:
+            return
+        from . import policy as policy_mod
+        ctx = session.get("ctx") or session.get("session_ctx")
+        cfg = session.get("cfg") or (getattr(ctx, "cfg", None) if ctx else None)
+        root = session.get("root") or (getattr(ctx, "root", None) if ctx else None)
+        pol = (getattr(ctx, "policy", None) if ctx else None) or session.get("policy")
+        changed = False
+        if pol is not None and hasattr(pol, "revalidate"):
+            try:
+                changed = bool(pol.revalidate())
+            except Exception:
+                pass
+        elif cfg is not None:
+            try:
+                pol = policy_mod.PolicyEngine(
+                    cfg, root=root,
+                    event_bus=getattr(ctx, "event_bus", None) if ctx else None,
+                    budget_ledger=getattr(ctx, "budget_ledger", None) if ctx else None)
+                if ctx is not None:
+                    ctx.policy = pol
+                session["policy"] = pol
+            except Exception:
+                pol = None
+        new_fp = policy_mod.policy_fingerprint(cfg, root)
+        prev_fp = session.get("policy_fingerprint")
+        if prev_fp is not None and new_fp != prev_fp:
+            changed = True
+        session["policy_fingerprint"] = new_fp
+        if changed:
+            self._clear_grants(session, include_session=True)
+
     # ------------------------------------------------------------------ #
     # prompt lifecycle
     # ------------------------------------------------------------------ #
     def _prompt(self, req_id: Any, params: dict) -> None:
         """Start a prompt on a watcher thread; the response is sent later."""
         session = self._session(params)
+        self._revalidate_session_policy_and_grants(session)
         root = session["root"]
         text, images = self._build_prompt(root, params.get("prompt"))
         if not text.strip():
@@ -867,6 +935,8 @@ class AcpServer:
             pass
 
     def _finish_prompt(self, prompt: _Prompt) -> None:
+        self._clear_grants(
+            self._sessions.get(prompt.session_id), include_session=False)
         with self._lock:
             self._prompts.pop(prompt.rpc_id, None)
             was_active = self._active is prompt
@@ -984,6 +1054,11 @@ class AcpServer:
             if prompt is not None:
                 prompt.frame = frame
                 prompt.event.set()
+        elif kind in ("rate_limit", "rate_limit_pause"):
+            sid = self._active_session_id()
+            self._clear_grants(
+                self._sessions.get(sid) if sid else None,
+                include_session=False)
 
     def _stream_chunk(self, frame: dict) -> None:
         with self._lock:
@@ -1096,6 +1171,7 @@ class AcpServer:
                     budget_ledger=ctx.budget_ledger)
                 ctx.policy = rebuilt
                 session["policy"] = rebuilt
+                self._revalidate_session_policy_and_grants(session)
             except Exception:
                 pass
         permission_mode = str(getattr(cfg, "permission_mode", "ask") or "ask")

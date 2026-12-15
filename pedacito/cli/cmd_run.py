@@ -292,6 +292,11 @@ def _ask_verify_command(args, cfg) -> str:
         _install_ask_signal_handlers(_root(args))
     except Exception:
         pass
+    if (not getattr(args, "json", False)
+            and not getattr(args, "jsonl", False)
+            and not getattr(args, "rpc", False)):
+        _install_redacting_stdout(cfg)
+    _revalidate_cli_policy_and_grants(cfg)
     return str(getattr(cfg, "auto_verify", "") or "").strip()
 
 
@@ -755,14 +760,18 @@ def _cmd_auto(args, cfg, client, idx, root: Path, *,
             cp = ""
         mirror.task_done(str(task_title or ""), cp)
 
-    code = loop.run_loop(root, cfg, client, idx, plan_path,
-                         apply=args.apply, verify=verify, repair_rounds=repair,
-                         max_tasks=max_tasks, max_minutes=max_minutes,
-                         stop_on_fail=not args.keep_going,
-                         auto_install=auto_install, goal=spec_text,
-                         strict=bool(getattr(args, "strict", False)),
-                         verify_final=verify_final, validate_plan=False,
-                         on_task=_on_task_done if mirror is not None else None)
+    try:
+        code = loop.run_loop(root, cfg, client, idx, plan_path,
+                             apply=args.apply, verify=verify, repair_rounds=repair,
+                             max_tasks=max_tasks, max_minutes=max_minutes,
+                             stop_on_fail=not args.keep_going,
+                             auto_install=auto_install, goal=spec_text,
+                             strict=bool(getattr(args, "strict", False)),
+                             verify_final=verify_final, validate_plan=False,
+                             on_task=_on_task_done if mirror is not None else None)
+    finally:
+        _flush_redacting_stdout()
+        _clear_cli_grants(cfg, clear_session=False)
 
     # Post-run verification: exercise the project once (--verify and/or a smoke
     # run of main.py) and feed a failure back for repair. With --verify-final
@@ -855,6 +864,9 @@ def _cmd_goal(args, cfg, client, idx, root: Path, *, mirror=None) -> int:
     except Exception as exc:  # SandboxRefused and other fail-closed errors
         print(f"goal error: {exc}", file=sys.stderr)
         return 2
+    finally:
+        _flush_redacting_stdout()
+        _clear_cli_grants(cfg, clear_session=False)
     if mirror is not None:
         # One assistant turn closes the transcript and links the last
         # ratchet checkpoint so /rewind can restore its files (BUG-5107).
@@ -1138,38 +1150,42 @@ def _cmd_explain(args, client, agent, images: list[dict] | None = None) -> int:
             print("\n" + banner, file=sys.stderr)
         return answer
 
-    if question:
-        print(ask(question))
-    elif not sys.stdin.isatty():
-        piped = sys.stdin.read().strip()
-        if not piped:
-            print('Usage: pedacito explain PROJECT -q "your question"',
-                  file=sys.stderr)
-            return 2
-        print(ask(piped))
-    else:
-        print("Ask about this project's code. Type /quit to leave.",
-              file=sys.stderr)
-        while True:
-            try:
-                line = input("\nexplain> ").strip()
-            except (EOFError, KeyboardInterrupt):
-                print(file=sys.stderr)
-                break
-            if not line:
-                continue
-            if line.lower() in {"/quit", "/exit", "quit", "exit"}:
-                break
-            if line.lower() in {"/help", "help", "?"}:
-                print("  Ask anything about this project's code: how a "
-                      "function works,\n  what a file does, or how data or "
-                      "control flows between parts.\n  Examples: \"how does the "
-                      "sync client retry?\", \"what does src/app.py do?\",\n"
-                      "  \"trace the flow from request to response\".",
+    try:
+        if question:
+            print(ask(question))
+        elif not sys.stdin.isatty():
+            piped = sys.stdin.read().strip()
+            if not piped:
+                print('Usage: pedacito explain PROJECT -q "your question"',
                       file=sys.stderr)
-                continue
-            print()
-            print(ask(line))
+                return 2
+            print(ask(piped))
+        else:
+            print("Ask about this project's code. Type /quit to leave.",
+                  file=sys.stderr)
+            while True:
+                try:
+                    line = input("\nexplain> ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    print(file=sys.stderr)
+                    break
+                if not line:
+                    continue
+                if line.lower() in {"/quit", "/exit", "quit", "exit"}:
+                    break
+                if line.lower() in {"/help", "help", "?"}:
+                    print("  Ask anything about this project's code: how a "
+                          "function works,\n  what a file does, or how data or "
+                          "control flows between parts.\n  Examples: \"how does the "
+                          "sync client retry?\", \"what does src/app.py do?\",\n"
+                          "  \"trace the flow from request to response\".",
+                          file=sys.stderr)
+                    continue
+                print()
+                print(ask(line))
+    finally:
+        _flush_redacting_stdout()
+        _clear_cli_grants(getattr(agent, "cfg", None), clear_session=False)
 
     print("\n" + _usage_line(client), file=sys.stderr)
     return 0

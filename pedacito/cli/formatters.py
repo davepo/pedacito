@@ -8,6 +8,15 @@ from .common import *  # noqa: F401, F403
 globals().update({key: value for key, value in vars(_common).items()
                   if not (key.startswith("__") and key.endswith("__"))})
 
+def _ask_reply_for_stdout(reply: str, applied: bool, cfg=None) -> str:
+    """Drop edit-protocol output after application, retaining redacted prose."""
+    text = str(reply or "")
+    out = text.split("--- FILE:", 1)[0].rstrip() if applied else text
+    if not out:
+        return out
+    return _scrub_cli_stdout(out, cfg)
+
+
 def _usage_line(client) -> str:
     """The closing `[N calls ...]` line: tokens, cache hit, cost."""
     s = client.stats
@@ -71,6 +80,8 @@ def _print_telemetry_ribbon(args, locals_ref: dict) -> None:
                    or "stderr").strip().lower()
         if mode == "off":
             return
+        if mode == "stdout":
+            _flush_redacting_stdout()
         stream = sys.stdout if mode == "stdout" else sys.stderr
         print(_telemetry_ribbon(client), file=stream)
     except Exception:
@@ -200,6 +211,6 @@ def _print_codemod_result(result, recipe: str, *, applied: bool,
 
 
 
-__all__ = ['_usage_line', '_ascii_bar', '_telemetry_ribbon', '_print_telemetry_ribbon', '_ask_json_report', '_red_verdict_note', '_codemod_fail', '_print_codemod_result']
+__all__ = ['_ask_reply_for_stdout', '_usage_line', '_ascii_bar', '_telemetry_ribbon', '_print_telemetry_ribbon', '_ask_json_report', '_red_verdict_note', '_codemod_fail', '_print_codemod_result']
 
 _common.forward_handlers(globals(), __all__)

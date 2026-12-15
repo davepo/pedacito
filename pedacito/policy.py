@@ -17,14 +17,17 @@ hundreds of existing tool/loop tests are untouched.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
+import json
 import posixpath
 import re
+import threading
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import proc, session_ctx
+from . import proc, security, session_ctx
 
 PERMISSION_MODES = ("plan", "ask", "accept-edits", "workspace-write", "danger")
 APPROVAL_POLICIES = ("ask", "never", "auto-safe", "auto-classified")
@@ -132,16 +135,76 @@ def policy_file_exists(root: Path | str, cfg: Any = None) -> bool:
         return False
 
 
+def _policy_file_stamp(path: Path) -> tuple[Any, ...]:
+    """Return `(kind, path, mtime_ns, size, sha256)` for a policy file.
+
+    Detects mtime, size, content hash, symlink replacement, and read/stat
+    errors so `PolicyEngine` revalidates accurately and fails closed.
+    """
+    p_str = str(path)
+    try:
+        if path.is_symlink() or security.is_junction_or_reparse(path):
+            return ("symlink", p_str)
+    except OSError as exc:
+        return ("error", p_str, type(exc).__name__, str(exc))
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return ("missing", p_str)
+    except OSError as exc:
+        return ("error", p_str, type(exc).__name__, str(exc))
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return ("missing", p_str)
+    except OSError as exc:
+        return ("error", p_str, type(exc).__name__, str(exc))
+    mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
+    return ("file", p_str, int(mtime_ns), int(st.st_size),
+            hashlib.sha256(raw).hexdigest())
+
+
+def _canonical_doc_hash(doc: dict[str, Any] | None) -> str:
+    try:
+        encoded = json.dumps(doc or {}, sort_keys=True, default=str).encode("utf-8")
+    except Exception:
+        encoded = repr(doc).encode("utf-8", errors="replace")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _managed_policy_stamp_and_doc() -> tuple[tuple[Any, ...], dict[str, Any]]:
+    try:
+        from . import team_policy
+        mpath = team_policy.managed_policy_path()
+        stamp = _policy_file_stamp(mpath)
+        doc = team_policy.load_managed_policy()
+    except Exception as exc:
+        return (("error", "managed_policy", type(exc).__name__, str(exc)),
+                {"_schema_error": f"managed policy could not be loaded: {exc}"})
+    if not isinstance(doc, dict):
+        doc = {"_schema_error": "managed policy root must be a table"}
+    if stamp[0] in ("error", "symlink") and "_schema_error" not in doc and not doc:
+        doc = {"_schema_error": f"cannot read managed policy: {stamp[2] if len(stamp) > 2 else stamp[0]}"}
+    return stamp, doc
+
+
 def load_policy_file(root: Path | str, cfg: Any = None) -> dict[str, Any]:
     """The parsed `.pedacito/policy.toml`, or `{}`.
 
-    Returns `{}` when the file does not exist, cannot be parsed, or -- the
-    security-critical case -- is NOT trusted (`config.is_trusted`). An
-    untrusted policy file can therefore never widen permissions; it is
-    silently ignored (the caller may still consult `cfg.permission_mode`).
+    Returns `{}` when the file does not exist or is NOT trusted
+    (`config.is_trusted`). A trusted policy file that cannot be read or
+    parsed fails CLOSED via `_schema_error`.
     """
     path = policy_path(root, cfg)
-    if not path.is_file():
+    try:
+        is_sym = path.is_symlink() or security.is_junction_or_reparse(path)
+        exists = is_sym or path.exists()
+    except OSError as exc:
+        return {"_schema_error": f"cannot inspect {path.name}: {exc}"}
+    if not exists:
+        return {}
+    if is_sym:
+        # Symlinked project policy is never trusted.
         return {}
     try:
         from . import config as config_mod
@@ -151,8 +214,8 @@ def load_policy_file(root: Path | str, cfg: Any = None) -> dict[str, Any]:
         return {}
     try:
         raw = path.read_bytes()
-    except OSError:
-        return {}
+    except OSError as exc:
+        return {"_schema_error": f"cannot read {path.name}: {exc}"}
     # A UTF-16 file (the PowerShell `Out-File -Encoding Unicode` default) is
     # refused cleanly rather than trusted; a UTF-8 BOM (PowerShell
     # `Out-File -Encoding UTF8` / `Set-Content -Encoding utf8`) is stripped so
@@ -211,10 +274,12 @@ def policy_active(cfg: Any, root: Path | str | None = None) -> bool:
         return True
     try:
         from .team_policy import managed_policy_path
-        if managed_policy_path().is_file():
+        mp = managed_policy_path()
+        if (mp.is_symlink() or security.is_junction_or_reparse(mp)
+                or mp.exists()):
             return True
     except (OSError, ValueError):
-        pass
+        return True
     if root is not None:
         try:
             from . import config as config_mod
@@ -232,11 +297,62 @@ def engine_for(cfg: Any, root: Path | str | None = None):
         return None
     attached = getattr(cfg, "policy", None)
     if attached is not None and hasattr(attached, "evaluate"):
+        if hasattr(attached, "revalidate"):
+            attached.revalidate()
         return attached
     sess = session_ctx.current_session()
     if sess is not None and getattr(sess, "policy", None) is not None:
+        if hasattr(sess.policy, "revalidate"):
+            sess.policy.revalidate()
         return sess.policy
     return PolicyEngine(cfg, root=root)
+
+
+def policy_fingerprint(cfg: Any, root: Path | str | None = None) -> str:
+    """Stable fingerprint of the active managed policy, trusted project policy,
+    and effective mode/approval/sandbox settings.
+
+    Used by GUI/TUI/CLI/daemon/ACP grant caches to expire session-scoped grants
+    immediately whenever policy narrows or changes.
+    """
+    try:
+        root_path = Path(root) if root is not None else None
+        m_stamp, m_doc = _managed_policy_stamp_and_doc()
+        p_stamp: tuple[Any, ...] = ("none",)
+        p_doc: dict[str, Any] = {}
+        trusted = False
+        if root_path is not None:
+            p_path = policy_path(root_path, cfg)
+            p_stamp = _policy_file_stamp(p_path)
+            try:
+                from . import config as config_mod
+                trusted = bool(config_mod.is_trusted(p_path))
+            except Exception:
+                trusted = False
+            p_doc = load_policy_file(root_path, cfg)
+        cfg_mode, cfg_approval = _effective(root_path, cfg)
+        cfg_sandbox = (
+            bool(getattr(cfg, "sandbox", True)),
+            str(getattr(cfg, "sandbox_mode", "workspace-write")
+                or "workspace-write").strip().lower(),
+        )
+        engine_doc = getattr(getattr(cfg, "policy", None), "policy_doc", None)
+        if not isinstance(engine_doc, dict):
+            engine_doc = None
+        payload = (
+            m_stamp,
+            _canonical_doc_hash(m_doc),
+            p_stamp,
+            trusted,
+            _canonical_doc_hash(p_doc),
+            _canonical_doc_hash(engine_doc) if engine_doc is not None else "",
+            cfg_mode,
+            cfg_approval,
+            cfg_sandbox,
+        )
+        return hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()
+    except Exception as exc:
+        return f"error:{type(exc).__name__}:{exc}"
 
 
 def enforce(cfg: Any, capability: str, target: str, *,
@@ -777,16 +893,86 @@ class PolicyEngine:
         self.allowed_tools: tuple[str, ...] = ()
         self.denied_tools: tuple[str, ...] = ()
         self.max_cost_usd: float = 0.0
+        self._forced_mode = str(_forced_mode or "").strip().lower()
+        forced_approval = str(_forced_approval or "").strip().lower()
+        self._forced_approval = (forced_approval
+                                 if forced_approval in APPROVAL_POLICIES else "")
+        self._explicit_policy_doc = policy_doc is not None
+        self._explicit_policy_raw = (dict(policy_doc)
+                                     if isinstance(policy_doc, dict) else {})
+        self._had_trusted_project_policy = False
+        self._reload_lock = threading.RLock()
+        self._last_state_key: Any = None
+        self.fingerprint = ""
+        self.policy_doc: dict[str, Any] = {}
+        self.managed_policy_doc: dict[str, Any] = {}
+        self.schema_errors: list[str] = []
+        self.managed_schema_errors: list[str] = []
+        self.mode = "ask"
+        self.approval_policy = "ask"
+        self.sandbox_mode = "workspace-write"
+        self._reload_locked()
 
-        if policy_doc is None and self.root is not None:
-            policy_doc = load_policy_file(self.root, cfg)
-        self.policy_doc = policy_doc if isinstance(policy_doc, dict) else {}
-        try:
-            from .team_policy import load_managed_policy
-            managed_policy_doc = load_managed_policy()
-        except Exception:
-            managed_policy_doc = {
-                "_schema_error": "managed policy could not be loaded"}
+    def _reload_locked(self) -> bool:
+        """Reload managed policy and trusted project policy, recomputing
+        effective mode/approval/sandbox. Returns True when policy state changed."""
+        parent_fp = ""
+        if self.parent_policy is not None:
+            if hasattr(self.parent_policy, "revalidate"):
+                self.parent_policy.revalidate()
+            parent_fp = str(getattr(self.parent_policy, "fingerprint", "") or "")
+
+        managed_stamp, managed_policy_doc = _managed_policy_stamp_and_doc()
+
+        if self._explicit_policy_doc:
+            loaded_policy = self._explicit_policy_raw
+            proj_stamp: tuple[Any, ...] = (
+                "explicit", _canonical_doc_hash(loaded_policy))
+        elif self.root is not None:
+            p_path = policy_path(self.root, self.cfg)
+            disk_stamp = _policy_file_stamp(p_path)
+            trusted = False
+            try:
+                from . import config as config_mod
+                trusted = bool(config_mod.is_trusted(p_path))
+            except Exception:
+                trusted = False
+            loaded_policy = load_policy_file(self.root, self.cfg)
+            if loaded_policy and "_schema_error" not in loaded_policy:
+                self._had_trusted_project_policy = True
+            elif (self._had_trusted_project_policy
+                  and disk_stamp[0] in ("error", "symlink")):
+                why = disk_stamp[2] if len(disk_stamp) > 2 else disk_stamp[0]
+                loaded_policy = {
+                    "_schema_error": f"cannot read trusted {p_path.name}: {why}"
+                }
+            proj_stamp = (disk_stamp, trusted)
+        else:
+            loaded_policy = {}
+            proj_stamp = ("none",)
+
+        cfg_mode, cfg_approval = _effective(self.root, self.cfg)
+        cfg_sandbox = (
+            bool(getattr(self.cfg, "sandbox", True)),
+            str(getattr(self.cfg, "sandbox_mode", "workspace-write")
+                or "workspace-write").strip().lower(),
+        )
+        state_key = (
+            managed_stamp,
+            _canonical_doc_hash(managed_policy_doc),
+            proj_stamp,
+            _canonical_doc_hash(loaded_policy),
+            cfg_mode,
+            cfg_approval,
+            cfg_sandbox,
+            self._forced_mode,
+            self._forced_approval,
+            parent_fp,
+        )
+        if state_key == self._last_state_key:
+            return False
+
+        self.policy_doc = loaded_policy if isinstance(loaded_policy, dict) else {}
         self.managed_policy_doc = (managed_policy_doc
                                    if isinstance(managed_policy_doc, dict)
                                    else {})
@@ -799,7 +985,6 @@ class PolicyEngine:
             for error in self.managed_schema_errors)
         self.schema_errors = all_schema_errors
 
-        cfg_mode, cfg_approval = _effective(root, cfg)
         doc = self.policy_doc.get("policy")
         doc = doc if isinstance(doc, dict) else {}
         doc_mode = str(doc.get("permission_mode") or "").strip().lower()
@@ -828,36 +1013,56 @@ class PolicyEngine:
         # MEDIUM 7: the stricter of cfg and policy.toml wins; a trusted policy
         # or managed team policy can only ever narrow, never loosen, what the
         # config chose. Managed policy is always included in this intersection.
-        if _forced_mode:
-            mode = _forced_mode
+        if self._forced_mode:
+            mode = self._forced_mode
         elif doc_mode:
             mode = _stricter_mode(cfg_mode, doc_mode)
         else:
             mode = cfg_mode
         if managed_mode:
             mode = _stricter_mode(mode, managed_mode)
-        forced_approval = str(_forced_approval or "").strip().lower()
-        if forced_approval not in APPROVAL_POLICIES:
-            forced_approval = ""
-        if forced_approval:
+        if self.parent_policy is not None:
+            mode = _stricter_mode(mode, self.parent_policy.mode)
+
+        if self._forced_approval:
             approval = _stricter_approval(
                 _stricter_approval(cfg_approval, doc_approval)
                 if doc_approval else cfg_approval,
-                forced_approval)
+                self._forced_approval)
         elif doc_approval:
             approval = _stricter_approval(cfg_approval, doc_approval)
         else:
             approval = cfg_approval
         if managed_approval:
             approval = _stricter_approval(approval, managed_approval)
+        if self.parent_policy is not None:
+            approval = _stricter_approval(
+                approval, self.parent_policy.approval_policy)
         self.mode = mode
         self.approval_policy = approval
 
         # `sandbox_mode` is orthogonal to `permission_mode`/`approval_policy`.
         # It inherits `sandbox = false` as "off", and a trusted policy.toml or
         # managed team policy can only NARROW it (read-only is strictest).
-        self.sandbox_mode = _narrowed_sandbox_mode(
-            cfg, self.policy_doc, self.managed_policy_doc)
+        sandbox_mode = _narrowed_sandbox_mode(
+            self.cfg, self.policy_doc, self.managed_policy_doc)
+        if self.parent_policy is not None:
+            sandbox_mode = narrow_sandbox_mode(
+                sandbox_mode, self.parent_policy.sandbox_mode)
+        self.sandbox_mode = sandbox_mode
+
+        self._last_state_key = state_key
+        self.fingerprint = hashlib.sha256(
+            repr(state_key).encode("utf-8")).hexdigest()
+        return True
+
+    def revalidate(self) -> bool:
+        """Revalidate managed & trusted project policies from disk.
+
+        Returns True when the effective policy fingerprint changed.
+        """
+        with self._reload_lock:
+            return self._reload_locked()
 
     # -- public API ----------------------------------------------------------
     def evaluate(self, req: PolicyRequest | str | None = None,
@@ -866,6 +1071,7 @@ class PolicyEngine:
         capability string, `(capability, target)` positionally, or keyword
         form (`capability=..., target=.../path=...`), for callers such as
         `security.check_sensitive_write`."""
+        self.revalidate()
         request = self._coerce_request(req, args, kwargs)
         decision = self._evaluate_self(request)
         managed = self._evaluate_managed(request)
@@ -894,6 +1100,7 @@ class PolicyEngine:
         managed team policy, taint quarantine and read-only sandbox ceiling
         also allow it.
         """
+        self.revalidate()
         source = str(from_route or "").strip().lower()
         target = str(to_route or "").strip().lower()
         preview = str(prompt_preview or "").strip()
@@ -1003,6 +1210,7 @@ class PolicyEngine:
         parent's effective value, tool allowlists are intersected, denylists
         are unioned, and a cost cap is only ever lowered.
         """
+        self.revalidate()
         mode = self.mode
         if permission_mode:
             mode = narrow_permission_mode(mode, permission_mode)
@@ -1047,10 +1255,11 @@ class PolicyEngine:
         ``_schema_error`` fail-closed state) on top of the parent
         intersection, instead of being silently discarded (BUG-R2-07).
         """
-        self.policy_doc = doc if isinstance(doc, dict) else {}
-        self.schema_errors = list(_validate_policy_doc(self.policy_doc))
-        self.schema_errors.extend(
-            "managed policy: " + error for error in self.managed_schema_errors)
+        with self._reload_lock:
+            self._explicit_policy_doc = True
+            self._explicit_policy_raw = dict(doc) if isinstance(doc, dict) else {}
+            self._last_state_key = None
+            self._reload_locked()
         return self
 
     def _managed_table(self, name: str) -> dict:

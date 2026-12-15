@@ -62,6 +62,23 @@ _PARKED_RATE_LIMITS: dict[str, dict] = {}
 _PARKED_RATE_LIMITS_LOCK = threading.RLock()
 
 
+def _clear_state_run_grants(state) -> None:
+    """W074: clear run-scoped grants at run end and pause/resume boundaries."""
+    if state is None:
+        return
+    clear_grants = getattr(state, "clear_run_grants", None)
+    if callable(clear_grants):
+        try:
+            clear_grants()
+        except Exception:
+            pass
+    else:
+        with state.lock:
+            run_allow = getattr(state, "run_allow", None)
+            if isinstance(run_allow, set):
+                run_allow.clear()
+
+
 def cancel_parked_rate_limit(session_id: str) -> None:
     """Drop a parked prompt and clear its visible rate-limit countdown.
 
@@ -80,6 +97,7 @@ def cancel_parked_rate_limit(session_id: str) -> None:
         except Exception:
             state = None
     if state is not None:
+        _clear_state_run_grants(state)
         clear = getattr(state, "clear_rate_limit", None)
         if callable(clear):
             try:
@@ -495,6 +513,7 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             except RateLimitPausedError as e:
                 err = str(e)
                 job.terminal_status = "blocked"
+                _clear_state_run_grants(target_state)
                 reset_at = e.reset_at or time.time() + e.retry_after_s
                 fields = {
                     "provider": e.provider,
@@ -582,6 +601,7 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             if _owns_state(target_state, job):
                 _uninterruptible(_merge_client_usage, STATE.client, job.client)
                 _uninterruptible(STATE.end_job, job, err)
+            _uninterruptible(_clear_state_run_grants, target_state)
             # WP-9105 5C: clear the rate-limit countdown on any non-parked
             # settle (resume / complete / cancel). A blocked run keeps it so
             # the card stays visible for a manual re-run or an auto-resume
@@ -1041,6 +1061,12 @@ def _escalation_blocked(cfg, root, opts: dict, to_route: str) -> str:
     if previous != "ask" or to_route not in ("task", "auto"):
         return ""
     from .. import policy as policy_mod
+    reval = getattr(STATE, "revalidate_policy_grants", None)
+    if callable(reval):
+        try:
+            reval(cfg, root)
+        except Exception:
+            pass
     try:
         engine = policy_mod.PolicyEngine(cfg, root=root)
         decision = engine.evaluate_escalation(
@@ -1626,6 +1652,13 @@ class _Feed:
         elif kind == "rate_limit_resume":
             # WP-9105 5C: the in-place cooldown finished and the call resumed;
             # clear the card immediately (not only when the whole job ends).
+            _clear_state_run_grants(STATE)
+            reval = getattr(STATE, "revalidate_policy_grants", None)
+            if callable(reval):
+                try:
+                    reval()
+                except Exception:
+                    pass
             clear = getattr(STATE, "clear_rate_limit", None)
             if callable(clear):
                 try:
@@ -1638,6 +1671,7 @@ class _Feed:
             # /api/state & /api/snapshot carry the same card a reload would
             # rebuild, and forward the typed event to the page for the live
             # tick. `phase == "waiting"` events arrive once per 0.25s slice.
+            _clear_state_run_grants(STATE)
             fields = {
                 "provider": str(f.get("provider") or ""),
                 "reset_at": float(f.get("reset_at") or 0.0),

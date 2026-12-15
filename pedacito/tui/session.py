@@ -364,9 +364,13 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._watch_thread: threading.Thread | None = None
         self._git_cache: tuple[float, dict] = (0.0, {})
         self._session_allows: set[str] = set()
+        self._run_allows: set[str] = set()
         self._external_write_allows: set[str] = set()
+        self._run_external_write_allows: set[str] = set()
         self._local_service_allows: set[str] = set()
+        self._run_local_service_allows: set[str] = set()
         self._local_service_ports: set[int] = set()
+        self._policy_fingerprint: str | None = None
         # Ctrl+K fuzzy session switcher: each session's unsent prompt, cursor
         # and transcript scroll, keyed by session id, plus the overlay state.
         self._active_session_id = TUI_DEFAULT_SESSION_ID
@@ -969,9 +973,12 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 f"{remaining:.0f}s; press Esc/Ctrl+C to cancel{reset_txt}]")
             if phase != "waiting":
                 self.activity.append(self._stream_status)
+                self.clear_run_grants()
             self._dirty = True
             return
         elif kind == "rate_limit_resume":
+            self.clear_run_grants()
+            self.revalidate_policy_grants()
             self._stream_status = "[rate limit reset; resuming]"
             self.activity.append(self._stream_status)
             self._dirty = True
@@ -1277,11 +1284,55 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             and 1 <= p <= 65535
         ))
 
+    def clear_run_grants(self) -> None:
+        """W074: clear run-scoped grants at run end and pause/resume boundaries."""
+        self._run_allows.clear()
+        self._run_external_write_allows.clear()
+        self._run_local_service_allows.clear()
+        ctx = getattr(self, "_run_ctx", None)
+        broker = getattr(ctx, "permission_broker", None) if ctx is not None else None
+        clear = getattr(broker, "clear_run_grants", None)
+        if callable(clear):
+            try:
+                clear()
+            except Exception:
+                pass
+
+    def clear_session_grants(self) -> None:
+        """W074: expire all run- and session-scoped grants when policy changes."""
+        self.clear_run_grants()
+        self._session_allows.clear()
+        self._external_write_allows.clear()
+        self._local_service_allows.clear()
+        self._local_service_ports.clear()
+
+    def revalidate_policy_grants(self) -> bool:
+        """W074: recompute policy fingerprint and expire session grants on change."""
+        from .. import policy as policy_mod
+        fp = policy_mod.policy_fingerprint(self.cfg, self.root)
+        changed = False
+        if self._policy_fingerprint is None:
+            self._policy_fingerprint = fp
+        elif fp != self._policy_fingerprint:
+            self._policy_fingerprint = fp
+            self.clear_session_grants()
+            changed = True
+        ctx = getattr(self, "_run_ctx", None)
+        pol = getattr(ctx, "policy", None) if ctx is not None else None
+        if pol is not None and hasattr(pol, "revalidate"):
+            try:
+                if pol.revalidate():
+                    self.clear_session_grants()
+                    changed = True
+            except Exception:
+                pass
+        return changed
+
     def active_external_write_roots(self) -> tuple[Path, ...]:
         """Session-granted external write folders (non-broad, non-denylisted)
         for dynamic sandbox bind-mounts."""
         out: dict[str, Path] = {}
-        for k in list(self._external_write_allows):
+        for k in list(self._external_write_allows | self._run_external_write_allows):
             text = str(k or "").strip()
             if not text:
                 continue
@@ -1314,10 +1365,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         label = security.CATEGORY_LABELS.get(category, category)
         detail = (str(info.get("detail") or "")
                   or str(info.get("action_summary") or "")).strip()
-        key = str(info.get("key") or category)
+        raw_key = str(info.get("key") or category)
+        setting_key = str(info.get("setting_key") or "")
+        project_root_arg = str(info.get("project_root") or "") or str(self.root)
+        if category == security.CAT_MODE_ESCALATION:
+            key = security._broker_key(security.mode_escalation_scope_key(
+                raw_key, setting_key, project_root_arg))
+        else:
+            key = raw_key
         target_path = str(info.get("target_path") or "")
         diff_preview = str(info.get("diff_preview") or "")
-        setting_key = str(info.get("setting_key") or "")
         always_allow_blocked = bool(info.get("always_allow_blocked"))
         always_allow_block_reason = str(
             info.get("always_allow_block_reason") or "")
@@ -1330,6 +1387,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             if isinstance(p, int) and not isinstance(p, bool)
             and 1 <= int(p) <= 65535
         )
+        # W074: revalidate policy & expire session grants before checking cache.
+        self.revalidate_policy_grants()
+        try:
+            from .. import policy as policy_mod
+            if policy_mod.policy_active(self.cfg, self.root):
+                pol = policy_mod.PolicyEngine(self.cfg, root=self.root)
+                if pol.approval_policy == "never" or pol.schema_errors:
+                    return False, security.DENIED_MESSAGE
+        except Exception:
+            return False, security.DENIED_MESSAGE
         if category == security.CAT_EXTERNAL_WRITE:
             tainted = False
             try:
@@ -1341,7 +1408,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             if not tainted and not always_allow_blocked:
                 check_target = target_path or key
                 if any(security._external_write_grant_matches(check_target, gk)
-                       for gk in self._external_write_allows):
+                       for gk in (self._external_write_allows
+                                  | self._run_external_write_allows)):
                     return True, f"Allowed for this session ({label})."
         elif category == security.CAT_LOCAL_SERVICE:
             tainted = False
@@ -1350,10 +1418,14 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 tainted, _ = taint.quarantine_gate("local_service", key)
             except Exception:
                 tainted = False
-            if not tainted and key in self._local_service_allows:
+            if not tainted and (key in self._local_service_allows
+                                or key in self._run_local_service_allows):
                 self._local_service_ports.update(service_ports)
                 return True, f"Allowed for this session ({label})."
-        elif key in self._session_allows or f"{category}:*" in self._session_allows:
+        elif (key in self._session_allows
+              or key in self._run_allows
+              or f"{category}:*" in self._session_allows
+              or f"{category}:*" in self._run_allows):
             # A cached mutating session allow (or the `f"{category}:*"` wildcard)
             # is refused while the turn is taint-quarantined: a prior shell/test
             # allow must never silently auto-approve a later quarantined action
@@ -1542,8 +1614,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             # External-read grants are scoped to the specific resolved
             # directory key -- never a `external_read:*` wildcard that would
             # cover every out-of-tree path (and an overly broad key is never
-            # widened to a prefix here).
-            if category != security.CAT_EXTERNAL_READ:
+            # widened to a prefix here). Mode-escalation grants are already
+            # scoped by escalation capability + root, so never wildcard across
+            # unrelated capabilities (write vs screenshots/browser).
+            if category not in (security.CAT_EXTERNAL_READ,
+                                security.CAT_MODE_ESCALATION):
                 self._session_allows.add(f"{category}:*")
             self._append("permission: allowed for this session", "receipt")
             self._dirty = True
@@ -1554,7 +1629,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             # standalone-configurable from then on (GUI parity), plus a session
             # allow so this run never re-asks.
             self._session_allows.add(key)
-            if category != security.CAT_EXTERNAL_READ:
+            if category not in (security.CAT_EXTERNAL_READ,
+                                security.CAT_MODE_ESCALATION):
                 self._session_allows.add(f"{category}:*")
             self._apply_always_allow(category, key, setting_key)
             self._append("permission: always allowed", "receipt")
@@ -1877,6 +1953,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._reset_tool_dedupe()
         self._perm_cancel.clear()
         self._cancel_notice_emitted = False
+        self.revalidate_policy_grants()
         self._install_run_runtime()
         self._start_watcher()
         self._install_stream_capture()
@@ -1912,6 +1989,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     pass
                 holder["telemetry"] = events_mod.end_run()
                 holder["done"] = True
+                self.clear_run_grants()
 
         thread = threading.Thread(target=runner, name="pdc-tui-task",
                                   daemon=True)
@@ -1969,6 +2047,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         time + a hint to the activity pane (the same list the ``rate_limit``
         event handler already writes from the worker), never raises."""
         try:
+            self.clear_run_grants()
+            self.revalidate_policy_grants()
             provider = str(getattr(exc, "provider", "") or "provider")
             try:
                 reset_at = float(getattr(exc, "reset_at", 0.0) or 0.0)
@@ -2094,6 +2174,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # WP-9107: a cancelled run must not leave `_perm_cancel` set, or the
         # next Ask -> Task/Auto/Goal escalation silently auto-denies.
         self._perm_cancel.clear()
+        self.clear_run_grants()
         self._reset_client_cancel_state()
         self._cancel_started_at = 0.0
         self._worker_cancel_events: dict[int, threading.Event] = {}
