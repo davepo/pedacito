@@ -22,8 +22,8 @@ import { md } from './views/markdown.js';
 import { CommandPalette, closePalette, openPalette } from './views/palette.js';
 import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
-import { applyThemePayloadHelper, applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal, showThemeConflictDialog } from './views/themes.js';
-import { askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
+import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal, showThemeConflictDialog } from './views/themes.js';
+import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
 import { LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, toggleComposer, useForceStopReady } from './views/workspace.js';
 
 // ------------------------------------------------------------------ helpers ---
@@ -676,75 +676,6 @@ PDC.setMemory = (mem) => { if (mem) { S.memory = mem; emit(); } };
 PDC.getMemory = () => S.memory;
 
 // ----------------------------------------------------------- ANSI terminal ----
-function Term(el) {
-  this.el = el; this.lines = []; this.cur = null; this.style = ''; this.fresh = false;
-  this.max = 4000; this.raf = 0; this.follow = true; this.frag = null; this.newLine();
-}
-Term.prototype.newLine = function () {
-  if (!this.el) return;
-  const div = h('div', { class: 'tl' });
-  if (this.frag) this.frag.appendChild(div);
-  else this.el.appendChild(div);
-  this.cur = div;
-  this.lines.push(div);
-  if (this.lines.length > this.max) { const old = this.lines.shift(); old.remove(); }
-};
-Term.prototype.span = function (text) {
-  if (!text || !this.el) return;
-  if (!this.cur) this.newLine();
-  if (!this.cur) return;
-  if (this.fresh) { clear(this.cur); this.fresh = false; }
-  if (this.style) this.cur.appendChild(h('span', { class: this.style, text: text }));
-  else this.cur.appendChild(document.createTextNode(text));
-};
-Term.prototype.sgr = function (codes) {
-  let cls = [];
-  if (!codes.length) codes = [0];
-  codes.forEach((c) => {
-    c = Number(c);
-    if (c === 0) cls = [];
-    else if (c === 1) cls.push('b');
-    else if (c === 2) cls.push('dim');
-    else if (c >= 30 && c <= 37) cls.push('c' + c);
-    else if (c >= 90 && c <= 97) cls.push('c' + (c - 60));
-  });
-  this.style = cls.join(' ');
-};
-Term.prototype.write = function (text) {
-  if (!this.el || !text) return;
-  this.frag = document.createDocumentFragment();
-  try {
-    if (!this.cur) this.newLine();
-    const re = /\x1b\[([0-9;?]*)([A-Za-z])|\r\n|\n|\r|\x1b[^[]/g;
-    let last = 0, m;
-    while ((m = re.exec(text))) {
-      this.span(text.slice(last, m.index));
-      last = m.index + m[0].length;
-      if (m[2] === 'm') this.sgr(m[1] ? m[1].split(';') : []);
-      else if (m[2] === 'K' || m[2] === 'J') { if (this.cur) clear(this.cur); }
-      else if (m[0] === '\n' || m[0] === '\r\n') { this.newLine(); this.fresh = false; }
-      else if (m[0] === '\r') this.fresh = true;
-    }
-    this.span(text.slice(last));
-  } finally {
-    this.el.appendChild(this.frag);
-    this.frag = null;
-  }
-  this.schedule();
-};
-Term.prototype.schedule = function () {
-  if (this.raf) return;
-  this.raf = requestAnimationFrame(() => {
-    this.raf = 0;
-    if (this.follow && this.el) this.el.scrollTop = this.el.scrollHeight;
-  });
-};
-Term.prototype.reset = function (text) {
-  if (!this.el) return;
-  if (text && text.length > 65536) text = text.slice(-65536);
-  clear(this.el); this.lines = []; this.cur = null; this.style = ''; this.fresh = false; this.newLine();
-  if (text) this.write(text);
-};
 function termFeed(text) {
   RT.termBuf += text;
   if (!RT.term || RT.termQueued) return;
@@ -1891,7 +1822,57 @@ function applyTheme(t, userPick) {
 }
 
 function applyThemePayload(payload, explicitEngine) {
-  applyThemePayloadHelper(payload, explicitEngine, isCssScheme, lsGet, lsSet);
+  if (!payload || !payload.themes) return;
+  paintThemePayload(payload, explicitEngine);
+  applyHighContrast(payload);
+}
+
+function applyHighContrast(payload) {
+  const root = document.documentElement;
+  if (!payload.high_contrast) {
+    root.removeAttribute('data-high-contrast');
+    return;
+  }
+  root.setAttribute('data-high-contrast', 'true');
+  const painted = root.dataset.themeName || '';
+  const tokens = (payload.high_contrast_tokens || {})[painted];
+  if (tokens) applyThemeTokens(tokens, painted);
+}
+
+function paintThemePayload(payload, explicitEngine) {
+  const active = payload.active_theme;
+  const tokens = payload.themes[active];
+  if (!tokens) return;
+  const marker = lsGet('pedacito_theme', '') || '';
+  const attr = document.documentElement.getAttribute('data-theme') || '';
+  if (!explicitEngine) {
+    if (isCssScheme(marker)) {
+      clearThemeTokens();
+      if (marker === 'slate') document.documentElement.removeAttribute('data-theme');
+      else document.documentElement.setAttribute('data-theme', marker);
+      document.documentElement.dataset.themeName = marker;
+      return;
+    }
+    if (!marker && isCssScheme(attr)) {
+      clearThemeTokens();
+      document.documentElement.dataset.themeName = attr;
+      lsSet('pedacito_theme', attr);
+      return;
+    }
+  }
+  if (isCssScheme(active)) {
+    const css = (!explicitEngine && isCssScheme(payload.gui_theme)) ? payload.gui_theme : active;
+    clearThemeTokens();
+    if (css === 'slate') document.documentElement.removeAttribute('data-theme');
+    else document.documentElement.setAttribute('data-theme', css);
+    document.documentElement.dataset.themeName = css;
+    lsSet('pedacito_theme', css);
+  } else {
+    applyThemeTokens(tokens, active);
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.dataset.themeName = active;
+    lsSet('pedacito_theme', active);
+  }
 }
 
 function loadActiveTheme() {

@@ -304,65 +304,9 @@ function showThemeConflictDialog(j, sentRevision, onReload) {
   ], { narrow: true });
 }
 
-function applyHighContrast(payload) {
-  const root = document.documentElement;
-  if (!payload.high_contrast) {
-    root.removeAttribute('data-high-contrast');
-    return;
-  }
-  root.setAttribute('data-high-contrast', 'true');
-  const painted = root.dataset.themeName || '';
-  const tokens = (payload.high_contrast_tokens || {})[painted];
-  if (tokens) applyThemeTokens(tokens, painted);
-}
-
-function paintThemePayload(payload, explicitEngine, isCssScheme, lsGet, lsSet) {
-  const active = payload.active_theme;
-  const tokens = payload.themes[active];
-  if (!tokens) return;
-  const marker = lsGet('pedacito_theme', '') || '';
-  const attr = document.documentElement.getAttribute('data-theme') || '';
-  if (!explicitEngine) {
-    if (isCssScheme(marker)) {
-      clearThemeTokens();
-      if (marker === 'slate') document.documentElement.removeAttribute('data-theme');
-      else document.documentElement.setAttribute('data-theme', marker);
-      document.documentElement.dataset.themeName = marker;
-      return;
-    }
-    if (!marker && isCssScheme(attr)) {
-      clearThemeTokens();
-      document.documentElement.dataset.themeName = attr;
-      lsSet('pedacito_theme', attr);
-      return;
-    }
-  }
-  if (isCssScheme(active)) {
-    const css = (!explicitEngine && isCssScheme(payload.gui_theme)) ? payload.gui_theme : active;
-    clearThemeTokens();
-    if (css === 'slate') document.documentElement.removeAttribute('data-theme');
-    else document.documentElement.setAttribute('data-theme', css);
-    document.documentElement.dataset.themeName = css;
-    lsSet('pedacito_theme', css);
-  } else {
-    applyThemeTokens(tokens, active);
-    document.documentElement.removeAttribute('data-theme');
-    document.documentElement.dataset.themeName = active;
-    lsSet('pedacito_theme', active);
-  }
-}
-
-function applyThemePayloadHelper(payload, explicitEngine, isCssScheme, lsGet, lsSet) {
-  if (!payload || !payload.themes) return;
-  paintThemePayload(payload, explicitEngine, isCssScheme, lsGet, lsSet);
-  applyHighContrast(payload);
-}
-
 export {
   THEME_FIELDS,
   THEME_TOKEN_KEYS,
-  applyHighContrast,
-  applyThemePayloadHelper,
   applyThemeTokens,
   buildThemeManagerUI,
   clearThemeTokens,

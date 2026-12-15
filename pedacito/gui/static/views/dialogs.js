@@ -1025,7 +1025,80 @@ function initRemote() {
 }
 
 
+// ----------------------------------------------------------- ANSI terminal ----
+function Term(el) {
+  this.el = el; this.lines = []; this.cur = null; this.style = ''; this.fresh = false;
+  this.max = 4000; this.raf = 0; this.follow = true; this.frag = null; this.newLine();
+}
+Term.prototype.newLine = function () {
+  if (!this.el) return;
+  const div = h('div', { class: 'tl' });
+  if (this.frag) this.frag.appendChild(div);
+  else this.el.appendChild(div);
+  this.cur = div;
+  this.lines.push(div);
+  if (this.lines.length > this.max) { const old = this.lines.shift(); old.remove(); }
+};
+Term.prototype.span = function (text) {
+  if (!text || !this.el) return;
+  if (!this.cur) this.newLine();
+  if (!this.cur) return;
+  if (this.fresh) { clear(this.cur); this.fresh = false; }
+  if (this.style) this.cur.appendChild(h('span', { class: this.style, text: text }));
+  else this.cur.appendChild(document.createTextNode(text));
+};
+Term.prototype.sgr = function (codes) {
+  let cls = [];
+  if (!codes.length) codes = [0];
+  codes.forEach((c) => {
+    c = Number(c);
+    if (c === 0) cls = [];
+    else if (c === 1) cls.push('b');
+    else if (c === 2) cls.push('dim');
+    else if (c >= 30 && c <= 37) cls.push('c' + c);
+    else if (c >= 90 && c <= 97) cls.push('c' + (c - 60));
+  });
+  this.style = cls.join(' ');
+};
+Term.prototype.write = function (text) {
+  if (!this.el || !text) return;
+  this.frag = document.createDocumentFragment();
+  try {
+    if (!this.cur) this.newLine();
+    const re = /\x1b\[([0-9;?]*)([A-Za-z])|\r\n|\n|\r|\x1b[^[]/g;
+    let last = 0, m;
+    while ((m = re.exec(text))) {
+      this.span(text.slice(last, m.index));
+      last = m.index + m[0].length;
+      if (m[2] === 'm') this.sgr(m[1] ? m[1].split(';') : []);
+      else if (m[2] === 'K' || m[2] === 'J') { if (this.cur) clear(this.cur); }
+      else if (m[0] === '\n' || m[0] === '\r\n') { this.newLine(); this.fresh = false; }
+      else if (m[0] === '\r') this.fresh = true;
+    }
+    this.span(text.slice(last));
+  } finally {
+    this.el.appendChild(this.frag);
+    this.frag = null;
+  }
+  this.schedule();
+};
+Term.prototype.schedule = function () {
+  if (this.raf) return;
+  this.raf = requestAnimationFrame(() => {
+    this.raf = 0;
+    if (this.follow && this.el) this.el.scrollTop = this.el.scrollHeight;
+  });
+};
+Term.prototype.reset = function (text) {
+  if (!this.el) return;
+  if (text && text.length > 65536) text = text.slice(-65536);
+  clear(this.el); this.lines = []; this.cur = null; this.style = ''; this.fresh = false; this.newLine();
+  if (text) this.write(text);
+};
+
+
 export {
+  Term,
   askBtw,
   askSecurityChoice,
   browseDialog,
