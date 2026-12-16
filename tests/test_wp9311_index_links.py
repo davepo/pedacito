@@ -485,3 +485,93 @@ def test_synthetic_1000_plus_file_tree_recall_startup_and_incremental_speed(tmp_
     inc_ms = (time.perf_counter() - t_inc0) * 1000.0
     assert inc_ms < 500.0, f"incremental reindex_file(1050 files) took {inc_ms:.1f} ms"
     assert loaded.find_symbol("use_0_v2")
+
+
+def test_runtime_gather_surfaces_dep_links_only_when_flag_enabled(tmp_path, monkeypatch):
+    from pedacito.agent import Agent
+
+    _write_tree(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/crypto.py": "def digest_payload(data):\n    return len(data)\n",
+        "pkg/auth.py": (
+            "from pkg.crypto import digest_payload\n\n"
+            "def verify_session_token(tok):\n"
+            "    return digest_payload(tok) > 0\n"
+        ),
+        "pkg/api.py": (
+            "from pkg.auth import verify_session_token\n\n"
+            "def handle_request(tok):\n"
+            "    return verify_session_token(tok)\n"
+        ),
+        "tests/test_auth.py": (
+            "from pkg.auth import verify_session_token\n\n"
+            "def test_ok():\n"
+            "    assert verify_session_token('abc')\n"
+        ),
+    })
+
+    class ScriptedReadClient:
+        def __init__(self):
+            self.calls = 0
+            self.stats = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
+            self.step_truncated = False
+            self.stream_truncated = False
+            self.chars_per_token = 3.5
+
+        def estimate_tokens(self, text: str) -> int:
+            return max(1, len(str(text or "")) // 4)
+
+        def chat_json(self, messages, schema, max_tokens, **kw):
+            self.calls += 1
+            if self.calls == 1:
+                return {"action": "read", "file": "pkg/auth.py", "start": 1, "end": 10, "reasoning": "read target"}
+            return {"action": "done", "reasoning": "done"}
+
+    # 1. Flag off -> related_files is NEVER queried and user0 has no Dependency Links block
+    cfg_off = Config()
+    cfg_off.retrieval_dep_links = False
+    cfg_off.log_events = False
+    cfg_off.use_memory = False
+    cfg_off.sources = {}
+    idx_off = index_mod.build([str(tmp_path)], cfg_off, client=None, root=tmp_path, summarise=False, verbose=False)
+    rel_calls_off = 0
+    orig_rel = idx_off.related_files
+
+    def spy_rel_off(*a, **kw):
+        nonlocal rel_calls_off
+        rel_calls_off += 1
+        return orig_rel(*a, **kw)
+
+    monkeypatch.setattr(idx_off, "related_files", spy_rel_off)
+    agent_off = Agent(idx_off, ScriptedReadClient(), cfg_off)
+    agent_off.gather("Inspect pkg/auth.py", verbose=False)
+    assert rel_calls_off == 0
+    assert "Related Files (Dependency Links)" not in agent_off._messages[1]["content"]
+    assert "[related files for pkg/auth.py:" not in agent_off._messages[3]["content"]
+
+    # 2. Flag on -> related_files surfaces callers/deps/tests in user0 and read observation
+    cfg_on = Config()
+    cfg_on.retrieval_dep_links = True
+    cfg_on.log_events = False
+    cfg_on.use_memory = False
+    cfg_on.sources = {}
+    idx_on = index_mod.build([str(tmp_path)], cfg_on, client=None, root=tmp_path, summarise=False, verbose=False)
+    rel_calls_on = 0
+    orig_rel_on = idx_on.related_files
+
+    def spy_rel_on(*a, **kw):
+        nonlocal rel_calls_on
+        rel_calls_on += 1
+        return orig_rel_on(*a, **kw)
+
+    monkeypatch.setattr(idx_on, "related_files", spy_rel_on)
+    agent_on = Agent(idx_on, ScriptedReadClient(), cfg_on)
+    agent_on.gather("Inspect pkg/auth.py", verbose=False)
+    assert rel_calls_on >= 1
+    user0_text = agent_on._messages[1]["content"]
+    assert "Related Files (Dependency Links)" in user0_text
+    assert "tests/test_auth.py" in user0_text
+    assert "pkg/api.py" in user0_text
+    assert "pkg/crypto.py" in user0_text
+    read_obs_text = agent_on._messages[3]["content"]
+    assert "[related files for pkg/auth.py:" in read_obs_text

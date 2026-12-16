@@ -92,6 +92,8 @@ class ContextManager:
         self._cache_input_tokens = 0
         self._cache_hit_tokens = 0
         self._cache_write_tokens = 0
+        self._diagnostic_store = DiagnosticRefStore()
+        self._last_allocation: ContextAllocation | None = None
 
     def prefix_hash(self, messages: list[dict]) -> str:
         """SHA-256 of canonical JSON for the immutable ``messages[0:2]``."""
@@ -116,6 +118,123 @@ class ContextManager:
     def budget_v2_enabled(self) -> bool:
         """Whether ``cfg.context_budget_v2`` is enabled (default False)."""
         return bool(getattr(self.cfg, "context_budget_v2", False))
+
+    def record_diagnostic(
+        self,
+        text: str,
+        *,
+        path: str = "",
+        line_start: int = 0,
+        line_end: int = 0,
+        content_sha: str = "",
+        workspace_revision: Any = None,
+    ) -> dict[str, Any]:
+        """Compress and record a diagnostic reference into the v2 store."""
+        if not self.budget_v2_enabled():
+            return {}
+        return self._diagnostic_store.add(
+            text,
+            path=path,
+            line_start=line_start,
+            line_end=line_end,
+            content_sha=content_sha,
+            workspace_revision=workspace_revision,
+        )
+
+    def invalidate_diagnostics(
+        self,
+        *,
+        path: str = "",
+        content_sha: str | None = None,
+        workspace_revision: Any = None,
+        reason: str = "",
+    ) -> int:
+        """Invalidate matching diagnostic refs in the v2 store."""
+        if not self.budget_v2_enabled():
+            return 0
+        return self._diagnostic_store.invalidate(
+            path=path,
+            content_sha=content_sha,
+            workspace_revision=workspace_revision,
+            reason=reason,
+        )
+
+    def rehydrate_diagnostics(
+        self,
+        *,
+        root: str | Path | None = None,
+        content_shas: dict[str, str] | None = None,
+        current_workspace_revision: Any = None,
+        resolver: Callable[[dict[str, Any]], str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Rehydrate non-stale diagnostic refs from disk or resolver."""
+        if not self.budget_v2_enabled():
+            return []
+        return rehydrate_diagnostic_refs(
+            self._diagnostic_store,
+            root=root,
+            content_shas=content_shas,
+            current_workspace_revision=current_workspace_revision,
+            resolver=resolver,
+        )
+
+    def allocate_budget(
+        self,
+        messages: list[dict],
+        *,
+        tools: Any = None,
+        pins: list[dict] | None = None,
+        candidates: list[dict] | None = None,
+    ) -> ContextAllocation | None:
+        """Allocate bucketed v2 context budget when ``context_budget_v2`` is on."""
+        if not self.budget_v2_enabled():
+            return None
+        window = max(2048, int(getattr(self.cfg, "context_tokens", 0) or 8192))
+        stable_tok = self._tokens(list(messages or ())[:1])
+        task_tok = self._tokens(list(messages or ())[1:2])
+        tool_tok = 0
+        if tools is not None:
+            try:
+                tool_tok = max(0, int(math.ceil(
+                    len(json.dumps(tools, sort_keys=True, default=str)) / 3.6
+                )))
+            except Exception:
+                tool_tok = 0
+        gen_reserve = max(
+            256,
+            int(getattr(self.cfg, "max_tokens_answer", 0)
+                or getattr(self.cfg, "reserve_tokens", 0)
+                or 1024),
+        )
+        if candidates is None:
+            derived: list[dict[str, Any]] = []
+            for idx, msg in enumerate(list(messages or ())[2:]):
+                if not isinstance(msg, dict):
+                    continue
+                content = str(msg.get("content") or "")
+                is_check = bool(re.search(
+                    r"\b(?:FAILED|ERROR|Traceback|AssertionError|diagnostic|lint|syntax)\b",
+                    content,
+                ))
+                derived.append({
+                    "source": f"turn:{idx + 2}:{msg.get('role') or 'user'}",
+                    "bucket": "checks" if is_check else "source",
+                    "tokens": max(1, self._tokens([msg])),
+                    "priority": idx,
+                    "reason": "recent check output" if is_check else "conversation history",
+                })
+            candidates = derived
+        alloc = allocate_context_budget(
+            window,
+            stable_prefix_tokens=stable_tok,
+            tool_tokens=tool_tok,
+            task_tokens=task_tok,
+            generation_reserve=gen_reserve,
+            pins=pins,
+            candidates=candidates,
+        )
+        self._last_allocation = alloc
+        return alloc
 
     @staticmethod
     def _tokens(messages: list[dict]) -> int:
@@ -308,11 +427,22 @@ class ContextManager:
         before_count = len(messages)
         before_tokens = self._tokens(messages)
         prefix_before = self.prefix_hash(messages)
+        v2_active = self.budget_v2_enabled()
+        v2_alloc: ContextAllocation | None = None
+        if v2_active:
+            v2_alloc = self.allocate_budget(messages)
+            if strategy != "none":
+                self._sync_v2_diagnostics(messages, anchors=anchors)
         compacted = False
+        effective_max_chars = max_chars
+        if v2_active and v2_alloc is not None and v2_alloc.feasible:
+            dyn_budget = v2_alloc.source + v2_alloc.checks
+            if dyn_budget > 0 and max_chars == 1400:
+                effective_max_chars = max(600, min(max_chars, int(dyn_budget * 3.6)))
         if strategy == "eocc":
             compacted = self._compact_eocc(messages, anchors=anchors,
                                            summary_client=summary_client,
-                                           max_chars=max_chars)
+                                           max_chars=effective_max_chars)
         elif strategy == "sac":
             compacted = self._compact_sac(messages, sac_state=sac_state)
         elif strategy != "none":
@@ -320,7 +450,7 @@ class ContextManager:
                 keep_pairs = (2 if strategy in ("idle_compact", "consolidate")
                               else fold_mod.tail_pairs_for(self.cfg))
             compacted = fold_mod.fold_middle(
-                messages, max(1, int(keep_pairs)), max(120, int(max_chars)),
+                messages, max(1, int(keep_pairs)), max(120, int(effective_max_chars)),
                 hypotheses=hypotheses,
             )
         if compacted and summary_client is not None and len(messages) > 3 \
@@ -358,6 +488,17 @@ class ContextManager:
             i for i, message in enumerate(provider_messages)
             if "cache_control" in message
         )
+        if v2_active and v2_alloc is not None:
+            root_dir = getattr(self.cfg, "_root", None)
+            if root_dir and getattr(self.cfg, "log_events", True):
+                try:
+                    from . import events
+                    events.get(root_dir, self.cfg).emit(
+                        "context_inspector",
+                        context_inspector=build_context_inspector(v2_alloc, redact=True),
+                    )
+                except Exception:
+                    pass
         return CompactionResult(
             compacted=compacted,
             strategy=(("fold_middle" if strategy == "auto" else strategy)
@@ -371,6 +512,95 @@ class ContextManager:
             prefix_hash_after=prefix_after,
             prefix_preserved=prefix_before == prefix_after,
             cache_breakpoints=breakpoints,
+        )
+
+    def _sync_v2_diagnostics(
+        self,
+        messages: list[dict],
+        *,
+        anchors: dict | None = None,
+    ) -> list[dict[str, Any]]:
+        """Compress history diagnostics, invalidate stale refs, and rehydrate valid ones."""
+        anchors = anchors if isinstance(anchors, dict) else {}
+        ws_rev = anchors.get("workspace_revision")
+        content_shas = anchors.get("content_shas")
+        if not isinstance(content_shas, dict):
+            content_shas = None
+        root_dir = anchors.get("root") or getattr(self.cfg, "_root", None) or None
+
+        existing_shas = {
+            r.get("diagnostic_sha") for r in self._diagnostic_store.refs
+        }
+        for msg in list(messages or ())[2:]:
+            if not isinstance(msg, dict):
+                continue
+            content = str(msg.get("content") or "")
+            if not content or not re.search(
+                r"\b(?:FAILED|ERROR|Traceback|AssertionError|diagnostic)\b", content
+            ):
+                continue
+            ref = compress_diagnostic_ref(content, workspace_revision=ws_rev)
+            if ref["diagnostic_sha"] not in existing_shas:
+                self._diagnostic_store.add(content, workspace_revision=ws_rev)
+                existing_shas.add(ref["diagnostic_sha"])
+
+        for failure in anchors.get("recent_failures") or ():
+            if isinstance(failure, dict):
+                if failure.get("valid") is False:
+                    invalidate_diagnostic_ref(failure, reason="anchor_invalidated")
+                    continue
+                if not is_diagnostic_ref_valid(
+                    failure,
+                    current_workspace_revision=ws_rev,
+                ):
+                    continue
+                text = str(failure.get("summary") or failure.get("text") or "")
+                path = str(failure.get("path") or "")
+                line_start = int(failure.get("line_start") or 0)
+                line_end = int(failure.get("line_end") or 0)
+                csha = str(failure.get("content_sha") or "")
+            else:
+                text = str(failure or "")
+                path = ""
+                line_start = 0
+                line_end = 0
+                csha = ""
+            if not text:
+                continue
+            probe = compress_diagnostic_ref(
+                text,
+                path=path,
+                line_start=line_start,
+                line_end=line_end,
+                content_sha=csha,
+                workspace_revision=ws_rev,
+            )
+            if probe["diagnostic_sha"] not in existing_shas:
+                self._diagnostic_store.add(
+                    text,
+                    path=path,
+                    line_start=line_start,
+                    line_end=line_end,
+                    content_sha=csha,
+                    workspace_revision=ws_rev,
+                )
+                existing_shas.add(probe["diagnostic_sha"])
+
+        if content_shas is not None:
+            for rel, sha in content_shas.items():
+                self._diagnostic_store.invalidate(
+                    path=rel,
+                    content_sha=sha,
+                    workspace_revision=ws_rev,
+                )
+        elif ws_rev is not None:
+            self._diagnostic_store.invalidate(workspace_revision=ws_rev)
+
+        return rehydrate_diagnostic_refs(
+            self._diagnostic_store,
+            root=root_dir,
+            content_shas=content_shas,
+            current_workspace_revision=ws_rev,
         )
 
     def _compact_eocc(self, messages: list[dict], *, anchors: dict | None,

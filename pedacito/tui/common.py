@@ -368,19 +368,6 @@ def _truncate_visible(text: str, width: int) -> str:
     return result
 
 
-def _ellipsis_visible(text: str, width: int) -> str:
-    """Truncate `text` to `width` cells, appending an ellipsis when cut so a
-    clipped label is never silently severed."""
-    width = max(0, int(width))
-    if _display_width(text) <= width:
-        return text
-    if width <= 0:
-        return ""
-    if width == 1:
-        return "\u2026"
-    return _truncate_visible(text, width - 1) + "\u2026"
-
-
 def _fit(text: str, width: int) -> str:
     """Truncate (ANSI-aware) and pad one rendered line to `width`."""
     width = max(0, int(width))

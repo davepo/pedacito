@@ -421,3 +421,81 @@ def test_trace_store_exposes_redacted_context_inspector_and_loads_legacy(tmp_pat
     assert legacy_trace.context_inspector == {}
     legacy_dict = trace_store.trace_to_dict(legacy_trace)
     assert legacy_dict["context_inspector"] == {}
+
+
+def test_context_manager_compact_wires_v2_budget_and_diagnostic_refs_only_when_enabled(tmp_path):
+    src = tmp_path / "mod.py"
+    src_text = "def fn():\n    return 1 / 0\n"
+    src.write_text(src_text, encoding="utf-8")
+    csha = hashlib.sha256(src_text.encode("utf-8")).hexdigest()
+
+    base_msgs = [
+        {"role": "system", "content": "Immutable system prompt"},
+        {"role": "user", "content": "Fix mod.py"},
+    ]
+    for i in range(4):
+        base_msgs.extend([
+            {"role": "assistant", "content": f'{{"action":"run_test","step":{i}}}'},
+            {"role": "user", "content": "FAILED tests/test_mod.py::test_fn - ZeroDivisionError\n" + ("trace\n" * 30)},
+        ])
+
+    # Flag off: exact v0.9.2 parity (no v2 allocation or diagnostic ref store population)
+    msgs_off = [dict(m) for m in base_msgs]
+    cfg_off = config_mod.Config()
+    cfg_off.context_budget_v2 = False
+    cfg_off.log_events = False
+    cm_off = ContextManager(cfg_off)
+    res_off = cm_off.compact(msgs_off, mode="eocc", anchors={"user_goal": "Fix mod.py"})
+    assert res_off.prefix_preserved is True
+    assert cm_off._last_allocation is None
+    assert cm_off._diagnostic_store.refs == []
+
+    # Flag on: allocate_context_budget + DiagnosticRefStore + context_inspector event wired
+    msgs_on = [dict(m) for m in base_msgs]
+    cfg_on = config_mod.Config()
+    cfg_on.context_budget_v2 = True
+    cfg_on.context_tokens = 8192
+    cfg_on.log_events = True
+    cfg_on._root = str(tmp_path)
+    cm_on = ContextManager(cfg_on)
+    rec = cm_on.record_diagnostic(
+        "mod.py:2: ZeroDivisionError",
+        path="mod.py",
+        line_start=1,
+        line_end=2,
+        content_sha=csha,
+        workspace_revision={"index_generation": 1, "git_head": "abc", "mutation_seq": 0},
+    )
+    assert rec["valid"] is True
+    res_on = cm_on.compact(
+        msgs_on,
+        mode="eocc",
+        anchors={
+            "user_goal": "Fix mod.py",
+            "workspace_revision": {"index_generation": 1, "git_head": "abc", "mutation_seq": 0},
+            "content_shas": {"mod.py": csha},
+        },
+    )
+    assert res_on.prefix_preserved is True
+    assert serialized_prefix_bytes(msgs_on) == serialized_prefix_bytes(base_msgs)
+    assert cm_on._last_allocation is not None
+    assert cm_on._last_allocation.context_window == 8192
+    assert len(cm_on._diagnostic_store.refs) >= 1
+    rehydrated = cm_on.rehydrate_diagnostics(
+        root=tmp_path,
+        content_shas={"mod.py": csha},
+        current_workspace_revision={"index_generation": 1, "git_head": "abc", "mutation_seq": 0},
+    )
+    assert any("return 1 / 0" in r.get("rehydrated_text", "") or r["path"] == "" for r in rehydrated)
+
+    # Trace inspector receives redacted context_inspector event from live compaction
+    trace = trace_store.build_execution_trace(tmp_path)
+    assert trace.context_inspector
+    assert trace.context_inspector["redacted"] is True
+    assert trace.context_inspector["context_window"] == 8192
+
+    # Mutating mod.py invalidates compressed diagnostic ref for mod.py
+    inv_count = cm_on.invalidate_diagnostics(path="mod.py", reason="edited")
+    assert inv_count >= 1
+    assert all(r["path"] != "mod.py" for r in cm_on.rehydrate_diagnostics(root=tmp_path))
+    assert any(r["path"] == "mod.py" and r["valid"] is False for r in cm_on._diagnostic_store.refs)

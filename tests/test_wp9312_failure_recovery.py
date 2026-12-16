@@ -700,3 +700,106 @@ def test_verifier_detects_skipped_runner_failure_and_baseline_distinctly():
     assert v_new_fail.status == "failed"
     assert v_new_fail.baseline_only is False
     assert v_new_fail.verified is False
+
+
+def test_post_edit_v2_repairs_target_test_that_failed_at_baseline(tmp_path, monkeypatch):
+    """BLOCKER-3 regression: on a bug-fix task where the task's own target test
+    failed at baseline, failure_recovery_v2 must NOT dismiss it as
+    pre_existing_failure and break out of repair early."""
+    from pedacito import events as events_mod, loop
+
+    (tmp_path / "pricing.py").write_text("def bulk_discount(q):\n    return 10 if q > 10 else 0\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_pricing.py").write_text(
+        "from pricing import bulk_discount\n\n"
+        "def test_bulk_discount_threshold():\n"
+        "    assert bulk_discount(10) == 10\n",
+        encoding="utf-8",
+    )
+
+    cfg = _cfg(v2=True)
+    cfg.verify_tests = True
+    cfg.allow_shell = True
+    cfg.repair_rounds = 1
+
+    emitted_events: list[tuple[str, dict]] = []
+
+    class FakeLog:
+        def emit(self, kind, **fields):
+            emitted_events.append((kind, fields))
+
+    monkeypatch.setattr(events_mod, "get", lambda *_a, **_k: FakeLog())
+
+    target_fail_out = (
+        "FAILED tests/test_pricing.py::test_bulk_discount_threshold - assert 0 == 10\n"
+        "1 failed in 0.05s"
+    )
+    unrelated_fail_out = (
+        "FAILED tests/test_unrelated.py::test_legacy - assert 1 == 2\n"
+        "1 failed in 0.05s"
+    )
+    both_fail_out = (
+        "FAILED tests/test_pricing.py::test_bulk_discount_threshold - assert 0 == 10\n"
+        "FAILED tests/test_unrelated.py::test_legacy - assert 1 == 2\n"
+        "2 failed in 0.05s"
+    )
+
+    # Case 1: Target test fails at baseline and still fails after initial edit ->
+    # MUST enter repair (NOT classify as pre_existing_failure) and turn green.
+    runs = [(False, target_fail_out, "pytest -q"), (True, "1 passed in 0.05s", "pytest -q")]
+    monkeypatch.setattr(loop, "_run_tests", lambda *_a, **_k: runs.pop(0))
+
+    repair_calls = []
+
+    class FakeAgent:
+        def _repair_from_findings(self, task, reply, errors, results):
+            repair_calls.append([e.message for e in errors])
+            return "--- FILE: pricing.py\n<<<<<<< SEARCH\n    return 10 if q > 10 else 0\n=======\n    return 10 if q >= 10 else 0\n>>>>>>> REPLACE\n"
+
+        def _apply_once(self, reply, dry_run, backup_dir=None):
+            return [_ok("pricing.py", "    return 10 if q > 10 else 0\n", "    return 10 if q >= 10 else 0\n")]
+
+    res, _rep, tests_ok, preexisting = loop._post_edit_tests(
+        tmp_path, cfg, FakeAgent(), types.SimpleNamespace(root=tmp_path),
+        "Fix bulk_discount in pricing.py so tests/test_pricing.py passes",
+        [_ok("pricing.py", "x", "y")], "reply", None,
+        (False, target_fail_out, "pytest -q"), ["pricing.py"],
+    )
+    assert tests_ok is True
+    assert preexisting is False
+    assert len(repair_calls) == 1
+    assert "tests/test_pricing.py::test_bulk_discount_threshold" in repair_calls[0][0]
+    fc_events = [f for k, f in emitted_events if k == "failure_classified"]
+    assert fc_events[-1]["failure_class"] == "implementation_failure"
+    assert fc_events[-1]["bounded_action"] == "narrow"
+
+    # Case 2: Both target test and unrelated test fail at baseline; after initial
+    # edit target still fails -> repairs; once target passes and only unrelated
+    # baseline failure remains -> isolates as pre_existing_failure.
+    emitted_events.clear()
+    repair_calls2 = []
+
+    class FakeAgent2:
+        def _repair_from_findings(self, task, reply, errors, results):
+            repair_calls2.append([e.message for e in errors])
+            return "--- FILE: pricing.py\n<<<<<<< SEARCH\n    return 10 if q > 10 else 0\n=======\n    return 10 if q >= 10 else 0\n>>>>>>> REPLACE\n"
+
+        def _apply_once(self, reply, dry_run, backup_dir=None):
+            return [_ok("pricing.py", "a", "b")]
+
+    runs2 = [(False, both_fail_out, "pytest -q"), (False, unrelated_fail_out, "pytest -q")]
+    monkeypatch.setattr(loop, "_run_tests", lambda *_a, **_k: runs2.pop(0))
+
+    _res2, _rep2, tests_ok2, preexisting2 = loop._post_edit_tests(
+        tmp_path, cfg, FakeAgent2(), types.SimpleNamespace(root=tmp_path),
+        "Fix bulk_discount in pricing.py",
+        [_ok("pricing.py", "x", "y")], "reply", None,
+        (False, both_fail_out, "pytest -q"), ["pricing.py"],
+    )
+    assert len(repair_calls2) == 1
+    assert "tests/test_pricing.py::test_bulk_discount_threshold" in repair_calls2[0][0]
+    assert tests_ok2 is False
+    assert preexisting2 is True
+    fc_events2 = [f for k, f in emitted_events if k == "failure_classified"]
+    assert fc_events2[0]["failure_class"] == "implementation_failure"
+    assert fc_events2[-1]["failure_class"] == "pre_existing_failure"

@@ -11,7 +11,7 @@ from .. import fileio
 from .. import index as index_mod
 from .. import prompts as prompts_mod
 from .. import security as security_mod
-from .. import test_classify, testsel, workspace
+from .. import test_classify, testlinks, testsel, workspace
 from ..edits import Result, _closest_window, locate, parse_edits
 from ..llm import CancelledError, LLMError
 from .context import _fold_spans
@@ -1476,6 +1476,84 @@ def _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir):
     return new
 
 
+def _is_target_test_failure(
+    failure: FailureIdentity,
+    *,
+    root: Path,
+    idx,
+    task: str,
+    changed: list[str] | tuple[str, ...],
+    edit_files: list[str] | tuple[str, ...],
+    cfg,
+) -> bool:
+    """True when `failure` belongs to a test targeted or impacted by this task.
+
+    Used by failure_recovery_v2 so a bug-fix task whose target test was already
+    red at baseline is NOT dismissed as an unrelated `pre_existing_failure`.
+    """
+    test_id = str(getattr(failure, "test_id", "") or "")
+    test_file = test_id.split("::", 1)[0] if "::" in test_id else str(getattr(failure, "file", "") or "")
+    norm_test = fileio_norm(test_file).lower() if test_file else ""
+    test_base = Path(norm_test).name if norm_test else ""
+    test_fn = (
+        test_id.split("::")[-1].split("[", 1)[0].strip().lower()
+        if "::" in test_id else ""
+    )
+
+    touched_norms = {
+        fileio_norm(p).lower()
+        for p in (*(changed or ()), *(edit_files or ()))
+        if p
+    }
+    if norm_test and norm_test in touched_norms:
+        return True
+
+    # 1. Task text or explicit test_command names the test file or test node.
+    task_low = str(task or "").lower()
+    cmd_low = str(getattr(cfg, "test_command", "") or "").lower()
+    for haystack in (task_low, cmd_low):
+        if not haystack:
+            continue
+        if norm_test and re.search(r"(?<![\w/.-])" + re.escape(norm_test) + r"(?![\w.-])", haystack):
+            return True
+        if test_base and re.search(r"(?<![\w/.-])" + re.escape(test_base) + r"(?![\w.-])", haystack):
+            return True
+        if test_fn and len(test_fn) > 3 and re.search(r"\b" + re.escape(test_fn) + r"\b", haystack):
+            return True
+
+    # 2. Traceback frames implicate one of the task's changed/target files.
+    for frame_file, _line, _func in getattr(failure, "frames", ()) or ():
+        rel = _project_rel(root, frame_file) or fileio_norm(frame_file)
+        if rel and rel.lower() in touched_norms:
+            return True
+
+    # 3. Stem/family link via testlinks or index.related_files.
+    task_tokens = {
+        fileio_norm(m.group(0)).lower()
+        for m in re.finditer(r"[\w./-]+\.[A-Za-z0-9]{1,8}", str(task or ""))
+    }
+    candidate_sources = touched_norms | task_tokens
+    if norm_test:
+        is_t, t_stem, t_fam = testlinks.classify(norm_test)
+        if is_t and t_stem and t_fam:
+            for src in candidate_sources:
+                s_is_t, s_stem, s_fam = testlinks.classify(src)
+                if not s_is_t and s_stem == t_stem and s_fam == t_fam:
+                    return True
+        related_fn = getattr(idx, "related_files", None)
+        if callable(related_fn):
+            for src in sorted(candidate_sources):
+                try:
+                    for item in related_fn(src, max_results=12) or ():
+                        rel_f = fileio_norm(str(item.get("file") or "")).lower()
+                        if rel_f == norm_test and item.get("relation") in ("test", "importer", "caller"):
+                            return True
+                except Exception:
+                    continue
+
+    return False
+
+
 def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                      baseline, edit_files, collect=None, lsp=()):
     """After edits were written, run the impacted tests (`verify_tests`).
@@ -2211,10 +2289,24 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             pre_existing=0 if no_test_verdict else len(diff.pre_existing))
         if ok:
             break
+        target_still_failing: list[FailureIdentity] = []
         if _v2_on():
+            target_still_failing = [
+                f for f in current.values()
+                if f.test_id in base_failures
+                and _is_target_test_failure(
+                    f, root=root, idx=idx, task=task,
+                    changed=changed, edit_files=edit_files, cfg=cfg,
+                )
+            ]
+            target_ids = {f.test_id for f in target_still_failing}
+            effective_baseline = (
+                {k: v for k, v in base_failures.items() if k not in target_ids}
+                if target_ids else base_failures
+            )
             test_cls = _svc.classify_failure_v2(
                 test_output=out,
-                baseline_failures=base_failures,
+                baseline_failures=effective_baseline,
                 cfg=cfg,
             )
             _emit_v2_classification(test_cls, round_)
@@ -2252,11 +2344,18 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         # anything unattributable stop here as unverified: the run stays red.
         triage = _svc._triage_red_run(root, cfg, idx, changed, out, base_out, desc,
                                  diff, current, reruns, quarantine, round_)
+        real_failures = list(triage.real)
+        if _v2_on() and target_still_failing and not triage.unverified and not infra_kind:
+            seen_real = {f.test_id for f in real_failures}
+            for tf in target_still_failing:
+                if tf.test_id not in seen_real:
+                    real_failures.append(tf)
+                    seen_real.add(tf.test_id)
         repair_diff = FailureDiff(
-            new=list(triage.real), fixed=list(diff.fixed),
+            new=real_failures, fixed=list(diff.fixed),
             still_failing=list(diff.still_failing),
             pre_existing=list(diff.pre_existing))
-        should_repair = bool(triage.real)
+        should_repair = bool(real_failures)
         last_worse = should_repair
         # Baseline-aware verdict (R2): with no in-run baseline to diff
         # against, the cross-run command history is the only baseline there
@@ -2265,6 +2364,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         # it. An in-run baseline stays authoritative: classify_failures then
         # separates new from pre-existing identities precisely.
         if should_repair and not base_out \
+                and not (_v2_on() and target_still_failing) \
                 and testsel.PRE_EXISTING_LABEL in desc:
             should_repair = False
             print("  [tests: failure pre-dates this run (recorded command "
@@ -2289,7 +2389,11 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             unresolved_tests("error", diff, score, last_out)  # BUG-323
             break
         packet = _svc.traceback_repair_packet(root, repair_diff, current=current)
-        intro = "after your edits these tests fail (they did not before):\n"
+        intro = (
+            "after your edits these tests fail (they did not before):\n"
+            if triage.real
+            else "after your edits these target tests still fail:\n"
+        )
         finding = verify_mod.Finding("tests", "error", "", intro + packet)
         fixed = agent._repair_from_findings(task, reply, [finding], results)
         if not fixed:

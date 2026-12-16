@@ -1657,6 +1657,72 @@ def _stage_review_or_dry_run_mutation(agent, action: str,
             "presented for Diff Review approval.")
 
 
+def _gather_dep_links(agent, seed_files: list[str] | tuple[str, ...],
+                      *, max_per_file: int = 6, max_total: int = 10) -> list[dict]:
+    """Query ``agent.index.related_files`` for ``seed_files`` when
+    ``cfg.retrieval_dep_links`` is enabled. Returns [] when flag is off."""
+    if not bool(getattr(agent.cfg, "retrieval_dep_links", False)):
+        return []
+    related_fn = getattr(getattr(agent, "index", None), "related_files", None)
+    if not callable(related_fn):
+        return []
+    seen_seeds = {_norm_key(s) for s in seed_files if s}
+    merged: dict[str, dict] = {}
+    for rel in seed_files:
+        if not rel:
+            continue
+        try:
+            items = related_fn(rel, max_results=max_per_file) or ()
+        except Exception:
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            target = str(item.get("file") or "").strip()
+            if not target or _norm_key(target) in seen_seeds:
+                continue
+            prev = merged.get(target)
+            if prev is None or float(item.get("score") or 0.0) > float(prev.get("score") or 0.0):
+                merged[target] = dict(item)
+    ranked = sorted(
+        merged.values(),
+        key=lambda r: (-float(r.get("score") or 0.0), str(r.get("file") or "")),
+    )
+    return ranked[:max(0, int(max_total))]
+
+
+def _seed_files_for_dep_links(agent, task: str) -> list[str]:
+    """Resolve pinned and task-named files present in the index."""
+    seeds: list[str] = []
+    seen: set[str] = set()
+    for p in getattr(agent, "pinned_items", ()) or ():
+        path = str(getattr(p, "path", "") or "").strip()
+        if path and _norm_key(path) not in seen:
+            seen.add(_norm_key(path))
+            seeds.append(path)
+    wanted = agent._task_file_targets(task)
+    if wanted:
+        for rel in getattr(getattr(agent, "index", None), "files", ()) or ():
+            r = _norm_key(rel)
+            if r not in seen and any(file_token_match(r, w) for w in wanted):
+                seen.add(r)
+                seeds.append(rel)
+    return seeds
+
+
+def _format_dep_links_section(links: list[dict]) -> str:
+    if not links:
+        return ""
+    lines = ["### Related Files (Dependency Links)"]
+    for item in links:
+        rel = str(item.get("file") or "")
+        relation = str(item.get("relation") or "related")
+        reasons = [str(r) for r in (item.get("reasons") or ()) if r]
+        detail = f" — {', '.join(reasons[:2])}" if reasons else ""
+        lines.append(f"- {rel} [{relation}]{detail}")
+    return "\n".join(lines) + "\n\n"
+
+
 def run_gather(agent, task: str, verbose: bool = True,
            on_step=None, base: str | None = None,
            backup_dir=None,
@@ -2034,8 +2100,16 @@ def run_gather(agent, task: str, verbose: bool = True,
     # upstream in conversation_ctx.py; empty on Turn 1 -> 0 tokens).
     conv_ctx = str(getattr(agent.cfg, "_conversation_context", "") or "").strip()
     conv_section = (conv_ctx + "\n\n") if conv_ctx else ""
+    dep_links: list[dict] = []
+    dep_links_section = ""
+    if bool(getattr(agent.cfg, "retrieval_dep_links", False)):
+        _seeds = _seed_files_for_dep_links(agent, task)
+        if _seeds:
+            dep_links = _gather_dep_links(agent, _seeds)
+            dep_links_section = _format_dep_links_section(dep_links)
     user0 = (lead + "\n\n" if lead else "") \
         + pinned_section \
+        + dep_links_section \
         + f"PROJECT MAP\n\n{repo_map}\n\n" \
         + (examples + "\n\n" if examples else "") \
         + nested_section \
@@ -2071,6 +2145,11 @@ def run_gather(agent, task: str, verbose: bool = True,
     prompt_inspect_mod.note_section(
         "user0:map", f"PROJECT MAP\n\n{repo_map}\n\n",
         reason=f"map_tier={tier}")
+    if dep_links_section:
+        prompt_inspect_mod.note_section(
+            "user0:dep-links", dep_links_section,
+            reason="retrieval_dep_links callers/deps/tests",
+            matched=[str(d.get("file") or "") for d in dep_links if d.get("file")])
     if examples:
         prompt_inspect_mod.note_section(
             "user0:fewshot", examples + "\n\n",
@@ -2270,6 +2349,7 @@ def run_gather(agent, task: str, verbose: bool = True,
         def _rebuild_user0(rmap: str, ex: str) -> str:
             u = (lead + "\n\n" if lead else "") \
                 + pinned_section \
+                + dep_links_section \
                 + f"PROJECT MAP\n\n{rmap}\n\n" \
                 + (ex + "\n\n" if ex else "") \
                 + nested_section \
@@ -2375,6 +2455,47 @@ def run_gather(agent, task: str, verbose: bool = True,
     adaptive_on = bool(getattr(agent.cfg, "adaptive_execution", False))
     action_fp_history: list[str] = []
     seen_action_fps: dict[str, tuple[int, int, int, int]] = {}
+    shown_dep_links: set[str] = set()
+    cm_v2 = None
+    if bool(getattr(agent.cfg, "context_budget_v2", False)):
+        from ..context_manager import ContextManager, build_context_inspector
+        cm_v2 = ContextManager(
+            agent.cfg, provider_kind=str(getattr(agent.cfg, "provider", "") or "")
+        )
+        agent._context_manager = cm_v2
+        agent._diagnostic_ref_store = cm_v2._diagnostic_store
+        try:
+            _pins_v2 = [
+                {
+                    "source": p.path or p.symbol_name or p.raw_token,
+                    "bucket": "source",
+                    "tokens": max(1, _est_fn(p.content or "")),
+                    "reason": f"pinned {p.kind}",
+                }
+                for p in (getattr(agent, "pinned_items", ()) or ())
+            ]
+            _cands_v2 = [
+                {
+                    "source": str(d.get("file") or ""),
+                    "bucket": "source",
+                    "tokens": 200,
+                    "priority": float(d.get("score") or 0.0),
+                    "reason": f"dep-link {d.get('relation') or 'related'}",
+                }
+                for d in dep_links
+                if d.get("file")
+            ]
+            _alloc_v2 = cm_v2.allocate_budget(
+                messages, pins=_pins_v2 or None, candidates=_cands_v2 or None
+            )
+            agent._context_allocation = _alloc_v2
+            if _alloc_v2 is not None:
+                agent._emit(
+                    "context_inspector",
+                    context_inspector=build_context_inspector(_alloc_v2, redact=True),
+                )
+        except Exception:
+            pass
 
     def harness_note(text: str) -> None:
         """Attach a harness verdict to the pending user turn; two bare
@@ -3285,8 +3406,19 @@ def run_gather(agent, task: str, verbose: bool = True,
                         str(stepjson.get("to") or ""),
                         reason=action,
                     )
+                    if cm_v2 is not None:
+                        cm_v2.invalidate_diagnostics(
+                            path=str(stepjson.get("file") or ""), reason=action
+                        )
+                        cm_v2.invalidate_diagnostics(
+                            path=str(stepjson.get("to") or ""), reason=action
+                        )
                 elif action in ("write", "append", "delete") and hasattr(agent, "invalidate_files"):
                     agent.invalidate_files(str(stepjson.get("file") or ""), reason=action)
+                    if cm_v2 is not None:
+                        cm_v2.invalidate_diagnostics(
+                            path=str(stepjson.get("file") or ""), reason=action
+                        )
                 elif action in ("run", "run_test"):
                     if hasattr(agent, "validate_read_spans"):
                         agent.validate_read_spans()
@@ -3411,8 +3543,10 @@ def run_gather(agent, task: str, verbose: bool = True,
                 # Path-scoped rules ride the OBSERVATION TAIL only, never
                 # the system prompt: mid-gather prompt edits would break
                 # the byte-stable prefix the server cache pins.
+                _read_rel_for_links = ""
                 if m:
                     obs += agent._scoped_rules(header_rel)
+                    _read_rel_for_links = canonical_rel
                 elif action == "context":
                     rel = str(stepjson.get("file") or "").strip()
                     if not rel:
@@ -3420,6 +3554,27 @@ def run_gather(agent, task: str, verbose: bool = True,
                         rel = fm.group(1) if fm else ""
                     if rel:
                         obs += agent._scoped_rules(rel)
+                        _read_rel_for_links = agent.index.resolve_file(rel) or rel
+                if (
+                    _read_rel_for_links
+                    and bool(getattr(agent.cfg, "retrieval_dep_links", False))
+                    and _norm_key(_read_rel_for_links) not in shown_dep_links
+                ):
+                    shown_dep_links.add(_norm_key(_read_rel_for_links))
+                    _dyn_links = _gather_dep_links(
+                        agent, [_read_rel_for_links], max_per_file=5, max_total=5
+                    )
+                    _unread_links = [
+                        f"{d['file']} ({d.get('relation') or 'related'})"
+                        for d in _dyn_links
+                        if d.get("file") and not spans.get(_norm_key(str(d["file"])))
+                    ]
+                    if _unread_links:
+                        obs += (
+                            f"\n[related files for {_read_rel_for_links}: "
+                            + ", ".join(_unread_links)
+                            + "]"
+                        )
             _before_unread = set(agent._unread_files or ())
             agent._unread_files = agent._compute_unread(agent._targets_text)
             # Re-arm the one-shot "read your targets" nudge only when this
@@ -3456,6 +3611,20 @@ def run_gather(agent, task: str, verbose: bool = True,
             if not is_unwritten_dry:
                 agent._record_failed_hypothesis(
                     f"{action} {arg}".strip(), obs)
+                if cm_v2 is not None:
+                    try:
+                        _ws_rev = (
+                            agent.current_workspace_revision()
+                            if hasattr(agent, "current_workspace_revision")
+                            else None
+                        )
+                        cm_v2.record_diagnostic(
+                            obs,
+                            path=str(stepjson.get("file") or stepjson.get("target") or ""),
+                            workspace_revision=_ws_rev,
+                        )
+                    except Exception:
+                        pass
             item = f"--- {action} {arg} {'not written' if is_unwritten_dry else 'failed'}: {obs[:160]}"
             gathered.append(item)
             extra_step = {"dry_run": True} if is_unwritten_dry else {}
@@ -3581,6 +3750,22 @@ def run_gather(agent, task: str, verbose: bool = True,
             # any scoped-rule note, so the span records the delivered
             # lines, not the requested ones.
             agent._record_evidence(obs, step)
+        if cm_v2 is not None and (
+            action in ("run", "run_test", "diagnose")
+            or re.search(r"\b(?:FAILED|ERROR|Traceback|AssertionError)\b", obs)
+        ):
+            try:
+                _ws_rev = (
+                    agent.current_workspace_revision()
+                    if hasattr(agent, "current_workspace_revision")
+                    else None
+                )
+                _diag_path = str(stepjson.get("file") or stepjson.get("target") or "")
+                cm_v2.record_diagnostic(
+                    obs, path=_diag_path, workspace_revision=_ws_rev
+                )
+            except Exception:
+                pass
         step_extra = ({"staged": True, "dry_run": True}
                       if obs.startswith("STAGED for Diff Review") else {})
         agent._emit("step", n=step, action=action,
@@ -3629,6 +3814,18 @@ def run_gather(agent, task: str, verbose: bool = True,
     if getattr(agent.cfg, "prefetch_targets", 0):
         did_read = agent._post_gather_prefetch(
             task, messages, gathered, spans, nudge, verbose) or did_read
+    if cm_v2 is not None and cm_v2._diagnostic_store.refs:
+        try:
+            _ws_rev = (
+                agent.current_workspace_revision()
+                if hasattr(agent, "current_workspace_revision")
+                else None
+            )
+            agent._rehydrated_diagnostics = cm_v2.rehydrate_diagnostics(
+                root=root, current_workspace_revision=_ws_rev
+            )
+        except Exception:
+            pass
 
     agent.read_any = did_read
     # Rewrite the SOURCE items down to the lines each read was first to
@@ -3820,7 +4017,21 @@ def post_gather_prefetch(agent, task, messages, gathered, spans, nudge,
             if n:
                 target = (rel, 1, min(n, max_lines))
                 break
-    # Trigger 2: zero reads of any ranked top-3 file.
+    # Trigger 2: related dep-link file when retrieval_dep_links is enabled.
+    if target is None and bool(getattr(agent.cfg, "retrieval_dep_links", False)):
+        _seed_rels = [
+            rel for rel in sorted(agent.index.files)
+            if agent._read_spans.get(_norm_key(rel))
+            or any(file_token_match(_norm_key(rel), w) for w in wanted)
+        ]
+        for item in _gather_dep_links(agent, _seed_rels, max_per_file=4, max_total=6):
+            cand = str(item.get("file") or "")
+            if cand and not agent._read_spans.get(_norm_key(cand)):
+                n = lines_of(cand)
+                if n:
+                    target = (cand, 1, min(n, max_lines))
+                    break
+    # Trigger 3: zero reads of any ranked top-3 file.
     if target is None:
         for rk in rank_mod.rank_files(agent.index, task)[:3]:
             if not agent._read_spans.get(_norm_key(rk.file)):
@@ -3914,6 +4125,20 @@ def prefetch_step0(agent, task: str, messages: list, gathered: list,
             end = c.start + max_lines - 1
         seen.add(c.file)
         targets.append((c.file, c.start, end))
+    # 3) dependency-linked callers/deps/tests when retrieval_dep_links is on.
+    if bool(getattr(agent.cfg, "retrieval_dep_links", False)) and len(targets) < limit:
+        for item in _gather_dep_links(
+            agent, sorted(named.values()), max_per_file=4, max_total=limit
+        ):
+            rel = str(item.get("file") or "")
+            if not rel or rel in seen:
+                continue
+            n = lines_of(rel)
+            if n > 0:
+                seen.add(rel)
+                targets.append((rel, 1, min(n, max_lines)))
+                if len(targets) >= limit:
+                    break
 
     spent = 0                                # prefetched tokens so far
     prefetched = 0
