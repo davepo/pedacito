@@ -1820,6 +1820,7 @@ class LLMClient(
         self._await_shared_cooldown(cancel_event=cancel_event)
         while True:
             attempt += 1
+            self.last_tool_calls = []
             if attempt > 1:
                 self._check_run_deadline()
             if headroom_v2:
@@ -1872,9 +1873,16 @@ class LLMClient(
                         or "restart" in str(e).lower()
                     )
                     reason_tag = "server_restart" if is_restart else "transient"
+                    is_unbilled = bool(
+                        (
+                            getattr(e, "unbilled", False)
+                            or getattr(e, "status_code", None) in (429, 502, 503, 529)
+                        )
+                        and not getattr(e, "post_accept_ambiguous", False)
+                    )
                     self.reconcile_reservation(
                         reason=reason_tag,
-                        unbilled=True,
+                        unbilled=is_unbilled,
                         status_code=getattr(e, "status_code", None),
                     )
                     self._reconcile_device_lease(reason=reason_tag)
@@ -2218,6 +2226,7 @@ class LLMClient(
         # L2: remember the request's thinking choice for the `call` event.
         self._call_thinking_level = thinking_level
         self._call_disable_thinking = disable_thinking
+        self.last_tool_calls = []
         max_tokens = self._role_max_tokens(max_tokens)
         messages = merge_consecutive(messages)
         if self._no_system_role:

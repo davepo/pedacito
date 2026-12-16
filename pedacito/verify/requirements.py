@@ -1967,25 +1967,57 @@ class RequirementTracker:
             for req in self.items:
                 if not req.is_edit:
                     continue
+                touches_existing = any(
+                    _same_file(rel, f) for f in req.verified_files if f
+                ) or any(
+                    _same_file(rel, f) for f, _a, _b in req.edit_spans if f
+                )
+                matched_hunk = True
                 if _is_test_author_clause(req.text) \
                         and not _TEST_DECL_RE.search(after or ""):
                     # "Add unit tests for X" is not evidenced by an
                     # import-only hunk to a test file (BUG-205): only a
                     # declaration-bearing edit promotes it.
+                    matched_hunk = False
+                else:
+                    names_file = _clause_names_file(req.text, rel)
+                    if not names_file:
+                        specific = _specific_terms(req.terms)
+                        if _FILE_TOKEN_RE.search(req.text):
+                            # The clause scopes itself to named file(s): a hunk
+                            # in ANOTHER file serves it only through an
+                            # identifier the clause names. A shared prose word
+                            # ("pattern", "preset") is not evidence -- that was
+                            # the residual all-to-all of BUG-305/330.
+                            specific = [t for t in specific
+                                        if _IDENT_TERM_RE.search(t)]
+                        if not _match_score(specific, body):
+                            matched_hunk = False
+                if not matched_hunk:
+                    # Any subsequent successful edit on a file already in
+                    # verified_files or edit_spans invalidates prior
+                    # verification regardless of hunk term overlap.
+                    if touches_existing and (
+                        req.state == REQ_VERIFIED
+                        or req.tested
+                        or req.check_cmd
+                        or req.evidence_sha
+                        or req.verified_files
+                        or req.blocked_reason
+                    ):
+                        was_verified = req.state == REQ_VERIFIED
+                        if was_verified:
+                            req.state = REQ_EDITED
+                        req.blocked_reason = ""
+                        req.tested = False
+                        req.check_cmd = ""
+                        req.evidence_sha = ""
+                        req.verified_files = []
+                        if norm_rev is not None:
+                            req.workspace_revision = copy.deepcopy(norm_rev)
+                        if req not in changed:
+                            changed.append(req)
                     continue
-                names_file = _clause_names_file(req.text, rel)
-                if not names_file:
-                    specific = _specific_terms(req.terms)
-                    if _FILE_TOKEN_RE.search(req.text):
-                        # The clause scopes itself to named file(s): a hunk
-                        # in ANOTHER file serves it only through an
-                        # identifier the clause names. A shared prose word
-                        # ("pattern", "preset") is not evidence -- that was
-                        # the residual all-to-all of BUG-305/330.
-                        specific = [t for t in specific
-                                    if _IDENT_TERM_RE.search(t)]
-                    if not _match_score(specific, body):
-                        continue
                 req.add_edit(rel)
                 # A subsequent edit on an already-VERIFIED requirement
                 # invalidates its prior verification until re-verified.

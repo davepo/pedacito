@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
+import tempfile
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -52,6 +54,20 @@ def is_sha256(text) -> bool:
 def _object_path(objects: Path, sha: str) -> Path:
     """``objects/<sha[:2]>/<sha>`` for a full 64-hex digest."""
     return objects / sha[:2] / sha
+
+
+_UMASK_LOCK = threading.Lock()
+_DEFAULT_UMASK: int | None = None
+
+
+def _process_umask() -> int:
+    global _DEFAULT_UMASK
+    with _UMASK_LOCK:
+        if _DEFAULT_UMASK is None:
+            current = os.umask(0)
+            os.umask(current)
+            _DEFAULT_UMASK = current
+        return _DEFAULT_UMASK
 
 
 def _fsync_dir(path: Path) -> None:
@@ -424,13 +440,18 @@ class RecoveryStore:
         if targets is not None:
             if isinstance(targets, (str, Path)):
                 targets = [targets]
-            selected = {
-                str(t).replace("\\", "/").lstrip("./")
-                for t in targets if str(t or "").strip()
-            }
+            selected = set()
+            for t in targets:
+                if str(t or "").strip():
+                    rel = str(t).replace("\\", "/")
+                    while rel.startswith("./"):
+                        rel = rel[2:]
+                    selected.add(rel)
         invalid: list[str] = []
         for raw_rel, sha in sorted((manifest or {}).items()):
-            rel = str(raw_rel or "").replace("\\", "/").lstrip("./")
+            rel = str(raw_rel or "").replace("\\", "/")
+            while rel.startswith("./"):
+                rel = rel[2:]
             if selected is not None and rel not in selected:
                 continue
             if sha is None:
@@ -508,7 +529,7 @@ class RecoveryStore:
                 )
             try:
                 data = self.get(sha)
-            except KeyError as exc:
+            except (KeyError, FileNotFoundError) as exc:
                 raise ValueError(
                     f"selective rollback missing recovery blob {sha} for {rel!r}"
                 ) from exc
@@ -541,13 +562,24 @@ class RecoveryStore:
                     pass
             if not dry_run:
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                tmp = dest.with_name(dest.name + ".rb-tmp-" + str(os.getpid()))
                 try:
-                    with open(tmp, "wb") as fh:
+                    perm = stat.S_IMODE(dest.stat().st_mode)
+                except OSError:
+                    perm = 0o666 & ~_process_umask()
+                fd, tmp_str = tempfile.mkstemp(
+                    prefix=dest.name + ".",
+                    suffix=".rb-tmp",
+                    dir=str(dest.parent),
+                )
+                tmp = Path(tmp_str)
+                try:
+                    with os.fdopen(fd, "wb") as fh:
                         fh.write(data)
                         fh.flush()
                         os.fsync(fh.fileno())
+                    os.chmod(tmp, perm)
                     os.replace(tmp, dest)
+                    _fsync_dir(dest.parent)
                 except BaseException:
                     try:
                         tmp.unlink()

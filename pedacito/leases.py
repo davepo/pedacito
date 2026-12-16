@@ -1022,12 +1022,14 @@ class ModelLeaseManager:
             pool.handoff.child_leases.append(rec.lease_id)
 
     # -------------------------------------------------------------- release
-    def release(self, lease_id: str) -> None:
+    def release(self, lease_id: str) -> bool:
         with self._cond:
+            had_lease = lease_id in self._leases
             pool_key = self._release_locked(lease_id)
             self._cond.notify_all()
         if pool_key is not None:
             self._release_device_if_idle(pool_key)
+        return had_lease
 
     def _release_locked(self, lease_id: str) -> str | None:
         rec = self._leases.pop(lease_id, None)
@@ -1990,16 +1992,13 @@ def reconcile_lease_ownership(
 
     if pool_key is None:
         if rec_lost:
-            with manager._cond:
-                still_held = lease_id in manager._leases
-            if still_held:
-                manager.release(lease_id)
+            released = bool(manager.release(lease_id))
             return {
                 "ok": True,
                 "lease_id": lease_id,
                 "owned": False,
-                "released": bool(still_held),
-                "already_released": not bool(still_held),
+                "released": released,
+                "already_released": not released,
                 "stale": True,
                 "lost": True,
                 "pins_preserved": True,
@@ -2037,16 +2036,13 @@ def reconcile_lease_ownership(
                     lost = True
 
     if lost:
-        with manager._cond:
-            still_held = lease_id in manager._leases
-        if still_held:
-            manager.release(lease_id)
+        released = bool(manager.release(lease_id))
         return {
             "ok": True,
             "lease_id": lease_id,
             "owned": False,
-            "released": bool(still_held),
-            "already_released": not bool(still_held),
+            "released": released,
+            "already_released": not released,
             "stale": True,
             "lost": True,
             "pins_preserved": True,

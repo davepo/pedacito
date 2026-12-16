@@ -718,3 +718,150 @@ def test_flag_off_preserves_v092_headroom_and_retry_parity():
             client.chat([{"role": "user", "content": "hi"}], max_tokens=256, stream=False)
         assert "500" in str(exc.value)
         assert len(srv.requests_for("openai")) == 1
+
+
+# ===========================================================================
+# 6. Gate N2 Blocker 4: Metered 500 _Transient, stale tool_calls, atomic lease
+#    release, and no unauthorized hosted fallback on local exhaustion
+# ===========================================================================
+
+def test_metered_transient_500_retains_ambiguous_liability_and_429_releases_unbilled(
+    tmp_path, monkeypatch
+):
+    with LoopbackMultiProviderServer() as srv:
+        # 1. Hosted 500 -> _Transient(status_code=500) must retain ambiguous liability (never $0)
+        srv.enqueue(
+            {"status": 500, "body": {"error": {"message": "internal server error"}}},
+            {"text": "would be retry if unbilled"},
+        )
+        cfg = _hosted_cfg(srv.openai_base_url, headroom_v2=True, price_in=10.0, price_out=30.0)
+        ledger = billing.create_task_ledger(
+            "wp9313-500-transient", max_cost_usd=0.02, strict=True, workspace_root=tmp_path
+        )
+        rb = session_ctx.RunBudget(max_cost_usd=0.02)
+        ctx = session_ctx.SessionContext(session_id="sess-500-transient", run_budget=rb)
+        client = LLMClient(cfg)
+        client.echo_stream = False
+        monkeypatch.setattr(client, "_sleep_cancelable", lambda *_a, **_kw: None)
+
+        with session_ctx.use_session(ctx), billing.use_ledger(ledger, cfg):
+            with pytest.raises(BudgetExceeded):
+                client.chat([{"role": "user", "content": "hello"}], max_tokens=500, stream=False)
+
+        assert len(srv.requests_for("openai")) == 1
+        snap = ledger.snapshot()
+        assert snap["ambiguous_liability_usd"] >= 0.014
+        assert rb.reserved_usd >= 0.014
+        receipt = ledger.export_receipt()
+        amb = [e for e in receipt["entries"] if e["status"] == "ambiguous_retained"]
+        assert len(amb) == 1
+        assert amb[0]["actual_usd"] is None
+        assert amb[0]["retained_liability_usd"] >= 0.014
+
+        # 2. Clean 429 _Transient IS unbilled and retries cleanly within the same tight cap
+    with LoopbackMultiProviderServer() as srv429:
+        cfg429 = _hosted_cfg(srv429.openai_base_url, headroom_v2=True, price_in=10.0, price_out=30.0)
+        srv429.enqueue(
+            {"status": 429, "body": {"error": {"message": "rate limit"}}},
+            {"text": "ok-after-429"},
+        )
+        ledger429 = billing.create_task_ledger(
+            "wp9313-429-transient", max_cost_usd=0.02, strict=True, workspace_root=tmp_path
+        )
+        rb429 = session_ctx.RunBudget(max_cost_usd=0.02)
+        ctx429 = session_ctx.SessionContext(session_id="sess-429-transient", run_budget=rb429)
+        client429 = LLMClient(cfg429)
+        client429.echo_stream = False
+        monkeypatch.setattr(client429, "_sleep_cancelable", lambda *_a, **_kw: None)
+        with session_ctx.use_session(ctx429), billing.use_ledger(ledger429, cfg429):
+            out = client429.chat([{"role": "user", "content": "hello"}], max_tokens=500, stream=False)
+        assert out == "ok-after-429"
+        assert ledger429.snapshot()["ambiguous_liability_usd"] == 0.0
+
+
+def test_stale_tool_calls_from_chat_turn_do_not_block_subsequent_chat_retry():
+    with LoopbackMultiProviderServer() as srv:
+        cfg = _local_cfg(srv.openai_base_url, headroom_v2=True)
+        client = LLMClient(cfg)
+        client.echo_stream = False
+        # Simulate a prior chat_turn() leaving last_tool_calls populated.
+        client.last_tool_calls = [{"id": "tc_prev", "name": "read", "arguments_json": "{}"}]
+
+        srv.enqueue({"text": "clean-chat-after-tool-turn"})
+        out = client.chat([{"role": "user", "content": "hi"}], max_tokens=128, stream=False)
+        assert out == "clean-chat-after-tool-turn"
+        assert client.last_tool_calls == []
+
+        # Also verify _execute_with_retry resets last_tool_calls per attempt so a
+        # retryable error after a previous chat_turn still retries cleanly.
+        client.last_tool_calls = [{"id": "tc_stale", "name": "read", "arguments_json": "{}"}]
+        attempts = {"n": 0}
+
+        def flaky_then_ok(*_a, **_kw):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                err = LLMError("0-token disconnect")
+                err.retryable = True
+                raise err
+            return "recovered"
+
+        assert client._execute_with_retry(flaky_then_ok, [{"role": "user", "content": "hi"}], 64) == "recovered"
+        assert attempts["n"] == 2
+
+
+def test_exhausted_local_oom_and_restart_retries_never_fallback_to_hosted(tmp_path):
+    with LoopbackMultiProviderServer() as local_srv, LoopbackMultiProviderServer() as hosted_srv:
+        # Enqueue OOM failures exceeding max_headroom_retries (1 initial + 2 retries = 3)
+        for _ in range(4):
+            local_srv.enqueue(
+                {"status": 500, "body": {"error": {"message": "CUDA out of memory"}}}
+            )
+        hosted_srv.enqueue({"text": "UNAUTHORIZED HOSTED FALLBACK"})
+
+        cfg = _local_cfg(local_srv.openai_base_url, headroom_v2=True, context_tokens=16384)
+        cfg._free_vram_mb = 2048.0
+        # Attach hosted fallback fields to ensure local exhaustion never escalates/falls back
+        cfg.fallback_base_url = hosted_srv.openai_base_url
+        cfg.hosted_base_url = hosted_srv.openai_base_url
+        cfg.escalate_model = "gpt-4o"
+
+        ledger = billing.create_task_ledger(
+            "wp9313-local-exhaust", max_cost_usd=1.0, strict=True, workspace_root=tmp_path
+        )
+        client = LLMClient(cfg)
+        client.echo_stream = False
+
+        with billing.use_ledger(ledger, cfg):
+            with pytest.raises(LLMError, match="out of memory|500"):
+                client.chat([{"role": "user", "content": "hi"}], max_tokens=4096, stream=False)
+
+        assert len(local_srv.requests_for("openai")) == 3
+        assert hosted_srv.requests_for("openai") == []
+        assert ledger.snapshot()["spent_usd"] == 0.0
+
+
+def test_reconcile_lease_ownership_atomic_released_under_concurrency():
+    mgr = ModelLeaseManager()
+    h = mgr.acquire("s1", LOCAL, "model-a", timeout_s=5.0)
+    mgr._leases[h.lease_id].lost = True
+
+    barrier = threading.Barrier(4)
+    results: list[dict] = []
+    lock = threading.Lock()
+
+    def worker():
+        barrier.wait(timeout=5.0)
+        res = reconcile_lease_ownership(mgr, h, reason="concurrent_lost")
+        with lock:
+            results.append(res)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    released_count = sum(1 for r in results if r["released"] is True)
+    already_count = sum(1 for r in results if r["already_released"] is True)
+    assert released_count == 1
+    assert already_count == 3

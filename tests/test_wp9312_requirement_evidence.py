@@ -499,3 +499,232 @@ def test_r8_new_14_campaign_self_check_json_always_populates_fields(
     assert safe_payload["safe"] is True
     assert safe_payload["active_package_path"] == str(repo / "pedacito")
     assert safe_payload["recommended_command"]
+
+
+# --------------------------------------------------------------------------- #
+# 8. Gate N2 Blocker 1: Agent.apply_edit_intents E2E & observe_edit regression
+# --------------------------------------------------------------------------- #
+
+def test_agent_apply_edit_intents_populates_clause_map_and_regresses_on_subsequent_ops(tmp_path):
+    from pedacito import index as index_mod
+    from pedacito.agent import Agent
+
+    (tmp_path / "app.py").write_text("def compute():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "helper.py").write_text("def assist():\n    return 2\n", encoding="utf-8")
+
+    cfg = Config()
+    cfg.log_events = False
+    cfg.log_sessions = False
+    cfg.use_memory = False
+    cfg.use_skills = False
+    cfg.allow_mcp = False
+    cfg.git_context = False
+    cfg.static_gate = False
+    cfg.frontend_contracts = False
+    cfg.interface_lock = False
+    cfg.lang_gates = False
+    cfg.verify_tests = False
+    cfg.auto_heal_imports = False
+
+    idx = index_mod.build([str(tmp_path)], cfg, root=tmp_path, summarise=False, verbose=False)
+    task = "Update compute in app.py and update assist in helper.py"
+
+    class FakeClient:
+        def __init__(self, c):
+            self.cfg = c
+            self.site = ""
+            self.stats = {"completion_tokens": 0}
+            self.stream_truncated = False
+
+        def chat(self, messages, **_kw):
+            prompt = messages[-1]["content"]
+            if "file: app.py" in prompt:
+                return (
+                    "--- FILE: app.py SYMBOL compute\n"
+                    "<<<<<<< SEARCH\n"
+                    "=======\n"
+                    "def compute():\n    return 42\n"
+                    ">>>>>>> REPLACE\n"
+                )
+            return (
+                "--- FILE: helper.py SYMBOL assist\n"
+                "<<<<<<< SEARCH\n"
+                "=======\n"
+                "def assist():\n    return 99\n"
+                ">>>>>>> REPLACE\n"
+            )
+
+    agent = Agent(idx, FakeClient(cfg), cfg)
+    agent.requirements = verify.RequirementTracker(task)
+    # Seed read spans so stale preimage check passes and spans get evicted on apply
+    agent.record_read_span("app.py", 1, 2)
+    agent.record_read_span("helper.py", 1, 2)
+
+    intents = [
+        {"file": "app.py", "symbol": "compute", "intended_change": "return 42"},
+        {"file": "helper.py", "symbol": "assist", "intended_change": "return 99"},
+    ]
+    results, _reply, _findings = agent.apply_edit_intents(task, "", intents, verbose=False)
+    assert len(results) == 2
+    assert all(r.ok for r in results)
+
+    # Read spans were evicted by invalidate_files(reason="edit_applied"),
+    # while requirements kept their edit_spans and verification state.
+    assert agent._read_spans == {}
+    cmap = agent.requirements.clause_map()
+    assert cmap.get("app.py") == ["R1"]
+    assert cmap.get("helper.py") == ["R2"]
+    unaccepted = [
+        req.req_id or req.text
+        for req in agent.requirements
+        if req.is_edit and req.state in (
+            verify.REQ_UNLOCATED, verify.REQ_LOCATED, verify.REQ_READ
+        )
+    ]
+    assert unaccepted == []
+    assert agent.requirements.items[0].state == verify.REQ_VERIFIED
+    assert agent.requirements.items[1].state == verify.REQ_VERIFIED
+
+    # Subsequent edit touching a file in verified_files/edit_spans without hunk term
+    # overlap must still demote REQ_VERIFIED -> REQ_EDITED and clear verification.
+    r1, r2 = agent.requirements.items
+    # Replace task text on R1 with one that doesn't name the file directly to test
+    # verified_files/edit_spans invalidation regardless of hunk term overlap.
+    r1.text = "Adjust main calculation"
+    r1.terms = ["calculation"]
+    rev2 = WorkspaceRevision(1, "bead1234", 2)
+    agent.requirements.observe_edit(
+        [{"file": "app.py", "search": "return 42", "replace": "return 43", "ok": True}],
+        workspace_revision=rev2,
+    )
+    assert r1.state == verify.REQ_EDITED
+    assert r1.tested is False
+    assert r1.check_cmd == ""
+    assert r1.evidence_sha == ""
+    assert r1.verified_files == []
+    assert r2.state == verify.REQ_VERIFIED
+
+    # Re-verify R1, then rename via agent.invalidate_files(..., reason="rename") -> regresses R1
+    agent.requirements.observe_verified(["app.py"], workspace_revision=rev2, check_cmd="pytest -q")
+    assert r1.state == verify.REQ_VERIFIED
+    agent.invalidate_files("app.py", reason="rename")
+    assert r1.state == verify.REQ_LOCATED
+    assert r1.verified is False
+    unaccepted_after_rename = [
+        req.req_id or req.text
+        for req in agent.requirements
+        if req.is_edit and req.state in (
+            verify.REQ_UNLOCATED, verify.REQ_LOCATED, verify.REQ_READ
+        )
+    ]
+    assert unaccepted_after_rename == ["R1"]
+
+    # Re-edit/verify R1, then full rollback via agent.invalidate_all(reason="rollback") -> regresses all
+    agent.requirements.observe_edit(file="app.py", workspace_revision=rev2)
+    agent.requirements.observe_verified(["app.py"], workspace_revision=rev2, check_cmd="pytest -q")
+    agent.invalidate_all(reason="rollback")
+    assert r1.state == verify.REQ_LOCATED
+    assert r2.state == verify.REQ_LOCATED
+    assert r1.verified is False
+    assert r2.verified is False
+
+
+# --------------------------------------------------------------------------- #
+# 9. Gate N2 Blocker 2: RecoveryStore fault-injection & dotfile tests
+# --------------------------------------------------------------------------- #
+
+def test_recovery_store_fault_injection_traversal_hashes_blob_perms_and_replace(
+    tmp_path, monkeypatch
+):
+    store = recovery_store.RecoveryStore(tmp_path / "store")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("do-not-touch\n", encoding="utf-8")
+
+    # 1. Path traversal (../, absolute path) and symlink escape refusal
+    bad_sha = store.put(b"evil")
+    for bad_path in ("../outside.txt", str(outside), "sub/../../outside.txt"):
+        with pytest.raises(ValueError):
+            store.selective_rollback(ws, {bad_path: bad_sha})
+    assert outside.read_text(encoding="utf-8") == "do-not-touch\n"
+
+    escape_dir = ws / "escape_dir"
+    escape_dir.symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="escapes"):
+        store.selective_rollback(ws, {"escape_dir/outside.txt": bad_sha})
+    escape_link = ws / "escape_link.txt"
+    escape_link.symlink_to(outside)
+    with pytest.raises(ValueError, match="escapes"):
+        store.selective_rollback(ws, {"escape_link.txt": bad_sha})
+    assert outside.read_text(encoding="utf-8") == "do-not-touch\n"
+
+    # 2. verify_manifest preserves dotfiles like .env and ./.env
+    dot_sha = store.put(b"SECRET=1\n")
+    ok_dot, inv_dot = store.verify_manifest({"./.env": dot_sha}, targets=[".env"])
+    assert ok_dot is True and inv_dot == []
+    missing_sha = hashlib.sha256(b"missing-blob-bytes").hexdigest()
+    ok_bad_dot, inv_bad_dot = store.verify_manifest({".env": missing_sha}, targets=["./.env"])
+    assert ok_bad_dot is False and inv_bad_dot == [".env"]
+
+    # 3. expected_hashes mismatch aborts BEFORE any disk mutation
+    orig_a = b"a = orig\n"
+    orig_b = b"b = orig\n"
+    sha_a = store.put(orig_a)
+    sha_b = store.put(orig_b)
+    (ws / "a.py").write_bytes(b"a = cur\n")
+    (ws / "b.py").write_bytes(b"b = cur\n")
+    (ws / "extra.py").write_bytes(b"temp\n")
+    manifest = {"a.py": sha_a, "b.py": sha_b, "extra.py": None}
+    with pytest.raises(ValueError, match="preimage mismatch"):
+        store.selective_rollback(
+            ws,
+            manifest,
+            expected_hashes={"b.py": recovery_store.sha256_bytes(b"wrong")},
+        )
+    assert (ws / "a.py").read_bytes() == b"a = cur\n"
+    assert (ws / "b.py").read_bytes() == b"b = cur\n"
+    assert (ws / "extra.py").exists()
+
+    # 4. Missing blob raises ValueError cleanly without mutating disk
+    with pytest.raises(ValueError, match="missing recovery blob"):
+        store.selective_rollback(ws, {"a.py": missing_sha, "extra.py": None})
+    assert (ws / "a.py").read_bytes() == b"a = cur\n"
+    assert (ws / "extra.py").exists()
+
+    # 5. Permission (0o755 / 0o600) preservation on restore
+    exec_file = ws / "run.sh"
+    priv_file = ws / "secret.cfg"
+    exec_orig = b"#!/bin/sh\necho ok\n"
+    priv_orig = b"token=abc\n"
+    exec_sha = store.put(exec_orig)
+    priv_sha = store.put(priv_orig)
+    exec_file.write_bytes(b"#!/bin/sh\necho dirty\n")
+    priv_file.write_bytes(b"token=dirty\n")
+    os.chmod(exec_file, 0o755)
+    os.chmod(priv_file, 0o600)
+
+    rb_res = store.selective_rollback(
+        ws,
+        {"run.sh": exec_sha, "secret.cfg": priv_sha},
+    )
+    assert rb_res["restored"] == ["run.sh", "secret.cfg"]
+    assert exec_file.read_bytes() == exec_orig
+    assert priv_file.read_bytes() == priv_orig
+    assert (exec_file.stat().st_mode & 0o777) == 0o755
+    assert (priv_file.stat().st_mode & 0o777) == 0o600
+
+    # 6. os.replace OSError cleans up temp files with no torn write
+    (ws / "atomic.txt").write_bytes(b"dirty-atomic\n")
+    atomic_orig = b"clean-atomic\n"
+    atomic_sha = store.put(atomic_orig)
+
+    def boom_replace(_src, _dst):
+        raise OSError("simulated rename failure")
+
+    monkeypatch.setattr(recovery_store.os, "replace", boom_replace)
+    with pytest.raises(OSError, match="simulated rename failure"):
+        store.selective_rollback(ws, {"atomic.txt": atomic_sha})
+    assert (ws / "atomic.txt").read_bytes() == b"dirty-atomic\n"
+    leftover_tmps = [p for p in ws.iterdir() if ".rb-tmp" in p.name]
+    assert leftover_tmps == []

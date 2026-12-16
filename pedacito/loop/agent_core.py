@@ -567,12 +567,13 @@ class Agent:
                 sp for sp in ev_spans
                 if _norm_key(getattr(sp, "file", "") or "") not in keys
             ]
-        req_inv = getattr(getattr(self, "requirements", None), "invalidate_files", None)
-        if callable(req_inv):
-            try:
-                req_inv(list(paths))
-            except Exception:
-                pass
+        if reason != "edit_applied":
+            req_inv = getattr(getattr(self, "requirements", None), "invalidate_files", None)
+            if callable(req_inv):
+                try:
+                    req_inv(list(paths))
+                except Exception:
+                    pass
         self._mutation_seq = int(getattr(self, "_mutation_seq", 0) or 0) + 1
         self.current_workspace_revision()
         return evicted

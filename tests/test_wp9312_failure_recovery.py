@@ -349,12 +349,20 @@ def test_flag_on_repair_from_findings_uses_bounded_guidance_and_fails_closed(tmp
 def test_post_edit_v2_preserves_partial_progress_and_isolates_baseline_and_env(
     tmp_path, monkeypatch
 ):
-    from pedacito import loop
+    from pedacito import events as events_mod, loop
 
     cfg = _cfg(v2=True)
     cfg.verify_tests = True
     cfg.allow_shell = True
     cfg.repair_rounds = 2
+
+    emitted_events: list[tuple[str, dict]] = []
+
+    class FakeLog:
+        def emit(self, kind, **fields):
+            emitted_events.append((kind, fields))
+
+    monkeypatch.setattr(events_mod, "get", lambda *_a, **_k: FakeLog())
 
     repair_calls = []
 
@@ -378,6 +386,10 @@ def test_post_edit_v2_preserves_partial_progress_and_isolates_baseline_and_env(
     assert preexisting1 is True
     assert repair_calls == []
     assert res1[0].ok is True and res1[0].file == "a.py"
+    fc_events = [f for k, f in emitted_events if k == "failure_classified"]
+    assert fc_events
+    assert fc_events[-1]["failure_class"] == "pre_existing_failure"
+    assert fc_events[-1]["bounded_action"] == "preserve"
 
     # 2. Environment fault fails closed without calling repair & preserves partial valid edits
     monkeypatch.setattr(
@@ -393,6 +405,88 @@ def test_post_edit_v2_preserves_partial_progress_and_isolates_baseline_and_env(
     assert repair_calls == []
     assert cfg._tests_infra_kind in ("missing_dependency", "infra")
     assert res2[0].ok is True
+    fc_events_2 = [f for k, f in emitted_events if k == "failure_classified"]
+    assert fc_events_2[-1]["failure_class"] == "environment_fault"
+
+
+def test_gate_and_repair_from_findings_ignore_stale_prior_batch_edit_errors(
+    tmp_path, monkeypatch
+):
+    from pedacito import events as events_mod, loop
+
+    cfg = _cfg(v2=True)
+    cfg.static_gate = True
+    cfg.repair_rounds = 1
+
+    emitted_events: list[tuple[str, dict]] = []
+
+    class FakeLog:
+        def emit(self, kind, **fields):
+            emitted_events.append((kind, fields))
+
+    monkeypatch.setattr(events_mod, "get", lambda *_a, **_k: FakeLog())
+    monkeypatch.setattr(
+        loop,
+        "_new_static_errors",
+        lambda *_a, **_k: ["app.py:1: undefined name 'missing_sym'"],
+    )
+
+    captured_prompts: list[str] = []
+
+    class FakeAgent:
+        def __init__(self):
+            self.cfg = cfg
+            self.index = types.SimpleNamespace(root=tmp_path)
+
+        def _emit(self, name, **kw):
+            emitted_events.append((name, kw))
+
+        def _task_budget_exceeded(self, _label):
+            return False
+
+        def _repair_source(self, _failures, _prev=""):
+            return ""
+
+        def _failed_block_texts(self, _reply, _failures):
+            return ""
+
+        def _role_client(self, _role):
+            return object()
+
+        def _answer_sys(self, _task):
+            return "SYS"
+
+        def _record_failed_hypothesis(self, *_a):
+            pass
+
+        def _format_hypothesis_ledger(self):
+            return ""
+
+        def _auto_rehydrate(self, _findings):
+            return ""
+
+        def _rehydration_rounds_left(self):
+            return 0
+
+        def _chat_needs(self, _fn, msgs):
+            captured_prompts.append(msgs[-1]["content"])
+            return ""
+
+        def _repair_from_findings(self, task, reply, errors, results, findings=None, *, test_lock=True):
+            return loop_repair.repair_from_findings(
+                self, task, reply, errors, results, findings=findings, test_lock=test_lock
+            )
+
+    stale_results = [_ok("app.py"), _fail("stale.py", "SEARCH block did not match")]
+    loop._post_edit_tests(
+        tmp_path, cfg, FakeAgent(), types.SimpleNamespace(root=tmp_path),
+        "fix app.py", stale_results, "reply", None, None, ["app.py"],
+    )
+    fc_events = [f for k, f in emitted_events if k == "failure_classified"]
+    assert len(fc_events) >= 2
+    assert all(ev["failure_class"] == "implementation_failure" for ev in fc_events)
+    assert all(ev["bounded_action"] == "narrow" for ev in fc_events)
+    assert captured_prompts and "BOUNDED RECOVERY (implementation_failure -> narrow)" in captured_prompts[0]
 
 
 def test_post_edit_v2_protects_external_edits_during_frontend_rollback(tmp_path, monkeypatch):
@@ -437,6 +531,62 @@ def test_post_edit_v2_protects_external_edits_during_frontend_rollback(tmp_path,
 
     # External edit on disk was NOT overwritten; owned broken edit WAS rolled back
     assert (tmp_path / "ext.js").read_text(encoding="utf-8") == "external_user_edit();\n"
+    assert (tmp_path / "owned.js").read_text(encoding="utf-8") == "owned_original();\n"
+
+
+def test_post_edit_v2_rollback_frontend_fails_closed_on_read_error_and_untracked_backup_diff(
+    tmp_path, monkeypatch
+):
+    from pedacito import fileio, loop, verify
+
+    cfg = _cfg(v2=True)
+    cfg.frontend_contracts = True
+    cfg.repair_rounds = 0
+
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+    (backup_dir / "unreadable.js").write_text("orig_unreadable();\n", encoding="utf-8")
+    (backup_dir / "untracked_ext.js").write_text("orig_untracked();\n", encoding="utf-8")
+    (backup_dir / "owned.js").write_text("owned_original();\n", encoding="utf-8")
+
+    (tmp_path / "unreadable.js").write_text("externally_changed_unreadable();\n", encoding="utf-8")
+    (tmp_path / "untracked_ext.js").write_text("external_change_without_result();\n", encoding="utf-8")
+    (tmp_path / "owned.js").write_text("broken_agent_write();\n", encoding="utf-8")
+
+    orig_read = fileio.read
+
+    def faulty_read(path, *a, **kw):
+        if Path(path).name == "unreadable.js":
+            raise OSError("simulated disk read error")
+        return orig_read(path, *a, **kw)
+
+    monkeypatch.setattr(fileio, "read", faulty_read)
+    monkeypatch.setattr(
+        loop, "_new_frontend_errors",
+        lambda *_a, **_k: ["FrontendContractError in owned.js:1: missing #app"],
+    )
+    monkeypatch.setattr(verify, "creation_aware_frontend_errors", lambda _r, fe, **_k: (fe, []))
+
+    class FakeAgent:
+        def _repair_from_findings(self, *_a):
+            return ""
+
+        def _apply_once(self, *_a):
+            return []
+
+    results = [
+        _ok("unreadable.js", "orig_unreadable();\n", "agent_write();\n"),
+        _ok("owned.js", "owned_original();\n", "broken_agent_write();\n"),
+    ]
+    idx = types.SimpleNamespace(root=tmp_path)
+    loop._post_edit_tests(
+        tmp_path, cfg, FakeAgent(), idx, "update ui", results, "reply",
+        backup_dir, None, ["unreadable.js", "owned.js"],
+    )
+
+    # Read error failed closed (file untouched); untracked backup diff failed closed; owned rolled back
+    assert (tmp_path / "unreadable.js").read_text(encoding="utf-8") == "externally_changed_unreadable();\n"
+    assert (tmp_path / "untracked_ext.js").read_text(encoding="utf-8") == "external_change_without_result();\n"
     assert (tmp_path / "owned.js").read_text(encoding="utf-8") == "owned_original();\n"
 
 

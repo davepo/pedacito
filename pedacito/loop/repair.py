@@ -1596,7 +1596,6 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             f_list = [verify_mod.Finding(kind, "error", "", str(e)) for e in (raw_errors or ())]
         cls = _svc.classify_failure_v2(
             findings=f_list,
-            edit_errors=[r for r in (results or ()) if not getattr(r, "ok", True)],
             cfg=cfg,
         )
         _emit_v2_classification(cls, round_)
@@ -1655,16 +1654,29 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             for rel in dict.fromkeys(rels):
                 if rel in stale_files:
                     continue
+                try:
+                    disk_path = security_mod.resolve_safe_path(root, rel)
+                except Exception:
+                    continue
                 recorded_after = after_by_file.get(rel)
                 if recorded_after is not None:
                     try:
-                        disk_path = security_mod.resolve_safe_path(root, rel)
                         if disk_path.is_file():
                             disk_text, _ = fileio.read(disk_path)
                             if disk_text != recorded_after:
                                 continue
                     except Exception:
-                        pass
+                        continue
+                elif backup_dir is not None:
+                    backup_file = Path(backup_dir) / rel
+                    if backup_file.is_file():
+                        try:
+                            if not disk_path.is_file():
+                                continue
+                            if disk_path.read_bytes() != backup_file.read_bytes():
+                                continue
+                        except Exception:
+                            continue
                 safe_rels.append(rel)
             rels = safe_rels
         if not rels:
@@ -2203,7 +2215,6 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             test_cls = _svc.classify_failure_v2(
                 test_output=out,
                 baseline_failures=base_failures,
-                edit_errors=[r for r in (results or ()) if not getattr(r, "ok", True)],
                 cfg=cfg,
             )
             _emit_v2_classification(test_cls, round_)
@@ -2361,7 +2372,11 @@ def repair_from_findings(agent, task: str, reply: str, errors,
     if v2_on:
         cls = _svc.classify_failure_v2(
             findings=errors,
-            edit_errors=[r for r in (results or ()) if not getattr(r, "ok", True)],
+            edit_errors=(
+                None
+                if errors
+                else [r for r in (results or ()) if not getattr(r, "ok", True)]
+            ),
             cfg=agent.cfg,
         )
         if hasattr(agent, "_emit"):
