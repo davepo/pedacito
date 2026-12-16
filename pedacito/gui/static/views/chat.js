@@ -501,6 +501,37 @@ function handlePromptPaste(e) {
 }
 
 
+function ChatStatusAnnouncer() {
+  const j = job();
+  const s = S.status || {};
+  const [text, setText] = useState('');
+  const prevJobRef = useRef(0);
+  const lastAtRef = useRef(0);
+  useEffect(() => {
+    const jid = j ? Number(j.id || 0) : 0;
+    const prevId = prevJobRef.current;
+    const now = Date.now();
+    if (jid && jid !== prevId) {
+      prevJobRef.current = jid;
+      if (now - lastAtRef.current >= 1500) {
+        lastAtRef.current = now;
+        setText(PDC.t('gui.a11y.run_started', { title: j.title || 'task' }, 'Run started: ' + (j.title || 'task')));
+      }
+    } else if (!jid && prevId) {
+      prevJobRef.current = 0;
+      const term = String(s.terminal_status || '').toLowerCase();
+      const failed = term === 'failed' || term === 'error' || !!s.error;
+      if (now - lastAtRef.current >= 1500) {
+        lastAtRef.current = now;
+        setText(failed
+          ? PDC.t('gui.a11y.run_failed', null, 'Run failed')
+          : PDC.t('gui.a11y.run_finished', null, 'Run finished'));
+      }
+    }
+  }, [j && j.id, s.terminal_status, s.error]);
+  return html`<div id="chatStreamStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true">${text}</div>`;
+}
+
 function MessageList() {
   const listRef = useRef(null);
   const j = job();
@@ -519,12 +550,19 @@ function MessageList() {
     stick.current = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 90;
   };
   const msgs = S.msgs;
-  return html`
-    <div id="messages" ref=${listRef} onscroll=${onscroll}>
-      ${!msgs.length && !j ? html`<${Hello}/>` : null}
-      ${msgs.map((m) => html`<${MessageView} key=${m.id} m=${m}/>`)}
-      <${LiveInlineActivity} />
-    </div>`;
+  return [
+    html`<${ChatStatusAnnouncer} key="announcer" />`,
+    html`
+      <div id="messages" ref=${listRef} role="log" aria-live="polite" aria-relevant="additions"
+           aria-label=${PDC.t('gui.a11y.chat_transcript', null, 'Chat transcript')} onscroll=${onscroll}>
+        ${!msgs.length && !j ? html`<${Hello}/>` : null}
+        ${msgs.map((m) => {
+          const live = m.role === 'stream' || m.role === 'activity';
+          return html`<${MessageView} key=${String(m.id) + ':' + (live ? 'live' : 'settled')} m=${m}/>`;
+        })}
+        <${LiveInlineActivity} />
+      </div>`,
+  ];
 }
 
 
@@ -962,7 +1000,7 @@ function LiveInlineActivity() {
   const subs = (j && j.subagents) || [];
   if (!rText && !tl.length && !subs.length && !liveAgents.length && !hasSseSubs) return null;
   return html`
-    <div class="msg assistant live-inline-card" id="liveInlineCard">
+    <div class="msg assistant live-inline-card" id="liveInlineCard" aria-live="off" aria-busy="true">
       <div class="bubble">
         <${ReasoningBlock} text=${rText} ms=${rMs} live=${!!(j && j.stream_phase === 'reasoning')} />
         <${ToolTimelineList} items=${tl} />
@@ -1172,7 +1210,7 @@ function FoldMsg(props) {                 // stream / activity transcripts
     : 'Lookups \u00B7 ' + lineCount;
   if (m.role === 'stream' && !shownText) return null;
   return html`
-    <div class=${'msg ' + m.role}>
+    <div class=${'msg ' + m.role} aria-live="off" aria-busy=${jobActive(m.job) ? 'true' : null}>
       <details class=${m.role} open=${open} ontoggle=${(e) => { m.uiOpen = e.target.open; }}>
         <summary>${summary}</summary>
         <pre ref=${preRef} onScroll=${(e) => {
@@ -1815,11 +1853,33 @@ function PromptQueueDrawer() {
 // button. It sits above the composer and never joins the message list.
 function BtwOverlay() {
   const b = S.btw;
-  return html`<div id="btwOverlay" class="btw-overlay" role="dialog" aria-label="Side question">
+  const closeRef = useRef(null);
+  useEffect(() => {
+    const prev = document.activeElement;
+    const onKey = (e) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        e.stopPropagation();
+        btwClose();
+      }
+    };
+    document.addEventListener('keydown', onKey, true);
+    if (closeRef.current) try { closeRef.current.focus({ preventScroll: true }); } catch (e) {}
+    return () => {
+      document.removeEventListener('keydown', onKey, true);
+      const active = document.activeElement;
+      if (!active || active === document.body || (active.closest && active.closest('#btwOverlay'))) {
+        const target = (prev && prev.isConnected && typeof prev.focus === 'function') ? prev : $('btwBtn');
+        if (target && typeof target.focus === 'function') { try { target.focus({ preventScroll: true }); } catch (e) {} }
+      }
+    };
+  }, []);
+  return html`<div id="btwOverlay" class="btw-overlay" role="dialog" aria-label="Side question"
+                   onKeyDown=${(e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); btwClose(); } }}>
     <div class="btw-head">
       <b>/btw</b>
       <span class="muted small-text">${b.busy ? 'thinking\u2026' : (b.answer && b.answer.model ? b.answer.model : '')}</span>
-      <button class="small" title="Close" onClick=${btwClose}>\u00d7</button>
+      <button ref=${closeRef} class="small" title="Close" aria-label="Close" onClick=${btwClose}>\u00d7</button>
     </div>
     ${b.query ? html`<div class="btw-q"><span class="tag">question</span> ${b.query}</div>` : null}
     ${b.error ? html`<div class="note-box err">${b.error}</div>` : null}
@@ -2578,6 +2638,21 @@ function Composer() {
       })}
       <div class="ctx-foot">\u2191\u2193 move \u00B7 Enter/Tab expand \u00B7 Esc dismiss</div>
     </div>`;
+  useEffect(() => {
+    if (!S.ui.optsOpen) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape' && !e.defaultPrevented && !document.querySelector('.overlay')) {
+        e.preventDefault();
+        e.stopPropagation();
+        S.ui.optsOpen = false;
+        emit();
+        const btn = $('optsBtn');
+        if (btn) try { btn.focus({ preventScroll: true }); } catch (err) {}
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [S.ui.optsOpen]);
   const optsBox = !S.ui.optsOpen ? null : (() => {
     let style = '';
     const panel = document.getElementById('chatPanel');
@@ -2615,7 +2690,7 @@ function Composer() {
            if (e.dataTransfer && e.dataTransfer.files.length) attachFiles(e.dataTransfer.files);
          }}>
       <${PromptQueueDrawer} />
-      ${S.btw.open ? BtwOverlay() : null}
+      ${S.btw.open ? html`<${BtwOverlay} />` : null}
       <div class="composer-resizer"
            title="Drag to resize composer (double-click to toggle expand/compact)"
            onMousedown=${dragComposer} onDblclick=${toggleComposer}></div>
@@ -2966,19 +3041,20 @@ function OptField(props) {
   const set = useCallback((v) => { S.opts[mode][o.k] = v; saveOpts(); emit(); }, [o.k, mode]);
   let el;
   if (o.k === 'architect_provider') {
-    // Hybrid Stage-1 planner: exclude image-only models and badge hosted ones.
+    // Hybrid Stage-1 planner: exclude image-only models and group Local / Hosted consistently.
     const s = S.status || {};
-    const cal = s.calibration || {};
-    const names = (s.profiles || []).filter((n) => !(cal[n] && cal[n].is_image_model));
+    const org = PDC.organizeProfiles ? PDC.organizeProfiles(s) : { groups: { local: [], hosted: [], image: [] } };
     const models = s.profile_models || {};
     const cur = val || s.architect_provider || '';
+    const renderOpt = (n, isHosted) => html`<option key=${n} value=${n}>${n + (models[n] ? ' \u00b7 ' + models[n] : '') + (isHosted ? ' [hosted]' : '')}</option>`;
     el = html`<select value=${cur} onchange=${(e) => set(e.target.value)}>
       <option value="">None (single-model runs)</option>
-      ${names.map((n) => {
-        const hosted = !!(cal[n] && cal[n].is_hosted);
-        const tag = hosted ? ' [hosted]' : '';
-        return html`<option key=${n} value=${n}>${n + (models[n] ? ' \u00b7 ' + models[n] : '') + tag}</option>`;
-      })}
+      ${org.groups.local.length ? html`<optgroup label=${PDC.t('settings.profiles.group.local', null, 'Local')}>
+        ${org.groups.local.map((n) => renderOpt(n, false))}
+      </optgroup>` : null}
+      ${org.groups.hosted.length ? html`<optgroup label=${PDC.t('settings.profiles.group.hosted', null, 'Hosted')}>
+        ${org.groups.hosted.map((n) => renderOpt(n, true))}
+      </optgroup>` : null}
     </select>`;
   } else if (o.type === 'select') {
     el = html`<select value=${val} onchange=${(e) => set(e.target.value)}>

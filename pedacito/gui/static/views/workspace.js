@@ -131,14 +131,19 @@ function LiveStreamDrawer() {
                 onClick=${() => stop(forceStopReady)}>${stopLabel}</button>
       </div>
       ${open ? html`
-        <div class="live-tabs">
+        <div class="live-tabs" role="tablist" onKeyDown=${(e) => handleTablistKeyDown(e)}>
           <button class=${'live-tab' + (tab === 'reasoning' ? ' on' : '')}
+                  role="tab" aria-selected=${tab === 'reasoning' ? 'true' : 'false'}
+                  tabIndex=${tab === 'reasoning' ? 0 : -1}
                   onClick=${() => setTab('reasoning')}>Reasoning ${'<think>'}</button>
           <button class=${'live-tab' + (tab === 'content' ? ' on' : '')}
+                  role="tab" aria-selected=${tab === 'content' ? 'true' : 'false'}
+                  tabIndex=${tab === 'content' ? 0 : -1}
                   onClick=${() => setTab('content')}>Live Output</button>
           <span class="muted small-text grow">${stopped ? label : (stickRef.current ? 'auto-scrolling' : 'paused')}</span>
         </div>
         <pre class=${'live-pane ' + (tab === 'reasoning' ? 'reason-text' : 'output-text')}
+             aria-live="off"
              ref=${paneRef}
              onScroll=${(e) => {
                const el = e.currentTarget;
@@ -1347,6 +1352,33 @@ function placeDropdown(wrap, menu) {
   menu.style.setProperty('--menu-top', Math.round(top) + 'px');
 }
 
+function handleTablistKeyDown(e, opts) {
+  if (!e || e.ctrlKey || e.metaKey || e.altKey) return;
+  const key = e.key;
+  if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') return;
+  const list = e.currentTarget;
+  if (!list || !list.querySelectorAll) return;
+  const tabs = Array.from(list.querySelectorAll('[role="tab"]:not(:disabled)'))
+    .filter((el) => !el.hidden && !el.closest('[hidden]'));
+  if (!tabs.length) return;
+  const cur = (e.target && e.target.closest) ? e.target.closest('[role="tab"]') : null;
+  let idx = cur ? tabs.indexOf(cur) : tabs.findIndex((el) => el.getAttribute('aria-selected') === 'true');
+  if (idx < 0) idx = 0;
+  let nextIdx = idx;
+  if (key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+  else if (key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+  else if (key === 'Home') nextIdx = 0;
+  else if (key === 'End') nextIdx = tabs.length - 1;
+  const next = tabs[nextIdx];
+  if (!next) return;
+  e.preventDefault();
+  e.stopPropagation();
+  tabs.forEach((t) => { t.tabIndex = (t === next ? 0 : -1); });
+  try { next.focus({ preventScroll: true }); } catch (err) { try { next.focus(); } catch (e2) {} }
+  if (opts && typeof opts.onSelect === 'function') opts.onSelect(next, nextIdx);
+  else next.click();
+}
+
 function Menu(props) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
@@ -1354,7 +1386,14 @@ function Menu(props) {
   useEffect(() => {
     if (!open) return;
     const closeOn = (e) => { if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false); };
-    const onKey = (e) => { if (e.key === 'Escape') setOpen(false); };
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setOpen(false);
+        const btn = wrapRef.current && wrapRef.current.querySelector('.menubtn button, .menubtn [tabindex], button');
+        if (btn && typeof btn.focus === 'function') { try { btn.focus({ preventScroll: true }); } catch (err) {} }
+      }
+    };
     const t = setTimeout(() => document.addEventListener('mousedown', closeOn), 0);
     document.addEventListener('keydown', onKey);
     return () => { clearTimeout(t); document.removeEventListener('mousedown', closeOn); document.removeEventListener('keydown', onKey); };
@@ -1369,7 +1408,7 @@ function Menu(props) {
     </span>`;
 }
 function MenuItem(props) {
-  return html`<button class="menuitem" disabled=${!!props.disabled} title=${props.title || ''}
+  return html`<button class="menuitem" role="menuitem" disabled=${!!props.disabled} title=${props.title || ''}
                        onClick=${() => { if (!props.disabled) props.action(); }}>${props.label}</button>`;
 }
 
@@ -1401,7 +1440,8 @@ export {
   LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab,
   WorkspacePromptTab, addMsg, askHow, buildIndex, captureScrollAnchor,
   collapseDone, composerHeightNow, computeVirtualWindow, connect, dragChat,
-  dragComposer, dragRight, dragTerm, ensureIndexVisible, fmtTime, helpClose,
+  dragComposer, dragRight, dragTerm, ensureIndexVisible, fmtTime,
+  handleTablistKeyDown, helpClose,
   helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles,
   loadPreview, loadSnapshot, markPlanGenerating, newThread, openProject, peek,
   placeDropdown, planIsComplete, previewSrc, reconcileMessages,

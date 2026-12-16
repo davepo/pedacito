@@ -24,7 +24,7 @@ import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
 import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal, showThemeConflictDialog } from './views/themes.js';
 import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
-import { LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, toggleComposer, useForceStopReady } from './views/workspace.js';
+import { LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, toggleComposer, useForceStopReady } from './views/workspace.js';
 
 // ------------------------------------------------------------------ helpers ---
 const $ = (id) => document.getElementById(id);
@@ -296,6 +296,11 @@ PDC.modal = (title, body, buttons, opts) => {
   }
   const id = ++modalSeq;
   const prevFocus = document.activeElement;
+  let fallbackFocus = opts.returnFocus || null;
+  if (!fallbackFocus && prevFocus && prevFocus.closest) {
+    const mw = prevFocus.closest('.menuwrap');
+    if (mw) fallbackFocus = mw.querySelector('.menubtn button, .menubtn [tabindex], button');
+  }
   const overlay = h('div', { class: 'overlay', 'data-modal-id': String(id) });
   let closed = false;
   const close = () => {
@@ -308,10 +313,14 @@ PDC.modal = (title, body, buttons, opts) => {
     _syncModalChrome();
     const nextTop = modalStack.length ? modalStack[modalStack.length - 1] : null;
     if (nextTop && nextTop.box && nextTop.box.isConnected) {
-      const f = _modalFocusables(nextTop.box)[0] || nextTop.box;
+      const f = (prevFocus && prevFocus.isConnected && nextTop.box.contains(prevFocus))
+        ? prevFocus
+        : (_modalFocusables(nextTop.box)[0] || nextTop.box);
       try { f.focus({ preventScroll: true }); } catch (e) {}
     } else if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
       try { prevFocus.focus({ preventScroll: true }); } catch (e) {}
+    } else if (fallbackFocus && fallbackFocus.isConnected && typeof fallbackFocus.focus === 'function') {
+      try { fallbackFocus.focus({ preventScroll: true }); } catch (e) {}
     }
     if (opts.onClose) opts.onClose();
   };
@@ -1306,8 +1315,9 @@ function SessionTabBar() {
     attention_state: S.status.attention_state || 'idle',
   }];
   return html`
-    <div id="sessionArea">
-      <div class="session-bar" id="sessionBar" role="tablist">
+    <nav id="sessionArea" aria-label=${PDC.t('gui.a11y.sessions_nav', null, 'Sessions navigation')}>
+      <div class="session-bar" id="sessionBar" role="tablist"
+           onKeyDown=${(e) => handleTablistKeyDown(e)}>
         <button class="sess-scroll" id="sessScrollL" title="scroll tabs left"
                 aria-label="scroll tabs left" onClick=${() => scrollSessionTabs(-1)}>\u2039</button>
         <div class="session-tabs" id="sessionTabs">
@@ -1324,7 +1334,7 @@ function SessionTabBar() {
                 onClick=${toggleSessionsSidebar}>${open ? '\u25BE' : '\u25B8'} ${PDC.t('gui.session.sidebar', null, 'Sessions')}</button>
       </div>
       ${open ? html`<${SessionsSidebar} />` : null}
-    </div>`;
+    </nav>`;
 }
 
 async function switchProfile(name) {
@@ -2526,11 +2536,46 @@ PDC.openDebugReport = debugReportDialog;
 function pruneDialog() { return openPruneDialog(); }
 function resetDialog() { return openResetDialog(); }
 
+PDC.handleTablistKeyDown = handleTablistKeyDown;
+PDC.organizeProfiles = (src, fallbackNames) => {
+  const s = src || S.status || {};
+  const cal = s.calibration || {};
+  const cat = (s.profile_catalog && typeof s.profile_catalog === 'object' && !Array.isArray(s.profile_catalog))
+    ? s.profile_catalog : {};
+  const pg = s.profile_groups || {};
+  const allowed = Array.isArray(fallbackNames) ? new Set(fallbackNames) : null;
+  const groups = { local: [], hosted: [], image: [] };
+  const seen = new Set();
+  ['local', 'hosted', 'image'].forEach((g) => {
+    const arr = Array.isArray(pg[g]) ? pg[g] : [];
+    arr.forEach((n) => {
+      if (!n || seen.has(n) || (allowed && !allowed.has(n))) return;
+      seen.add(n);
+      groups[g].push(n);
+    });
+  });
+  const rest = Array.isArray(fallbackNames) ? fallbackNames : (s.profiles || []);
+  rest.forEach((n) => {
+    if (!n || seen.has(n)) return;
+    seen.add(n);
+    const meta = cat[n] || cal[n] || {};
+    if (meta.is_image_model) groups.image.push(n);
+    else if (meta.is_hosted) groups.hosted.push(n);
+    else groups.local.push(n);
+  });
+  return {
+    groups,
+    ordered: [].concat(groups.local, groups.hosted, groups.image),
+    sort: (s.profile_prefs && s.profile_prefs.sort) || { local: 'manual', hosted: 'manual', image: 'manual' },
+  };
+};
+
 // =============================================================== components ===
 function ProfileSelect(props) {
   const s = S.status;
   const peek = props.peek;
-  const profiles = peek ? peek.profiles : (s.profiles || []);
+  const org = PDC.organizeProfiles(s, peek ? peek.profiles : null);
+  const profiles = org.ordered;
   const defName = peek ? peek.default : s.default_profile;
   const active = S.ui.pendingProfile !== null ? S.ui.pendingProfile
     : (s.profile && s.profile !== defName ? s.profile : '');
@@ -2549,6 +2594,14 @@ function ProfileSelect(props) {
       title: 'the model server is not reachable \u2014 you can still select it and start the server anytime' };
     return { label: label, disabled: false, title: '' };
   };
+  const renderGroup = (label, list) => (!list.length ? null : html`
+    <optgroup label=${label}>
+      ${list.map((p) => {
+        const o = optionFor(p);
+        return html`<option key=${p} value=${p} disabled=${o.disabled}
+                            title=${o.title}>${o.label}</option>`;
+      })}
+    </optgroup>`);
   const ref = useRef(null);
   useEffect(() => {
     const el = ref.current;
@@ -2564,11 +2617,9 @@ function ProfileSelect(props) {
             disabled=${!!props.busy && !!s.root}
             onchange=${(e) => props.onChange(e.target.value)}>
       <option value="">(default${defName ? ': ' + defName : ''})</option>
-      ${profiles.map((p) => {
-        const o = optionFor(p);
-        return html`<option key=${p} value=${p} disabled=${o.disabled}
-                            title=${o.title}>${o.label}</option>`;
-      })}
+      ${renderGroup(PDC.t('settings.profiles.group.local', null, 'Local'), org.groups.local)}
+      ${renderGroup(PDC.t('settings.profiles.group.hosted', null, 'Hosted'), org.groups.hosted)}
+      ${renderGroup(PDC.t('settings.profiles.group.image', null, 'Image Generators'), org.groups.image)}
     </select>`;
 }
 
@@ -2792,16 +2843,23 @@ function TopBar() {
           <i class="dot busy"></i>
           <b>Queued: waiting for GPU lease held by ${lw.holder_session_id || lw.holder_model || 'another session'}</b>
         </span>` : null}
-        ${sessionProfiles.length ? html`
+        ${sessionProfiles.length ? (() => {
+          const org = PDC.organizeProfiles(s);
+          const tabGrp = (lbl, list) => (!list.length ? null : html`
+            <optgroup label=${lbl}>${list.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}</optgroup>`);
+          return html`
           <label class="chip sess-profile" id="sessProfileChip"
                  title=${PDC.t('gui.session.profile_title', null, 'Per-session profile override: this tab runs its own profile without changing your saved config or other tabs.')}>
             <span class="muted small-text">Tab</span>
             <select value=${s.profile || ''} disabled=${!!j}
                     onchange=${(e) => switchSessionProfile(e.target.value)}>
               <option value="">(default)</option>
-              ${sessionProfiles.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
+              ${tabGrp(PDC.t('settings.profiles.group.local', null, 'Local'), org.groups.local)}
+              ${tabGrp(PDC.t('settings.profiles.group.hosted', null, 'Hosted'), org.groups.hosted)}
+              ${tabGrp(PDC.t('settings.profiles.group.image', null, 'Image Generators'), org.groups.image)}
             </select>
-          </label>` : null}
+          </label>`;
+        })() : null}
         <span class="chip" id="modelChip"
               title=${(s.model_status || PDC.t('gui.model_check_title', null, 'click to check the model server')) + (s.base_url ? '\n' + s.base_url : '') + (s.context_tokens ? '\nwindow ' + PDC.fmtInt(s.context_tokens) + ' tokens (' + s.context_origin + ')' : '') + (s.auto_tune ? '\nauto-tune: timeout ' + Number(s.timeout || 0).toFixed(0) + 's, max_concurrency ' + (s.max_concurrency || 0) + '\ncontext: ' + ((s.tuning_sources || {}).context_tokens || s.context_origin || 'default') : '')}
               onClick=${() => { if (s.root && !j) checkModel(); }}>
@@ -2907,9 +2965,12 @@ function WorkspacePane() {
   return html`
     <section class=${'panel' + (S.ui.wsCollapsed ? ' collapsed' : '')} id="wsPanel">
       <div class="panel-head">
-        <div id="wsTabs" role="tablist">
+        <div id="wsTabs" role="tablist"
+             aria-label=${PDC.t('gui.a11y.workspace_tabs', null, 'Workspace tabs')}
+             onKeyDown=${(e) => handleTablistKeyDown(e)}>
           ${tabs.map(([k, lbl]) => html`
             <button key=${k} role="tab" aria-selected=${tab === k ? 'true' : 'false'}
+                    tabIndex=${tab === k ? 0 : -1}
                     class=${tab === k ? 'on' : ''}
                     onClick=${() => setWsTab(k)}>${lbl}</button>`)}
         </div>
@@ -3118,6 +3179,8 @@ function App() {
   const popout = S.ui.popout;
   return html`
     <div id="shell">
+      ${!popout ? html`<a class="skip-link" href="#mainContent"
+        onClick=${(e) => { const mc = $('mainContent'); if (mc) { e.preventDefault(); mc.focus(); } }}>${PDC.t('gui.a11y.skip_to_main', null, 'Skip to main content')}</a>` : null}
       ${popout ? html`<div id="popout" data-popout=${popout}>${popout === 'diff' ? html`<${ReviewPane} />`
         : popout === 'trace' ? html`<${TracePopout} />` : html`<${PopoutAgents} />`}</div>` : null}
       <${TopBar} />
@@ -3129,7 +3192,8 @@ function App() {
              style="padding:6px 14px;text-align:center;font-weight:600;background:var(--warning,#b45309);color:var(--primary-foreground,#fff);">
           ${PDC.t('gui.conn_lost', null, 'Disconnected \u2014 reconnecting\u2026')}
         </div>` : null}
-      <main id="app" ref=${appRef} data-diff=${dm}>
+      <main id="mainContent" tabindex="-1">
+      <div id="app" ref=${appRef} data-diff=${dm}>
         <section class="panel" id="chatPanel">
           <div class="panel-head">
             <h2>${PDC.t('gui.panel.chat', null, 'Chat')}</h2>
@@ -3186,21 +3250,27 @@ function App() {
           <${ReviewPane} />
         </section>
         <div class="splitter" title="drag to resize" onMousedown=${dragRight(appRef)}></div>
-        <aside class="panelcol" id="rightPane" ref=${rightRef}>
+        <aside class="panelcol" id="rightPane" ref=${rightRef}
+               aria-label=${PDC.t('gui.a11y.workspace_aside', null, 'Activity, plan and workspace')}>
           <${ActivityPane} />
           <${PlanPane} />
           <div class="splitter h" id="split2" title="drag to resize" onMousedown=${dragTerm(rightRef)}></div>
           <${WorkspacePane} />
         </aside>
+      </div>
       </main>
       <${TelemetryBar} />
-      <nav id="mobileTabs" role="tablist">
+      <nav id="mobileTabs" role="tablist"
+           onKeyDown=${(e) => handleTablistKeyDown(e)}>
         <button role="tab" aria-selected=${S.ui.view === 'chat' ? 'true' : 'false'}
+                tabIndex=${S.ui.view === 'chat' ? 0 : -1}
                 data-view="chat" class=${S.ui.view === 'chat' ? 'on' : ''} onClick=${() => setView('chat')}>${PDC.t('gui.panel.chat', null, 'Chat')}</button>
         <button role="tab" aria-selected=${S.ui.view === 'diff' ? 'true' : 'false'}
+                tabIndex=${S.ui.view === 'diff' ? 0 : -1}
                 data-view="diff" class=${S.ui.view === 'diff' ? 'on' : ''}
                 disabled=${dm === 'none'} onClick=${() => { S.ui.diffOpen = true; setView('diff'); }}>${PDC.t('gui.panel.changes', null, 'Changes')}</button>
         <button role="tab" aria-selected=${S.ui.view === 'right' ? 'true' : 'false'}
+                tabIndex=${S.ui.view === 'right' ? 0 : -1}
                 data-view="right" class=${S.ui.view === 'right' ? 'on' : ''} onClick=${() => setView('right')}>${PDC.t('gui.panel.activity', null, 'Activity')}</button>
       </nav>
       <${CommandPalette} />

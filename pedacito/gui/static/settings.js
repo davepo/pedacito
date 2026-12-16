@@ -50,7 +50,12 @@ import {
     return ((X.data && X.data.thinking_specs) || {})[X.profile] || null;
   }
   var X = null;      // {data, which, tab, profile, target, pending, modal, body, revisions, conflict}
-  var CAS_URLS = { '/api/settings/set': 1, '/api/settings/profile': 1, '/api/profiles/rename': 1 };
+  var CAS_URLS = {
+    '/api/settings/set': 1,
+    '/api/settings/profile': 1,
+    '/api/profiles/rename': 1,
+    '/api/settings/profiles/order': 1,
+  };
 
   function rememberRevisions(d) {
     if (!X || !d) return;
@@ -392,21 +397,53 @@ import {
     });
   }
 
+  function orgFromProfilesMap(profMap, orgObj) {
+    var calMap = (X && X.data && X.data.calibration) || {};
+    var prefs = (X && X.data && X.data.profile_prefs) || {};
+    var sortObj = (orgObj && orgObj.sort) || prefs.sort || { local: 'manual', hosted: 'manual', image: 'manual' };
+    var gn = (orgObj && orgObj.group_names) || null;
+    if (gn) return { groups: { local: (gn.local || []).slice(), hosted: (gn.hosted || []).slice(), image: (gn.image || []).slice() }, sort: Object.assign({ local: 'manual', hosted: 'manual', image: 'manual' }, sortObj) };
+    var groups = { local: [], hosted: [], image: [] };
+    Object.keys(profMap || {}).sort().forEach(function (n) {
+      var cal = calMap[n] || {}, body = (profMap && profMap[n]) || {};
+      if (cal.is_image_model || String(body.modality || '').toLowerCase() === 'image') groups.image.push(n);
+      else if (cal.is_hosted) groups.hosted.push(n);
+      else groups.local.push(n);
+    });
+    return { groups: groups, sort: Object.assign({ local: 'manual', hosted: 'manual', image: 'manual' }, sortObj) };
+  }
+  function fileProfileOrganization(f) { return orgFromProfilesMap((f && f.profiles) || {}, f && f.profile_organization); }
+  function mergedProfileOrganization() {
+    var merged = {};
+    ['user', 'project'].forEach(function (k) {
+      var pf = (X && X.data && X.data[k] && X.data[k].profiles) || {};
+      Object.keys(pf).forEach(function (n) { merged[n] = pf[n]; });
+    });
+    return orgFromProfilesMap(merged, X && X.data && X.data.profile_organization);
+  }
+
   // ----- typed controls ----------------------------------------------------------
   function control(item, value, onchange, placeholder, inheritLabel) {
     var typ = item.type, el;
     if (item.name === 'scout_profile' || item.name === 'architect_provider') {
-      var names = [];
-      ['user', 'project'].forEach(function (k) {
-        var pf = (X.data && X.data[k] && X.data[k].profiles) || {};
-        Object.keys(pf).forEach(function (n) { if (names.indexOf(n) < 0) names.push(n); });
-      });
-      if (value && names.indexOf(value) < 0) names.push(value);
+      var org = mergedProfileOrganization();
+      var localNames = org.groups.local || [];
+      var hostedNames = org.groups.hosted || [];
+      var allKnown = localNames.concat(hostedNames, org.groups.image || []);
       var noneLabel = item.name === 'architect_provider'
         ? 'None (single-model runs)' : 'None (use active profile)';
-      var sopts = [['', noneLabel]].concat(names.map(function (n) { return [n, n]; }));
-      if (inheritLabel) sopts = [['__inherit__', inheritLabel]].concat(sopts);
-      el = h('select', {}, sopts.map(function (o) { return h('option', { value: o[0], text: o[1] }); }));
+      el = h('select', {});
+      if (inheritLabel) el.appendChild(h('option', { value: '__inherit__', text: inheritLabel }));
+      el.appendChild(h('option', { value: '', text: noneLabel }));
+      if (localNames.length) {
+        el.appendChild(h('optgroup', { label: t('settings.profiles.group.local', null, 'Local') },
+          localNames.map(function (n) { return h('option', { value: n, text: n }); })));
+      }
+      if (hostedNames.length) {
+        el.appendChild(h('optgroup', { label: t('settings.profiles.group.hosted', null, 'Hosted') },
+          hostedNames.map(function (n) { return h('option', { value: n, text: n + ' [hosted]' }); })));
+      }
+      if (value && allKnown.indexOf(value) < 0) el.appendChild(h('option', { value: value, text: value }));
       el.value = (value === undefined || value === null) ? (inheritLabel ? '__inherit__' : '') : String(value);
       el.addEventListener('change', function () { onchange(el.value === '__inherit__' ? null : el.value); });
       return el;
@@ -588,7 +625,25 @@ import {
         t('settings.untrusted_project', { fields: f.exec_fields.join(', ') }, 'This project config is not trusted yet, so its execution settings (' + f.exec_fields.join(', ') + ') are ignored until you approve it. '),
         h('button', { class: 'small', text: picardText(trustLbl), title: picardTitle(trustLbl) || null, onclick: trust })));
     }
-    var tabs = h('div', { class: 'stabs' });
+    var tabs = h('div', {
+      class: 'stabs',
+      role: 'tablist',
+      'aria-label': t('gui.a11y.settings_tabs', null, 'Settings sections'),
+      onkeydown: function (e) {
+        if (PDC.handleTablistKeyDown) {
+          PDC.handleTablistKeyDown(e, {
+            onSelect: function (nextBtn) {
+              var nextTab = nextBtn && nextBtn.getAttribute('data-stab');
+              if (!nextTab) return;
+              X.tab = nextTab;
+              X.pending = {};
+              X._refocusTab = nextTab;
+              render();
+            },
+          });
+        }
+      },
+    });
     [['discovery', t('settings.tab.discovery', null, 'Model discovery')],
      ['profiles', t('settings.tab.profiles', null, 'Profiles')],
      ['all', t('settings.tab.all', null, 'All settings')],
@@ -597,9 +652,27 @@ import {
      ['mcp', t('settings.tab.mcp', null, 'MCP Servers')],
      ['updates', t('settings.tab.updates', null, 'Updates')],
      ['raw', t('settings.tab.raw', null, 'Raw file / reset')]].forEach(function (tb) {
-      tabs.appendChild(h('button', { class: X.tab === tb[0] ? 'on' : '', text: tb[1], onclick: function () { X.tab = tb[0]; X.pending = {}; render(); } }));
+      var isOn = X.tab === tb[0];
+      tabs.appendChild(h('button', {
+        type: 'button',
+        role: 'tab',
+        'aria-selected': isOn ? 'true' : 'false',
+        tabIndex: isOn ? 0 : -1,
+        'data-stab': tb[0],
+        class: isOn ? 'on' : '',
+        text: tb[1],
+        onclick: function () { X.tab = tb[0]; X.pending = {}; render(); },
+      }));
     });
     body.appendChild(tabs);
+    if (X._refocusTab) {
+      var wantTab = X._refocusTab;
+      X._refocusTab = '';
+      var focusEl = tabs.querySelector('[data-stab="' + wantTab + '"]');
+      if (focusEl && typeof focusEl.focus === 'function') {
+        try { focusEl.focus({ preventScroll: true }); } catch (e) {}
+      }
+    }
     var LANG_NAMES = {
       en: 'English (en)', es: 'Espa\u00f1ol (es)', fr: 'Fran\u00e7ais (fr)',
       de: 'Deutsch (de)', 'pt-br': 'Portugu\u00eas (BR) (pt-br)',
@@ -829,7 +902,9 @@ import {
   }
 
   function discoveryTab() {
-    var f = file(), names = Object.keys(f.profiles || {}).sort();
+    var f = file();
+    var org = fileProfileOrganization(f);
+    var names = [].concat(org.groups.local, org.groups.hosted, org.groups.image);
     var box = h('div', {});
     box.appendChild(h('div', { class: 'muted small-text', style: 'margin:0 0 6px',
       text: 'Local servers \u2014 scan the models running on this machine and import them:' }));
@@ -1039,7 +1114,8 @@ import {
 
   // ----- profiles ----------------------------------------------------------------------
   function scoutSection(f) {
-    var names = Object.keys(f.profiles || {}).sort();
+    var org = fileProfileOrganization(f);
+    var names = [].concat(org.groups.local, org.groups.hosted, org.groups.image);
     var current = (f.settings || {});
     if (!PAIR.architect || names.indexOf(PAIR.architect) < 0) {
       PAIR.architect = (X.data.active_profile && names.indexOf(X.data.active_profile) >= 0)
@@ -1140,30 +1216,93 @@ import {
   }
 
   function profilesTab() {
-    var f = file(), names = Object.keys(f.profiles || {}).sort();
-    var defName = (f.settings || {}).default_profile || '';
-    var calMap = (X.data && X.data.calibration) || {};
+    var f = file(), org = fileProfileOrganization(f), defName = (f.settings || {}).default_profile || '';
+    var calMap = (X.data && X.data.calibration) || {}, dragState = { group: '', name: '' };
+    var SORT_CHOICES = [
+      ['manual', t('settings.profiles.sort.manual', null, 'Manual order')],
+      ['name', t('settings.profiles.sort.name', null, 'Name (A\u2013Z)')],
+      ['provider_tier', t('settings.profiles.sort.provider_tier', null, 'Provider / Tier')],
+      ['calibration_score', t('settings.profiles.sort.calibration_score', null, 'Calibration score')],
+      ['recently_used', t('settings.profiles.sort.recently_used', null, 'Recently used')],
+    ];
+    function saveGroupOrder(group, nextOrder, nextSortMode) {
+      save({ file: X.which, group: group, sort_mode: nextSortMode || 'manual', order: nextOrder },
+        '/api/settings/profiles/order', t('settings.profiles.order_saved', null, 'Profile order saved.'));
+    }
+    function moveProfileInGroup(group, namesList, name, delta) {
+      var idx = namesList.indexOf(name), targetIdx = idx + delta;
+      if (idx < 0 || targetIdx < 0 || targetIdx >= namesList.length) return;
+      var next = namesList.slice();
+      next.splice(targetIdx, 0, next.splice(idx, 1)[0]);
+      saveGroupOrder(group, next, 'manual');
+    }
     var list = h('div', { class: 'plist' });
-    names.forEach(function (n) {
-      var cal = calMap[n] || {};
-      var p = f.profiles[n] || {};
-      var model = p.model ? ' (' + p.model + ')' : '';
-      var scoreChip = null;
-      if (cal.is_image_model) scoreChip = h('span', { class: 'tag image', text: '\uD83C\uDFA8', title: calTitle(cal) });
-      else if (cal.is_hosted) scoreChip = h('span', { class: 'tag hosted', text: '\u2601', title: calTitle(cal) });
-      else if (cal.calibrated) {
-        scoreChip = h('span', { class: 'tag ' + (cal.calibrated_stale ? 'warn' : 'act'), text: '\u2713 ' + Number(cal.card_score || 0).toFixed(2), title: calTitle(cal) });
-      }
-      list.appendChild(h('div', {
-        class: 'pitem' + (n === X.profile ? ' on' : ''), title: n + model,
-        onclick: function () { X.profile = n; X.pending = {}; render(); },
-      },
-        h('span', { class: 'pname grow', text: n, title: n + model }),
-        scoreChip,
-        n === X.data.active_profile ? h('span', { class: 'tag act', text: 'active' }) : null,
-        n === defName ? h('span', { class: 'tag', text: 'default' }) : null));
+    [
+      { key: 'local', label: t('settings.profiles.group.local', null, 'Local'), empty: t('settings.profiles.empty_local', null, 'No local profiles in this file.'), showEmpty: true },
+      { key: 'hosted', label: t('settings.profiles.group.hosted', null, 'Hosted'), empty: t('settings.profiles.empty_hosted', null, 'No hosted profiles in this file.'), showEmpty: true },
+      { key: 'image', label: t('settings.profiles.group.image', null, 'Image Generators'), empty: '', showEmpty: false },
+    ].forEach(function (gdef) {
+      var grp = gdef.key, grpNames = org.groups[grp] || [];
+      if (!grpNames.length && !gdef.showEmpty) return;
+      var sortSel = h('select', { class: 'small pgroup-sort', 'data-group': grp,
+        'aria-label': t('settings.profiles.sort_label', { group: gdef.label }, 'Sort ' + gdef.label + ' profiles') },
+        SORT_CHOICES.map(function (c) { return h('option', { value: c[0], text: c[1] }); }));
+      sortSel.value = (org.sort && org.sort[grp]) || 'manual';
+      sortSel.addEventListener('change', function () {
+        save({ file: X.which, group: grp, sort_mode: sortSel.value }, '/api/settings/profiles/order',
+          t('settings.profiles.order_saved', null, 'Profile order saved.'));
+      });
+      var grpList = h('div', { class: 'pgroup-list', 'data-group': grp });
+      if (!grpNames.length) grpList.appendChild(h('div', { class: 'tip small-text', text: gdef.empty }));
+      else grpNames.forEach(function (n, idx) {
+        var cal = calMap[n] || {}, p = f.profiles[n] || {}, model = p.model ? ' (' + p.model + ')' : '', scoreChip = null;
+        if (cal.is_image_model) scoreChip = h('span', { class: 'tag image', text: '\uD83C\uDFA8', title: calTitle(cal) });
+        else if (cal.is_hosted) scoreChip = h('span', { class: 'tag hosted', text: '\u2601', title: calTitle(cal) });
+        else if (cal.calibrated) scoreChip = h('span', { class: 'tag ' + (cal.calibrated_stale ? 'warn' : 'act'), text: '\u2713 ' + Number(cal.card_score || 0).toFixed(2), title: calTitle(cal) });
+        var mvBtn = function (dir, glyph, key, fb) {
+          var lbl = t(key, { name: n }, fb);
+          return h('button', { type: 'button', class: 'small ghost pmove-btn ' + (dir < 0 ? 'pmove-up' : 'pmove-down'),
+            text: glyph, disabled: dir < 0 ? (idx === 0) : (idx === grpNames.length - 1), title: lbl, 'aria-label': lbl,
+            onclick: function (e) { e.stopPropagation(); moveProfileInGroup(grp, grpNames, n, dir); } });
+        };
+        var itemEl = h('div', {
+          class: 'pitem' + (n === X.profile ? ' on' : ''), 'data-profile': n, 'data-group': grp,
+          draggable: true, tabIndex: 0, role: 'button', 'aria-pressed': n === X.profile ? 'true' : 'false', title: n + model,
+          onclick: function () { X.profile = n; X.pending = {}; render(); },
+          onkeydown: function (e) { if (e.target === itemEl && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); X.profile = n; X.pending = {}; render(); } },
+          ondragstart: function (e) {
+            dragState.group = grp; dragState.name = n; itemEl.classList.add('dragging');
+            if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; try { e.dataTransfer.setData('text/plain', grp + ':' + n); } catch (err) {} }
+          },
+          ondragover: function (e) {
+            if (dragState.group !== grp || !dragState.name || dragState.name === n) return;
+            e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'; itemEl.classList.add('drag-over');
+          },
+          ondragleave: function () { itemEl.classList.remove('drag-over'); },
+          ondrop: function (e) {
+            itemEl.classList.remove('drag-over');
+            if (dragState.group !== grp || !dragState.name || dragState.name === n) return;
+            e.preventDefault();
+            var fromIdx = grpNames.indexOf(dragState.name), toIdx = grpNames.indexOf(n);
+            dragState.group = ''; dragState.name = '';
+            if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+            var next = grpNames.slice(); next.splice(toIdx, 0, next.splice(fromIdx, 1)[0]);
+            saveGroupOrder(grp, next, 'manual');
+          },
+          ondragend: function () { dragState.group = ''; dragState.name = ''; itemEl.classList.remove('dragging'); itemEl.classList.remove('drag-over'); },
+        },
+          h('span', { class: 'pdrag-handle', 'aria-hidden': 'true', text: '\u22EE\u22EE' }),
+          h('span', { class: 'pname grow', text: n, title: n + model }),
+          scoreChip,
+          n === X.data.active_profile ? h('span', { class: 'tag act', text: 'active' }) : null,
+          n === defName ? h('span', { class: 'tag', text: 'default' }) : null,
+          h('span', { class: 'pmove-group' }, mvBtn(-1, '\u2191', 'settings.profiles.move_up', 'Move ' + n + ' up'), mvBtn(1, '\u2193', 'settings.profiles.move_down', 'Move ' + n + ' down')));
+        grpList.appendChild(itemEl);
+      });
+      list.appendChild(h('div', { class: 'pgroup', 'data-profile-group': grp },
+        h('div', { class: 'pgroup-head' }, h('span', { class: 'pgroup-title', text: gdef.label }), h('span', { class: 'tag', text: String(grpNames.length) }), h('span', { class: 'grow' }), sortSel),
+        grpList));
     });
-    if (!names.length) list.appendChild(h('div', { class: 'tip', text: 'No profiles in this file.' }));
     var side = h('div', {}, list, h('div', { class: 'row', style: 'margin-top:8px' },
       h('button', { class: 'small', text: '+ New', onclick: newProfile }),
       h('button', { class: 'small', text: 'Duplicate', disabled: !X.profile, onclick: dupProfile }),
@@ -1171,11 +1310,8 @@ import {
       h('button', { class: 'small danger', text: t('gui.delete', null, 'Delete'), disabled: !X.profile, onclick: delProfile }),
       h('button', { class: 'small', text: t('settings.profile.add_hosted', null, '+ Add Hosted Provider\u2026'), onclick: function () { openHostedDialog(hcRender); },
         title: t('settings.profile.add_hosted_title', null, 'Connect a hosted API key, verify it live, and import its models as profiles') })));
-    return h('div', {},
-      scoutSection(f),
-      h('div', { class: 'set-layout' }, side,
-        X.profile ? profileForm(f.profiles[X.profile] || {})
-          : h('div', { class: 'tip', text: 'Create a profile to point pedacito at a model.' })));
+    return h('div', {}, scoutSection(f), h('div', { class: 'set-layout' }, side,
+      X.profile ? profileForm(f.profiles[X.profile] || {}) : h('div', { class: 'tip', text: 'Create a profile to point pedacito at a model.' })));
   }
 
   function askName(title, initial, then) {
@@ -1258,7 +1394,7 @@ import {
     COMMON.forEach(function (key) { profileControl(form, key, body); });
     var result = h('div', { class: 'muted small-text', style: 'margin-top:8px' });
     var extras = Object.keys(body).filter(function (k) {
-      return COMMON.indexOf(k) < 0 && REASONING.indexOf(k) < 0 && k.charAt(0) !== '_';
+      return COMMON.indexOf(k) < 0 && REASONING.indexOf(k) < 0 && k.charAt(0) !== '_' && k !== 'sort_order' && k !== 'model_size_bytes';
     });
     var adv = h('div', { style: 'margin-top:14px' });
     if (extras.length) {

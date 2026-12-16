@@ -1282,11 +1282,21 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
                 and effective_modality not in ("text", "audio", "embedding")
                 and meta_mod != "text")
         )
+        raw_so = body.get("sort_order")
+        sort_order = (
+            raw_so
+            if isinstance(raw_so, int) and not isinstance(raw_so, bool) and raw_so >= 0
+            else None
+        )
+        from . import settings_api as _sapi
         entry = {
             "name": name,
             "model": model_id,
             "base_url": base_url,
+            "provider": provider,
+            "provider_key": _sapi.profile_provider_key(body, base_url),
             "tier": tier,
+            "sort_order": sort_order,
             "specialties": [str(t) for t in specialties],
             "is_hosted": bool(is_hosted),
             "is_image_model": is_img,
@@ -1969,12 +1979,13 @@ class State:
 
         Mirrors `user_theme()`: reads `STATE.cfg` when loaded, otherwise
         caches USER_CONFIG by (mtime, size) without hardware probes so a
-        polling /api/state never re-reads disk.
+        polling /api/state never re-reads disk. Falls back to OS locale
+        (`LC_ALL` / `LC_MESSAGES` / `LANG`) via `i18n.detect_lang` when unset.
         """
         with self.lock:
             cfg = self.cfg
         if cfg is not None:
-            return i18n.normalize_lang(getattr(cfg, "language", "") or "en")
+            return i18n.detect_lang(None, cfg)
         try:
             st = USER_CONFIG.stat()
             stamp = (st.st_mtime_ns, st.st_size)
@@ -1985,10 +1996,10 @@ class State:
             cached_cfg = self._user_cfg if cached_hit else None
         if cached_hit:
             if cached_cfg is not None:
-                return i18n.normalize_lang(
-                    getattr(cached_cfg, "language", "") or "en")
+                return i18n.detect_lang(None, cached_cfg)
             raw = self._raw_user_prefs(stamp).get("language", "")
-            return i18n.normalize_lang(raw) if raw else i18n.detect_lang()
+            return (i18n.detect_lang(None, SimpleNamespace(language=raw))
+                    if raw else i18n.detect_lang())
         try:
             cfg = config_mod.load(root=None, require_hardware=False,
                                   warn_budgets=False,
@@ -1999,9 +2010,10 @@ class State:
             self._user_cfg = cfg
             self._user_cfg_stamp = stamp
         if cfg is not None:
-            return i18n.normalize_lang(getattr(cfg, "language", "") or "en")
+            return i18n.detect_lang(None, cfg)
         raw = self._raw_user_prefs(stamp).get("language", "")
-        return i18n.normalize_lang(raw) if raw else i18n.detect_lang()
+        return (i18n.detect_lang(None, SimpleNamespace(language=raw))
+                if raw else i18n.detect_lang())
 
     def set_profile(self, name: str | None) -> None:
         """Remember the profile picked in the topbar for a project-less GUI.
@@ -5179,6 +5191,14 @@ class State:
         )
         details = [dict(d) for d in cal_bundle["details"]]
         cal_hash = cal_bundle["cal_hash"]
+        from . import settings_api as _sapi
+        profile_prefs = _sapi.read_profile_prefs()
+        profile_org = _sapi.organize_profiles(details, profile_prefs)
+        details = (
+            profile_org["groups"]["local"]
+            + profile_org["groups"]["hosted"]
+            + profile_org["groups"]["image"]
+        )
 
         recent = (list(_cached_status_extra(("recent",) + extras_key,
                                             load_recent))
@@ -5323,6 +5343,12 @@ class State:
                 # for the no-project topbar and profile lists. The plain
                 # `profiles` names stay for older clients.
                 "profile_details": details,
+                "profile_groups": profile_org["group_names"],
+                "profile_prefs": {
+                    "sort": profile_org["sort"],
+                    "orders": profile_org["orders"],
+                    "recently_used": profile_org["recently_used"],
+                },
                 "profile_tiers": {p["name"]: p["tier"] for p in details},
                 "workspace_label": ("Workspace: Scratchpad (no project open)"
                                     if no_project else f"Workspace: {self.root}"),

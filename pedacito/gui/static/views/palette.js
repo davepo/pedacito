@@ -79,16 +79,27 @@ function clearPlanAction() {
   });
 }
 
+let palettePrevFocus = null;
+
 function openPalette() {
+  if (!S.ui.paletteOpen && typeof document !== 'undefined') {
+    palettePrevFocus = document.activeElement;
+  }
   S.ui.paletteOpen = true;
   if (S.status.root && !(S.ws.files || []).length) loadFiles();
   emit();
 }
 
-function closePalette() {
+function closePalette(opts) {
   if (!S.ui.paletteOpen) return;
   S.ui.paletteOpen = false;
   emit();
+  const shouldRestore = !opts || opts.restoreFocus !== false;
+  const target = palettePrevFocus;
+  palettePrevFocus = null;
+  if (shouldRestore && target && target.isConnected && typeof target.focus === 'function') {
+    setTimeout(() => { try { target.focus({ preventScroll: true }); } catch (e) {} }, 0);
+  }
 }
 
 function CommandPalette() {
@@ -146,7 +157,9 @@ function CommandPalette() {
 
     const activeProf = s.profile || s.default_profile || '';
     const models = s.profile_models || {};
-    (s.profiles || []).forEach((p) => {
+    const org = PDC.organizeProfiles ? PDC.organizeProfiles(s) : { groups: { local: s.profiles || [], hosted: [], image: [] } };
+    const orderedProfs = [].concat(org.groups.local || [], org.groups.hosted || [], org.groups.image || []);
+    orderedProfs.forEach((p) => {
       const m = models[p] || '';
       items.push({
         id: 'prof-' + p,
@@ -245,7 +258,7 @@ function CommandPalette() {
 
   const executeItem = (it) => {
     if (!it || it.disabled) return;
-    closePalette();
+    closePalette({ restoreFocus: false });
     try { it.run(); } catch (e) {
       PDC.toast((e && e.message) || 'Action failed.', true);
     }

@@ -8,6 +8,7 @@ server probe used by "test connection".
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import threading
@@ -25,6 +26,7 @@ from .. import providers
 from .. import themes as themes_mod
 from .._lazy import LazyModule
 from ..config import USER_CONFIG, ConfigError
+from ..config.schema import PROFILE_GROUPS, PROFILE_SORT_MODES
 from . import settings
 from .core import STATE
 
@@ -33,6 +35,226 @@ requests = LazyModule("requests")
 
 SECRET_MASK_KEYS = settings.SECRET_KEYS
 _CONFIG_WRITE_LOCK = threading.Lock()
+_PROFILE_PREFS_LOCK = threading.Lock()
+
+_TIER_RANK = {
+    "hosted": 5,
+    "large": 4,
+    "medium": 3,
+    "small": 2,
+    "tiny": 1,
+}
+
+
+def _profile_prefs_path() -> Path:
+    return config_mod.USER_CONFIG.parent / "gui_profile_prefs.json"
+
+
+def _default_profile_prefs() -> dict:
+    return {
+        "sort": {g: "manual" for g in PROFILE_GROUPS},
+        "orders": {g: [] for g in PROFILE_GROUPS},
+        "recently_used": {},
+    }
+
+
+def read_profile_prefs() -> dict:
+    """Read profile grouping/sort/recent-use preferences from USER_CONFIG.parent."""
+    path = _profile_prefs_path()
+    out = _default_profile_prefs()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return out
+    if not isinstance(raw, dict):
+        return out
+    raw_sort = raw.get("sort")
+    if isinstance(raw_sort, dict):
+        for grp in PROFILE_GROUPS:
+            val = str(raw_sort.get(grp) or "").strip().lower()
+            if val in PROFILE_SORT_MODES:
+                out["sort"][grp] = val
+    raw_orders = raw.get("orders")
+    if isinstance(raw_orders, dict):
+        for grp in PROFILE_GROUPS:
+            items = raw_orders.get(grp)
+            if isinstance(items, list):
+                seen: set[str] = set()
+                cleaned: list[str] = []
+                for item in items:
+                    name = str(item or "").strip()
+                    if name and name not in seen:
+                        seen.add(name)
+                        cleaned.append(name)
+                out["orders"][grp] = cleaned
+    raw_recent = raw.get("recently_used")
+    if isinstance(raw_recent, dict):
+        recent: dict[str, float] = {}
+        for k, v in raw_recent.items():
+            name = str(k or "").strip()
+            if not name:
+                continue
+            try:
+                ts = float(v)
+            except (TypeError, ValueError):
+                continue
+            if ts > 0:
+                recent[name] = ts
+        out["recently_used"] = recent
+    return out
+
+
+def _write_profile_prefs(prefs: dict) -> None:
+    path = _profile_prefs_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(prefs, indent=2, sort_keys=True).encode("utf-8")
+    fileio.write_bytes(path, data)
+    try:
+        if os.name == "posix":
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def record_profile_used(name: str, ts: float | None = None) -> None:
+    """Record a profile's most-recent selection/run timestamp for `recently_used` sorting."""
+    clean = str(name or "").strip()
+    if not clean:
+        return
+    stamp = float(ts if ts is not None else time.time())
+    with _PROFILE_PREFS_LOCK:
+        prefs = read_profile_prefs()
+        prefs["recently_used"][clean] = stamp
+        try:
+            _write_profile_prefs(prefs)
+        except OSError:
+            pass
+
+
+def profile_provider_key(body: dict | None, base_url: str = "") -> str:
+    """Canonical provider label for `provider_tier` sorting."""
+    body = body if isinstance(body, dict) else {}
+    prov = str(body.get("provider") or body.get("server_type") or "").strip().lower()
+    if prov:
+        return prov
+    url = str(body.get("base_url") or base_url or "").strip()
+    if not url:
+        return ""
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return ""
+    for token in ("anthropic", "openai", "deepseek", "openrouter",
+                  "groq", "mistral", "xai", "fireworks", "together"):
+        if token in host:
+            return token
+    if "generativelanguage.googleapis.com" in host or "gemini" in host:
+        return "gemini"
+    if "dashscope" in host:
+        return "qwen"
+    if host in ("127.0.0.1", "localhost", "::1"):
+        try:
+            port = urlparse(url).port
+        except ValueError:
+            port = None
+        if port == 11434:
+            return "ollama"
+        if port == 1234:
+            return "lmstudio"
+        if port == 8000:
+            return "lemonade"
+        return host
+    return host
+
+
+def sort_profile_entries(
+    entries: list[dict],
+    *,
+    sort_mode: str = "manual",
+    manual_order: list[str] | None = None,
+    recently_used: dict[str, float] | None = None,
+) -> list[dict]:
+    """Deterministically sort a single group's profile entries."""
+    mode = str(sort_mode or "manual").strip().lower()
+    if mode not in PROFILE_SORT_MODES:
+        mode = "manual"
+    order_map = {n: idx for idx, n in enumerate(manual_order or [])}
+    recent_map = recently_used or {}
+
+    def _manual_key(item: dict, seq: int):
+        so = item.get("sort_order")
+        if isinstance(so, int) and not isinstance(so, bool) and so >= 0:
+            return (0, so, seq, item["name"].lower(), item["name"])
+        if item["name"] in order_map:
+            return (1, order_map[item["name"]], seq, item["name"].lower(), item["name"])
+        return (2, 0, item["name"].lower(), item["name"])
+
+    def _key_for(pair: tuple[int, dict]):
+        seq, item = pair
+        name = str(item.get("name") or "")
+        low = name.lower()
+        if mode == "name":
+            return (low, name)
+        if mode == "provider_tier":
+            pkey = str(item.get("provider_key") or "")
+            trank = _TIER_RANK.get(str(item.get("tier") or "").strip().lower(), 0)
+            return (0 if pkey else 1, pkey, -trank, low, name)
+        if mode == "calibration_score":
+            cal = bool(item.get("calibrated"))
+            score = float(item.get("card_score") or 0.0)
+            stale = 1 if item.get("calibrated_stale") else 0
+            return (0 if cal else 1, -score, stale, low, name)
+        if mode == "recently_used":
+            ts = float(recent_map.get(name, 0.0) or 0.0)
+            if ts <= 0.0 and item.get("active"):
+                ts = 1.0
+            return (-ts, 0 if item.get("active") else 1, low, name)
+        return _manual_key(item, seq)
+
+    return [dict(item) for _, item in sorted(enumerate(entries), key=_key_for)]
+
+
+def organize_profiles(entries: list[dict], prefs: dict | None = None) -> dict:
+    """Split entries into `local`, `hosted`, and `image` groups and sort each
+    independently according to `prefs`."""
+    prefs = prefs if isinstance(prefs, dict) else read_profile_prefs()
+    sorts = prefs.get("sort") or {}
+    orders = prefs.get("orders") or {}
+    recent = prefs.get("recently_used") or {}
+    buckets: dict[str, list[dict]] = {g: [] for g in PROFILE_GROUPS}
+    for entry in entries or []:
+        if not isinstance(entry, dict) or not entry.get("name"):
+            continue
+        if entry.get("is_image_model"):
+            buckets["image"].append(entry)
+        elif entry.get("is_hosted"):
+            buckets["hosted"].append(entry)
+        else:
+            buckets["local"].append(entry)
+    sorted_groups = {
+        grp: sort_profile_entries(
+            buckets[grp],
+            sort_mode=str(sorts.get(grp) or "manual"),
+            manual_order=orders.get(grp) or [],
+            recently_used=recent,
+        )
+        for grp in PROFILE_GROUPS
+    }
+    return {
+        "sort": {grp: str(sorts.get(grp) or "manual") for grp in PROFILE_GROUPS},
+        "orders": {grp: list(orders.get(grp) or []) for grp in PROFILE_GROUPS},
+        "recently_used": dict(recent),
+        "groups": sorted_groups,
+        "group_names": {
+            grp: [e["name"] for e in sorted_groups[grp]]
+            for grp in PROFILE_GROUPS
+        },
+        "ordered_names": [
+            e["name"]
+            for grp in PROFILE_GROUPS
+            for e in sorted_groups[grp]
+        ],
+    }
 
 
 class RawConfigConflictError(Exception):
@@ -327,6 +549,147 @@ def _thinking_specs(cfg, out: dict) -> dict:
     return specs
 
 
+def _profile_org_entries(
+    profiles_map: dict,
+    cal_map: dict,
+    *,
+    active_profile: str = "",
+    base_url_default: str = "",
+    provider_default: str = "",
+) -> list[dict]:
+    entries: list[dict] = []
+    for name, raw_body in (profiles_map or {}).items():
+        body = raw_body if isinstance(raw_body, dict) else {}
+        cal = cal_map.get(name) or {}
+        base_url = str(body.get("base_url") or base_url_default or "")
+        tier = str(body.get("tier") or "")
+        if not tier:
+            try:
+                tier = str(config_mod._guess_tier(name, body) or "")
+            except (AttributeError, TypeError, ValueError):
+                tier = ""
+        raw_so = body.get("sort_order")
+        so = raw_so if isinstance(raw_so, int) and not isinstance(raw_so, bool) and raw_so >= 0 else None
+        is_img = bool(cal.get("is_image_model") or str(body.get("modality") or "").strip().lower() == "image")
+        is_hosted = bool(cal.get("is_hosted"))
+        entries.append({
+            "name": name,
+            "model": str(body.get("model") or ""),
+            "base_url": base_url,
+            "provider": str(body.get("provider") or body.get("server_type") or provider_default or ""),
+            "provider_key": profile_provider_key(body, base_url),
+            "tier": tier,
+            "is_hosted": is_hosted,
+            "is_image_model": is_img,
+            "calibrated": bool(cal.get("calibrated")),
+            "calibrated_stale": bool(cal.get("calibrated_stale")),
+            "card_score": float(cal.get("card_score") or 0.0),
+            "active": bool(active_profile and name == active_profile),
+            "sort_order": so,
+        })
+    return entries
+
+
+def _retarget_profile_prefs(old_name: str, new_name: str | None) -> None:
+    """Rename or remove `old_name` in gui_profile_prefs.json."""
+    with _PROFILE_PREFS_LOCK:
+        prefs = read_profile_prefs()
+        changed = False
+        for grp in PROFILE_GROUPS:
+            lst = prefs["orders"].get(grp) or []
+            if old_name in lst:
+                if new_name:
+                    prefs["orders"][grp] = [new_name if x == old_name else x for x in lst]
+                else:
+                    prefs["orders"][grp] = [x for x in lst if x != old_name]
+                changed = True
+        recent = prefs["recently_used"]
+        if old_name in recent:
+            ts = recent.pop(old_name)
+            if new_name:
+                recent[new_name] = ts
+            changed = True
+        if changed:
+            try:
+                _write_profile_prefs(prefs)
+            except OSError:
+                pass
+
+
+def save_profile_order(
+    which: str,
+    *,
+    group: str = "",
+    sort_mode: str | None = None,
+    order: list[str] | None = None,
+    expected_revision: str | None = None,
+) -> dict:
+    """Persist per-group sort mode and/or manual profile ordering.
+
+    Manual ordering writes `sort_order = <idx>` into each matching
+    `[profiles.<name>]` table in `which` under `_CONFIG_WRITE_LOCK` with
+    `expected_revision` CAS protection, and mirrors the preference in
+    `gui_profile_prefs.json`."""
+    grp = str(group or "").strip().lower()
+    if grp and grp not in PROFILE_GROUPS:
+        raise ConfigError(f"unknown profile group {group!r}")
+    if sort_mode is not None:
+        sm = str(sort_mode).strip().lower()
+        if sm not in PROFILE_SORT_MODES:
+            raise ConfigError(
+                f"unknown sort_mode {sort_mode!r}; use one of: "
+                + ", ".join(PROFILE_SORT_MODES))
+    else:
+        sm = None
+
+    clean_order: list[str] | None = None
+    if order is not None:
+        if not isinstance(order, list):
+            raise ConfigError("order must be a list of profile names")
+        seen: set[str] = set()
+        clean_order = []
+        for item in order:
+            nm = str(item or "").strip()
+            if nm and nm not in seen:
+                seen.add(nm)
+                clean_order.append(nm)
+
+    path = config_path(which)
+    with _CONFIG_WRITE_LOCK:
+        text = _read_text(path)
+        if clean_order is not None:
+            if not text and not path.exists() and which == "user":
+                raise ConfigError("No user config file yet. Use \u201cCreate config\u201d first.")
+            _check_config_revision(path, text, expected_revision)
+            existing_names = set(settings.profile_names(text))
+            updated = text
+            for idx, nm in enumerate(clean_order):
+                if nm in existing_names:
+                    updated = settings.set_values(
+                        updated, {"sort_order": idx}, profile=nm)
+            if updated != text:
+                _write_config_locked(path, updated)
+        elif expected_revision is not None and path.exists():
+            _check_config_revision(path, text, expected_revision)
+
+    with _PROFILE_PREFS_LOCK:
+        prefs = read_profile_prefs()
+        target_grp = grp or "local"
+        if sm is not None:
+            prefs["sort"][target_grp] = sm
+        if clean_order is not None:
+            prefs["orders"][target_grp] = clean_order
+            if sm is None:
+                prefs["sort"][target_grp] = "manual"
+        _write_profile_prefs(prefs)
+
+    with STATE.lock:
+        STATE._user_cfg_stamp = None
+        STATE._user_raw_prefs = None
+        STATE._global_cfg_stamp = None
+    return payload()
+
+
 def payload() -> dict:
     cfg = STATE.cfg
     project_opening = STATE.root is not None and cfg is None
@@ -341,7 +704,7 @@ def payload() -> dict:
     from .. import personas as personas_mod
 
     eff_cfg = cfg if cfg is not None else config_mod.Config()
-    lang = i18n.detect_lang(None, eff_cfg)
+    lang = i18n.detect_lang(None, cfg)
     pack_id = personas_mod.effective_pack_id(eff_cfg)
     persona_packs = personas_mod.list_persona_packs(lang=lang)
     persona_labels = personas_mod.persona_labels_map(eff_cfg, lang=lang)
@@ -373,6 +736,32 @@ def payload() -> dict:
     out["specialty_hints"] = _specialty_hints(cfg, out)
     out["calibration"] = _calibration_map(cfg, out)
     out["thinking_specs"] = _thinking_specs(cfg, out)
+    prefs = read_profile_prefs()
+    out["profile_prefs"] = prefs
+    cal_map = out["calibration"]
+    active_prof = out["active_profile"]
+    merged_view = _merged_profile_view(cfg, out)
+    merged_entries = _profile_org_entries(
+        merged_view.profiles or {},
+        cal_map,
+        active_profile=active_prof,
+        base_url_default=str(getattr(eff_cfg, "base_url", "") or ""),
+        provider_default=str(getattr(eff_cfg, "provider", "") or ""),
+    )
+    out["profile_organization"] = organize_profiles(merged_entries, prefs)
+    for which in ("user", "project"):
+        finfo = out.get(which)
+        if isinstance(finfo, dict) and finfo.get("available"):
+            f_entries = _profile_org_entries(
+                finfo.get("profiles") or {},
+                cal_map,
+                active_profile=active_prof,
+                base_url_default=str((finfo.get("settings") or {}).get("base_url")
+                                     or getattr(eff_cfg, "base_url", "") or ""),
+                provider_default=str((finfo.get("settings") or {}).get("provider")
+                                     or getattr(eff_cfg, "provider", "") or ""),
+            )
+            finfo["profile_organization"] = organize_profiles(f_entries, prefs)
     return out
 
 
@@ -477,11 +866,13 @@ def profile_action(which: str, action: str, name: str, values: dict,
             body = settings.profile_body(text, source)
             if not body and source not in settings.profile_names(text):
                 raise ConfigError(f"no profile named '{source}'")
+            body.pop("sort_order", None)
             new = settings.add_profile(text, name, body)
         else:
             raise ConfigError(f"unknown profile action {action!r}")
         _write_config_locked(path, new)
     if action == "delete":
+        _retarget_profile_prefs(name, None)
         with STATE.lock:
             was_selected = (
                 STATE.profile_request == name
@@ -527,6 +918,7 @@ def rename_profile(which: str, old_name: str, new_name: str,
             raise ConfigError(f"a profile named '{new_name}' already exists")
         _write_config_locked(
             path, config_editor.rename_profile(text, old_name, new_name))
+    _retarget_profile_prefs(old_name, new_name)
     # Keep the selection following the renamed profile: an explicit
     # user-chosen profile (STATE.profile_request) or the active one.
     with STATE.lock:

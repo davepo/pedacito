@@ -1577,7 +1577,16 @@ _FIELDS = {f.name: f for f in fields(Config)
 # import persists it so a model id with no `*B*` token still resolves a
 # size-based tier before the first calibration. It stays out of the top-level
 # settings so `pdc config` never advertises it as a user knob.
-PROFILE_EXTRA_FIELDS = {"model_size_bytes": int}
+PROFILE_EXTRA_FIELDS = {"model_size_bytes": int, "sort_order": int}
+
+PROFILE_SORT_MODES = (
+    "manual",
+    "name",
+    "provider_tier",
+    "calibration_score",
+    "recently_used",
+)
+PROFILE_GROUPS = ("local", "hosted", "image")
 
 
 # Runtime-only fields accepted in a file for forward compatibility but never

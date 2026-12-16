@@ -742,6 +742,7 @@ body[data-popout="1"] #updateNotice,
 body[data-popout="1"] #app,
 body[data-popout="1"] #telemetryBar,
 body[data-popout="1"] #mobileTabs { display: none !important; }
+body[data-popout="1"] #mainContent { display: none !important; }
 body[data-popout="1"] #topbar { display: none; }
 body[data-popout="1"] #popout { display: flex; flex: 1 1 0; min-height: 0;
   flex-direction: column; overflow: hidden; background: var(--bg); }
@@ -846,3 +847,68 @@ html[data-high-contrast="true"] :focus-visible {
 .sess-status.st-stopped { color: var(--warning); opacity: .85; }
 .sess-status.st-failed { color: var(--danger); }
 .sess-status.st-idle { color: var(--muted); opacity: .65; }
+
+/* --------------------------------------------- a11y & profile groups (WP-9303) -- */
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+.skip-link {
+  position: absolute; left: -9999px; top: auto; width: 1px; height: 1px; overflow: hidden;
+}
+.skip-link:focus, .skip-link:focus-visible {
+  position: fixed; left: 10px; top: 10px; width: auto; height: auto; overflow: visible;
+  z-index: 600; padding: 6px 12px; border-radius: 6px; font-weight: 700;
+  background: var(--accent); color: var(--accent-fg); border: 2px solid var(--accent-fg);
+  text-decoration: none; outline: 2px solid var(--accent); outline-offset: 2px;
+}
+#mainContent { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
+#mainContent:focus { outline: none; }
+[role="tab"]:focus-visible, .pitem:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+
+.pgroup { border-bottom: 1px solid var(--border); }
+.pgroup:last-child { border-bottom: none; }
+.pgroup-head {
+  display: flex; align-items: center; gap: 6px; padding: 6px 10px;
+  background: var(--surface); border-bottom: 1px solid var(--border);
+  font-size: 11.5px; font-weight: 700;
+}
+.pgroup-title { text-transform: uppercase; letter-spacing: .5px; color: var(--muted); }
+.pgroup-sort { font-size: 11px; padding: 2px 6px; max-width: 150px; }
+.pgroup-list .pitem { flex-wrap: nowrap; }
+.pgroup-list .pitem > .grow { flex: 1 1 auto; min-width: 0; }
+.pdrag-handle { color: var(--muted); font-size: 11px; cursor: grab; user-select: none; flex: none; }
+.pmove-group { display: inline-flex; gap: 2px; flex: none; margin-left: auto; }
+.pmove-btn { padding: 1px 5px; font-size: 11px; min-width: 22px; line-height: 1.2; }
+.pitem.dragging { opacity: .5; }
+.pitem.drag-over { border-top: 2px solid var(--accent); }
+
+@media (prefers-contrast: more) {
+  :root { --border: var(--line2); }
+  *, *::before, *::after { box-shadow: none !important; text-shadow: none !important; }
+  button, input, select, textarea, .panel, .chip, .pitem, .prow, .card, .bubble, .note-box {
+    border-color: var(--line2) !important;
+  }
+  :focus-visible { outline: 2px solid var(--accent) !important; outline-offset: 2px !important; }
+  .stabs button.on, #wsTabs button.on, .sess-tab.on, .pitem.on, #mobileTabs button.on {
+    border: 2px solid var(--accent) !important;
+  }
+}
+
+@media (forced-colors: active) {
+  button, input, select, textarea, .panel, .modal, .chip, .pitem, .prow, .note-box, .card, .bubble {
+    border: 1px solid ButtonBorder; forced-color-adjust: auto;
+  }
+  :focus-visible { outline: 2px solid Highlight !important; outline-offset: 2px !important; }
+  button.primary, .stabs button.on, #wsTabs button.on, .sess-tab.on, .pitem.on, #mobileTabs button.on {
+    border: 2px solid Highlight; background: Highlight; color: HighlightText;
+    forced-color-adjust: none;
+  }
+  .skip-link:focus, .skip-link:focus-visible {
+    background: Highlight; color: HighlightText; outline: 2px solid HighlightText;
+    forced-color-adjust: none;
+  }
+  .progress > div, .tele-bar i, .campaign-bar > span {
+    background: Highlight; forced-color-adjust: none;
+  }
+}

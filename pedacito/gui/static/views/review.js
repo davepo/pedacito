@@ -5,6 +5,7 @@
 import { html, render, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
 import { PDC, S, add, clear, copyText, diffMode, emit, h, job, loadFiles, loadRunnerTargets, refreshState, setPromptDraft, setView } from '../app.js';
 import { ArtifactsPane } from './artifacts.js';
+import { handleTablistKeyDown } from './workspace.js';
 
 function hselOf(rel) {
   const v = S.hsel[rel];
@@ -1397,20 +1398,27 @@ function openArena() {
 
   const fillProfiles = () => {
     const s = S.status || {};
-    const cal = s.calibration || {};
-    const allNames = (s.profiles || []).filter((n) => !(cal[n] && cal[n].is_image_model));
-    const localNames = allNames.filter((n) => !(cal[n] && cal[n].is_hosted));
-    const ordered = localNames.concat(allNames.filter((n) => !!(cal[n] && cal[n].is_hosted)));
+    const org = PDC.organizeProfiles ? PDC.organizeProfiles(s) : { groups: { local: [], hosted: [], image: [] } };
+    const localNames = org.groups.local || [];
+    const hostedNames = org.groups.hosted || [];
+    const ordered = localNames.concat(hostedNames);
     const models = s.profile_models || {};
+    const addOptGroup = (sel, label, list, isHosted) => {
+      if (!list.length) return;
+      const og = h('optgroup', { label });
+      list.forEach((n) => {
+        const tag = isHosted ? ' [hosted]' : '';
+        og.appendChild(h('option', { value: n,
+          text: n + (models[n] ? ' \u00b7 ' + models[n] : '') + tag }));
+      });
+      sel.appendChild(og);
+    };
     [selA, selB].forEach((sel, i) => {
       clear(sel);
       sel.appendChild(h('option', { value: '',
         text: '(active' + (s.profile ? ': ' + s.profile : '') + ')' }));
-      ordered.forEach((n) => {
-        const tag = (cal[n] && cal[n].is_hosted) ? ' [hosted]' : '';
-        sel.appendChild(h('option', { value: n,
-          text: n + (models[n] ? ' \u00b7 ' + models[n] : '') + tag }));
-      });
+      addOptGroup(sel, PDC.t('settings.profiles.group.local', null, 'Local'), localNames, false);
+      addOptGroup(sel, PDC.t('settings.profiles.group.hosted', null, 'Hosted'), hostedNames, true);
       if (localNames.length > i) sel.value = localNames[i];
       else if (ordered.length > i) sel.value = ordered[i];
     });
@@ -1620,12 +1628,14 @@ function ReviewPane() {
   }, []);
   return html`
     <div class="review-pane">
-      <div class="review-tabs" role="tablist">
+      <div class="review-tabs" role="tablist" onKeyDown=${(e) => handleTablistKeyDown(e)}>
         <button role="tab" class=${'small' + (tab === 'diff' ? ' on' : '')}
                 aria-selected=${tab === 'diff' ? 'true' : 'false'}
+                tabIndex=${tab === 'diff' ? 0 : -1}
                 onClick=${() => setReviewTab('diff')}>${PDC.t('gui.review.tab_diff', null, 'Diff')}</button>
         <button role="tab" class=${'small' + (tab === 'artifacts' ? ' on' : '')}
                 aria-selected=${tab === 'artifacts' ? 'true' : 'false'}
+                tabIndex=${tab === 'artifacts' ? 0 : -1}
                 onClick=${() => setReviewTab('artifacts')}>${PDC.t('gui.review.tab_artifacts', null, 'Artifacts')}</button>
       </div>
       ${tab === 'artifacts' ? html`<${ArtifactsPane} />` : html`<${DiffPane} />`}

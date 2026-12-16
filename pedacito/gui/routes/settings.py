@@ -762,6 +762,9 @@ def _profile_switch(q, body):
         if "profile" in body:
             STATE.set_profile(name)
         cfg = STATE.global_config()
+        used_prof = name or str(getattr(cfg, "active_profile", "") or "")
+        if used_prof:
+            settings_api.record_profile_used(used_prof)
         return 200, {"ok": True, "profile": cfg.active_profile,
                      "model": cfg.model,
                      "profiles": sorted(cfg.profiles or {}),
@@ -784,7 +787,11 @@ def _profile_switch(q, body):
     # SYNCHRONOUS: swap config/client/index wiring in place. This route must
     # never claim the single job slot -- a profile switch is not a task run,
     # and a background "project" job made the Run button show Stop.
-    return 200, jobs.switch_profile(name)
+    switched = jobs.switch_profile(name)
+    used_prof = name or str((switched or {}).get("profile") or "")
+    if used_prof:
+        settings_api.record_profile_used(used_prof)
+    return 200, switched
 
 @post("/api/index")
 def _index(q, body):
@@ -857,6 +864,14 @@ post("/api/settings/profile")(_settings_write(
     lambda b: settings_api.profile_action(
         b.get("file", "user"), b.get("action", ""), str(b.get("name", "")),
         dict(b.get("values") or {}), str(b.get("source", "")),
+        expected_revision=_expected_rev(b))))
+
+post("/api/settings/profiles/order")(_settings_write(
+    lambda b: settings_api.save_profile_order(
+        b.get("file", "user"),
+        group=str(b.get("group", "")),
+        sort_mode=(str(b["sort_mode"]) if b.get("sort_mode") is not None else None),
+        order=(list(b["order"]) if "order" in b and b["order"] is not None else None),
         expected_revision=_expected_rev(b))))
 
 post("/api/settings/raw")(_settings_write(
