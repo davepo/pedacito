@@ -3,23 +3,71 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import sys
 import time
+from pathlib import Path
 
 from .. import config as config_mod
 from .. import events as events_mod
+from .. import fileio
 from .. import fold as fold_mod
 from .. import hooks as hooks_mod
 from .. import prompt_inspect as prompt_inspect_mod
 from .. import prompts as prompts_mod
 from .. import tools as tools_mod
+from ..edits import Result as _EditResult, parse_edits as _parse_edits
 from ..llm import _always_thinks, _is_local_server
 from ..tools import schema_for
 from . import answer as _answer_mod
 from . import context as _context_mod
 from . import gather as _gather_mod
 from . import repair as _repair_mod
-from .types import EvidenceSpan, EvidenceStore
+from .types import (
+    _MAX_HYPOTHESIS_LEDGER,
+    EvidenceSpan,
+    EvidenceStore,
+    TaskRunContext,
+    WorkspaceRevision,
+    _cancel_requested,
+    _norm_key,
+    sha256_text,
+    task_context,
+)
+
+
+def _fast_git_head(root) -> str:
+    """Best-effort current git HEAD hash without spawning a subprocess."""
+    if not root:
+        return ""
+    try:
+        git_dir = Path(root) / ".git"
+        if git_dir.is_file():
+            raw = git_dir.read_text(encoding="utf-8", errors="replace").strip()
+            if raw.lower().startswith("gitdir:"):
+                target = Path(raw.split(":", 1)[1].strip())
+                git_dir = target if target.is_absolute() else (Path(root) / target)
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return ""
+        head_txt = head_file.read_text(encoding="utf-8", errors="replace").strip()
+        if head_txt.startswith("ref:"):
+            ref_rel = head_txt.split(":", 1)[1].strip()
+            ref_file = git_dir / ref_rel
+            if ref_file.is_file():
+                return ref_file.read_text(encoding="utf-8", errors="replace").strip()[:12]
+            packed = git_dir / "packed-refs"
+            if packed.is_file():
+                for ln in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not ln or ln.startswith("#") or ln.startswith("^"):
+                        continue
+                    parts = ln.split(" ", 1)
+                    if len(parts) == 2 and parts[1].strip() == ref_rel:
+                        return parts[0].strip()[:12]
+            return ref_rel[:24]
+        return head_txt[:12]
+    except Exception:
+        return ""
 
 
 class Agent:
@@ -120,6 +168,19 @@ class Agent:
         # `(target, concise_error)` entries carried into repair prompts and
         # STATE folds so small models stop repeating broken patches.
         self._failed_hypotheses: list[tuple[str, str]] = []
+        # N0-C2 / N0-C3: monotonic attempt fencing & workspace-revision-bound caches.
+        try:
+            ctx = task_context(cfg)
+            self._attempt_id: int = max(1, int(getattr(ctx, "attempt_id", 1) or 1))
+        except Exception:
+            self._attempt_id = 1
+        self._mutation_seq: int = 0
+        self._read_span_meta: dict[str, dict] = {}
+        self._diagnostics_revision: WorkspaceRevision | None = None
+        self._diagnostics_hashes: dict[str, str] = {}
+        self._workspace_revision: WorkspaceRevision = self.current_workspace_revision()
+        self._carry_evidence_on_gather: bool = False
+        self._last_strategy_signals: dict = {}
 
     def _record_failed_hypothesis(self, target: str, error: str) -> None:
         return _context_mod.record_failed_hypothesis(self, target, error)
@@ -342,20 +403,259 @@ class Agent:
 
     def _run_cancelled(self) -> bool:
         """True when the active run's cancel token was set (GUI Stop/TUI
-        Ctrl-C). Checked between gather steps so no new model call starts."""
-        for source in (getattr(self.cfg, "_cancel_event", None),
-                       getattr(self.client, "cancel_event", None)):
-            if source is None:
-                continue
-            checker = getattr(source, "is_set", None)
+        Ctrl-C). Delegates to loop.types._cancel_requested so all engines
+        share one cancellation truth."""
+        return _cancel_requested(self.cfg, self.client)
+
+    def _attempt_is_current(self) -> bool:
+        """True when this agent's bound attempt_id matches TaskRunContext and
+        the run is not cancelled (N0-C2)."""
+        if self._run_cancelled():
+            return False
+        ctx = getattr(self.cfg, "_task_context", None)
+        if isinstance(ctx, TaskRunContext):
+            cur = int(getattr(ctx, "attempt_id", 1) or 1)
+            bound = int(getattr(self, "_attempt_id", cur) or cur)
+            if cur != bound:
+                return False
+        cfg_att = getattr(self.cfg, "_attempt_id", None)
+        if cfg_att is not None:
             try:
-                if callable(checker) and checker():
-                    return True
-                if callable(source) and source():
-                    return True
-            except Exception:
+                if int(cfg_att) != int(getattr(self, "_attempt_id", int(cfg_att))):
+                    return False
+            except (TypeError, ValueError):
+                pass
+        return True
+
+    def current_workspace_revision(self, mutation_seq: int | None = None) -> WorkspaceRevision:
+        """Canonical WorkspaceRevision(index_generation, git_head, mutation_seq)
+        synced onto TaskRunContext (N0-C3)."""
+        root = getattr(getattr(self, "index", None), "root", None)
+        idx_gen = int(getattr(getattr(self, "index", None), "generation", 0) or 0)
+        git_head = _fast_git_head(root)
+        ctx = getattr(self.cfg, "_task_context", None)
+        ctx_seq = int(getattr(getattr(ctx, "workspace_revision", None), "mutation_seq", 0) or 0)
+        cur_seq = max(int(getattr(self, "_mutation_seq", 0) or 0), ctx_seq)
+        if mutation_seq is not None:
+            cur_seq = max(cur_seq, int(mutation_seq))
+        self._mutation_seq = cur_seq
+        rev = WorkspaceRevision(
+            index_generation=idx_gen,
+            git_head=git_head,
+            mutation_seq=cur_seq,
+        )
+        self._workspace_revision = rev
+        if isinstance(ctx, TaskRunContext):
+            ctx.workspace_revision = rev
+        return rev
+
+    def _file_content_hash(self, rel: str) -> str:
+        """SHA-256 of `rel` on disk, or '' if missing/unreadable."""
+        root = getattr(getattr(self, "index", None), "root", None)
+        norm = fileio.normalise_rel(str(rel or ""))
+        if not root or not norm:
+            return ""
+        p = Path(root) / norm
+        try:
+            if not p.is_file():
+                return ""
+            return hashlib.sha256(p.read_bytes()).hexdigest()
+        except OSError:
+            return ""
+
+    def bind_read_span_meta(self, file: str, *, file_hash: str | None = None) -> None:
+        """Bind read-span key metadata to the current WorkspaceRevision and file hash."""
+        norm = fileio.normalise_rel(str(file or ""))
+        key = _norm_key(norm)
+        if not key:
+            return
+        if not isinstance(getattr(self, "_read_span_meta", None), dict):
+            self._read_span_meta = {}
+        self._read_span_meta[key] = {
+            "file": norm,
+            "hash": file_hash if file_hash is not None else self._file_content_hash(norm),
+            "revision": self.current_workspace_revision(),
+        }
+
+    def record_read_span(self, file: str, start: int, end: int, *,
+                         file_hash: str | None = None) -> None:
+        """Record a read span and bind it to current WorkspaceRevision/file hash."""
+        norm = fileio.normalise_rel(str(file or ""))
+        key = _norm_key(norm)
+        if not key:
+            return
+        if not isinstance(getattr(self, "_read_spans", None), dict):
+            self._read_spans = {}
+        span = (int(start), int(end))
+        ledger = self._read_spans.setdefault(key, [])
+        if span not in ledger:
+            ledger.append(span)
+        self.bind_read_span_meta(norm, file_hash=file_hash)
+
+    def validate_read_spans(self, *, files: list[str] | tuple[str, ...] | None = None) -> list[str]:
+        """Evict any _read_spans / active_diagnostics whose file hash or git_head
+        went stale on disk (N0-C3). Returns evicted keys."""
+        if not isinstance(getattr(self, "_read_spans", None), dict):
+            return []
+        meta_map = getattr(self, "_read_span_meta", None)
+        if not isinstance(meta_map, dict):
+            meta_map = {}
+            self._read_span_meta = meta_map
+        cur_rev = self.current_workspace_revision()
+        for m in meta_map.values():
+            rev = m.get("revision")
+            if isinstance(rev, WorkspaceRevision) and rev.git_head != cur_rev.git_head:
+                evicted = list(self._read_spans.keys())
+                self.invalidate_all(reason="git_head_changed")
+                return evicted
+        filter_keys = {_norm_key(f) for f in files if f} if files is not None else None
+        evicted: list[str] = []
+        for key in list(self._read_spans.keys()):
+            if filter_keys is not None and key not in filter_keys:
                 continue
-        return False
+            m = meta_map.get(key)
+            if not isinstance(m, dict):
+                continue
+            rel = str(m.get("file") or key)
+            recorded_hash = str(m.get("hash") or "")
+            cur_hash = self._file_content_hash(rel)
+            if not cur_hash or (recorded_hash and cur_hash != recorded_hash):
+                evicted.append(key)
+                self._read_spans.pop(key, None)
+                meta_map.pop(key, None)
+                self._evict_diagnostics_key(key)
+        return evicted
+
+    def _evict_diagnostics_key(self, key: str) -> None:
+        if isinstance(getattr(self, "active_diagnostics", None), dict):
+            for dk in list(self.active_diagnostics.keys()):
+                if _norm_key(dk) == key:
+                    self.active_diagnostics.pop(dk, None)
+        if isinstance(getattr(self, "_diagnostics_hashes", None), dict):
+            self._diagnostics_hashes.pop(key, None)
+
+    def invalidate_files(self, *paths: str, reason: str = "mutation") -> list[str]:
+        """Targeted invalidation of _read_spans and active_diagnostics for modified,
+        moved/renamed, or deleted files (N0-C3)."""
+        keys = {_norm_key(p) for p in paths if str(p or "").strip()}
+        if not keys:
+            return []
+        evicted: list[str] = []
+        if isinstance(getattr(self, "_read_spans", None), dict):
+            for k in list(self._read_spans.keys()):
+                if k in keys:
+                    self._read_spans.pop(k, None)
+                    evicted.append(k)
+        if isinstance(getattr(self, "_read_span_meta", None), dict):
+            for k in keys:
+                self._read_span_meta.pop(k, None)
+        for k in keys:
+            self._evict_diagnostics_key(k)
+        req_inv = getattr(getattr(self, "requirements", None), "invalidate_files", None)
+        if callable(req_inv):
+            try:
+                req_inv(list(paths))
+            except Exception:
+                pass
+        self._mutation_seq = int(getattr(self, "_mutation_seq", 0) or 0) + 1
+        self.current_workspace_revision()
+        return evicted
+
+    def invalidate_all(self, *, reason: str = "rollback") -> None:
+        """Full invalidation of _read_spans and active_diagnostics on rollback or
+        branch switch (N0-C3)."""
+        if isinstance(getattr(self, "_read_spans", None), dict):
+            self._read_spans.clear()
+        if isinstance(getattr(self, "_read_span_meta", None), dict):
+            self._read_span_meta.clear()
+        if isinstance(getattr(self, "active_diagnostics", None), dict):
+            self.active_diagnostics.clear()
+        if isinstance(getattr(self, "_diagnostics_hashes", None), dict):
+            self._diagnostics_hashes.clear()
+        self._diagnostics_revision = None
+        req_rb = getattr(getattr(self, "requirements", None), "on_rollback", None)
+        if callable(req_rb):
+            try:
+                req_rb()
+            except Exception:
+                pass
+        self._mutation_seq = int(getattr(self, "_mutation_seq", 0) or 0) + 1
+        self.current_workspace_revision()
+
+    def bind_active_diagnostics(self, found: dict | None) -> dict:
+        """Bind `active_diagnostics` to the current WorkspaceRevision and file hashes."""
+        self.active_diagnostics = dict(found or {})
+        self._diagnostics_revision = self.current_workspace_revision()
+        self._diagnostics_hashes = {
+            _norm_key(rel): self._file_content_hash(rel)
+            for rel in self.active_diagnostics
+        }
+        return self.active_diagnostics
+
+    def valid_active_diagnostics(self) -> dict:
+        """Return still-valid active_diagnostics, evicting entries whose file hash
+        or git_head changed since capture."""
+        if not isinstance(getattr(self, "active_diagnostics", None), dict) or not self.active_diagnostics:
+            return {}
+        cur_rev = self.current_workspace_revision()
+        diag_rev = getattr(self, "_diagnostics_revision", None)
+        if isinstance(diag_rev, WorkspaceRevision) and diag_rev.git_head != cur_rev.git_head:
+            self.invalidate_all(reason="git_head_changed")
+            return {}
+        hashes = getattr(self, "_diagnostics_hashes", None) or {}
+        for dk in list(self.active_diagnostics.keys()):
+            key = _norm_key(dk)
+            recorded = hashes.get(key)
+            if recorded is None:
+                continue
+            cur_hash = self._file_content_hash(dk)
+            if not cur_hash or (recorded and cur_hash != recorded):
+                self._evict_diagnostics_key(key)
+        return self.active_diagnostics
+
+    def carry_evidence_from(self, prev_agent) -> int:
+        """Re-verify and carry valid EvidenceStore spans and _failed_hypotheses from
+        a prior attempt's Agent across a strategy/repair transition."""
+        if prev_agent is None:
+            return 0
+        root = getattr(getattr(self, "index", None), "root", None)
+        carried = 0
+        prev_store = getattr(prev_agent, "evidence", None)
+        for span in list(getattr(prev_store, "spans", ()) or ()):
+            if not isinstance(span, EvidenceSpan) or not span.file:
+                continue
+            if not root:
+                continue
+            p = Path(root) / fileio.normalise_rel(span.file)
+            if not p.is_file():
+                continue
+            try:
+                lines = fileio.read_lines(p)
+            except OSError:
+                continue
+            if lines and lines[-1] == "" and len(lines) > 1:
+                lines = lines[:-1]
+            s = max(1, int(span.start))
+            e = min(int(span.end), len(lines))
+            if not lines or s > len(lines) or e < s:
+                continue
+            disk_text = "\n".join(lines[s - 1:e])
+            if sha256_text(disk_text) != span.content_sha:
+                continue
+            self.evidence.record(span.file, s, e, disk_text, span.read_step)
+            self.record_read_span(span.file, s, e)
+            carried += 1
+        seen_hyp = {(t, e) for t, e in getattr(self, "_failed_hypotheses", ())}
+        for target, err in list(getattr(prev_agent, "_failed_hypotheses", ()) or ()):
+            pair = (target, err)
+            if pair not in seen_hyp:
+                seen_hyp.add(pair)
+                self._failed_hypotheses.append(pair)
+        if len(self._failed_hypotheses) > _MAX_HYPOTHESIS_LEDGER:
+            del self._failed_hypotheses[:-_MAX_HYPOTHESIS_LEDGER]
+        if carried:
+            self._carry_evidence_on_gather = True
+        return carried
 
     def _note_lease_strike(self, task: str) -> None:
         """A no-progress lease spent on this task. TWO leases on one task
@@ -562,12 +862,46 @@ class Agent:
     def _coverage_intents(self, reqs) -> list[dict]:
         return _answer_mod.coverage_intents(self, reqs)
 
+    def _stale_preimage_files(self, files) -> list[str]:
+        """Return target files whose disk hash changed since they were read."""
+        meta_map = getattr(self, "_read_span_meta", None)
+        if not isinstance(meta_map, dict) or not meta_map:
+            return []
+        stale: list[str] = []
+        seen: set[str] = set()
+        for f in files or ():
+            rel = fileio.normalise_rel(str(f or ""))
+            key = _norm_key(rel)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            meta = meta_map.get(key)
+            if not isinstance(meta, dict):
+                continue
+            recorded = str(meta.get("hash") or "")
+            if recorded and self._file_content_hash(rel) != recorded:
+                stale.append(rel)
+        return stale
+
     def apply_edit_intents(self, task: str, gathered: str, intents: list[dict],
                            backup_dir=None, verbose: bool = False,
                            _followup: bool = False):
-        return _answer_mod.apply_edit_intents(
+        if not self._attempt_is_current():
+            return ([_EditResult(False, "", "blocked by stale or cancelled attempt fence")],
+                    "", [])
+        intent_files = [str(i.get("file") or "") for i in (intents or ()) if isinstance(i, dict)]
+        stale = self._stale_preimage_files(intent_files)
+        if stale:
+            self.invalidate_files(*stale, reason="stale_preimage")
+            return ([_EditResult(False, f, f"stale preimage: {f} changed on disk since it was read; re-read before editing")
+                     for f in stale], "", [])
+        results, reply, findings = _answer_mod.apply_edit_intents(
             self, task, gathered, intents, backup_dir=backup_dir,
             verbose=verbose, _followup=_followup)
+        for r in results or ():
+            if getattr(r, "ok", False) and getattr(r, "file", ""):
+                self.invalidate_files(r.file, reason="edit_applied")
+        return results, reply, findings
 
     def _coverage_pass(self, task: str, gathered: str, results: list,
                        reply: str, findings: list, backup_dir=None,
@@ -641,11 +975,23 @@ class Agent:
 
     def _apply_structured(self, reply: str, dry_run: bool, task: str = "",
                           gathered: str = "", backup_dir=None) -> tuple[list, str]:
-        return _answer_mod.apply_structured(
+        if not dry_run and not self._attempt_is_current():
+            return ([_EditResult(False, "", "blocked by stale or cancelled attempt fence")],
+                    reply)
+        self.validate_read_spans()
+        results, out_reply = _answer_mod.apply_structured(
             self, reply, dry_run, task=task, gathered=gathered, backup_dir=backup_dir)
+        if not dry_run:
+            for r in results or ():
+                if getattr(r, "ok", False) and getattr(r, "file", ""):
+                    self.invalidate_files(r.file, reason="edit_applied")
+        return results, out_reply
 
     def apply(self, reply: str, dry_run: bool, repair_rounds: int | None = None,
               task: str = "", gathered: str = "", backup_dir=None) -> tuple[list, str]:
+        if not dry_run and not self._attempt_is_current():
+            return ([_EditResult(False, "", "blocked by stale or cancelled attempt fence")],
+                    reply)
         return _answer_mod.run_apply(
             self, reply, dry_run, repair_rounds=repair_rounds, task=task,
             gathered=gathered, backup_dir=backup_dir)
@@ -674,8 +1020,29 @@ class Agent:
 
     def _apply_once(self, reply: str, dry_run: bool, backup_dir=None,
                     allow_whole_file: bool = False) -> list:
-        return _answer_mod.apply_once(self, reply, dry_run, backup_dir=backup_dir,
-                                      allow_whole_file=allow_whole_file)
+        if not dry_run:
+            if not self._attempt_is_current():
+                return [_EditResult(False, "", "blocked by stale or cancelled attempt fence")]
+            try:
+                parsed = _parse_edits(reply)
+            except Exception:
+                parsed = []
+            stale = self._stale_preimage_files([e.file for e in parsed if getattr(e, "file", "")])
+            if stale:
+                self.invalidate_files(*stale, reason="stale_preimage")
+                stale_keys = {_norm_key(s) for s in stale}
+                return [
+                    _EditResult(False, e.file, f"stale preimage: {e.file} changed on disk since it was read; re-read before editing")
+                    for e in parsed
+                    if _norm_key(getattr(e, "file", "")) in stale_keys
+                ] or [_EditResult(False, stale[0], f"stale preimage: {stale[0]} changed on disk since it was read")]
+        results = _answer_mod.apply_once(self, reply, dry_run, backup_dir=backup_dir,
+                                         allow_whole_file=allow_whole_file)
+        if not dry_run:
+            for r in results or ():
+                if getattr(r, "ok", False) and getattr(r, "file", ""):
+                    self.invalidate_files(r.file, reason="edit_applied")
+        return results
 
     def _write_allowlist(self):
         return _answer_mod.write_allowlist(self)

@@ -93,6 +93,145 @@ _MAX_REPEATED_STEPS = 3
 # letting the same bad `read` run 6+ times.
 _MAX_FAILED_STEP_REPEATS = 3
 
+_ACTION_FP_ALIASES = {
+    "read_file": "read",
+    "view": "read",
+    "cat": "read",
+    "edit": "edit_file",
+    "edit_files": "edit_file",
+    "replace": "edit_file",
+    "str_replace": "edit_file",
+    "create": "write",
+    "create_file": "write",
+    "write_file": "write",
+    "delete_file": "delete",
+    "remove_file": "delete",
+    "rm": "delete",
+    "mv": "move",
+    "rename": "move",
+    "move_file": "move",
+    "search": "grep",
+    "git_diff": "diff",
+    "test": "run_test",
+    "tests": "run_test",
+    "pytest": "run_test",
+    "bash": "run",
+    "shell": "run",
+    "done": "finish",
+    "complete": "finish",
+}
+_VOLATILE_TIMING_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds)\b", re.IGNORECASE)
+_VOLATILE_ADDR_RE = re.compile(r"0x[0-9a-fA-F]+")
+_VOLATILE_TMP_RE = re.compile(r"(?:/tmp|/private/tmp|C:\\\\Users\\\\[^\\\\]+\\\\AppData\\\\Local\\\\Temp)[^\s:)\"']+")
+
+
+def normalize_action_fingerprint(step_or_action, args: dict | None = None) -> str:
+    """Normalized action fingerprint across tool/step spelling & path aliases."""
+    if isinstance(step_or_action, dict):
+        raw_action = str(step_or_action.get("action") or step_or_action.get("tool") or "").strip().lower()
+        payload = {k: v for k, v in step_or_action.items()
+                   if k not in ("action", "tool", "reasoning", "thought", "thinking", "id")}
+    else:
+        raw_action = str(step_or_action or "").strip().lower()
+        payload = dict(args or {})
+    action = _ACTION_FP_ALIASES.get(raw_action, raw_action)
+    norm: dict[str, object] = {}
+    file_val = str(payload.get("file") or payload.get("path") or payload.get("filename") or "").strip()
+    if file_val:
+        norm["file"] = _norm_key(file_val)
+    to_val = str(payload.get("to") or payload.get("target") or "").strip()
+    if to_val:
+        norm["to"] = _norm_key(to_val) if action in ("move", "delete", "write", "edit_file") else " ".join(to_val.split())
+    start_val = payload.get("start") if payload.get("start") is not None else payload.get("start_line")
+    end_val = payload.get("end") if payload.get("end") is not None else payload.get("end_line")
+    if start_val not in (None, "", 0):
+        norm["start"] = _as_step_int(start_val, 0)
+    if end_val not in (None, "", 0):
+        norm["end"] = _as_step_int(end_val, 0)
+    for k in ("symbol", "pattern", "query", "command", "cmd", "filter", "operation", "server", "tool", "subcommand"):
+        v = payload.get(k)
+        if v not in (None, "", 0):
+            norm[k] = " ".join(str(v).split())
+    for k in ("search", "replace", "content"):
+        v = payload.get(k)
+        if isinstance(v, str) and v != "":
+            norm[k] = sha256_text(v.replace("\r\n", "\n").replace("\r", "\n"))[:16]
+    digest = sha256_text(json.dumps(norm, sort_keys=True, default=str))[:16]
+    return f"{action}|{digest}"
+
+
+def normalize_evidence_fingerprint(evidence_or_spans) -> str:
+    """Normalized content-addressed fingerprint of an EvidenceStore or span list."""
+    spans = getattr(evidence_or_spans, "spans", evidence_or_spans)
+    if isinstance(spans, str):
+        norm = " ".join(spans.split())
+        return sha256_text(norm)[:24]
+    rows: list[str] = []
+    for sp in spans or ():
+        f = _norm_key(getattr(sp, "file", "") or "")
+        s = int(getattr(sp, "start", 0) or 0)
+        e = int(getattr(sp, "end", 0) or 0)
+        sha = str(getattr(sp, "content_sha", "") or "")
+        if f or sha:
+            rows.append(f"{f}:{s}-{e}:{sha[:16]}")
+    rows = sorted(set(rows))
+    return sha256_text("\n".join(rows))[:24]
+
+
+def normalize_patch_fingerprint(items) -> str:
+    """Normalized patch fingerprint for Results, FileDiffs, or (file, diff) pairs."""
+    rows: list[str] = []
+    for item in items or ():
+        if isinstance(item, tuple) and len(item) >= 2:
+            rel, text = _norm_key(str(item[0] or "")), str(item[1] or "")
+            ok = True
+        elif isinstance(item, dict):
+            rel = _norm_key(str(item.get("file") or ""))
+            text = str(item.get("diff") or item.get("after") or item.get("replace") or "")
+            ok = bool(item.get("ok", True))
+        else:
+            rel = _norm_key(str(getattr(item, "file", "") or ""))
+            text = str(getattr(item, "diff", "") or getattr(item, "after", "") or "")
+            ok = bool(getattr(item, "ok", True))
+        if not ok or not (rel or text):
+            continue
+        lines = [
+            ln for ln in text.replace("\r\n", "\n").splitlines()
+            if not ln.startswith("@@ ")
+        ]
+        rows.append(f"{rel}:{sha256_text(chr(10).join(lines))[:16]}")
+    rows.sort()
+    return sha256_text("\n".join(rows))[:24] if rows else ""
+
+
+def normalize_test_outcome_fingerprint(output_or_failures, *, tests_ok: bool | None = None) -> str:
+    """Normalized test-outcome fingerprint stripping timestamps/addresses/temp paths."""
+    prefix = "pass:" if tests_ok is True else "fail:" if tests_ok is False else "unk:"
+    if isinstance(output_or_failures, (list, tuple)):
+        rows = sorted(
+            f"{_norm_key(str(getattr(f, 'file', '') or ''))}:"
+            f"{str(getattr(f, 'test_id', f) or '')}:"
+            f"{str(getattr(f, 'signature', '') or '')}"
+            for f in output_or_failures
+        )
+        return prefix + sha256_text("\n".join(rows))[:24]
+    text = str(output_or_failures or "")
+    text = _VOLATILE_ADDR_RE.sub("0xADDR", text)
+    text = _VOLATILE_TMP_RE.sub("/TMP", text)
+    text = _VOLATILE_TIMING_RE.sub("T", text)
+    text = " ".join(text.split())
+    return prefix + sha256_text(text)[:24]
+
+
+def detect_cycle_period(seq: list[str] | tuple[str, ...]) -> int:
+    """Return period (2 or 3) if the tail of `seq` is a repeating cycle, else 0."""
+    items = list(seq or ())
+    if len(items) >= 4 and items[-4:-2] == items[-2:] and items[-1] != items[-2]:
+        return 2
+    if len(items) >= 6 and items[-6:-3] == items[-3:] and len(set(items[-3:])) >= 2:
+        return 3
+    return 0
+
 
 def _as_step_int(value, default: int) -> int:
     """Coerce a step's start/end value to int, falling back to `default`."""
@@ -952,6 +1091,8 @@ def absorb_subagent_evidence(agent, child, limit: int = 2
         ledger = agent._read_spans.setdefault(key, [])
         if (copy.start, copy.end) not in ledger:
             ledger.append((copy.start, copy.end))
+        if hasattr(agent, "bind_read_span_meta"):
+            agent.bind_read_span_meta(copy.file)
         tracker = getattr(agent, "requirements", None)
         if tracker is not None and getattr(tracker, "task", ""):
             try:
@@ -1085,6 +1226,8 @@ def fetch_exact_span(agent, name: str, start: int, end: int) -> str:
     if not isinstance(getattr(agent, "_read_spans", None), dict):
         agent._read_spans = {}
     agent._read_spans.setdefault(key, []).append((span.start, span.end))
+    if hasattr(agent, "bind_read_span_meta"):
+        agent.bind_read_span_meta(rel)
     if prior and prior_sha != span.content_sha:
         obs += (f"\n[content changed since it was last shown at step "
                 f"{prior.read_step}: was {prior_sha[:12]}..., "
@@ -1559,6 +1702,32 @@ def run_gather(agent, task: str, verbose: bool = True,
     root = agent.index.root
     agent.cfg._root = str(root)
     agent.cfg._is_git = gitinfo.is_repo(root)
+    # N0-C3: turn-boundary git_head + Index.stale() check before gather
+    # when an Index / Agent is reused across turns.
+    prev_rev = getattr(agent, "_workspace_revision", None)
+    cur_rev = (agent.current_workspace_revision()
+               if hasattr(agent, "current_workspace_revision") else None)
+    if (prev_rev is not None and cur_rev is not None
+            and prev_rev.git_head != cur_rev.git_head):
+        if hasattr(agent, "invalidate_all"):
+            agent.invalidate_all(reason="git_head_changed")
+    stale_fn = getattr(agent.index, "stale", None)
+    if callable(stale_fn):
+        try:
+            stale_changed, stale_missing = stale_fn()
+            if stale_changed or stale_missing:
+                if hasattr(agent, "invalidate_files"):
+                    agent.invalidate_files(*(list(stale_changed) + list(stale_missing)),
+                                           reason="index_stale")
+                from .. import index as _idx_mod
+                if isinstance(agent.index, _idx_mod.Index):
+                    for _rel in stale_missing:
+                        agent.index.forget(_rel)
+                    if stale_changed:
+                        _fresh = _idx_mod.reindex_files(agent.index, list(stale_changed), agent.cfg)
+                        agent.index.__dict__.update(_fresh.__dict__)
+        except Exception:
+            pass
     # Prompt provenance for this run (hash/length metadata only).
     agent._prompt_begin(root)
     # Dynamic tool pruning reads the task text for trigger words and the
@@ -1960,8 +2129,18 @@ def run_gather(agent, task: str, verbose: bool = True,
     agent._creative_task = agent._creative_for(task)
     agent._rules_shown: set[str] = set()
     # Fresh evidence store and rehydration counters for this run, like
-    # the ledger and backup dir below.
-    agent.evidence = EvidenceStore()
+    # the ledger and backup dir below. When adaptive_execution carries valid
+    # pre-verified spans across a transition, preserve them instead of wiping.
+    if bool(getattr(agent.cfg, "adaptive_execution", False)) and getattr(agent, "_carry_evidence_on_gather", False):
+        agent._carry_evidence_on_gather = False
+        if hasattr(agent, "validate_read_spans"):
+            agent.validate_read_spans()
+        spans: dict[str, list[tuple[int, int]]] = dict(getattr(agent, "_read_spans", None) or {})
+    else:
+        agent.evidence = EvidenceStore()
+        spans = {}
+        if isinstance(getattr(agent, "_read_span_meta", None), dict):
+            agent._read_span_meta.clear()
     agent.rehydration_rounds = 0
     # One requirement tracker for this task. It advances only
     # from tool results and patches, never from an extra model call.
@@ -1973,6 +2152,9 @@ def run_gather(agent, task: str, verbose: bool = True,
     agent.requirements = verify_mod.RequirementTracker(
         "" if is_repair else verify_mod.clean_task_for_coverage(task))
     agent.active_diagnostics = {}
+    if isinstance(getattr(agent, "_diagnostics_hashes", None), dict):
+        agent._diagnostics_hashes.clear()
+    agent._diagnostics_revision = None
     # A fresh task never inherits a repair lock from the previous one
     # (chat reuses one agent across tasks).
     agent._repair_lock_task = None
@@ -1981,13 +2163,12 @@ def run_gather(agent, task: str, verbose: bool = True,
     agent.steps_log: list[str] = []
     agent.live_evidence_ok = False
     agent.live_evidence_kinds = set()
-    did_read = False
+    did_read = bool(spans)
     read_nudged = False
     # Successful reads only, per normalised file as (start, end) spans in
     # step order. Coverage counts only real source the model saw, not grep
     # hits or ERROR lines; the eviction pass replays it to find which
     # lines each RESULT turn was first to show.
-    spans: dict[str, list[tuple[int, int]]] = {}
     agent._read_spans = spans
     step_cap = max(0, int(getattr(agent.cfg, "max_steps", 0) or 0))
     unlimited = step_cap <= 0
@@ -2189,6 +2370,9 @@ def run_gather(agent, task: str, verbose: bool = True,
     no_progress = 0
     loop_guard_fired = False    # TokenEconomizer r = 1 pre-lease redirect
     resolved_symbols: set[str] = set()
+    adaptive_on = bool(getattr(agent.cfg, "adaptive_execution", False))
+    action_fp_history: list[str] = []
+    seen_action_fps: dict[str, tuple[int, int, int, int]] = {}
 
     def harness_note(text: str) -> None:
         """Attach a harness verdict to the pending user turn; two bare
@@ -2293,6 +2477,8 @@ def run_gather(agent, task: str, verbose: bool = True,
                 new_lines = _read_has_new_lines(obs, prior)
                 if e_ >= s_:
                     spans.setdefault(key, []).append((s_, e_))
+                    if hasattr(agent, "bind_read_span_meta"):
+                        agent.bind_read_span_meta(m.group(1).strip())
                     agent.requirements.observe_read(
                         m.group(1).strip(), s_, e_, obs, agent.index)
                 agent._unread_files = agent._compute_unread(
@@ -2374,6 +2560,10 @@ def run_gather(agent, task: str, verbose: bool = True,
             raise CancelledError(
                 "Stopped by user while gathering; no further work was "
                 "done.")
+        if hasattr(agent, "_attempt_is_current") and not agent._attempt_is_current():
+            agent._emit("run_cancelled", stage="gather_fenced", step=step)
+            raise CancelledError(
+                "Stale or cancelled attempt stopped while gathering.")
         if call_cap > 0 and model_calls >= call_cap:
             harness_note(f"[Harness: gather stopped -- this task reached "
                          f"its ceiling of {call_cap} model calls. Answer "
@@ -2963,6 +3153,12 @@ def run_gather(agent, task: str, verbose: bool = True,
         dedup_step = (is_repeat and action not in _MUTATING
                       and sig not in seen_failures)
         earlier = ran.get(sig) if action in _CACHEABLE_ACTIONS else None
+        if earlier is None and adaptive_on and action not in _MUTATING:
+            _afp = normalize_action_fingerprint(stepjson)
+            earlier = seen_action_fps.get(_afp)
+            action_fp_history.append(_afp)
+        elif adaptive_on:
+            action_fp_history.append(normalize_action_fingerprint(stepjson))
         if earlier is not None and (earlier[1] != agent.index.generation
                                     or earlier[2] != agent.fold_count
                                     or earlier[3] != mutations):
@@ -3031,6 +3227,11 @@ def run_gather(agent, task: str, verbose: bool = True,
                         agent, action, stepjson)
                     if staged_obs is not None:
                         obs = staged_obs
+                    elif (action in _MUTATING
+                          and hasattr(agent, "_attempt_is_current")
+                          and not agent._attempt_is_current()):
+                        obs = (f"ERROR: `{action}` refused -- stale or cancelled "
+                               "attempt fence.")
                     else:
                         obs = _svc.dispatch(agent.index, agent.cfg, stepjson,
                                        client=agent.client)
@@ -3066,6 +3267,9 @@ def run_gather(agent, task: str, verbose: bool = True,
             if action in _CACHEABLE_ACTIONS and not obs.startswith("ERROR"):
                 ran[sig] = (step, agent.index.generation, agent.fold_count,
                             mutations)
+                if adaptive_on:
+                    seen_action_fps[normalize_action_fingerprint(stepjson)] = (
+                        step, agent.index.generation, agent.fold_count, mutations)
             if action not in _MUTATING and obs.startswith("ERROR"):
                 seen_failures.setdefault(
                     sig, (step, agent.index.generation, agent.fold_count,
@@ -3073,6 +3277,19 @@ def run_gather(agent, task: str, verbose: bool = True,
             if action in _MUTATING and not obs.startswith((
                     "ERROR", "NOT WRITTEN", "STAGED for Diff Review")):
                 mutations += 1
+                if action in ("move", "rename") and hasattr(agent, "invalidate_files"):
+                    agent.invalidate_files(
+                        str(stepjson.get("file") or ""),
+                        str(stepjson.get("to") or ""),
+                        reason=action,
+                    )
+                elif action in ("write", "append", "delete") and hasattr(agent, "invalidate_files"):
+                    agent.invalidate_files(str(stepjson.get("file") or ""), reason=action)
+                elif action in ("run", "run_test"):
+                    if hasattr(agent, "validate_read_spans"):
+                        agent.validate_read_spans()
+                    if hasattr(agent, "valid_active_diagnostics"):
+                        agent.valid_active_diagnostics()
         # The cut almost always lands inside 'reasoning'; tell the model
         # so it stops writing essays.
         if getattr(gclient, "step_truncated", False):
@@ -3120,6 +3337,8 @@ def run_gather(agent, task: str, verbose: bool = True,
                 read_delta = _delta_len(obs, prior)
                 duplicate_read = (action == "read" and not new_lines)
                 spans.setdefault(key, []).append((s_, e_))
+                if hasattr(agent, "bind_read_span_meta"):
+                    agent.bind_read_span_meta(canonical_rel)
                 # Also credit the requested path alias so `_compute_unread`
                 # and requirement matching agree on ./ or resolved spellings.
                 raw_req = str(stepjson.get("file") or "").strip()
@@ -3129,6 +3348,8 @@ def run_gather(agent, task: str, verbose: bool = True,
                     req_key = _norm_key(req_rel) if req_rel else ""
                     if req_key and req_key != key:
                         spans.setdefault(req_key, []).append((s_, e_))
+                        if hasattr(agent, "bind_read_span_meta"):
+                            agent.bind_read_span_meta(req_rel)
                 if agent.requirements:
                     agent.requirements.observe_read(
                         canonical_rel, s_, e_, obs, agent.index)
@@ -3153,6 +3374,8 @@ def run_gather(agent, task: str, verbose: bool = True,
                         key = _norm_key(rel)
                         s_, e_ = skel
                         spans.setdefault(key, []).append((s_, e_))
+                        if hasattr(agent, "bind_read_span_meta"):
+                            agent.bind_read_span_meta(rel)
                         step_progress = True
                         if agent.requirements:
                             agent.requirements.observe_read(
@@ -3175,6 +3398,8 @@ def run_gather(agent, task: str, verbose: bool = True,
                             or _step_file_line_count(agent, rel) or s_
                         if e_ >= s_:
                             spans.setdefault(key, []).append((s_, e_))
+                            if hasattr(agent, "bind_read_span_meta"):
+                                agent.bind_read_span_meta(rel)
                             step_progress = True
                             if agent.requirements:
                                 agent.requirements.observe_read(
@@ -3424,6 +3649,14 @@ def run_gather(agent, task: str, verbose: bool = True,
         # zero duplication.
         new_items = [conv_ctx] + new_items
     agent.gathered_source = "\n\n".join(new_items)
+    if adaptive_on:
+        agent._last_strategy_signals = {
+            "evidence_fp": normalize_evidence_fingerprint(agent.evidence),
+            "action_fp_count": len(action_fp_history),
+            "action_cycle": detect_cycle_period(action_fp_history),
+            "recoveries": dict(recoveries),
+            "malformed_streak": malformed_streak,
+        }
     agent._emit("gather_done", steps=step, files_read=len(spans),
                folds=agent.fold_count, lossy=agent._lossy,
                gathered_chars=len(agent.gathered_source))
@@ -3615,6 +3848,8 @@ def post_gather_prefetch(agent, task, messages, gathered, spans, nudge,
     if m:
         spans.setdefault(_norm_key(m.group(1)), []).append(
             (int(m.group(2)), int(m.group(3))))
+        if hasattr(agent, "bind_read_span_meta"):
+            agent.bind_read_span_meta(m.group(1).strip())
     agent._record_evidence(obs, 0)      # prefetch displays = step 0
     gathered.append(f"--- read {rel}\n{obs}")
     agent.steps_log.append(f"post read {rel} L{start}-{end}  (prefetch)")
@@ -3699,6 +3934,8 @@ def prefetch_step0(agent, task: str, messages: list, gathered: list,
         if m:
             spans.setdefault(_norm_key(m.group(1)), []).append(
                 (int(m.group(2)), int(m.group(3))))
+            if hasattr(agent, "bind_read_span_meta"):
+                agent.bind_read_span_meta(m.group(1).strip())
             delta = _delta_len(obs, [])
         else:
             delta = len(obs)
