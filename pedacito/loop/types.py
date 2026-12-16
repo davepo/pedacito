@@ -6,6 +6,7 @@ import hashlib
 import re
 import sys
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -122,6 +123,26 @@ def _agent_attr(name: str, default: Any) -> Any:
 _DEFAULT_SERVICES = LoopServices()
 
 
+@dataclass(frozen=True)
+class WorkspaceRevision:
+    """Canonical workspace revision shared across both execution engines (N0-C3)."""
+
+    index_generation: int = 0
+    git_head: str = ""
+    mutation_seq: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index_generation": int(self.index_generation or 0),
+            "git_head": str(self.git_head or ""),
+            "mutation_seq": int(self.mutation_seq or 0),
+        }
+
+    def short(self) -> str:
+        head = (self.git_head or "").strip()[:8] or "nogit"
+        return f"idx{int(self.index_generation or 0)}:{head}:m{int(self.mutation_seq or 0)}"
+
+
 @dataclass
 class TaskRunContext:
     """Explicit per-run runtime blackboard, extracted from the mutable
@@ -146,7 +167,30 @@ class TaskRunContext:
     last_gate_issues: Any = None
     prior_turn_failure: Any = None
     session_id: str = ""
+    root_task_id: str = ""
+    task_id: str = ""
+    attempt_id: int = 1
+    workspace_revision: WorkspaceRevision | None = None
     extra: dict = field(default_factory=dict)
+
+
+def _mint_task_id() -> str:
+    return f"task_{uuid.uuid4().hex[:16]}"
+
+
+def _mirror_task_ids(cfg: Any, ctx: TaskRunContext) -> None:
+    if not str(ctx.root_task_id or "").strip():
+        existing_root = str(getattr(cfg, "_root_task_id", "") or "").strip()
+        ctx.root_task_id = existing_root or _mint_task_id()
+    if not str(ctx.task_id or "").strip():
+        existing_task = str(getattr(cfg, "_task_id", "") or "").strip()
+        ctx.task_id = existing_task or ctx.root_task_id
+    if cfg is not None:
+        try:
+            cfg._root_task_id = ctx.root_task_id
+            cfg._task_id = ctx.task_id
+        except Exception:
+            pass
 
 
 def task_context(cfg) -> TaskRunContext:
@@ -158,8 +202,10 @@ def task_context(cfg) -> TaskRunContext:
     the runtime blackboard."""
     ctx = getattr(cfg, "_task_context", None)
     if isinstance(ctx, TaskRunContext):
+        _mirror_task_ids(cfg, ctx)
         return ctx
     ctx = TaskRunContext()
+    _mirror_task_ids(cfg, ctx)
     try:
         cfg._task_context = ctx
     except Exception:
@@ -181,6 +227,13 @@ def detach_task_context(cfg) -> TaskRunContext:
         ctx.cancel_event = parent.cancel_event
         ctx.steer = parent.steer
         ctx.session_id = parent.session_id
+        ctx.root_task_id = (
+            str(parent.root_task_id or "").strip()
+            or str(getattr(cfg, "_root_task_id", "") or "").strip()
+        )
+        ctx.task_id = _mint_task_id()
+        ctx.attempt_id = int(parent.attempt_id or 1)
+        ctx.workspace_revision = parent.workspace_revision
         ctx.extra = dict(getattr(parent, "extra", None) or {})
     return ctx
 
@@ -725,8 +778,18 @@ def _cancel_requested(cfg, client=None) -> bool:
     session, even when the abort landed between LLM calls.
     """
     sources = [getattr(cfg, "_cancel_event", None)]
+    ctx = getattr(cfg, "_task_context", None)
+    if isinstance(ctx, TaskRunContext) and ctx.cancel_event is not None:
+        sources.append(ctx.cancel_event)
     if client is not None:
         sources.append(getattr(client, "cancel_event", None))
+    try:
+        from .. import session_ctx
+        sess = session_ctx.current_session()
+        if sess is not None:
+            sources.append(getattr(sess, "cancel_event", None))
+    except Exception:
+        pass
     for source in sources:
         if source is None:
             continue

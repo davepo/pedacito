@@ -52,7 +52,12 @@ def _clean_value(v: Any, *, redact: bool, cap: int) -> Any:
     if isinstance(v, str):
         return safety.scrub(v)[:cap] if redact else v[:cap]
     if isinstance(v, dict):
-        return {str(k): _clean_value(x, redact=redact, cap=cap) for k, x in v.items()}
+        return {
+            (safety.scrub(str(k))[:cap] if redact else str(k)[:cap]): _clean_value(
+                x, redact=redact, cap=cap
+            )
+            for k, x in v.items()
+        }
     if isinstance(v, (list, tuple)):
         return [_clean_value(x, redact=redact, cap=cap) for x in list(v)[:50]]
     return v
@@ -112,7 +117,9 @@ class SessionEventBus:
     def emit(self, kind: str, _full: bool = False, **fields: Any) -> EventEnvelope:
         cap = 60000 if _full else 4000
         cleaned = {
-            str(k): _clean_value(v, redact=self.redact, cap=cap)
+            (safety.scrub(str(k))[:cap] if self.redact else str(k)[:cap]): _clean_value(
+                v, redact=self.redact, cap=cap
+            )
             for k, v in fields.items()
         }
         with self._cond:
@@ -250,6 +257,11 @@ class EventLog:
     ) -> None:
         """Write one event directly to listeners/tee/JSONL without re-entering
         a SessionEventBus."""
+        cap = 60000 if _full else 600
+        cleaned_fields = {
+            (safety.scrub(str(k))[:cap] if self.redact else str(k)[:cap]): self._clean(v, cap)
+            for k, v in fields.items()
+        }
         # WP-9004: snapshot the listener list under the log lock (a concurrent
         # attach/configure must not tear the iteration); listeners run OUTSIDE
         # the lock so a listener that emits cannot deadlock.
@@ -257,7 +269,7 @@ class EventLog:
             listeners = list(self.listeners)
         for fn in listeners:
             try:
-                fn(kind, fields)
+                fn(kind, dict(cleaned_fields))
             except Exception:
                 pass
         if not self.enabled:
@@ -268,8 +280,7 @@ class EventLog:
                 rec["session_id"] = str(session_id)
             if seq:
                 rec["seq"] = int(seq)
-            for k, v in fields.items():
-                rec[k] = self._clean(v, 60000 if _full else 600)
+            rec.update(cleaned_fields)
             line = json.dumps(rec, ensure_ascii=False, default=str) + "\n"
         except Exception as exc:
             self._warn_once(f"[events] could not serialise {kind}: {exc}")

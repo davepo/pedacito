@@ -66,6 +66,7 @@ SEVERITY = {
 # cancelled mid-flight, or its log was pruned).
 TERMINAL_KINDS = frozenset({
     "exit", "finish", "prompt_finished", "prompt_error", "run_cancelled",
+    "run_end",
 })
 
 # Observation markers produced by the tools themselves. Each is a stable
@@ -103,6 +104,9 @@ _TIMELINE_FIELDS = (
     "wp_id", "campaign_id", "requested_level", "effective_level",
     "max_thinking_level", "clamped", "overridden", "allow_override",
     "source", "directive", "thinking_category",
+    "root_task_id", "child_id", "attempt_id", "request_id",
+    "workspace_revision", "strategy_reason", "useful_action",
+    "cache_hit_measured", "usage_reported", "estimated",
 )
 
 _NEXT_STEPS = {
@@ -134,6 +138,10 @@ class Autopsy:
     evidence: tuple[dict, ...]
     next_steps: tuple[str, ...]
     incomplete: bool
+    first_useful_action_s: float | None = None
+    first_useful_action_kind: str | None = None
+    cache_hit_measured: float | None = None
+    cache_hit_source: str = "unknown"
 
 
 def classify_observation(text: str) -> str:
@@ -175,11 +183,20 @@ def typed_category(ev: dict) -> str:
     if kind == "run_cancelled":
         return "cancelled"
     if kind == "finish":
-        # A run that stopped early: a cancellation, or a non-OK finish whose
-        # gate errors were left unresolved.
+        # A run that stopped early: a cancellation, timeout, budget stop,
+        # truncation, or a non-OK finish whose gate errors were left unresolved.
         stop = str(ev.get("stop_reason") or ev.get("error") or "").lower()
         if "cancelled" in stop or "canceled" in stop:
             return "cancelled"
+        if "timeout" in stop or "timed out" in stop:
+            return "timeout"
+        if any(tok in stop for tok in (
+            "max_total_model_calls", "max_task_seconds",
+            "max_task_completion_tokens", "budget",
+        )):
+            return "budget_stop"
+        if "truncat" in stop or stop == "length":
+            return "truncation"
         if ev.get("ok") is False:
             return "edit_failed"
         return ""
@@ -321,13 +338,273 @@ def _entry(ev: dict, category: str, position: int, run_key: str) -> dict:
     return out
 
 
-def autopsy(root: Path, run_id: str = "last") -> Autopsy:
-    """Classify one run from its typed events. Pure with respect to models:
-    it reads the local event logs and nothing else."""
-    selected = _select_run(Path(root), run_id)
-    if selected is None:
-        return Autopsy("unknown", (), _NEXT_STEPS["unknown"], True)
-    evs, run_key, _source = selected
+_LOOKUP_ACTIONS = frozenset({
+    "read", "read_file", "grep", "search", "find", "glob", "list", "ls",
+    "outline", "context", "symbol", "symbols", "definition", "references",
+    "callers", "index", "map", "inspect", "git_status", "git_diff",
+    "git_log", "diff", "api", "docs", "fetch", "fetch_url", "web_search",
+    "lookup",
+})
+_EDIT_ACTIONS = frozenset({
+    "edit", "edit_file", "write", "write_file", "patch", "apply",
+    "replace", "create", "modify", "delete", "rename", "move", "codemod",
+})
+_TEST_ACTIONS = frozenset({
+    "run_test", "test", "pytest", "repro", "test_repro",
+})
+_NON_USEFUL_KINDS = frozenset({
+    "session_start", "run_start", "run_end", "exit", "finish",
+    "prompt_report", "prompt_finished", "prompt_error",
+    "spinner", "setup", "progress", "status", "heartbeat",
+    "llm_start", "call", "step_rejected", "cached_failure",
+    "budget_stop", "task_budget", "timeout",
+    "run_cancelled", "session_cancelled",
+    "thinking_policy", "campaign_wp_thinking",
+    "gate_error", "llm_error",
+})
+_NON_USEFUL_ACTIONS = frozenset({
+    "setup", "init", "spinner", "prose", "text", "plan", "status",
+    "thinking", "done", "finish", "noop", "complete", "prefetch", "warmup",
+})
+_BAD_OBS_CODES = frozenset({
+    "unread_edit", "permission_denial", "format_error", "truncation", "timeout",
+})
+
+
+def _num_t(val: Any) -> float:
+    try:
+        return float(val) if val is not None else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _classify_useful_action(ev: dict) -> str | None:
+    """Return `"lookup"`, `"test_repro"`, `"edit"`, or None for non-useful events."""
+    explicit = ev.get("useful_action")
+    if explicit is False:
+        return None
+    if isinstance(explicit, str):
+        norm = explicit.strip().lower()
+        if norm in ("false", "0", "no", "none", ""):
+            if norm in ("false", "0", "no"):
+                return None
+        elif norm in ("lookup", "read"):
+            return "lookup"
+        elif norm in ("test", "repro", "test_repro"):
+            return "test_repro"
+        elif norm == "edit":
+            return "edit"
+        else:
+            return norm[:40]
+
+    phase = str(ev.get("phase") or "").strip().lower()
+    if phase == "setup" or ev.get("setup") is True:
+        return None
+
+    kind = str(ev.get("kind") or "").strip().lower()
+    act = str(ev.get("action") or ev.get("name") or ev.get("tool") or "").strip().lower()
+
+    if explicit is True:
+        if act in _EDIT_ACTIONS or kind in ("task", "edit", "file_edit", "edit_applied"):
+            return "edit"
+        if act in _TEST_ACTIONS or kind == "test_result":
+            return "test_repro"
+        if act in _LOOKUP_ACTIONS:
+            return "lookup"
+        return act or kind or "action"
+
+    if kind in _NON_USEFUL_KINDS:
+        return None
+    if act in _NON_USEFUL_ACTIONS:
+        return None
+    if kind == "step" and ev.get("n") == 0 and ev.get("auto") is True:
+        return None
+
+    if kind == "test_result":
+        if ev.get("stopped") == "timeout" or ev.get("infra"):
+            return None
+        return "test_repro"
+
+    if kind == "task":
+        if int(ev.get("edits_ok") or 0) > 0 or ev.get("applied") is True:
+            return "edit"
+        return None
+
+    if kind in ("step", "tool_result", "tool_call"):
+        obs_code = str(ev.get("obs_code") or "").strip().lower()
+        if obs_code in _BAD_OBS_CODES:
+            return None
+        if act in _TEST_ACTIONS:
+            return "test_repro"
+        if act in ("run", "shell", "run_command"):
+            cmd = str(ev.get("command") or ev.get("cmd") or ev.get("detail") or "").lower()
+            if any(tok in cmd for tok in (
+                "pytest", "unittest", "npm test", "cargo test", "go test",
+                "vitest", "jest", "test_",
+            )):
+                return "test_repro"
+            return None
+        if ev.get("error") or ev.get("ok") is False or ev.get("rejected"):
+            return None
+        if act in _LOOKUP_ACTIONS:
+            return "lookup"
+        if act in _EDIT_ACTIONS and int(ev.get("gate_errors") or 0) == 0:
+            return "edit"
+
+    return None
+
+
+def _first_useful_action(evs: list[dict]) -> tuple[float | None, str | None]:
+    """Return `(first_useful_action_s, first_useful_action_kind)` or `(None, None)`."""
+    if not evs:
+        return None, None
+    ordered = sorted(
+        enumerate(evs),
+        key=lambda pair: (_num_t(pair[1].get("t")),
+                          int(pair[1].get("seq") or 0) if isinstance(pair[1].get("seq"), int) else pair[0],
+                          pair[0]),
+    )
+    first_kind = str(ordered[0][1].get("kind") or "").strip().lower()
+    base_t = _num_t(ordered[0][1].get("t")) if first_kind in ("session_start", "run_start") else 0.0
+    for _idx, ev in ordered:
+        useful_kind = _classify_useful_action(ev)
+        if useful_kind is not None:
+            t_s = round(max(0.0, _num_t(ev.get("t")) - base_t), 3)
+            return t_s, useful_kind
+    return None, None
+
+
+def _cache_hit_metrics(evs: list[dict]) -> tuple[float | None, str]:
+    """Return `(cache_hit_measured, cache_hit_source)` without faking 0 for missing data."""
+    explicit_vals: list[float] = []
+    measured_prompt = 0
+    measured_cached = 0
+    saw_measured = False
+    saw_estimated = False
+
+    for ev in evs:
+        is_est = (
+            ev.get("estimated") is True
+            or ev.get("usage_reported") is False
+            or str(ev.get("cache_hit_source") or "").lower() == "estimated"
+        )
+        raw_measured = ev.get("cache_hit_measured")
+        if (
+            isinstance(raw_measured, (int, float))
+            and not isinstance(raw_measured, bool)
+            and not is_est
+        ):
+            explicit_vals.append(float(raw_measured))
+            saw_measured = True
+            continue
+
+        kind = str(ev.get("kind") or "")
+        if kind not in ("call", "llm_start", "task"):
+            continue
+
+        pt_raw = ev.get("prompt_tokens") if "prompt_tokens" in ev else ev.get("tokens_in")
+        has_pt = (
+            isinstance(pt_raw, (int, float))
+            and not isinstance(pt_raw, bool)
+            and int(pt_raw) > 0
+        )
+        if "cached_tokens" in ev and ev.get("cached_tokens") is not None:
+            ct_raw = ev.get("cached_tokens")
+            has_ct = isinstance(ct_raw, (int, float)) and not isinstance(ct_raw, bool)
+        elif "cache_read_tokens" in ev and ev.get("cache_read_tokens") is not None:
+            ct_raw = ev.get("cache_read_tokens")
+            has_ct = isinstance(ct_raw, (int, float)) and not isinstance(ct_raw, bool)
+        else:
+            ct_raw = None
+            has_ct = False
+
+        if is_est:
+            if has_pt or has_ct or "cache_hit" in ev:
+                saw_estimated = True
+            continue
+
+        if has_pt and has_ct:
+            measured_prompt += int(pt_raw)
+            measured_cached += max(0, int(ct_raw))
+            saw_measured = True
+        elif "cache_hit" in ev and ev.get("cache_hit") is not None and kind == "task":
+            saw_estimated = True
+
+    if measured_prompt > 0 and saw_measured:
+        return round(measured_cached / measured_prompt, 4), "measured"
+    if explicit_vals:
+        return round(sum(explicit_vals) / len(explicit_vals), 4), "measured"
+    if saw_estimated:
+        return None, "estimated"
+    return None, "unknown"
+
+
+def _is_zero_edit_run(evs: list[dict]) -> bool:
+    """True when the run's events explicitly confirm zero applied edits."""
+    saw_zero_signal = False
+    for ev in evs:
+        kind = str(ev.get("kind") or "")
+        if "edits_applied" in ev:
+            try:
+                if int(ev.get("edits_applied") or 0) > 0:
+                    return False
+                saw_zero_signal = True
+            except (TypeError, ValueError):
+                pass
+        if kind in ("task", "result"):
+            if ev.get("applied") is True:
+                return False
+            if int(ev.get("edits_ok") or 0) > 0:
+                return False
+            changed = ev.get("changed") or ev.get("changed_files")
+            if isinstance(changed, list) and len(changed) > 0:
+                return False
+            if ev.get("applied") is False or (
+                "edits_ok" in ev and int(ev.get("edits_ok") or 0) == 0
+            ):
+                saw_zero_signal = True
+        if kind == "finish":
+            changed = ev.get("changed_files")
+            if isinstance(changed, list):
+                if len(changed) > 0:
+                    return False
+                saw_zero_signal = True
+            if ev.get("applied") is False:
+                saw_zero_signal = True
+            stop = str(ev.get("stop_reason") or ev.get("error") or "").lower()
+            if any(tok in stop for tok in (
+                "no_progress", "max_no_progress", "no_edit", "zero_edit",
+            )):
+                saw_zero_signal = True
+        if kind == "prompt_error":
+            saw_zero_signal = True
+    return saw_zero_signal
+
+
+def _has_clean_terminal(evs: list[dict]) -> bool:
+    """True when the log records an explicit clean completion without error/cancel."""
+    for ev in evs:
+        kind = str(ev.get("kind") or "")
+        outcome = str(ev.get("outcome") or "").strip().lower()
+        if outcome == "done" and ev.get("ok") is not False and not ev.get("error"):
+            return True
+        if kind in ("finish", "prompt_finished") and ev.get("ok") is True:
+            if not ev.get("incomplete") and not ev.get("error"):
+                return True
+        if kind == "run_end":
+            code = ev.get("code")
+            if (code is None or code == 0) and not ev.get("error") and not ev.get("cancelled"):
+                return True
+        if kind == "exit":
+            if ev.get("ok") is True and int(ev.get("code") or 0) == 0:
+                return True
+    return False
+
+
+def _classify_events(evs: list[dict], run_key: str) -> Autopsy:
+    """Pure event-list classification shared by `autopsy()` and `trace_store`."""
+    useful_s, useful_kind = _first_useful_action(evs)
+    cache_measured, cache_source = _cache_hit_metrics(evs)
     ranked: list[tuple[int, int, str, int, dict]] = []
     for position, ev in enumerate(evs):
         category = typed_category(ev)
@@ -336,20 +613,82 @@ def autopsy(root: Path, run_id: str = "last") -> Autopsy:
         seq = ev.get("seq")
         seq_val = int(seq) if isinstance(seq, int) and seq > 0 else position
         ranked.append((-SEVERITY[category], seq_val, category, position, ev))
+    has_gap = _has_seq_gap(evs)
     incomplete = (not any(str(ev.get("kind") or "") in TERMINAL_KINDS
-                          for ev in evs)) or _has_seq_gap(evs)
+                          for ev in evs)) or has_gap
+    zero_edits = _is_zero_edit_run(evs)
     if not ranked:
-        return Autopsy("unknown", (), _NEXT_STEPS["unknown"], True)
+        # Clean completed runs with no failure signals are complete (`incomplete=False`).
+        clean_done = (not has_gap) and _has_clean_terminal(evs)
+        if zero_edits and any(
+            str(ev.get("kind") or "") in ("exit", "run_end")
+            and int(ev.get("code") or 0) != 0
+            for ev in evs
+        ):
+            fail_rows = [
+                (position, ev) for position, ev in enumerate(evs)
+                if str(ev.get("kind") or "") in ("task", "finish", "exit", "run_end")
+            ]
+            evidence = tuple(
+                _entry(ev, "zero_edits", pos, run_key)
+                for pos, ev in fail_rows[:_MAX_EVIDENCE]
+            )
+            steps = ("rerun_to_completion",)
+            if incomplete:
+                steps = steps + ("check_run_log_completeness",)
+            return Autopsy(
+                "zero_edits", evidence, steps, incomplete,
+                first_useful_action_s=useful_s,
+                first_useful_action_kind=useful_kind,
+                cache_hit_measured=cache_measured,
+                cache_hit_source=cache_source,
+            )
+        return Autopsy(
+            "unknown", (), _NEXT_STEPS["unknown"], not clean_done,
+            first_useful_action_s=useful_s,
+            first_useful_action_kind=useful_kind,
+            cache_hit_measured=cache_measured,
+            cache_hit_source=cache_source,
+        )
     ranked.sort(key=lambda row: (row[0], row[1], row[2]))
     chosen = ranked[0][2]
-    matching = [row for row in ranked if row[2] == chosen]
+    if chosen == "edit_failed" and zero_edits:
+        non_edit = [row for row in ranked if row[2] != "edit_failed"]
+        if non_edit:
+            non_edit.sort(key=lambda row: (row[0], row[1], row[2]))
+            chosen = non_edit[0][2]
+        else:
+            chosen = "zero_edits"
+    matching = [row for row in ranked if row[2] == chosen] if chosen != "zero_edits" else [
+        row for row in ranked if row[2] == "edit_failed"
+    ]
     matching.sort(key=lambda row: (row[1], row[3]))
     evidence = tuple(_entry(row[4], chosen, row[3], run_key)
                      for row in matching[:_MAX_EVIDENCE])
-    steps = _NEXT_STEPS[chosen]
+    steps = (
+        ("rerun_to_completion",)
+        if chosen == "zero_edits"
+        else _NEXT_STEPS[chosen]
+    )
     if incomplete:
         steps = steps + ("check_run_log_completeness",)
-    return Autopsy(chosen, evidence, steps, incomplete)
+    return Autopsy(
+        chosen, evidence, steps, incomplete,
+        first_useful_action_s=useful_s,
+        first_useful_action_kind=useful_kind,
+        cache_hit_measured=cache_measured,
+        cache_hit_source=cache_source,
+    )
+
+
+def autopsy(root: Path, run_id: str = "last") -> Autopsy:
+    """Classify one run from its typed events. Pure with respect to models:
+    it reads the local event logs and nothing else."""
+    selected = _select_run(Path(root), run_id)
+    if selected is None:
+        return Autopsy("unknown", (), _NEXT_STEPS["unknown"], True)
+    evs, run_key, _source = selected
+    return _classify_events(evs, run_key)
 
 
 def _file_started_at(path: Path) -> float:
@@ -417,11 +756,22 @@ def render_evidence(item: dict) -> str:
 
 def payload(result: Autopsy) -> dict:
     """JSON-ready form of an autopsy (stable ASCII ids; render labels with i18n)."""
+    first_kind = getattr(result, "first_useful_action_kind", None)
+    first_s = getattr(result, "first_useful_action_s", None)
     return {
         "category": result.category,
         "evidence": [dict(item) for item in result.evidence],
         "next_steps": list(result.next_steps),
         "incomplete": bool(result.incomplete),
+        "first_useful_action": (
+            {"t_s": first_s, "kind": first_kind}
+            if first_kind is not None
+            else None
+        ),
+        "first_useful_action_s": first_s,
+        "first_useful_action_kind": first_kind,
+        "cache_hit_measured": getattr(result, "cache_hit_measured", None),
+        "cache_hit_source": getattr(result, "cache_hit_source", "unknown") or "unknown",
     }
 
 
@@ -1169,6 +1519,7 @@ _AUTOPSY_BUCKETS = {
     "unread": "Project Code Defect",
     "cancelled": "Environment Blocker",
     "api_hallucination": "Harness Bug",
+    "zero_edits": "Capability/Config Mismatch",
 }
 
 _DEAD_TOOLS = ("playwright", "npm", "node", "git", "python")
