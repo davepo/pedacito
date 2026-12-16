@@ -2008,5 +2008,11 @@
   "tui.header.approval": "[承認待ち]",
   "tui.header.task": "タスク",
   "tui.hint.cancel": "Esc/Ctrl+C: 中断",
-  "tui.hint.decision": "y/s/a/n または Enter: 決定 | Esc/Ctrl+C: 拒否"
+  "tui.hint.decision": "y/s/a/n または Enter: 決定 | Esc/Ctrl+C: 拒否",
+  "gui.queue.move_up": "上へ移動",
+  "gui.queue.move_down": "下へ移動",
+  "gui.queue.reordered": "キューを並べ替えました。",
+  "gui.popout.agent": "エージェントを別ウィンドウで開く",
+  "gui.popout.trace": "実行トレースを別ウィンドウで開く",
+  "gui.popout.diff": "差分レビューを別ウィンドウで開く"
 }

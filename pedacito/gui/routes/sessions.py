@@ -637,6 +637,29 @@ def _sessions_queue_post(sid: str, body: dict):
         n = target.clear_prompt_queue()
         return 200, {"ok": True, "session_id": sid, "cleared": n,
                      "queue": target.list_prompt_queue()}
+    if action in ("reorder", "move"):
+        item_id = str((body or {}).get("item_id")
+                      or (body or {}).get("id") or "").strip()
+        if not item_id:
+            return 400, {"ok": False, "detail": "An item_id is required."}
+        if not any(str(i.get("id") or i.get("item_id")) == item_id
+                   for i in target.list_prompt_queue()):
+            return 404, {"ok": False,
+                         "detail": f"no such queued prompt {item_id!r}"}
+        direction = (body or {}).get("direction")
+        to_index = (body or {}).get("to_index")
+        index = (body or {}).get("index")
+        try:
+            if to_index is not None:
+                to_index = int(to_index)
+            if index is not None:
+                index = int(index)
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "detail": "index must be an integer."}
+        changed = target.reorder_prompt_queue(
+            item_id, direction, index=index, to_index=to_index)
+        return 200, {"ok": True, "session_id": sid, "reordered": bool(changed),
+                     "queue": target.list_prompt_queue()}
     return 400, {"ok": False, "detail": f"unknown queue action {action!r}"}
 
 def _sessions_import_summary(sid: str, body: dict):

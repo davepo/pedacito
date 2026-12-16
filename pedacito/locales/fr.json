@@ -2008,5 +2008,11 @@
   "tui.header.approval": "[APPROBATION]",
   "tui.header.task": "tâche",
   "tui.hint.cancel": "Échap/Ctrl+C : annuler",
-  "tui.hint.decision": "y/s/a/n ou Entrée : décider | Échap/Ctrl+C : refuser"
+  "tui.hint.decision": "y/s/a/n ou Entrée : décider | Échap/Ctrl+C : refuser",
+  "gui.queue.move_up": "Monter",
+  "gui.queue.move_down": "Descendre",
+  "gui.queue.reordered": "File réordonnée.",
+  "gui.popout.agent": "Ouvrir les agents dans une fenêtre",
+  "gui.popout.trace": "Ouvrir la trace dans une fenêtre",
+  "gui.popout.diff": "Ouvrir la revue du diff dans une fenêtre"
 }

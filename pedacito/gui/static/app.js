@@ -3501,11 +3501,17 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
     window.visualViewport.addEventListener('resize', syncVvh);
     window.visualViewport.addEventListener('scroll', syncVvh);
   }
-  loadI18n();
-  loadActiveTheme();
-  fetchThemeRevision();
-  loadSnapshot();
-  setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
+  // Pre-pairing 401 noise: on a remote `/?pair=...` landing page (or a
+  // cookie-rehydrated remote reload) wait for pairing/auth before firing the
+  // first state/theme/snapshot polls. Local loopback boots immediately.
+  Promise.resolve(initRemote()).then((ready) => {
+    if (ready === false) return;
+    loadI18n();
+    loadActiveTheme();
+    fetchThemeRevision();
+    loadSnapshot();
+    setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
+  });
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
         && (e.key === 'k' || e.key === 'K')) {
@@ -3559,7 +3565,6 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
     else if (e.key === 'pedacito_settings_sync') { loadI18n(); loadActiveTheme(); refreshState(); }
   });
 
-  initRemote();
 }
 
 

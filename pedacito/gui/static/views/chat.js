@@ -1826,6 +1826,16 @@ function clearQueuedPrompts() {
     refreshState();
   });
 }
+let queueDragItemId = null;
+function reorderQueuedPrompt(item, direction) {
+  const payload = typeof direction === 'number'
+    ? { item_id: item.id, index: direction }
+    : { item_id: item.id, direction: direction };
+  queueEndpoint('reorder', payload).then((j) => {
+    if (!j.ok) PDC.toast(j.detail || 'Could not reorder the queue.', true);
+    refreshState();
+  });
+}
 function PromptQueueDrawer() {
   const queue = (S.status.prompt_queue || []);
   if (!queue.length) return null;
@@ -1837,11 +1847,20 @@ function PromptQueueDrawer() {
         <button class="ghost small" onClick=${clearQueuedPrompts}>${PDC.t('gui.queue.clear', null, 'Clear')}</button>
       </div>
       ${queue.map((q, i) => html`
-        <div key=${q.id || i} class="queue-item">
+        <div key=${q.id || i} class="queue-item" draggable=${true}
+             onDragStart=${(e) => { queueDragItemId = q.id; if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', q.id || ''); } }}
+             onDragOver=${(e) => { e.preventDefault(); }}
+             onDrop=${(e) => { e.preventDefault(); const src = queueDragItemId; queueDragItemId = null; if (src && q.id && src !== q.id) { queueEndpoint('reorder', { item_id: src, index: i }).then((j) => { if (j && !j.ok) PDC.toast(j.detail || 'Could not reorder the queue.', true); refreshState(); }); } }}>
           <span class="queue-mode">${q.mode || 'task'}</span>
           ${((q.options && q.options.plan_only) || q.plan_only) ? html`<span class="tag warn queue-plan-only" title=${PDC.t('gui.queue.plan_only_title', null, 'plan only \u2014 writes the checklist, changes no files')}>${PDC.t('gui.queue.plan_only', null, 'plan only')}</span>` : null}
           <span class="queue-text" title=${q.text}>${q.text}</span>
           ${(q.attachments && q.attachments.length) ? html`<span class="muted small-text">\uD83D\uDCCE ${q.attachments.length}</span>` : null}
+          <button class="ghost small queue-move" title=${PDC.t('gui.queue.move_up', null, 'Move up')}
+                  aria-label=${PDC.t('gui.queue.move_up', null, 'Move up')} disabled=${i === 0}
+                  onClick=${() => reorderQueuedPrompt(q, 'up')}>\u2191</button>
+          <button class="ghost small queue-move" title=${PDC.t('gui.queue.move_down', null, 'Move down')}
+                  aria-label=${PDC.t('gui.queue.move_down', null, 'Move down')} disabled=${i === queue.length - 1}
+                  onClick=${() => reorderQueuedPrompt(q, 'down')}>\u2193</button>
           <button class="ghost small" title=${PDC.t('gui.queue.edit', null, 'Edit')} onClick=${() => editQueuedPrompt(q)}>${PDC.t('gui.queue.edit', null, 'Edit')}</button>
           <button class="ghost small" title=${PDC.t('gui.queue.cancel', null, 'Cancel')} onClick=${() => cancelQueuedPrompt(q)}>\u00d7</button>
         </div>`)}

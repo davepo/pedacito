@@ -620,6 +620,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._headless_sent = 0
         self._headless_activity_sent = 0
         self._headless_telemetry = ""
+        # Deduplicate the model-warning troubleshooting block against the
+        # fatal ERROR that follows it, and screen-reader worker/stderr lines
+        # against their structured transcript rows.
+        self._last_model_warning = ""
+        self._sr_seen_keys: set[str] = set()
         # Slash commands piped on stdin while a task waits on a prompt: run
         # in order once the task finishes (see input._read_headless_answer).
         self._headless_pending: list[str] = []
@@ -937,7 +942,22 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 checkpoint_id: str = "") -> None:
         """Append a transcript row; assistant answers mirror into the durable
         SessionStore session (CORE-05). User turns are mirrored explicitly by
-        the runners (so slash-command echoes never become store turns)."""
+        the runners (so slash-command echoes never become store turns).
+
+        The offline-profile troubleshooting block is first shown as a model
+        warning; the same block must not be repeated again as `ERROR: ...`."""
+        if kind == "error" and self._last_model_warning:
+            raw = str(text or "").strip()
+            marker = "ERROR:"
+            if raw.startswith(marker):
+                body = raw[len(marker):].strip()
+                if body and (body == self._last_model_warning
+                             or body in self._last_model_warning
+                             or self._last_model_warning in body):
+                    self._last_model_warning = ""
+                    return
+        if kind == "user" and getattr(self, "_sr_seen_keys", None):
+            self._sr_seen_keys.clear()
         if kind == "assistant":
             self._mirror_turn(kind, text, checkpoint_id=checkpoint_id)
         super()._append(text, kind)
@@ -2363,6 +2383,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 check(warn=False)
             if callable(warmup):
                 warmup()
+            self._last_model_warning = ""
         except llm_mod.LLMError as exc:
             if _was_cancelled():
                 # A Ctrl-C during model warmup/check is a cancellation, not
@@ -2373,7 +2394,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     self._reset_client_cancel_state()
                 raise llm_mod.CancelledError(
                     str(exc) or "Stopped by user.") from exc
-            self._append(f"model warning: {exc}", "error")
+            warning = str(exc or "").strip()
+            self._last_model_warning = warning
+            self._append(f"model warning: {warning}", "error")
         except Exception:
             pass
 

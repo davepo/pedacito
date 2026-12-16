@@ -85,6 +85,8 @@ _ROUTE_ORDER = {
         '/api/git/unstage',
         '/api/git/commit',
         '/api/git/branch',
+        '/api/git/pr/draft',
+        '/api/git/pr/create',
         '/api/checkpoints/create',
         '/api/checkpoints/restore',
         '/api/arena/run',

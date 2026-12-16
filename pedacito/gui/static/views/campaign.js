@@ -459,7 +459,7 @@ export function CampaignCockpit(container) {
       const files = (row.target_files || known.target_files || []).join(', ') || '-';
       setPromptDraft(tt('takeover_prompt', {
         wp: wid, id: cid, files: files, worktree: j.worktree_path || '-', checkpoint: j.checkpoint_id || '-',
-      }, 'Manual takeover of ' + wid + ' (campaign ' + cid + '). The campaign stays paused until you resume it from the Campaign cockpit.'), 'task');
+      }, 'Manual takeover of ' + wid + ' (campaign ' + cid + '). The campaign stays paused until you resume it from the Campaign cockpit.\nTarget files: ' + files + '\nWorktree: ' + (j.worktree_path || '-') + '\nCheckpoint: ' + (j.checkpoint_id || '-')), 'task');
       setView('chat');
       if (PDC.openWsTab) PDC.openWsTab('campaign');
       PDC.toast(tt('done_takeover', { wp: wid }, 'Manual takeover of ' + wid + ': the campaign is paused. Fix it in Task/Diff mode.'));

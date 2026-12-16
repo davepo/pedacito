@@ -673,6 +673,14 @@ def _finalize_plan(loaded: _Loaded, changes: tuple[_FileChange, ...],
         else:
             warnings.append("no change: the requested transformation produced "
                             "nothing")
+        unique: list[str] = []
+        seen_warnings: set[str] = set()
+        for warning in warnings:
+            key = str(warning)
+            if key not in seen_warnings:
+                seen_warnings.add(key)
+                unique.append(warning)
+        warnings = unique
         return _Plan(root, (),
                      CodemodResult(True, {}, (), tuple(warnings)))
 

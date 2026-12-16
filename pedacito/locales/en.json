@@ -2008,5 +2008,11 @@
   "tui.header.approval": "[APPROVAL]",
   "tui.header.task": "task",
   "tui.hint.cancel": "Esc/Ctrl+C: cancel",
-  "tui.hint.decision": "y/s/a/n or Enter: decide | Esc/Ctrl+C: deny"
+  "tui.hint.decision": "y/s/a/n or Enter: decide | Esc/Ctrl+C: deny",
+  "gui.queue.move_up": "Move up",
+  "gui.queue.move_down": "Move down",
+  "gui.queue.reordered": "Queue reordered.",
+  "gui.popout.agent": "Pop out Agents",
+  "gui.popout.trace": "Pop out Execution Trace",
+  "gui.popout.diff": "Pop out Diff Review"
 }

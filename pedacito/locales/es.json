@@ -2008,5 +2008,11 @@
   "tui.header.approval": "[APROBACIÓN]",
   "tui.header.task": "tarea",
   "tui.hint.cancel": "Esc/Ctrl+C: cancelar",
-  "tui.hint.decision": "y/s/a/n o Enter: decidir | Esc/Ctrl+C: denegar"
+  "tui.hint.decision": "y/s/a/n o Enter: decidir | Esc/Ctrl+C: denegar",
+  "gui.queue.move_up": "Subir",
+  "gui.queue.move_down": "Bajar",
+  "gui.queue.reordered": "Cola reordenada.",
+  "gui.popout.agent": "Abrir agentes en ventana",
+  "gui.popout.trace": "Abrir rastreo en ventana",
+  "gui.popout.diff": "Abrir revisión de diff en ventana"
 }

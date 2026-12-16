@@ -2008,5 +2008,11 @@
   "tui.header.approval": "[FREIGABE]",
   "tui.header.task": "Aufgabe",
   "tui.hint.cancel": "Esc/Strg+C: abbrechen",
-  "tui.hint.decision": "y/s/a/n oder Enter: entscheiden | Esc/Strg+C: ablehnen"
+  "tui.hint.decision": "y/s/a/n oder Enter: entscheiden | Esc/Strg+C: ablehnen",
+  "gui.queue.move_up": "Nach oben",
+  "gui.queue.move_down": "Nach unten",
+  "gui.queue.reordered": "Warteschlange neu geordnet.",
+  "gui.popout.agent": "Agenten in eigenem Fenster öffnen",
+  "gui.popout.trace": "Ausführungsspur in eigenem Fenster öffnen",
+  "gui.popout.diff": "Diff-Überprüfung in eigenem Fenster öffnen"
 }

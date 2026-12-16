@@ -1132,14 +1132,60 @@ def _cmd_mcp_add(args) -> int:
     return 0
 
 
+def _cmd_mcp_remove(args) -> int:
+    """`pdc mcp remove NAME [--project] [--dry-run]`: delete a named server
+    table from the selected config file via config_editor.remove_mcp_server."""
+    from .. import config_editor
+    from .. import mcp
+    name = str(getattr(args, "name", "") or "").strip()
+    if not name:
+        print("mcp remove needs a server name.", file=sys.stderr)
+        return 2
+    explicit = getattr(args, "config", None)
+    if explicit:
+        target, scope = Path(explicit).expanduser(), "config"
+    else:
+        target, scope = _mcp_add_target(args)
+    if not target.is_file():
+        print(f"Cannot find config file {target}.", file=sys.stderr)
+        return 2
+    try:
+        text = fileio.read_text(target)
+    except OSError as exc:
+        print(f"Cannot read {target}: {exc}", file=sys.stderr)
+        return 2
+    try:
+        updated = config_editor.remove_mcp_server(text, name)
+    except (ConfigError, ValueError) as exc:
+        print(f"Cannot remove MCP server: {exc}", file=sys.stderr)
+        return 2
+    if getattr(args, "dry_run", False):
+        print(f"Would remove MCP server '{name}' from {target} "
+              f"({scope} scope).")
+        return 0
+    try:
+        fileio.write(target, updated)
+    except OSError as exc:
+        print(f"Cannot write {target}: {exc}", file=sys.stderr)
+        return 2
+    try:
+        mcp.forget_server(name)
+    except Exception:
+        pass
+    print(f"Removed MCP server '{name}' from {target} ({scope} scope).")
+    return 0
+
+
 def _cmd_mcp(args) -> int:
-    """`pedacito mcp list|status|login|logout|restart|serve|add`: inspect and manage
-    the named MCP servers, run the OAuth login/logout lifecycle, add a
-    curated offline recipe, and serve Pedacito's own read-only tools over
-    stdio."""
+    """`pedacito mcp list|status|login|logout|restart|serve|add|remove|test|probe`:
+    inspect and manage the named MCP servers, run the OAuth login/logout
+    lifecycle, add/remove recipes and server tables, probe one server's tools,
+    and serve Pedacito's own read-only tools over stdio."""
     action = getattr(args, "action", "list") or "list"
     if getattr(args, "list_recipes", False) or action == "add":
         return _cmd_mcp_add(args)
+    if action == "remove":
+        return _cmd_mcp_remove(args)
     from .. import mcp
     cfg = _light_config(args)
     if action == "serve":
@@ -1176,6 +1222,35 @@ def _cmd_mcp(args) -> int:
               "injects only the tools matching the current task; the model calls "
               "them with the `mcp_call` action.")
         return 0
+    if action in ("test", "probe"):
+        name = (getattr(args, "name", "") or "").strip()
+        if not name:
+            print(f"mcp {action} needs a server name.", file=sys.stderr)
+            return 2
+        servers = mcp.named_servers(cfg)
+        spec = servers.get(name)
+        if spec is None:
+            print(f"Unknown MCP server '{name}'.", file=sys.stderr)
+            return 2
+        out = mcp.probe_named_server(name, spec, budget=5.0, cfg=cfg)
+        if getattr(args, "json", False):
+            print(json.dumps(out, ensure_ascii=False, indent=2, default=str))
+        else:
+            tools = out.get("tools") or []
+            err = str(out.get("error") or "")
+            if tools:
+                print(f"{name}: {len(tools)} tool(s) via "
+                      f"{out.get('transport') or 'stdio'} "
+                      f"(budget {out.get('budget', 5.0)}s)")
+                for tool in tools:
+                    tname = str((tool or {}).get("name") or "?")
+                    desc = str((tool or {}).get("description") or "").strip()
+                    print(f"  {tname}" + (f" \u2014 {desc}" if desc else ""))
+            if err:
+                print(f"mcp {action} failed: {err}", file=sys.stderr)
+            elif not tools:
+                print(f"{name}: connected; no tools reported.")
+        return 0 if not str(out.get("error") or "") else 1
     if action == "status":
         servers = mcp.named_servers(cfg)
         if getattr(args, "json", False):
@@ -3973,6 +4048,6 @@ def _cmd_config(args, cfg) -> int:
     return 0
 
 
-__all__ = ['_cmd_autopsy', '_cmd_debug_report', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_init', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_mcp_add', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_create_skill', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_skills', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_doctor_fix', '_cmd_config']
+__all__ = ['_cmd_autopsy', '_cmd_debug_report', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_init', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_mcp_add', '_cmd_mcp_remove', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_create_skill', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_skills', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_doctor_fix', '_cmd_config']
 
 _common.forward_handlers(globals(), __all__)

@@ -12,7 +12,7 @@ from .. import personas as personas_mod
 from .. import roles as roles_mod
 from .. import servers as servers_mod
 from .. import themes as themes_mod
-from .common import MAX_PROMPT_ROWS, _CLEAR, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _char_width, _compact_tokens, _display_width, _headless_rows, _meter, _untrusted_text, _wrap_ansi_text, sr_encode, sr_rows, sr_tag
+from .common import MAX_PROMPT_ROWS, _CLEAR, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _char_width, _compact_tokens, _display_width, _headless_rows, _meter, _untrusted_text, _wrap_ansi_text, sr_encode, sr_plain, sr_rows, sr_tag
 from .diff import apply_semantic_style, resolve_semantic_style, style_unified_diff_line
 
 # Scripted (--headless) rows wrap at --width when one is given, else at this
@@ -1980,6 +1980,67 @@ class RenderMixin:
         self._write("\n".join(sr_encode(row, self._output_encoding())
                               for row in rows) + "\n")
 
+    def _sr_row_keys(self, kind: str, text: str) -> tuple[set[str], bool]:
+        """Canonical identity keys for a screen-reader row, so worker stderr
+        lines don't repeat structured `task:` / `ok applied` rows."""
+        body = sr_plain(text).strip()
+        is_stderr = body.startswith("[stderr] ")
+        if body.startswith(("[stderr] ", "[stdout] ")):
+            body = body.split("] ", 1)[1].strip()
+        keys: set[str] = set()
+        m = re.match(r"^=+\s*task(?:\s+\([^)]*\)|\s+\d+)?\s*:\s*(.*?)\s*=+$",
+                     body)
+        if m:
+            keys.add("task:" + " ".join(m.group(1).split()).lower())
+        elif body.startswith("task:"):
+            title = " ".join(body[len("task:"):].split()).lower()
+            if title:
+                keys.add("task:" + title)
+        m = re.match(r"^\[\s*(ok|FAIL)\s*\]\s*(.+?):\s*(.*)$", body)
+        if m:
+            status = "ok" if m.group(1) == "ok" else "failed"
+            keys.add(f"applied:{status}:{m.group(2).strip().lower()}:"
+                     f"{m.group(3).strip()}")
+        m = re.match(r"^ok applied\s+(.+?):\s*(.*)$", body)
+        if m:
+            keys.add(f"applied:ok:{m.group(1).strip().lower()}:"
+                     f"{m.group(2).strip()}")
+        m = re.match(r"^failed(?: failed)?\s+(.+?):\s*(.*)$", body)
+        if m:
+            keys.add(f"applied:failed:{m.group(1).strip().lower()}:"
+                     f"{m.group(2).strip()}")
+        return keys, is_stderr
+
+    def _screen_reader_rows(self, entries, width: int) -> list[str]:
+        seen = getattr(self, "_sr_seen_keys", None)
+        if seen is None:
+            seen = set()
+            self._sr_seen_keys = seen
+        result: list[dict] = []
+        local: dict[str, int] = {}
+        for kind, text in entries:
+            for row in self._linear_rows(kind, text, width):
+                keys, is_stderr = self._sr_row_keys(kind, text)
+                if keys:
+                    dup_i = next((local[k] for k in keys if k in local), None)
+                    if dup_i is not None:
+                        prev = result[dup_i]
+                        if prev["is_stderr"] and not is_stderr:
+                            result[dup_i] = {"row": row, "keys": keys,
+                                             "is_stderr": is_stderr}
+                            for k in keys:
+                                local[k] = dup_i
+                        continue
+                    if any(k in seen for k in keys):
+                        continue
+                result.append({"row": row, "keys": keys,
+                               "is_stderr": is_stderr})
+                for k in keys:
+                    local[k] = len(result) - 1
+        for item in result:
+            seen.update(item["keys"])
+        return [item["row"] for item in result]
+
     def _emit_new_rows(self, width: int) -> None:
         """Write the transcript and activity rows appended since the last call
         as plain text. Headless scripts and screen-reader mode both use it."""
@@ -1989,14 +2050,21 @@ class RenderMixin:
             self._headless_sent = len(self.transcript)
             self._headless_activity_sent = len(self.activity)
             chunks: list[str] = []
-            if new_rows:
-                chunks.append("\n".join(
-                    row for kind, text in new_rows
-                    for row in self._linear_rows(kind, text, width)))
-            if new_activity:
-                chunks.append("\n".join(
-                    row for item in new_activity
-                    for row in self._linear_rows("activity", item, width)))
+            if self.screen_reader:
+                entries = [(kind, text) for kind, text in new_rows]
+                entries += [("activity", item) for item in new_activity]
+                rows = self._screen_reader_rows(entries, width)
+                if rows:
+                    chunks.append("\n".join(rows))
+            else:
+                if new_rows:
+                    chunks.append("\n".join(
+                        row for kind, text in new_rows
+                        for row in self._linear_rows(kind, text, width)))
+                if new_activity:
+                    chunks.append("\n".join(
+                        row for item in new_activity
+                        for row in self._linear_rows("activity", item, width)))
             if chunks:
                 self._write("\n" + "\n".join(chunks) + "\n")
 

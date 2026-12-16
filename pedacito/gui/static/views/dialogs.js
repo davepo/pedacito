@@ -985,6 +985,7 @@ function rehydrateRemote() {
   if (PDC.remote && PDC.remote.csrf) return Promise.resolve(true);
   if (lsGet('pedacito_remote_session', '') !== '1') return Promise.resolve(false);
   return PDC.api('/api/remote/status').then((j) => {
+    if (j && j._status === 404) return true; // local server: remote mode inactive
     if (j && j.ok && j.authenticated && j.csrf) {
       PDC.remote = Object.assign({}, PDC.remote || {}, { csrf: j.csrf });
       if (!PDC.remote.token) PDC.remote.token = '';
@@ -1002,26 +1003,33 @@ function initRemote() {
   }
   const params = new URLSearchParams(location.search);
   const code = params.get('pair');
+  let ready;
   if (code) {
     history.replaceState(null, '', location.pathname + location.hash);
-    PDC.api('/api/remote/pair', { code: code }).then((j) => {
-      if (j.ok && j.token) {
+    ready = PDC.api('/api/remote/pair', { code: code }).then((j) => {
+      if (j && j.ok && j.token) {
         PDC.remote = { token: j.token, csrf: j.csrf || '' };
         lsSet('pedacito_remote_session', '1');
         PDC.toast(PDC.t('gui.remote.paired', null, 'Paired with the remote workspace.'));
-        refreshState();
-      } else {
-        PDC.toast(j.detail || 'Pairing failed', true);
+        return true;
       }
+      PDC.toast((j && j.detail) || 'Pairing failed', true);
+      return false;
+    }, () => {
+      PDC.toast('Pairing failed', true);
+      return false;
     });
+  } else if (lsGet('pedacito_remote_session', '') === '1') {
+    ready = rehydrateRemote();
   } else {
-    rehydrateRemote();
+    ready = Promise.resolve(true);
   }
   window.addEventListener('online', () => { rehydrateRemote(); });
   window.addEventListener('focus', () => { rehydrateRemote(); });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) rehydrateRemote();
   });
+  return ready;
 }
 
 

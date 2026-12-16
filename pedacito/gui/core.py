@@ -3224,7 +3224,7 @@ class State:
         self.cancel_waiters(reason or "Stopped by user")
         self._persist_session_status("stopped")
         self.add_message("system",
-                         reason or "Stopped by user (session reset).",
+                         reason or "Stopped by user.",
                          kind="cancelled")
         self.bus.publish("job", job=job.id, state="end", kind=job.kind,
                          error=reason or "Stopped by user",
@@ -3379,6 +3379,78 @@ class State:
         if n:
             self._publish_queue()
         return n
+
+    def reorder_prompt_queue(self, item_id, direction=None, *,
+                             index=None, to_index=None, delta=None,
+                             move=None) -> bool:
+        """Move one queued prompt up/down or to an explicit 0-based index.
+
+        Reordering only mutates the persisted queue list (and publishes the
+        redacted `queue_updated` view); it never pops or executes an item.
+        Returns True when the order changed.
+        """
+        with self.lock:
+            n = len(self.prompt_queue)
+            if n < 2 and index is None and to_index is None \
+                    and not isinstance(direction, int):
+                return False
+            # Support an index-pair form reorder(from_index, to_index).
+            if isinstance(item_id, int) and not isinstance(item_id, bool) \
+                    and isinstance(direction, int) \
+                    and not isinstance(direction, bool):
+                from_i, target = item_id, direction
+                if not (0 <= from_i < n):
+                    return False
+            else:
+                from_i = None
+                for i, item in enumerate(self.prompt_queue):
+                    if item.get("id") == item_id \
+                            or item.get("item_id") == item_id:
+                        from_i = i
+                        break
+                if from_i is None:
+                    return False
+                target = None
+                if direction is None and move is not None:
+                    direction = move
+                if to_index is not None:
+                    target = to_index
+                elif index is not None:
+                    target = index
+                elif delta is not None:
+                    try:
+                        target = from_i + int(delta)
+                    except (TypeError, ValueError):
+                        return False
+                elif isinstance(direction, int) \
+                        and not isinstance(direction, bool):
+                    target = direction
+                else:
+                    word = str(direction or "").strip().lower()
+                    if word in ("up", "move_up", "higher", "-1"):
+                        target = from_i - 1
+                    elif word in ("down", "move_down", "lower", "+1"):
+                        target = from_i + 1
+                    elif word in ("top", "first"):
+                        target = 0
+                    elif word in ("bottom", "last"):
+                        target = n - 1
+                    elif word == "":
+                        return False
+                    else:
+                        try:
+                            target = int(word)
+                        except ValueError:
+                            return False
+            if not isinstance(target, int) or isinstance(target, bool):
+                return False
+            target = max(0, min(n - 1, target))
+            if target == from_i:
+                return False
+            item = self.prompt_queue.pop(from_i)
+            self.prompt_queue.insert(target, item)
+        self._publish_queue()
+        return True
 
     def list_prompt_queue(self) -> list[dict]:
         """The queue's redacted, JSON-safe view (oldest first)."""

@@ -1569,7 +1569,7 @@ COMMAND_SPECS = [
     {"name": "mcp", "help": t_("cli.cmd.mcp"), "args": [
         arg(("action",), nargs="?", default="list",
             choices=["list", "status", "login", "logout", "restart", "serve",
-                     "add"]),
+                     "add", "remove", "test", "probe"]),
         arg(("name",), nargs="?", default="",
             help="server name for login/logout/restart, or the recipe name "
                  "for add"),

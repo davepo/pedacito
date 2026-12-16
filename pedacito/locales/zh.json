@@ -2008,5 +2008,11 @@
   "tui.header.approval": "[待审批]",
   "tui.header.task": "任务",
   "tui.hint.cancel": "Esc/Ctrl+C: 取消",
-  "tui.hint.decision": "y/s/a/n 或 Enter: 决定 | Esc/Ctrl+C: 拒绝"
+  "tui.hint.decision": "y/s/a/n 或 Enter: 决定 | Esc/Ctrl+C: 拒绝",
+  "gui.queue.move_up": "上移",
+  "gui.queue.move_down": "下移",
+  "gui.queue.reordered": "队列已重新排序。",
+  "gui.popout.agent": "在独立窗口中打开智能体",
+  "gui.popout.trace": "在独立窗口中打开执行追踪",
+  "gui.popout.diff": "在独立窗口中打开差异审阅"
 }

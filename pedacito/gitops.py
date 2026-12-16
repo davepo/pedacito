@@ -1017,7 +1017,8 @@ def _parse_pr_reply(text: str) -> tuple[str, str]:
     return title[:120], body
 
 
-def draft_pr(root, client=None, cfg=None, *, base: str = "main") -> dict:
+def draft_pr(root, client=None, cfg=None, *, base: str = "main",
+             draft: bool = False) -> dict:
     """A grounded PR title/body for the current branch against `base`."""
     resolved = _require_repo(root)
     _require_gh()
@@ -1037,6 +1038,7 @@ def draft_pr(root, client=None, cfg=None, *, base: str = "main") -> dict:
             "branch": context["branch"],
             "commits": context["commits"],
             "files": context["files"],
+            "draft": bool(draft),
         }
     if cfg is not None:
         try:
@@ -1080,6 +1082,7 @@ def draft_pr(root, client=None, cfg=None, *, base: str = "main") -> dict:
         "branch": context["branch"],
         "commits": context["commits"],
         "files": context["files"],
+        "draft": bool(draft),
     }
 
 

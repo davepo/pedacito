@@ -872,12 +872,14 @@ function openGitDialog() {
     placeholder: 'new branch name (letters, digits, . _ / -)',
   });
   const stageAll = h('input', { type: 'checkbox' });
+  const draftPr = h('input', { type: 'checkbox', id: 'gitDraftPr' });
   const banner = h('div', { class: 'note-box err', style: 'display:none' });
   let status = null;
   let previewTree = null;
   let previewBranch = null;
   let driftWarning = '';
   let busy = false;
+  let prBusy = false;
   let notGit = false;
   let initBusy = false;
 
@@ -1061,6 +1063,46 @@ function openGitDialog() {
     });
   };
 
+  const openPullRequest = () => {
+    if (busy || prBusy) return;
+    prBusy = true;
+    const wantDraft = !!draftPr.checked;
+    const draftPayload = wantDraft ? { base: 'main', draft: true }
+      : { base: 'main', draft: false };
+    PDC.api('/api/git/pr/draft', draftPayload).then((d) => {
+      if (!d || !d.ok) {
+        prBusy = false;
+        PDC.toast((d && d.detail) || 'Could not draft the pull request.', true);
+        return;
+      }
+      PDC.confirm(
+        (wantDraft ? 'Open DRAFT pull request' : 'Open pull request')
+          + ' "' + (d.title || '') + '" from ' + (d.branch || '') + '?\n\n'
+          + (d.body || ''),
+        wantDraft ? 'Open Draft PR' : 'Open PR'
+      ).then((ok) => {
+        if (!ok) { prBusy = false; return; }
+        return PDC.api('/api/git/pr/create', Object.assign({
+          base: d.base || 'main', title: d.title || '', body: d.body || '',
+        }, wantDraft ? { draft: true } : { draft: false })).then((j) => {
+          prBusy = false;
+          if (!j || !j.ok) {
+            PDC.toast((j && j.detail) || 'Could not open the pull request.', true);
+            return;
+          }
+          PDC.toast((wantDraft ? 'Draft PR created' : 'PR created')
+            + (j.url ? ': ' + j.url : ''));
+        }, () => {
+          prBusy = false;
+          PDC.toast('Could not open the pull request.', true);
+        });
+      }, () => { prBusy = false; });
+    }, () => {
+      prBusy = false;
+      PDC.toast('Could not draft the pull request.', true);
+    });
+  };
+
   const fileRow = (kind, path, action, label) => {
     const row = h('div', { class: 'cp-file', title: path },
       h('span', { class: 'cp-status ' + kind, text: kind }),
@@ -1188,6 +1230,13 @@ function openGitDialog() {
         branchName.value = '';
       } }));
     body.appendChild(branchBox);
+    const prBox = h('div', { class: 'row', style: 'margin-top:10px;align-items:center' },
+      h('label', { class: 'chk' }, draftPr, ' Draft PR'),
+      h('button', { class: 'small', id: 'gitCreatePrBtn', disabled: prBusy,
+        text: prBusy ? 'Working\u2026' : 'Draft / Create PR',
+        title: 'Explicitly draft and open a pull request with gh (never pushes automatically)',
+        onclick: openPullRequest }));
+    body.appendChild(prBox);
     body.appendChild(h('div', { class: 'tip', style: 'margin-top:10px',
       text: 'Pull requests: `pedacito pr` drafts from the branch diff and opens '
         + 'it with gh. Pedacito never pushes for you.' }));
